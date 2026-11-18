@@ -808,9 +808,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
     product_membership: bool,
-    /// q150 P1: a product start decided alone ([`ExecHost::with_product_alone`]): its Completes may take the one-sync
-    /// path (`complete_sync::one_sync_alone`). `false` (the default, and the bed, whose gate is its window): two-sync.
-    product_alone: bool,
+    /// SKEW-STALE-READ: the signed catalog's `holders[]` a product start seeds the ClusterMembership record from
+    /// ([`ExecHost::with_product_holders`]); empty on a bed.
+    product_holders: Vec<nv_stx_types::id::NodeId>,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1097,7 +1097,7 @@ impl<S: ExecSource> ExecHost<S> {
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             product_membership: false,
-            product_alone: false,
+            product_holders: Vec::new(),
             #[cfg(test)]
             test_now: None,
         }
@@ -1242,10 +1242,23 @@ impl<S: ExecSource> ExecHost<S> {
         if let Some(sink) = sink {
             feed = feed.with_sink(sink);
         }
+        // S3.7 (WP-D2-07 task 3): a bed `dev-failpoints` build arms `ext.outbox.duplicate` from NVSTX_BED_FAILPOINTS
+        #[cfg(all(feature = "dev-failpoints", feature = "bed-config-source"))]
+        {
+            feed = feed.with_duplicates(super::failpoint::outbox_duplicates_from_env());
+        }
         let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
+    }
+
+    /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
+    /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
+    /// after [`Self::with_config_limits`].
+    #[cfg(feature = "dev-worker")]
+    pub(crate) fn inline_max(&self) -> u64 {
+        self.limits.inline_max
     }
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
@@ -1355,8 +1368,8 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load).
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load; S6.23 L1: the bed's start
+    /// and the product's).
     pub(crate) fn with_release_after(mut self, ms: u64) -> Self {
         self.release_after_ms = ms;
         self
@@ -1370,11 +1383,9 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// q150 P1: the product start decided it is alone (`complete_sync::product_alone`: one catalog holder, and no
-    /// membership record or one naming no other ack-capable member), so a CompleteMultipartUpload may take the
-    /// one-sync path; `false` keeps every Complete two-sync.
-    pub(crate) fn with_product_alone(mut self, alone: bool) -> Self {
-        self.product_alone = alone;
+    /// SKEW-STALE-READ: the signed catalog's `holders[]`, the product seed's members.
+    pub(crate) fn with_product_holders(mut self, holders: Vec<nv_stx_types::id::NodeId>) -> Self {
+        self.product_holders = holders;
         self
     }
 
@@ -1561,10 +1572,15 @@ impl<S: ExecSource> ExecHost<S> {
     ) {
         use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
+        // SKEW-STALE-READ: a product start seeds from its signed catalog's holders[] (P3 slice 1)
         #[cfg(feature = "bed-config-source")]
-        let holders = self.source.holder_nodes();
+        let holders = if self.product_membership {
+            self.product_holders.clone()
+        } else {
+            self.source.holder_nodes()
+        };
         #[cfg(not(feature = "bed-config-source"))]
-        let holders = Vec::new();
+        let holders = self.product_holders.clone();
         let (instance, ttl_ms, renew_ms) = self.member_lease;
         let instance = instance.or_else(|| {
             use nv_stx_types::id::IdEntropy as _;
@@ -1604,16 +1620,21 @@ impl<S: ExecSource> ExecHost<S> {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
                 namespaces: namespaces.to_vec(),
+                product: self.product_membership,
+                floor: std::sync::OnceLock::new(),
             }),
             holders,
             empty: namespaces.is_empty(),
-            create: !self.product_membership,
+            // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
+            create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
             // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
             pending: Some({
                 let ack = Arc::clone(bench);
                 Arc::new(move || ack.pending_all())
             }),
+            // SKEW-STALE-READ: a product start's gate and settled check (set on the BenchAck before any read)
+            windowless: bench.windowless(),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
@@ -1645,18 +1666,20 @@ impl<S: ExecSource> ExecHost<S> {
         // the SEAM-03 owner's ruling: for this node's OWN carriers its own row's capable_since is left out (its row must
         // still be current and list the capability): its own DELETE of a key whose one-sync ack is unsettled waits for
         // that ack (`bench_ack::fence_key_writer`, INV-IO-45), and it admits no write before its second pass ends
-        let absent_after_ns = match self.rt.block_on(self.meta.authority().md_capability_gate(
+        // S6.23 (b2), the SEAM-03 owner's X bound: the same gate at one snapshot with the S6.23 floor, a member added
+        // under the floor left out for a carrier answered before its add (CP-019 `md_absent_bound`)
+        let (absent_after_ns, late) = match self.rt.block_on(self.meta.authority().md_absent_bound(
             nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
             Some(node),
         )) {
-            Ok(gate) => super::bench_replay::absent_after_ns(&gate, self.member_lease.2),
+            Ok(bound) => super::bench_replay::bound_of(&bound, self.member_lease.2),
             Err(e) => {
                 tracing::warn!(
                     code = %e.code(),
                     "S6.23: the md.cleared_at gate could not be read at the start; a released node's answered PUTs on \
                      absent heads are held"
                 );
-                i64::MAX
+                (i64::MAX, std::sync::Arc::from(Vec::new()))
             }
         };
         Ok(super::bench_replay::Reconcile {
@@ -1664,6 +1687,9 @@ impl<S: ExecSource> ExecHost<S> {
             withdraw: !done,
             pending_final: !done,
             absent_after_ns,
+            late,
+            // S6.23 (b2): the mark window is this node's renewal interval, the one its DELETEs rate-limit by
+            mark_window_ns: i64::from(self.member_lease.2).saturating_mul(1_000_000),
         })
     }
 
@@ -1745,7 +1771,7 @@ impl<S: ExecSource> ExecHost<S> {
                 &node,
                 upto,
                 quarantine,
-                reconcile,
+                reconcile.clone(),
             )? {
                 if !scopes.contains(&s) {
                     scopes.push(s);
@@ -1980,7 +2006,7 @@ impl<S: ExecSource> ExecHost<S> {
                 link: Box::new(move |entry, carrier| read_link(node, cap, entry, carrier)),
                 given_up: Arc::clone(&self.given_up),
                 left: Arc::clone(&self.left_unpublished),
-                reconcile,
+                reconcile: reconcile.clone(),
                 held: super::bench_replay::HeldRecords::default(),
             };
             let found = metas.len();
@@ -2039,6 +2065,7 @@ impl<S: ExecSource> ExecHost<S> {
                     namespace = %scope.namespace,
                     refused = n.refused,
                     quarantined = n.quarantined,
+                    kept_versioned = n.kept_versioned,
                     segments = scanned.len(),
                     "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, a bucket not \
                      Active, or a writer lock) or quarantined; their segments stay off the replay floor and every \
@@ -2065,6 +2092,7 @@ impl<S: ExecSource> ExecHost<S> {
                 held_unresolved = n.held_unresolved,
                 reconciled_superseded = n.reconciled_superseded,
                 replay_quarantined = n.quarantined,
+                kept_versioned = n.kept_versioned,
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
@@ -2376,8 +2404,13 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                             } else {
                                 super::bench_replay::Reconcile::default()
                             };
-                            let scopes =
-                                self.replay_pools(&drives, &pools, upto, quarantine, reconcile)?;
+                            let scopes = self.replay_pools(
+                                &drives,
+                                &pools,
+                                upto,
+                                quarantine,
+                                reconcile.clone(),
+                            )?;
                             Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto, reconcile))
                         })
                         .join()
@@ -4657,6 +4690,8 @@ impl<S: ExecSource> SessionExec<S> {
                     trace_id: Some(*admitted.ctx.request_id().as_bytes()),
                 }
             }),
+            // S4.19 PR-A: created while metering is on, the bucket is counted from its first byte (coverage)
+            metered: super::route_put::metered(self.host.metering),
         };
         match self
             .host
@@ -5878,6 +5913,7 @@ impl<S: ExecSource> SessionExec<S> {
                 .body()
                 .ops
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
+            metered: super::route_put::metered(self.host.metering),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above. A gate
@@ -6573,6 +6609,7 @@ impl<S: ExecSource> SessionExec<S> {
                 gated: None,
                 gate: None,
                 release: None,
+                metered: super::route_put::metered(self.host.metering),
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
                 return answer;
@@ -6634,6 +6671,7 @@ impl<S: ExecSource> SessionExec<S> {
             // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in the Complete's transaction, with
             // this publication's one time sample (7(iii)), taken here, before it
             retention_time: super::put::retention_time_sample(),
+            metered: super::route_put::metered(self.host.metering),
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
@@ -6986,6 +7024,12 @@ impl<S: ExecSource> SessionExec<S> {
             super::complete_sync::one_sync_alone(self.host.product_alone, ack.lease().as_deref())
         };
         if !admitted {
+            ack.fell_back();
+            return two_sync();
+        }
+        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // one-sync Complete names no version); decided before anything is written
+        if ack.puts_only(bucket) {
             ack.fell_back();
             return two_sync();
         }

@@ -275,3 +275,57 @@ fn the_catalogue_rows_are_as_ruled() {
             .all(|b| *b == 0)
     );
 }
+
+/// (S4.2-B; SEAM-21 INV-ADM-19, SEAM-14 INV-AUZ-17 INV-AUZ-59) `mgmt:tenants.limits.update`. ALLOW: an Active
+/// System-scope `system.super-admin` binding. DENY on the same fixture: the same binding held by a tenant-home principal
+/// (flagged root too: the tenant root), the system-home root with no binding (its implicit role is
+/// `system.infrastructure-admin`, which does not hold it), a `system.infrastructure-admin` binding, a Revoked super-admin
+/// binding, and a super-admin binding at Tenant scope.
+#[test]
+fn s42b_only_a_super_admin_binding_sets_a_tenants_limits() {
+    let update: ActionId = crate::catalogue::ACTION_TENANT_LIMITS_UPDATE
+        .parse()
+        .unwrap();
+    let sup = |scope| HeldBinding {
+        role: RoleId::from_bytes(crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN).unwrap(),
+        ..held(scope)
+    };
+    assert_eq!(
+        ask(SYS, false, &update, &[sup(ResourceScope::System)]),
+        by_binding()
+    );
+    let tenant = PrincipalHome::Tenant(nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap());
+    for root in [false, true] {
+        assert_eq!(
+            ask(tenant, root, &update, &[sup(ResourceScope::System)]),
+            Permission::Deny(Denied::SystemOnly)
+        );
+    }
+    assert_eq!(ask(SYS, true, &update, &[]), DENIED);
+    assert_eq!(
+        ask(SYS, false, &update, &[held(ResourceScope::System)]),
+        DENIED
+    );
+    let revoked = HeldBinding {
+        active: false,
+        ..sup(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &update, &[revoked]), DENIED);
+    let at_tenant = sup(ResourceScope::Tenant(
+        nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap(),
+    ));
+    assert_eq!(ask(SYS, false, &update, &[at_tenant]), DENIED);
+    // the catalogue as written: System, system-only, held by system.super-admin alone, at its reserved ID
+    let a = crate::catalogue::action(crate::catalogue::ACTION_TENANT_LIMITS_UPDATE).unwrap();
+    assert!(a.system_only && a.scope_kind == ScopeKind::System && !a.requires_reason);
+    let holders: Vec<&str> = BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(crate::catalogue::ACTION_TENANT_LIMITS_UPDATE))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+    assert_eq!(
+        crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01]
+    );
+}

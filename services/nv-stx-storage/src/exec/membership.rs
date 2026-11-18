@@ -59,19 +59,26 @@ use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
 use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, err, md, tel};
 use nv_stx_kernel::ids::{self, Storage};
-use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, Member, MemberState, WINDOWLESS_PROTOCOL,
+};
 use nv_stx_metadata::records::member_lease::{
     ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS, MemberLease,
 };
 use nv_stx_types::id::AuditEventKind;
 use nv_stx_types::id::NodeId;
 
-use super::complete_sync::ProductMembership;
 use super::member_clock::WindowClock;
 use super::writer_lease::WriterLease;
 
 /// This binary's membership protocol (design §3 M7): written on its own entry and as the floor of a record it creates.
-pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 1;
+/// SKEW-STALE-READ (the SEAM-03 co-owners' condition 1): 2, the first protocol that knows `Member::windowless_acks`
+/// (tag 6): a record this binary creates carries floor 2, so no binary that would drop the flag on a re-encode ever
+/// writes it (M7).
+pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 2;
+const _: () = assert!(
+    MEMBERSHIP_PROTOCOL >= nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL
+);
 /// How many CAS attempts one join makes before it gives up until the next renewal.
 pub(crate) const JOIN_TRIES: u32 = 5;
 /// The first backoff after a conflict (doubled per attempt: 50, 100, 200, 400 ms).
@@ -125,6 +132,27 @@ pub(crate) trait MembershipPort: Send + Sync {
     ) -> Result<ReleaseOutcome, NvStxError> {
         Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
+    /// S6.23 (b2): the S6.23 floor's TSO, inserted when every member advertises md.cleared_at and md.delete-mark at its
+    /// current lease (CP-019 `ensure_delete_mark_floor`); `None` while it may not be written. A port with none (a test
+    /// double) answers `None`.
+    ///
+    /// # Errors
+    /// The store's (the next pass tries again).
+    fn delete_mark_floor(&self) -> Result<Option<u64>, NvStxError> {
+        Ok(None)
+    }
+}
+
+/// S6.23 (b2), the SEAM-03 owner's floor: one membership pass's attempt to write the S6.23 floor (each joined, renewed
+/// process asks until it exists; the port caches it once read). A failure is logged and retried at the next pass.
+pub(crate) fn floor_pass(j: &Join) {
+    match j.port.delete_mark_floor() {
+        Ok(_) => {}
+        Err(e) => tracing::info!(
+            code = %e.code(),
+            "S6.23 (b2): the S6.23 floor was not decided this pass; retried at the next"
+        ),
+    }
 }
 
 /// What the `writer-lease` thread joins with: the port and the bed's seed.
@@ -144,6 +172,142 @@ pub(crate) struct Join {
     /// S6.23 M9-2b: this process's one-sync acks not yet published (`BenchAck::pending_all`), read by the drain pass
     /// ([`drain_pass`]); `None` (no count to read): this node never marks itself Drained (fail closed).
     pub(crate) pending: Option<PendingCount>,
+    /// SKEW-STALE-READ: `Some` for a process that keeps no NodeWindow rows (a product start): its join declares
+    /// windowless acks only as the record's sole ack-capable member ([`joined_record_as`]), its passes demote it when
+    /// another member appears ([`windowless_pass`]) and gate its META reads on the others' flags ([`PeerGate`]). `None`
+    /// (a bed, whose every node keeps a window): none of it, and the flag is never set.
+    pub(crate) windowless: Option<Arc<Windowless>>,
+}
+
+/// SKEW-STALE-READ: whether this node's META reads may be served, as far as other members' windowless acks go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateState {
+    /// Not judged: no record read yet, or this node's own entry missing or not one that may hold an ack (a record
+    /// deleted or re-created, Removed, Fenced): refused (retryable, fail closed).
+    Unread,
+    /// Another member that may hold an ack declares windowless acks: refused until it clears them.
+    Blocked,
+    /// No other member declares windowless acks, and this node's own entry may hold an ack (so any later joiner sees it
+    /// and can never be windowless): served.
+    Clear,
+}
+
+/// SKEW-STALE-READ: the newcomer's read gate (design D1 piece 4), set by the `writer-lease` thread from each record it
+/// reads ([`peer_gate_of`]) and read by `BenchAck::meta_barrier` on every META read (one atomic load). A process that
+/// joined as the sole member starts Clear; any other starts Unread. One WARN at the start of a refusing gate and at
+/// every change.
+#[derive(Debug)]
+pub(crate) struct PeerGate(std::sync::atomic::AtomicU8);
+
+impl PeerGate {
+    const UNREAD: u8 = 0;
+    const BLOCKED: u8 = 1;
+    const CLEAR: u8 = 2;
+
+    /// A gate in `Unread` (one WARN: the start's refusal window).
+    pub(crate) fn unread() -> Self {
+        tracing::warn!(
+            "SKEW-STALE-READ: this node's META reads are refused (retryable) until its first ClusterMembership read \
+             shows no other member holding windowless one-sync acks"
+        );
+        Self(std::sync::atomic::AtomicU8::new(Self::UNREAD))
+    }
+
+    /// The gate's state.
+    pub(crate) fn state(&self) -> GateState {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            Self::CLEAR => GateState::Clear,
+            Self::BLOCKED => GateState::Blocked,
+            _ => GateState::Unread,
+        }
+    }
+
+    /// Whether a META read may be served now.
+    pub(crate) fn clear(&self) -> bool {
+        self.state() == GateState::Clear
+    }
+
+    /// Sets the gate (one line at a change: INFO to Clear, WARN to a refusing state naming `blocking`).
+    pub(crate) fn set(&self, to: GateState, blocking: &[NodeId]) {
+        let v = match to {
+            GateState::Unread => Self::UNREAD,
+            GateState::Blocked => Self::BLOCKED,
+            GateState::Clear => Self::CLEAR,
+        };
+        let old = self.0.swap(v, std::sync::atomic::Ordering::AcqRel);
+        if old == v {
+            return;
+        }
+        if to == GateState::Clear {
+            tracing::info!(
+                "SKEW-STALE-READ: no other cluster member holds windowless one-sync acks; this node's META reads are \
+                 served"
+            );
+        } else {
+            let members: Vec<String> = blocking.iter().map(NodeId::to_text).collect();
+            tracing::warn!(
+                state = ?to,
+                ?members,
+                "SKEW-STALE-READ: this node's META reads are refused (retryable): another member may hold one-sync \
+                 acks no window lists, or this node's own membership entry is not one that may hold an ack"
+            );
+        }
+    }
+}
+
+/// SKEW-STALE-READ: what a windowless process ([`Join::windowless`]) shares with its `BenchAck`.
+pub(crate) struct Windowless {
+    /// The newcomer's read gate.
+    pub(crate) gate: PeerGate,
+    /// Whether this process may answer one-sync at all (one-sync on): only then may its join declare windowless acks.
+    /// A reader-only process (one-sync off, `bench_ack::product_reader_only`) joins with the flag never set.
+    pub(crate) flaggable: bool,
+    /// Whether every one-sync ack this process answered before its demotion is published and its start replay done
+    /// (`BenchAck::pending_all` 0 and `!replay_pending`); with #2997's held carriers, their HeldKeyMarker rows committed
+    /// too (not on main yet). Read only after the demotion took effect.
+    pub(crate) settled: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl core::fmt::Debug for Windowless {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Windowless")
+            .field("gate", &self.gate.state())
+            .finish_non_exhaustive()
+    }
+}
+
+/// SKEW-STALE-READ (pure): the gate `rec` gives `own` ([`GateState`]) and the members blocking it.
+pub(crate) fn peer_gate_of(rec: &ClusterMembership, own: NodeId) -> (GateState, Vec<NodeId>) {
+    let mine = rec
+        .member(own.as_bytes())
+        .is_some_and(|m| may_hold_ack(m.member_state()));
+    if !mine {
+        return (GateState::Unread, Vec::new());
+    }
+    let blocking: Vec<NodeId> = rec
+        .members
+        .iter()
+        .filter(|m| {
+            m.node.as_slice() != own.as_bytes()
+                && m.windowless_acks
+                && may_hold_ack(m.member_state())
+        })
+        .filter_map(|m| <[u8; 16]>::try_from(m.node.as_slice()).ok())
+        .filter_map(|b| NodeId::from_bytes(b).ok())
+        .collect();
+    if blocking.is_empty() {
+        (GateState::Clear, blocking)
+    } else {
+        (GateState::Blocked, blocking)
+    }
+}
+
+/// SKEW-STALE-READ (pure): whether `rec` holds a member other than `own` that may hold an ack (so `own` is not the
+/// sole member and may not answer windowless).
+pub(crate) fn has_other_ack_member(rec: &ClusterMembership, own: NodeId) -> bool {
+    rec.members
+        .iter()
+        .any(|m| m.node.as_slice() != own.as_bytes() && may_hold_ack(m.member_state()))
 }
 
 /// S6.23 M9-2b: a source of this process's unpublished one-sync acks ([`Join::pending`]).
@@ -155,6 +319,7 @@ impl core::fmt::Debug for Join {
             .field("holders", &self.holders.len())
             .field("empty", &self.empty)
             .field("create", &self.create)
+            .field("windowless", &self.windowless.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -166,6 +331,7 @@ fn own_entry(node: NodeId, generation: u64) -> Member {
         state: MemberState::Joining as i32,
         instance_generation: generation,
         protocol: MEMBERSHIP_PROTOCOL,
+        windowless_acks: false,
         fenced_at_generation: 0,
     }
 }
@@ -179,6 +345,51 @@ fn own_entry(node: NodeId, generation: u64) -> Member {
 /// keeps the state and moves the generation and protocol in place, never back to Joining (which would undo an
 /// administrator's drain); `None` when the entry already holds `generation` and [`MEMBERSHIP_PROTOCOL`].
 pub(crate) fn joined_record(
+    stored: Option<&ClusterMembership>,
+    node: NodeId,
+    generation: u64,
+    holders: &[NodeId],
+    empty: bool,
+) -> Option<ClusterMembership> {
+    joined_record_as(stored, node, generation, holders, empty, false)
+}
+
+/// SKEW-STALE-READ: [`joined_record`] by a process that keeps no NodeWindow rows (`windowless`): its own entry declares
+/// windowless acks ([`Member::windowless_acks`]) when it already did (kept until the member itself clears it), or when
+/// this write is a join (no entry, a declared or Fenced one, or a new generation; the own-entry rule's only way to set
+/// it), the entry is Joining, the record's floor is at least [`WINDOWLESS_PROTOCOL`], and no other member of the
+/// record written may hold an ack ([`has_other_ack_member`]): the sole member, decided at the revision this CAS
+/// writes over (a retry re-reads and decides again). A window-keeping process (`false`) never sets it.
+pub(crate) fn joined_record_as(
+    stored: Option<&ClusterMembership>,
+    node: NodeId,
+    generation: u64,
+    holders: &[NodeId],
+    empty: bool,
+    windowless: bool,
+) -> Option<ClusterMembership> {
+    let mut next = joined_record_base(stored, node, generation, holders, empty)?;
+    let prev = stored.and_then(|r| r.member(node.as_bytes()));
+    let kept = prev.is_some_and(|p| p.windowless_acks);
+    let join = prev.is_none_or(|p| {
+        p.member_state().declared()
+            || p.member_state() == MemberState::Fenced
+            || generation > p.instance_generation
+    });
+    let sole = !has_other_ack_member(&next, node);
+    let floor = next.protocol_floor >= WINDOWLESS_PROTOCOL;
+    if let Some(m) = next
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == node.as_bytes())
+    {
+        m.windowless_acks = windowless
+            && (kept || (join && sole && floor && m.member_state() == MemberState::Joining));
+    }
+    Some(next)
+}
+
+fn joined_record_base(
     stored: Option<&ClusterMembership>,
     node: NodeId,
     generation: u64,
@@ -260,6 +471,28 @@ pub(crate) fn join_once(
     join_once_as(join, node, generation, clock, true).map(drop)
 }
 
+/// What a committed join found ([`join_once_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Joined {
+    /// S6.23 M9-2b: this node's entry is Draining or Drained (kept across the join).
+    pub(crate) draining: bool,
+    /// SKEW-STALE-READ: this node's entry, as the join left it, declares windowless acks AND no other member of that
+    /// record may hold an ack: only then may a windowless process answer one-sync.
+    pub(crate) windowless: bool,
+}
+
+impl Joined {
+    fn of(rec: &ClusterMembership, node: NodeId, draining: bool) -> Self {
+        Self {
+            draining,
+            windowless: rec
+                .member(node.as_bytes())
+                .is_some_and(|m| m.windowless_acks)
+                && !has_other_ack_member(rec, node),
+        }
+    }
+}
+
 /// [`join_once`] by a process that may (`rejoin`) or may not rejoin over its own Fenced entry: S6.23 M6a, a process
 /// whose start replay left a pending ack never rewrites its Fenced entry (C1's stop-for-good, M6b), refused
 /// `MD_SCOPE_VIOLATION` with nothing written.
@@ -276,7 +509,7 @@ pub(crate) fn join_once_as(
     generation: u64,
     clock: &dyn WindowClock,
     rejoin: bool,
-) -> Result<bool, NvStxError> {
+) -> Result<Joined, NvStxError> {
     let mut backoff = JOIN_BACKOFF;
     let mut last = NvStxError::builder(md::MD_CONFLICT).build();
     for attempt in 0..JOIN_TRIES {
@@ -315,17 +548,25 @@ pub(crate) fn join_once_as(
                 )
             })
         });
-        let Some(new) = joined_record(
+        let Some(new) = joined_record_as(
             stored.as_ref().map(|(r, _)| r),
             node,
             generation,
             &join.holders,
             join.empty,
+            join.windowless.as_ref().is_some_and(|w| w.flaggable),
         ) else {
-            return Ok(draining);
+            // already joined at this generation: the stored entry is as the join would write it
+            return Ok(stored.as_ref().map_or(
+                Joined {
+                    draining,
+                    windowless: false,
+                },
+                |(r, _)| Joined::of(r, node, draining),
+            ));
         };
         match join.port.put(node, stored.map(|(_, rev)| rev), &new) {
-            Ok(_) => return Ok(draining),
+            Ok(_) => return Ok(Joined::of(&new, node, draining)),
             Err(e) if e.code() == md::MD_CONFLICT => {
                 tracing::debug!(
                     attempt,
@@ -640,6 +881,11 @@ pub(crate) fn drain_pass(
                 );
                 return;
             }
+            // SKEW-STALE-READ (the SEAM-03 co-owners' condition 1): never a write over a record above this binary's
+            // protocol (it may carry fields this binary would drop), as the join, the Active CAS and the release
+            if rec.protocol_floor > MEMBERSHIP_PROTOCOL {
+                return;
+            }
             let Some(new) = drained_own_record(rec, node, lease.generation()) else {
                 return;
             };
@@ -657,6 +903,78 @@ pub(crate) fn drain_pass(
             }
         }
         _ => {}
+    }
+}
+
+/// SKEW-STALE-READ (design D1 pieces 3 and 4): one pass of a windowless process ([`Join::windowless`]) over `stored`,
+/// the record this pass read:
+///
+/// - **The gate**: [`peer_gate_of`] sets this node's META read gate (Clear only while its own entry may hold an ack and
+///   no other such member declares windowless acks).
+/// - **The demotion**: once joined, while another member may hold an ack, or this node's own entry is missing or
+///   declares no windowless acks, this process answers no further PUT one-sync
+///   ([`WriterLease::note_one_sync_off`], sticky, SeqCst before `settled` reads the BenchAck state, as the drain).
+/// - **The clear**: its own flag is cleared (one CAS of its own entry at the revision read, the own-entry rule's
+///   true -> false) only at a later pass than the demotion, with the lease renewed in this pass, the record within this
+///   binary's protocol, and `settled` (every one-sync ack published, the start replay done). A lost CAS or an unknown
+///   outcome writes nothing more: the next pass re-reads and decides.
+pub(crate) fn windowless_pass(
+    lease: &WriterLease,
+    join: &Join,
+    stored: &(ClusterMembership, u64),
+    renewed: bool,
+) {
+    let Some(w) = join.windowless.as_ref() else {
+        return;
+    };
+    let (rec, revision) = stored;
+    let node = lease.node();
+    let (gate, blocking) = peer_gate_of(rec, node);
+    w.gate.set(gate, &blocking);
+    if !lease.joined() {
+        return;
+    }
+    let own = rec.member(node.as_bytes());
+    let flagged = own.is_some_and(|m| m.windowless_acks);
+    let other = has_other_ack_member(rec, node);
+    if !flagged {
+        // SEAM-05 INV-IO-01: a windowless process answers one-sync only under its own flag as the sole member
+        lease.note_one_sync_off("this node's own membership entry declares no windowless acks");
+        return;
+    }
+    if !other {
+        return;
+    }
+    let earlier = lease.note_one_sync_off("another cluster member that may hold an ack");
+    if !earlier || !renewed || rec.protocol_floor > MEMBERSHIP_PROTOCOL {
+        return;
+    }
+    if !(w.settled)() {
+        tracing::debug!(
+            "SKEW-STALE-READ: demoted; one-sync acks still unpublished or the replay not done"
+        );
+        return;
+    }
+    let mut next = rec.clone();
+    let Some(m) = next
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == node.as_bytes())
+    else {
+        return;
+    };
+    m.windowless_acks = false;
+    match join.port.put(node, Some(*revision), &next) {
+        Ok(_) => tracing::info!(
+            node_id = %node.to_text(),
+            "SKEW-STALE-READ: every windowless one-sync ack of this node is published; its membership entry no longer \
+             declares windowless acks (the other members' META reads may be served)"
+        ),
+        Err(e) => tracing::debug!(
+            code = %e.code(),
+            "SKEW-STALE-READ: the windowless flag clear did not commit (or its outcome is unknown); the next pass's read \
+             decides"
+        ),
     }
 }
 
@@ -908,75 +1226,93 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
     }
 }
 
-/// S6.23 M9-1: whether the ClusterMembership record `read` answers names `node` (any entry: a declared node, or one that
-/// joined or was fenced before), awaited once within `bound` at a product start. No record, a failed or late read, or
-/// no entry for `node`: `false` (membership stays off: no lease, no fence, no thread), with one INFO line saying which.
-/// S6.23 M9-2b: a Removed entry is `false` too: a removed node that restarts runs no membership (as before M9), rather
-/// than a join refused on every pass. q150 P1: [`product_membership`]'s `Declared`.
-pub(crate) async fn product_declared<F>(read: F, node: NodeId, bound: Duration) -> bool
+/// SKEW-STALE-READ (nv-stx5's P3 slice 1): whether a product start runs membership (writer lease, join, fence): always,
+/// unless the record `read` answers names this node Removed (a NodeId is never a member again). No record, a record
+/// that does not name it (it seeds or adds itself), a failed or slow read (the lease thread joins when it can; until
+/// then every PUT takes two-sync and META reads are refused): on. One INFO line.
+pub(crate) async fn product_membership_on<F>(read: F, node: NodeId, bound: Duration) -> bool
 where
     F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
 {
-    matches!(
-        product_membership(read, node, bound).await,
-        ProductMembership::Declared { .. }
-    )
+    if let Ok(Ok(Some((r, _)))) = tokio::time::timeout(bound, read).await
+        && r.member(node.as_bytes())
+            .is_some_and(|m| m.member_state() == MemberState::Removed)
+    {
+        tracing::info!(
+            "SKEW-STALE-READ: the ClusterMembership record names this node Removed; membership is off and every PUT \
+             takes two-sync"
+        );
+        return false;
+    }
+    tracing::info!(
+        "SKEW-STALE-READ: membership is on for this product node (writer lease, join or seed, commit fence; no \
+         cross-node window)"
+    );
+    true
 }
 
-/// q150 P1: what the ClusterMembership record `read` answers says of `node`, awaited once within `bound` at a product
-/// start ([`product_declared`]'s read, with its INFO lines): `Declared` carries the count of the record's other members
-/// whose state may hold a one-sync ack ([`may_hold_ack`]); a failed or late read is `Unreadable`, never `NoRecord`.
-pub(crate) async fn product_membership<F>(
-    read: F,
+/// The first backoff of [`product_membership_on_retrying`]; it doubles up to [`DECLARED_RETRY_MAX`].
+pub(crate) const DECLARED_RETRY_FIRST: Duration = Duration::from_millis(250);
+/// The longest wait between two start-time reads of [`product_membership_on_retrying`].
+pub(crate) const DECLARED_RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// S6.23 L1 (XO MAJOR on #2965) over SKEW-STALE-READ: [`product_membership_on`] at a product start, except that a read
+/// that fails retryably (an error whose class is Backoff, Reselect or Refresh) or does not finish within `bound` is
+/// tried again, after a backoff from [`DECLARED_RETRY_FIRST`] doubling to [`DECLARED_RETRY_MAX`], until it answers, so a
+/// Removed entry behind a transient TiKV fault is still seen. An answer decides by [`product_membership_on`]'s rule (on
+/// unless the record names this node Removed). An error that retrying cannot change (class No or AfterChange) leaves
+/// membership off (one INFO line): every PUT then takes two-sync and the read gate stays shut, so it is never a stale
+/// read. Each retry logs one WARN with the error code. `read` makes one fresh read per attempt.
+pub(crate) async fn product_membership_on_retrying<R, F>(
+    read: R,
     node: NodeId,
     bound: Duration,
-) -> ProductMembership
+) -> bool
 where
+    R: Fn() -> F,
     F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
 {
-    let (view, why) = match tokio::time::timeout(bound, read).await {
-        Ok(Ok(Some((r, _))))
-            if r.member(node.as_bytes())
-                .is_some_and(|m| m.member_state() == MemberState::Removed) =>
-        {
-            (
-                ProductMembership::Removed,
-                "the ClusterMembership record names this node Removed",
-            )
+    let mut wait = DECLARED_RETRY_FIRST;
+    let mut attempt: u32 = 1;
+    loop {
+        let outcome = match tokio::time::timeout(bound, read()).await {
+            Ok(Err(e))
+                if matches!(
+                    e.retry(),
+                    nv_stx_errors::RetryClass::Backoff
+                        | nv_stx_errors::RetryClass::Reselect
+                        | nv_stx_errors::RetryClass::Refresh
+                ) =>
+            {
+                Err(e.code().to_string())
+            }
+            Err(_) => Err("timeout".to_owned()),
+            Ok(Err(e)) => {
+                tracing::info!(
+                    code = %e.code(),
+                    "SKEW-STALE-READ: the start-time ClusterMembership read failed with an error retrying cannot \
+                     change; membership is off and every PUT takes two-sync"
+                );
+                return false;
+            }
+            Ok(answer) => Ok(answer),
+        };
+        match outcome {
+            Ok(answer) => return product_membership_on(async { answer }, node, bound).await,
+            Err(code) => {
+                tracing::warn!(
+                    code = %code,
+                    attempt,
+                    retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    "S6.23 L1: the start-time ClusterMembership read failed; retrying (membership is decided only by \
+                     an answer)"
+                );
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2).min(DECLARED_RETRY_MAX);
+                attempt = attempt.saturating_add(1);
+            }
         }
-        Ok(Ok(Some((r, revision)))) if r.member(node.as_bytes()).is_some() => {
-            let others = r
-                .members
-                .iter()
-                .filter(|m| m.node.as_slice() != node.as_bytes() && may_hold_ack(m.member_state()))
-                .count();
-            tracing::info!(
-                revision,
-                others,
-                "S6.23 M9-1: the ClusterMembership record names this node; membership is on (writer lease, join, \
-                 commit fence; no cross-node window)"
-            );
-            return ProductMembership::Declared { others };
-        }
-        Ok(Ok(Some(_))) => (
-            ProductMembership::NotNamed,
-            "the ClusterMembership record does not name this node",
-        ),
-        Ok(Ok(None)) => (ProductMembership::NoRecord, "no ClusterMembership record"),
-        Ok(Err(_)) => (
-            ProductMembership::Unreadable,
-            "the ClusterMembership read failed",
-        ),
-        Err(_) => (
-            ProductMembership::Unreadable,
-            "the ClusterMembership read did not finish in time",
-        ),
-    };
-    tracing::info!(
-        why,
-        "S6.23 M9-1: membership is off for this process (no lease, no fence)"
-    );
-    view
+    }
 }
 
 /// The [`MembershipPort`] over CP-019's ClusterMembership calls (the bed's, and a declared product node's).
@@ -985,11 +1321,30 @@ pub(crate) struct MdMembership {
     pub(crate) rt: tokio::runtime::Handle,
     /// S6.23 M6a: the bed source's namespaces, whose window rows a release reads and settles.
     pub(crate) namespaces: Vec<nv_stx_types::NamespaceScope>,
+    /// SKEW-STALE-READ (nv-stx3's R38): a product node's writes go through CP-019's
+    /// `put_cluster_membership_product`, which appends one SEEDED or SELF_ADDED `top.membership.changed` record with
+    /// its own seed or self-add in the same transaction; a bed's through `put_cluster_membership` (no record).
+    pub(crate) product: bool,
+    /// S6.23 (b2): the S6.23 floor once read or written (insert-only, never deleted: never re-asked).
+    pub(crate) floor: std::sync::OnceLock<u64>,
 }
 
 impl MembershipPort for MdMembership {
     fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
         self.rt.block_on(self.meta.authority().cluster_membership())
+    }
+
+    fn delete_mark_floor(&self) -> Result<Option<u64>, NvStxError> {
+        if let Some(f) = self.floor.get() {
+            return Ok(Some(*f));
+        }
+        let got = self
+            .rt
+            .block_on(self.meta.authority().ensure_delete_mark_floor())?;
+        if let Some(f) = got {
+            let _ = self.floor.set(f);
+        }
+        Ok(got)
     }
 
     fn put(
@@ -998,6 +1353,29 @@ impl MembershipPort for MdMembership {
         expected: Option<u64>,
         new: &ClusterMembership,
     ) -> Result<u64, NvStxError> {
+        if self.product {
+            let ids = release_ids()?;
+            let r = self
+                .rt
+                .block_on(self.meta.authority().put_cluster_membership_product(
+                    writer,
+                    expected,
+                    new.clone(),
+                    &ids,
+                ));
+            // SEAM-18 INV-TEL-02: (R38) at the audit reserve's floor nothing is written; this node stays two-sync (it
+            // is not joined) and the start is never refused
+            if let Err(e) = &r
+                && e.code() == tel::TEL_AUDIT_RESERVE_FULL
+            {
+                tracing::warn!(
+                    code = %e.code(),
+                    "SKEW-STALE-READ: the membership seed or self-add was refused at the infrastructure audit reserve's \
+                     floor; nothing written, this node's PUTs take two-sync until it joins"
+                );
+            }
+            return r;
+        }
         self.rt
             .block_on(
                 self.meta

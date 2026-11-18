@@ -10,7 +10,7 @@
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
 //!    result, and no systemctl call. A **role unit** must be a row of the compiled, closed [`ROLE_UNITS`] set
-//!    (`nv-stx-kms.service` and `nv-stx-storage.service`; [`authorize_role`]):`Start` and `Restart` need an `instance_token` (the §3.7
+//!    (`nv-stx-kms.service`, `nv-stx-storage.service` and, since S4.22, `nv-stx-lb.service`; [`authorize_role`]):`Start` and `Restart` need an `instance_token` (the §3.7
 //!    `InstanceToken`, which the request parser already narrowed to 64 lowercase hex, not all zero), `expected_release`
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
 //!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
@@ -19,8 +19,8 @@
 //!    `active` record in the host journal, which the helper reads itself), whose artifact and generation equal both
 //!    `roles/<role>/active` and `roles/<role>/generation` (the co-owners' Q-a and ruling 2, C3, slice (b0)); an
 //!    `activating` record never authorizes a start. One exception, for a row with [`RoleUnit::adopts_link`] only
-//!    (storage): a role's generation-1 `active` record whose artifact is the link stands for that link with no
-//!    `generation` file, the state of a card whose storage link was written before storage was activated and that the
+//!    (storage and lb): a role's generation-1 `active` record whose artifact is the link stands for that link with no
+//!    `generation` file, the state of a card whose role link was written before the role was activated and that the
 //!    agent's start adopted ([`current_activation`]). Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
 //!    the closed hostable list, and the socket of a row of the compiled table
 //!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`; and
@@ -99,7 +99,7 @@ use nv_stx_config::bootstrap::{
     MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account, interim_provider_unit,
 };
 use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
-use nv_stx_config::devmode::NEVER_ENTERED;
+use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
     ActivationTarget, HelperAction, HelperRequest, HelperResult, LaunchToken, Outcome, UnitOp,
@@ -174,7 +174,7 @@ pub(crate) struct RoleUnit {
     /// Whether a start or restart is bound to the role's journalled activation ([`Activation`]); compiled here only.
     pub(crate) activation: Activation,
     /// Whether the role's generation-1 `active` `RoleActivation` record may stand for a `roles/<role>/active` link that
-    /// has no `generation` file ([`current_activation`]): storage only. A storage card's link was written before
+    /// has no `generation` file ([`current_activation`]): storage and lb (S4.22), never kms. A storage card's link was written before
     /// storage was an activated role (by hand, `tools/bench/s118-b2/b2-root.sh`), and the agent's first start after the
     /// upgrade journals that link's `active` record instead of asking an operator to admit it again (the XO's q134,
     /// change 1); the agent cannot write the `generation` file, and the hand-laid release has no staged manifest for
@@ -221,6 +221,22 @@ pub(crate) const ROLE_UNITS: &[RoleUnit] = &[
         activation: Activation::Required,
         adopts_link: true,
     },
+    // The lb role (packaging/lb/systemd/nv-stx-lb.service: `User=nvstx-lb`, `ExecStart=` below
+    // `roles/lb/active/bin/nv-stx-lb`; a data-service release, SEAM-19 §3.2 "Ingress" row). `Required` since lb joined
+    // `nv_stx_config::role_activation::ACTIVATED_ROLES` (S4.22, the XO's option (b)); it adopts a link written before
+    // it was activated, as storage does (the agent's adopt-on-start, `mgmt::lb_launch`).
+    RoleUnit {
+        unit: "nv-stx-lb.service",
+        role: "lb",
+        entrypoint: "nv-stx-lb",
+        env_file: "nv-stx-lb.service.env",
+        service_role: ServiceRole::Lb,
+        kind: ArtifactKind::DataService,
+        class: ExecutionClass::DataService,
+        account: "nvstx-lb",
+        activation: Activation::Required,
+        adopts_link: true,
+    },
 ];
 
 /// The row of `unit`, if it is a role unit of [`ROLE_UNITS`].
@@ -238,7 +254,7 @@ pub(crate) fn role_row(role: ServiceRole) -> Option<&'static RoleUnit> {
 pub(crate) const LAUNCH_DIR: &str = "/run/nv-stx/helper/launch";
 
 /// systemd's runtime unit directory, relative to `/` (tmpfs; only root can write it).
-const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
+pub(crate) const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
 
 /// The role unit's runtime drop-in naming its launch environment file.
 pub(crate) const TOKEN_DROPIN: &str = "60-nv-stx-instance-token.conf";
@@ -311,6 +327,13 @@ pub(crate) trait JournalSource {
     /// The `RoleActivation` records, folded per role and keyed by the role's code; a record that does not decode or a
     /// generation that goes back refuses them all (fail closed).
     fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal>;
+    /// The persisted development mode and epoch (`dev_dump`, S2.11 slice 2). A source that cannot say refuses: the
+    /// default fails closed, so no source reads as `Development` by omission.
+    fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        Err(Refusal::refused(
+            "this journal source does not read the development mode",
+        ))
+    }
 }
 
 /// The real systemctl.
@@ -366,6 +389,10 @@ impl JournalSource for JournalReader<'_> {
     fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
         self.journal()?.role_activations()
     }
+
+    fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        self.journal()?.mode()
+    }
 }
 
 /// The agent's host-journal directory below its state root: `Store::open_agent`'s `<state_root>/journal`, where the
@@ -405,7 +432,13 @@ impl HostJournal {
     /// The persisted development epoch: per SEAM-19 §3.21, the floor reading of `0x8050` (no record is
     /// [`NEVER_ENTERED`], else the last one); an unreadable record is never read as Production or epoch 1.
     pub(crate) fn epoch(&self) -> Result<DevelopmentEpoch, Refusal> {
-        let mut epoch = NEVER_ENTERED.1;
+        self.mode().map(|(_, epoch)| epoch)
+    }
+
+    /// The persisted development mode and epoch: the floor reading of `0x8050` as [`Self::epoch`] reads it (no record
+    /// is [`NEVER_ENTERED`], `Production`; else the last one); an unreadable record is refused, never `Development`.
+    pub(crate) fn mode(&self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        let (mut mode, mut epoch) = NEVER_ENTERED;
         for f in self
             .frames
             .iter()
@@ -417,9 +450,10 @@ impl HostJournal {
                     self.dir_shown, f.seq
                 ))
             })?;
+            mode = r.mode;
             epoch = r.development_epoch;
         }
-        Ok(epoch)
+        Ok((mode, epoch))
     }
 
     /// The `0x8041 CoreUpgrade` record committed at `seq`, if that frame is one: the record a core-update request's
@@ -726,7 +760,7 @@ pub(crate) fn passwd_entries(
 }
 
 /// `/etc/passwd` and `/etc/group`, parsed (root-owned, not group- or other-writable).
-fn account_files(
+pub(crate) fn account_files(
     root: &OwnedFd,
     root_uid: u32,
 ) -> Result<(Vec<accounts::PasswdEntry>, Vec<accounts::GroupEntry>), Refusal> {
@@ -1285,7 +1319,7 @@ fn persisted_epoch(req: &HelperRequest, journal: &mut dyn JournalSource) -> Resu
 /// `activating` or `failed` record, a superseded `active` record and a link or generation the record does not match
 /// (a partial switch included) are refused: a start never passes on `activating`.
 ///
-/// **The adopted link** (a row with [`RoleUnit::adopts_link`], storage only; the XO's q134, change 1): with no
+/// **The adopted link** (a row with [`RoleUnit::adopts_link`], storage and lb; the XO's q134, change 1): with no
 /// `roles/<role>/generation` file, the role's `active` record of generation 1 whose artifact is the release the link
 /// names (checked above) passes, as the record the agent's start journalled for a link written before the role was
 /// activated. No activation ran through this helper for that record, so the role-eligibility signal
@@ -1343,14 +1377,14 @@ fn current_activation(
 }
 
 /// The row of `role` if an activation verb may name it: an activated role (the co-owners' Q2 lift and the XO's q134:
-/// kms and storage; the parser already refused every other role, checked again here) whose compiled row is
+/// kms and storage; S4.22: lb; the parser already refused every other role, checked again here) whose compiled row is
 /// [`Activation::Required`]. Reads no journal, so any other role is refused before any journal read or write.
 fn activatable_role(role: ServiceRole) -> Result<&'static RoleUnit, Refusal> {
     role_row(role)
         .filter(|r| r.activation == Activation::Required && role_activation::activated(role))
         .ok_or_else(|| {
             Refusal::refused(format!(
-                "role {role:?} is reserved: only kms and storage are activated"
+                "role {role:?} is reserved: only kms, storage and lb are activated"
             ))
         })
 }
@@ -1591,7 +1625,7 @@ fn launch_dir(h: &Host) -> Result<OwnedFd, Refusal> {
 /// `<unit>.d/` in systemd's runtime unit directory, created when missing: every component of
 /// [`RUNTIME_UNIT_DIR_REL`] must exist (systemd made it) and, like `<unit>.d/`, be root-owned and not group- or
 /// other-writable; a symlink is refused, never followed.
-fn runtime_dropin_dir(h: &Host, unit: &str) -> Result<OwnedFd, Refusal> {
+pub(crate) fn runtime_dropin_dir(h: &Host, unit: &str) -> Result<OwnedFd, Refusal> {
     let mut dir: Option<OwnedFd> = None;
     for (path, name) in fsview::prefixes(RUNTIME_UNIT_DIR_REL).zip(RUNTIME_UNIT_DIR_REL.split('/'))
     {
@@ -1663,7 +1697,7 @@ fn place_token(h: &Host, unit: &RoleUnit, token: &LaunchToken) -> Result<(), Ref
 
 /// Unlinks `name` and its temporary name beneath `rel` (a missing directory or file is nothing to remove), then
 /// `fsync`s the directory.
-fn unlink_beneath(h: &Host, rel: &str, name: &str) -> Result<(), Refusal> {
+pub(crate) fn unlink_beneath(h: &Host, rel: &str, name: &str) -> Result<(), Refusal> {
     let dir = match fsview::open_dir(&h.root, rel) {
         Ok(d) => d,
         Err(Errno::NOENT) => return Ok(()),
@@ -1894,6 +1928,14 @@ fn act(
             }),
         HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
             .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
+        // S2.11 slice 2: its own fixed systemctl calls (show MainPID, start the writer), never a compiled row's
+        HelperAction::DevDump { .. } => crate::dev_dump::serve(
+            h,
+            agent.gid,
+            req,
+            journal,
+            &mut crate::dev_dump::SystemDumpPorts,
+        ),
     }
 }
 

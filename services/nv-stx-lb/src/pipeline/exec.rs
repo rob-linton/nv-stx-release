@@ -756,7 +756,7 @@ pub(crate) struct ExecClient {
     /// S6.29-AIS-L1 option C: the routes of the PutObjects [`ExecPool::pick_put`] placed on this session, by request ID,
     /// at most [`PLACED_MAX`].
     placed: std::sync::Mutex<VecDeque<([u8; 16], RouteTry)>>,
-    /// S6.23 M5a: the membership this session's node is routed by (`None`: no filter, every product start).
+    /// S6.23 M5a: the membership this session's node is routed by (`None`: no filter, none wired).
     membership: Option<std::sync::Arc<MembershipView>>,
 }
 
@@ -785,8 +785,8 @@ pub(crate) struct ExecPool<T = ExecClient> {
     /// S6.29-AIS-L1 option C: the (namespace, node) pairs a PUT probe reservation was granted on (their PUTs are not
     /// probed), shared and dropped like `ineligible`.
     eligible: std::sync::Arc<EligibleCache>,
-    /// S6.23 M5a: the membership the places are routed by, and each member's storage node; `None` (every product
-    /// start, and before the bed wires it): every place is routed as before.
+    /// S6.23 M5a: the membership the places are routed by, and each member's storage node; `None` (before the start
+    /// wires it): every place is routed as before.
     membership: Option<PoolMembership<T>>,
 }
 
@@ -1583,7 +1583,7 @@ impl ExecClient {
     }
 
     /// S6.23 M5a: the client whose new operations its node's membership route must allow
-    /// ([`ExecClient::envelope_at`]); `None`: no filter (every product start).
+    /// ([`ExecClient::envelope_at`]); `None`: no filter (none wired).
     pub(crate) fn with_membership(
         mut self,
         view: Option<std::sync::Arc<MembershipView>>,
@@ -4437,6 +4437,7 @@ mod membership_pool_tests {
                 state: *state as i32,
                 instance_generation: *generation,
                 protocol: 1,
+                windowless_acks: false,
                 fenced_at_generation: if *state == MemberState::Fenced {
                     *generation
                 } else {
@@ -4581,6 +4582,66 @@ mod membership_pool_tests {
         assert!(!p.any_writable());
         assert!(p.pick_create().is_none());
         assert!([10, 11, 20, 21].contains(&*p.pick()));
+    }
+
+    /// S6.23 L1, the XO's ruling Q1: a product lb's pool. DENY: a Fenced node gets no request (no pick, no PUT, a GET
+    /// naming it as holder finds none: the caller's 503), while a GET held on the live node is picked there; a Draining
+    /// node takes no new PutObject or CreateMultipartUpload. ALLOW: a Declared-seeded node and a node the record does
+    /// not name take PUTs and GETs, as before the product lb read the record.
+    #[test]
+    fn s623_l1_a_product_pool_skips_only_fenced_nodes_and_drains_draining_ones() {
+        let view = Arc::new(MembershipView::product());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[(1, MemberState::Active, 4), (2, MemberState::Fenced, 4)],
+        );
+        for _ in 0..8 {
+            assert!([10, 11].contains(&*p.pick()), "never the fenced node");
+        }
+        assert!(
+            p.pick_where(|m| *m >= 20).is_none(),
+            "a GET held on the fenced node finds no session"
+        );
+        assert!(
+            [10, 11].contains(&*p.pick_where(|m| *m < 20).unwrap()),
+            "a GET held on the live node is picked there"
+        );
+        assert_eq!(puts(&p), BTreeSet::from([10, 11]), "PUTs on the live node");
+        // node 1 drains; node 2's next instance (generation 5) is Active
+        apply(
+            &view,
+            &[(1, MemberState::Draining, 4), (2, MemberState::Active, 5)],
+        );
+        assert_eq!(
+            puts(&p),
+            BTreeSet::from([20, 21]),
+            "no new PUT on the Draining node"
+        );
+        assert!(
+            p.pick_create().is_none(),
+            "no new upload on the Draining node"
+        );
+        assert!(
+            [10, 11].contains(&*p.pick_where(|m| *m < 20).unwrap()),
+            "a GET still reaches the Draining node"
+        );
+        // ALLOW (a fresh view: a node once Fenced stays barred until its entry shows a higher generation, C3): node 1
+        // Declared-seeded, node 2 not in the record: every target, PUT and GET, as before
+        let view = Arc::new(MembershipView::product());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[
+                (1, MemberState::DeclaredSeeded, 0),
+                (3, MemberState::Active, 1),
+            ],
+        );
+        assert!(p.any_writable());
+        assert_eq!(puts(&p), BTreeSet::from([10, 11, 20, 21]));
+        assert!([10, 11].contains(&*p.pick_create().unwrap()));
+        assert!([20, 21].contains(&*p.pick_where(|m| *m >= 20).unwrap()));
+        assert!([10, 11].contains(&*p.pick_where(|m| *m < 20).unwrap()));
     }
 
     /// The code of a pick's refusal (`None`: it picked a place).

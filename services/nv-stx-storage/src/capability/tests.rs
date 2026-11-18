@@ -21,7 +21,7 @@ use nv_stx_cp_015_nvidia_transport::discovery::{DEFAULT_DEVICES, NodeMode, Signa
 use nv_stx_net::proc_ids::{ProcIdsError, ProcessIds};
 use nv_stx_types::ArtifactDigest;
 
-use super::{Held, at_activation, document_trusted, source};
+use super::{Held, agent_account_uid, at_activation, document_trusted, source};
 
 const SHIM: &[u8] = b"shim bytes (a test payload, never loaded)\n";
 const SELECTED: ArtifactDigest = ArtifactDigest([0x5e; 32]);
@@ -104,12 +104,18 @@ impl Bed {
         })
     }
 
+    /// The agent's uid as storage resolves it: the account that wrote the document (the test process).
+    fn agent(&self) -> Option<u32> {
+        std::fs::metadata(self.doc_path()).ok().map(|m| m.uid())
+    }
+
     fn source(&self, mode: NodeMode) -> Result<SignatureState, &'static str> {
         source(
             SELECTED,
             GENERATION,
             Some(&self.doc_path()),
             self.ids(),
+            self.agent(),
             mode,
             &self.root(),
         )
@@ -132,6 +138,7 @@ fn s413_a_trusted_document_for_this_launch_admits_a_signed_shim() {
         GENERATION,
         Some(&b.doc_path()),
         b.ids(),
+        b.agent(),
         NodeMode::Production,
         &b.root(),
     )
@@ -183,17 +190,17 @@ fn s413_an_untrusted_document_admits_nothing() {
         assert!(b.source(NodeMode::Production).is_ok(), "{mode:o}");
     }
     let ids = |euid, overflow| ProcessIds { euid, overflow };
-    assert_eq!(document_trusted(0o440, 7, ids(8, 65534)), Ok(()));
+    assert_eq!(document_trusted(0o440, 7, ids(8, 65534), Some(7)), Ok(()));
     assert_eq!(
-        document_trusted(0o440, 7, ids(7, 65534)),
+        document_trusted(0o440, 7, ids(7, 65534), Some(7)),
         Err("document_owned_by_storage")
     );
     assert_eq!(
-        document_trusted(0o440, 65534, ids(8, 65534)),
+        document_trusted(0o440, 65534, ids(8, 65534), Some(7)),
         Err("document_owner_unmapped")
     );
     assert_eq!(
-        document_trusted(0o440, 7, ids(65534, 65534)),
+        document_trusted(0o440, 7, ids(65534, 65534), Some(7)),
         Err("document_owner_unprovable_unmapped_process")
     );
     // through the file: the process owns the document it is about to trust
@@ -205,6 +212,7 @@ fn s413_an_untrusted_document_admits_nothing() {
             GENERATION,
             Some(&b.doc_path()),
             Ok(ids(owner, owner.wrapping_add(1))),
+            Some(owner),
             NodeMode::Production,
             &b.root(),
         )
@@ -217,6 +225,7 @@ fn s413_an_untrusted_document_admits_nothing() {
             GENERATION,
             Some(&b.doc_path()),
             Err(ProcIdsError::StatusUnreadable),
+            Some(owner),
             NodeMode::Production,
             &b.root(),
         )
@@ -236,6 +245,7 @@ fn s413_a_missing_mismatched_or_malformed_document_admits_nothing() {
             generation,
             doc,
             b.ids(),
+            b.agent(),
             NodeMode::Production,
             &b.root(),
         )
@@ -311,4 +321,67 @@ fn s413_a_selector_without_a_document_is_unavailable_not_absent() {
     cfg.shim_release = None;
     let held = at_activation(node, nv_stx_config::devmode::NodeMode::Production, &cfg);
     assert!(matches!(*held, Held::Absent { .. }), "{held:?}");
+}
+
+/// DENY (R-S413-2b condition 6, exact owner; nv-stx6's follow-up): a 0440 document owned by a third account (neither
+/// root nor the nvstx-agent account: a provider, a plugin worker, another role) is refused, also when no split agent
+/// account exists, and through the file a third owner admits nothing. ALLOW: the agent's uid and root are trusted.
+#[test]
+fn s413_only_the_agent_or_root_may_own_the_document() {
+    let ids = |euid, overflow| ProcessIds { euid, overflow };
+    let storage = ids(8, 65534);
+    // ALLOW: the agent account's uid, and root
+    assert_eq!(document_trusted(0o440, 7, storage, Some(7)), Ok(()));
+    assert_eq!(document_trusted(0o440, 0, storage, Some(7)), Ok(()));
+    assert_eq!(document_trusted(0o440, 0, storage, None), Ok(()));
+    // DENY: a third uid, with and without a split agent account
+    assert_eq!(
+        document_trusted(0o440, 9, storage, Some(7)),
+        Err("document_owner_not_agent_or_root")
+    );
+    assert_eq!(
+        document_trusted(0o440, 7, storage, None),
+        Err("document_owner_not_agent_or_root")
+    );
+    // through the file: the document's owner is not the resolved agent uid, so nothing is admitted
+    let b = Bed::new("third-owner");
+    b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
+    let owner = std::fs::metadata(b.doc_path()).unwrap().uid();
+    let third = source(
+        SELECTED,
+        GENERATION,
+        Some(&b.doc_path()),
+        b.ids(),
+        Some(owner.wrapping_add(3)),
+        NodeMode::Production,
+        &b.root(),
+    );
+    if owner == 0 {
+        // root owns every file a root test writes, and root is always trusted
+        assert!(third.is_ok());
+    } else {
+        assert_eq!(third.err(), Some("document_owner_not_agent_or_root"));
+    }
+    // ALLOW through the file: the same document with the writer as the agent
+    assert_eq!(b.source(NodeMode::Production), Ok(SignatureState::Signed));
+}
+
+/// The agent uid storage resolves: the nvstx-agent account's, never this process's own, never root, never a guess on a
+/// malformed or ambiguous /etc/passwd (each is None: root only).
+#[test]
+fn s413_the_agent_uid_is_the_nvstx_agent_account_or_none() {
+    let pw = "root:x:0:0::/root:/bin/sh\nnvstx-agent:x:991:991::/nonexistent:/usr/sbin/nologin\n\
+              nvstx-storage:x:992:992::/nonexistent:/usr/sbin/nologin\n";
+    assert_eq!(agent_account_uid(pw, 992), Some(991));
+    assert_eq!(agent_account_uid(pw, 991), None);
+    assert_eq!(agent_account_uid("root:x:0:0::/root:/bin/sh\n", 992), None);
+    assert_eq!(
+        agent_account_uid(
+            "nvstx-agent:x:991:991::/:/x\nnvstx-agent:x:993:993::/:/x\n",
+            992
+        ),
+        None
+    );
+    assert_eq!(agent_account_uid("nvstx-agent:x:0:0::/:/x\n", 992), None);
+    assert_eq!(agent_account_uid("not a passwd line\n", 992), None);
 }

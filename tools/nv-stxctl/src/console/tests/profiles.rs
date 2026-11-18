@@ -80,16 +80,64 @@ fn profile_deploy_posts_the_pinned_set_and_show_reads_it() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
-/// DENY, before any connection (exit 2): no device, a malformed device, no install, an install that is not
-/// `<digest>=<instance>`, a malformed digest or instance, a malformed key, `show` of a non-`dj_` ID or with
-/// `deploy`'s flags, and `--device`/`--install` given to another verb.
+/// S2.6 (XO MAJOR M2, 17 Nov). ALLOW: `--install <digest>` without `=<instance>` is a plugin member: the posted
+/// member carries no `target_instance` at all, beside a provider member that names its instance, in the order given;
+/// the replay line repeats each as given. The console's profile test
+/// `a_profile_installs_a_plugin_member_by_the_plugin_form` (services/nv-stx-console `api/jobs/tests/profile.rs`) drives
+/// such a member to `active`.
+#[test]
+fn profile_deploy_posts_a_plugin_member_without_an_instance() {
+    let f = Fixture::new("profiles-plugin");
+    let key = "ik_test_profile_00000002";
+    let got = serve_script(&f.l, &f.cfg, vec![(201, RUNNING)]);
+    let (code, _, err) = f.call(
+        &f.pin,
+        &[
+            "console",
+            "profile",
+            "deploy",
+            "--device",
+            ND,
+            "--install",
+            B,
+            "--install",
+            &format!("{A}=cp-023"),
+            "--idempotency-key",
+            key,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(&format!(
+            "--install {B} --install {A}=cp-023 --idempotency-key {key}"
+        )),
+        "{err}"
+    );
+    let (_, body) = sent(&got.recv().unwrap());
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "targets": {"devices": [ND]},
+            "installs": [
+                {"artifact": B},
+                {"artifact": A, "target_instance": "cp-023"},
+            ],
+        })
+    );
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// DENY, before any connection (exit 2): no device, a malformed device, no install, an empty instance after `=`, a
+/// malformed digest or instance, a malformed key, `show` of a non-`dj_` ID or with `deploy`'s flags, and
+/// `--device`/`--install` given to another verb.
 #[test]
 fn profile_arguments_are_checked_before_any_connection() {
     let f = Fixture::new("profiles-deny");
     let good = format!("{A}=cp-023");
     let bad_digest = "sha256:XYZ=cp-023".to_owned();
     let bad_instance = format!("{A}=Not-An-Instance");
-    let no_eq = A.to_owned();
+    let no_eq = format!("{A}=");
     for argv in [
         vec!["console", "profile", "deploy", "--install", &good],
         vec![

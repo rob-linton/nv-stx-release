@@ -187,7 +187,7 @@ impl ReplayPort for Proc<'_> {
     }
 
     fn reconcile(&self) -> Reconcile {
-        self.rc
+        self.rc.clone()
     }
 
     fn held(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
@@ -743,6 +743,9 @@ fn first_pass() -> Reconcile {
         withdraw: true,
         pending_final: true,
         absent_after_ns: GATE_OPEN_LONG_AGO,
+        // S6.23 (b2): no member added under the floor; this node's renewal interval (5 ms) as the mark window
+        late: std::sync::Arc::from(Vec::new()),
+        mark_window_ns: 5_000_000,
     }
 }
 
@@ -1187,7 +1190,7 @@ fn s623_ra_f_a_delete_after_the_ack_wins_and_an_older_one_orders_the_write_after
     stamped_delete(&mem, &reader.ctx, b"k1", 1 << 18);
     stamped_delete(&mem, &reader.ctx, b"k2", 1 << 18);
     mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
-    let first = released(&mem, release);
+    let first = released(&mem, release.clone());
     let r = replay(&first, &live(), carriers(), 10);
     assert_eq!(
         (
@@ -1208,7 +1211,7 @@ fn s623_ra_f_a_delete_after_the_ack_wins_and_an_older_one_orders_the_write_after
         }
     );
     // a crash before the FINAL: the next first pass finds k1 withdrawn and counts it superseded again, never dropped
-    let again = released(&mem, release);
+    let again = released(&mem, release.clone());
     let r = replay(&again, &live(), carriers(), 15);
     assert_eq!(
         final_of(&again, &r),
@@ -1611,6 +1614,7 @@ fn x_deletes(
                     withdraw_chunks: &[],
                     versioning: None,
                     marker_generation: None,
+                    metered: false,
                 },
             )
             .expect("the key DELETE commits");
@@ -1849,6 +1853,7 @@ fn gate_over(
         state: MemberState::Active as i32,
         instance_generation: generation,
         protocol: 1,
+        windowless_acks: false,
         fenced_at_generation: 0,
     };
     let record = ClusterMembership {
@@ -1950,6 +1955,7 @@ fn x_deletes_k1_and_k2(
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            metered: false,
         },
         stamp,
     )
@@ -2056,7 +2062,10 @@ fn s623_m1_m2_a_mixed_cluster_writes_no_stamp_and_an_all_capable_one_stamps() {
                     membership_revision: 4,
                 }
             } else {
-                OrderStamp::None
+                // S6.23 (b2): a closed gate's decision carries the mark window (the 5 s renewal interval)
+                OrderStamp::Closed {
+                    mark_window_ms: 5_000,
+                }
             }
         );
         let wrote = x_deletes_k1_and_k2(
@@ -2082,11 +2091,14 @@ fn s623_m1_m2_a_mixed_cluster_writes_no_stamp_and_an_all_capable_one_stamps() {
                     .code(),
                 nv_stx_errors::md::MD_UNKNOWN_REQUIRED_CAPABILITY
             );
+            assert_eq!(mark_of(&mem, &reader.ctx), None, "stamped: no mark");
         } else {
             assert!(!wrote, "DENY: no stamp in a mixed cluster");
             assert_eq!(k1.cleared_at_tso, 0, "DENY: no stamp in a mixed cluster");
             assert!(Record::required_caps(&k1).is_empty());
             assert_eq!(head_of(&mem, &reader.ctx, b"k2"), None, "nothing written");
+            // S6.23 (b2): the unstamped DELETEs marked the bucket instead (no record an older binary reads)
+            assert_eq!(mark_of(&mem, &reader.ctx), Some(ts));
             // the older binary's LIST of the bucket: every head decodes
             let heads = mem.rows_of::<ObjectHead>();
             assert!(!heads.is_empty());
@@ -2329,8 +2341,17 @@ fn x_returns_under(
         absent_after_ns,
         ..first_pass()
     };
+    x_returns_with(mem, rc, carriers)
+}
+
+/// [`x_returns_under`] with the whole first-pass [`Reconcile`] given (S6.23 (b2): its late members and mark window).
+fn x_returns_with(
+    mem: &Mem,
+    rc: Reconcile,
+    carriers: &dyn Fn() -> Vec<(ObjectMetaV1, DurabilityReceipt)>,
+) -> (Replayed, FinalCounts, Replayed) {
     mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
-    let first = released(mem, rc);
+    let first = released(mem, rc.clone());
     let r1 = replay(&first, &live(), carriers(), 10);
     let counts = final_of(&first, &r1);
     mem.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2549,4 +2570,337 @@ fn s623_field6_a_restart_of_another_member_while_x_is_away_keeps_its_new_key_pub
             );
         }
     }
+}
+
+/// S6.23 (b2): a TSO at `ms` physical milliseconds (order time `ms` × 10⁶ ns).
+const fn tso_ms(ms: u64) -> u64 {
+    ms << 18
+}
+
+/// S6.23 (b2): the bucket's UnstampedDeleteMark as the store holds it (its TSO).
+fn mark_of(mem: &Mem, ctx: &RequestContext) -> Option<u64> {
+    use nv_stx_metadata::authority::UnstampedDeleteMarkKey;
+    use nv_stx_metadata::records::delete_mark::UnstampedDeleteMark;
+    let sc = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    mem.get::<UnstampedDeleteMark>(
+        &sc,
+        &UnstampedDeleteMarkKey {
+            bucket: tid(BUCKET),
+        },
+    )
+    .map(|m| m.unstamped_delete_at_tso)
+}
+
+/// S6.23 (b2): the blind DELETE of `key` (no current version) at TSO `ts` under `stamp`, through `serve`'s one
+/// retry-or-refuse function and object-io's `stamp_cleared`. Answers whether a stamp was written.
+fn blind_delete(
+    mem: &Mem,
+    ctx: &RequestContext,
+    key: &[u8],
+    stamp: nv_stx_object_io::pipeline::delete::OrderStamp,
+    ts: u64,
+) -> Result<bool, NvStxError> {
+    use nv_stx_object_io::pipeline::delete::{ClearRequest, stamp_cleared};
+    mem.start_ts.store(ts, std::sync::atomic::Ordering::SeqCst);
+    let key = ObjectKey::from_wire_bytes(key).unwrap();
+    let wrote = crate::exec::cleared_at_gate::clear_ordered(
+        || Ok(stamp),
+        || Ok(stamp),
+        |stamp| {
+            block_on(stamp_cleared(
+                mem,
+                &ClearRequest {
+                    ctx,
+                    bucket: tid(BUCKET),
+                    key: &key,
+                    commit_id: tid(0x78),
+                    marker_generation: tid(0x79),
+                    stamp,
+                },
+            ))
+        },
+    );
+    mem.start_ts.store(0, std::sync::atomic::Ordering::SeqCst);
+    wrote
+}
+
+/// S6.23 (b2): the DELETE decision of a member over the gate it reads, its renewal interval 5 ms (the one stamp-or-not
+/// function, `StampGate::order_stamp`): a closed gate answers `Closed` with the 5 ms mark window.
+fn b2_stamp_over(
+    gate: nv_stx_metadata::records::node_md_capabilities::CapabilityGate,
+) -> nv_stx_object_io::pipeline::delete::OrderStamp {
+    use crate::exec::cleared_at_gate::{GateKey, StampGate};
+    StampGate::default()
+        .order_stamp(
+            GateKey {
+                lease_generation: 1,
+                membership_revision: gate.membership_revision,
+            },
+            Instant::now(),
+            Duration::from_millis(5),
+            || Ok(gate),
+        )
+        .unwrap()
+}
+
+/// S6.23 (b2): the ClusterMembership record a gate reads.
+type B2Record = nv_stx_metadata::records::cluster_membership::ClusterMembership;
+/// S6.23 (b2): one member's MemberLease and NodeMdCapabilities rows, as a gate reads them.
+type B2Rows = (
+    Option<nv_stx_metadata::records::member_lease::MemberLease>,
+    Option<nv_stx_metadata::records::node_md_capabilities::NodeMdCapabilities>,
+);
+
+/// S6.23 (b2), nv-stx5's world: X (the released node) and Y members capable since 1 ms; the S6.23 floor written at
+/// 2 ms; Z added under the floor at 8 ms (`z_added`, its row's `added_tso`; 0: added with no `added_tso`, as before
+/// (b2)), advertised at generation 0 (no lease) until `z_capable_at` (`None`: not yet), when its first acquire writes
+/// generation 1 (keeping `added_tso`). Answers the record and each member's rows, as CP-019's one snapshot reads them.
+fn b2_world(z_added: u64, z_capable_at: Option<u64>) -> (B2Record, Vec<B2Rows>) {
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    use nv_stx_metadata::records::node_md_capabilities::{advertised_row, row_for};
+    const Z: [u8; 16] = [0x7C; 16];
+    let caps = nv_stx_cp_019_tikv_metadata::authority::KNOWN_CAPS;
+    let member = |n: [u8; 16]| Member {
+        node: n.to_vec(),
+        state: MemberState::Active as i32,
+        instance_generation: 1,
+        protocol: 1,
+        fenced_at_generation: 0,
+        windowless_acks: false,
+    };
+    let record = ClusterMembership {
+        cluster_epoch: 2,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: vec![member(X), member(Y), member(Z)],
+    };
+    let at_1ms = |n: [u8; 16]| {
+        let l = lease_of(n, 1);
+        let r = row_for(&l, caps, tso_ms(1), None, None).unwrap();
+        (Some(l), Some(r))
+    };
+    let mut advertised = advertised_row(&Z, &[0x11; 16], caps, tso_ms(8), None).unwrap();
+    advertised.added_tso = z_added;
+    let z = match z_capable_at {
+        None => (None, Some(advertised)),
+        Some(ms) => {
+            let l = lease_of(Z, 1);
+            let r = row_for(&l, caps, tso_ms(ms), None, Some(&advertised)).unwrap();
+            assert_eq!(r.added_tso, z_added, "the acquire keeps added_tso");
+            (Some(l), Some(r))
+        }
+    };
+    (record, vec![at_1ms(X), at_1ms(Y), z])
+}
+
+/// S6.23 (b2): X's first-pass [`Reconcile`] over `b2_world`, the floor at `floor` (CP-019 `md_absent_bound`'s pure
+/// half, X's own `capable_since` left out), its renewal interval 5 ms, released at 9 ms.
+fn b2_reconcile(z_added: u64, z_capable_at: Option<u64>, floor: Option<u64>) -> Reconcile {
+    use nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP;
+    use nv_stx_metadata::records::node_md_capabilities::absent_bound_of;
+    let (record, rows) = b2_world(z_added, z_capable_at);
+    let bound = absent_bound_of(Some((&record, 3)), &rows, CLEARED_AT_CAP, Some(&X), floor);
+    let (absent_after_ns, late) = crate::exec::bench_replay::bound_of(&bound, 5);
+    Reconcile {
+        release_ns: 9_000_000,
+        absent_after_ns,
+        late,
+        mark_window_ns: 5_000_000,
+        ..first_pass()
+    }
+}
+
+/// S6.23 (b2), the XO's test (i), nv-stx5's exact sequence: X acks a PUT of brand-new key k (order 7 ms) and crashes
+/// (released); Z, a (b2) core, is added under the S6.23 floor (2 ms) at 8 ms, advertised but not yet holding a lease,
+/// so the md.cleared_at gate is closed; Y's DELETE of k (no current version: the blind DELETE) at 9 ms writes no order
+/// stamp but marks the bucket; Z becomes capable at 10 ms; X returns. Z, added after the answer, is left out of X's
+/// bound (Y's 1 ms + 5 ms = 6 ms < 7 ms: the absent head alone would let k publish), but the bucket's mark (9 ms + the
+/// 5 ms window > 7 ms) holds it: k stays deleted through both passes, its record kept (never withdrawn, never
+/// dropped), counted held_unresolved. CONTROL: the same world with no mark publishes k (`s623_b2_med2_...`).
+#[test]
+fn s623_b2_nv_stx5_sequence_an_unstamped_delete_under_a_late_join_keeps_k_deleted() {
+    use nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP;
+    use nv_stx_metadata::records::node_md_capabilities::capability_gate_of;
+    let carriers = || vec![meta(BUCKET, b"k", 1, 7_000_000)];
+    let reader = job_of(meta(BUCKET, b"k", 1, 100));
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    // Z added at 8 ms, no lease yet: the gate Y's DELETE reads is closed
+    let (record, rows) = b2_world(tso_ms(8), None);
+    let gate = capability_gate_of(Some((&record, 3)), &rows, CLEARED_AT_CAP, None);
+    assert!(
+        !gate.all_capable,
+        "Z advertised with no lease is not counted"
+    );
+    let stamp = b2_stamp_over(gate);
+    assert_eq!(
+        stamp,
+        nv_stx_object_io::pipeline::delete::OrderStamp::Closed { mark_window_ms: 5 }
+    );
+    // Y's DELETE of k at 9 ms: no stamp, the 204 answered, the bucket marked in the same transaction
+    assert!(!blind_delete(&mem, &reader.ctx, b"k", stamp, tso_ms(9)).unwrap());
+    assert_eq!(head_of(&mem, &reader.ctx, b"k"), None, "no stamped head");
+    assert_eq!(mark_of(&mem, &reader.ctx), Some(tso_ms(9)));
+    // Z capable at 10 ms; X returns: Z is left out of k's bound (added after the answer)
+    let rc = b2_reconcile(tso_ms(8), Some(10), Some(tso_ms(2)));
+    assert_eq!(rc.absent_after_at(7_000_000), 6_000_000, "Z left out for k");
+    assert_eq!(
+        rc.absent_after_at(8_000_000),
+        15_000_000,
+        "Z counts from its add on"
+    );
+    let (r1, counts, r2) = x_returns_with(&mem, rc, &carriers);
+    assert_eq!((r1.held, r1.held_unresolved), (0, 1));
+    assert_eq!(
+        counts,
+        FinalCounts {
+            held_unresolved: 1,
+            ..FinalCounts::default()
+        }
+    );
+    assert_eq!((r2.published, r2.held_unresolved), (0, 1));
+    assert_eq!(object_of(&mem, &reader, b"k"), None, "k stays deleted");
+    assert_eq!(
+        ReplayPort::marker(&released(&mem, later_start()), &reader).unwrap(),
+        MarkerState::Absent,
+        "k kept, never withdrawn"
+    );
+}
+
+/// S6.23 (b2), the XO's test (ii), MED-2 with NO DELETE: X acks k (7 ms) and crashes; Z is added under the floor at
+/// 8 ms and becomes capable at 10 ms; nobody deletes k. X returns: Z, added after the answer, is left out of k's bound
+/// and no mark exists, so k publishes in the second pass and reads back (200) with its acked bytes. DENY (the MED-2
+/// hole the floor closes): the same Z counted as an (a) member (no floor, or no `added_tso`) bounds k at 10 + 5 ms, so
+/// k is held and never reads back.
+#[test]
+fn s623_b2_med2_a_late_join_with_no_delete_lets_k_read_back() {
+    let carriers = || vec![meta(BUCKET, b"k", 1, 7_000_000)];
+    let reader = job_of(meta(BUCKET, b"k", 1, 100));
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    let (r1, counts, r2) = x_returns_with(
+        &mem,
+        b2_reconcile(tso_ms(8), Some(10), Some(tso_ms(2))),
+        &carriers,
+    );
+    assert_eq!((r1.held, r1.held_unresolved), (1, 0));
+    assert_eq!(counts.late_published, 1);
+    assert_eq!((r2.published, r2.held_unresolved), (1, 0));
+    assert_eq!(object_of(&mem, &reader, b"k"), acked(1), "k reads back");
+    assert_eq!(mark_of(&mem, &reader.ctx), None);
+    // DENY: no floor (Z counted as before (b2)), or Z with no added_tso: k held, never published
+    for rc in [
+        b2_reconcile(tso_ms(8), Some(10), None),
+        b2_reconcile(0, Some(10), Some(tso_ms(2))),
+    ] {
+        assert_eq!(rc.absent_after_at(7_000_000), 15_000_000);
+        let mem = Mem::default();
+        unversioned_bucket(&mem, &reader.ctx);
+        let (_, _, r2) = x_returns_with(&mem, rc, &carriers);
+        assert_eq!((r2.published, r2.held_unresolved), (0, 1));
+        assert_eq!(object_of(&mem, &reader, b"k"), None);
+    }
+    // a late member not capable yet that is NOT left out (added before the answer) holds it
+    let early = b2_reconcile(tso_ms(6), None, Some(tso_ms(2)));
+    assert_eq!(early.absent_after_at(7_000_000), i64::MAX);
+}
+
+/// S6.23 (b2), nv-stx5's rate limit: under a closed gate (window 5 ms) the first unstamped DELETE in the bucket marks
+/// it (20 ms); a second within the window (22 ms) writes nothing (the mark stays at 20 ms); one at the window's edge
+/// (25 ms) raises it. A carrier answered at 21 ms, before the unmarked 22 ms DELETE of its key, is still held
+/// (20 + 5 > 21), never published over that DELETE; one answered at 31 ms, past the raised mark's window, publishes.
+#[test]
+fn s623_b2_the_mark_is_rate_limited_yet_a_carrier_in_its_window_is_held() {
+    use nv_stx_object_io::pipeline::delete::OrderStamp;
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    let closed = OrderStamp::Closed { mark_window_ms: 5 };
+    assert!(!blind_delete(&mem, &reader.ctx, b"k1", closed, tso_ms(20)).unwrap());
+    assert_eq!(mark_of(&mem, &reader.ctx), Some(tso_ms(20)));
+    let _ = mem.counts();
+    assert!(!blind_delete(&mem, &reader.ctx, b"k2", closed, tso_ms(22)).unwrap());
+    assert_eq!(
+        mark_of(&mem, &reader.ctx),
+        Some(tso_ms(20)),
+        "within the window: nothing written"
+    );
+    assert_eq!(mem.counts().1, 0, "nothing committed");
+    assert!(!blind_delete(&mem, &reader.ctx, b"k3", closed, tso_ms(25)).unwrap());
+    assert_eq!(
+        mark_of(&mem, &reader.ctx),
+        Some(tso_ms(25)),
+        "at the edge: raised"
+    );
+    // X returns (the gate open long ago, so only the mark decides)
+    let carriers = || {
+        vec![
+            meta(BUCKET, b"k2", 2, 21_000_000),
+            meta(BUCKET, b"k4", 4, 31_000_000),
+        ]
+    };
+    let rc = Reconcile {
+        release_ns: 40_000_000,
+        ..first_pass()
+    };
+    let (_, _, r2) = x_returns_with(&mem, rc, &carriers);
+    assert_eq!((r2.published, r2.held_unresolved), (1, 1));
+    assert_eq!(object_of(&mem, &reader, b"k2"), None, "held in the window");
+    assert_eq!(object_of(&mem, &reader, b"k4"), acked(4));
+}
+
+/// S6.23 (b2), nv-stx5's "DeleteObjects under a closed gate marks": each DeleteObjects entry reaches storage as one key
+/// DELETE (the lb fans the batch out), through the two arms `serve` takes: the version DELETE of a key with a current
+/// version (`delete_commit_ordered`) and the blind DELETE of one without (`stamp_cleared`). Under a closed gate both
+/// mark the bucket in their own transaction; the version DELETE's emptied head carries no stamp. ALLOW: under an open
+/// gate (stamped) neither marks. A stored mark that does not decode refuses the DELETE (`MD_VALUE_MALFORMED`), never
+/// skipped.
+#[test]
+fn s623_b2_delete_objects_entries_under_a_closed_gate_mark_the_bucket() {
+    use nv_stx_object_io::pipeline::delete::OrderStamp;
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let closed = OrderStamp::Closed { mark_window_ms: 5 };
+    // the version DELETE arm (k1, current version g9) alone
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    assert!(!x_deletes_k1_and_k2(&mem, &reader.ctx, closed, || Ok(closed), tso_ms(30)).unwrap());
+    let k1 = head_of(&mem, &reader.ctx, b"k1").expect("k1's emptied head");
+    assert!(k1.current.is_empty());
+    assert_eq!(k1.cleared_at_tso, 0, "no stamp under a closed gate");
+    assert_eq!(mark_of(&mem, &reader.ctx), Some(tso_ms(30)));
+    // the blind DELETE arm alone
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    assert!(!blind_delete(&mem, &reader.ctx, b"k2", closed, tso_ms(31)).unwrap());
+    assert_eq!(mark_of(&mem, &reader.ctx), Some(tso_ms(31)));
+    // ALLOW: an open gate stamps and marks nothing
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    mem.membership_revision
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let open = OrderStamp::Gated {
+        membership_revision: 1,
+    };
+    assert!(x_deletes_k1_and_k2(&mem, &reader.ctx, open, || Ok(open), tso_ms(32)).unwrap());
+    assert_eq!(mark_of(&mem, &reader.ctx), None);
+    // DENY: a stored mark that does not decode refuses the DELETE, nothing written
+    let mem = Mem::default();
+    unversioned_bucket(&mem, &reader.ctx);
+    let key = {
+        use nv_stx_metadata::authority::{RecordKey, UnstampedDeleteMarkKey};
+        let sc = MetadataScope::from_verified(&reader.ctx, ScopePurpose::ObjectIo).unwrap();
+        UnstampedDeleteMarkKey {
+            bucket: tid(BUCKET),
+        }
+        .encode(&sc)
+        .unwrap()
+    };
+    mem.rows
+        .lock()
+        .unwrap()
+        .insert(key, (1, b"\xff\xff junk".to_vec()));
+    let _ = mem.counts();
+    let refused = blind_delete(&mem, &reader.ctx, b"k2", closed, tso_ms(33)).unwrap_err();
+    assert_eq!(refused.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+    assert_eq!(mem.counts().1, 0, "nothing committed");
 }

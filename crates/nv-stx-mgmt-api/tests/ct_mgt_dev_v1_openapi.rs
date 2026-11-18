@@ -107,11 +107,18 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
 /// Routes the console serves that SEAM-17 §3.18.5 does not list: the SSH/OS action records of SEAM-23 §3.20.4
 /// (`services/nv-stx-console/src/api/dev.rs` module doc). A disagreement between text and code, reported to the
 /// SEAM-17 owner; the document follows the code.
-const CODE_ONLY: [(&str, &str); 3] = [
+const CODE_ONLY: [(&str, &str); 6] = [
     ("POST", "/os-actions"),
     ("GET", "/os-actions"),
     // WP-D1-04 task 3: the readiness projection (SEAM-17 §3.18.5's session family names "readiness")
     ("GET", "/readiness"),
+    // S2.11 WP-D1-11: the third card read, relaying §3.18.4's `dev.processes.list` (the dev-ops table lists the op as
+    // planned; §3.18.5 has no route for it yet)
+    ("GET", "/cards/{node_id}/processes"),
+    // S2.11 slice 2, WP-D1-11: the card's controlled dumps, relaying §3.18.4's `dev.dumps.list` and `dev.dumps.capture`
+    // (§3.18.5 has no route for them yet)
+    ("GET", "/cards/{node_id}/dumps"),
+    ("POST", "/cards/{node_id}/dumps"),
 ];
 
 fn is_planned(op: &Value) -> bool {
@@ -282,6 +289,82 @@ fn the_card_views_are_the_seam_text_s() {
         schema_of("/cards/{node_id}/state"),
         "#/components/schemas/StateView"
     );
+    // S2.11 (code only, see CODE_ONLY): `/processes` is `{processes: [{instance, state, running_release, up_for_s}]}`,
+    // the release `sha256:<hex>` or `null`, the uptime a u64 decimal string or `null`
+    assert_eq!(
+        schema_of("/cards/{node_id}/processes"),
+        "#/components/schemas/ProcessesView"
+    );
+    assert_eq!(props("ProcessesView"), set(&["processes"]));
+    assert_eq!(
+        props("ProcessView"),
+        set(&["instance", "state", "running_release", "up_for_s"])
+    );
+    let p = &s["ProcessView"]["properties"];
+    assert_eq!(
+        p["running_release"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert_eq!(p["running_release"]["pattern"], "^sha256:[0-9a-f]{64}$");
+    assert_eq!(p["up_for_s"]["type"], serde_json::json!(["string", "null"]));
+    // S2.11 slice 2 (code only, see CODE_ONLY): `/dumps` GET is `{dumps: [{capture_id, installation_id, instance, size,
+    // truncated_bytes, unreadable_segments, development_epoch}], omitted}`, every u64 a decimal string; its POST takes
+    // `{installation_id}` and answers `{capture_id, size, sha256, truncated_bytes}`, the digest bare lowercase hex
+    assert_eq!(
+        schema_of("/cards/{node_id}/dumps"),
+        "#/components/schemas/DumpsView"
+    );
+    assert_eq!(props("DumpsView"), set(&["dumps", "omitted"]));
+    let dump_u64s = [
+        "size",
+        "truncated_bytes",
+        "unreadable_segments",
+        "development_epoch",
+    ];
+    let mut dump_all = dump_u64s.to_vec();
+    dump_all.extend(["capture_id", "installation_id", "instance"]);
+    assert_eq!(props("DumpView"), set(&dump_all));
+    for f in dump_u64s {
+        assert_eq!(s["DumpView"]["properties"][f]["type"], "string", "{f}");
+    }
+    assert_eq!(s["DumpsView"]["properties"]["omitted"]["type"], "string");
+    let id = |n: &str, f: &str| s[n]["properties"][f]["pattern"].clone();
+    assert_eq!(id("DumpView", "capture_id"), "^cp_[0-9a-hjkmnp-tv-z]{26}$");
+    assert_eq!(
+        id("DumpView", "installation_id"),
+        "^in_[0-9a-hjkmnp-tv-z]{26}$"
+    );
+    let post = &paths[format!("{D}/cards/{{node_id}}/dumps").as_str()]["post"];
+    assert_eq!(
+        post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DumpCaptureRequest"
+    );
+    assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DumpCapturedView"
+    );
+    assert_eq!(props("DumpCaptureRequest"), set(&["installation_id"]));
+    assert_eq!(
+        id("DumpCaptureRequest", "installation_id"),
+        "^in_[0-9a-hjkmnp-tv-z]{26}$"
+    );
+    assert_eq!(
+        props("DumpCapturedView"),
+        set(&["capture_id", "size", "sha256", "truncated_bytes"])
+    );
+    assert_eq!(id("DumpCapturedView", "sha256"), "^[0-9a-f]{64}$");
+    assert_eq!(
+        id("DumpCapturedView", "capture_id"),
+        "^cp_[0-9a-hjkmnp-tv-z]{26}$"
+    );
+    for n in [
+        "DumpsView",
+        "DumpView",
+        "DumpCaptureRequest",
+        "DumpCapturedView",
+    ] {
+        assert_eq!(s[n]["additionalProperties"], false, "{n}");
+    }
 }
 
 /// Every `$ref` names a component that exists, and every `{name}` of a path is declared as a path parameter there.

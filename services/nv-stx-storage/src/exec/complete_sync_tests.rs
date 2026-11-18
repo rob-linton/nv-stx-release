@@ -179,6 +179,7 @@ fn run_pinned(
         gated: None,
         gate: None,
         release: None,
+        metered: false,
     };
     complete_early(fake, &req, ids())
 }

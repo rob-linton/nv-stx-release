@@ -2,7 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use nv_stx_telemetry::explain::{
-    GapReason, MAX_DEPTH, Publication, ROOT_PARENT, SourceRead, SpanLine, SpanService, explain,
+    GapReason, HookRef, MAX_DEPTH, Publication, ROOT_PARENT, SourceRead, SpanLine, SpanService,
+    explain,
 };
 
 const RQ: &str = "rq_0123456789abcdefghijklmnop";
@@ -27,6 +28,7 @@ fn span(svc: SpanService, op: &str, id: Option<&str>, parent: &str, start: u64) 
         hook: None,
         policy_generation: None,
         quota: None,
+        version_generation: None,
         inline: Vec::new(),
     }
 }
@@ -261,4 +263,122 @@ fn json_escapes_spool_strings() {
     assert_eq!(v["final_response"]["code"], "X\\\u{1}");
     assert_eq!(v["coverage"]["missing"][0]["reason"], "source_unreadable");
     assert_eq!(v["instrumentation"]["sources"][1]["state"], "unreadable");
+}
+
+/// S3.7 (WP-D2-07 task 4): a hook step names the binding generation the hook ran under, and `null` when the span had
+/// none (an older spool line), beside the package digest, mode and outcome.
+#[test]
+fn a_hook_step_names_its_binding_generation() {
+    let root = span(SpanService::Lb, "PutObject", Some("aa"), ROOT_PARENT, 1);
+    let mut d = span(SpanService::Storage, "put", Some("bb"), "aa", 2);
+    d.op = "put".into();
+    let hook = |g: Option<u64>| HookRef {
+        hook: "put.admit".into(),
+        package_digest: "ab".repeat(32),
+        binding_generation: g,
+        mode: "veto".into(),
+        outcome: "continue".into(),
+    };
+    let mut h7 = span(SpanService::Storage, "ext.hook", None, "bb", 3);
+    h7.hook = Some(hook(Some(7)));
+    let mut hn = span(SpanService::Storage, "ext.hook", None, "bb", 4);
+    hn.hook = Some(hook(None));
+    let j = explain(RQ, &[root, d, h7, hn], &READ).to_json();
+    let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+    let hooks: Vec<_> = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["op"] == "ext.hook")
+        .map(|s| s["hook"]["binding_generation"].clone())
+        .collect();
+    assert_eq!(
+        hooks,
+        [serde_json::json!(7), serde_json::Value::Null],
+        "{j}"
+    );
+}
+
+/// S3.7 (WP-D2-07 tasks 1-2): a PUT's explanation lists the `object.committed` deliveries of the version it published,
+/// joined by `version_generation` (they run under no trace), by start, each a root of its own; a delivery of another
+/// version, a non-committed hook carrying the same version, and a line of another service are not listed. A request
+/// whose publication names no version lists none.
+#[test]
+fn a_put_lists_the_committed_deliveries_of_its_version() {
+    let (mine, other) = ("3c".repeat(16), "4d".repeat(16));
+    let root = span(SpanService::Lb, "PutObject", Some("aa"), ROOT_PARENT, 1);
+    let d = span(SpanService::Storage, "put", Some("bb"), "aa", 2);
+    let mut publish = span(SpanService::Storage, "cp019.publish", None, "bb", 3);
+    publish.version_generation = Some(mine.clone());
+    let delivery = |start: u64, g: &str, hook: &str, svc: SpanService, outcome: &str| {
+        let mut l = span(svc, "ext.hook", Some("cc"), ROOT_PARENT, start);
+        l.trace_id = String::new();
+        l.hook = Some(HookRef {
+            hook: hook.into(),
+            package_digest: "d7".repeat(32),
+            binding_generation: None,
+            mode: "async".into(),
+            outcome: outcome.into(),
+        });
+        l.version_generation = Some(g.to_owned());
+        l
+    };
+    let candidates = [
+        delivery(20, &mine, "object.committed", SpanService::Storage, "ack"),
+        delivery(
+            10,
+            &mine,
+            "object.committed",
+            SpanService::Storage,
+            "EXT_PROVIDER_UNAVAILABLE",
+        ),
+        delivery(15, &other, "object.committed", SpanService::Storage, "ack"),
+        delivery(16, &mine, "put.admit", SpanService::Storage, "continue"),
+        delivery(17, &mine, "object.committed", SpanService::Lb, "ack"),
+    ];
+    let x = explain(RQ, &[root.clone(), d.clone(), publish], &READ).with_deliveries(&candidates);
+    assert_eq!(x.published_generations(), [mine.as_str()]);
+    let j = x.to_json();
+    let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+    let got: Vec<_> = v["deliveries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["start_unix_ns"].as_u64().unwrap(),
+                s["hook"]["outcome"].as_str().unwrap().to_owned(),
+                s["kind"].clone(),
+                s["depth"].as_u64().unwrap(),
+                s["version_generation"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let want = |start, outcome: &str| {
+        (
+            start,
+            outcome.to_owned(),
+            serde_json::json!("hook"),
+            0,
+            mine.clone(),
+        )
+    };
+    assert_eq!(
+        got,
+        [want(10, "EXT_PROVIDER_UNAVAILABLE"), want(20, "ack")],
+        "{j}"
+    );
+    let publish_step = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["op"] == "cp019.publish")
+        .unwrap();
+    assert_eq!(publish_step["version_generation"], mine.as_str());
+    // a publication that names no version (an older spool): nothing to join, no delivery listed
+    let bare = span(SpanService::Storage, "cp019.publish", None, "bb", 3);
+    let x = explain(RQ, &[root, d, bare], &READ).with_deliveries(&candidates);
+    assert!(x.deliveries.is_empty());
+    let v: serde_json::Value = serde_json::from_str(&x.to_json()).unwrap();
+    assert_eq!(v["deliveries"], serde_json::json!([]));
 }

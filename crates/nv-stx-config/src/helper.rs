@@ -33,11 +33,19 @@
 //!             "memory_high_bytes": 1, "memory_max_bytes": 2, "memlock_bytes": 0, "tasks_max": 64, "nofile_max": 1024,
 //!             "io_weight": 100}}
 //! ```
+//!
+//! `dev_dump` (S2.11 slice 2, WP-D1-11) asks for a controlled development dump of a hosted provider's running process
+//! ([`crate::dev_dump`]); no unit name, pid or path, only the installation, its instance, the capture's ID and the
+//! development session:
+//!
+//! ```json
+//! {"verb": "dev_dump", "installation_id": "in_…", "instance": "cp-023", "capture_id": "cp_…", "session": "ds_…"}
+//! ```
 //! The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
 //! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, an `instance_token` that is not the §3.7
 //! `InstanceToken`'s unit-environment form ([`LaunchToken`]: 64 lowercase hex, not all zero), a target other than a
-//! hostable installation or the `kms` or `storage` role (every other role is reserved: the SEAM-19 co-owners' Q2 lift
-//! of 13 November 2026, storage since the XO's q134), a `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
+//! hostable installation or the `kms`, `storage` or `lb` role (every other role is reserved: the SEAM-19 co-owners' Q2
+//! lift of 13 November 2026, storage since the XO's q134, lb since S4.22), a `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
 //! Whether a well-formed request is *allowed* is the helper's decision, not this parser's.
 
 use std::fmt;
@@ -46,7 +54,7 @@ use std::str::FromStr;
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
-use nv_stx_types::id::{NodeId, OperationId};
+use nv_stx_types::id::{CaptureId, DevSessionId, InstallationId, NodeId, OperationId};
 use nv_stx_types::topology::ServiceRole;
 use serde::Deserialize;
 
@@ -221,7 +229,7 @@ impl FromStr for HostedInstance {
 
 /// What `ActivateGeneration` activates (SEAM-19 owner ruling Q2 of 10 November 2026): an installation keyed by its
 /// instance, or (the co-owners' Q2 lift, 13 November 2026) a role, `{"role": "kms"}` on the wire. The parser builds a
-/// `Role` only for a role of [`crate::role_activation::ACTIVATED_ROLES`] (`kms`, `storage`); every other role is reserved and
+/// `Role` only for a role of [`crate::role_activation::ACTIVATED_ROLES`] (`kms`, `storage`, `lb`); every other role is reserved and
 /// refused, and the helper checks the role again before it acts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationTarget {
@@ -237,16 +245,17 @@ pub const fn role_target_name(role: ServiceRole) -> &'static str {
     crate::readiness::role_name(role)
 }
 
-/// Reads a role target: a known role name that is activated (`kms`, `storage`); a known role that is not is reserved.
+/// Reads a role target: a known role name that is activated (`kms`, `storage`, `lb`); a known role that is not is
+/// reserved.
 fn role_target(s: &str) -> Result<ServiceRole, RequestInvalid> {
     let role = ServiceRole::ALL
         .into_iter()
         .find(|r| role_target_name(*r) == s)
         .ok_or(RequestInvalid("target role is not a service role name"))?;
-    // the co-owners' Q2 lift and the XO's q134: kms and storage, every other role reserved
+    // the co-owners' Q2 lift, the XO's q134 and S4.22: kms, storage and lb, every other role reserved
     if !crate::role_activation::activated(role) {
         return Err(RequestInvalid(
-            "target role is reserved: only kms and storage are activated",
+            "target role is reserved: only kms, storage and lb are activated",
         ));
     }
     Ok(role)
@@ -296,6 +305,20 @@ pub enum HelperAction {
         /// The unit's budgeted limits.
         dropin: PresetDropIn,
     },
+    /// A controlled development dump (S2.11 slice 2, WP-D1-11; [`crate::dev_dump`]) of the running provider process of
+    /// `instance`, whose deciding `0x8032` record (at the request's `journal_seq`) is installation `installation_id`'s
+    /// and runs. No unit name, pid or path: the helper derives the unit from the closed instance list and reads its
+    /// `MainPID` itself. Development mode only.
+    DevDump {
+        /// The installation.
+        installation_id: InstallationId,
+        /// Its hosted provider instance.
+        instance: HostedInstance,
+        /// The capture's ID: the writer unit's instance and the dump files' stem.
+        capture_id: CaptureId,
+        /// The development session that asked (the capture label's `session`).
+        session: DevSessionId,
+    },
 }
 
 impl HelperAction {
@@ -307,6 +330,7 @@ impl HelperAction {
             Self::InstallRelease { .. } => "install_release",
             Self::ActivateGeneration { .. } => "activate_generation",
             Self::InstallUnit { .. } => "install_unit",
+            Self::DevDump { .. } => "dev_dump",
         }
     }
 }
@@ -373,6 +397,12 @@ enum RawAction {
     InstallUnit {
         unit: String,
         dropin: RawDropIn,
+    },
+    DevDump {
+        installation_id: String,
+        instance: String,
+        capture_id: String,
+        session: String,
     },
 }
 
@@ -513,6 +543,20 @@ impl HelperRequest {
                 dropin.check().map_err(RequestInvalid)?;
                 HelperAction::InstallUnit { unit, dropin }
             }
+            RawAction::DevDump {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+            } => HelperAction::DevDump {
+                installation_id: text(
+                    &installation_id,
+                    "installation_id is not an installation ID",
+                )?,
+                instance: instance.parse()?,
+                capture_id: text(&capture_id, "capture_id is not a capture ID")?,
+                session: text(&session, "session is not a development session ID")?,
+            },
         };
         Ok(Self {
             request_id: text(&raw.request_id, "request_id is not an operation ID")?,
@@ -609,6 +653,21 @@ impl HelperRequest {
                 action.insert("verb".into(), Value::String("install_unit".into()));
                 action.insert("unit".into(), Value::String(unit.as_str().into()));
                 action.insert("dropin".into(), Value::Object(d));
+            }
+            HelperAction::DevDump {
+                installation_id,
+                instance,
+                capture_id,
+                session,
+            } => {
+                action.insert("verb".into(), Value::String("dev_dump".into()));
+                action.insert(
+                    "installation_id".into(),
+                    Value::String(installation_id.to_string()),
+                );
+                action.insert("instance".into(), Value::String(instance.as_str().into()));
+                action.insert("capture_id".into(), Value::String(capture_id.to_string()));
+                action.insert("session".into(), Value::String(session.to_string()));
             }
         }
         let mut m = serde_json::Map::new();
@@ -1265,13 +1324,17 @@ mod tests {
         assert!(parse(&with_action(activate())).is_ok());
     }
 
-    /// The co-owners' Q2 lift (13 November 2026) and the XO's q134 (storage). ALLOW: `{"role": "kms"}` reads as
-    /// `Role(Kms)` and `{"role": "storage"}` as `Role(Storage)`, each round-tripping through `to_json` in the wire shape
-    /// written out here. DENY: every other role name is reserved, an unknown name, a `null` member, a role beside an
-    /// installation and an extra member are refused.
+    /// The co-owners' Q2 lift (13 November 2026), the XO's q134 (storage) and S4.22 (lb). ALLOW: `{"role": "kms"}`
+    /// reads as `Role(Kms)`, `{"role": "storage"}` as `Role(Storage)` and `{"role": "lb"}` as `Role(Lb)`, each
+    /// round-tripping through `to_json` in the wire shape written out here. DENY: every other role name is reserved, an
+    /// unknown name, a `null` member, a role beside an installation and an extra member are refused.
     #[test]
     fn the_kms_role_target_reads_and_every_other_role_is_reserved() {
-        for (name, role) in [("kms", ServiceRole::Kms), ("storage", ServiceRole::Storage)] {
+        for (name, role) in [
+            ("kms", ServiceRole::Kms),
+            ("storage", ServiceRole::Storage),
+            ("lb", ServiceRole::Lb),
+        ] {
             let mut a = activate();
             a["target"] = json!({ "role": name });
             let r = parse(&with_action(a.clone())).unwrap();
@@ -1292,7 +1355,6 @@ mod tests {
         }
         for name in [
             "agent",
-            "lb",
             "console",
             "verifier",
             "plugin-worker",
@@ -1305,7 +1367,7 @@ mod tests {
             assert_eq!(
                 parse(&with_action(a)),
                 Err(RequestInvalid(
-                    "target role is reserved: only kms and storage are activated"
+                    "target role is reserved: only kms, storage and lb are activated"
                 )),
                 "{name}"
             );
@@ -1468,5 +1530,52 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&no.to_json()).unwrap();
         assert_eq!(v["code"], "DEP_HELPER_REFUSED");
         assert_eq!(v["outcome"], "refused");
+    }
+
+    fn dev_dump() -> serde_json::Value {
+        json!({"verb": "dev_dump", "installation_id": "in_01h00000000000000000000000",
+               "instance": "cp-023", "capture_id": "cp_01h00000000000000000000000",
+               "session": "ds_01h00000000000000000000000"})
+    }
+
+    /// S2.11 slice 2: `dev_dump` reads strictly and round trips through `to_json`; ALLOW the well-formed request.
+    #[test]
+    fn s211_dev_dump_round_trips_through_parse() {
+        let r = parse(&with_action(dev_dump())).unwrap();
+        let HelperAction::DevDump {
+            instance,
+            capture_id,
+            ..
+        } = &r.action
+        else {
+            panic!("not a dev_dump: {r:?}");
+        };
+        assert_eq!(instance.as_str(), "cp-023");
+        assert_eq!(capture_id.to_string(), "cp_01h00000000000000000000000");
+        assert_eq!(r.action.verb(), "dev_dump");
+        assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+    }
+
+    /// S2.11 slice 2, DENY: no unit, pid or path member is read; an instance outside the closed list (a key-holding
+    /// role's name included) and every non-canonical ID are refused by the parser.
+    #[test]
+    fn s211_dev_dump_refuses_every_other_shape() {
+        let bad = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut a = dev_dump();
+            f(&mut a);
+            parse(&with_action(a)).unwrap_err()
+        };
+        bad(&|a| a["unit"] = json!("nv-stx-kms.service"));
+        bad(&|a| a["pid"] = json!(1234));
+        bad(&|a| a["path"] = json!("/proc/1"));
+        bad(&|a| a["instance"] = json!("kms"));
+        bad(&|a| a["instance"] = json!("storage"));
+        bad(&|a| a["instance"] = json!("cp-022"));
+        bad(&|a| a["installation_id"] = json!("IN_01H00000000000000000000000"));
+        bad(&|a| a["capture_id"] = json!("op_01h00000000000000000000000"));
+        bad(&|a| a["session"] = json!(null));
+        bad(&|a| {
+            a.as_object_mut().unwrap().remove("capture_id");
+        });
     }
 }

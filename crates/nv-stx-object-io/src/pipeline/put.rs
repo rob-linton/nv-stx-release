@@ -299,6 +299,10 @@ pub struct PutReady {
     copies: Option<super::ec::CopyRows>,
     /// (S4.3 PR-B) Each sealed record's `KeyRef v1`, in write order (empty for every raw body).
     key_refs: Vec<(RecordId, [u8; KEY_REF_LEN])>,
+    /// (S4.3 C2, R-S43C1-c) The oldest `CLOCK_BOOTTIME` local deadline of the DEK leases its sealed records came from
+    /// ([`RecordSealer::last_lease_deadline_boottime_ns`]); `None` for a raw body or a sealer without leases. In
+    /// process only.
+    oldest_lease_deadline_ns: Option<u64>,
 }
 
 /// B4: a small object's whole body, carried inline in its ObjectVersion instead of written as a record. Built only by
@@ -434,6 +438,12 @@ impl PutReady {
     /// (S4.3 PR-B) Each sealed record's `KeyRef v1` (its directory entry's `key_ref`); empty for a raw body.
     pub fn key_refs(&self) -> &[(RecordId, [u8; KEY_REF_LEN])] {
         &self.key_refs
+    }
+    /// (S4.3 C2, R-S43C1-c) The oldest `CLOCK_BOOTTIME` local deadline (ns) of the DEK leases its sealed records came
+    /// from, for the publication guard ([`super::publication::LeaseGuard::for_ready`]); `None` for a raw body, a sealer
+    /// without leases or a recovered body. In process only.
+    pub fn oldest_lease_deadline_ns(&self) -> Option<u64> {
+        self.oldest_lease_deadline_ns
     }
     /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity receipts), which its publication
     /// writes beside the data records' rows ([`super::publication::PublishRequest::ec`]); `None` for every other body.
@@ -795,6 +805,9 @@ pub struct PutSession<'s, St: EncodedStore> {
     sealer: Option<Box<dyn RecordSealer + 's>>,
     /// (S4.3 PR-B) The `KeyRef v1` the sealer reported for each record it sealed ([`RecordSealer::last_key_ref`]).
     key_refs: Vec<(RecordId, [u8; KEY_REF_LEN])>,
+    /// (S4.3 C2, R-S43C1-c) The oldest lease deadline the sealer reported over the records it sealed
+    /// ([`RecordSealer::last_lease_deadline_boottime_ns`]), kept next to `key_refs`.
+    oldest_lease_deadline_ns: Option<u64>,
 }
 
 /// S4.12 slice 1: the session half of one-stripe erasure coding (`set_ec`, the stripe's write, its rows).
@@ -1026,6 +1039,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             copies: None,
             sealer: None,
             key_refs: Vec::new(),
+            oldest_lease_deadline_ns: None,
         })
     }
 
@@ -1608,7 +1622,20 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if let Some(k) = sealer.last_key_ref() {
             self.key_refs.push((record_id, k));
         }
+        // S4.3 C2 (R-S43C1-c): the oldest lease deadline over the session's records, for the publication guard
+        oldest_deadline(
+            &mut self.oldest_lease_deadline_ns,
+            sealer.last_lease_deadline_boottime_ns(),
+        );
         Ok(sealed)
+    }
+}
+
+/// (S4.3 C2, R-S43C1-c) Folds one sealed record's lease deadline into the session's oldest; a record with none (a
+/// sealer without leases) leaves it as it was.
+pub(super) fn oldest_deadline(oldest: &mut Option<u64>, record: Option<u64>) {
+    if let Some(d) = record {
+        *oldest = Some(oldest.map_or(d, |o| o.min(d)));
     }
 }
 
@@ -1839,6 +1866,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 ec: None,
                 copies: None,
                 key_refs: Vec::new(),
+                oldest_lease_deadline_ns: None,
             });
         }
         // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt (a stripe's job in flight included)
@@ -1874,6 +1902,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             ec,
             copies,
             key_refs: self.key_refs,
+            oldest_lease_deadline_ns: self.oldest_lease_deadline_ns,
         })
     }
 }
@@ -2066,6 +2095,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     ec: None,
                     copies: None,
                     key_refs: Vec::new(),
+                    oldest_lease_deadline_ns: None,
                 },
                 Some(DeferredRecord {
                     lane,
@@ -2095,6 +2125,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 ec: None,
                 copies: None,
                 key_refs: Vec::new(),
+                oldest_lease_deadline_ns: None,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2342,6 +2373,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 ec: None,
                 copies: None,
                 key_refs: self.key_refs,
+                oldest_lease_deadline_ns: self.oldest_lease_deadline_ns,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2572,6 +2604,8 @@ impl PutReady {
                 copies: None,
                 // a recovered PUT's records were sealed before the crash; their key_ref is not recovered
                 key_refs: Vec::new(),
+                // R-S43C1-c: nor their lease; a recovered PUT was acknowledged, so its publication is never guarded
+                oldest_lease_deadline_ns: None,
             },
             PermitVerdict {
                 commit_id,

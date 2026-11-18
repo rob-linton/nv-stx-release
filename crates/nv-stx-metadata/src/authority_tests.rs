@@ -205,6 +205,33 @@ fn t2b_policy_state_keys_follow_the_registry() {
     tail.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
     assert_eq!(sh, with(0x61, &tail));
     assert_eq!(validate_key(&sh).unwrap().1.name, "UsageCounterShard");
+    // (S4.19 PR-A) a bucket's shards are one range, `0x04 ‖ bucket_id`, and each key reads back as its tuple
+    {
+        use crate::records::quota::UsageCounterShard;
+        let range = ScopedRange::<UsageCounterShard>::bucket_shards(&bucket)
+            .bounds(&s)
+            .unwrap();
+        let mut prefix = vec![0x04];
+        prefix.extend_from_slice(&[0x30; 16]);
+        assert_eq!(range.start, with(0x61, &prefix));
+        assert!(range.start <= sh && sh < range.end);
+        let s7 = UsageCounterShardKey {
+            bucket,
+            dimension: 0x0004,
+            shard: 7,
+        };
+        let k7 = s7.encode(&s).unwrap();
+        assert!(k7 < range.end);
+        assert_eq!(UsageCounterShardKey::decode_under(&s, &k7).unwrap(), s7);
+        let other = UsageCounterShardKey {
+            bucket: id::<BucketId>(0x31),
+            dimension: 0x0004,
+            shard: 0,
+        }
+        .encode(&s)
+        .unwrap();
+        assert!(other >= range.end, "another bucket's shard lies outside");
+    }
     // R14's name bound holds for the key: an empty or 64-byte name never forms a key
     for bad in [Vec::new(), vec![b'n'; 64]] {
         assert!(BucketNameKey { name: bad }.encode(&s).is_err());
@@ -3456,5 +3483,12 @@ fn a_snapshot_without_a_range_read_refuses_scan() {
     let record = RecordId::from_bytes([0x31; 16]).unwrap();
     let e = block_on(snap.scan::<SupersedingEnvelope>(&ScopedRange::of_record(&record), 1))
         .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+    // (S4.3 PR-C C1) the census reads' defaults refuse too, never an empty page in place of a read (INV-MD-19)
+    for part in [CensusPart::Plain, CensusPart::Grouped] {
+        let e = block_on(snap.scan_directory_census(part, None, 1)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+    }
+    let e = block_on(snap.scan_staging_leases(None, 1)).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
 }

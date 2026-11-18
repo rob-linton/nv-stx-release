@@ -279,10 +279,12 @@ pub(crate) struct Values {
     #[serde(default)]
     billing: BillingValues,
     /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
-    /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing. Only a bed build
-    /// (`bed-config-source`, the only build with cluster one-sync) accepts it (every other build: unknown key, exit 78);
-    /// absent keys take the defaults (20 000 and 5 000 ms).
-    #[cfg(feature = "bed-config-source")]
+    /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing, which only a bed build
+    /// (`bed-config-source`) accepts; absent keys take the defaults (20 000 and 5 000 ms). S6.23 L1 (the XO's ruling Q2,
+    /// 18 November 2026): every `data-path` build accepts `[membership] release_after_ms`
+    /// ([`MEMBERSHIP_RELEASE_AFTER_KEY`], default 10 min, so a product node needs no config); a product build refuses
+    /// the lease keys as unknown (exit 78), and every other build the whole table.
+    #[cfg(feature = "data-path")]
     #[serde(default)]
     membership: MembershipValues,
     /// S4.2 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace authorization selection
@@ -377,15 +379,18 @@ struct BillingValues {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
 
-/// `[membership]` (bed only, `bed-config-source` builds): the S6.23 C1 writer lease's timing.
-#[cfg(feature = "bed-config-source")]
+/// `[membership]` (`data-path` builds): T of the release observer in every one (S6.23 L1), and the S6.23 C1 writer
+/// lease's timing in a bed build (`bed-config-source`) only.
+#[cfg(feature = "data-path")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MembershipValues {
-    /// [`MEMBERSHIP_LEASE_TTL_KEY`]: the lease's length in ms (default 20 000).
+    /// [`MEMBERSHIP_LEASE_TTL_KEY`]: the lease's length in ms (default 20 000). Bed only.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default = "lease_ttl_ms_default")]
     lease_ttl_ms: u32,
-    /// [`MEMBERSHIP_LEASE_RENEW_KEY`]: the renewal interval in ms (default 5 000).
+    /// [`MEMBERSHIP_LEASE_RENEW_KEY`]: the renewal interval in ms (default 5 000). Bed only.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default = "lease_renew_ms_default")]
     lease_renew_ms: u32,
     /// [`MEMBERSHIP_RELEASE_AFTER_KEY`]: T, the silence after which a member is released, in ms (default 600 000).
@@ -393,18 +398,20 @@ struct MembershipValues {
     release_after_ms: u64,
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl Default for MembershipValues {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "bed-config-source")]
             lease_ttl_ms: lease_ttl_ms_default(),
+            #[cfg(feature = "bed-config-source")]
             lease_renew_ms: lease_renew_ms_default(),
             release_after_ms: release_after_ms_default(),
         }
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn release_after_ms_default() -> u64 {
     crate::exec::membership::DEFAULT_RELEASE_AFTER_MS
 }
@@ -430,7 +437,8 @@ pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
 
 /// The key path of T, the release observer's silence bound (S6.23 M6a, R2 q136). Refused at load below 60 000 ms, and
 /// unless above the lease's self-fence bound (TTL - 1 s) plus a 10 s clock margin (SEAM-11 co-owner condition B2).
-#[cfg(feature = "bed-config-source")]
+/// S6.23 L1: every `data-path` build (a product build's TTL is the writer lease's default, 20 s).
+#[cfg(feature = "data-path")]
 pub(crate) const MEMBERSHIP_RELEASE_AFTER_KEY: &str = "membership.release_after_ms";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
@@ -738,9 +746,10 @@ struct KmsValues {
     call_deadline_ms: Option<u64>,
 }
 
-/// The bound of `kms.io_timeout_ms` and `kms.call_deadline_ms`, in milliseconds.
+/// The bound of `kms.io_timeout_ms` and `kms.call_deadline_ms`, in milliseconds: the KMS's retirement bound counts one
+/// call of at most this long (`retire::ISSUANCE_SLACK_MS`, S4.3 R-S43C1-c).
 #[cfg(feature = "data-path")]
-const MAX_KMS_MS: u64 = 60_000;
+const MAX_KMS_MS: u64 = nv_stx_kms_client::retire::KMS_CALL_DEADLINE_MAX_MS;
 
 /// WP-M0-20 task 4c: how storage reaches and authenticates the colocated data-KMS (`kms.local`). Paths only: the client
 /// chain and key are storage's own service identity (the leaf it presents to peers, its key in the role key store) and
@@ -925,7 +934,17 @@ fn id16(hex: &str) -> Option<[u8; 16]> {
 fn output_grant(
     v: Option<&DevGateValues>,
 ) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
-    let Some(hex) = v.and_then(|v| v.output_grant.as_deref()) else {
+    destination_grant(OUTPUT_GRANT_KEY, v.and_then(|v| v.output_grant.as_deref()))
+}
+
+/// A derived-output grant at `key` (`[dev_gate] output_grant`, and S3.2's `[dev_worker] output_grant`): absent is
+/// `None`; present must be a DestinationGrant ID, 32 lower-case hex digits, not all zero.
+#[cfg(feature = "dev-gate")]
+fn destination_grant(
+    key: &'static str,
+    hex: Option<&str>,
+) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
+    let Some(hex) = hex else {
         return Ok(None);
     };
     id16(hex)
@@ -933,7 +952,7 @@ fn output_grant(
         .map(Some)
         .ok_or_else(|| {
             field(
-                OUTPUT_GRANT_KEY,
+                key,
                 "must be a DestinationGrant ID: 32 lower-case hex digits, not all zero",
             )
         })
@@ -1038,6 +1057,12 @@ struct DevWorkerValues {
     /// worker serves `put.admit` only, as before.
     #[serde(default)]
     committed: bool,
+    /// (S3.2 output methods) The DestinationGrant `0x44` the worker's derived outputs (0x0003-0x0005) are published
+    /// under, with `committed = true`: its ID, 32 lower-case hex digits, validated as `[dev_gate] output_grant`. A
+    /// pointer only, never authority: the sink reads and checks the grant record in each publication. Absent: no sink,
+    /// and the worker's output calls answer `EXT_UNSUPPORTED`.
+    #[serde(default)]
+    output_grant: Option<String>,
     /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
     /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
     /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
@@ -1111,6 +1136,10 @@ pub(crate) struct DevWebhooks {
 #[cfg(feature = "dev-worker")]
 pub(crate) const DEV_WORKER_KEY: &str = "dev_worker";
 
+/// The key path of the supervised worker's derived-output grant ID.
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEV_WORKER_OUTPUT_GRANT_KEY: &str = "dev_worker.output_grant";
+
 /// The validated `[dev_worker]` table.
 #[cfg(feature = "dev-worker")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1125,6 +1154,9 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
     /// S3.4: whether the committed feed delivers `object.committed` to this worker too (`[dev_worker] committed`).
     pub(crate) committed: bool,
+    /// S3.2 output methods: the DestinationGrant the worker's derived outputs are published under (`[dev_worker]
+    /// output_grant`); `None` publishes none.
+    pub(crate) output_grant: Option<nv_stx_types::id::DestinationGrantId>,
     /// S4.23 piece B: the operator's grant to the worker's binding (each in `UNIT_PLATFORM_CAPABILITIES`); empty: none.
     pub(crate) capabilities: Vec<String>,
     /// S4.23 piece B: the webhook destinations and their trust anchors; `None`: no destination, no egress.
@@ -1174,6 +1206,7 @@ fn dev_worker(
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
         slot,
         committed: v.committed,
+        output_grant: destination_grant(DEV_WORKER_OUTPUT_GRANT_KEY, v.output_grant.as_deref())?,
         capabilities,
         webhooks,
         pre_publish: v.pre_publish,
@@ -2054,8 +2087,8 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
-    /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]).
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]; S6.23 L1: every `data-path` build).
+    #[cfg(feature = "data-path")]
     pub(crate) membership_release_after_ms: u64,
     /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
     #[cfg(feature = "bed-config-source")]
@@ -2579,11 +2612,18 @@ fn parse_inner(
                 return Err(field(MEMBERSHIP_LEASE_RENEW_KEY, rule));
             }
         }
-        // S6.23 M6a (R2, B2): T at least 60 s and above the lease's self-fence bound plus the margin, never clamped
-        if let Err(rule) = crate::exec::membership::check_release_after(
-            v.membership.release_after_ms,
-            v.membership.lease_ttl_ms,
-        ) {
+    }
+    // S6.23 M6a (R2, B2): T at least 60 s and above the lease's self-fence bound plus the margin, never clamped. S6.23
+    // L1: a product build too, against the writer lease's default TTL (its only TTL: the lease keys are bed-only)
+    #[cfg(feature = "data-path")]
+    {
+        #[cfg(feature = "bed-config-source")]
+        let ttl_ms = v.membership.lease_ttl_ms;
+        #[cfg(not(feature = "bed-config-source"))]
+        let ttl_ms = crate::exec::writer_lease::DEFAULT_TTL_MS;
+        if let Err(rule) =
+            crate::exec::membership::check_release_after(v.membership.release_after_ms, ttl_ms)
+        {
             return Err(field(MEMBERSHIP_RELEASE_AFTER_KEY, rule));
         }
     }
@@ -2746,7 +2786,7 @@ fn parse_inner(
         catalog,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         membership_release_after_ms: v.membership.release_after_ms,
         #[cfg(feature = "bed-config-source")]
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,

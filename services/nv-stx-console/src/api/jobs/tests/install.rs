@@ -8,7 +8,10 @@
 //!   instance's current generation `n` equal to `expected_generation` (else `DEP_GENERATION_CONFLICT`, nothing
 //!   changed), a 202 `InstallationAccepted` with the `plugin_installation` operation `running`, its `Location` and the
 //!   plugin-change warning. The same key and body replay the first answer; another body is
-//!   `ERR_IDEMPOTENCY_KEY_REUSED`. Success writes generation `n + 1`.
+//!   `ERR_IDEMPOTENCY_KEY_REUSED`. Success writes generation `n + 1`. The card's two forms (S2.7 3e B1, the agent's
+//!   `package/tests/installs/plugin.rs`): a staged `plugin` release takes no `target_instance` and its create answers
+//!   201 with `state: installed`; a provider release names its hosted instance and answers 202; either mismatch is
+//!   `MGT_FIELD_INVALID`.
 //! - **`PATCH /v1/system/plugin-installations/{id}`** with `{desired_state}` and `If-Match` (request key 10) is SEAM-17
 //!   §3.14.3's contract, which the card serves since S2.2 task 5b (`installations.rs` `accept_update`): a missing
 //!   revision `ERR_PRECONDITION_REQUIRED`, a stale one `ERR_REVISION_CONFLICT`, then the same 202 shape. The card's
@@ -23,7 +26,8 @@ use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::envelope::ResponseHeader;
 use nv_stx_errors::mgt;
 use nv_stx_mgmt_api::installation::{
-    INSTALLATIONS_PATH, InstallationAccepted, InstallationCreate, plugin_change_warning,
+    INSTALLATIONS_PATH, InstallationAccepted, InstallationCreate, STATE_INSTALLED,
+    plugin_change_warning,
 };
 use nv_stx_mgmt_api::operation::{
     Operation, OperationKind, OperationRecord, OperationState, Origin,
@@ -35,6 +39,8 @@ use super::super::super::rollout::install::OPERATIONS_PATH;
 use super::*;
 
 const INSTANCE: &str = "cp-023";
+/// The double's key for a plugin-form installation (it has no hosted instance).
+const PLUGIN_SLOT: &str = "plugin";
 
 /// Whether `path` is one of the double's installation or operation routes.
 pub(super) fn is_route(path: &str) -> bool {
@@ -98,6 +104,8 @@ pub(super) struct InstallCard {
     pub(super) refuse_reads: Option<ErrorCode>,
     /// Reads answered `running` before an operation settles.
     pub(super) running_reads: u32,
+    /// The staged releases the card's verified record calls `plugin` (the rest are providers).
+    pub(super) plugin_releases: Vec<String>,
 }
 
 impl InstallCard {
@@ -175,8 +183,14 @@ impl InstallCard {
     }
 }
 
+/// The card's answer to a create or PATCH: 201 for a plugin create (`state: installed`), else 202.
 fn located(v: &serde_json::Value) -> ChannelResponse {
-    let mut r = answer(202, v);
+    let status = if v["state"] == STATE_INSTALLED {
+        201
+    } else {
+        202
+    };
+    let mut r = answer(status, v);
     let op = v["operation"]["id"].as_str().unwrap();
     r.headers
         .push((ResponseHeader::Location, format!("{OPERATIONS_PATH}/{op}")));
@@ -279,9 +293,16 @@ impl Card {
                     if req.check().is_err() {
                         return refusal(mgt::MGT_FIELD_INVALID);
                     }
-                    // the console's install jobs always name the hosted instance
-                    let Some(target_instance) = req.target_instance.clone() else {
-                        return refusal(mgt::MGT_FIELD_INVALID);
+                    // the agent's two forms (S2.7 3e B1, `mgmt/installations.rs`): a staged plugin release takes no
+                    // target_instance (its installation is the plugin's own slot here), a provider release names
+                    // its hosted instance; either mismatch is the card's `validation_failed` on target_instance
+                    let plugin = card
+                        .plugin_releases
+                        .contains(&req.release.artifact_digest.to_string());
+                    let target_instance = match (plugin, req.target_instance.clone()) {
+                        (true, None) => PLUGIN_SLOT.to_owned(),
+                        (false, Some(t)) => t,
+                        _ => return refusal(mgt::MGT_FIELD_INVALID),
                     };
                     let current = card.generations.get(&target_instance).copied().unwrap_or(0);
                     if req.expected_generation.get() != current {
@@ -308,7 +329,16 @@ impl Card {
                         }
                     };
                     let effect = Effect::Generation(target_instance.clone(), current + 1);
-                    located(&card.start(&key, &op.body, &id, effect))
+                    let mut v = card.start(&key, &op.body, &id, effect);
+                    if plugin {
+                        // the agent's plugin create answers 201 with `state: installed` (S2.7 3e B1), the provider
+                        // create 202 without it; a replay answers the same
+                        v["state"] = STATE_INSTALLED.into();
+                        if let Some(r) = card.replies.get_mut(&key) {
+                            r.1 = v.clone();
+                        }
+                    }
+                    located(&v)
                 }
                 ("PATCH", path) => {
                     let id = path
@@ -582,6 +612,258 @@ fn install_update_and_set_state_each_reach_active_with_their_card_state() {
         })
         .unwrap();
     assert_eq!(kinds, [3, 4, 5], "install, update, set_state");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The XO's S2.6 MAJOR (17 Nov): a cached `plugin` release installs by the card's plugin form (S2.7 3e B1).
+/// ALLOW: the install job freezes no `target_instance`, stages the release, sends the create without one (exactly the
+/// card's plugin-form v1 body) and reaches `active` with the delivered digest and generation 1, the job `completed`.
+/// DENY at create, nothing recorded and nothing sent: a plugin naming an instance (the card would refuse it), and a
+/// provider naming none. PRESERVE: a provider install on the same card still sends its hosted instance and reaches
+/// `active`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_plugin_release_installs_by_the_plugin_form_and_a_provider_keeps_its_instance() {
+    let (d, c, admin) = served("install-plugin-form");
+    let nd = card_with(&c, 0xD9, &ALL);
+    let card = Card::default();
+    let mut plugin = cache(&c, &bytes(31));
+    plugin.kind = "plugin".to_owned();
+    seed(&c, vec![Rec::Cache(plugin.clone())]);
+    let kinds = c
+        .store()
+        .read(|e: &Enrollment| {
+            e.cache
+                .iter()
+                .filter(|x| x.artifact == plugin.artifact)
+                .map(|x| x.kind.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(kinds, ["plugin"], "the entry is the plugin's");
+    card.inst
+        .lock()
+        .unwrap()
+        .plugin_releases
+        .push(plugin.artifact.clone());
+    let plugin_body = |expected: &str| {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&install_body(&plugin.artifact, &nd, "install", expected))
+                .unwrap();
+        v["create"]
+            .as_object_mut()
+            .unwrap()
+            .remove("target_instance");
+        serde_json::to_vec(&v).unwrap()
+    };
+
+    // DENY: a plugin naming an instance (the card's provider form) is refused at create, nothing sent
+    assert_eq!(
+        refused(create(
+            &c,
+            &admin,
+            "ik_plugin_form_000001",
+            &install_body(&plugin.artifact, &nd, "install", "0"),
+        )),
+        mgt::MGT_FIELD_INVALID
+    );
+    // DENY: a provider naming none
+    let provider = cache(&c, &bytes(32));
+    let mut no_instance: serde_json::Value =
+        serde_json::from_slice(&install_body(&provider.artifact, &nd, "install", "0")).unwrap();
+    no_instance["create"]
+        .as_object_mut()
+        .unwrap()
+        .remove("target_instance");
+    assert_eq!(
+        refused(create(
+            &c,
+            &admin,
+            "ik_plugin_form_000002",
+            &serde_json::to_vec(&no_instance).unwrap(),
+        )),
+        mgt::MGT_FIELD_INVALID
+    );
+    assert_eq!(jobs(&c), 0, "nothing recorded");
+    assert!(mutations(&card).is_empty(), "nothing sent");
+
+    // ALLOW: the plugin form
+    let v = ok(
+        create(&c, &admin, "ik_plugin_form_000003", &plugin_body("0")),
+        201,
+    );
+    let dj = job_id(&v);
+    assert!(
+        v.get("target_instance").is_none(),
+        "no instance frozen: {v}"
+    );
+    assert_eq!(
+        (v["action"].as_str(), v["expected_generation"].as_u64()),
+        (Some("install"), Some(0))
+    );
+    pass(&c, &card);
+    let sent = mutations(&card);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&sent[0].body).unwrap(),
+        serde_json::json!({
+            "release": {"artifact_digest": plugin.artifact},
+            "expected_generation": "0", "desired_state": "active",
+        }),
+        "exactly the card's plugin-form v1 InstallationCreate"
+    );
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (
+            r.state.as_str(),
+            r.loaded_digest.as_deref(),
+            r.effective_generation,
+            r.error_code.as_deref()
+        ),
+        ("active", Some(plugin.artifact.as_str()), Some(1), None),
+        "{r:?}"
+    );
+    assert!(r.installation_id.is_some(), "{r:?}");
+    assert_eq!(job_state(&c, &dj), "completed");
+
+    // PRESERVE: a provider on the same card still names its instance and reaches active
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_form_000004",
+            &install_body(&provider.artifact, &nd, "install", "0"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    assert_eq!(v["target_instance"].as_str(), Some(INSTANCE));
+    pass(&c, &card);
+    pass(&c, &card);
+    let last = mutations(&card).pop().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&last.body).unwrap()["target_instance"],
+        INSTANCE
+    );
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (r.state.as_str(), r.loaded_digest.as_deref()),
+        ("active", Some(provider.artifact.as_str())),
+        "{r:?}"
+    );
+    assert_eq!(card.inst.lock().unwrap().instance().0, 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// S2.6 (XO MAJOR M1, 17 Nov): the card serves a plugin at generation 0 only (agent `accept_plugin`, no plugin update
+/// route), so the console must never record a plugin update the card will refuse. DENY: an `update` of a cached plugin
+/// release (plugin form, n = 1) is `ERR_UNSUPPORTED` at create, nothing recorded and nothing sent, also after the
+/// plugin is installed. ALLOW: a provider update on the same card, n = 1, still reaches `active` at generation 2.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_plugin_update_is_refused_at_create_and_a_provider_update_still_runs() {
+    let (d, c, admin) = served("install-plugin-update");
+    let nd = card_with(&c, 0xDA, &ALL);
+    let card = Card::default();
+    let mut plugin = cache(&c, &bytes(41));
+    plugin.kind = "plugin".to_owned();
+    seed(&c, vec![Rec::Cache(plugin.clone())]);
+    card.inst
+        .lock()
+        .unwrap()
+        .plugin_releases
+        .push(plugin.artifact.clone());
+    let plugin_body = |action: &str, expected: &str| {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&install_body(&plugin.artifact, &nd, action, expected)).unwrap();
+        v["create"]
+            .as_object_mut()
+            .unwrap()
+            .remove("target_instance");
+        serde_json::to_vec(&v).unwrap()
+    };
+
+    // DENY: a plugin update, before and after the plugin's install
+    assert_eq!(
+        refused(create(
+            &c,
+            &admin,
+            "ik_plugin_update_000001",
+            &plugin_body("update", "1")
+        )),
+        err::ERR_UNSUPPORTED
+    );
+    assert_eq!(jobs(&c), 0, "nothing recorded");
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000002",
+            &plugin_body("install", "0"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    assert_eq!(rollout(&c, &dj).state, "active");
+    let (recorded, sent) = (jobs(&c), mutations(&card).len());
+    assert_eq!(
+        refused(create(
+            &c,
+            &admin,
+            "ik_plugin_update_000003",
+            &plugin_body("update", "1")
+        )),
+        err::ERR_UNSUPPORTED
+    );
+    pass(&c, &card);
+    assert_eq!(
+        (jobs(&c), mutations(&card).len()),
+        (recorded, sent),
+        "nothing recorded, nothing sent"
+    );
+
+    // ALLOW: a provider install then update, n = 1 → 2, on the same card
+    let first = cache(&c, &bytes(42));
+    let second = cache(&c, &bytes(43));
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000004",
+            &install_body(&first.artifact, &nd, "install", "0"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    assert_eq!(rollout(&c, &dj).state, "active");
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000005",
+            &install_body(&second.artifact, &nd, "update", "1"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (
+            r.state.as_str(),
+            r.loaded_digest.as_deref(),
+            r.effective_generation
+        ),
+        ("active", Some(second.artifact.as_str()), Some(2)),
+        "{r:?}"
+    );
+    assert_eq!(card.inst.lock().unwrap().instance().0, 2);
     let _ = std::fs::remove_dir_all(&d);
 }
 
