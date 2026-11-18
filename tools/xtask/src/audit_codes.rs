@@ -131,6 +131,9 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S3.9 slice 5 (the XO's number, 18 November 2026): POST /v1/namespaces/{namespace_id}/jobs, the action of its
+    // mgt.namespace.job_requested record. 116-123 are held by other lanes.
+    (124, "namespaces.jobs.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

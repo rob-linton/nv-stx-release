@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458780, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -669,6 +669,9 @@ pub mod audit_details {
         /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
         #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
+        /// 0x0007001C `mgt.namespace.job_requested` (SEAM-16; S3.9 slice 5).
+        #[prost(message, tag = "458780")]
+        MgtNamespaceJobRequested(super::MgtNamespaceJobRequested),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1063,6 +1066,28 @@ pub struct KmsUnsealShareSubmitted {
     /// The KMS member (16 bytes) when known; else empty.
     #[prost(bytes = "vec", tag = "6")]
     pub member_id: Vec<u8>,
+}
+
+/// `MgtNamespaceJobRequested` (S3.9 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a
+/// job.requested job requested over `POST /v1/namespaces/{namespace_id}/jobs`, written by storage in the request's own
+/// transaction (T1). Never the object key, and the key's fingerprint, never the `Idempotency-Key`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceJobRequested {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The 16-byte `JobId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub job_id: Vec<u8>,
+    /// The 16-byte `BucketId` of the source, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket_id: Vec<u8>,
+    /// The source's public `versionId`: `null` or 27 characters.
+    #[prost(string, tag = "4")]
+    pub source_version_id: String,
+    /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a

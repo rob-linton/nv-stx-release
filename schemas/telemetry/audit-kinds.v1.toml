@@ -759,6 +759,22 @@ details_schema = "audit-event.v1.proto#MgtDevFault"
 owner_seam     = "SEAM-17"
 arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.18.6"
 
+# `job_requested` (S3.9 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): a job.requested job
+# requested over `POST /v1/namespaces/{namespace_id}/jobs` (MGT audit_code 124), written by storage in the request's
+# own transaction (T1) with its idempotency record and its one job.requested outbox event. Never sampled. Actor the
+# dispatch's principal, target the job (`resource_kind` "job", its ID), `action` 124, origin http-cluster. Details: the
+# job, the bucket, the source's public version ID and the request key's fingerprint; never the object key or the
+# Idempotency-Key. A refused or concealed request writes nothing, and an idempotent replay no second record.
+# 0x00070017-1B are held by other lanes' open PRs; 0x0007001D is the next free code.
+[[kind]]
+code           = 0x0007001C
+name           = "mgt.namespace.job_requested"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceJobRequested"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

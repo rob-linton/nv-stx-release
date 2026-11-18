@@ -2426,6 +2426,30 @@
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "JobCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/jobs (S3.9 slice 5, API-P04; SEAM-16 hook job.requested): the exact object version a job.requested job reads. key is the object key, 1 to 1024 bytes of UTF-8 (a longer or invalid key is 422, never truncated). version_id is required: \"null\" is the null version, never the latest",
+        "required": ["bucket_id", "key", "version_id"],
+        "properties": {
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "key": { "type": "string", "minLength": 1, "maxLength": 1024 },
+          "version_id": { "type": "string", "pattern": "^(null|1[0-7][0-9a-hjkmnp-tv-z]{25})$" }
+        }
+      },
+      "JobView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A job.requested job as queued (S3.9 slice 5, API-P04): its ID, its state, its hook and the exact source version it reads. The job runs later, under the bucket's job.requested binding",
+        "required": ["job_id", "state", "hook", "bucket_id", "version_id"],
+        "properties": {
+          "job_id": { "type": "string", "pattern": "^jb_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["queued"] },
+          "hook": { "type": "string", "enum": ["job.requested"] },
+          "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+          "version_id": { "type": "string", "pattern": "^(null|1[0-7][0-9a-hjkmnp-tv-z]{25})$" }
+        }
+      },
       "NamespaceSecurityProfileView": {
         "type": "object",
         "additionalProperties": false,

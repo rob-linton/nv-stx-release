@@ -218,6 +218,7 @@ pub fn route(
         crate::role_bindings::REVOKE_OPERATION => {
             crate::role_bindings::revoke(&request, &TenantHomePrecheck, forward)
         }
+        crate::jobs::OPERATION => crate::jobs::create(&request, &TenantHomePrecheck, forward),
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))
