@@ -39,11 +39,16 @@ struct Fake {
     digest: [u8; 32],
     answers: Vec<Result<GateOutcome, ExtError>>,
     killed: Arc<AtomicBool>,
+    /// What the broker's session would have observed of each call (WP-D2-04 task 7).
+    usage: InvocationUsage,
 }
 
 impl LiveWorker for Fake {
     fn digest(&self) -> [u8; 32] {
         self.digest
+    }
+    fn usage(&self) -> InvocationUsage {
+        self.usage
     }
     fn pid(&self) -> i32 {
         self.pid
@@ -79,6 +84,8 @@ struct Launcher {
     kills: Mutex<Vec<(i32, Arc<AtomicBool>)>>,
     /// The settings each launch was given, in order.
     configs: Mutex<Vec<Vec<u8>>>,
+    /// What each launched worker's session observes of every call (WP-D2-04 task 7).
+    usage: Mutex<InvocationUsage>,
 }
 
 impl Launcher {
@@ -119,6 +126,7 @@ impl WorkerLauncher for Arc<Launcher> {
             digest,
             answers,
             killed,
+            usage: *self.usage.lock().unwrap(),
         }))
     }
 }
@@ -373,6 +381,101 @@ fn deny_a_worker_serving_another_key_and_allow_a_fresh_one_for_the_new_key() {
     assert!(l.killed(102));
 }
 
+/// WP-D2-04 task 7 (SEAM-16 §3.25): with meters, each call that reached the worker is counted once, whatever it
+/// answered, in the series of the broker's worker key and the caller's charge, with what the broker's session observed.
+/// DENY: a call with no charge, on a key with no namespace, or with an input the worker's wire cannot carry (it never
+/// reached the worker) counts nothing.
+#[test]
+fn s34t7_each_call_that_reached_the_worker_is_counted_from_the_brokers_key_and_charge() {
+    use nv_stx_billing::evidence::{Body, decode};
+    use nv_stx_billing::producer::{ProducerEpoch, ProducerId};
+    use nv_stx_types::id::BucketId;
+
+    let l = Arc::new(Launcher::default());
+    *l.usage.lock().unwrap() = InvocationUsage {
+        cpu_ms: 0,
+        output_bytes: 10,
+        egress_bytes: 3,
+    };
+    let meters = Arc::new(
+        PluginMeters::new(
+            ProducerId::from_bytes([0x3C; 16]).unwrap(),
+            0,
+            ProducerEpoch {
+                boot_seq: 1,
+                boot_nonce: 1,
+            },
+            false,
+        )
+        .unwrap(),
+    );
+    let s = WorkerSupervisor::new(l.clone()).with_meters(meters.clone());
+    let mut k = key(4);
+    k.namespace = Some([0x4E; 16]);
+    let charge = InvocationCharge {
+        bucket: Some(BucketId::from_bytes([0xBB; 16]).unwrap()),
+        principal: None,
+    };
+    let none = BindingConfigOffer::default();
+    l.next.lock().unwrap().push(Some((
+        DIGEST,
+        vec![
+            Ok(GateOutcome::Continue),
+            Err(ExtError::HookError),
+            Ok(GateOutcome::Continue),
+        ],
+    )));
+    // ALLOW: three calls on the worker, one of them the author's own error: three invocations
+    for _ in 0..3 {
+        let _ = s.gate_on(&k, &none, None, Some(&charge), hook(), view(&[]), DEADLINE);
+    }
+    // DENY: no charge; a key with no namespace; an input the worker cannot carry (the fake's observe default)
+    let _ = s.gate(&k, hook(), view(&[]), DEADLINE);
+    let _ = s.gate_on(
+        &key(4),
+        &none,
+        None,
+        Some(&charge),
+        hook(),
+        view(&[]),
+        DEADLINE,
+    );
+    let object = ObservedObject {
+        bucket: b"b",
+        key: b"in/a",
+        size: 1,
+        content_type: b"",
+        user_metadata: &[],
+    };
+    let observed = s.observe_on(
+        &k,
+        &none,
+        Some(&charge),
+        HookId::from_name("object.committed").unwrap(),
+        object,
+        DEADLINE,
+        None,
+    );
+    assert_eq!(observed, Err(ExtError::ProviderUnavailable));
+    let sealed = meters.cut(false, true);
+    assert_eq!(sealed.len(), 1);
+    let Some(Body::Counter(c)) = decode(&sealed[0].parts[0]).unwrap().body else {
+        panic!("not a counter checkpoint");
+    };
+    let got: Vec<(u32, u64)> = c
+        .series
+        .iter()
+        .map(|d| (d.meter_ordinal, d.delta))
+        .collect();
+    assert_eq!(got, [(0x0030, 3), (0x0032, 30), (0x0033, 9)]);
+    for d in &c.series {
+        assert_eq!(d.binding_id, vec![0xB1; 16]);
+        assert_eq!(d.binding_generation, 4);
+        assert_eq!(d.bucket_id, vec![0xBB; 16]);
+        assert!(d.principal_id.is_empty(), "no principal: Anonymous");
+    }
+}
+
 /// The real SDK worker through the supervised gate: launched on first dispatch, answers ALLOW and DENY, killed from
 /// outside and replaced by a fresh process, replaced again on a new binding generation, and refused when the pin is
 /// not its bytes.
@@ -622,6 +725,7 @@ fn s37_the_failpoints_take_the_real_timeout_and_crash_paths_on_the_real_worker()
                 &k1,
                 &BindingConfigOffer::default(),
                 Some(object),
+                None,
                 hook(),
                 view(ds),
                 DEADLINE,

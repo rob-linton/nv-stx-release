@@ -2470,6 +2470,7 @@ dependencies = [
  "aws-lc-rs",
  "libc",
  "nv-stx-alloc-count",
+ "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-extension-api",
  "nv-stx-net",
