@@ -158,10 +158,12 @@ fn get_result() -> Vec<u8> {
                 KeyVersionInfo {
                     version: 1,
                     state: 2,
+                    decrypt_only_since_ms: 0,
                 },
                 KeyVersionInfo {
                     version: 2,
                     state: 1,
+                    decrypt_only_since_ms: 0,
                 },
             ],
             more: false,
