@@ -2567,12 +2567,11 @@ async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64
 /// holds the segment, so CP-017 (which proposed it in the CONTROL) proposes 0 candidates after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
-    // boxed: clippy large_futures measured this future at 16400 bytes on S6.23 MAJOR-B's merge of main (19 Nov 2026)
-    let got = Box::pin(scrub_after("s44-hdr", |m| {
+    let got = scrub_after("s44-hdr", |m| {
         let mut b = std::fs::read(&m.source_file).unwrap();
         b[200] ^= 0x01;
         std::fs::write(&m.source_file, b).unwrap();
-    }))
+    })
     .await;
     assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
 }
@@ -2582,8 +2581,7 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
 /// followed by zeros. Nothing is counted or held, and CP-017 still proposes the source segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durable() {
-    // boxed: as the header-fails case's
-    let (corrupt, total, held, candidates) = Box::pin(scrub_after("s44-undurable", |m| {
+    let (corrupt, total, held, candidates) = scrub_after("s44-undurable", |m| {
         for (last, len) in [(0xa1u8, 100usize), (0xa2, 4096 + 8192)] {
             let mut id = m.source.segment_id;
             id[15] = last;
@@ -2595,7 +2593,7 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
             )
             .unwrap();
         }
-    }))
+    })
     .await;
     assert_eq!(
         (corrupt, total, held),
@@ -2614,10 +2612,9 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    // boxed: as the header-fails case's
-    let got = Box::pin(scrub_after("s44-eio", |m| {
+    let got = scrub_after("s44-eio", |m| {
         failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
-    }))
+    })
     .await;
     assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
 }
@@ -2628,8 +2625,7 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
     use nv_stx_cp_014_xfs_store::failpoints;
-    // boxed: as the header-fails case's
-    let (corrupt, total, held, _) = Box::pin(scrub_after("s44-m2", |m| {
+    let (corrupt, total, held, _) = scrub_after("s44-m2", |m| {
         flip_record_byte(&m.source_file, &m.objects[3].1[0]);
         let path = m.source_file.clone();
         failpoints::before_scrub_recheck(m.source.segment_id, move || {
@@ -2639,7 +2635,7 @@ async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
             std::fs::write(&tmp, b).unwrap();
             std::fs::rename(&tmp, &path).unwrap();
         });
-    }))
+    })
     .await;
     assert_eq!(
         (corrupt, total, held),
