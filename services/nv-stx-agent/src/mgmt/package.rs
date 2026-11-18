@@ -2911,7 +2911,7 @@ impl PackageHost {
             return Err("the artifact file is shorter than the received bytes");
         }
         let mut u = upload_of(rec, expires_ms);
-        // SEAM-17 R43 condition 2: the progress file's ranges when it proves them, else the journal's
+        // SEAM-17 INV-MGT-07: the progress file's ranges when it proves them, else the journal's (R43 condition 2)
         match read_progress(&dir, &rec.upload_id, rec.total_size.get(), len) {
             Ok(ranges) => {
                 for r in ranges {
@@ -3668,7 +3668,7 @@ impl PackageHost {
             Some(u) if u.state == UploadState::Open => {
                 let mut received = u.received.clone();
                 merge(&mut received, range);
-                // SEAM-17 R42/R43 (INV-MGT-07): a chunk that grows the ranges rewrites the progress file before its
+                // SEAM-17 INV-MGT-07: (R42, R43) a chunk that grows the ranges rewrites the progress file before its
                 // 200, after its own bytes were fdatasynced, under this lock, so the file holds only ranges whose
                 // bytes are durable (a chunk still in flight is not in `received`) and an acknowledged range survives
                 // a kill. An identical re-send adds nothing and writes nothing. The range is kept only once it is
