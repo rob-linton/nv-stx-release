@@ -562,9 +562,11 @@ pub struct MetadataScope {
     /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
-    /// (S4.19 T3) A `BudgetGrantAdmin` scope's grant: the namespace and SEAM-21 `grant_kind` whose BudgetGrant `0x0A`
-    /// row it may write (beside its tenant's envelope). `None` for every other scope.
-    budget_grant: Option<(NamespaceId, u8)>,
+    /// (S4.19 T3) A `BudgetGrantAdmin` scope's grant: the namespace(s) and SEAM-21 `grant_kind` whose BudgetGrant
+    /// `0x0A` rows it may write (beside its tenant's envelope). Exactly one namespace, except (S4.19 T3 multi-namespace
+    /// user grant) a kind-0x02 issue scope of up to [`MAX_USER_GRANT_BATCH`] distinct namespaces of one user, each from
+    /// its own kernel grant ([`MetadataScope::for_user_budget_grant_issue`]). `None` for every other scope.
+    budget_grant: Option<(Vec<NamespaceId>, u8)>,
     /// (S4.19 T3 user grant) The user a scope acts on, from its kernel-minted grant: a `LimitsAdmin` TenantUser target
     /// (Administrative, no namespace) or a namespace target's install of the user's grant, or a `BudgetGrantAdmin` scope
     /// of `grant_kind` 0x02. `None` for every other scope.
@@ -1756,15 +1758,30 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            budget_grant: Some((namespace, grant_kind)),
+            budget_grant: Some((vec![namespace], grant_kind)),
             target_user: None,
         }
     }
 
     /// (S4.19 T3) A `BudgetGrantAdmin` scope's grant: the namespace and SEAM-21 `grant_kind` it may write; `None` for
-    /// every other scope.
+    /// every other scope and (S4.19 T3 multi-namespace user grant) for a batch issue scope of several namespaces, so a
+    /// caller that expects one grant never mistakes a batch scope for one.
     pub fn budget_grant(&self) -> Option<(NamespaceId, u8)> {
+        match &self.budget_grant {
+            Some((namespaces, kind)) => match namespaces.as_slice() {
+                [one] => Some((*one, *kind)),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// (S4.19 T3 multi-namespace user grant) A `BudgetGrantAdmin` scope's namespaces, in its grants' order, and its
+    /// `grant_kind`; `None` for every other scope.
+    pub fn budget_grant_namespaces(&self) -> Option<(&[NamespaceId], u8)> {
         self.budget_grant
+            .as_ref()
+            .map(|(namespaces, kind)| (namespaces.as_slice(), *kind))
     }
 
     /// The `(tenant, namespace)` header of a namespace scope.
@@ -7733,7 +7750,7 @@ mod budget;
 pub use budget::{
     BudgetGrantKey, FAMILY_BUDGET_GRANT, FAMILY_GRANT_INSTANCE, GrantInstanceKey,
     InfraAuditEventKey, InfraAuditEventRow, InfraAuditHeadKey, InfraAuditHeadRow,
-    MAX_BUDGET_GRANT_SCAN,
+    MAX_BUDGET_GRANT_SCAN, MAX_USER_GRANT_BATCH,
 };
 
 #[cfg(test)]

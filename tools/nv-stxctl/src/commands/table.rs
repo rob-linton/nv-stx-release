@@ -2593,7 +2593,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.limits.update", "LimitsWritten"),
     ("tenants.usage.get", "UsageView"),
     ("tenants.users.limits.get", "UserLimitsView"),
-    ("tenants.users.limits.update", "LimitsWritten"),
+    ("tenants.users.limits.update", "UserLimitsWritten"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

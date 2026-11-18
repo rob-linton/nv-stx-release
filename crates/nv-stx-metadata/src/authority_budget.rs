@@ -12,9 +12,10 @@
 //!
 //! Every body names its own key (R9, `Record::self_key`), so a body is never released under another key (INV-MD-38).
 
-use nv_stx_errors::{NvStxError, md};
+use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{GrantId, NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::context::BudgetGrantAdminGrant;
+use nv_stx_types::id::{CommitId, GrantId, NamespaceId, PrincipalId, TenantId};
 
 use super::{
     Body, DomainClass, KeyBuf, MdError, MetadataScope, NamespaceKey, ReadSetKey, Record, RecordKey,
@@ -41,6 +42,102 @@ pub const FAMILY_GRANT_INSTANCE: u8 = 0x62;
 /// it, read in one bounded prefix read): a caller reads `MAX_BUDGET_GRANT_SCAN + 1` rows and refuses with
 /// `MD_BOUND_EXCEEDED` when that many come back. `MAX_SCAN_READ - 1`, so the probe row fits one scan.
 pub const MAX_BUDGET_GRANT_SCAN: u32 = super::MAX_SCAN_READ - 1;
+
+/// (S4.19 T3 multi-namespace user grant) The most namespaces one kind-0x02 issue scope pins (nv-stx5's bound of 64 for
+/// the user limits PATCH): [`MetadataScope::for_user_budget_grant_issue`] refuses more with `MD_BOUND_EXCEEDED`.
+pub const MAX_USER_GRANT_BATCH: usize = 64;
+
+impl MetadataScope {
+    /// (S4.19 T3 multi-namespace user grant) ONE kind-0x02 `BudgetGrantAdmin` issue scope over several kernel-minted
+    /// grants (consumed) of the same tenant and user, one per namespace, so every grant of a user limits change is
+    /// issued in one infrastructure transaction. Each namespace was checked live under the tenant when its grant was
+    /// minted; the scope pins exactly those namespaces' `(t, 0x02, ns, user)` keys, in the grants' order, and the rest
+    /// of a kind-0x02 scope's pins ([`crate::scope_gate`]). Its deadline is the earliest grant's.
+    ///
+    /// # Errors
+    /// `MD_BOUND_EXCEEDED` for more than [`MAX_USER_GRANT_BATCH`] grants; `MD_SCOPE_VIOLATION` for none, a grant that
+    /// is not kind 0x02, grants of different tenants or users, or a namespace named twice.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grants), never from a request field
+    pub fn for_user_budget_grant_issue(
+        grants: Vec<BudgetGrantAdminGrant>,
+        actor: PrincipalId,
+        commit: CommitId,
+    ) -> Result<Self, MdError> {
+        let first = grants.first().ok_or_else(scope_violation)?;
+        let (tenant, user, mut deadline) = (first.tenant(), first.user(), first.deadline());
+        let user = user.ok_or_else(scope_violation)?;
+        let mut namespaces = Vec::with_capacity(grants.len());
+        for g in &grants {
+            if g.grant_kind() != GRANT_KIND_PRINCIPAL_NAMESPACE
+                || g.tenant() != tenant
+                || g.user() != Some(user)
+            {
+                return Err(scope_violation());
+            }
+            deadline = deadline.earliest(g.deadline());
+            namespaces.push(g.namespace());
+        }
+        Self::principal_budget_grant_batch(tenant, namespaces, user, actor, commit, deadline)
+    }
+
+    /// (S4.19 T3 multi-namespace user grant) A test batch issue scope that no kernel minted, as
+    /// [`MetadataScope::for_user_budget_grant_issue`] builds one (the same checks). `test-doubles` only.
+    ///
+    /// # Errors
+    /// As [`MetadataScope::for_user_budget_grant_issue`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_principal_budget_grant_issue(
+        tenant: TenantId,
+        namespaces: &[NamespaceId],
+        user: PrincipalId,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        Self::principal_budget_grant_batch(
+            tenant,
+            namespaces.to_vec(),
+            user,
+            actor,
+            commit,
+            deadline,
+        )
+    }
+
+    fn principal_budget_grant_batch(
+        tenant: TenantId,
+        namespaces: Vec<NamespaceId>,
+        user: PrincipalId,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-08: (nv-stx5's bound) a batch above the bound is refused, never truncated
+        if namespaces.len() > MAX_USER_GRANT_BATCH {
+            return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+        }
+        let first = *namespaces.first().ok_or_else(scope_violation)?;
+        let distinct = namespaces
+            .iter()
+            .enumerate()
+            .all(|(i, a)| namespaces.iter().skip(i.saturating_add(1)).all(|b| a != b));
+        if !distinct {
+            return Err(scope_violation());
+        }
+        let mut s = Self::budget_grant_admin(
+            tenant,
+            first,
+            GRANT_KIND_PRINCIPAL_NAMESPACE,
+            actor,
+            commit,
+            deadline,
+        );
+        s.budget_grant = Some((namespaces, GRANT_KIND_PRINCIPAL_NAMESPACE));
+        s.target_user = Some(user);
+        Ok(s)
+    }
+}
 
 /// Whether `scope` is a `BudgetGrantAdmin` scope (infrastructure domain, a tenant, no namespace header, a grant) of
 /// `tenant` (`None`: of any tenant).

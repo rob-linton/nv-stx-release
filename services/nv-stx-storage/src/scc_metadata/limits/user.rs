@@ -5,21 +5,27 @@
 //! - Both: `target_chain` exactly `[tenant]`, `path_params` the route's `tenant_id` and `user_id` (nothing else, no
 //!   query); fields 4 and 14 (and 9 for the PATCH). An unparseable or non-canonical `user_id` answers exactly as an
 //!   unknown user does (`ERR_CONCEALED_NOT_FOUND`). The writer scope is a kernel-minted TenantUser `LimitsAdminGrant`.
-//! - `metadata.user_limits.update` (`If-Match` required: the namespace grant's `grant_generation`, 0 for none): the body
-//!   `{"namespaces":[{"namespace_id":"<text>","limits":<LimitsPatch JSON>}]}` is validated before anything is read: a
-//!   top-level user-level `limits` is `ERR_FEATURE_PLANNED`; zero entries, more than one or a duplicate namespace
-//!   `MGT_FIELD_INVALID`; anything else malformed `ADM_LIMIT_ENCODING_INVALID`. CP-019 then decides the caller (the
-//!   tenant's Active root; tenant-scope `tenant.admin` bindings do not resolve on this base: ROOT ONLY; never self) and
-//!   the target (concealed) BEFORE the body's namespace is checked, so a caller who may not write learns nothing of
-//!   which namespaces exist; then an unknown, malformed or another tenant's `namespace_id` is ONE identical
-//!   `MGT_FIELD_INVALID`. The steps' scopes are kernel-minted (issue and accept kind-0x02 `BudgetGrantAdminGrant`s, the
-//!   install a namespace `LimitsAdminGrant` of the user). The 2xx carries the grant generation as its ETag and the T2
-//!   `AuditRef` of the change's `mgt.tenant.limits_updated` event (action 126: actor, root, namespace, user, old and new
-//!   amounts); a no-op (equal amounts) writes and audits nothing.
+//! - `metadata.user_limits.update` (`If-Match` required: the generation every changing entry's grant is at, 0 for
+//!   none; one `If-Match` covers the whole body): the body
+//!   `{"namespaces":[{"namespace_id":"<text>","limits":<LimitsPatch JSON>}, ...]}` is validated before anything is
+//!   read: a top-level user-level `limits` is `ERR_FEATURE_PLANNED`; zero entries, more than
+//!   [`MAX_USER_LIMITS_ENTRIES`] (64) or a duplicate namespace `MGT_FIELD_INVALID`; anything else malformed
+//!   `ADM_LIMIT_ENCODING_INVALID`. CP-019 then decides the caller (the tenant's Active root; tenant-scope `tenant.admin`
+//!   bindings do not resolve on this base: ROOT ONLY; never self) and the target (concealed) BEFORE the body's
+//!   namespaces are checked, so a caller who may not write learns nothing of which namespaces exist; then EVERY entry's
+//!   namespace is checked (no short cut, whatever its position) and an unknown, malformed or another tenant's
+//!   `namespace_id` in any entry is ONE identical `MGT_FIELD_INVALID` with no entry index. The steps' scopes are
+//!   kernel-minted: one kind-0x02 `BudgetGrantAdminGrant` per namespace, all joined into ONE batch issue scope (one
+//!   issue transaction, all or nothing), and per entry a kind-0x02 accept scope and the install's namespace
+//!   `LimitsAdminGrant` of the user. The 2xx carries the changed grants' generation as its ETag, per entry its
+//!   `grant_generation`, `enforced_generation` (the grant's once installed, `"0"` while its install is pending) and
+//!   `apply_state`, and the T2 `AuditRef` of the last of its `mgt.tenant.limits_updated` events (action 126, one per
+//!   namespace entry: actor, root, namespace, user, old and new amounts). A no-op entry (equal amounts) issues and
+//!   installs nothing new but still has its T2 event (old = new), as a one-entry no-op always has.
 //! - `metadata.user_limits.get`: the tenant's root, or the user itself; each of the tenant's namespaces (the verified
 //!   catalog's, at most [`super::TENANT_USAGE_NAMESPACES_MAX`]) is read by point get under its own kind-0x02 scope.
-//!   Not audited. `enforced_generation` is the grant's generation once Accepted (its instance is installed), `apply_state`
-//!   `pending` (nothing charges principal shards yet).
+//!   Not audited. Per namespace, `enforced_generation` is the grant's generation once Accepted (its instance is
+//!   installed), and `apply_state` `pending` (nothing charges principal shards yet), as the PATCH reports them.
 //!
 //! Limits are not access: a grant confers no membership, data right or S3 credential.
 
@@ -29,9 +35,9 @@ use nv_stx_admission::bucket::LimitsPatch;
 use nv_stx_cp_019_tikv_metadata::budget_grant::IssueAuditContext;
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::user_limits::{
-    EnforceUser, PutUserLimitsRequest, UserGrantChange, UserGrantEntry, UserGrantView,
-    UserLimitsCaller, UserLimitsWritten, authorize_user_limits_read, authorize_user_limits_write,
-    put_user_limits, read_user_grant,
+    EnforceUser, EnforceUserEntry, MAX_USER_LIMITS_ENTRIES, PutUserLimitsRequest, UserGrantChange,
+    UserGrantEntry, UserGrantView, UserLimitsCaller, UserLimitsWritten, authorize_user_limits_read,
+    authorize_user_limits_write, put_user_limits, read_user_grant,
 };
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_metadata::records::budget_grant::{
@@ -112,9 +118,7 @@ pub(super) fn parse_body(body: &[u8]) -> Result<Vec<BodyEntry>, ErrorCode> {
         .ok_or(mgt::MGT_FIELD_INVALID)?;
     // nv-stx7's ruling (a): the entry count is a validation error before any authority or namespace read, identical
     // whatever the named namespaces are (no count-path oracle)
-    if entries.is_empty()
-        || entries.len() > nv_stx_cp_019_tikv_metadata::user_limits::MAX_USER_LIMITS_ENTRIES
-    {
+    if entries.is_empty() || entries.len() > MAX_USER_LIMITS_ENTRIES {
         return Err(mgt::MGT_FIELD_INVALID);
     }
     let mut out: Vec<BodyEntry> = Vec::with_capacity(entries.len());
@@ -322,8 +326,44 @@ impl UserLimitsEvent {
     }
 }
 
-/// The 2xx of a committed (or replayed) change: the generation as body and ETag and, when the change wrote, the T2
-/// `AuditRef`; `MD_AMBIGUOUS_COMMIT` carries the writer's CommitId; any other refusal is its problem document.
+/// One namespace grant's `enforced_generation` and `apply_state`, the same for the PATCH's entries and the GET's
+/// namespaces: the grant's generation once installed (Accepted), `"0"` while its install is pending; `apply_state`
+/// `pending` either way (nothing charges principal shards yet, SEAM-21 OD-ADM-10).
+fn enforced_of(generation: u64, installed: bool) -> (String, &'static str) {
+    let enforced = if installed { generation } else { 0 };
+    (enforced.to_string(), "pending")
+}
+
+/// The 2xx body of a committed (or replayed) change: `LimitsWritten`'s fields for the changed grants' generation (CP-023
+/// sets `etag` to the route revision) and, per entry, its grant's generation, `enforced_generation` and `apply_state`.
+pub(super) fn user_written_body(w: &UserLimitsWritten) -> Vec<u8> {
+    let namespaces: Vec<serde_json::Value> = w
+        .entries
+        .iter()
+        .map(|e| {
+            let (enforced, apply_state) = enforced_of(e.generation, e.installed);
+            serde_json::json!({
+                "namespace_id": e.namespace.to_text(),
+                "grant_generation": e.generation.to_string(),
+                "enforced_generation": enforced,
+                "apply_state": apply_state,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "configured_generation": w.generation.to_string(),
+        "enforced_generation": "0",
+        "apply_state": "pending",
+        "etag": format!("\"lim-{}\"", w.generation),
+        "namespaces": namespaces,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The 2xx of a committed (or replayed) change: the generation as ETag, [`user_written_body`] and, when the change
+/// wrote, the T2 `AuditRef`; `MD_AMBIGUOUS_COMMIT` carries the writer's CommitId; any other refusal is its problem
+/// document.
 pub(super) fn user_limits_answer(
     result: Result<UserLimitsWritten, nv_stx_errors::NvStxError>,
     tenant: TenantId,
@@ -337,11 +377,13 @@ pub(super) fn user_limits_answer(
                 grant_generation = w.generation,
                 replayed = w.replayed,
                 audited = w.audit.is_some(),
-                "SCC user limits update: the user's namespace grant committed"
+                entries = w.entries.len(),
+                pending = w.entries.iter().filter(|e| !e.installed).count(),
+                "SCC user limits update: the user's namespace grants committed"
             );
             DispatchResponse {
                 status: 200,
-                body: super::written_body(w.generation),
+                body: user_written_body(&w),
                 etag_revision: Some(w.generation),
                 audit_ref: w.audit.map_or_else(Vec::new, |(seq, event_id)| {
                     AuditRef {
@@ -373,16 +415,13 @@ pub(super) fn user_view(tenant: TenantId, user: PrincipalId, grants: &[UserGrant
     let namespaces: Vec<serde_json::Value> = grants
         .iter()
         .map(|g| {
-            let enforced = if g.state == GRANT_STATE_ACCEPTED {
-                g.generation
-            } else {
-                0
-            };
+            let (enforced, apply_state) =
+                enforced_of(g.generation, g.state == GRANT_STATE_ACCEPTED);
             serde_json::json!({
                 "namespace_id": g.namespace.to_text(),
                 "grant_generation": g.generation.to_string(),
-                "enforced_generation": enforced.to_string(),
-                "apply_state": "pending",
+                "enforced_generation": enforced,
+                "apply_state": apply_state,
                 "limits": amounts_json(&g.amounts),
             })
         })
@@ -404,6 +443,30 @@ fn field_error(code: ErrorCode) -> ErrorCode {
     } else {
         code
     }
+}
+
+/// Every body entry's namespace checked by `check` (the kernel's live namespace check and grant mint), EVERY entry
+/// whatever an earlier one answered, so the work and the answer do not depend on where a bad entry sits: a malformed
+/// `namespace_id` or a concealed refusal in ANY entry is ONE `MGT_FIELD_INVALID` (no entry index, nv-stx7's ruling 2);
+/// otherwise the first other refusal (a dependency failure stays itself); otherwise each entry's checked value, in order.
+pub(super) fn check_namespaces<T>(
+    entries: &[BodyEntry],
+    mut check: impl FnMut(NamespaceId) -> Result<T, ErrorCode>,
+) -> Result<Vec<T>, ErrorCode> {
+    let results: Vec<Result<T, ErrorCode>> = entries
+        .iter()
+        .map(|e| match e.namespace {
+            Some(n) => check(n).map_err(field_error),
+            None => Err(mgt::MGT_FIELD_INVALID),
+        })
+        .collect();
+    if results
+        .iter()
+        .any(|r| matches!(r, Err(c) if *c == mgt::MGT_FIELD_INVALID))
+    {
+        return Err(mgt::MGT_FIELD_INVALID);
+    }
+    results.into_iter().collect()
 }
 
 impl ProductHandler {
@@ -462,6 +525,23 @@ impl ProductHandler {
         actor: PrincipalId,
         deadline: nv_stx_errors::Deadline,
     ) -> Result<(nv_stx_metadata::authority::MetadataScope, u64), ErrorCode> {
+        let (grant, policy) = self.user_budget_grant(tenant, namespace, user, deadline)?;
+        let commit = mint_commit()?;
+        Ok((
+            nv_stx_metadata::authority::MetadataScope::for_budget_grant_admin(grant, actor, commit),
+            policy,
+        ))
+    }
+
+    /// The kernel's kind-0x02 `BudgetGrantAdminGrant` of `(namespace, user)` and the namespace's policy generation:
+    /// `ERR_CONCEALED_NOT_FOUND` for a namespace that is not live under `tenant` (unknown or another tenant's alike).
+    fn user_budget_grant(
+        &self,
+        tenant: TenantId,
+        namespace: NamespaceId,
+        user: PrincipalId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<(nv_stx_types::context::BudgetGrantAdminGrant, u64), ErrorCode> {
         let live = self.live(nv_stx_types::NamespaceScope { tenant, namespace })?;
         let policy = live
             .namespace
@@ -485,11 +565,7 @@ impl ProductHandler {
                 return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
             }
         };
-        let commit = mint_commit()?;
-        Ok((
-            nv_stx_metadata::authority::MetadataScope::for_budget_grant_admin(grant, actor, commit),
-            policy,
-        ))
+        Ok((grant, policy))
     }
 
     /// `metadata.user_limits.get` (module docs).
@@ -590,28 +666,26 @@ impl ProductHandler {
             tracing::info!(code = %e.code(), "SCC user limits update refused by CP-019");
             return problem(e.code(), id);
         }
-        let Some(BodyEntry { namespace, patch }) = input.entries.first() else {
-            return problem(mgt::MGT_FIELD_INVALID, id);
-        };
-        // nv-stx7's ruling 2: unknown, malformed and another tenant's namespace_id are ONE field error
-        let Some(namespace) = *namespace else {
-            return problem(mgt::MGT_FIELD_INVALID, id);
-        };
-        let steps = match self.user_steps(input.tenant, namespace, &input, id, request, boot_epoch)
-        {
+        // nv-stx7's ruling 2: an unknown, malformed or another tenant's namespace_id in ANY entry is ONE field error
+        let steps = match self.user_steps(&input, id, request, boot_epoch) {
             Ok(s) => s,
-            Err(code) => return problem(field_error(code), id),
+            Err(code) => return problem(code, id),
         };
-        let event = UserLimitsEvent {
-            event_id: *steps.t2_event_id.as_bytes(),
-            node: *self.local.issuer.node.as_bytes(),
-            boot_epoch,
-            tenant: input.tenant,
-            actor: *actor.as_bytes(),
-            request_id: *id,
-            occurred_unix_ns: crate::exec::audit_s1::wall_ns(),
-            idempotency_digest: input.caller.actor_key_digest,
-        };
+        let occurred_unix_ns = crate::exec::audit_s1::wall_ns();
+        let events: Vec<UserLimitsEvent> = steps
+            .entries
+            .iter()
+            .map(|e| UserLimitsEvent {
+                event_id: *e.t2_event_id.as_bytes(),
+                node: *self.local.issuer.node.as_bytes(),
+                boot_epoch,
+                tenant: input.tenant,
+                actor: *actor.as_bytes(),
+                request_id: *id,
+                occurred_unix_ns,
+                idempotency_digest: input.caller.actor_key_digest,
+            })
+            .collect();
         let idem = ProfileIdempotency {
             actor,
             key_fingerprint: input.caller.fingerprint,
@@ -622,11 +696,18 @@ impl ProductHandler {
                 .max(1),
             principal_state_generation: input.caller.principal_state_generation,
         };
-        let entries = [UserGrantEntry {
-            namespace,
-            expected_generation: input.if_match,
-            patch,
-        }];
+        // one If-Match covers the whole body: every entry carries it
+        let entries: Vec<UserGrantEntry<'_>> = input
+            .entries
+            .iter()
+            .zip(&steps.entries)
+            .map(|(b, s)| UserGrantEntry {
+                namespace: s.namespace,
+                expected_generation: input.if_match,
+                patch: &b.patch,
+            })
+            .collect();
+        let enforce_entries = steps.enforce_entries();
         let registry = DimensionRegistry::production();
         let result = self.rt.block_on(put_user_limits(
             self.authority.authority(),
@@ -636,18 +717,79 @@ impl ProductHandler {
                 registry: &registry,
                 idem: &idem,
             },
-            &steps.enforce(),
-            move |c| event.draft(c),
+            &EnforceUser {
+                issue_scope: &steps.issue,
+                envelope_id: steps.envelope_id,
+                entries: &enforce_entries,
+            },
+            move |i, c| match events.get(i) {
+                Some(event) => event.draft(c),
+                None => Err(nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build()),
+            },
         ));
         user_limits_answer(result, input.tenant, id, commit)
     }
 
-    /// The steps' kernel-minted scopes and fresh identities (CommitId, GrantId, AuditEventId and OutboxEventId are the
-    /// storage kernel's to mint, SEAM-02).
-    fn user_steps(
+    /// One body namespace's kernel grants from ONE live read: the issue's and the acceptance's kind-0x02
+    /// `BudgetGrantAdminGrant`s and the install's namespace `LimitsAdminGrant` of the user, with the namespace's policy
+    /// generation; `ERR_CONCEALED_NOT_FOUND` for a namespace that is not live under `tenant` (unknown or another
+    /// tenant's alike).
+    fn user_entry_grants(
         &self,
         tenant: TenantId,
         namespace: NamespaceId,
+        user: PrincipalId,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Result<EntryGrants, ErrorCode> {
+        let live = self.live(nv_stx_types::NamespaceScope { tenant, namespace })?;
+        let policy_generation = live
+            .namespace
+            .as_ref()
+            .map_or(0, |n| n.policy_generation.get());
+        let refused = |e: nv_stx_types::DomainError| {
+            if matches!(e, nv_stx_types::DomainError::ScopeMismatch) {
+                err::ERR_CONCEALED_NOT_FOUND
+            } else {
+                tracing::warn!(refusal = ?e, "SCC user limits: a step's grant refused");
+                err::ERR_DEPENDENCY_UNAVAILABLE
+            }
+        };
+        let budget = || {
+            nv_stx_kernel::authority::mint_budget_grant_admin_grant(
+                &live,
+                &self.local,
+                tenant,
+                namespace,
+                GRANT_KIND_PRINCIPAL_NAMESPACE,
+                Some(user),
+                deadline,
+            )
+            .map_err(refused)
+        };
+        let (issue, accept) = (budget()?, budget()?);
+        let install = nv_stx_kernel::authority::mint_user_limits_admin_grant(
+            &live,
+            &self.local,
+            tenant,
+            Some(namespace),
+            user,
+            deadline,
+        )
+        .map_err(refused)?;
+        Ok(EntryGrants {
+            namespace,
+            issue,
+            accept,
+            install,
+            policy_generation,
+        })
+    }
+
+    /// The steps' kernel-minted scopes and fresh identities (CommitId, GrantId, AuditEventId and OutboxEventId are the
+    /// storage kernel's to mint, SEAM-02): every body namespace checked ([`check_namespaces`]: one field error for any
+    /// refused one), then ONE batch issue scope over all of them and per entry its accept and install scopes and IDs.
+    fn user_steps(
+        &self,
         input: &UserUpdateInput,
         id: &[u8; 16],
         request: &DispatchRequest,
@@ -655,105 +797,125 @@ impl ProductHandler {
     ) -> Result<UserSteps, ErrorCode> {
         let deadline = deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read())?;
         let actor = input.caller.principal;
-        let (issue, policy_generation) =
-            self.user_budget_scope(tenant, namespace, input.user, actor, deadline)?;
-        let (accept, _) = self.user_budget_scope(tenant, namespace, input.user, actor, deadline)?;
-        let live = self.live(nv_stx_types::NamespaceScope { tenant, namespace })?;
-        let install_grant = match nv_stx_kernel::authority::mint_user_limits_admin_grant(
-            &live,
-            &self.local,
-            tenant,
-            Some(namespace),
-            input.user,
-            deadline,
-        ) {
-            Ok(g) => g,
-            Err(nv_stx_types::DomainError::ScopeMismatch) => {
-                return Err(err::ERR_CONCEALED_NOT_FOUND);
-            }
-            Err(e) => {
-                tracing::warn!(refusal = ?e, "SCC user limits: install grant refused");
-                return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
-            }
-        };
-        let install = nv_stx_metadata::authority::MetadataScope::for_limits_admin(
-            install_grant,
-            mint_commit()?,
-            actor,
-        );
+        let grants = check_namespaces(&input.entries, |namespace| {
+            self.user_entry_grants(input.tenant, namespace, input.user, deadline)
+        })?;
         let mut entropy = crate::exec::entropy::OsEntropy::new();
-        let ids = (
-            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::GrantKind>(
-                &mut entropy,
-            ),
-            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::GrantKind>(
-                &mut entropy,
-            ),
-            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::AuditEventKind>(
-                &mut entropy,
-            ),
-            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::AuditEventKind>(
-                &mut entropy,
-            ),
-            nv_stx_kernel::ids::mint::<
-                nv_stx_kernel::ids::Storage,
-                nv_stx_types::id::OutboxEventKind,
-            >(&mut entropy),
-        );
-        let (Ok(grant_id), Ok(envelope_id), Ok(issue_event), Ok(t2_event_id), Ok(limits_event_id)) =
-            ids
-        else {
-            tracing::error!(
-                "SCC user limits update: no GrantId, AuditEventId or OutboxEventId drawn"
-            );
-            return Err(err::ERR_INTERNAL);
+        let drawn = |what: &str| {
+            tracing::error!(what, "SCC user limits update: no fresh ID drawn");
+            err::ERR_INTERNAL
         };
+        let envelope_id = nv_stx_kernel::ids::mint::<
+            nv_stx_kernel::ids::Storage,
+            nv_stx_types::id::GrantKind,
+        >(&mut entropy)
+        .map_err(|_| drawn("GrantId"))?;
+        let occurred_ns = crate::exec::audit_s1::wall_ns();
+        let mut issue_grants = Vec::with_capacity(grants.len());
+        let mut entries = Vec::with_capacity(grants.len());
+        for g in grants {
+            issue_grants.push(g.issue);
+            entries.push(UserEntrySteps {
+                namespace: g.namespace,
+                install: nv_stx_metadata::authority::MetadataScope::for_limits_admin(
+                    g.install,
+                    mint_commit()?,
+                    actor,
+                ),
+                accept: nv_stx_metadata::authority::MetadataScope::for_budget_grant_admin(
+                    g.accept,
+                    actor,
+                    mint_commit()?,
+                ),
+                grant_id: nv_stx_kernel::ids::mint::<
+                    nv_stx_kernel::ids::Storage,
+                    nv_stx_types::id::GrantKind,
+                >(&mut entropy)
+                .map_err(|_| drawn("GrantId"))?,
+                limits_event_id: nv_stx_kernel::ids::mint::<
+                    nv_stx_kernel::ids::Storage,
+                    nv_stx_types::id::OutboxEventKind,
+                >(&mut entropy)
+                .map_err(|_| drawn("OutboxEventId"))?,
+                t2_event_id: nv_stx_kernel::ids::mint::<
+                    nv_stx_kernel::ids::Storage,
+                    nv_stx_types::id::AuditEventKind,
+                >(&mut entropy)
+                .map_err(|_| drawn("AuditEventId"))?,
+                policy_generation: g.policy_generation,
+                audit: IssueAuditContext {
+                    event_id: nv_stx_kernel::ids::mint::<
+                        nv_stx_kernel::ids::Storage,
+                        nv_stx_types::id::AuditEventKind,
+                    >(&mut entropy)
+                    .map_err(|_| drawn("AuditEventId"))?,
+                    occurred_ns,
+                    node: *self.local.issuer.node.as_bytes(),
+                    boot_epoch,
+                    request_id: *id,
+                    idempotency_digest: input.caller.actor_key_digest,
+                },
+            });
+        }
+        // SEAM-03 INV-MD-02: ONE issue scope joined from the kernel's per-namespace grants (all or nothing)
+        let issue = nv_stx_metadata::authority::MetadataScope::for_user_budget_grant_issue(
+            issue_grants,
+            actor,
+            mint_commit()?,
+        )
+        .map_err(|e| {
+            tracing::error!(code = %e.code(), "SCC user limits update: the issue scope was refused");
+            e.code()
+        })?;
         Ok(UserSteps {
             issue,
-            install,
-            accept,
-            grant_id,
             envelope_id,
-            limits_event_id,
-            t2_event_id,
-            policy_generation,
-            audit: IssueAuditContext {
-                event_id: issue_event,
-                occurred_ns: crate::exec::audit_s1::wall_ns(),
-                node: *self.local.issuer.node.as_bytes(),
-                boot_epoch,
-                request_id: *id,
-                idempotency_digest: input.caller.actor_key_digest,
-            },
+            entries,
         })
     }
 }
 
-/// The owned scopes and identities of a user grant change's steps.
-struct UserSteps {
-    issue: nv_stx_metadata::authority::MetadataScope,
+/// One body namespace's kernel grants ([`ProductHandler::user_entry_grants`]).
+struct EntryGrants {
+    namespace: NamespaceId,
+    issue: nv_stx_types::context::BudgetGrantAdminGrant,
+    accept: nv_stx_types::context::BudgetGrantAdminGrant,
+    install: nv_stx_types::context::LimitsAdminGrant,
+    policy_generation: u64,
+}
+
+/// One entry's owned scopes and identities.
+struct UserEntrySteps {
+    namespace: NamespaceId,
     install: nv_stx_metadata::authority::MetadataScope,
     accept: nv_stx_metadata::authority::MetadataScope,
     grant_id: nv_stx_types::id::GrantId,
-    envelope_id: nv_stx_types::id::GrantId,
     limits_event_id: nv_stx_types::id::OutboxEventId,
     t2_event_id: nv_stx_types::id::AuditEventId,
     policy_generation: u64,
     audit: IssueAuditContext,
 }
 
+/// The owned scopes and identities of a user grant change's steps.
+struct UserSteps {
+    issue: nv_stx_metadata::authority::MetadataScope,
+    envelope_id: nv_stx_types::id::GrantId,
+    entries: Vec<UserEntrySteps>,
+}
+
 impl UserSteps {
-    fn enforce(&self) -> EnforceUser<'_> {
-        EnforceUser {
-            issue_scope: &self.issue,
-            install_scope: &self.install,
-            accept_scope: &self.accept,
-            grant_id: self.grant_id,
-            envelope_id: self.envelope_id,
-            limits_event_id: self.limits_event_id,
-            policy_generation: self.policy_generation,
-            audit: self.audit,
-        }
+    fn enforce_entries(&self) -> Vec<EnforceUserEntry<'_>> {
+        self.entries
+            .iter()
+            .map(|e| EnforceUserEntry {
+                install_scope: &e.install,
+                accept_scope: &e.accept,
+                grant_id: e.grant_id,
+                limits_event_id: e.limits_event_id,
+                policy_generation: e.policy_generation,
+                audit: e.audit,
+            })
+            .collect()
     }
 }
 

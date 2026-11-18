@@ -2567,13 +2567,13 @@
       "UserLimitsPatch": {
         "type": "object",
         "additionalProperties": false,
-        "description": "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02): the user's grant per namespace, keyed by namespace_id, each a LimitsPatch of the grant's ceilings (no guarantee or burst). Exactly one entry in this release (zero, more or a duplicate namespace_id is a 422 field error before anything is read); a user-level limits member (the PrincipalEnvelope's own ceiling) is ERR_FEATURE_PLANNED",
+        "description": "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02): the user's grant per namespace, keyed by namespace_id, each a LimitsPatch of the grant's ceilings (no guarantee or burst). 1 to 64 entries (zero, more or a duplicate namespace_id is a 422 field error before anything is read), issued all or nothing in one transaction; an unknown, malformed or another tenant's namespace_id in any entry is one identical 422 field error; a user-level limits member (the PrincipalEnvelope's own ceiling) is ERR_FEATURE_PLANNED",
         "required": ["namespaces"],
         "properties": {
           "namespaces": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 1,
+            "maxItems": 64,
             "items": {
               "type": "object",
               "additionalProperties": false,
@@ -2581,6 +2581,33 @@
               "properties": {
                 "namespace_id": { "type": "string" },
                 "limits": { "$ref": "#/components/schemas/LimitsPatch" }
+              }
+            }
+          }
+        }
+      },
+      "UserLimitsWritten": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet). A failed install is reported here, never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
+        "required": ["configured_generation", "enforced_generation", "apply_state", "etag", "namespaces"],
+        "properties": {
+          "configured_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+          "etag": { "type": "string" },
+          "namespaces": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state"],
+              "properties": {
+                "namespace_id": { "type": "string" },
+                "grant_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "apply_state": { "type": "string", "enum": ["pending", "applied"] }
               }
             }
           }

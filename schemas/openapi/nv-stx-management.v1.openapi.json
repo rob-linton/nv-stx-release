@@ -3731,7 +3731,7 @@
       },
       "UserLimitsPatch": {
         "additionalProperties": false,
-        "description": "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02): the user's grant per namespace, keyed by namespace_id, each a LimitsPatch of the grant's ceilings (no guarantee or burst). Exactly one entry in this release (zero, more or a duplicate namespace_id is a 422 field error before anything is read); a user-level limits member (the PrincipalEnvelope's own ceiling) is ERR_FEATURE_PLANNED",
+        "description": "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02): the user's grant per namespace, keyed by namespace_id, each a LimitsPatch of the grant's ceilings (no guarantee or burst). 1 to 64 entries (zero, more or a duplicate namespace_id is a 422 field error before anything is read), issued all or nothing in one transaction; an unknown, malformed or another tenant's namespace_id in any entry is one identical 422 field error; a user-level limits member (the PrincipalEnvelope's own ceiling) is ERR_FEATURE_PLANNED",
         "properties": {
           "namespaces": {
             "items": {
@@ -3743,7 +3743,7 @@
               "required": ["namespace_id", "limits"],
               "type": "object"
             },
-            "maxItems": 1,
+            "maxItems": 64,
             "minItems": 1,
             "type": "array"
           }
@@ -3796,6 +3796,39 @@
           "user_id": { "type": "string" }
         },
         "required": ["tenant_id", "user_id", "namespaces"],
+        "type": "object"
+      },
+      "UserLimitsWritten": {
+        "additionalProperties": false,
+        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet). A failed install is reported here, never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
+        "properties": {
+          "apply_state": { "enum": ["pending", "applied"], "type": "string" },
+          "configured_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "etag": { "type": "string" },
+          "namespaces": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "apply_state": { "enum": ["pending", "applied"], "type": "string" },
+                "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "grant_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                "namespace_id": { "type": "string" }
+              },
+              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state"],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        },
+        "required": [
+          "configured_generation",
+          "enforced_generation",
+          "apply_state",
+          "etag",
+          "namespaces"
+        ],
         "type": "object"
       },
       "VerificationResult": {
@@ -7771,9 +7804,9 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/LimitsWritten" } }
+              "application/json": { "schema": { "$ref": "#/components/schemas/UserLimitsWritten" } }
             },
-            "description": "The user's grant generation in the namespace"
+            "description": "The user's grant generation and each namespace entry's apply state"
           },
           "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Problem" },
@@ -7790,7 +7823,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Change a tenant user's grant in one namespace (S4.19 T3 user grant; SEAM-21 §3.8 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04). The tenant's root only in this release (mgmt:tenants.users.limits.update, held by tenant.admin; tenant-scope bindings do not resolve yet), never the user itself (INV-AUZ-59); namespace.admin and members are 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404; an unknown, malformed or another tenant's namespace_id is one identical 422 field error. Exactly one namespace entry; a user-level ceiling and any decrease are ERR_FEATURE_PLANNED. One infrastructure transaction keeps the sum of the user's grants within its envelope and the grant within its namespace's grant (ADM_PARENT_LIMIT, never clamped), then the namespace installs it (0x06 shards, limits.changed). If-Match is the revision of the user's grant in that namespace, its generation + 1 (\"r1\" for no grant yet); Idempotency-Key is required. Audited as mgt.tenant.limits_updated (action 126) in the tenant's T2 stream. A grant confers no access",
+        "summary": "Change a tenant user's grants in 1 to 64 namespaces (S4.19 T3 user grant; SEAM-21 §3.8 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04). The tenant's root only in this release (mgmt:tenants.users.limits.update, held by tenant.admin; tenant-scope bindings do not resolve yet), never the user itself (INV-AUZ-59); namespace.admin and members are 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404; an unknown, malformed or another tenant's namespace_id in any entry is one identical 422 field error. Zero, more than 64 or a duplicate namespace_id is a 422 field error before anything is read; a user-level ceiling and a decrease in any entry are ERR_FEATURE_PLANNED for the whole body. One infrastructure transaction issues every entry, all or nothing: the sum of the user's grants and the body's new amounts within its envelope and each grant within its own namespace's grant (ADM_PARENT_LIMIT, never clamped); then each namespace installs its grant (0x06 shards, its own limits.changed), and an install that fails stays pending and is reported per entry. One If-Match covers the body: the revision every changing entry's grant is at, its generation + 1 (\"r1\" for no grant yet); Idempotency-Key is required. Audited as one mgt.tenant.limits_updated (action 126) per namespace entry in the tenant's T2 stream. A grant confers no access",
         "x-nv-stx-action": "mgmt:tenants.users.limits.update",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,

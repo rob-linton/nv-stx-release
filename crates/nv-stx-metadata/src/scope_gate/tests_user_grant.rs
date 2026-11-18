@@ -611,3 +611,108 @@ fn s419_t3_a_user_install_writes_its_own_users_rows_only() {
         "the TenantUser writer's shard",
     );
 }
+
+fn batch(namespaces: &[NamespaceId]) -> Result<MetadataScope, MdError> {
+    MetadataScope::for_test_principal_budget_grant_issue(
+        tenant(),
+        namespaces,
+        p(USER),
+        p(ACTOR),
+        commit(),
+        deadline(),
+    )
+}
+
+/// (S4.19 T3 multi-namespace user grant) ALLOW: a kind-0x02 batch issue scope over namespaces 2 and 3 admits exactly
+/// both namespaces' (t, 0x02, ns, user) grants beside a kind-0x02 scope's other pins, and inserts either grant; a batch
+/// of one admits exactly what the single kind-0x02 scope does. DENY: the batch reaches no other user's grant, no other
+/// tenant's, no 0x01 grant and no envelope but its user's; a single kind-0x02 scope of namespace 2 cannot write
+/// namespace 3's grant; the constructor refuses no namespace, a duplicate (MD_SCOPE_VIOLATION) and 65 namespaces
+/// (MD_BOUND_EXCEEDED: nv-stx5's bound of 64, never truncated), and admits exactly 64; a batch of several answers no
+/// single `budget_grant()`, so no single-grant caller mistakes it for one.
+#[test]
+fn s419_t3_a_batch_issue_scope_pins_exactly_its_namespaces_grants() {
+    let s = batch(&[ns(2), ns(3)]).unwrap();
+    assert_eq!(s.budget_grant(), None);
+    assert_eq!(
+        s.budget_grant_namespaces(),
+        Some(([ns(2), ns(3)].as_slice(), 0x02))
+    );
+    let mut g = ScopeGate::new(&s).unwrap();
+    assert_eq!(
+        admitted(&g),
+        vec![
+            "k2 grant",
+            "0x04 envelope",
+            "k2 grant in another namespace",
+            "tenant record",
+            "actor 0x04",
+            "user 0x04"
+        ]
+    );
+    let t = *tenant().as_bytes();
+    let v = BudgetGrant::default();
+    for n in [2u8, 3] {
+        g.put(
+            &grant_bytes(t, 0x02, Some([n; 16]), Some(USER)),
+            &v,
+            Some(None),
+        )
+        .unwrap();
+    }
+    scope_violation(
+        g.put(
+            &grant_bytes(t, 0x02, Some([4; 16]), Some(USER)),
+            &v,
+            Some(None),
+        ),
+        "a namespace outside the batch",
+    );
+    scope_violation(
+        g.put(
+            &grant_bytes(t, 0x02, Some([3; 16]), Some(OTHER_USER)),
+            &v,
+            Some(None),
+        ),
+        "another user's grant in a batch namespace",
+    );
+    let one = batch(&[ns(2)]).unwrap();
+    assert_eq!(one.budget_grant(), Some((ns(2), 0x02)));
+    assert_eq!(
+        admitted(&ScopeGate::new(&one).unwrap()),
+        admitted(&ScopeGate::new(&kind2()).unwrap())
+    );
+    let mut single = ScopeGate::new(&kind2()).unwrap();
+    scope_violation(
+        single.put(
+            &grant_bytes(t, 0x02, Some([3; 16]), Some(USER)),
+            &v,
+            Some(None),
+        ),
+        "a single kind-0x02 scope writing another namespace's grant",
+    );
+    assert_eq!(
+        batch(&[]).unwrap_err().code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(
+        batch(&[ns(2), ns(3), ns(2)]).unwrap_err().code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION
+    );
+    let many: Vec<NamespaceId> = (0x10..=0x50u8).map(ns).collect();
+    assert_eq!(many.len(), 65);
+    assert_eq!(
+        batch(&many).unwrap_err().code(),
+        nv_stx_errors::md::MD_BOUND_EXCEEDED
+    );
+    let full = batch(&many[..64]).unwrap();
+    let fg = ScopeGate::new(&full).unwrap();
+    for n in 0x10..=0x4Fu8 {
+        fg.get::<BudgetGrant>(&grant_bytes(t, 0x02, Some([n; 16]), Some(USER)))
+            .unwrap();
+    }
+    scope_violation(
+        fg.get::<BudgetGrant>(&grant_bytes(t, 0x02, Some([0x50; 16]), Some(USER))),
+        "the 65th namespace",
+    );
+}

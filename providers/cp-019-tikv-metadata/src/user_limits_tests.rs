@@ -48,55 +48,85 @@ fn writer(who: PrincipalId, target: PrincipalId) -> MetadataScope {
         Some(who),
     )
 }
+/// The steps' scopes of a change of `target`'s grants in `namespaces` (in order): ONE batch issue scope, and per entry
+/// its install and single accept scope, every CommitId distinct.
 struct Steps {
     issue: MetadataScope,
-    install: MetadataScope,
-    accept: MetadataScope,
+    /// Per entry: (install, accept).
+    entries: Vec<(MetadataScope, MetadataScope)>,
 }
 impl Steps {
     fn of(ns: u8, who: PrincipalId, target: PrincipalId) -> Self {
-        let budget = |c| {
-            MetadataScope::for_test_principal_budget_grant_admin(
+        Self::many(&[ns], who, target)
+    }
+    fn many(nss: &[u8], who: PrincipalId, target: PrincipalId) -> Self {
+        let ids: Vec<NamespaceId> = nss.iter().map(|n| namespace(*n)).collect();
+        let entries = nss
+            .iter()
+            .zip(0u8..)
+            .map(|(n, i)| {
+                (
+                    MetadataScope::for_test_user_limits_admin(
+                        tenant(),
+                        Some(namespace(*n)),
+                        target,
+                        commit(0x01 + i),
+                        deadline(),
+                        Some(who),
+                    ),
+                    MetadataScope::for_test_principal_budget_grant_admin(
+                        tenant(),
+                        namespace(*n),
+                        target,
+                        who,
+                        commit(0x41 + i),
+                        deadline(),
+                    ),
+                )
+            })
+            .collect();
+        Self {
+            issue: MetadataScope::for_test_principal_budget_grant_issue(
                 tenant(),
-                namespace(ns),
+                &ids,
                 target,
                 who,
-                commit(c),
+                commit(0xB1),
                 deadline(),
             )
-        };
-        Self {
-            issue: budget(0xB1),
-            install: MetadataScope::for_test_user_limits_admin(
-                tenant(),
-                Some(namespace(ns)),
-                target,
-                commit(0xB2),
-                deadline(),
-                Some(who),
-            ),
-            accept: budget(0xB3),
+            .unwrap(),
+            entries,
         }
     }
-    fn enforce(&self) -> EnforceUser<'_> {
-        EnforceUser {
-            issue_scope: &self.issue,
-            install_scope: &self.install,
-            accept_scope: &self.accept,
-            grant_id: GrantId::from_bytes([0x49; 16]).unwrap(),
-            envelope_id: GrantId::from_bytes([0xE8; 16]).unwrap(),
-            limits_event_id: OutboxEventId::from_bytes([0xE4; 16]).unwrap(),
-            policy_generation: 1,
-            audit: IssueAuditContext {
-                event_id: AuditEventId::from_bytes([0xA8; 16]).unwrap(),
-                occurred_ns: 1_800_000_000_000_000_000,
-                node: [0x0D; 16],
-                boot_epoch: 1,
-                request_id: [0x52; 16],
-                idempotency_digest: None,
-            },
-        }
+    /// The first entry's install scope.
+    fn install(&self) -> &MetadataScope {
+        &self.entries[0].0
     }
+    fn enforce_entries(&self) -> Vec<EnforceUserEntry<'_>> {
+        self.entries
+            .iter()
+            .zip(0u8..)
+            .map(|((install, accept), i)| EnforceUserEntry {
+                install_scope: install,
+                accept_scope: accept,
+                grant_id: GrantId::from_bytes([0x49 + i; 16]).unwrap(),
+                limits_event_id: OutboxEventId::from_bytes([0x10 + i; 16]).unwrap(),
+                policy_generation: 1,
+                audit: IssueAuditContext {
+                    event_id: AuditEventId::from_bytes([0xA8 + i; 16]).unwrap(),
+                    occurred_ns: 1_800_000_000_000_000_000,
+                    node: [0x0D; 16],
+                    boot_epoch: 1,
+                    request_id: [0x52; 16],
+                    idempotency_digest: None,
+                },
+            })
+            .collect()
+    }
+}
+/// The fresh GrantId of entry `i`'s grant.
+fn grant_id(i: u8) -> GrantId {
+    GrantId::from_bytes([0x49 + i; 16]).unwrap()
 }
 fn ceiling(v: LimitValue) -> LimitsPatch {
     LimitsPatch {
@@ -121,7 +151,7 @@ fn idem(fp: u64, who: PrincipalId, generation: u64) -> ProfileIdempotency {
         principal_state_generation: generation,
     }
 }
-fn audit_of(c: &UserGrantChange) -> Result<(AdminAuditDraft, [u8; 16]), MdError> {
+fn audit_of(i: usize, c: &UserGrantChange) -> Result<(AdminAuditDraft, [u8; 16]), MdError> {
     Ok((
         AdminAuditDraft::new(
             format!(
@@ -130,7 +160,7 @@ fn audit_of(c: &UserGrantChange) -> Result<(AdminAuditDraft, [u8; 16]), MdError>
             )
             .into_bytes(),
         ),
-        [0xAF; 16],
+        [0xAF ^ u8::try_from(i).unwrap(); 16],
     ))
 }
 /// Stores `record` at `key` as CP-019 stores it (owner `owner`, at `revision`), read back through CP-019's decoder.
@@ -204,9 +234,21 @@ fn put_as(
     entries: &[UserGrantEntry<'_>],
     fp: u64,
 ) -> Result<UserLimitsWritten, MdError> {
-    let ns = entries.first().map_or(2, |e| e.namespace.as_bytes()[0]);
+    // the harness's steps: one per distinct entry namespace, at most the batch bound (a body the request refuses before
+    // anything is read still needs a well-formed harness: an empty one gets namespace 2's)
+    let mut nss: Vec<u8> = Vec::new();
+    for e in entries {
+        let n = e.namespace.as_bytes()[0];
+        if !nss.contains(&n) && nss.len() < MAX_USER_GRANT_BATCH {
+            nss.push(n);
+        }
+    }
+    if nss.is_empty() {
+        nss.push(2);
+    }
     let w = writer(who, target);
-    let steps = Steps::of(ns, who, target);
+    let steps = Steps::many(&nss, who, target);
+    let enforce_entries = steps.enforce_entries();
     block_on(put_user_limits(
         mem,
         &PutUserLimitsRequest {
@@ -215,7 +257,11 @@ fn put_as(
             registry: &DimensionRegistry::production(),
             idem: &idem(fp, who, generation),
         },
-        &steps.enforce(),
+        &EnforceUser {
+            issue_scope: &steps.issue,
+            envelope_id: GrantId::from_bytes([0xE8; 16]).unwrap(),
+            entries: &enforce_entries,
+        },
         audit_of,
     ))
 }
@@ -297,10 +343,11 @@ fn allow_the_root_sets_a_users_grant_with_one_install_one_event_and_one_t2_row()
             amount: LimitValue::UnlimitedWithinParent.to_bytes(),
         }]
     );
-    let install = Steps::of(2, actor(), user()).install;
+    let steps = Steps::of(2, actor(), user());
+    let install = steps.install();
     let inst = mem
         .get::<GrantInstance>(
-            &install,
+            install,
             &GrantInstanceKey {
                 grant_kind: 2,
                 grant: GrantId::from_bytes([0x49; 16]).unwrap(),
@@ -314,7 +361,7 @@ fn allow_the_root_sets_a_users_grant_with_one_install_one_event_and_one_t2_row()
     );
     let shard = mem
         .get::<UsageCounterShard>(
-            &install,
+            install,
             &UsageCounterShardKey::principal_in_namespace(user(), 4, 0),
         )
         .unwrap()
@@ -518,11 +565,12 @@ fn deny_above_the_namespace_ceiling_or_the_users_envelope_a_decrease_and_a_stale
     assert_eq!(grant(&mem, 2, user()).unwrap().amounts, max(400));
 }
 
-/// DENY (nv-stx7's ruling (a), (b)): a 2-entry body, a 0-entry body and a duplicate namespace are refused before
-/// anything is read, whatever the namespaces are; nothing is written and nothing audited as a grant. A guarantee is
-/// ERR_FEATURE_PLANNED; a dimension not settable at the Principal scope is ADM_DIMENSION_UNSUPPORTED.
+/// DENY (nv-stx7's ruling (a), (b); bound 64): a 65-entry body (namespaces with and without grants), a duplicate
+/// namespace (first and last) and a 0-entry body are refused before anything is read, whatever the namespaces are;
+/// nothing is written, read past the PRE or audited as a grant. A guarantee is ERR_FEATURE_PLANNED; a dimension not
+/// settable at the Principal scope is ADM_DIMENSION_UNSUPPORTED.
 #[test]
-fn deny_a_two_entry_or_empty_body_writes_and_audits_nothing() {
+fn deny_a_65_entry_duplicate_or_empty_body_writes_and_audits_nothing() {
     let mem = store();
     let p = ceiling(LimitValue::Max(10));
     let e = |n| UserGrantEntry {
@@ -530,16 +578,24 @@ fn deny_a_two_entry_or_empty_body_writes_and_audits_nothing() {
         expected_generation: 0,
         patch: &p,
     };
+    let sixty_five: Vec<_> = (0x10..=0x50u8).map(e).collect();
+    assert_eq!(sixty_five.len(), MAX_USER_LIMITS_ENTRIES + 1);
+    let with_known: Vec<_> = [2u8].into_iter().chain(0x10..=0x4Fu8).map(e).collect();
+    assert_eq!(with_known.len(), 65);
     for (what, entries) in [
-        ("two", vec![e(2), e(3)]),
+        ("65", sixty_five),
+        ("65 with a granted namespace", with_known),
         ("duplicate", vec![e(2), e(2)]),
+        ("duplicate last", vec![e(2), e(3), e(4), e(3)]),
         ("zero", vec![]),
     ] {
+        let begins = mem.begins();
         assert_eq!(
             code(put_as(&mem, actor(), user(), GEN, &entries, 30)),
             adm::ADM_LIMIT_ENCODING_INVALID,
             "{what}"
         );
+        assert_eq!(mem.begins(), begins, "{what}: nothing read");
     }
     let mut g = ceiling(LimitValue::Max(10));
     if let Some((_, t)) = g.set.first_mut() {
@@ -581,4 +637,326 @@ fn a_granted_non_member_still_holds_no_binding_in_the_namespace() {
         MetadataScope::for_test_namespace_authz_read(tenant(), namespace(2), user(), deadline());
     let facts = block_on(read_namespace_authz(&mem, &s)).unwrap();
     assert!(facts.bindings.is_empty());
+}
+
+// ---- S4.19 T3 multi-namespace user grant (WP-D3-19 task 3: two-step user grants across namespaces) ----
+
+/// The `limits.changed` events in namespace `ns`'s outbox.
+fn limits_changed_in(mem: &Mem, ns: u8) -> usize {
+    mem.snapshot()
+        .iter()
+        .filter(|(k, _)| {
+            nv_stx_metadata::key::read_header(k).is_ok_and(|(h, _)| {
+                h.family == 0x70
+                    && h.domain == DomainClass::Namespace
+                    && h.namespace == Some([ns; 16])
+            })
+        })
+        .filter(|(k, v)| {
+            crate::authority::decode_record::<nv_stx_metadata::records::outbox::OutboxEvent>(k, v)
+                .unwrap()
+                .record
+                .r#type
+                == nv_stx_metadata::records::outbox::event_type(EventClass::LimitsChanged)
+        })
+        .count()
+}
+/// The user's GrantInstance of entry `i`'s fresh grant, read under namespace `ns`'s install scope.
+fn instance(mem: &Mem, ns: u8, i: u8) -> Option<GrantInstance> {
+    mem.get::<GrantInstance>(
+        Steps::of(ns, actor(), user()).install(),
+        &GrantInstanceKey {
+            grant_kind: 2,
+            grant: grant_id(i),
+        },
+    )
+    .map(|v| v.record)
+}
+/// Root's PATCH of `(namespace, Max(amount))` entries at `If-Match` `expected`.
+fn put_many(
+    mem: &Mem,
+    entries: &[(u8, u64)],
+    expected: u64,
+    fp: u64,
+) -> Result<UserLimitsWritten, MdError> {
+    let patches: Vec<LimitsPatch> = entries
+        .iter()
+        .map(|(_, n)| ceiling(LimitValue::Max(*n)))
+        .collect();
+    let body: Vec<UserGrantEntry<'_>> = entries
+        .iter()
+        .zip(&patches)
+        .map(|((ns, _), p)| UserGrantEntry {
+            namespace: namespace(*ns),
+            expected_generation: expected,
+            patch: p,
+        })
+        .collect();
+    put_as(mem, actor(), user(), GEN, &body, fp)
+}
+/// The user's PrincipalEnvelope of logical_total_bytes `Max(n)`.
+fn plant_envelope(mem: &Mem, n: u64) {
+    let s = Steps::of(2, actor(), user()).issue;
+    let env = BudgetGrant {
+        grant_id: vec![0xE9; 16],
+        grant_kind: u32::from(GRANT_KIND_PRINCIPAL_ENVELOPE),
+        tenant_id: T.to_vec(),
+        namespace_id: vec![0; 16],
+        user_id: user().as_bytes().to_vec(),
+        amounts: max(n),
+        grant_generation: 1,
+        fence: 1,
+        state: GRANT_STATE_ACCEPTED,
+        ..BudgetGrant::default()
+    };
+    plant(
+        mem,
+        BudgetGrantKey::principal_envelope(tenant(), user())
+            .encode(&s)
+            .unwrap(),
+        &env,
+        [0; 16],
+        1,
+    );
+}
+
+/// ALLOW (root PATCHes 3 namespaces in one body): ONE issue transaction issues 3 PrincipalNamespaceGrants (generation
+/// 1, each its own amount) and bootstraps the envelope once; 3 installs (one instance and one `0x06` shard each), 3
+/// `limits.changed` (exactly one per namespace), 3 `adm.budget_grant.issued` (one per grant, in the one issue
+/// transaction) and 3 T2 events (one per namespace grant, in the one record transaction); every entry reports
+/// installed; the GET shows all 3. A replay under the same key writes nothing and reports the same 3 entries.
+#[test]
+fn allow_the_root_patches_three_namespaces_in_one_body() {
+    let mem = store();
+    ns_grant(&mem, 3, 1000);
+    ns_grant(&mem, 4, 1000);
+    let begins = mem.begins();
+    let w = put_many(&mem, &[(2, 100), (3, 200), (4, 300)], 0, 50).unwrap();
+    // PRE, ONE issue, 3 x (install, accept), ONE record
+    assert_eq!(mem.begins() - begins, 1 + 1 + 3 * 2 + 1);
+    assert_eq!((w.generation, w.replayed), (1, false));
+    assert_eq!(w.audit.map(|(seq, _)| seq), Some(3));
+    assert_eq!(
+        w.entries,
+        [2u8, 3, 4]
+            .iter()
+            .map(|n| UserEntryOutcome {
+                namespace: namespace(*n),
+                generation: 1,
+                installed: true,
+            })
+            .collect::<Vec<_>>()
+    );
+    for (i, (ns, n)) in [(2u8, 100u64), (3, 200), (4, 300)].into_iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let g = grant(&mem, ns, user()).unwrap();
+        assert_eq!(
+            (g.state, g.grant_generation, g.amounts, g.grant_id),
+            (
+                GRANT_STATE_ACCEPTED,
+                1,
+                max(n),
+                grant_id(i).as_bytes().to_vec()
+            )
+        );
+        let inst = instance(&mem, ns, i).unwrap();
+        assert_eq!(
+            (inst.grant_generation, inst.state),
+            (1, INSTANCE_STATE_ACTIVE)
+        );
+        assert_eq!(limits_changed_in(&mem, ns), 1, "namespace {ns}");
+    }
+    // 3 namespace grants + 3 user grants + 1 envelope; 3 instances; 3 shards; 3 infra audit rows; 3 T2 events
+    assert_eq!(written(&mem), (7, 3, 3, 3, 3));
+    assert_eq!(events_of(&mem, EventClass::LimitsChanged), 3);
+    // the GET: the root reads each namespace's grant
+    assert_eq!(
+        block_on(authorize_user_limits_read(
+            &mem,
+            &writer(actor(), user()),
+            GEN
+        ))
+        .unwrap(),
+        UserLimitsCaller::Root
+    );
+    for (ns, n) in [(2u8, 100u64), (3, 200), (4, 300)] {
+        let v = block_on(read_user_grant(
+            &mem,
+            &Steps::of(ns, actor(), user()).entries[0].1,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (v.namespace, v.generation, v.state, v.amounts),
+            (namespace(ns), 1, GRANT_STATE_ACCEPTED, max(n))
+        );
+    }
+    // a replay: nothing written, the same entries
+    let before = mem.snapshot();
+    let r = put_many(&mem, &[(2, 100), (3, 200), (4, 300)], 0, 50).unwrap();
+    assert!(r.replayed);
+    assert_eq!((r.generation, r.audit, r.entries), (1, w.audit, w.entries));
+    assert_eq!(mem.snapshot(), before);
+}
+
+/// ALLOW at the bound: exactly 64 namespaces in one body issue 64 grants in one issue transaction (64 infrastructure
+/// records, 64 installs, 64 `limits.changed`, 64 T2 events).
+#[test]
+fn allow_exactly_64_namespaces_in_one_body() {
+    let mem = store();
+    let nss: Vec<u8> = (0x10..0x50u8).collect();
+    assert_eq!(nss.len(), MAX_USER_LIMITS_ENTRIES);
+    for ns in &nss {
+        ns_grant(&mem, *ns, 1000);
+    }
+    let entries: Vec<(u8, u64)> = nss.iter().map(|n| (*n, 10)).collect();
+    let w = put_many(&mem, &entries, 0, 51).unwrap();
+    assert_eq!(w.entries.len(), 64);
+    assert!(w.entries.iter().all(|e| e.installed && e.generation == 1));
+    // 65 namespace grants (namespace 2's and the 64) + 64 user grants + 1 envelope
+    assert_eq!(written(&mem), (65 + 64 + 1, 64, 64, 64, 64));
+    assert_eq!(events_of(&mem, EventClass::LimitsChanged), 64);
+}
+
+/// DENY all-or-nothing (SEAM-21 INV-ADM-04): a body whose SECOND entry is above its own namespace's NamespaceGrant, and
+/// one whose entries each fit their namespace but whose Σ with the user's envelope is over (400 + 100 + 100 > 500), are
+/// ADM_PARENT_LIMIT for the whole PATCH, never clamped: no grant key, envelope, instance, shard, `limits.changed`,
+/// infrastructure or T2 row appears for ANY entry. ALLOW: the same three entries within Σ (300 + 100 + 100) issue all.
+#[test]
+fn deny_one_entry_over_its_ceiling_or_the_sum_over_the_envelope_issues_nothing() {
+    let mem = store();
+    ns_grant(&mem, 3, 1000);
+    ns_grant(&mem, 4, 1000);
+    assert_eq!(
+        code(put_many(&mem, &[(2, 100), (3, 1001), (4, 100)], 0, 60)),
+        adm::ADM_PARENT_LIMIT
+    );
+    assert_nothing_written(&mem, 3);
+    // a namespace with no NamespaceGrant last: refused as a whole too
+    assert_eq!(
+        code(put_many(&mem, &[(2, 100), (3, 100), (5, 1)], 0, 61)),
+        adm::ADM_PARENT_LIMIT
+    );
+    assert_nothing_written(&mem, 3);
+    plant_envelope(&mem, 500);
+    assert_eq!(
+        code(put_many(&mem, &[(2, 400), (3, 100), (4, 100)], 0, 62)),
+        adm::ADM_PARENT_LIMIT
+    );
+    // the 3 namespace grants and the planted envelope only
+    assert_eq!(written(&mem), (4, 0, 0, 0, 0));
+    assert_eq!(events_of(&mem, EventClass::LimitsChanged), 0);
+    for ns in [2u8, 3, 4] {
+        assert!(grant(&mem, ns, user()).is_none(), "namespace {ns}");
+    }
+    let w = put_many(&mem, &[(2, 300), (3, 100), (4, 100)], 0, 63).unwrap();
+    assert!(w.entries.iter().all(|e| e.installed));
+    assert_eq!(written(&mem), (7, 3, 3, 3, 3));
+}
+
+/// DENY (SEAM-21 INV-ADM-05): a decrease in ANY entry is ERR_FEATURE_PLANNED for the whole PATCH before any write, even
+/// when an earlier entry is a valid raise or is itself over its ceiling; a stale If-Match on any changing entry is
+/// ERR_REVISION_CONFLICT for the whole PATCH. Nothing is written by any of them.
+#[test]
+fn deny_a_decrease_or_a_stale_if_match_in_any_entry_refuses_the_whole_body() {
+    let mem = store();
+    ns_grant(&mem, 3, 1000);
+    put_many(&mem, &[(2, 300), (3, 300)], 0, 70).unwrap();
+    let before = mem.snapshot();
+    for (what, entries) in [
+        ("raise, then a decrease", vec![(2u8, 400u64), (3, 200)]),
+        (
+            "over the ceiling, then a decrease",
+            vec![(2, 5000), (3, 200)],
+        ),
+        ("a decrease first", vec![(3, 100), (2, 400)]),
+    ] {
+        assert_eq!(
+            code(put_many(&mem, &entries, 1, 71)),
+            err::ERR_FEATURE_PLANNED,
+            "{what}"
+        );
+        assert_eq!(mem.snapshot(), before, "{what}");
+    }
+    // namespace 3 moved to generation 2 alone; one If-Match 1 for both is stale for namespace 3
+    put_many(&mem, &[(3, 350)], 1, 72).unwrap();
+    let before = mem.snapshot();
+    assert_eq!(
+        code(put_many(&mem, &[(2, 400), (3, 400)], 1, 73)),
+        err::ERR_REVISION_CONFLICT
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
+/// PARTIAL INSTALL (the Mem double's `fail_next_commit` at namespace 3's install): the one issue transaction issues all
+/// three grants; namespace 3's install fails, so its grant stays Issued (pending: still counted, never rolled back) with
+/// no instance and no `limits.changed`, while namespaces 2 and 4 are installed (Active instance, Accepted grant, one
+/// `limits.changed` each); the PATCH answers 200 with namespace 3 not installed and records 3 T2 events. A later PATCH
+/// of the same amounts (a no-op entry re-runs the install) finishes namespace 3: Accepted, its instance Active, its own
+/// `limits.changed`, and nothing more for the others.
+#[test]
+fn a_failed_install_stays_pending_while_the_others_install() {
+    let mem = store();
+    ns_grant(&mem, 3, 1000);
+    ns_grant(&mem, 4, 1000);
+    // begins: 1 PRE, 2 ISSUE, 3/4 install/accept of namespace 2, 5 the install of namespace 3
+    let base = mem.begins();
+    mem.on_begin(base + 5, |m| {
+        m.fail_next_commit(err::ERR_DEPENDENCY_UNAVAILABLE);
+    });
+    let w = put_many(&mem, &[(2, 100), (3, 200), (4, 300)], 0, 80).unwrap();
+    assert_eq!(
+        w.entries
+            .iter()
+            .map(|e| (e.namespace, e.generation, e.installed))
+            .collect::<Vec<_>>(),
+        vec![
+            (namespace(2), 1, true),
+            (namespace(3), 1, false),
+            (namespace(4), 1, true)
+        ]
+    );
+    let g3 = grant(&mem, 3, user()).unwrap();
+    assert_eq!((g3.state, g3.amounts), (GRANT_STATE_ISSUED, max(200)));
+    assert!(instance(&mem, 3, 1).is_none());
+    assert_eq!(limits_changed_in(&mem, 3), 0);
+    for (ns, i) in [(2u8, 0u8), (4, 2)] {
+        assert_eq!(grant(&mem, ns, user()).unwrap().state, GRANT_STATE_ACCEPTED);
+        assert_eq!(instance(&mem, ns, i).unwrap().state, INSTANCE_STATE_ACTIVE);
+        assert_eq!(limits_changed_in(&mem, ns), 1, "namespace {ns}");
+    }
+    // grants issued for all 3 (+ 3 namespace grants + envelope); 2 instances, 2 shards; 3 infra rows; 3 T2 events
+    assert_eq!(written(&mem), (7, 2, 2, 3, 3));
+    // a later PATCH of the same amounts finishes namespace 3's install and touches nothing else
+    let w2 = put_many(&mem, &[(2, 100), (3, 200), (4, 300)], 1, 81).unwrap();
+    assert!(w2.entries.iter().all(|e| e.installed && e.generation == 1));
+    assert_eq!(grant(&mem, 3, user()).unwrap().state, GRANT_STATE_ACCEPTED);
+    assert_eq!(instance(&mem, 3, 1).unwrap().state, INSTANCE_STATE_ACTIVE);
+    for ns in [2u8, 3, 4] {
+        assert_eq!(limits_changed_in(&mem, ns), 1, "namespace {ns}");
+    }
+    assert_eq!(written(&mem), (7, 3, 3, 3, 6));
+}
+
+/// The pending (Issued) grant of a failed install still counts against the user's envelope (Σ over Issued and
+/// Accepted): with an envelope of 350 and namespace 3's 200 left pending, a raise of namespace 2 from 100 to 200 is
+/// over (200 + 200 > 350) and refused; a raise to 150 (150 + 200 = 350) is allowed.
+#[test]
+fn a_pending_grant_still_counts_against_the_envelope() {
+    let mem = store();
+    ns_grant(&mem, 3, 1000);
+    plant_envelope(&mem, 350);
+    let base = mem.begins();
+    // begins: 1 PRE, 2 ISSUE, 3/4 namespace 2, 5 the install of namespace 3
+    mem.on_begin(base + 5, |m| {
+        m.fail_next_commit(err::ERR_DEPENDENCY_UNAVAILABLE);
+    });
+    let w = put_many(&mem, &[(2, 100), (3, 200)], 0, 90).unwrap();
+    assert!(!w.entries[1].installed);
+    assert_eq!(grant(&mem, 3, user()).unwrap().state, GRANT_STATE_ISSUED);
+    assert_eq!(
+        code(put_many(&mem, &[(2, 200)], 1, 91)),
+        adm::ADM_PARENT_LIMIT
+    );
+    put_many(&mem, &[(2, 150)], 1, 92).unwrap();
 }

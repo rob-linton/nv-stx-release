@@ -8,28 +8,36 @@
 //!    ROOT ONLY), never the target itself (SEAM-14 INV-AUZ-59, compared by PrincipalId: `AUZ_DENIED`), the target an
 //!    Active principal homed in the tenant (`ERR_CONCEALED_NOT_FOUND` otherwise, identical for unknown, inactive and
 //!    another tenant's), then the AdminIdempotency `0x0B` record: a replay answers the stored outcome.
-//! 2. **ISSUE** (infrastructure, a kind-0x02 `BudgetGrantAdmin` scope of the entry's namespace and the user): the same
-//!    checks on the rows read and LOCKED here; the one tenant scan (cap + 1); the user's grant and envelope by point read;
-//!    the user's PrincipalEnvelope `(t, 0x04, 0, u)` written from the registry's Principal-scope defaults
-//!    (`source_generation` 0) if absent, else rewritten unchanged by compare-and-set (every issuer for the user
-//!    serialises on it); `Σ 0x02(t, u, *) <= 0x04(t, u)` per dimension (Issued, Accepted and, fail closed, Reclaiming)
-//!    and the new grant `<=` its namespace's NamespaceGrant `0x01` read in this transaction, else `ADM_PARENT_LIMIT`
-//!    (never clamped); the grant inserted or moved by compare-and-set at the caller's `If-Match` (its
-//!    `grant_generation`; equal amounts write nothing); a decrease is `ERR_FEATURE_PLANNED`; the issue's
-//!    `adm.budget_grant.issued` (122) record in the same transaction.
-//! 3. **INSTALL** (the namespace's `LimitsAdmin` scope of the user): the kind-0x02 GrantInstance `0x62`, the user's
-//!    UsageCounterShard `0x61` rows (`scope_kind` 0x06, `S` = 1, shard 0) and one `limits.changed {0x06, user, gen}`.
-//! 4. **ACCEPT** (infrastructure, the same kind-0x02 scope): the grant `Issued` -> `Accepted`.
-//! 5. **RECORD** (the TenantUser writer scope): the request's T2 administrative event (audit code 126: actor, root,
+//! 2. **ISSUE** (infrastructure, ONE kind-0x02 `BudgetGrantAdmin` batch scope of every entry's namespace and the user,
+//!    [`MetadataScope::for_user_budget_grant_issue`]): ALL entries in this one transaction, all or nothing. The same
+//!    checks on the rows read and LOCKED here; the one tenant scan (cap + 1); the user's envelope and every entry's
+//!    grant by point read; first the refusals no ceiling decides, over every entry (a decrease, a grant that is neither
+//!    Issued nor Accepted, or nothing to grant: `ERR_FEATURE_PLANNED`; then a changing entry whose grant is not at the
+//!    caller's `If-Match`: `ERR_REVISION_CONFLICT`); each new grant `<=` its own namespace's NamespaceGrant `0x01` read
+//!    in this transaction; the user's PrincipalEnvelope `(t, 0x04, 0, u)` written from the registry's Principal-scope
+//!    defaults (`source_generation` 0) if absent, else rewritten unchanged by compare-and-set (every issuer for the user
+//!    serialises on it); `Σ 0x02(t, u, *) <= 0x04(t, u)` per dimension over the user's other grants (Issued, Accepted
+//!    and, fail closed, Reclaiming) and the request's new amounts together; any entry over is `ADM_PARENT_LIMIT` for the
+//!    whole request (never clamped, nothing issued); each changed grant inserted or moved by compare-and-set (equal
+//!    amounts write nothing for that entry); one `adm.budget_grant.issued` (122) record per grant written, in the same
+//!    transaction.
+//! 3. **INSTALL** (per entry, the namespace's `LimitsAdmin` scope of the user): the kind-0x02 GrantInstance `0x62`, the
+//!    user's UsageCounterShard `0x61` rows (`scope_kind` 0x06, `S` = 1, shard 0) and one
+//!    `limits.changed {0x06, user, gen}`. A failed install leaves its grant Issued (pending): it still counts against
+//!    the envelope, is never rolled back, emits nothing, and is finished by a later request's install of the same grant
+//!    (a no-op entry re-runs steps 3 and 4); the other entries go on.
+//! 4. **ACCEPT** (per installed entry, the entry's single kind-0x02 scope): the grant `Issued` -> `Accepted`.
+//! 5. **RECORD** (the TenantUser writer scope): one T2 administrative event per entry (audit code 126: actor, root,
 //!    namespace, user, old and new amounts and generations) and the AdminIdempotency record, in one transaction. Every
-//!    first completion of a key records one, a no-op (equal amounts) included, so every 200 carries its T2 `AuditRef`
-//!    and a retry after a crash between steps 2 and 5 still records the request (its old and new are then equal).
+//!    first completion of a key records them, a no-op entry (equal amounts) included, so every 200 carries its T2
+//!    `AuditRef` (the last event's) and a retry after a crash between steps 2 and 5 still records the request (its old
+//!    and new are then equal).
 //!
 //! Deviations (listed in the slice report): no LimitsConfig `0x09` document is written for a (namespace, principal)
 //! scope: SEAM-03's frozen 0x09 tuple `(scope_kind, scope_id)` has no key for it, so the grant itself is the record
-//! (configured = enforced while decreases are refused); the T2 event commits after the grant (step 5), so until a retry
-//! completes, a crash between steps 2 and 5 leaves only the infrastructure record of the change; one entry per PATCH
-//! ([`MAX_USER_LIMITS_ENTRIES`]).
+//! (configured = enforced while decreases are refused); the T2 events commit after the grants (step 5), so until a retry
+//! completes, a crash between steps 2 and 5 leaves only the infrastructure records of the change. One `If-Match` covers
+//! the whole body: every changing entry's grant must be at that generation.
 //! A grant confers no membership, data right or S3 credential (limits are not access).
 
 use std::collections::BTreeMap;
@@ -41,9 +49,9 @@ use nv_stx_errors::{NvStxError, adm, auz, err, md};
 use nv_stx_metadata::admin_audit::{T2_PARTITION, is_tenant_user_limits_admin};
 use nv_stx_metadata::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, BudgetGrantKey, GrantInstanceKey, GuardedTxn,
-    MAX_BUDGET_GRANT_SCAN, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft,
-    PrincipalKey, ScopePurpose, ScopedRange, TenantRecordKey, TxnOptions, UsageCounterShardKey,
-    Versioned,
+    MAX_BUDGET_GRANT_SCAN, MAX_USER_GRANT_BATCH, MdError, MetadataAuthority, MetadataScope,
+    OutboxEventDraft, PrincipalKey, ScopePurpose, ScopedRange, TenantRecordKey, TxnOptions,
+    UsageCounterShardKey, Versioned,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::budget_grant::{
@@ -59,20 +67,21 @@ use nv_stx_metadata::records::scope_kind::SCOPE_KIND_PRINCIPAL_IN_NAMESPACE;
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::id::{GrantId, NamespaceId, OutboxEventId, PrincipalId, TenantId};
 
-use crate::audit_t2::{AdminAuditDraft, append_admin_audit};
+use crate::audit_t2::{AdminAuditDraft, append_admin_audits};
 use crate::bucket_admin::{BucketAdminTxn, integrity, refuse};
 use crate::bucket_limits::patch_error;
 use crate::budget_grant::{
-    InstallEvent, IssueAuditContext, Issued, accept_at, append_infra_audit, decreases, fits,
+    InstallEvent, IssueAuditContext, Issued, accept_at, append_infra_audits, decreases, fits,
     is_root, settle, value_of,
 };
 use crate::budget_grant_audit::{BudgetGrantIssuedFacts, budget_grant_issued_event};
 use crate::namespace_profile::{ProfileIdempotency, record_fault};
 
-/// The most namespace entries one PATCH carries in this slice (nv-stx2's decision under nv-stx7's and nv-stx8's
-/// rulings): zero, more than this or a duplicate namespace is a validation error before anything is read. The issue path
-/// takes a list; raising the bound needs a gate that pins several grant keys (MINOR: multi-namespace PATCH, bound 64).
-pub const MAX_USER_LIMITS_ENTRIES: usize = 1;
+/// The most namespace entries one PATCH carries (nv-stx5's bound of 64; nv-stx8's and nv-stx7's rulings for a
+/// multi-namespace body): zero, more than this or a duplicate namespace is a validation error before anything is read.
+/// It is the batch issue scope's own bound ([`MAX_USER_GRANT_BATCH`]).
+pub const MAX_USER_LIMITS_ENTRIES: usize = 64;
+const _: () = assert!(MAX_USER_LIMITS_ENTRIES == MAX_USER_GRANT_BATCH);
 
 fn violation() -> MdError {
     NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
@@ -95,7 +104,8 @@ pub struct PutUserLimitsRequest<'a> {
     /// `MetadataScope::for_limits_admin` of the kernel-minted TenantUser grant (no namespace, the target user), with
     /// `idem.actor` as its actor.
     pub scope: &'a MetadataScope,
-    /// The entries: exactly one in this slice.
+    /// The entries: 1 to [`MAX_USER_LIMITS_ENTRIES`], each namespace once; one `If-Match` (each entry's
+    /// `expected_generation`) covers the whole body.
     pub entries: &'a [UserGrantEntry<'a>],
     /// The dimensions this binary enforces: [`DimensionRegistry::production`] in every product caller.
     pub registry: &'a DimensionRegistry,
@@ -103,35 +113,53 @@ pub struct PutUserLimitsRequest<'a> {
     pub idem: &'a ProfileIdempotency,
 }
 
-/// The steps' scopes and fresh identities (module docs). Each scope is self-marked with its own CommitId.
+/// One entry's install and accept steps and fresh identities (module docs, steps 3 and 4), in the request's entry order.
 #[derive(Debug)]
-pub struct EnforceUser<'a> {
-    /// A kind-0x02 `BudgetGrantAdmin` scope of (the entry's namespace, the user): the issue.
-    pub issue_scope: &'a MetadataScope,
+pub struct EnforceUserEntry<'a> {
     /// The namespace's `LimitsAdmin` scope of the user: the install.
     pub install_scope: &'a MetadataScope,
-    /// Another kind-0x02 `BudgetGrantAdmin` scope of the same grant: the acceptance.
+    /// A single kind-0x02 `BudgetGrantAdmin` scope of (the entry's namespace, the user): the acceptance.
     pub accept_scope: &'a MetadataScope,
     /// A fresh GrantId, used only when the user has no grant in the namespace yet.
     pub grant_id: GrantId,
-    /// Another fresh GrantId, never `grant_id`, used only when the user has no envelope yet.
-    pub envelope_id: GrantId,
     /// A fresh OutboxEventId for the install's `limits.changed`.
     pub limits_event_id: OutboxEventId,
     /// The namespace's policy generation as the dispatch read it.
     pub policy_generation: u64,
-    /// The issue record's facts.
+    /// The entry's issue record's facts (its own fresh event ID).
     pub audit: IssueAuditContext,
 }
 
+/// The steps' scopes and fresh identities (module docs). Each scope is self-marked with its own CommitId.
+#[derive(Debug)]
+pub struct EnforceUser<'a> {
+    /// ONE kind-0x02 `BudgetGrantAdmin` batch scope of every entry's namespace (in the request's order) and the user:
+    /// the issue of all of them.
+    pub issue_scope: &'a MetadataScope,
+    /// A fresh GrantId, never an entry's, used only when the user has no envelope yet.
+    pub envelope_id: GrantId,
+    /// One per request entry, in the same order.
+    pub entries: &'a [EnforceUserEntry<'a>],
+}
+
+/// Whether every item of `items` is distinct.
+fn distinct<T: PartialEq>(items: &[T]) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .all(|(i, a)| items.iter().skip(i.saturating_add(1)).all(|b| a != b))
+}
+
 impl EnforceUser<'_> {
-    /// Each step's scope is this change's: the issue and accept scopes kind-0x02 `BudgetGrantAdmin` of `writer`'s
-    /// tenant, `namespace` and user, the install scope `LimitsAdmin` of `namespace` and the user, all with `writer`'s
-    /// actor, each with its own CommitId (four distinct ones with the writer's).
+    /// Each step's scope is this change's: the issue scope the kind-0x02 batch of `writer`'s tenant and user over
+    /// exactly `namespaces` (in order), each entry's accept scope the single kind-0x02 scope of its namespace and the
+    /// user, its install scope `LimitsAdmin` of its namespace and the user, all with `writer`'s actor, each with its own
+    /// CommitId (all distinct, and distinct from the writer's); the fresh GrantIds, issue event IDs and outbox event IDs
+    /// distinct.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` otherwise, before anything is read.
-    pub fn check(&self, writer: &MetadataScope, namespace: NamespaceId) -> Result<(), MdError> {
+    pub fn check(&self, writer: &MetadataScope, namespaces: &[NamespaceId]) -> Result<(), MdError> {
         let (Some(tenant), Some(user), Some(actor), Some(c0)) = (
             writer.tenant_id(),
             writer.target_user(),
@@ -143,33 +171,45 @@ impl EnforceUser<'_> {
         let budget = |s: &MetadataScope| {
             s.purpose() == ScopePurpose::BudgetGrantAdmin
                 && s.tenant_id() == Some(tenant)
-                && s.budget_grant() == Some((namespace, GRANT_KIND_PRINCIPAL_NAMESPACE))
                 && s.target_user() == Some(user)
                 && s.profile_actor() == Some(actor)
         };
-        let install = self.install_scope.purpose() == ScopePurpose::LimitsAdmin
-            && self.install_scope.tenant_id() == Some(tenant)
-            && self.install_scope.limits_namespace() == Some(namespace)
-            && self.install_scope.target_user() == Some(user)
-            && self.install_scope.profile_actor() == Some(actor);
-        let (Some(c1), Some(c2), Some(c3)) = (
-            self.issue_scope.self_marked_commit(),
-            self.install_scope.self_marked_commit(),
-            self.accept_scope.self_marked_commit(),
-        ) else {
-            return Err(violation());
-        };
-        let ids = [c0, c1, c2, c3];
-        let distinct = ids
-            .iter()
-            .enumerate()
-            .all(|(i, a)| ids.iter().skip(i.saturating_add(1)).all(|b| a != b));
         if !(budget(self.issue_scope)
-            && budget(self.accept_scope)
-            && install
-            && distinct
-            && self.grant_id != self.envelope_id)
+            && self.issue_scope.budget_grant_namespaces()
+                == Some((namespaces, GRANT_KIND_PRINCIPAL_NAMESPACE))
+            && self.entries.len() == namespaces.len())
         {
+            return Err(violation());
+        }
+        let mut commits = vec![
+            c0,
+            self.issue_scope
+                .self_marked_commit()
+                .ok_or_else(violation)?,
+        ];
+        let mut grant_ids = vec![self.envelope_id];
+        let mut events = Vec::with_capacity(self.entries.len());
+        let mut audits = Vec::with_capacity(self.entries.len());
+        for (e, namespace) in self.entries.iter().zip(namespaces) {
+            let install = e.install_scope.purpose() == ScopePurpose::LimitsAdmin
+                && e.install_scope.tenant_id() == Some(tenant)
+                && e.install_scope.limits_namespace() == Some(*namespace)
+                && e.install_scope.target_user() == Some(user)
+                && e.install_scope.profile_actor() == Some(actor);
+            if !(install
+                && budget(e.accept_scope)
+                && e.accept_scope.budget_grant()
+                    == Some((*namespace, GRANT_KIND_PRINCIPAL_NAMESPACE)))
+            {
+                return Err(violation());
+            }
+            commits.push(e.install_scope.self_marked_commit().ok_or_else(violation)?);
+            commits.push(e.accept_scope.self_marked_commit().ok_or_else(violation)?);
+            grant_ids.push(e.grant_id);
+            events.push(e.limits_event_id);
+            audits.push(e.audit.event_id);
+        }
+        if !(distinct(&commits) && distinct(&grant_ids) && distinct(&events) && distinct(&audits)) {
             return Err(violation());
         }
         Ok(())
@@ -193,15 +233,29 @@ pub struct UserGrantChange {
     pub new: Vec<GrantAmount>,
 }
 
-/// A user limits change's outcome.
+/// One entry's grant after a change, as the 2xx reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UserLimitsWritten {
-    /// The grant's generation after the change (its route revision is `generation + 1`), or a replay's first one.
+pub struct UserEntryOutcome {
+    /// The entry's namespace.
+    pub namespace: NamespaceId,
+    /// The grant's `grant_generation`.
     pub generation: u64,
-    /// The T2 event's seq and event ID (every first completion records one; a replay names the first's).
+    /// Whether the grant is installed and Accepted at `generation` (`false`: Issued, its install pending).
+    pub installed: bool,
+}
+
+/// A user limits change's outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserLimitsWritten {
+    /// The generation the changed grants now have (one `If-Match` covers the body, so they are all at it), or with no
+    /// grant changed the highest entry's; its route revision is `generation + 1`. A replay's is the first's.
+    pub generation: u64,
+    /// The last T2 event's seq and event ID (every first completion records one per entry; a replay names the first's).
     pub audit: Option<(u64, [u8; 16])>,
     /// `true`: a replay of a committed request under the same key and digest; nothing was written now.
     pub replayed: bool,
+    /// Per request entry, in order: its grant (a replay's read back now).
+    pub entries: Vec<UserEntryOutcome>,
 }
 
 /// One namespace's grant of the user, as a read answers it.
@@ -428,9 +482,9 @@ pub(crate) struct UserIssueInput<'a> {
     pub(crate) principal_state_generation: u64,
     pub(crate) entries: &'a [UserGrantEntry<'a>],
     pub(crate) registry: &'a DimensionRegistry,
-    pub(crate) fresh_grant: GrantId,
+    /// One per entry, in the same order: its fresh GrantId and issue record facts.
+    pub(crate) steps: &'a [EnforceUserEntry<'a>],
     pub(crate) fresh_envelope: GrantId,
-    pub(crate) audit: &'a IssueAuditContext,
 }
 
 /// One entry's grant after the issue.
@@ -507,23 +561,49 @@ pub(crate) async fn stage_issue_user<T: GuardedTxn>(
         })
         .cloned()
         .collect();
+    if input.steps.len() != input.entries.len() {
+        return Err(violation());
+    }
+    // (d) every entry's grant, read and LOCKED, and its amounts after the patch
+    let mut owns = Vec::with_capacity(input.entries.len());
+    for e in input.entries {
+        let key = BudgetGrantKey::principal_grant(tenant, e.namespace, user);
+        let own = txn.get_for_update::<BudgetGrant>(&key).await?;
+        let current = own
+            .as_ref()
+            .map_or_else(Vec::new, |v| v.record.amounts.clone());
+        let new = patched(&current, e.patch);
+        owns.push((key, own, current, new));
+    }
+    // (e) the refusals no ceiling decides, over EVERY entry before any ceiling is read, so the whole request gets one
+    // answer whichever entry carries it: SEAM-21 INV-ADM-05 a decrease is a reclaim (fence first, usage read), not
+    // offered here; a grant neither Issued nor Accepted is not changed here; an entry with no grant and nothing to grant
+    // (a removal is a decrease)
+    for (_, own, current, new) in &owns {
+        let live = own.as_ref().is_none_or(|v| {
+            v.record.state == GRANT_STATE_ISSUED || v.record.state == GRANT_STATE_ACCEPTED
+        });
+        if !live || (own.is_none() && new == current) || decreases(current, new)? {
+            return Err(refuse(err::ERR_FEATURE_PLANNED));
+        }
+    }
+    // SEAM-20 OD-ERR-04: one If-Match covers the body: a changing entry whose grant is at another generation than it
+    // names is a revision conflict
+    for (e, (_, own, current, new)) in input.entries.iter().zip(&owns) {
+        let current_gen = own.as_ref().map_or(0, |v| v.record.grant_generation);
+        if new != current && current_gen != e.expected_generation {
+            return Err(refuse(err::ERR_REVISION_CONFLICT));
+        }
+    }
     let mut out = Vec::with_capacity(input.entries.len());
     let mut writes = Vec::new();
-    for e in input.entries {
+    for ((e, step), (key, own, current, new)) in input.entries.iter().zip(input.steps).zip(owns) {
         let ns = e.namespace;
-        let key = BudgetGrantKey::principal_grant(tenant, ns, user);
-        let own = txn.get_for_update::<BudgetGrant>(&key).await?;
-        let (current, current_gen) = own.as_ref().map_or((Vec::new(), 0), |v| {
-            (v.record.amounts.clone(), v.record.grant_generation)
-        });
-        let new = patched(&current, e.patch);
+        let current_gen = own.as_ref().map_or(0, |v| v.record.grant_generation);
         // equal amounts: nothing is written for this entry (no conflict: a retry of a committed change completes)
         if new == current {
             if let Some(v) = &own {
                 let g = &v.record;
-                if g.state != GRANT_STATE_ISSUED && g.state != GRANT_STATE_ACCEPTED {
-                    return Err(refuse(err::ERR_FEATURE_PLANNED));
-                }
                 out.push(UserIssued {
                     namespace: ns,
                     issued: Issued {
@@ -537,7 +617,7 @@ pub(crate) async fn stage_issue_user<T: GuardedTxn>(
                         user,
                         old_generation: current_gen,
                         new_generation: current_gen,
-                        old: current.clone(),
+                        old: current,
                         new,
                     },
                     wrote: false,
@@ -546,16 +626,8 @@ pub(crate) async fn stage_issue_user<T: GuardedTxn>(
             }
             continue;
         }
-        // SEAM-20 OD-ERR-04: a write against another generation than the stored one is a revision conflict
-        if current_gen != e.expected_generation {
-            return Err(refuse(err::ERR_REVISION_CONFLICT));
-        }
-        // SEAM-21 INV-ADM-05: a decrease is a reclaim (fence first, usage read), not offered here
-        if decreases(&current, &new)? {
-            return Err(refuse(err::ERR_FEATURE_PLANNED));
-        }
-        // SEAM-21 INV-ADM-04: the new grant fits its namespace's NamespaceGrant 0x01, read in this transaction; a
-        // namespace with no live grant has no ceiling to draw on
+        // SEAM-21 INV-ADM-04: each new grant fits its OWN namespace's NamespaceGrant 0x01, read in this transaction; a
+        // namespace with no live grant has no ceiling to draw on; any entry over refuses the whole request
         let parent = grants
             .iter()
             .find(|g| {
@@ -591,7 +663,7 @@ pub(crate) async fn stage_issue_user<T: GuardedTxn>(
             }
             None => (
                 BudgetGrant {
-                    grant_id: input.fresh_grant.as_bytes().to_vec(),
+                    grant_id: step.grant_id.as_bytes().to_vec(),
                     grant_kind: u32::from(GRANT_KIND_PRINCIPAL_NAMESPACE),
                     tenant_id: tenant.as_bytes().to_vec(),
                     namespace_id: ns.as_bytes().to_vec(),
@@ -674,23 +746,26 @@ pub(crate) async fn stage_issue_user<T: GuardedTxn>(
     for (key, grant, revision) in &writes {
         txn.put_if_revision(key, grant, *revision)?;
     }
-    // SEAM-18 INV-TEL-02: the issue's record in the same transaction (one per grant written)
-    for u in out.iter().filter(|u| u.wrote) {
-        let event = budget_grant_issued_event(&BudgetGrantIssuedFacts {
-            event_id: input.audit.event_id,
+    // SEAM-18 INV-TEL-02: the issue's records in the same transaction: one per grant written, each with its entry's own
+    // event ID, appended together (one head move)
+    let mut issue_events = Vec::with_capacity(writes.len());
+    for (u, step) in out.iter().zip(input.steps).filter(|(u, _)| u.wrote) {
+        let a = &step.audit;
+        issue_events.push(budget_grant_issued_event(&BudgetGrantIssuedFacts {
+            event_id: a.event_id,
             tenant,
             namespace: u.namespace,
             grant: u.issued.grant_id,
             grant_generation: u.issued.generation,
             actor: input.actor,
-            occurred_ns: input.audit.occurred_ns,
-            node: input.audit.node,
-            boot_epoch: input.audit.boot_epoch,
-            request_id: input.audit.request_id,
-            idempotency_digest: input.audit.idempotency_digest,
-        })?;
-        append_infra_audit(txn, event).await?;
+            occurred_ns: a.occurred_ns,
+            node: a.node,
+            boot_epoch: a.boot_epoch,
+            request_id: a.request_id,
+            idempotency_digest: a.idempotency_digest,
+        })?);
     }
+    append_infra_audits(txn, issue_events).await?;
     Ok((out, true))
 }
 
@@ -771,8 +846,72 @@ pub(crate) async fn stage_install_user<T: GuardedTxn>(
     Ok(((), true))
 }
 
-/// Applies a user limits change (module docs, steps 1-5). `audit` builds the T2 event of one namespace grant's change
-/// and names its SEAM-18 event ID; it runs once per first completion of the key (a no-op included).
+/// Each named namespace's grant of `user` as it stands now (read-only under the kind-0x02 batch `scope`, rolled back):
+/// a replay's per-entry report. A namespace with no grant is left out.
+async fn read_outcomes<A: MetadataAuthority>(
+    authority: &A,
+    scope: &MetadataScope,
+    tenant: TenantId,
+    user: PrincipalId,
+    namespaces: &[NamespaceId],
+) -> Result<Vec<UserEntryOutcome>, MdError> {
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let mut out = Vec::with_capacity(namespaces.len());
+    let r = async {
+        for namespace in namespaces {
+            let key = BudgetGrantKey::principal_grant(tenant, *namespace, user);
+            if let Some(v) = txn.get::<BudgetGrant>(&key).await? {
+                out.push(UserEntryOutcome {
+                    namespace: *namespace,
+                    generation: v.record.grant_generation,
+                    installed: v.record.state == GRANT_STATE_ACCEPTED,
+                });
+            }
+        }
+        Ok::<_, MdError>(())
+    }
+    .await;
+    let _ = txn.rollback().await;
+    r.map(|()| out)
+}
+
+/// Steps 3 and 4 of one entry: the install in its namespace's scope, then (installed) the acceptance.
+async fn install_and_accept<A>(
+    authority: &A,
+    tenant: TenantId,
+    user: PrincipalId,
+    one: &UserIssued,
+    step: &EnforceUserEntry<'_>,
+) -> Result<(), MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    let s = step.install_scope;
+    let mut txn = authority
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await?;
+    let event = InstallEvent {
+        event_id: step.limits_event_id,
+        time_ns: step.audit.occurred_ns,
+        commit_id: s.self_marked_commit().copied(),
+        policy_generation: step.policy_generation,
+    };
+    let r = stage_install_user(&mut txn, user, &one.issued, &event).await;
+    settle(txn, r).await?;
+    let s = step.accept_scope;
+    let mut txn = authority
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await?;
+    let key = BudgetGrantKey::principal_grant(tenant, one.namespace, user);
+    let r = accept_at(&mut txn, &key, &one.issued).await;
+    settle(txn, r).await
+}
+
+/// Applies a user limits change (module docs, steps 1-5). `audit` builds the T2 event of entry `i`'s namespace grant
+/// change and names its SEAM-18 event ID; it runs once per entry per first completion of the key (a no-op included).
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a self-marked TenantUser writer scope whose actor is `idem.actor`, or steps' scopes that
@@ -782,19 +921,21 @@ pub(crate) async fn stage_install_user<T: GuardedTxn>(
 ///   `ERR_FEATURE_PLANNED` (a guarantee or burst), all before anything is read.
 /// - `AUZ_DENIED` (not the tenant's Active root at its session's generation, or the target itself),
 ///   `ERR_CONCEALED_NOT_FOUND` (the target is unknown, inactive or another tenant's), `ERR_IDEMPOTENCY_KEY_REUSED`.
-/// - `ERR_REVISION_CONFLICT`, `ERR_FEATURE_PLANNED` (a decrease), `ADM_PARENT_LIMIT` (above the user's envelope or the
-///   namespace's grant, or a namespace with no grant), `TEL_AUDIT_RESERVE_FULL`, `MD_BOUND_EXCEEDED`, `MD_CONFLICT`,
-///   the store's failure class. A refusal before step 2 commits writes nothing.
+/// - For the whole request, whichever entry carries it (nothing issued): `ERR_FEATURE_PLANNED` (a decrease, nothing to
+///   grant), `ERR_REVISION_CONFLICT`, `ADM_PARENT_LIMIT` (above the user's envelope or the namespace's grant, or a
+///   namespace with no grant), `TEL_AUDIT_RESERVE_FULL`, `MD_BOUND_EXCEEDED`, `MD_CONFLICT`, the store's failure class.
+///   A refusal before step 2 commits writes nothing. A failed install is not an error: its entry reports
+///   `installed: false`.
 pub async fn put_user_limits<A, F>(
     authority: &A,
     req: &PutUserLimitsRequest<'_>,
     enforce: &EnforceUser<'_>,
-    audit: F,
+    mut audit: F,
 ) -> Result<UserLimitsWritten, MdError>
 where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: BucketAdminTxn,
-    F: FnOnce(&UserGrantChange) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
+    F: FnMut(usize, &UserGrantChange) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
 {
     let (tenant, user, actor) = writer_of(req.scope)?;
     if actor != req.idem.actor {
@@ -804,11 +945,8 @@ where
         return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
     }
     check_entries(req.entries, req.registry)?;
-    let entry = req
-        .entries
-        .first()
-        .ok_or_else(|| refuse(adm::ADM_LIMIT_ENCODING_INVALID))?;
-    enforce.check(req.scope, entry.namespace)?;
+    let namespaces: Vec<NamespaceId> = req.entries.iter().map(|e| e.namespace).collect();
+    enforce.check(req.scope, &namespaces)?;
     let idem_key = AdminIdempotencyKey {
         actor_id: *actor.as_bytes(),
         idem_key: idem_key_of(&req.idem.key_fingerprint),
@@ -846,13 +984,17 @@ where
         ) else {
             return Err(integrity("idempotency record names no outcome"));
         };
+        // the per-entry report is read back now (the record keeps the request's generation, not each entry's)
+        let entries =
+            read_outcomes(authority, enforce.issue_scope, tenant, user, &namespaces).await?;
         return Ok(UserLimitsWritten {
             generation,
             audit: Some((r.audit_commit_order, event_id)),
             replayed: true,
+            entries,
         });
     }
-    // 2. ISSUE
+    // 2. ISSUE: every entry in ONE transaction, all or nothing
     let s = enforce.issue_scope;
     let mut txn = authority
         .begin(s, TxnOptions::publication(s.deadline()))
@@ -864,45 +1006,59 @@ where
         principal_state_generation: req.idem.principal_state_generation,
         entries: req.entries,
         registry: req.registry,
-        fresh_grant: enforce.grant_id,
+        steps: enforce.entries,
         fresh_envelope: enforce.envelope_id,
-        audit: &enforce.audit,
     };
     let r = stage_issue_user(&mut txn, &input).await;
     let issued = settle(txn, r).await?;
-    let Some(one) = issued.into_iter().next() else {
-        // nothing granted and nothing to grant: a change that only removes a ceiling the user has no grant for (a
-        // removal is a decrease, not offered)
-        return Err(refuse(err::ERR_FEATURE_PLANNED));
-    };
-    // 3. INSTALL (an Issued grant whose install fails stays pending and counts; the retry completes it)
-    let s = enforce.install_scope;
-    let mut txn = authority
-        .begin(s, TxnOptions::publication(s.deadline()))
-        .await?;
-    let event = InstallEvent {
-        event_id: enforce.limits_event_id,
-        time_ns: enforce.audit.occurred_ns,
-        commit_id: s.self_marked_commit().copied(),
-        policy_generation: enforce.policy_generation,
-    };
-    let r = stage_install_user(&mut txn, user, &one.issued, &event).await;
-    settle(txn, r).await?;
-    // 4. ACCEPT
-    let s = enforce.accept_scope;
-    let mut txn = authority
-        .begin(s, TxnOptions::publication(s.deadline()))
-        .await?;
-    let key = BudgetGrantKey::principal_grant(tenant, one.namespace, user);
-    let r = accept_at(&mut txn, &key, &one.issued).await;
-    settle(txn, r).await?;
-    // 5. RECORD: the change's T2 event and the outcome's record, in one transaction
+    if issued.len() != req.entries.len() {
+        return Err(integrity("the issue answered another entry count"));
+    }
+    // 3. INSTALL and 4. ACCEPT, per entry in its own namespace's transactions: a failed install leaves that grant
+    // Issued (pending, still counted, never rolled back, no limits.changed); the other entries go on
+    let mut entries = Vec::with_capacity(issued.len());
+    for (one, step) in issued.iter().zip(enforce.entries) {
+        let installed = match install_and_accept(authority, tenant, user, one, step).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(
+                    code = %e.code(),
+                    grant_generation = one.issued.generation,
+                    "user limits: a namespace grant's install or acceptance did not complete; it stays Issued (pending)"
+                );
+                false
+            }
+        };
+        entries.push(UserEntryOutcome {
+            namespace: one.namespace,
+            generation: one.issued.generation,
+            installed,
+        });
+    }
+    // the changed grants' generation (one If-Match covers the body, so they share it); with none changed the highest
+    let generation = issued
+        .iter()
+        .filter(|u| u.wrote)
+        .map(|u| u.issued.generation)
+        .max()
+        .or_else(|| issued.iter().map(|u| u.issued.generation).max())
+        .unwrap_or(0);
+    // 5. RECORD: one T2 event per entry and the outcome's record, in one transaction
     let mut txn = authority
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
     let r = async {
-        let (draft, event_id) = audit(&one.change)?;
-        let at = append_admin_audit(&mut txn, req.scope, draft).await?;
+        let mut drafts = Vec::with_capacity(issued.len());
+        let mut ids = Vec::with_capacity(issued.len());
+        for (i, u) in issued.iter().enumerate() {
+            let (draft, event_id) = audit(i, &u.change)?;
+            drafts.push(draft);
+            ids.push(event_id);
+        }
+        let at = append_admin_audits(&mut txn, req.scope, drafts).await?;
+        let (Some(at), Some(event_id)) = (at.last().copied(), ids.last().copied()) else {
+            return Err(integrity("the record appended no event"));
+        };
         let commit = req.scope.self_marked_commit().ok_or_else(violation)?;
         txn.put_if_revision(
             &idem_key,
@@ -912,7 +1068,7 @@ where
                 binding_digest: req.idem.binding_digest.to_vec(),
                 operation: req.idem.operation.clone(),
                 status: 200,
-                etag_revision: Some(one.issued.generation),
+                etag_revision: Some(generation),
                 commit_id: commit.as_bytes().to_vec(),
                 audit_event_id: event_id.to_vec(),
                 audit_partition: u32::from(at.partition),
@@ -927,9 +1083,10 @@ where
     .await;
     let at = settle(txn, r).await?;
     Ok(UserLimitsWritten {
-        generation: one.issued.generation,
+        generation,
         audit: Some(at),
         replayed: false,
+        entries,
     })
 }
 

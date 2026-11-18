@@ -161,6 +161,24 @@ pub async fn append_admin_audit<T: GuardedTxn>(
     scope: &MetadataScope,
     draft: AdminAuditDraft,
 ) -> Result<AdminAuditPosition, MdError> {
+    append_admin_audits(txn, scope, vec![draft])
+        .await?
+        .pop()
+        .ok_or_else(|| corruption("admin audit append placed no event"))
+}
+
+/// (S4.19 T3 multi-namespace user grant) Appends `drafts`, in order, at consecutive seqs of the T2 stream of `scope`
+/// inside the caller's open transaction, reading and moving the head ONCE (so a transaction never reads its own
+/// unflushed head): [`append_admin_audit`]'s checks and order for every draft, the reserve floor judged at the LAST
+/// event's lag (any event at a floor and nothing is written). One position per draft.
+///
+/// # Errors
+/// As [`append_admin_audit`]; `MD_VALUE_MALFORMED` for no draft.
+pub async fn append_admin_audits<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    drafts: Vec<AdminAuditDraft>,
+) -> Result<Vec<AdminAuditPosition>, MdError> {
     // (a) SEAM-03 INV-MD-02: (review M2) only the AdminAudit purpose appends, and only on an Administrative,
     // namespace-free scope (a tenant's or the system's): the purpose on a namespace scope is refused too. (S4.2-B,
     // WP-D3-02 task 5) A tenant target's LimitsAdmin scope also appends, its tenant's change's T2 event in the change's
@@ -174,13 +192,23 @@ pub async fn append_admin_audit<T: GuardedTxn>(
     }
     admin_scope_of(scope)?;
     // (b) SEAM-18 INV-TEL-05: (review M5) an event no batch could carry would wedge the stream behind it
-    if draft.is_empty() {
-        return Err(corruption("admin audit draft is empty"));
+    if drafts.is_empty() {
+        return Err(corruption("no admin audit draft"));
     }
-    if draft.len() > MAX_ADMIN_AUDIT_DRAFT {
-        return Err(MdCodecError::BoundExceeded("admin audit draft above the batch budget").into());
+    let mut events = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        if draft.is_empty() {
+            return Err(corruption("admin audit draft is empty"));
+        }
+        if draft.len() > MAX_ADMIN_AUDIT_DRAFT {
+            return Err(
+                MdCodecError::BoundExceeded("admin audit draft above the batch budget").into(),
+            );
+        }
+        events.push(AdminAuditEvent::new(draft.event)?);
     }
-    let event = AdminAuditEvent::new(draft.event)?;
+    let extra = u64::try_from(events.len().saturating_sub(1))
+        .map_err(|_| MdCodecError::BoundExceeded("admin audit drafts above u64"))?;
     // (c) the head, locked: concurrent appends serialise here, so the seq is gap-free and never shared
     let head_key = AdminAuditHeadKey {
         partition: T2_PARTITION,
@@ -202,26 +230,40 @@ pub async fn append_admin_audit<T: GuardedTxn>(
     let lag = appended
         .checked_sub(sealed_through)
         .ok_or_else(|| corruption("admin audit batch seals past the head"))?;
-    // (e) SEAM-18 INV-TEL-02: §3.9's one classifier and floors; at either floor nothing is written
-    let tier = tier_of(lag, T2_HEAD_BUDGET);
+    // (e) SEAM-18 INV-TEL-02: §3.9's one classifier and floors, at the last event's lag (the highest); at either floor
+    // nothing is written
+    let last_lag = lag
+        .checked_add(extra)
+        .ok_or(MdCodecError::BoundExceeded("admin audit lag exhausted"))?;
     if matches!(
-        tier,
+        tier_of(last_lag, T2_HEAD_BUDGET),
         ReserveTier::MutationFloor | ReserveTier::RecoveryFloor
     ) {
         return Err(NvStxError::builder(tel::TEL_AUDIT_RESERVE_FULL).build());
     }
-    // (f) the event at next_seq, inserted only if absent, and the head moved by compare-and-set
+    // (f) each event at its seq from next_seq, inserted only if absent, and the head moved once by compare-and-set
     let following = next_seq
-        .checked_add(1)
+        .checked_add(extra)
+        .and_then(|s| s.checked_add(1))
         .ok_or(MdCodecError::BoundExceeded("admin audit seq exhausted"))?;
-    txn.put_if_revision(
-        &AdminAuditEventKey {
+    let mut out = Vec::with_capacity(events.len());
+    for (k, event) in (0u64..).zip(events) {
+        let (seq, lag) = (next_seq.saturating_add(k), lag.saturating_add(k));
+        txn.put_if_revision(
+            &AdminAuditEventKey {
+                partition: T2_PARTITION,
+                seq,
+            },
+            &event,
+            None,
+        )?;
+        out.push(AdminAuditPosition {
             partition: T2_PARTITION,
-            seq: next_seq,
-        },
-        &event,
-        None,
-    )?;
+            seq,
+            lag,
+            tier: tier_of(lag, T2_HEAD_BUDGET),
+        });
+    }
     txn.put_if_revision(
         &head_key,
         &AdminAuditHead {
@@ -229,12 +271,7 @@ pub async fn append_admin_audit<T: GuardedTxn>(
         },
         head_revision,
     )?;
-    Ok(AdminAuditPosition {
-        partition: T2_PARTITION,
-        seq: next_seq,
-        lag,
-        tier,
-    })
+    Ok(out)
 }
 
 #[cfg(test)]

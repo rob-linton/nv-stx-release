@@ -100,8 +100,9 @@ fn s419_t3_the_allowlist_names_the_user_limits_operations_for_cp023_only() {
     assert!(!allowed(&cp023, "metadata.user_limits.update.x"));
 }
 
-/// ALLOW: one entry with a canonical namespace and a well-formed patch. DENY before anything is read: two entries, zero
-/// entries and a duplicate namespace are ONE `MGT_FIELD_INVALID` (whatever the namespaces are); a user-level `limits` is
+/// ALLOW: one, two and exactly 64 (`MAX_USER_LIMITS_ENTRIES`) entries with canonical namespaces and well-formed
+/// patches, in body order. DENY before anything is read: 65 entries, a duplicate namespace (adjacent or first and last),
+/// zero entries and no `namespaces` are ONE `MGT_FIELD_INVALID` (whatever the namespaces are); a user-level `limits` is
 /// `ERR_FEATURE_PLANNED`; an unknown key, a non-object body or a malformed patch `ADM_LIMIT_ENCODING_INVALID`. A
 /// malformed `namespace_id` is held (`None`) and reported only after the caller's decision.
 #[test]
@@ -112,10 +113,28 @@ fn s419_t3_the_body_is_checked_before_anything_is_read() {
         one[0].namespace,
         Some(NamespaceId::from_bytes([0x81; 16]).unwrap())
     );
+    let two = parse_body(&body(&[ns_text(0x81), ns_text(0x82)])).unwrap();
+    assert_eq!(
+        two.iter().map(|e| e.namespace).collect::<Vec<_>>(),
+        vec![
+            Some(NamespaceId::from_bytes([0x81; 16]).unwrap()),
+            Some(NamespaceId::from_bytes([0x82; 16]).unwrap())
+        ]
+    );
+    let sixty_four: Vec<String> = (0x10..0x50u8).map(ns_text).collect();
+    assert_eq!(sixty_four.len(), MAX_USER_LIMITS_ENTRIES);
+    assert_eq!(parse_body(&body(&sixty_four)).unwrap().len(), 64);
+    let sixty_five: Vec<String> = (0x10..=0x50u8).map(ns_text).collect();
+    let sixty_five_unknown: Vec<String> = (0x90..=0xD0u8).map(ns_text).collect();
+    assert_eq!(MAX_USER_LIMITS_ENTRIES, 64);
     for (why, b) in [
-        ("two", body(&[ns_text(0x81), ns_text(0x82)])),
-        ("two unknown", body(&[ns_text(0x91), ns_text(0x92)])),
+        ("65", body(&sixty_five)),
+        ("65 unknown", body(&sixty_five_unknown)),
         ("duplicate", body(&[ns_text(0x81), ns_text(0x81)])),
+        (
+            "duplicate first and last",
+            body(&[ns_text(0x81), ns_text(0x82), ns_text(0x83), ns_text(0x81)]),
+        ),
         ("zero", br#"{"namespaces":[]}"#.to_vec()),
         ("no namespaces", br#"{}"#.to_vec()),
     ] {
@@ -311,8 +330,9 @@ fn s419_t3_the_2xx_carries_this_tenants_t2_audit_ref() {
         generation: 1,
         audit: Some((5, [0xae; 16])),
         replayed: false,
+        entries: Vec::new(),
     };
-    let r = user_limits_answer(Ok(w), t, &RID, commit);
+    let r = user_limits_answer(Ok(w.clone()), t, &RID, commit);
     assert_eq!((r.status, r.etag_revision), (200, Some(1)));
     assert_eq!(dispatch::check_tenant_route_audit(&r, &TENANT), Ok(()));
     assert_eq!(
@@ -377,4 +397,157 @@ fn s419_t3_user_limits_operation_and_action_are_the_registrys() {
             .iter()
             .any(|r| r.operation.0 == "tenants.users.limits.get")
     );
+}
+
+/// (nv-stx7's ruling 2, multi-namespace body) No namespace oracle: a body whose ONE bad entry is unknown, another
+/// tenant's (both the kernel's concealed refusal) or malformed answers the SAME problem document (status, body, code)
+/// whether that entry is first or last among valid ones; EVERY entry is checked in both orders (the same calls, no
+/// short cut after the bad one), and the answer names no entry index. A field error wins over a dependency failure in
+/// another entry in either order. ALLOW: all valid entries give each one's value, in order.
+#[test]
+fn s419_t3_one_bad_namespace_anywhere_is_one_identical_field_error() {
+    const UNKNOWN: u8 = 0x91;
+    const FOREIGN: u8 = 0x92;
+    const DOWN: u8 = 0x93;
+    // the kernel's live check as the dispatch sees it: this tenant's namespaces are 0x81..=0x84; an unknown and another
+    // tenant's namespace are both not live under this tenant (concealed); DOWN's read fails
+    let kernel = |calls: &mut Vec<u8>, n: NamespaceId| {
+        let b = n.as_bytes()[0];
+        calls.push(b);
+        match b {
+            0x81..=0x84 => Ok(b),
+            UNKNOWN | FOREIGN => Err(err::ERR_CONCEALED_NOT_FOUND),
+            DOWN => Err(err::ERR_DEPENDENCY_UNAVAILABLE),
+            _ => Err(err::ERR_INTERNAL),
+        }
+    };
+    let run = |texts: &[String]| {
+        let entries = parse_body(&body(texts)).unwrap();
+        let mut calls = Vec::new();
+        let r = check_namespaces(&entries, |n| kernel(&mut calls, n));
+        calls.sort_unstable();
+        (r, calls)
+    };
+    let valid: Vec<String> = (0x81..=0x83u8).map(ns_text).collect();
+    let with = |bad: &str, first: bool| {
+        let mut v = valid.clone();
+        if first {
+            v.insert(0, bad.to_owned());
+        } else {
+            v.push(bad.to_owned());
+        }
+        v
+    };
+    let mut answers = Vec::new();
+    for bad in [
+        ns_text(UNKNOWN),
+        ns_text(FOREIGN),
+        "ns_not-a-namespace".to_owned(),
+    ] {
+        let (first, first_calls) = run(&with(&bad, true));
+        let (last, last_calls) = run(&with(&bad, false));
+        assert_eq!(first, Err(mgt::MGT_FIELD_INVALID), "{bad} first");
+        assert_eq!(last, Err(mgt::MGT_FIELD_INVALID), "{bad} last");
+        // every entry reached the kernel in both orders (a malformed one never does)
+        assert_eq!(first_calls, last_calls, "{bad}");
+        assert!(first_calls.starts_with(&[0x81, 0x82, 0x83]), "{bad}");
+        for code in [first, last] {
+            let p = problem(code.unwrap_err(), &RID);
+            answers.push((p.status, p.body));
+        }
+    }
+    assert!(
+        answers.iter().all(|a| *a == answers[0]),
+        "one identical answer"
+    );
+    // the body names no entry and no namespace
+    let text = String::from_utf8(answers[0].1.clone()).unwrap();
+    for needle in [
+        ns_text(UNKNOWN),
+        ns_text(FOREIGN),
+        "index".to_owned(),
+        "[3]".to_owned(),
+    ] {
+        assert!(!text.contains(&needle), "{needle} in {text}");
+    }
+    // a field error in any entry wins over another entry's dependency failure, in either order
+    for texts in [
+        vec![ns_text(DOWN), ns_text(FOREIGN)],
+        vec![ns_text(FOREIGN), ns_text(DOWN)],
+    ] {
+        assert_eq!(run(&texts).0, Err(mgt::MGT_FIELD_INVALID));
+    }
+    // a dependency failure alone stays itself
+    assert_eq!(
+        run(&[ns_text(0x81), ns_text(DOWN)]).0,
+        Err(err::ERR_DEPENDENCY_UNAVAILABLE)
+    );
+    // ALLOW: all valid, each entry's value in body order
+    assert_eq!(
+        run(&[ns_text(0x83), ns_text(0x81), ns_text(0x84)]).0,
+        Ok(vec![0x83, 0x81, 0x84])
+    );
+}
+
+/// The PATCH 2xx reports apply_state per namespace entry: each entry's grant generation, its enforced generation (the
+/// grant's when installed, "0" while its install is pending) and `apply_state` `pending`, in body order, beside the
+/// `LimitsWritten` fields of the changed grants' generation; the GET's per-namespace fields are computed the same way.
+#[test]
+fn s419_t3_the_2xx_reports_each_namespace_entry() {
+    use nv_stx_cp_019_tikv_metadata::user_limits::UserEntryOutcome;
+    let ns = |b| NamespaceId::from_bytes([b; 16]).unwrap();
+    let w = UserLimitsWritten {
+        generation: 3,
+        audit: Some((9, [0xae; 16])),
+        replayed: false,
+        entries: vec![
+            UserEntryOutcome {
+                namespace: ns(0x81),
+                generation: 3,
+                installed: true,
+            },
+            UserEntryOutcome {
+                namespace: ns(0x82),
+                generation: 3,
+                installed: false,
+            },
+        ],
+    };
+    let v: serde_json::Value = serde_json::from_slice(&user_written_body(&w)).unwrap();
+    assert_eq!(v["configured_generation"], "3");
+    let n = v["namespaces"].as_array().unwrap();
+    assert_eq!(n.len(), 2);
+    assert_eq!(
+        (
+            &n[0]["namespace_id"],
+            &n[0]["grant_generation"],
+            &n[0]["enforced_generation"],
+            &n[0]["apply_state"]
+        ),
+        (
+            &serde_json::json!(ns_text(0x81)),
+            &serde_json::json!("3"),
+            &serde_json::json!("3"),
+            &serde_json::json!("pending")
+        )
+    );
+    assert_eq!(
+        (
+            &n[1]["namespace_id"],
+            &n[1]["enforced_generation"],
+            &n[1]["apply_state"]
+        ),
+        (
+            &serde_json::json!(ns_text(0x82)),
+            &serde_json::json!("0"),
+            &serde_json::json!("pending")
+        )
+    );
+    let r = user_limits_answer(
+        Ok(w),
+        TenantId::from_bytes(TENANT).unwrap(),
+        &RID,
+        nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+    );
+    assert_eq!((r.status, r.etag_revision), (200, Some(3)));
 }

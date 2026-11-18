@@ -409,7 +409,31 @@ pub(crate) async fn append_infra_audit<T: GuardedTxn>(
     txn: &mut T,
     event: Vec<u8>,
 ) -> Result<InfraAppend, MdError> {
-    let event = AdminAuditEvent::new(event)?;
+    append_infra_audits(txn, vec![event])
+        .await?
+        .pop()
+        .ok_or_else(|| MdCodecError::ValueMalformed("no infrastructure audit event").into())
+}
+
+/// (S4.19 T3 multi-namespace user grant) [`append_infra_audit`] for several events, in order, at consecutive seqs,
+/// reading and moving the partition-0 head ONCE (a transaction never reads its own unflushed head); the reserve floor
+/// judged at the LAST event's lag (at a floor nothing is written). One [`InfraAppend`] per event.
+///
+/// # Errors
+/// As [`append_infra_audit`]; `MD_VALUE_MALFORMED` for no event.
+pub(crate) async fn append_infra_audits<T: GuardedTxn>(
+    txn: &mut T,
+    events: Vec<Vec<u8>>,
+) -> Result<Vec<InfraAppend>, MdError> {
+    if events.is_empty() {
+        return Err(MdCodecError::ValueMalformed("no infrastructure audit event").into());
+    }
+    let events = events
+        .into_iter()
+        .map(AdminAuditEvent::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let extra = u64::try_from(events.len().saturating_sub(1))
+        .map_err(|_| MdCodecError::BoundExceeded("infrastructure audit events above u64"))?;
     let head_key = InfraAuditHeadKey {
         partition: INFRA_AUDIT_PARTITION,
     };
@@ -424,24 +448,38 @@ pub(crate) async fn append_infra_audit<T: GuardedTxn>(
     ))?;
     // SEAM-18 INV-TEL-02: §3.9's one classifier and floors, before anything is queued; at either floor nothing is
     // written and the change is refused rather than performed unaudited
-    let tier = tier_of(lag, INFRA_HEAD_BUDGET);
+    let last_lag = lag.checked_add(extra).ok_or(MdCodecError::BoundExceeded(
+        "infrastructure audit lag exhausted",
+    ))?;
     if matches!(
-        tier,
+        tier_of(last_lag, INFRA_HEAD_BUDGET),
         ReserveTier::MutationFloor | ReserveTier::RecoveryFloor
     ) {
         return Err(NvStxError::builder(tel::TEL_AUDIT_RESERVE_FULL).build());
     }
-    let following = next_seq.checked_add(1).ok_or(MdCodecError::BoundExceeded(
-        "infrastructure audit seq exhausted",
-    ))?;
-    txn.put_if_revision(
-        &InfraAuditEventKey {
-            partition: INFRA_AUDIT_PARTITION,
-            seq: next_seq,
-        },
-        &InfraAuditEventRow(event),
-        None,
-    )?;
+    let following = next_seq
+        .checked_add(extra)
+        .and_then(|s| s.checked_add(1))
+        .ok_or(MdCodecError::BoundExceeded(
+            "infrastructure audit seq exhausted",
+        ))?;
+    let mut out = Vec::with_capacity(events.len());
+    for (k, event) in (0u64..).zip(events) {
+        let (seq, lag) = (next_seq.saturating_add(k), lag.saturating_add(k));
+        txn.put_if_revision(
+            &InfraAuditEventKey {
+                partition: INFRA_AUDIT_PARTITION,
+                seq,
+            },
+            &InfraAuditEventRow(event),
+            None,
+        )?;
+        out.push(InfraAppend {
+            seq,
+            lag,
+            tier: tier_of(lag, INFRA_HEAD_BUDGET),
+        });
+    }
     txn.put_if_revision(
         &head_key,
         &InfraAuditHeadRow(AdminAuditHead {
@@ -449,11 +487,7 @@ pub(crate) async fn append_infra_audit<T: GuardedTxn>(
         }),
         head_revision,
     )?;
-    Ok(InfraAppend {
-        seq: next_seq,
-        lag,
-        tier,
-    })
+    Ok(out)
 }
 
 /// Step 2 inside the issue scope's transaction (module docs). `None`: nothing to grant (no amounts and no grant).

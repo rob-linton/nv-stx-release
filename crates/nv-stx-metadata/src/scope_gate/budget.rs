@@ -15,12 +15,14 @@
 //! for its own: the grant key `(tenant, 0x02, namespace, user)`, the user's PrincipalEnvelope `(tenant, 0x04, 0, user)`
 //! in the envelope's place (insert-if-absent or the identical-body compare-and-set), and the user's Principal `0x04`
 //! homed in the tenant in the LimitsConfig document's place. The tenant range and the audit pins are the same.
+//! (S4.19 T3 multi-namespace user grant) A kind-0x02 batch issue scope pins one grant key per namespace it names (at
+//! most `MAX_USER_GRANT_BATCH`, each from its own kernel grant), and nothing else beyond a kind-0x02 scope's pins.
 //!
 //! Nothing else: no delete, no marker, no other key, family or domain (`MD_SCOPE_VIOLATION`).
 
 use crate::authority::{
-    BudgetGrantKey, InfraAuditHeadKey, LimitsConfigKey, MAX_BUDGET_GRANT_SCAN, MdError,
-    MetadataScope, PrincipalKey, RecordKey, TenantRecordKey,
+    BudgetGrantKey, InfraAuditHeadKey, LimitsConfigKey, MAX_BUDGET_GRANT_SCAN,
+    MAX_USER_GRANT_BATCH, MdError, MetadataScope, PrincipalKey, RecordKey, TenantRecordKey,
 };
 use crate::key::{DomainClass, KeyRange, read_header, strinc};
 use crate::records::budget_grant::{GRANT_KIND_NAMESPACE, GRANT_KIND_PRINCIPAL_NAMESPACE};
@@ -36,8 +38,9 @@ use super::{
 /// builds one) gets empty pins, so it reaches nothing.
 #[derive(Debug, Default)]
 pub(super) struct BudgetGate {
-    /// The scope's own grant's `0x0A` key.
-    grant: Option<Vec<u8>>,
+    /// The scope's own grant's `0x0A` key; (S4.19 T3 multi-namespace user grant) a kind-0x02 batch issue scope's one
+    /// key per namespace.
+    grants: Vec<Vec<u8>>,
     /// The tenant envelope's `0x0A` key.
     envelope: Option<Vec<u8>>,
     /// `<infrastructure> 0A ‖ tenant`: the one range prefix.
@@ -59,9 +62,9 @@ pub(super) struct BudgetGate {
 impl BudgetGate {
     /// The pins of `scope`, a `BudgetGrantAdmin` scope.
     pub(super) fn new(scope: &MetadataScope) -> Self {
-        let (Some(tenant), Some((namespace, kind)), Some(actor)) = (
+        let (Some(tenant), Some((namespaces, kind)), Some(actor)) = (
             scope.tenant_id(),
-            scope.budget_grant(),
+            scope.budget_grant_namespaces(),
             scope.profile_actor().copied(),
         ) else {
             return Self::default();
@@ -71,35 +74,48 @@ impl BudgetGate {
         // LimitsConfig document; kind 0x02 (its user) pins exactly (t, 0x02, ns, user), that user's 0x04
         // PrincipalEnvelope (t, 0x04, 0, user) and that user's Principal row, and no LimitsConfig document. Any other
         // (kind, user) pairing (the kernel mints none) reaches nothing.
-        let (grant, envelope, doc) = match (kind, scope.target_user()) {
-            (GRANT_KIND_NAMESPACE, None) => (
-                BudgetGrantKey::namespace_grant(tenant, namespace)
-                    .encode(scope)
-                    .ok(),
-                BudgetGrantKey::tenant_envelope(tenant).encode(scope).ok(),
-                Some((
-                    FAMILY_LIMITS_CONFIG,
-                    LimitsConfigKey::tenant(tenant).encode(scope),
-                )),
-            ),
-            (GRANT_KIND_PRINCIPAL_NAMESPACE, Some(user)) => (
-                BudgetGrantKey::principal_grant(tenant, namespace, user)
-                    .encode(scope)
-                    .ok(),
-                BudgetGrantKey::principal_envelope(tenant, user)
-                    .encode(scope)
-                    .ok(),
-                Some((
-                    FAMILY_PRINCIPAL,
-                    PrincipalKey {
-                        home: Some(tenant),
-                        principal: user,
-                    }
-                    .encode(scope),
-                )),
-            ),
-            _ => return Self::default(),
-        };
+        // SEAM-03 INV-MD-08: (S4.19 T3 multi-namespace user grant) a kind-0x02 batch pins (t, 0x02, ns, user) for each
+        // of its at most MAX_USER_GRANT_BATCH namespaces and nothing more; kind 0x01 stays exactly one namespace
+        if namespaces.is_empty() || namespaces.len() > MAX_USER_GRANT_BATCH {
+            return Self::default();
+        }
+        let (grants, envelope, doc): (Vec<Vec<u8>>, _, _) =
+            match (kind, scope.target_user(), namespaces) {
+                (GRANT_KIND_NAMESPACE, None, [namespace]) => (
+                    BudgetGrantKey::namespace_grant(tenant, *namespace)
+                        .encode(scope)
+                        .ok()
+                        .into_iter()
+                        .collect(),
+                    BudgetGrantKey::tenant_envelope(tenant).encode(scope).ok(),
+                    Some((
+                        FAMILY_LIMITS_CONFIG,
+                        LimitsConfigKey::tenant(tenant).encode(scope),
+                    )),
+                ),
+                (GRANT_KIND_PRINCIPAL_NAMESPACE, Some(user), _) => (
+                    namespaces
+                        .iter()
+                        .filter_map(|n| {
+                            BudgetGrantKey::principal_grant(tenant, *n, user)
+                                .encode(scope)
+                                .ok()
+                        })
+                        .collect(),
+                    BudgetGrantKey::principal_envelope(tenant, user)
+                        .encode(scope)
+                        .ok(),
+                    Some((
+                        FAMILY_PRINCIPAL,
+                        PrincipalKey {
+                            home: Some(tenant),
+                            principal: user,
+                        }
+                        .encode(scope),
+                    )),
+                ),
+                _ => return Self::default(),
+            };
         let tenant_prefix = {
             let mut p = crate::key::KeyBuf::infrastructure(FAMILY_BUDGET_GRANT);
             p.id(tenant.as_bytes()).ok().map(|p| p.as_bytes().to_vec())
@@ -134,7 +150,7 @@ impl BudgetGate {
             Some(p.as_bytes().to_vec())
         };
         Self {
-            grant,
+            grants,
             envelope,
             tenant_prefix,
             admin,
@@ -170,7 +186,8 @@ impl BudgetGate {
     pub(super) fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         let ok = match family {
             FAMILY_BUDGET_GRANT => {
-                Self::is(self.grant.as_ref(), key) || Self::is(self.envelope.as_ref(), key)
+                self.grants.iter().any(|g| g.as_slice() == key)
+                    || Self::is(self.envelope.as_ref(), key)
             }
             FAMILY_INFRA_AUDIT_EVENT => self.audit_event_key(key),
             FAMILY_INFRA_AUDIT_HEAD => Self::is(self.audit_head.as_ref(), key),
