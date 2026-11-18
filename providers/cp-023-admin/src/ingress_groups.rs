@@ -792,7 +792,7 @@ fn member_of(v: &Json, path: String) -> Result<MemberNet, PutBodyError> {
             &f.at("readiness_port"),
             1..=u16::MAX,
         )?,
-        // SEAM-12 §3.9: a capacity weight is in [25, 256] (the max/min ratio is the model's check below)
+        // A capacity weight is in [25, 256], SEAM-12 §3.9 (the max/min ratio is the model's check below)
         weight: u16_in(f.req("weight")?, &f.at("weight"), WEIGHTS)?,
         desired: typed(f.req("desired")?, &f.at("desired"), |s| match s {
             "serve" => Some(MemberDesired::Serve),
