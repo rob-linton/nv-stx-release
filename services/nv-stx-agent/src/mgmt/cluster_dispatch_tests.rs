@@ -1316,8 +1316,7 @@ fn s39_5_the_job_request_row_dispatches_with_its_key_under_the_sessions_tenant()
             role: nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin
         }
     ));
-    let body =
-        br#"{"bucket_id":"bk_01h00000000000000000000037","key":"a/b","version_id":"null"}"#;
+    let body = br#"{"bucket_id":"bk_01h00000000000000000000037","key":"a/b","version_id":"null"}"#;
     let at = |key| RouteInput {
         row,
         path,

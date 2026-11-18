@@ -1,0 +1,165 @@
+//! S3.9 slice 5: `write_job_request` over the in-memory double, with the profile tests' fixtures (this module is their
+//! child). ALLOW: one request commits exactly one idempotency record, one T1 audit row and one `job.requested` event
+//! (partition 0, the request's own commit), and answers the job whose ID is the request's CommitId. A replay under the
+//! same key and digest answers the same job and writes nothing (no second audit row). DENY, nothing written: the same
+//! key with another digest; drafts of another class, partition or commit; a scope of another purpose or actor.
+
+use super::*;
+use crate::jobs_admin::{JobRequestDrafts, JobRequested, write_job_request};
+use nv_stx_types::id::JobId;
+
+fn job_scope(ns: u8) -> MetadataScope {
+    MetadataScope::for_test_job_request_admin(
+        TenantId::from_bytes(TENANT).unwrap(),
+        NamespaceId::from_bytes([ns; 16]).unwrap(),
+        commit(0x77),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(),
+    )
+}
+
+fn job_idem(fp: u64, d: u8) -> ProfileIdempotency {
+    ProfileIdempotency {
+        operation: "namespaces.jobs.create".into(),
+        ..idem(fp, d)
+    }
+}
+
+fn draft(id: u8, class: EventClass, partition: u16, commit_byte: u8) -> OutboxEventDraft {
+    OutboxEventDraft {
+        event_id: OutboxEventId::from_bytes([id; 16]).unwrap(),
+        class,
+        partition,
+        time_ns: 1,
+        commit_id: Some(commit(commit_byte)),
+        policy_generation: 1,
+        trace_id: None,
+        data: vec![id],
+    }
+}
+
+fn drafts() -> Result<JobRequestDrafts, MdError> {
+    Ok(JobRequestDrafts {
+        audit: draft(0xE1, EventClass::AuditRequired, 0, 0x77),
+        audit_event_id: [0xAE; 16],
+        requested: draft(0xE2, EventClass::JobRequested, 0, 0x77),
+    })
+}
+
+fn write(mem: &Mem, s: &MetadataScope, i: &ProfileIdempotency) -> Result<JobRequested, MdError> {
+    block_on(write_job_request(mem, s, i, drafts))
+}
+
+#[test]
+fn s39_5_allow_one_request_writes_its_record_audit_row_and_event_and_a_replay_writes_nothing() {
+    let mem = Mem::default();
+    let s = job_scope(A);
+    let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    let w = write(&mem, &s, &job_idem(fp, 0xD1)).unwrap();
+    assert_eq!(w.job, JobId::from_bytes([0x77; 16]).unwrap());
+    assert!(!w.replayed);
+    assert_eq!(w.audit.1, [0xAE; 16]);
+    // exactly: two events in partition 0 (audit first), their head, one idempotency record; no Job row
+    assert_eq!(rows_of(&mem, 0x70), 2);
+    assert_eq!(rows_of(&mem, 0x71), 1);
+    assert_eq!(rows_of(&mem, 0x0B), 1);
+    assert_eq!(
+        mem.snapshot().len(),
+        4,
+        "nothing else: no Job row (option (a))"
+    );
+    let ev = mem
+        .get::<OutboxEvent>(
+            &s,
+            &OutboxEventKey {
+                partition: 0,
+                commit_order: 2,
+                event: OutboxEventId::from_bytes([0xE2; 16]).unwrap(),
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!(
+        ev.r#type,
+        nv_stx_metadata::records::outbox::event_type(EventClass::JobRequested)
+    );
+    assert_eq!(ev.commit_id, vec![0x77; 16]);
+    let rec = mem
+        .get::<IdempotencyRecord>(
+            &s,
+            &IdempotencyRecordKey {
+                actor_id: [0x5A; 16],
+                idem_key: nv_stx_metadata::records::idempotency::idem_key_of(&fp.to_be_bytes()),
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!(
+        (
+            rec.status,
+            rec.resource_id.clone(),
+            rec.audit_event_id.clone()
+        ),
+        (201, vec![0x77; 16], vec![0xAE; 16])
+    );
+    assert_eq!((rec.audit_partition, rec.audit_commit_order), (0, 1));
+    // REPLAY: the same key and digest answers the same job and its audit row, and writes nothing
+    let before = mem.snapshot();
+    let again = block_on(write_job_request(&mem, &s, &job_idem(fp, 0xD1), || {
+        panic!("a replay never builds drafts")
+    }))
+    .unwrap();
+    assert_eq!(
+        (again.job, again.audit, again.replayed),
+        (w.job, w.audit, true)
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
+#[test]
+fn s39_5_deny_a_reused_key_or_drafts_outside_the_shape_write_nothing() {
+    let mem = Mem::default();
+    let s = job_scope(A);
+    let fp = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    write(&mem, &s, &job_idem(fp, 0xD1)).unwrap();
+    let before = mem.snapshot();
+    // the same key with another digest
+    let e = write(&mem, &s, &job_idem(fp, 0xD2)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::err::ERR_IDEMPOTENCY_KEY_REUSED);
+    // drafts of another class, another partition, another commit (the source version's), each under a fresh key
+    for bad in [
+        JobRequestDrafts {
+            audit: draft(0xE1, EventClass::AuditRequired, 0, 0x77),
+            audit_event_id: [0xAE; 16],
+            requested: draft(0xE2, EventClass::ObjectCommitted, 0, 0x77),
+        },
+        JobRequestDrafts {
+            audit: draft(0xE1, EventClass::AuditRequired, 0, 0x77),
+            audit_event_id: [0xAE; 16],
+            requested: draft(0xE2, EventClass::JobRequested, 3, 0x77),
+        },
+        JobRequestDrafts {
+            audit: draft(0xE1, EventClass::AuditRequired, 0, 0x77),
+            audit_event_id: [0xAE; 16],
+            requested: draft(0xE2, EventClass::JobRequested, 0, 0x31),
+        },
+    ] {
+        let fresh = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+        let e = block_on(write_job_request(&mem, &s, &job_idem(fresh, 0xD1), || {
+            Ok(bad)
+        }))
+        .unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+    }
+    // a scope of another purpose (the profile grant's) or of another actor
+    let fresh = NEXT_FP.fetch_add(1, Ordering::SeqCst);
+    let e = write(&mem, &grant_scope(A), &job_idem(fresh, 0xD1)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION);
+    let other = ProfileIdempotency {
+        actor: PrincipalId::from_bytes(OTHER).unwrap(),
+        ..job_idem(fresh, 0xD1)
+    };
+    let e = write(&mem, &s, &other).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION);
+    assert_eq!(mem.snapshot(), before);
+}

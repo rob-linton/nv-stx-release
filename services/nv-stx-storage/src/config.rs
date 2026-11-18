@@ -110,6 +110,12 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// (S3.9 slice 5) `[jobs]` ([`JobsValues`]): the user-callable `job.requested` entry. Only a `dev-gate` build
+    /// accepts it (the route's source-read acceptance is behind that feature); every other build refuses it as an
+    /// unknown key (exit 78).
+    #[cfg(feature = "dev-gate")]
+    #[serde(default)]
+    jobs: Option<JobsValues>,
     /// WP-D1-07 task 2 (t2b): the supervised local-development worker ([`DevWorkerValues`]). Only a `dev-worker` build
     /// accepts it; every other build refuses it as an unknown key (exit 78).
     #[cfg(feature = "dev-worker")]
@@ -806,6 +812,19 @@ fn kms_config(v: Option<&KmsValues>) -> Result<Option<KmsConfig>, StorageConfigE
         io_timeout: std::time::Duration::from_millis(io),
         call_deadline_ms,
     }))
+}
+
+/// (S3.9 slice 5) `[jobs]` (`dev-gate` builds only).
+#[cfg(feature = "dev-gate")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobsValues {
+    /// `requested_events`: `POST /v1/namespaces/{namespace_id}/jobs` writes its `job.requested` event and the requested
+    /// feed runs, its consumer mandatory in the outbox trim. OFF when absent: the route answers `ERR_FEATURE_DISABLED`
+    /// with nothing written, and the feed neither starts nor holds the trim floor. Turn it on only after every
+    /// outbox-reading node runs a release that decodes the class (an older node refuses it at decode and stalls).
+    #[serde(default)]
+    pub(crate) requested_events: bool,
 }
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
@@ -2051,6 +2070,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_get_admit: bool,
+    /// (S3.9 slice 5) `[jobs] requested_events` ([`JobsValues`]); off when absent.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) requested_events: bool,
     /// WP-D2-03 task 3: `[dev_gate] put_inspect = true`, the gate also answers `put.inspect` on a PUT's first window.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_put_inspect: bool,
@@ -2745,6 +2767,8 @@ fn parse_inner(
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
         #[cfg(feature = "dev-gate")]
         dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
+        #[cfg(feature = "dev-gate")]
+        requested_events: v.jobs.as_ref().is_some_and(|j| j.requested_events),
         #[cfg(feature = "dev-gate")]
         dev_gate_put_inspect: v.dev_gate.as_ref().is_some_and(|g| g.put_inspect),
         #[cfg(feature = "dev-gate")]

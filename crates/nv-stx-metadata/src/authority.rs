@@ -348,6 +348,14 @@ pub enum ScopePurpose {
     /// IngressGroup `0x0B` rows only; every range read, write, delete, marker, other family or other domain is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     IngressGroups = 32,
+    /// (S3.9 slice 5; nv-stx5's SEAM-03 option (a) of 18 November 2026, purpose 43) One forwarded job request
+    /// (`metadata.namespace_job.create`) under a kernel-minted [`NamespaceProfileGrant`]
+    /// ([`MetadataScope::for_job_request_admin`]): its actor's Idempotency `0x0B` rows (point get, insert-if-absent),
+    /// outbox partition 0 (events inserted, the head moved by compare-and-set) and exact point gets of its tenant's
+    /// `0x01` and its actor's `0x04`. It is the only purpose that may append an outbox event of class `job.requested`
+    /// (nv-stx7's condition 2); every delete, overwrite and other family is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]).
+    JobRequestAdmin = 43,
     LbAdapter = 2,
     /// (WP-D3-19 task 2, S4.19 slice (b)) One forwarded tenant or namespace limits read or write under a kernel-minted
     /// [`LimitsAdminGrant`] ([`MetadataScope::for_limits_admin`]): an administrative scope of the grant's tenant that
@@ -1322,6 +1330,45 @@ impl MetadataScope {
         let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
         s.purpose = ScopePurpose::RoleBindingAdmin;
         s.binding_subject = subject;
+        s
+    }
+
+    /// (S3.9 slice 5; nv-stx5's SEAM-03 option (a) of 18 November 2026) The `JobRequestAdmin` scope (purpose 43) of a
+    /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as
+    /// [`MetadataScope::for_role_binding_admin`] builds its own: the grant's tenant, namespace, epoch and deadline,
+    /// `commit` as its reconcile identity (self-marked; the request's own CommitId, which the `job.requested` event
+    /// carries), `actor` the dispatch's principal.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_job_request_admin(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: a grant for another namespace-admin operation never appends a job request
+        if grant.op() != NamespaceAdminOp::JobRequest {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::JobRequestAdmin;
+        Ok(scope)
+    }
+
+    /// (S3.9 slice 5) A test `JobRequestAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_job_request_admin`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_job_request_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::JobRequestAdmin;
         s
     }
 

@@ -206,12 +206,20 @@ fn s39_5_deny_a_body_outside_the_shape_forwards_nothing() {
     ] {
         let f = Fwd::new(201, JOB.to_vec(), t1());
         let r = create(&request(&body), &Authz(Ok(())), &f);
-        assert_eq!((r.status, detail_code(&r)), (422, "MGT_FIELD_INVALID".to_owned()), "{body}");
+        assert_eq!(
+            (r.status, detail_code(&r)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{body}"
+        );
         assert!(f.seen.borrow().is_empty(), "{body}: nothing forwarded");
     }
     // exactly 1,024 bytes is a key
     let f = Fwd::new(201, JOB.to_vec(), t1());
-    let r = create(&request(&body_of(&"k".repeat(1024), VERSION)), &Authz(Ok(())), &f);
+    let r = create(
+        &request(&body_of(&"k".repeat(1024), VERSION)),
+        &Authz(Ok(())),
+        &f,
+    );
     assert_eq!(r.status, 201);
 }
 
@@ -223,7 +231,8 @@ fn s39_5_deny_a_201_without_its_audit_reference_or_job_is_outcome_unknown() {
         assert_eq!(detail_code(&r), "ERR_OUTCOME_UNKNOWN");
     }
     // storage's own refusal (the concealed not-found) passes through unchanged
-    let refusal = dispatch::problem_response(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND, &RID).unwrap();
+    let refusal =
+        dispatch::problem_response(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND, &RID).unwrap();
     let f = Fwd {
         seen: RefCell::new(Vec::new()),
         answer: refusal.clone(),
