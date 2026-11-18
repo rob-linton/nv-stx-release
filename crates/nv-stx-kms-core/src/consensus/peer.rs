@@ -14,7 +14,8 @@
 //!
 //! [`PeerSession`] applies the §3.13 order on both directions of one session: nothing but `PEER_HELLO`/`PEER_HELLO_ACK`
 //! (and `SESSION_ERROR`) before both sides accept; no `CONSENSUS`, snapshot, unseal or membership frame before the
-//! peer admission checks pass (INV-KMS-09; the checks themselves are the caller's, [`PeerSession::admit`]); and an
+//! peer admission checks pass (INV-KMS-09; [`check_peer_admission`], run by [`PeerSession::admit`] on facts the
+//! caller gathers from the TLS session, the verifier decision, the hello and the committed state); and an
 //! `UNSEAL_TRANSFER` only as the answer to an `UNSEAL_REQUEST` the sealed side sent in this session, once
 //! (INV-KMS-10). Bodies (`schemas/rpc/kms/v1/peer.proto`) arrive with the slices that first carry them.
 //!
@@ -24,6 +25,9 @@
 use core::fmt;
 
 use nv_stx_kms_proto::frame::Flags;
+use nv_stx_types::id::{KeyAuthorityId, KmsMemberId};
+
+use crate::state::records::TrustDomain;
 
 /// The TLS ALPN protocol ID of the peer protocol (SEAM-22 §3.13).
 pub const PEER_ALPN: &[u8] = b"nvkms-peer/1";
@@ -291,12 +295,16 @@ pub enum PeerGateError {
     HelloOrder(PeerFrameType),
     /// A consensus, snapshot, unseal or membership frame before the peer admission checks passed (INV-KMS-09).
     NotAdmitted(PeerFrameType),
+    /// An unseal frame on a session whose peer is an approved pending join, not in committed membership.
+    NotCommitted(PeerFrameType),
     /// An `UNSEAL_TRANSFER` that answers no outstanding `UNSEAL_REQUEST` of this session (INV-KMS-10).
     UnsolicitedTransfer,
     /// A second `UNSEAL_REQUEST` while one is outstanding.
     RequestOutstanding,
     /// The session is closed: nothing more is accepted.
     Closed,
+    /// [`PeerSession::admit`] before the hello exchange is done.
+    AdmitBeforeHello,
 }
 
 impl fmt::Display for PeerGateError {
@@ -307,6 +315,12 @@ impl fmt::Display for PeerGateError {
             }
             PeerGateError::HelloOrder(t) => write!(f, "nvkms-peer/1: {t:?} out of hello order"),
             PeerGateError::NotAdmitted(t) => write!(f, "nvkms-peer/1: {t:?} before peer admission"),
+            PeerGateError::NotCommitted(t) => {
+                write!(
+                    f,
+                    "nvkms-peer/1: {t:?} to a pending join, not a committed member"
+                )
+            }
             PeerGateError::UnsolicitedTransfer => {
                 f.write_str("nvkms-peer/1: UNSEAL_TRANSFER without a request")
             }
@@ -314,11 +328,261 @@ impl fmt::Display for PeerGateError {
                 f.write_str("nvkms-peer/1: an UNSEAL_REQUEST is outstanding")
             }
             PeerGateError::Closed => f.write_str("nvkms-peer/1: the session is closed"),
+            PeerGateError::AdmitBeforeHello => {
+                f.write_str("nvkms-peer/1: admission before the hello exchange")
+            }
         }
     }
 }
 
 impl std::error::Error for PeerGateError {}
+
+// ---- peer admission (SEAM-22 §3.13) -------------------------------------------------------------------------
+
+/// A member as the committed membership, or an approved pending join, records it: the `MemberRecord` (0x2202)
+/// fields the §3.13 checks read. The record's codec arrives with member add and replace (S5.7 slice 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerMemberView {
+    /// The member.
+    pub member_id: KmsMemberId,
+    /// SHA-256 of the member's `kms`-plane certificate SPKI (`MemberRecord.kms_cert_spki_sha256`).
+    pub kms_cert_spki_sha256: [u8; 32],
+    /// The committed hardening record digest (`MemberRecord.hardening_digest`, SEAM-19 `CardHardeningRecord`).
+    pub hardening_digest: [u8; 32],
+    /// The admission the member joined under (`MemberRecord.admission_id`, SEAM-22 §3.12).
+    pub admission_id: [u8; 16],
+}
+
+/// What the caller read for the decision's admission in `AdmissionFloor` (family 0x31, SEAM-22 §3.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionFloorRead {
+    /// No floor row for the admission, under a feed watermark still valid at the caller's trusted time.
+    Clear,
+    /// A floor row exists for the admission.
+    Floored,
+    /// The feed watermark's `valid_until` has passed: the floor cannot be read as clear (fail closed).
+    FeedStale,
+}
+
+/// The verifier's admission decision for the peer's `kms` certificate (SEAM-13), as the caller read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerAdmissionDecision {
+    /// The decision is for role `kms`.
+    pub role_kms: bool,
+    /// The decision is current (not expired, not superseded) at the caller's trusted time.
+    pub current: bool,
+    /// The decision's admission.
+    pub admission_id: [u8; 16],
+    /// SHA-256 of the SPKI the decision admits (its subject).
+    pub subject_spki_sha256: [u8; 32],
+    /// The admission against `AdmissionFloor` and the feed watermark's freshness.
+    pub floor: AdmissionFloorRead,
+}
+
+/// What the peer said in `PEER_HELLO` / `PEER_HELLO_ACK` (§3.13 body), the fields the checks compare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerHelloView {
+    /// The authority the peer belongs to.
+    pub authority_id: KeyAuthorityId,
+    /// Its `AuthorityEpoch`.
+    pub epoch: u32,
+    /// The member ID it claims.
+    pub member_id: KmsMemberId,
+    /// Its trust domain.
+    pub trust_domain: TrustDomain,
+}
+
+/// Everything the §3.13 peer admission checks read, gathered by the caller from the TLS session, the verifier
+/// decision, the hello and this member's committed state.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAdmissionFacts<'a> {
+    /// The peer's `kms`-plane chain verified under SEAM-13 `kms-mtls-v1`.
+    pub chain_valid: bool,
+    /// SHA-256 of the SPKI of the certificate the peer presented on this TLS session.
+    pub peer_spki_sha256: [u8; 32],
+    /// The verifier's decision for that certificate, `None` if there is none.
+    pub admission: Option<PeerAdmissionDecision>,
+    /// The negotiated TLS profile was checked after the handshake (group and suite of the authority's transport
+    /// profile).
+    pub tls_profile_verified: bool,
+    /// The hardening digest the peer's current admission evidence carries, `None` if it carries none.
+    pub presented_hardening_digest: Option<[u8; 32]>,
+    /// The peer's hello.
+    pub hello: &'a PeerHelloView,
+    /// This member's authority.
+    pub authority_id: KeyAuthorityId,
+    /// This member's committed `AuthorityEpoch`.
+    pub epoch: u32,
+    /// This member's trust domain.
+    pub trust_domain: &'a TrustDomain,
+    /// The committed membership.
+    pub committed: &'a [PeerMemberView],
+    /// Joins approved and committed as pending (learner not yet added).
+    pub pending_joins: &'a [PeerMemberView],
+    /// Removed member IDs (never reused).
+    pub removed: &'a [KmsMemberId],
+}
+
+/// The peer passed admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerAdmitted {
+    /// The admitted member.
+    pub member_id: KmsMemberId,
+    /// It was admitted as an approved pending join, not a committed member.
+    pub pending_join: bool,
+}
+
+/// The first §3.13 peer admission check that failed. Every variant is `KMS_MEMBER_NOT_ADMITTED` (SEAM-22 §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerAdmissionRefusal {
+    /// 1. The `kms`-plane chain did not verify.
+    ChainInvalid,
+    /// 2. No verifier decision for the certificate.
+    NoAdmission,
+    /// 2. The decision is not for role `kms`.
+    AdmissionNotKms,
+    /// 2. The decision is not current.
+    AdmissionStale,
+    /// 2. The admission is in `AdmissionFloor`.
+    AdmissionFloored,
+    /// 2. The verifier-feed watermark is stale, so the floor cannot be read as clear.
+    AdmissionFeedStale,
+    /// 2. The decision admits another SPKI than the one presented on this session.
+    AdmissionSubjectMismatch,
+    /// 3. The decision's admission is not the one the member's record names.
+    AdmissionIdMismatch,
+    /// 4. The member ID was removed (removed IDs are never reused).
+    RemovedMember,
+    /// 3. The member ID is neither in the committed membership nor an approved pending join.
+    NotAMember,
+    /// 3. The certificate is not the one the member's record names (another card claiming this member ID).
+    CertificateMismatch,
+    /// 5. Another `authority_id`.
+    AuthorityMismatch,
+    /// 5. Another `AuthorityEpoch`.
+    EpochMismatch,
+    /// 6. Another trust domain.
+    TrustDomainMismatch,
+    /// 7. The negotiated TLS profile was not verified.
+    TlsProfileUnverified,
+    /// 8. The hardening digest is absent or differs from the member's record.
+    HardeningMismatch,
+}
+
+impl PeerAdmissionRefusal {
+    /// The SEAM-20 code name (SEAM-22 §6).
+    pub const fn as_str(&self) -> &'static str {
+        "KMS_MEMBER_NOT_ADMITTED"
+    }
+}
+
+impl fmt::Display for PeerAdmissionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "nvkms-peer/1: peer not admitted ({self:?})")
+    }
+}
+
+impl std::error::Error for PeerAdmissionRefusal {}
+
+/// Why [`PeerSession::admit`] refused; the session is closed either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerAdmitError {
+    /// The session state refused the call.
+    Gate(PeerGateError),
+    /// A §3.13 check failed.
+    Refused(PeerAdmissionRefusal),
+}
+
+impl fmt::Display for PeerAdmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeerAdmitError::Gate(e) => e.fmt(f),
+            PeerAdmitError::Refused(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PeerAdmitError {}
+
+/// The §3.13 peer admission checks, in the seam's order, before any `CONSENSUS`, snapshot or unseal frame
+/// (SEAM-22 INV-KMS-09; MVP §3 L269, L274):
+/// 1. the `kms`-plane chain is valid;
+/// 2. the verifier decision is for role `kms`, current, admits the SPKI on this session, and is not in
+///    `AdmissionFloor` under a feed watermark still valid (a stale watermark fails closed);
+/// 3. the member ID is in the committed membership or an approved pending join, and the certificate on this session
+///    and the decision's admission are the ones that member's record names [PROPOSED reading of
+///    `MemberRecord.kms_cert_spki_sha256` and `admission_id`];
+/// 4. the member ID was not removed (checked before 3, so a removed ID is named as such);
+/// 5. the same `authority_id` and `AuthorityEpoch`;
+/// 6. the same trust domain;
+/// 7. the negotiated TLS profile was verified;
+/// 8. the hardening digest equals the member's record.
+///
+/// # Errors
+/// The first check that fails.
+pub fn check_peer_admission(
+    f: &PeerAdmissionFacts<'_>,
+) -> Result<PeerAdmitted, PeerAdmissionRefusal> {
+    if !f.chain_valid {
+        return Err(PeerAdmissionRefusal::ChainInvalid);
+    }
+    let d = f.admission.ok_or(PeerAdmissionRefusal::NoAdmission)?;
+    if !d.role_kms {
+        return Err(PeerAdmissionRefusal::AdmissionNotKms);
+    }
+    if !d.current {
+        return Err(PeerAdmissionRefusal::AdmissionStale);
+    }
+    // the decision is bound to the certificate on this session, never used as a bearer value (INV-KMS-39)
+    if d.subject_spki_sha256 != f.peer_spki_sha256 {
+        return Err(PeerAdmissionRefusal::AdmissionSubjectMismatch);
+    }
+    match d.floor {
+        AdmissionFloorRead::Clear => {}
+        AdmissionFloorRead::Floored => return Err(PeerAdmissionRefusal::AdmissionFloored),
+        AdmissionFloorRead::FeedStale => return Err(PeerAdmissionRefusal::AdmissionFeedStale),
+    }
+    let id = f.hello.member_id;
+    // SEAM-22 INV-KMS-24: a removed member ID is never admitted again (a replacement is a new ID)
+    if f.removed.contains(&id) {
+        return Err(PeerAdmissionRefusal::RemovedMember);
+    }
+    let (member, pending_join) = match f.committed.iter().find(|m| m.member_id == id) {
+        Some(m) => (m, false),
+        None => (
+            f.pending_joins
+                .iter()
+                .find(|m| m.member_id == id)
+                .ok_or(PeerAdmissionRefusal::NotAMember)?,
+            true,
+        ),
+    };
+    if member.kms_cert_spki_sha256 != f.peer_spki_sha256 {
+        return Err(PeerAdmissionRefusal::CertificateMismatch);
+    }
+    if member.admission_id != d.admission_id {
+        return Err(PeerAdmissionRefusal::AdmissionIdMismatch);
+    }
+    if f.hello.authority_id != f.authority_id {
+        return Err(PeerAdmissionRefusal::AuthorityMismatch);
+    }
+    if f.hello.epoch != f.epoch {
+        return Err(PeerAdmissionRefusal::EpochMismatch);
+    }
+    if f.hello.trust_domain != *f.trust_domain {
+        return Err(PeerAdmissionRefusal::TrustDomainMismatch);
+    }
+    if !f.tls_profile_verified {
+        return Err(PeerAdmissionRefusal::TlsProfileUnverified);
+    }
+    if f.presented_hardening_digest != Some(member.hardening_digest) {
+        return Err(PeerAdmissionRefusal::HardeningMismatch);
+    }
+    Ok(PeerAdmitted {
+        member_id: id,
+        pending_join,
+    })
+}
 
 /// Which side opened the TLS connection: the initiator sends `PEER_HELLO`, the responder answers `PEER_HELLO_ACK`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +601,8 @@ pub struct PeerSession {
     hello_sent: bool,
     hello_received: bool,
     admitted: bool,
+    /// The peer was admitted as an approved pending join, not a committed member: no unseal frame either way.
+    pending_join: bool,
     /// This side sent an `UNSEAL_REQUEST` that no `UNSEAL_TRANSFER` has answered yet.
     request_sent: bool,
     /// The peer sent an `UNSEAL_REQUEST` that this side has not answered yet.
@@ -352,6 +618,7 @@ impl PeerSession {
             hello_sent: false,
             hello_received: false,
             admitted: false,
+            pending_join: false,
             request_sent: false,
             request_received: false,
             closed: false,
@@ -368,19 +635,46 @@ impl PeerSession {
         self.admitted
     }
 
-    /// Records that the caller's §3.13 peer admission checks passed for the peer of this session (chain, admission
-    /// decision and `AdmissionFloor`, committed membership or approved pending join, not removed, same authority and
-    /// epoch, same trust domain, TLS profile, hardening digest). Only after the hello exchange.
+    /// Runs the §3.13 peer admission checks ([`check_peer_admission`]) on `facts` for the peer of this session and,
+    /// if they pass, opens the session to consensus, snapshot, unseal and membership frames. Only after the hello
+    /// exchange. Any refusal closes the session.
     ///
     /// # Errors
-    /// [`PeerGateError::BeforeHello`] before the hello exchange is done; [`PeerGateError::Closed`] after a close.
-    pub fn admit(&mut self) -> Result<(), PeerGateError> {
-        self.open()?;
-        if !self.hello_done() {
-            return Err(PeerGateError::BeforeHello(PeerFrameType::Consensus));
+    /// [`PeerAdmitError::Gate`] ([`PeerGateError::AdmitBeforeHello`] or [`PeerGateError::Closed`]), or
+    /// [`PeerAdmitError::Refused`] with the first failed check.
+    pub fn admit(
+        &mut self,
+        facts: &PeerAdmissionFacts<'_>,
+    ) -> Result<PeerAdmitted, PeerAdmitError> {
+        self.open().map_err(PeerAdmitError::Gate)?;
+        let r = if self.hello_done() {
+            check_peer_admission(facts).map_err(PeerAdmitError::Refused)
+        } else {
+            Err(PeerAdmitError::Gate(PeerGateError::AdmitBeforeHello))
+        };
+        match r {
+            Ok(a) => {
+                self.admitted = true;
+                self.pending_join = a.pending_join;
+                Ok(a)
+            }
+            Err(e) => {
+                // SEAM-22 INV-KMS-09: a peer that fails admission gets nothing more on this session
+                self.closed = true;
+                Err(e)
+            }
         }
-        self.admitted = true;
-        Ok(())
+    }
+
+    /// Closes the session (a codec refusal, a body that does not decode, or the caller's own decision): nothing more
+    /// is sent or accepted.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Whether the session is closed.
+    pub const fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// Checks that this side may send a frame of type `t` now, and records it.
@@ -457,6 +751,16 @@ impl PeerSession {
         // SEAM-22 INV-KMS-09: no consensus, snapshot, unseal or membership frame before peer admission
         if t.needs_admission() && !self.admitted {
             return Err(PeerGateError::NotAdmitted(t));
+        }
+        // SEAM-22 INV-KMS-10: UNSEAL_TRANSFER (§3.13) goes only to an admitted voter or learner in committed
+        // membership; an approved pending join (not yet committed) gets no unseal frame either way
+        if self.pending_join
+            && matches!(
+                t,
+                PeerFrameType::UnsealRequest | PeerFrameType::UnsealTransfer
+            )
+        {
+            return Err(PeerGateError::NotCommitted(t));
         }
         match (t, outbound) {
             (PeerFrameType::UnsealRequest, true) => {

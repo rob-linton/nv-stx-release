@@ -51,7 +51,7 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
-//! - `console dev sessions create|list|show|readiness|capabilities|state|start|stop|reset|reseed` (WP-D1-04,
+//! - `console dev sessions create|list|show|readiness|capabilities|state|processes|start|stop|reset|reseed` (WP-D1-04,
 //!   [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
@@ -101,7 +101,8 @@
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
 //! - `console dev deployments create|list|show <ds> …` (S2.6, [`dev_deployments`]): the PDK console's
-//!   `/dev/v1/sessions/{ds}/deployments`, a core artifact deployed to one of the session's cards.
+//!   `/dev/v1/sessions/{ds}/deployments`, a core upgrade or a plugin or provider install on one of the session's
+//!   cards.
 //! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
 //! - `console dev runs submit|list|show|cancel <ds> …` (WP-D1-04, [`dev_runs`]): the PDK console's
@@ -200,6 +201,13 @@ pub(crate) enum ConsoleCommand {
         /// A session to resume (`pu_…`).
         resume: Option<String>,
     },
+    /// `console packages import-dir <dir>` (WP-D3-26 task 2): an offline profile bundle staged into the console's
+    /// package cache, its pins then the profile, each through `console packages upload`'s flow (`plugins import-dir`'s
+    /// run).
+    PackagesImportDir {
+        /// The bundle directory.
+        dir: PathBuf,
+    },
     /// `console packages cache`: `GET /v1/system/package-cache`.
     PackagesCache,
     /// `console packages cache evict <sha256:hex>`: `DELETE /v1/system/package-cache/{digest}` ([`cache`]).
@@ -279,6 +287,7 @@ impl ConsoleCommand {
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
+                | Self::PackagesImportDir { .. }
                 | Self::Jobs(jobs::JobsCommand::Deploy { .. })
                 | Self::Profile(profiles::ProfileCommand::Deploy { .. })
                 | Self::PackagesCacheEvict(_)
@@ -641,10 +650,18 @@ pub(crate) fn parse_argv_with(
         ["console", "dev", "core-bootstraps", rest @ ..] => {
             ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
         }
-        // `--idempotency-key` is also `deploy`'s flag and the scan above filed it there; `create` takes it here
-        ["console", "dev", "deployments", rest @ ..] => ConsoleCommand::DevDeployments(
-            dev_deployments::parse(rest, &dev_flags, idempotency_key.take())?,
-        ),
+        // `--idempotency-key` and `--instance` are also `deploy`'s flags and the scan above filed them there; `create`
+        // takes them here
+        ["console", "dev", "deployments", rest @ ..] => {
+            if let Some(i) = instance.take() {
+                dev_flags.push(("--instance", i));
+            }
+            ConsoleCommand::DevDeployments(dev_deployments::parse(
+                rest,
+                &dev_flags,
+                idempotency_key.take(),
+            )?)
+        }
         ["console", "dev", "builds", rest @ ..] => {
             ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
         }
@@ -669,6 +686,9 @@ pub(crate) fn parse_argv_with(
         ["console", "packages", "upload", f] => ConsoleCommand::PackagesUpload {
             file: PathBuf::from(f),
             resume: resume.map(str::to_owned),
+        },
+        ["console", "packages", "import-dir", d] => ConsoleCommand::PackagesImportDir {
+            dir: PathBuf::from(d),
         },
         ["console", "packages", "cache"] => ConsoleCommand::PackagesCache,
         ["console", "packages", "cache", "evict", d] => {
@@ -777,7 +797,7 @@ pub(crate) fn parse_argv_with(
                  --if-match <rev> [--label k=v]... [--no-labels] [--group gp_…]... [--no-groups] [--actions a,b]`, \
                  `console devices desired-state get <node_id>`, `console devices desired-state put <node_id> \
                  --if-match <rev> --file <json>`, `console devices revoke <node_id> [--reason <text>]`, `console groups …`, `console packages upload \
-                 <file.nvx> [--resume <upload_id>]`, `console packages cache`, `console packages cache evict \
+                 <file.nvx> [--resume <upload_id>]`, `console packages import-dir <dir>`, `console packages cache`, `console packages cache evict \
                  <sha256:hex>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
@@ -791,7 +811,7 @@ pub(crate) fn parse_argv_with(
                  <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
-                 create|list|show|readiness|capabilities|state|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
+                 create|list|show|readiness|capabilities|state|processes|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev deployments create|list|show`, `console dev builds \
                  request|list|show|cancel`, `console dev runs \
@@ -1205,6 +1225,16 @@ pub(crate) fn run(
         let link = ConsoleLink { c, host: &host };
         return run_over(&link, &client, file, resume.as_deref(), out, err);
     }
+    // WP-D3-26 task 2: an offline bundle is `plugins import-dir`'s run over this console's verified connections
+    if let ConsoleCommand::PackagesImportDir { dir } = &c.command {
+        let client = UploadClient {
+            host_header: &host,
+            bearer: token.as_deref(),
+            user_agent: USER_AGENT,
+        };
+        let link = ConsoleLink { c, host: &host };
+        return crate::remote::import_dir::run_over(&link, &client, dir, out, err);
+    }
     // slice 5: the device mutations are one request each
     let mutation = match &c.command {
         ConsoleCommand::DevicesRevoke { node_id, reason } => Some((
@@ -1251,6 +1281,7 @@ pub(crate) fn run(
         ConsoleCommand::DevicesRevoke { .. }
         | ConsoleCommand::DevicesRemove(_)
         | ConsoleCommand::PackagesUpload { .. }
+        | ConsoleCommand::PackagesImportDir { .. }
         | ConsoleCommand::PackagesCacheEvict(_) => {
             return EXIT_INTERNAL;
         }

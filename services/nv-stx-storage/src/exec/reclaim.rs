@@ -42,8 +42,8 @@ use nv_stx_object_io::pipeline::reclaim::{
     trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{
-    CopyIntent, Marked, REPAIR_QUEUE_CAP, RepairQueue, Repaired, Suspect, mark_under_protected,
-    repair_copy, repair_member,
+    Admit, CopyIntent, Marked, REPAIR_QUEUE_CAP, RepairQueue, Repaired, Suspect,
+    mark_under_protected, repair_copy, repair_member,
 };
 use nv_stx_object_io::pipeline::scrub_open::{
     MintedOpen, SCRUB_OPENS_PER_PASS, ScrubOpen, ScrubOpenBudget, ScrubOpenMint,
@@ -410,6 +410,30 @@ pub(crate) trait ScrubMint: Send + Sync {
     }
 }
 
+/// S4.4 task 4 (WP-D3-04; SEAM-16 INV-EXT-64, CT-EXT-68): admits a planner's selection (CP-017's compaction `chosen`,
+/// CP-016's scrub picks) only as positions in the list the host built for it, from its own scoped scan of one
+/// allocation in this pass: each index in range, once, in the planner's order. A planner sees counts and sizes only and
+/// returns indices, so it cannot name another allocation, a locator or a generation; an index out of range or repeated
+/// is dropped here, and what is applied is rechecked row by row under lock at use (`apply_compaction`, the repair's
+/// switch).
+pub(crate) fn admit_selection(chosen: &[usize], len: usize) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::with_capacity(chosen.len());
+    let admitted: Vec<usize> = chosen
+        .iter()
+        .copied()
+        .filter(|&i| i < len && seen.insert(i))
+        .collect();
+    if admitted.len() != chosen.len() {
+        tracing::warn!(
+            chosen = chosen.len(),
+            admitted = admitted.len(),
+            candidates = len,
+            "exec: a planner's selection named positions out of range or more than once; dropped"
+        );
+    }
+    admitted
+}
+
 fn mint() -> Result<CommitId, NvStxError> {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
     ids::mint::<Storage, CommitKind>(&mut OsEntropy::new())
@@ -516,6 +540,20 @@ impl Reclaimer {
         true
     }
 
+    /// S4.4 task 5a (XO condition; review M2): an intent the repair queue evicted, kept for routing whatever the
+    /// allocation's [`SUSPECTS_PER_ALLOCATION`] bound (the queue's own bound, object-io `REPAIR_EVICTED_CAP`, limits
+    /// how many come back per pass), so an evicted repair is never dropped.
+    fn suspect_evicted(&self, allocation: [u8; 16], record: RecordId) {
+        let mut s = self
+            .suspects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = s.entry(allocation).or_default();
+        if !list.contains(&record) {
+            list.push(record);
+        }
+    }
+
     /// S4.4 slice 3: takes the records waiting in `allocation` ([`Reclaimer::suspect`]).
     fn take_suspects(&self, allocation: &[u8; 16]) -> Vec<RecordId> {
         self.suspects
@@ -532,9 +570,11 @@ impl Reclaimer {
     ///   reads that copy whole, checks it against the row and rewrites the corrupt one (R1c).
     /// - A single copy: nothing to repair from; the segment stays held and the record reported.
     ///
-    /// Review MED-1 (XO, 17 November 2026: durability): routes only while the repair queue has room
-    /// ([`REPAIR_QUEUE_CAP`]), and answers `true` when the record was NOT routed and must wait for a later pass (a full
-    /// queue, a stripe scrub that failed, a copy with no readable source now); the caller puts it back
+    /// Review MED-1 (XO, 17 November 2026: durability), with S4.4 task 5a: the repair queue admits an intent by urgency
+    /// (object-io `RepairQueue::admit_copy`; a full queue evicts a less urgent one, which comes back through
+    /// `take_evicted`), and this answers `true` when the record was NOT routed and must wait for a later pass (refused
+    /// by a full queue, a stripe scrub that failed or left a member unqueued, a copy with no readable source now); the
+    /// caller puts it back
     /// ([`Reclaimer::suspect`]). The scrub never re-reads a held segment, so a record dropped here would wait for a
     /// restart.
     #[allow(clippy::too_many_arguments)] // the pass's state the routing reads and counts into
@@ -548,18 +588,14 @@ impl Reclaimer {
         record: RecordId,
         s: Suspect,
     ) -> bool {
-        let full = to.queue.len() >= REPAIR_QUEUE_CAP;
         match s {
             Suspect::Stripe(t) => {
-                if scrubbed.contains(&t.stripe) {
-                    // this pass already scrubbed the stripe, which read the member and queued it if unreadable
-                    run.scrub_routed += 1;
-                    return false;
+                // S4.4 task 5a: scrubbed again even when this pass's sample already did (its offers may have been
+                // refused by a full queue); the queue drops duplicates, and only a first scrub counts its findings
+                let first = !scrubbed.contains(&t.stripe);
+                if first {
+                    scrubbed.push(t.stripe);
                 }
-                if full {
-                    return true;
-                }
-                scrubbed.push(t.stripe);
                 let scope = MetadataScope::for_maintenance(
                     to.origin,
                     Deadline::after(Instant::now(), STEP_DEADLINE),
@@ -580,10 +616,21 @@ impl Reclaimer {
                 )
                 .await
                 {
-                    Ok(bad) => {
-                        run.scrub_routed += 1;
-                        run.scrub_bad += bad.map_or(0, |b| b.len());
-                        false
+                    Ok(None) => false,
+                    Ok(Some(bad)) => {
+                        if first {
+                            run.scrub_bad += bad.len();
+                        }
+                        // routed when every unreadable member is now queued; one left out while the queue is full was
+                        // refused by more urgent intents (retried next pass); one left out with room was never
+                        // offerable (a sealed member, no verified sibling: review M1), so it is not retried
+                        let queued = bad.iter().all(|&m| {
+                            u32::try_from(m).is_ok_and(|m| to.queue.holds_member(t.stripe, m))
+                        });
+                        if queued {
+                            run.scrub_routed += 1;
+                        }
+                        !queued && to.queue.len() >= REPAIR_QUEUE_CAP
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -604,9 +651,8 @@ impl Reclaimer {
                 crc,
                 stored_length,
             } => {
-                if full {
-                    return true;
-                }
+                let group_width =
+                    u32::try_from(sources.len().saturating_add(1)).unwrap_or(u32::MAX);
                 let Some(source) = sources.into_iter().find(|l| {
                     to.reads
                         .iter()
@@ -618,7 +664,8 @@ impl Reclaimer {
                     );
                     return true;
                 };
-                let offered = to.queue.offer_copy(CopyIntent {
+                // S4.4 task 5a: a full queue admits it only over a less urgent intent (evicted and handed back)
+                let admitted = to.queue.admit_copy(CopyIntent {
                     ctx: Arc::clone(to.origin),
                     capability: to.cap,
                     bucket,
@@ -629,16 +676,21 @@ impl Reclaimer {
                     source,
                     crc,
                     stored_length,
+                    group_width,
                 });
-                // with room, a refused offer is the same copy already queued: routed either way
-                run.scrub_routed += 1;
-                if offered {
-                    tracing::warn!(
-                        record = ?record,
-                        "exec: a corrupt copy the scrub found is queued for repair from another copy"
-                    );
+                match admitted {
+                    Admit::Refused => true,
+                    Admit::Queued | Admit::Duplicate => {
+                        run.scrub_routed += 1;
+                        if admitted == Admit::Queued {
+                            tracing::warn!(
+                                record = ?record,
+                                "exec: a corrupt copy the scrub found is queued for repair from another copy"
+                            );
+                        }
+                        false
+                    }
                 }
-                false
             }
             Suspect::Single => {
                 tracing::info!(
@@ -988,6 +1040,12 @@ impl Reclaimer {
         // with no such scope now (no current placement gate, no open pool) is dropped with a warn, never held, and the
         // member's next degraded GET offers it again
         if let Some(queue) = self.repair.get() {
+            // S4.4 task 5a (XO condition, 17 November 2026): an intent the queue evicted for a more urgent one goes back
+            // to the suspect map, so this pass's routing (or a later one's) queues it again; never left to a scrub that
+            // skips held segments
+            for (allocation, record) in queue.take_evicted() {
+                self.suspect_evicted(allocation, record);
+            }
             for i in queue.take_all() {
                 let allocation = i.replaces.allocation_id;
                 let pairs = scopes_of(&i.ctx, i.capability);
@@ -1321,7 +1379,9 @@ impl Reclaimer {
                 };
                 run.compact_candidates += proposed.len();
                 run.compact_deferred += selection.deferred;
-                for c in selection.chosen.iter().filter_map(|&i| proposed.get(i)) {
+                // S4.4 task 4 (CT-EXT-68): the planner's indices admitted as positions in this list only
+                let admitted = admit_selection(&selection.chosen, proposed.len());
+                for c in admitted.iter().filter_map(|&i| proposed.get(i)) {
                     let scope = MetadataScope::for_maintenance(&ctx, deadline());
                     match apply_compaction(md, store, &scope, &rc, c, &mut mint).await {
                         Ok(n) => run.relocated_records += n,
@@ -1416,7 +1476,18 @@ impl Reclaimer {
                     ctx,
                     Deadline::after(Instant::now(), STEP_DEADLINE),
                 );
-                match trim_outbox(md, &scope, p, &MANDATORY_CONSUMERS, bucket, now_ns, mint).await {
+                match trim_outbox(
+                    md,
+                    &scope,
+                    p,
+                    &MANDATORY_CONSUMERS,
+                    &super::metering_consumer::HELD,
+                    bucket,
+                    now_ns,
+                    mint,
+                )
+                .await
+                {
                     Ok(t) => {
                         trimmed += t.trimmed;
                         if let Some(c) = t.held_by {
@@ -1481,6 +1552,32 @@ mod trim_tests;
 
 /// WP-D3-04 (XO ruling of 16 November 2026, "24 h / 32"): object-io sizes the scrub rate for one pass every
 /// `SCRUB_PASS_INTERVAL_S`; that must be this reclaimer's tick, or every sweep misses (or overshoots) its target.
+/// S4.4 task 4 (WP-D3-04, CT-EXT-68 (a); SEAM-16 INV-EXT-64): a planner's selection is admitted only as positions in
+/// the host's own list.
+#[cfg(test)]
+mod admit_selection_tests {
+    use super::admit_selection;
+
+    /// DENY: a hostile or broken planner's indices out of range and repeated are dropped, so no candidate is applied
+    /// twice and nothing outside the list is reached; an empty list admits nothing whatever is named.
+    #[test]
+    fn ct_ext_68_a_out_of_range_and_repeated_picks_are_dropped() {
+        assert_eq!(
+            admit_selection(&[3, 9, 1, 3, usize::MAX, 1, 0], 4),
+            vec![3, 1, 0]
+        );
+        assert_eq!(admit_selection(&[0, 0, 0], 1), vec![0]);
+        assert!(admit_selection(&[0, 1, 2], 0).is_empty());
+    }
+
+    /// ALLOW: a well-formed selection (in range, once each) is admitted unchanged, in the planner's order (best first).
+    #[test]
+    fn ct_ext_68_a_a_well_formed_selection_is_admitted_unchanged() {
+        assert_eq!(admit_selection(&[2, 0, 3], 4), vec![2, 0, 3]);
+        assert!(admit_selection(&[], 4).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod scrub_rate_tests {
     #[test]

@@ -551,15 +551,41 @@ def series_delta(bucket=BUCKET, principal=PRINCIPAL, kind_=1, ordinal=0x10, delt
             f_varint(7, delta) + f_varint(8, cumulative))
 
 
-def counter_part(part=0, parts=1, producer=PRODUCER, kind_=1, index=0, epoch=METER_EPOCH, seq=METER_SEQ):
+def counter_part(part=0, parts=1, producer=PRODUCER, kind_=1, index=0, epoch=METER_EPOCH, seq=METER_SEQ,
+                 time_quality=3, topology_generation=0, series=None):
     """SEAM-25 MeteringEvidence {schema_version 1, Counter (field 3) CounterCheckpoint}: producer_id 1, producer_kind 2,
     producer_index 3, boot_epoch 4 (fixed64), seq 5, interval_start_ms 6, interval_end_ms 7, monotonic_elapsed_ms 8,
-    time_quality 9 (3, the development test clock), final 10 (false, omitted), part 11, parts 12, topology_generation
-    13 (0, omitted), one series 14."""
+    time_quality 9 (default 3, the development test clock), final 10 (false, omitted), part 11, parts 12,
+    topology_generation 13 (default 0, omitted), the series 14 (default one `series_delta()`)."""
+    ss = [series_delta()] if series is None else series
     cp = (f_bytes(1, producer) + f_varint(2, kind_) + f_varint(3, index) + f_fixed64(4, epoch) + f_varint(5, seq) +
-          f_varint(6, 1_800_000_000_000) + f_varint(7, 1_800_000_060_000) + f_varint(8, 60_000) + f_varint(9, 3) +
-          f_varint(11, part) + f_varint(12, parts) + f_present(14, series_delta()))
+          f_varint(6, 1_800_000_000_000) + f_varint(7, 1_800_000_060_000) + f_varint(8, 60_000) +
+          f_varint(9, time_quality) + f_varint(11, part) + f_varint(12, parts) + f_varint(13, topology_generation) +
+          b"".join(f_present(14, x) for x in ss))
     return f_varint(1, 1) + f_present(3, cp)
+
+
+def lb_double_bucket_id(ns, name):
+    """The bucket ID nv-stx-lb's test double gives (namespace, name) (services/nv-stx-lb/src/pipeline/double.rs
+    `bucket_id`): 0x6B everywhere, each byte i of namespace || name XORed into slot i mod 16 after a left rotation by
+    (i // 16) mod 8 bits, then bit 0 of byte 0 set. A test-harness ID, not a product derivation."""
+    out = bytearray([0x6B] * 16)
+    for i, b in enumerate(ns + name):
+        r = (i // 16) % 8
+        out[i % 16] ^= ((b << r) | (b >> (8 - r))) & 0xFF if r else b
+    out[0] |= 1
+    return bytes(out)
+
+
+# S4.20 PR2: what a real nv-stx-lb producer seals for one counted HeadBucket of bucket `own` by the owner 0x51 in
+# namespace 0x22, at index 7, epoch (5 << 32) | 0x1234abcd, seq 1, on the bed's qualified clock (time_quality 1) and
+# its installed topology generation 1; the request class `requests.other` (ordinal 0x14), delta 1, cumulative 1. The lb
+# half of the end-to-end test captures its method-7 body and byte-compares it with this case; the storage half
+# replays it.
+LB_OWNER = ident(0x51)
+LB_CAPTURE_PART = counter_part(index=7, seq=1, time_quality=1, topology_generation=1,
+                               series=[series_delta(bucket=lb_double_bucket_id(NS, b"own"), principal=LB_OWNER,
+                                                    ordinal=0x14, delta=1, cumulative=1)])
 
 
 def append_meter(ns=NS, producer=PRODUCER, kind_=1, index=0, epoch=METER_EPOCH, seq=METER_SEQ, parts=None):
@@ -653,6 +679,7 @@ def cases():
         # S4.20 slice 1: AppendMeterCheckpoint (C2 method 7), the storage half's pinned golden
         ("append-meter-checkpoint", AM, "-", "two counter parts of one checkpoint, index 0, epoch (5 << 32) | 0x1234abcd, seq 9 (S4.20)", append_meter()),
         ("append-meter-checkpoint-index-7", AM, "-", "one part, producer_index 7 (S4.20)", append_meter(index=7, parts=[counter_part(index=7)])),
+        ("append-meter-checkpoint-lb-capture", AM, "-", "a real lb's checkpoint of one counted HeadBucket: index 7, seq 1 (S4.20 PR2)", append_meter(index=7, seq=1, parts=[LB_CAPTURE_PART])),
         ("meter-answer-committed", MA, "-", "committed at order 7 (S4.20)", meter_answer(1, 7)),
         ("meter-answer-duplicate", MA, "-", "duplicate at order 2^32 + 1, so a 32-bit narrowing reads 1 (S4.20)", meter_answer(2, (1 << 32) + 1)),
     ]

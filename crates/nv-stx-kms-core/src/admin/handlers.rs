@@ -30,7 +30,7 @@ use nv_stx_kms_proto::admin::{
 };
 use nv_stx_kms_proto::frame::FrameError;
 use nv_stx_kms_proto::keyref::{KeyRef, KeyVersion};
-use nv_stx_locks::UnixMillis;
+use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::id::{KeyId, KmsBackupId, PrincipalId};
 use nv_stx_types::scope::NamespaceScope;
 
@@ -39,10 +39,10 @@ use crate::admin::approvals::{
     same_request,
 };
 use crate::destroy::{
-    DestroyFacts, DestroyPhase, DestroyReason, DestroyRefusal, KeyRetentionClearanceView, evaluate,
+    ClearanceAnswer, DestroyFacts, DestroyPhase, DestroyReason, DestroyRefusal, evaluate,
     evaluate_except_approvals,
 };
-use crate::policy::{KeyVersionState, RevocationSeq};
+use crate::policy::{KeyVersionState, LEASE_TTL_CEILING_MS, RevocationSeq};
 use crate::state::records::{
     DestroyIntent, DestroyStage, KeyMaterialRef, KeyVersionRecord, RevocationReason,
 };
@@ -114,7 +114,7 @@ pub struct AdminContext {
     pub(crate) entry: EntryContext,
     /// Guard 2: the kernel's `KeyRetentionClearance` computed for this evaluation (SEAM-06 §3.18), `None` when it
     /// issued none.
-    pub(crate) clearance: Option<KeyRetentionClearanceView>,
+    pub(crate) clearance: ClearanceAnswer,
     /// Guard 3: the number of SEAM-24 `BackupKeyDependency` entries naming the version. Stand-in: the KMS store has no
     /// such index, so the caller supplies the count.
     pub(crate) backup_key_dependencies: u32,
@@ -285,6 +285,69 @@ pub struct RevokeOp {
     pub reason: RevocationReason,
 }
 
+/// The §3.19 op code of `RetireKey` / `RecoverKey` / `ReinstateKey` (the retire step only).
+pub const OP_RETIRE_KEY: u16 = 0x0223;
+
+/// One op `0x0223` retire request (SEAM-22 §3.7 "Retire": `DecryptOnly` → `Retired`; one other key admin's approval
+/// unless the rewrap campaign is complete). `census` is storage's census of the exact version, bound to the request
+/// by the storage-signed assertion's `op_digest` (S4.3), present only when it found nothing outstanding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetireOp {
+    /// The version to retire, resolved only under the caller's namespace.
+    pub key: KeyVersionTarget,
+    /// Storage's census that found no record whose current envelope is still under the version; `None` when there
+    /// is none or it found one.
+    pub census: Option<CompleteCensus>,
+}
+
+/// When storage's complete census was read (S4.3 C1; `RewrapCensus` fields 3 and 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompleteCensus {
+    /// Storage's qualified time (lower bound, Unix ms) at the census snapshot.
+    pub census_at_ms: u64,
+    /// Creation time (Unix ms) of the oldest `StagingLease` open at that snapshot; `None` when none was.
+    pub oldest_open_staging_ms: Option<u64>,
+}
+
+/// The drift margin on top of [`LEASE_TTL_CEILING_MS`] before a stopped version counts as quiet (S4.3 C1).
+pub const RETIRE_DRIFT_MARGIN_MS: u64 = 1_000;
+
+/// A complete census proves the version can no longer be sealed under (S4.3 C1, SEAM-22 owner ruling of 16 Nov
+/// 2026). Since `DecryptOnly` the KMS grants no write lease under it, but a lease granted while it was `Active` lasts
+/// up to [`LEASE_TTL_CEILING_MS`], and a PUT that took a DEK under it may seal while its staging lease is open. So:
+/// the version has a recorded stop `s`; the census and the KMS's own time are both at or after
+/// `s + ceiling + margin`, and the census is not in the KMS's future; and no staging lease created before
+/// `s + ceiling` was still open at the census.
+#[must_use]
+pub fn issuance_stopped(
+    decrypt_only_since_ms: Option<u64>,
+    census: &CompleteCensus,
+    now: &QualifiedNow,
+) -> bool {
+    let Some(since) = decrypt_only_since_ms else {
+        return false;
+    };
+    let ceiling = u64::from(LEASE_TTL_CEILING_MS);
+    let (Some(staging_floor), Some(quiet)) = (
+        since.checked_add(ceiling),
+        since.checked_add(ceiling + RETIRE_DRIFT_MARGIN_MS),
+    ) else {
+        return false;
+    };
+    let (Ok(lower), Ok(upper)) = (
+        u64::try_from(now.lower().as_millis()),
+        u64::try_from(now.upper().as_millis()),
+    ) else {
+        return false;
+    };
+    census.census_at_ms >= quiet
+        && lower >= quiet
+        && census.census_at_ms <= upper
+        && census
+            .oldest_open_staging_ms
+            .is_none_or(|created| created >= staging_floor)
+}
+
 /// The §3.19 op code of `GenerateKey` / `RotateKey` (the rotate step only).
 pub const OP_ROTATE_KEY: u16 = 0x0220;
 
@@ -320,8 +383,9 @@ pub struct KeyView {
     pub current_active: Option<KeyVersion>,
     /// The next version it will create.
     pub next_version: KeyVersion,
-    /// Its versions above the asked one, ascending, at most [`GET_KEY_MAX_VERSIONS`].
-    pub versions: Vec<(KeyVersion, KeyVersionState)>,
+    /// Its versions above the asked one, ascending, at most [`GET_KEY_MAX_VERSIONS`], each with its state and the
+    /// time it stopped issuing (`KeyVersionRecord::decrypt_only_since_ms`).
+    pub versions: Vec<(KeyVersion, KeyVersionState, Option<u64>)>,
     /// Versions above the last one listed exist.
     pub more: bool,
 }
@@ -346,9 +410,10 @@ impl KeyView {
             versions: self
                 .versions
                 .iter()
-                .map(|(v, s)| KeyVersionInfo {
+                .map(|(v, s, since)| KeyVersionInfo {
                     version: v.get(),
                     state: state(*s),
+                    decrypt_only_since_ms: since.unwrap_or(0),
                 })
                 .collect(),
             more: self.more,
@@ -426,6 +491,8 @@ pub enum AdminAction {
     Destroy(DestroyOp),
     /// Op `0x0222`.
     Revoke(RevokeOp),
+    /// Op `0x0223` `RetireKey`.
+    Retire(RetireOp),
     /// Op `0x0220`.
     Rotate(RotateOp),
     /// Op `0x0228` `GetKey`.
@@ -466,6 +533,12 @@ impl From<RevokeOp> for AdminAction {
     }
 }
 
+impl From<RetireOp> for AdminAction {
+    fn from(op: RetireOp) -> Self {
+        AdminAction::Retire(op)
+    }
+}
+
 impl From<RotateOp> for AdminAction {
     fn from(op: RotateOp) -> Self {
         AdminAction::Rotate(op)
@@ -478,6 +551,7 @@ impl AdminAction {
         match self {
             AdminAction::Destroy(_) => OP_KEY_DESTRUCTION,
             AdminAction::Revoke(_) => OP_REVOKE_KEY,
+            AdminAction::Retire(_) => OP_RETIRE_KEY,
             AdminAction::Rotate(_) => OP_ROTATE_KEY,
             AdminAction::GetKey(_) | AdminAction::ListKeys(_) => OP_GET_KEY,
             AdminAction::RegisterSecurityDomain(_) => OP_REGISTER_SECURITY_DOMAIN,
@@ -495,6 +569,8 @@ pub enum AdminOutcome {
         /// The authority's `RevocationSeq` after this revocation.
         revocation_seq: RevocationSeq,
     },
+    /// Op `0x0223`: the version is `Retired` (no lease or unwrap is granted under it any more).
+    Retired,
     /// Op `0x0220`: `active` is the lineage's new `Active` version; `previous` is now `DecryptOnly`.
     Rotated {
         /// The new version.
@@ -626,6 +702,9 @@ pub enum AdminRefusal {
     /// Slice 3b: the admitted assertion's nonce could not be persisted (`AUZ_DEPENDENCY_UNAVAILABLE`); the op was not
     /// applied (fail closed: an unrecorded nonce could be replayed after a restart).
     NonceUnavailable,
+    /// Op `0x0223` without a census proving the rewrap campaign complete (`KMS_APPROVAL_REQUIRED`): §3.7 then needs one
+    /// other key admin's approval, a path this version does not carry, so the retire is refused.
+    ApprovalRequired,
     /// This member cannot perform the op for that key (`ERR_UNSUPPORTED`): a rotation whose current material the
     /// member's [`RotationMaterial`] makes no successor for.
     Unsupported(&'static str),
@@ -653,6 +732,7 @@ impl AdminRefusal {
             AdminRefusal::ApprovalSelf => Some("KMS_APPROVAL_SELF"),
             AdminRefusal::Guard(g) => Some(g.as_str()),
             AdminRefusal::StateConflict(_) => Some("KMS_STATE_CONFLICT"),
+            AdminRefusal::ApprovalRequired => Some("KMS_APPROVAL_REQUIRED"),
             AdminRefusal::Store(e) => e.code(),
             AdminRefusal::Request(FrameError::Method(_)) => Some("ERR_UNSUPPORTED"),
             AdminRefusal::Request(_) => Some("ERR_MALFORMED_MESSAGE"),
@@ -670,6 +750,9 @@ impl AdminRefusal {
             AdminRefusal::Denied => "access denied",
             AdminRefusal::ApprovalSelf => "the requester cannot approve its own request",
             AdminRefusal::Guard(_) => "a destruction guard refused",
+            AdminRefusal::ApprovalRequired => {
+                "the rewrap campaign is not proven complete; retiring needs another key admin's approval"
+            }
             AdminRefusal::StateConflict(d) => d,
             AdminRefusal::Store(_) => "state store refused",
             AdminRefusal::Request(_) => "malformed request",
@@ -712,6 +795,7 @@ pub fn handle_admin_with(
         AdminAction::Destroy(_) => handle_destroy(store, verified).map(AdminOutcome::Destroy),
         AdminAction::Revoke(_) => handle_revoke(store, verified)
             .map(|revocation_seq| AdminOutcome::Revoked { revocation_seq }),
+        AdminAction::Retire(_) => handle_retire(store, verified).map(|()| AdminOutcome::Retired),
         AdminAction::Rotate(_) => handle_rotate(store, verified, rotation)
             .map(|(active, previous)| AdminOutcome::Rotated { active, previous }),
         AdminAction::GetKey(_) => handle_get_key(store, verified).map(AdminOutcome::Key),
@@ -928,7 +1012,7 @@ pub fn handle_get_key(
         versions: read
             .versions
             .iter()
-            .map(|r| (r.key.version(), r.state))
+            .map(|r| (r.key.version(), r.state, r.decrypt_only_since_ms))
             .collect(),
         more: read.more,
     })
@@ -1068,6 +1152,78 @@ pub fn handle_revoke(
             StoreError::IllegalTransition { .. } | StoreError::Conflict(_),
         )) => Err(refuse(AdminRefusal::StateConflict(
             "the version is not Active or DecryptOnly, or awaits destruction",
+        ))),
+        Err(r) => Err(refuse(r)),
+    }
+}
+
+/// Handles one verified op `0x0223` (`RetireKey`, SEAM-22 §3.7 "Retire") in one store transaction, consuming it: the
+/// version goes `DecryptOnly` → `Retired` with the admitted nonce, only when storage's census bound into the request
+/// proves the rewrap campaign complete (S4.3: no record left whose current envelope is under the version, parity
+/// escrow members included). Without that proof §3.7 needs another key admin's approval, which this version does not
+/// carry: `KMS_APPROVAL_REQUIRED`, nothing retired. A retired version decides no lease or unwrap, so retiring one a
+/// record still needs would leave that record unreadable.
+///
+/// Order: expiry on trusted time, the role, the census, then the version, read only under the caller's namespace.
+///
+/// # Errors
+/// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without `namespace.key-admin`; [`AdminRefusal::ApprovalRequired`]
+/// without a complete census; [`AdminRefusal::NotFound`] for an unknown version and another namespace's alike;
+/// [`AdminRefusal::StateConflict`] for a version that is not `DecryptOnly`. For each refusal the version records are
+/// unchanged and only the admitted nonce is written, or nothing with [`AdminRefusal::NonceUnavailable`].
+pub fn handle_retire(store: &Store, verified: VerifiedAdminRequest) -> Result<(), AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
+    let refuse = |r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: good only until the assertion expires, on trusted time, before any store access
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(AdminRefusal::Assertion(AssertionRefusal::Expired)));
+    }
+    let AdminAction::Retire(op) = op else {
+        return Err(refuse(AdminRefusal::Request(FrameError::Method(
+            u32::from(op.code()),
+        ))));
+    };
+    // SEAM-22 INV-KMS-22: key administration needs `namespace.key-admin`, checked before any read
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(refuse(AdminRefusal::Denied));
+    }
+    // No complete campaign, no retire (SEAM-22 §3.7; the approval path is not carried): checked before the version is
+    // read, so it tells nothing about the key
+    let Some(census) = op.census else {
+        return Err(refuse(AdminRefusal::ApprovalRequired));
+    };
+    // S4.3 C1: a census read before the version could still be sealed under proves nothing; checked on the version
+    // record inside the retiring transaction
+    let now = ctx.entry.now;
+    let quiet = move |since: Option<u64>| issuance_stopped(since, &census, &now);
+    match store.retire_admitted::<AdminRefusal>(
+        &ctx.entry,
+        &ctx.scope,
+        &op.key.key_id,
+        op.key.version,
+        &nonce,
+        quiet,
+        AdminRefusal::ApprovalRequired,
+    ) {
+        Ok(()) => Ok(()),
+        Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
+        Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(
+            StoreError::IllegalTransition { .. } | StoreError::Conflict(_),
+        )) => Err(refuse(AdminRefusal::StateConflict(
+            "the version is not DecryptOnly",
         ))),
         Err(r) => Err(refuse(r)),
     }

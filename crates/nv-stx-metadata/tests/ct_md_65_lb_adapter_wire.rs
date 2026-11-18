@@ -960,9 +960,11 @@ fn run(c: &Case) -> Result<(), String> {
         // S4.20 slice 1: AppendMeterCheckpoint (C2 method 7)
         "append-meter-checkpoint" => {
             let v = decode_append_meter_checkpoint(&c.bytes).map_err(e)?;
-            let (index, parts) = match c.name.as_str() {
-                "append-meter-checkpoint" => (0, 2),
-                "append-meter-checkpoint-index-7" => (7, 1),
+            let (index, parts, seq) = match c.name.as_str() {
+                "append-meter-checkpoint" => (0, 2, 9),
+                "append-meter-checkpoint-index-7" => (7, 1, 9),
+                // S4.20 PR2: the lb half's pinned capture (one counted HeadBucket, seq 1)
+                "append-meter-checkpoint-lb-capture" => (7, 1, 1),
                 other => panic!("no expected value for {other}"),
             };
             assert_eq!(v.namespace, ns(), "{}", c.name);
@@ -970,7 +972,7 @@ fn run(c: &Case) -> Result<(), String> {
             assert_eq!(v.producer_kind, 1);
             assert_eq!(v.producer_index, index);
             assert_eq!(v.boot_epoch, (5u64 << 32) | 0x1234_ABCD);
-            assert_eq!(v.seq, 9);
+            assert_eq!(v.seq, seq, "{}", c.name);
             // the parts are opaque here (SEAM-25's to decode); each is a v1 MeteringEvidence (field 1 = 1)
             assert_eq!(v.parts.len(), parts, "{}", c.name);
             assert!(v.parts.iter().all(|p| p.starts_with(&[0x08, 0x01])));
@@ -1119,8 +1121,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // q143 PR 3 (answer field 16 bucket_requires_whole_sha256) adds one ok case (the flag beside the bucket) and two
     // rejects (pa-whole-sha256-false, pa-whole-sha256-no-bucket)
     // S4.20 slice 1 (AppendMeterCheckpoint, C2 method 7) adds four ok cases (two requests, a committed and a duplicate
-    // answer) and 13 rejects (am-*, ma-*)
-    assert_eq!((ok.len(), bad.len()), (57, 242), "case set changed");
+    // answer) and 13 rejects (am-*, ma-*); S4.20 PR2 adds one ok case (append-meter-checkpoint-lb-capture, the lb
+    // half's pinned capture)
+    assert_eq!((ok.len(), bad.len()), (58, 242), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each

@@ -470,7 +470,7 @@ impl ReplayPort for ReplayOver {
             committed_at_ns: version.map(|v| v.committed_at_ns),
         }))
     }
-    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+    fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
         publish_settled_with(
             &self.port,
             self.rt.handle(),
@@ -478,6 +478,7 @@ impl ReplayPort for ReplayOver {
             Duration::from_secs(5),
             |_| Duration::ZERO,
         )
+        .map(|()| crate::exec::bench_ack::Published::Committed)
     }
     fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
         Ok(marker_of(&self.mem, job.commit_id))
