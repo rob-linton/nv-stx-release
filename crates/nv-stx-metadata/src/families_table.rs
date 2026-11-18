@@ -145,5 +145,6 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Administrative, 0x2B, "ClusterBootstrap", Plain, false, []),
     f!(Domain::Infrastructure, 0x21, "MemberLease", Plain, false, [("node_id", Id)]),
     f!(Domain::Infrastructure, 0x22, "ClusterMembership", Plain, false, []),
+    f!(Domain::Infrastructure, 0x23, "NodeMdCapabilities", Plain, false, [("node_id", Id)]),
     f!(Domain::Administrative, 0x2C, "SystemFirstGrant", Plain, false, []),
 ];
