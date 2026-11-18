@@ -3441,7 +3441,10 @@
         "properties": {
           "not_after": { "format": "date-time", "type": "string" },
           "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
-          "role": { "enum": ["system.super-admin", "system.infrastructure-admin"], "type": "string" }
+          "role": {
+            "enum": ["system.super-admin", "system.infrastructure-admin"],
+            "type": "string"
+          }
         },
         "required": ["principal_id", "role"],
         "type": "object"
