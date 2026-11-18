@@ -72,11 +72,17 @@ pub mod membership_audit;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;
 
+/// S4.21 5a: `RecordAcceptance`, the meter acceptance facts and service assignments read from those records (a
+/// bounded, age-limited snapshot that fails closed).
+pub mod assign_cache;
 /// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
 /// scope.
 pub mod backup_policy;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
+/// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
+/// (revision and generation compare-and-set, one transaction each) and the store port they run over.
+pub mod infra_assign;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;

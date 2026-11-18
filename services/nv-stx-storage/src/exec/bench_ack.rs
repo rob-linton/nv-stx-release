@@ -3762,7 +3762,10 @@ impl BenchPut {
                         "cp019.publish"
                     };
                     let took = u64::try_from(span_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    s.record(op, start, took, published.is_ok());
+                    // S3.7: the committed version, the join to its object.committed deliveries (a part's commit
+                    // publishes no version)
+                    let version = job.part.is_none().then(|| *job.put.generation.as_bytes());
+                    s.record(op, start, took, published.is_ok(), version);
                 }
                 match published {
                     Ok(()) => {
