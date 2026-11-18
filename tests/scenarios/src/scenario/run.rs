@@ -118,7 +118,7 @@ use crate::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
 use nv_stx_testkit::evidence::{
     AssertionRecord, BlobRef, Falsification, FaultRecord, FixtureRef, HealthProbe, Level, NodeRef,
     OBSERVED_ACCEPTED, Outcome, Pairing, Polarity, ProbeRecord, ProbeResult, Purpose, RUN_RECORD,
-    RunRecord, Timestamps,
+    RunRecord, TargetProfile, Timestamps,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -242,6 +242,10 @@ pub fn check_mgmt<'a>(
 #[derive(Debug, Clone)]
 pub struct Options {
     pub level: Level,
+    /// The record's `target`: `None` for the card and unit levels (as before); at `generic-host`, the host facts the
+    /// operator states (`--host-class`, `--instance-type`, `--virtualization`, `--write-cache`; SEAM-01 §3.22), which
+    /// the S3 driver cannot observe itself.
+    pub target: Option<TargetProfile>,
     /// The git commit of the source under test (40 lower-case hex).
     pub source_revision: String,
     /// Registered `dev_limitations` that hold for this run.
@@ -1672,7 +1676,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         outcome,
         source_revision: opts.source_revision.clone(),
         artifacts: Vec::new(),
-        target: None,
+        target: opts.target.clone(),
         dev_limitations: opts.dev_limitations.clone(),
         // XO 17 Nov 2026 (#2902 M2, MAJOR): a dry run says so in the record itself, whatever its outcome
         labels: if opts.dry_run_faults {
