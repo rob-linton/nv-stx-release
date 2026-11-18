@@ -4502,6 +4502,42 @@
         "x-nv-stx-route-class": "ProductDispatch"
       }
     },
+    "/v1/namespaces/{namespace_id}/observability/metrics": {
+      "get": {
+        "operationId": "namespaces.observability.metrics.get",
+        "responses": {
+          "200": {
+            "description": "The namespace's exposition, content type text/plain; version=0.0.4; charset=utf-8 (not JSON); or, when the lb recorder dropped points at its series cap or left requests unrecorded at its namespace limit and holds no series of this namespace, the one line `not recorded (recorder cap)` with content type text/plain; charset=utf-8 (no counts)"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One namespace's metrics (S4.22 task 2 slices 2-3; SEAM-18 §3.11 plane P3, scope Namespace, §3.29 Prometheus mapping): the lb's per-namespace S3 request series the agent holds from the lb's supervisor channel, served by the agent itself (builtin, no product handler). Cluster authority only, on agent.mgmt.cluster: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Authorized exactly as the racks snapshot: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.metrics.get on [the caller's home tenant, the path's namespace] and reads the namespace's series only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. After the allow: any query is 422 MGT_FIELD_INVALID; no lb snapshot held (the lb not launched under a token the agent holds, unreachable or refusing) is 503 ERR_DEPENDENCY_UNAVAILABLE; a snapshot with no series of the namespace from a recorder that held its limits is the concealed 404 (absent, never an empty 200 that reads as zero); a render refused is 500 ERR_INTERNAL, never a partial body. The 200 is never a sample of another namespace or of the system scope, and /v1/system/metrics never carries this namespace's samples (INV-TEL-09, INV-TEL-10)",
+        "x-nv-stx-action": "mgmt:namespaces.observability.metrics.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/namespaces/{namespace_id}/observability/racks/sessions": {
       "parameters": [
         {

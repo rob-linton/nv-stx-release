@@ -36,8 +36,8 @@
 //! The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
 //! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, an `instance_token` that is not the §3.7
 //! `InstanceToken`'s unit-environment form ([`LaunchToken`]: 64 lowercase hex, not all zero), a target other than a
-//! hostable installation or the `kms` or `storage` role (every other role is reserved: the SEAM-19 co-owners' Q2 lift
-//! of 13 November 2026, storage since the XO's q134), a `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
+//! hostable installation or the `kms`, `storage` or `lb` role (every other role is reserved: the SEAM-19 co-owners' Q2
+//! lift of 13 November 2026, storage since the XO's q134, lb since S4.22), a `generation` above 2^53 - 1, and a zero `journal_seq` or epoch are refused.
 //! Whether a well-formed request is *allowed* is the helper's decision, not this parser's.
 
 use std::fmt;
@@ -221,7 +221,7 @@ impl FromStr for HostedInstance {
 
 /// What `ActivateGeneration` activates (SEAM-19 owner ruling Q2 of 10 November 2026): an installation keyed by its
 /// instance, or (the co-owners' Q2 lift, 13 November 2026) a role, `{"role": "kms"}` on the wire. The parser builds a
-/// `Role` only for a role of [`crate::role_activation::ACTIVATED_ROLES`] (`kms`, `storage`); every other role is reserved and
+/// `Role` only for a role of [`crate::role_activation::ACTIVATED_ROLES`] (`kms`, `storage`, `lb`); every other role is reserved and
 /// refused, and the helper checks the role again before it acts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationTarget {
@@ -237,16 +237,17 @@ pub const fn role_target_name(role: ServiceRole) -> &'static str {
     crate::readiness::role_name(role)
 }
 
-/// Reads a role target: a known role name that is activated (`kms`, `storage`); a known role that is not is reserved.
+/// Reads a role target: a known role name that is activated (`kms`, `storage`, `lb`); a known role that is not is
+/// reserved.
 fn role_target(s: &str) -> Result<ServiceRole, RequestInvalid> {
     let role = ServiceRole::ALL
         .into_iter()
         .find(|r| role_target_name(*r) == s)
         .ok_or(RequestInvalid("target role is not a service role name"))?;
-    // the co-owners' Q2 lift and the XO's q134: kms and storage, every other role reserved
+    // the co-owners' Q2 lift, the XO's q134 and S4.22: kms, storage and lb, every other role reserved
     if !crate::role_activation::activated(role) {
         return Err(RequestInvalid(
-            "target role is reserved: only kms and storage are activated",
+            "target role is reserved: only kms, storage and lb are activated",
         ));
     }
     Ok(role)
@@ -1265,13 +1266,17 @@ mod tests {
         assert!(parse(&with_action(activate())).is_ok());
     }
 
-    /// The co-owners' Q2 lift (13 November 2026) and the XO's q134 (storage). ALLOW: `{"role": "kms"}` reads as
-    /// `Role(Kms)` and `{"role": "storage"}` as `Role(Storage)`, each round-tripping through `to_json` in the wire shape
-    /// written out here. DENY: every other role name is reserved, an unknown name, a `null` member, a role beside an
-    /// installation and an extra member are refused.
+    /// The co-owners' Q2 lift (13 November 2026), the XO's q134 (storage) and S4.22 (lb). ALLOW: `{"role": "kms"}`
+    /// reads as `Role(Kms)`, `{"role": "storage"}` as `Role(Storage)` and `{"role": "lb"}` as `Role(Lb)`, each
+    /// round-tripping through `to_json` in the wire shape written out here. DENY: every other role name is reserved, an
+    /// unknown name, a `null` member, a role beside an installation and an extra member are refused.
     #[test]
     fn the_kms_role_target_reads_and_every_other_role_is_reserved() {
-        for (name, role) in [("kms", ServiceRole::Kms), ("storage", ServiceRole::Storage)] {
+        for (name, role) in [
+            ("kms", ServiceRole::Kms),
+            ("storage", ServiceRole::Storage),
+            ("lb", ServiceRole::Lb),
+        ] {
             let mut a = activate();
             a["target"] = json!({ "role": name });
             let r = parse(&with_action(a.clone())).unwrap();
@@ -1292,7 +1297,6 @@ mod tests {
         }
         for name in [
             "agent",
-            "lb",
             "console",
             "verifier",
             "plugin-worker",
@@ -1305,7 +1309,7 @@ mod tests {
             assert_eq!(
                 parse(&with_action(a)),
                 Err(RequestInvalid(
-                    "target role is reserved: only kms and storage are activated"
+                    "target role is reserved: only kms, storage and lb are activated"
                 )),
                 "{name}"
             );

@@ -27,9 +27,9 @@ use nv_stx_errors::map::rpc::{Call, DecodedStatus, decode_missing, decode_status
 use nv_stx_errors::{Deadline, ErrorCode, HopReserve, NvStxError, auz, err, md};
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CredentialAnswer, LbReadPlan, ListBuckets, ListBucketsAnswer, ListObjects, ListObjectsAnswer,
-    ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, LookupCredential,
-    PolicyStateAnswer, ReadPolicyState, ResolveRead,
+    AppendMeterCheckpoint, AppendMeterCheckpointResult, CredentialAnswer, LbReadPlan, ListBuckets,
+    ListBucketsAnswer, ListObjects, ListObjectsAnswer, ListParts, ListPartsAnswer, ListUploads,
+    ListUploadsAnswer, LookupCredential, PolicyStateAnswer, ReadPolicyState, ResolveRead,
 };
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, cluster_membership_key, decode_cluster_membership,
@@ -305,6 +305,14 @@ fn refused_code(status: RpcStatus) -> ErrorCode {
 /// The rule a versions-mode `ListObjects` is refused by on a session without bit 21 `meta.list-versions`.
 pub(crate) const LIST_VERSIONS_UNNEGOTIATED: &str =
     "a versions-mode ListObjects needs bit 21 meta.list-versions negotiated";
+
+/// (S4.20) The rule an `AppendMeterCheckpoint` is refused by on a session without bit 14 `meta.meter-checkpoint`.
+pub(crate) const METER_UNNEGOTIATED: &str =
+    "an AppendMeterCheckpoint needs bit 14 meta.meter-checkpoint negotiated";
+
+/// (S4.20) The rule an `AppendMeterCheckpoint` over one frame is refused by (OD-RPC-19 (a): never split, never sent).
+pub(crate) const METER_OVER_FRAME: &str =
+    "an AppendMeterCheckpoint request exceeds one frame (OD-RPC-19 (a))";
 
 /// (S4.7 task 3) The rule a pinned `ResolveRead` is refused by on a session without bit 24 `meta.resolve-pin` (a
 /// session to an older storage formed after the decision): never sent unpinned instead.
@@ -985,6 +993,52 @@ impl MetaClient {
         Ok(a)
     }
 
+    /// C2 `AppendMeterCheckpoint` (method 7, S4.20 slice 1; SEAM-03 §3.16, SEAM-25 §3.9): one sealed SEAM-25 counter
+    /// checkpoint of the envelope's namespace, sent as its sealed bytes. Only on a session that negotiated bit 14
+    /// `meta.meter-checkpoint` (declared required); never split: a request over one frame (OD-RPC-19 (a),
+    /// `nv_stx_rpc::meta::MAX_APPEND_METER_CHECKPOINT`) is refused here with [`METER_OVER_FRAME`] and never sent. The D503
+    /// resend on another node is safe: the append is idempotent on (`producer_id`, `boot_epoch`, `seq`).
+    ///
+    /// # Errors
+    /// [`MetaError`].
+    pub(crate) async fn append_meter_checkpoint(
+        &self,
+        h: &MetaHeader,
+        req: &AppendMeterCheckpoint,
+    ) -> Result<AppendMeterCheckpointResult, MetaError> {
+        // SEAM-08 INV-RPC-01: the stream binds the checkpoint's own namespace
+        if h.scope.namespace.as_slice() != req.namespace.as_bytes().as_slice() {
+            return Err(refused(
+                RpcStatus::NamespaceMismatch,
+                "the envelope scope is not the checkpoint's namespace",
+            ));
+        }
+        let body = wire::encode_append_meter_checkpoint(req).map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the AppendMeterCheckpoint request is outside its SEAM-03 shape",
+            )
+        })?;
+        // SEAM-08 INV-RPC-28: OD-RPC-19 (a), one frame; the checkpoint is never split
+        if body.len() > rpc_meta::MAX_APPEND_METER_CHECKPOINT {
+            return Err(refused(RpcStatus::ProtocolViolation, METER_OVER_FRAME));
+        }
+        let bytes = self
+            .call_needing(
+                h,
+                method::APPEND_METER_CHECKPOINT,
+                proto::envelope::Body::AppendMeterCheckpoint(body),
+                FeatureSet::EMPTY.with(Feature::META_METER_CHECKPOINT),
+            )
+            .await?;
+        wire::decode_append_meter_checkpoint_answer(&bytes).map_err(|_| {
+            fail(
+                method::APPEND_METER_CHECKPOINT,
+                malformed("the AppendMeterCheckpointAnswer is outside its SEAM-03 shape"),
+            )
+        })
+    }
+
     /// S6.23 M5a: C2 `ReadClusterMembership` (method 14, bed only): the cluster's ClusterMembership `0x22` record as
     /// storage read it from TiKV (`None`: no record exists), decoded through SEAM-03's own codec. The envelope carries no
     /// scope (an infrastructure read); `h.scope` is not sent.
@@ -1087,14 +1141,14 @@ impl MetaClient {
         // S4.6 slice 3b review H2: a storage that did not negotiate a request's feature would ignore its fields and
         // answer another request (a head page for a versions page): refused before anything is sent
         if !need.is_subset_of(negotiated) {
-            return Err(refused(
-                RpcStatus::RequiredFeatureUnknown,
-                if need.contains(Feature::META_RESOLVE_PIN) {
-                    RESOLVE_PIN_UNNEGOTIATED
-                } else {
-                    LIST_VERSIONS_UNNEGOTIATED
-                },
-            ));
+            let rule = if need.contains(Feature::META_METER_CHECKPOINT) {
+                METER_UNNEGOTIATED
+            } else if need.contains(Feature::META_RESOLVE_PIN) {
+                RESOLVE_PIN_UNNEGOTIATED
+            } else {
+                LIST_VERSIONS_UNNEGOTIATED
+            };
+            return Err(refused(RpcStatus::RequiredFeatureUnknown, rule));
         }
         // SEAM-20 INV-ERR-19: (#652 review MED-1) the forwarded budget is what is left of the request's deadline after
         // this hop's reserve, sent as a relative budget; too little to forward refuses the call before anything is sent

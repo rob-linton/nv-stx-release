@@ -48,9 +48,9 @@ pub(crate) trait Link {
 }
 
 /// A node's management API, pinned by its `MK`.
-struct NodeLink<'a> {
-    r: &'a Remote,
-    pin: MgmtPin,
+pub(super) struct NodeLink<'a> {
+    pub(super) r: &'a Remote,
+    pub(super) pin: MgmtPin,
 }
 
 impl Link for NodeLink<'_> {
@@ -467,10 +467,10 @@ pub(crate) fn run_over(
     )
 }
 
-/// Uploads the already opened artifact `file`, whose reservation `want` was read from it (`plugins import-dir`).
-pub(super) fn run_open(
-    r: &Remote,
-    pin: MgmtPin,
+/// Uploads the already opened artifact `file`, whose reservation `want` was read from it, over `link` (`plugins
+/// import-dir` over a node's [`NodeLink`], `console packages import-dir` over the console's).
+pub(crate) fn run_open_over(
+    link: &dyn Link,
     client: &UploadClient<'_>,
     file: &File,
     want: &UploadReservation,
@@ -479,7 +479,7 @@ pub(super) fn run_open(
 ) -> u8 {
     open(
         Flow {
-            link: &NodeLink { r, pin },
+            link,
             client,
             out,
             err,
