@@ -4383,6 +4383,7 @@ async fn s42_listing_vs_delete_bucket(
                 created_at_ns: 1_700_000_000_000_000_000,
                 commit_id: ids(CommitId::from_bytes(run_bytes(0xC1)?), "commit")?,
                 object_lock: None,
+                metered: false,
             },
         ))
         .await,
@@ -5853,6 +5854,7 @@ async fn s43_listing_after_delete_bucket_lock(
                 created_at_ns: 1_700_000_000_000_000_000,
                 commit_id: ids(CommitId::from_bytes(run_bytes(0xC3)?), "commit")?,
                 object_lock: None,
+                metered: false,
             },
         ))
         .await,

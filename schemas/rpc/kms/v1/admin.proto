@@ -107,6 +107,7 @@ message RewrapCensus {
   uint64 snapshot_commit_ts = 2;          // the one MD snapshot the census read, non-zero
   uint64 census_at_ms = 3;                // storage's qualified time (lower bound) at that snapshot, non-zero
   uint64 oldest_open_staging_ms = 4;      // creation time of the oldest StagingLease open at it; 0 when none
+  uint64 census_until_ms = 5;             // the same instant's qualified upper bound, >= census_at_ms
 }
 
 // Op 0x0220 GenerateKey / RotateKey (§3.7 "Generate / Rotate": the lineage's next version becomes Active and the

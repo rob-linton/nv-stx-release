@@ -1635,6 +1635,7 @@ impl<S: ExecSource> ExecHost<S> {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
                 namespaces: namespaces.to_vec(),
+                floor: std::sync::OnceLock::new(),
             }),
             holders,
             empty: namespaces.is_empty(),
@@ -1676,18 +1677,20 @@ impl<S: ExecSource> ExecHost<S> {
         // the SEAM-03 owner's ruling: for this node's OWN carriers its own row's capable_since is left out (its row must
         // still be current and list the capability): its own DELETE of a key whose one-sync ack is unsettled waits for
         // that ack (`bench_ack::fence_key_writer`, INV-IO-45), and it admits no write before its second pass ends
-        let absent_after_ns = match self.rt.block_on(self.meta.authority().md_capability_gate(
+        // S6.23 (b2), the SEAM-03 owner's X bound: the same gate at one snapshot with the S6.23 floor, a member added
+        // under the floor left out for a carrier answered before its add (CP-019 `md_absent_bound`)
+        let (absent_after_ns, late) = match self.rt.block_on(self.meta.authority().md_absent_bound(
             nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
             Some(node),
         )) {
-            Ok(gate) => super::bench_replay::absent_after_ns(&gate, self.member_lease.2),
+            Ok(bound) => super::bench_replay::bound_of(&bound, self.member_lease.2),
             Err(e) => {
                 tracing::warn!(
                     code = %e.code(),
                     "S6.23: the md.cleared_at gate could not be read at the start; a released node's answered PUTs on \
                      absent heads are held"
                 );
-                i64::MAX
+                (i64::MAX, std::sync::Arc::from(Vec::new()))
             }
         };
         Ok(super::bench_replay::Reconcile {
@@ -1695,6 +1698,9 @@ impl<S: ExecSource> ExecHost<S> {
             withdraw: !done,
             pending_final: !done,
             absent_after_ns,
+            late,
+            // S6.23 (b2): the mark window is this node's renewal interval, the one its DELETEs rate-limit by
+            mark_window_ns: i64::from(self.member_lease.2).saturating_mul(1_000_000),
         })
     }
 
@@ -1776,7 +1782,7 @@ impl<S: ExecSource> ExecHost<S> {
                 &node,
                 upto,
                 quarantine,
-                reconcile,
+                reconcile.clone(),
             )? {
                 if !scopes.contains(&s) {
                     scopes.push(s);
@@ -2011,7 +2017,7 @@ impl<S: ExecSource> ExecHost<S> {
                 link: Box::new(move |entry, carrier| read_link(node, cap, entry, carrier)),
                 given_up: Arc::clone(&self.given_up),
                 left: Arc::clone(&self.left_unpublished),
-                reconcile,
+                reconcile: reconcile.clone(),
                 held: super::bench_replay::HeldRecords::default(),
             };
             let found = metas.len();
@@ -2409,8 +2415,13 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                             } else {
                                 super::bench_replay::Reconcile::default()
                             };
-                            let scopes =
-                                self.replay_pools(&drives, &pools, upto, quarantine, reconcile)?;
+                            let scopes = self.replay_pools(
+                                &drives,
+                                &pools,
+                                upto,
+                                quarantine,
+                                reconcile.clone(),
+                            )?;
                             Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto, reconcile))
                         })
                         .join()
@@ -4641,6 +4652,8 @@ impl<S: ExecSource> SessionExec<S> {
                     trace_id: Some(*admitted.ctx.request_id().as_bytes()),
                 }
             }),
+            // S4.19 PR-A: created while metering is on, the bucket is counted from its first byte (coverage)
+            metered: super::route_put::metered(self.host.metering),
         };
         match self
             .host
@@ -5862,6 +5875,7 @@ impl<S: ExecSource> SessionExec<S> {
                 .body()
                 .ops
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
+            metered: super::route_put::metered(self.host.metering),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above. A gate
@@ -6558,6 +6572,7 @@ impl<S: ExecSource> SessionExec<S> {
                 gated: None,
                 gate: None,
                 release: None,
+                metered: super::route_put::metered(self.host.metering),
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
                 return answer;
@@ -6619,6 +6634,7 @@ impl<S: ExecSource> SessionExec<S> {
             // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in the Complete's transaction, with
             // this publication's one time sample (7(iii)), taken here, before it
             retention_time: super::put::retention_time_sample(),
+            metered: super::route_put::metered(self.host.metering),
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
