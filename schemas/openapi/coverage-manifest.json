@@ -501,7 +501,8 @@
         "A ProductDispatch row never makes its feature implemented and the served document omits it.",
         "encryption_default selected is refused 501 at the handler until a later slice.",
         "Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes.",
-        "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction."
+        "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction.",
+        "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, audit_code 119)."
       ],
       "operations": [
         "namespaces.role_bindings.create",
@@ -509,7 +510,8 @@
         "namespaces.security_profile.update",
         "system.kms.admin_requests.create",
         "system.kms.status.get",
-        "system.kms.unseal_shares.create"
+        "system.kms.unseal_shares.create",
+        "system.role_bindings.create"
       ],
       "requirement_refs": [
         "COV API-B14",
@@ -531,6 +533,12 @@
         "kms_status_allow_the_supervisor_socket_receives_exactly_one_status_request",
         "kms_status_an_unavailable_kms_is_503_and_another_answer_500",
         "kms_status_deny_outside_the_four_roles_is_the_same_refusal_on_and_off_a_kms_card",
+        "s42c_allow_a_system_caller_forwards_the_one_binding_and_answers_201",
+        "s42c_allow_a_system_principals_grant_is_dispatched_on_the_system_chain",
+        "s42c_deny_a_tenant_home_caller_or_a_body_outside_the_shape_forwards_nothing",
+        "s42c_of_two_concurrent_first_grants_exactly_one_commits",
+        "s42c_the_root_gate_never_reopens_even_with_no_super_admin_left",
+        "s42c_the_root_grants_the_first_super_admin_with_its_marker_and_t2_event",
         "s47_5_a_row_without_a_revision_rule_dispatches_without_if_match",
         "s47_5_allow_a_create_forwards_the_subject_and_role_and_answers_201",
         "s47_5_deny_refused_authorization_or_a_body_outside_the_shape_forwards_nothing",
