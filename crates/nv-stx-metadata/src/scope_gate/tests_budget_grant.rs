@@ -11,7 +11,7 @@ use crate::authority::{
 };
 use crate::key::KeyBuf;
 use crate::records::admin_audit::{AdminAuditEvent, AdminAuditHead};
-use crate::records::budget_grant::{BudgetGrant, GrantInstance};
+use crate::records::budget_grant::{BudgetGrant, GrantAmount, GrantInstance};
 use crate::records::cluster_session::PrincipalRecord;
 use crate::records::infra_audit::infra_audit_event_key;
 use crate::records::limits_config::LimitsConfigDocument;
@@ -51,8 +51,9 @@ fn tenant_range(t: [u8; 16]) -> KeyRange {
 }
 
 /// ALLOW issue: point gets of the scope's grant and envelope, insert-if-absent of both, the partition-0 audit event and
-/// head; the three administrative point gets. DENY: another tenant's or namespace's grant, a principal grant, a prefix
-/// or widened key, a delete, an unconditional put, an envelope compare-and-set, a compare-and-set at an unread revision,
+/// head; the three administrative point gets; the envelope's unchanged rewrite at its read revision. DENY: another
+/// tenant's or namespace's grant, a principal grant, a prefix or widened key, a delete, an unconditional put, an
+/// envelope compare-and-set that changes its body or is at another revision, a compare-and-set at an unread revision,
 /// another partition, an audit event overwrite, any administrative write, a marker and an unchecked operation.
 #[test]
 fn s419_t3_budget_grant_admin_issue_allow_and_deny() {
@@ -133,17 +134,46 @@ fn s419_t3_budget_grant_admin_issue_allow_and_deny() {
     scope_violation(g.delete::<BudgetGrant>(&grant), "a delete");
     scope_violation(g.put(&grant, &v, None), "an unconditional put");
     scope_violation(g.put(&env, &v, None), "an unconditional envelope put");
+    // SEAM-21 INV-ADM-04: (pilot review HIGH) the envelope's compare-and-set rewrite is only its own read body at its
+    // read revision, the issuers' serialization point; a changed body (amounts), another revision or an unencodable
+    // body is refused
+    let read_env = BudgetGrant {
+        grant_id: vec![0x47; 16],
+        grant_kind: 0x03,
+        tenant_id: t.to_vec(),
+        namespace_id: vec![0; 16],
+        user_id: vec![0; 16],
+        amounts: vec![GrantAmount {
+            dimension: 0x0004,
+            amount: [vec![3], 1000u64.to_be_bytes().to_vec()].concat(),
+        }],
+        grant_generation: 1,
+        fence: 1,
+        state: 2,
+        ..BudgetGrant::default()
+    };
     g.read::<BudgetGrant>(
         &env,
         Some(&Versioned {
-            record: BudgetGrant::default(),
+            record: read_env.clone(),
             revision: 3,
         }),
     );
+    let mut widened_env = read_env.clone();
+    widened_env.amounts[0].amount = [vec![3], 2000u64.to_be_bytes().to_vec()].concat();
+    scope_violation(
+        g.put(&env, &widened_env, Some(Some(3))),
+        "an envelope compare-and-set that changes its amounts",
+    );
+    scope_violation(
+        g.put(&env, &read_env, Some(Some(2))),
+        "an envelope rewrite at another revision",
+    );
     scope_violation(
         g.put(&env, &v, Some(Some(3))),
-        "an envelope compare-and-set",
+        "an envelope compare-and-set with another (unencodable) body",
     );
+    g.put(&env, &read_env, Some(Some(3))).unwrap();
     scope_violation(
         g.put(&grant, &v, Some(Some(7))),
         "a compare-and-set at a revision this transaction never read",

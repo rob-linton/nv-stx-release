@@ -143,6 +143,11 @@ impl Mem {
     pub(crate) fn freeze(&self) {
         *self.frozen.lock().unwrap() = Some(self.snapshot());
     }
+    /// (S4.19 T3) Freezes what unlocked reads see at `view`, an earlier [`Mem::snapshot`] (a transaction that started
+    /// before a later commit), until [`Mem::thaw`].
+    pub(crate) fn freeze_with(&self, view: BTreeMap<Vec<u8>, Vec<u8>>) {
+        *self.frozen.lock().unwrap() = Some(view);
+    }
     /// Unlocked reads see the latest rows again.
     pub(crate) fn thaw(&self) {
         *self.frozen.lock().unwrap() = None;

@@ -45,6 +45,9 @@ pub(super) struct BudgetGate {
     /// Each `0x0A` or `0x13` row this transaction point-read, with its revision (`None`: absent): the base a
     /// compare-and-set must move from.
     reads: Vec<(Vec<u8>, Option<u64>)>,
+    /// The tenant envelope's body bytes as this transaction point-read them (`None`: absent, unread or not
+    /// encodable): the only body its compare-and-set rewrite may write back.
+    envelope_body: Option<Vec<u8>>,
 }
 
 impl BudgetGate {
@@ -111,6 +114,7 @@ impl BudgetGate {
             audit_head,
             audit_events,
             reads: Vec::new(),
+            envelope_body: None,
         }
     }
 
@@ -152,11 +156,20 @@ impl BudgetGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
-    /// After a point read of `family` at `key` answered at `revision` (`None`: absent).
-    pub(super) fn read(&mut self, family: u8, key: &[u8], revision: Option<u64>) {
+    /// After a point read of `family` at `key` answered at `revision` with `body` (`None`: absent).
+    pub(super) fn read(
+        &mut self,
+        family: u8,
+        key: &[u8],
+        revision: Option<u64>,
+        body: Option<Vec<u8>>,
+    ) {
         if matches!(family, FAMILY_BUDGET_GRANT | FAMILY_INFRA_AUDIT_HEAD) {
             self.reads.retain(|(k, _)| k.as_slice() != key);
             self.reads.push((key.to_vec(), revision));
+        }
+        if family == FAMILY_BUDGET_GRANT && Self::is(self.envelope.as_ref(), key) {
+            self.envelope_body = body;
         }
     }
 
@@ -173,17 +186,25 @@ impl BudgetGate {
     /// Before a write at `key` (of `family`, already pinned by [`Self::own_key`]) with compare-and-set `expected`
     /// (`Some(None)`: insert-if-absent; `None`: an unconditional put).
     // SEAM-03 INV-MD-02: (S4.19 T3) a grant is inserted or moved by compare-and-set from the row this transaction read
-    // (SEAM-21 INV-ADM-04: Σ grants ≤ envelope is checked against what was read); the envelope and an audit event are
-    // inserted only; an unconditional put is refused
+    // (SEAM-21 INV-ADM-04: Σ grants ≤ envelope is checked against what was read); an audit event is inserted only; an
+    // unconditional put is refused
+    // SEAM-21 INV-ADM-04: the scope tenant's own envelope is inserted, or rewritten by compare-and-set at the revision
+    // read with exactly the body read (amounts unchanged): every issuer of a tenant then serializes on that one key
     pub(super) fn put(
         &self,
         family: u8,
         key: &[u8],
         expected: Option<Option<u64>>,
+        body: Option<&[u8]>,
     ) -> Result<(), MdError> {
         let insert = expected == Some(None);
         let ok = match family {
-            FAMILY_BUDGET_GRANT if Self::is(self.envelope.as_ref(), key) => insert,
+            FAMILY_BUDGET_GRANT if Self::is(self.envelope.as_ref(), key) => {
+                insert
+                    || (self.cas_at_read(key, expected)
+                        && body.is_some()
+                        && self.envelope_body.as_deref() == body)
+            }
             FAMILY_BUDGET_GRANT => insert || self.cas_at_read(key, expected),
             FAMILY_INFRA_AUDIT_EVENT => insert,
             FAMILY_INFRA_AUDIT_HEAD => insert || self.cas_at_read(key, expected),

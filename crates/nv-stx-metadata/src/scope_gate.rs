@@ -1219,7 +1219,8 @@ impl ScopeGate {
         }
         // (S4.19 T3) a BudgetGrantAdmin gate remembers each 0x0A and 0x13 row's revision: a compare-and-set's base
         if let Some(b) = &mut self.budget {
-            b.read(R::FAMILY, key, got.map(|v| v.revision));
+            let body = got.and_then(|v| budget_body(&v.record));
+            b.read(R::FAMILY, key, got.map(|v| v.revision), body);
             return;
         }
         // (S4.21 cluster logout) a ClusterSessionRevoke gate remembers each 0x28 row it point-read: the revoke's base
@@ -1364,7 +1365,7 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (S4.19 T3) a BudgetGrantAdmin write is insert-if-absent or a compare-and-set at the revision
         // this transaction read, per key (`budget`); never an unconditional put
         if let Some(b) = &self.budget {
-            b.put(R::FAMILY, key, expected)?;
+            b.put(R::FAMILY, key, expected, budget_body(v).as_deref())?;
             self.wrote = true;
             return Ok(());
         }
@@ -1781,6 +1782,17 @@ fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
     let mut body = Vec::new();
     v.encode_body(&mut body).ok()?;
     <OutboxConsumer as Record>::decode_body(&body, <OutboxConsumer as Record>::SCHEMA_VERSION).ok()
+}
+
+/// (S4.19 T3) The encoded body of an infrastructure BudgetGrant `0x0A` record (`None` for any other record or a body
+/// that fails its codec): what the envelope's compare-and-set rewrite is held to.
+fn budget_body<R: Record>(v: &R) -> Option<Vec<u8>> {
+    if R::DOMAIN != DomainClass::Infrastructure || R::FAMILY != FAMILY_BUDGET_GRANT {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    Some(body)
 }
 
 /// The body of a namespace Idempotency `0x0B` record, through its own codec (`None` for any other record, the

@@ -638,8 +638,9 @@ fn an_increase_reissues_at_generation_two_and_a_decrease_is_refused() {
 
 /// Envelope (SEAM-21 INV-ADM-04): with the tenant's ceiling at 10000, namespace 2's grant of 6000 fits and writes the
 /// envelope from the tenant's document; DENY namespace 3's 6000 (Σ 12000 over the envelope, each within the tenant
-/// ceiling alone) with `ADM_PARENT_LIMIT` and nothing written; ALLOW namespace 3's 4000, which leaves the envelope
-/// as written by the first issue (not rewritten).
+/// ceiling alone) with `ADM_PARENT_LIMIT` and nothing written; ALLOW namespace 3's 4000, which leaves the envelope's
+/// body as written by the first issue (never re-derived) and moves only its revision (the serializing compare-and-set
+/// rewrite, SEAM-21 INV-ADM-04).
 #[test]
 fn the_envelope_bounds_the_sum_of_grants_and_is_written_once() {
     let mem = owned();
@@ -656,8 +657,34 @@ fn the_envelope_bounds_the_sum_of_grants_and_is_written_once() {
     put(&mem, 3, 0, 4000, 23).unwrap();
     assert_eq!(grant(&mem, 3).unwrap().record.amounts, max(4000));
     let again = envelope(&mem).unwrap();
-    assert_eq!((again.revision, again.record), (e.revision, e.record));
+    assert_eq!(again.record, e.record);
+    assert_eq!(again.revision, e.revision + 1);
     assert_eq!(counts(&mem), (3, 2, 2, 2));
+}
+
+/// DENY (pilot review HIGH, SEAM-21 INV-ADM-04): two issuers of one tenant for different namespaces race. With the
+/// tenant ceiling at 1000 and namespace 3 holding 100, B's transaction starts (its scan's snapshot), then A issues
+/// namespace 1's 600 and commits. B's scan misses A's grant, but B's locked envelope read sees A's rewrite at a newer
+/// revision, so B's issue of namespace 2's 600 is refused `MD_CONFLICT` with nothing written (before the fix it fit
+/// against the stale scan: Σ 1300 over 1000). The retry scans afresh and is refused `ADM_PARENT_LIMIT`.
+#[test]
+fn deny_a_concurrent_issuers_grant_missing_from_the_scan_snapshot_conflicts() {
+    let mem = owned();
+    seed_tenant(&mem, 1000);
+    put(&mem, 3, 0, 100, 31).unwrap();
+    // B's transaction start view, taken before A commits
+    let start_view = mem.snapshot();
+    put(&mem, 1, 0, 600, 32).unwrap();
+    let after_a = mem.snapshot();
+    // B's unlocked reads and its scan see the start view; its locked reads see A's commit (as TiKV's)
+    mem.freeze_with(start_view);
+    assert_eq!(code(put(&mem, 2, 0, 600, 33)), md::MD_CONFLICT);
+    mem.thaw();
+    assert_eq!(mem.snapshot(), after_a);
+    assert!(grant(&mem, 2).is_none());
+    assert_eq!(doc_generation(&mem, 2), 0);
+    assert_eq!(code(put(&mem, 2, 0, 600, 34)), adm::ADM_PARENT_LIMIT);
+    assert_eq!(mem.snapshot(), after_a);
 }
 
 /// A NamespaceGrant row of namespace `[0x80, i, …]` planted in the tenant's prefix.

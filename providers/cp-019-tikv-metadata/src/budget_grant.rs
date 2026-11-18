@@ -493,6 +493,12 @@ pub(crate) async fn stage_issue<T: GuardedTxn>(
     if rows.len() > MAX_BUDGET_GRANT_SCAN as usize {
         return Err(bound_exceeded());
     }
+    // SEAM-21 INV-ADM-04: the envelope's revision as the scan saw it (its read timestamp): compared below with the
+    // locked read, so a grant another issuer committed after this snapshot is never missed
+    let scanned_envelope = rows
+        .iter()
+        .find(|(_, v)| v.record.grant_kind == u32::from(GRANT_KIND_TENANT_ENVELOPE))
+        .map(|(_, v)| v.revision);
     let own_ns = namespace.as_bytes().as_slice();
     // the other namespaces' NamespaceGrants that count against the envelope: Issued and Accepted, and (fail closed:
     // the reclaimed part is not yet returned) Reclaiming
@@ -510,6 +516,12 @@ pub(crate) async fn stage_issue<T: GuardedTxn>(
     let own = txn.get_for_update::<BudgetGrant>(&grant_key).await?;
     let env_key = BudgetGrantKey::tenant_envelope(tenant);
     let envelope = txn.get_for_update::<BudgetGrant>(&env_key).await?;
+    // SEAM-21 INV-ADM-04: every grant-writing issue rewrites the envelope (below), so an envelope locked at another
+    // revision than the scan's (or created since it) means a concurrent issuer's grant may be missing from the scan:
+    // refused as retryable, nothing written; a retry scans afresh
+    if envelope.as_ref().map(|v| v.revision) != scanned_envelope {
+        return Err(refuse(md::MD_CONFLICT));
+    }
     let now_ms = txn.start_ts() >> 18;
     // (d) what the grant becomes
     let (grant, revision) = match own {
@@ -577,7 +589,12 @@ pub(crate) async fn stage_issue<T: GuardedTxn>(
     // (e) SEAM-21 INV-ADM-04: the tenant envelope exists before any grant is counted against it: absent, it is written
     // in this transaction from the tenant's document (insert-if-absent, so a concurrent first issue conflicts on it)
     let envelope = match envelope {
-        Some(v) => v.record,
+        // SEAM-21 INV-ADM-04: rewritten unchanged by compare-and-set at its locked revision, so every issuer of the
+        // tenant serializes on this one key (two issuers of different namespaces conflict instead of both fitting)
+        Some(v) => {
+            txn.put_if_revision(&env_key, &v.record, Some(v.revision))?;
+            v.record
+        }
         None => {
             let doc = txn
                 .get::<LimitsConfigDocument>(&LimitsConfigKey::tenant(tenant))
