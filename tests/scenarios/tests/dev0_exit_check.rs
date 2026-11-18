@@ -222,6 +222,21 @@ fn the_committed_ex_d0_01_card_half_names_its_owed_clauses() {
 }
 
 #[test]
+fn the_committed_ex_d0_15_card_half_counts_dcr_14s_probe_and_stays_partial() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-15")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let counted = h["counted"].as_array().unwrap();
+    assert_eq!(counted.len(), 1);
+    assert_eq!(
+        counted[0]["path"],
+        "evidence/runs/dev0-wp-d0-03-probe-card-fsp01-3/run-record.json"
+    );
+    assert!(h["why"].as_str().unwrap().starts_with("clause review owed"));
+}
+
+#[test]
 fn the_committed_ex_d0_06_card_half_names_its_owed_clauses() {
     let (rc, rep, err) = check(&[]);
     assert_eq!(rc, 0, "stderr: {err}");
