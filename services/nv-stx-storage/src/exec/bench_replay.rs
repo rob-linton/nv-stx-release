@@ -2285,6 +2285,12 @@ impl ReplayPort for MdReplay<'_> {
             );
         }
     }
+    fn reconcile(&self) -> Reconcile {
+        self.reconcile
+    }
+    fn held(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
+        self.held.note(m, receipt);
+    }
     fn kept(&self, job: &Job) {
         self.given_up.note_kept(job);
     }
