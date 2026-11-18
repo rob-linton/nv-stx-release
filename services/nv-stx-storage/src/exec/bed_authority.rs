@@ -21,6 +21,10 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
     exec_facts_of, read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_job_facts,
     read_part_facts_at, read_put_facts_at,
 };
+#[cfg(feature = "dev-gate")]
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
+    OwnerReadFacts, OwnerSource, read_owner_sources,
+};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LiveAuthority, LiveNamespace};
@@ -324,6 +328,27 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         )
         .await
         .map_err(|e| read_failed(&e, scope))
+    }
+
+    /// (S3.5 slice 4) A derived publication's owner read: `owner`'s policy facts for each of `sources` in `scope`, in
+    /// one snapshot (CP-019 `read_owner_sources`). As [`Self::job_facts`], no peer is involved.
+    ///
+    /// # Errors
+    /// The failed read's code (logged with the scope IDs only): the caller retries an outage and refuses stored state
+    /// that fails its checks.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) async fn owner_sources(
+        &self,
+        scope: &NamespaceScope,
+        owner: &nv_stx_types::id::PrincipalId,
+        sources: &[OwnerSource],
+    ) -> Result<OwnerReadFacts, nv_stx_errors::ErrorCode> {
+        read_owner_sources(&self.store, &self.stand_ins, scope, owner, sources)
+            .await
+            .map_err(|e| {
+                read_failed(&e, scope);
+                e.code()
+            })
     }
 }
 

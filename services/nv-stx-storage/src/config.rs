@@ -211,6 +211,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_random_below_bytes: Option<u64>,
+    /// S6.27 read depth ([`DATA_READ_PREFETCH_BYTES_KEY`]): how far a window read of a large record advises `WILLNEED`
+    /// past itself; 0 turns it off. Absent: CP-014's architecture default (4 MiB on x86_64, off elsewhere). `data-path`
+    /// builds only; above 64 MiB refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_read_prefetch_bytes: Option<u64>,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -361,7 +367,8 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
 #[serde(deny_unknown_fields)]
 struct BillingValues {
     /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
-    /// development-only lifecycle evidence (no consumer, no trimmer; one WARN at start).
+    /// development-only lifecycle evidence (retained for the registered `cp023.metering` consumer, which nothing reads
+    /// yet; one WARN at start).
     #[serde(default)]
     metering_enabled: bool,
 }
@@ -381,6 +388,9 @@ struct MembershipValues {
     /// [`MEMBERSHIP_LEASE_RENEW_KEY`]: the renewal interval in ms (default 5 000).
     #[serde(default = "lease_renew_ms_default")]
     lease_renew_ms: u32,
+    /// [`MEMBERSHIP_RELEASE_AFTER_KEY`]: T, the silence after which a member is released, in ms (default 600 000).
+    #[serde(default = "release_after_ms_default")]
+    release_after_ms: u64,
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -389,8 +399,14 @@ impl Default for MembershipValues {
         Self {
             lease_ttl_ms: lease_ttl_ms_default(),
             lease_renew_ms: lease_renew_ms_default(),
+            release_after_ms: release_after_ms_default(),
         }
     }
+}
+
+#[cfg(feature = "bed-config-source")]
+fn release_after_ms_default() -> u64 {
+    crate::exec::membership::DEFAULT_RELEASE_AFTER_MS
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -411,6 +427,11 @@ pub(crate) const MEMBERSHIP_LEASE_TTL_KEY: &str = "membership.lease_ttl_ms";
 /// The key path of the writer lease's renewal interval (S6.23 C1). Refused at load unless 1 <= renew < TTL / 2.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
+
+/// The key path of T, the release observer's silence bound (S6.23 M6a, R2 q136). Refused at load below 60 000 ms, and
+/// unless above the lease's self-fence bound (TTL - 1 s) plus a 10 s clock margin (SEAM-11 co-owner condition B2).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MEMBERSHIP_RELEASE_AFTER_KEY: &str = "membership.release_after_ms";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "data-path")]
@@ -525,6 +546,10 @@ pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_RANDOM_BELOW_BYTES_KEY: &str = "data_random_below_bytes";
 
+/// S6.27 read depth: the key of a window read's prefetch past itself (the architecture default when absent, 0 off).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_READ_PREFETCH_BYTES_KEY: &str = "data_read_prefetch_bytes";
+
 /// q121: the key of the GET segment readers' file advice (`none`, `sequential` or `random`; the architecture default
 /// when absent).
 #[cfg(feature = "data-path")]
@@ -556,6 +581,10 @@ fn direct_min_object_bytes(n: Option<u64>) -> Result<u64, StorageConfigError> {
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
 #[cfg(feature = "data-path")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per data I/O key, each checked on its own (S6.27 adds data_read_prefetch_bytes)"
+)]
 fn data_io(
     read_mode: Option<&str>,
     write_dontneed: Option<bool>,
@@ -564,10 +593,11 @@ fn data_io(
     zero_ahead_off: bool,
     read_advice: Option<&str>,
     random_below_bytes: Option<u64>,
+    read_prefetch_bytes: Option<u64>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, RANDOM_BELOW_BYTES_CEILING,
-        ReadAdvice, ReadMode,
+        READ_PREFETCH_BYTES_CEILING, ReadAdvice, ReadMode,
     };
     let d = DataIo::default();
     let read_mode = match read_mode {
@@ -602,6 +632,16 @@ fn data_io(
             ));
         }
     };
+    let read_prefetch_bytes = match read_prefetch_bytes {
+        None => d.read_prefetch_bytes,
+        Some(n) if n <= READ_PREFETCH_BYTES_CEILING => n,
+        Some(_) => {
+            return Err(field(
+                DATA_READ_PREFETCH_BYTES_KEY,
+                "0 (off) to 67108864 (64 MiB)",
+            ));
+        }
+    };
     Ok(DataIo {
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
@@ -610,6 +650,7 @@ fn data_io(
         zero_ahead: !zero_ahead_off,
         read_advice,
         random_below_bytes,
+        read_prefetch_bytes,
     })
 }
 
@@ -820,6 +861,16 @@ struct DevGateValues {
     /// publication. Absent: every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
     #[serde(default)]
     output_grant: Option<String>,
+    /// (S3.5 slice 3b-ii) Write a lineage record (SEAM-16 §3.17, the DerivedArtifact `0x17` row and ObjectVersion
+    /// field 24) with every derived output, in its publication transaction. Absent or `false`: no lineage is written and
+    /// a derived output publishes exactly as before.
+    #[serde(default)]
+    lineage: bool,
+    /// (S3.5 slice 4, XO pre-key item 5) The owner principal of the gate's binding: its PrincipalId, 32 lower-case hex
+    /// digits. Required with `lineage = true` (absent or malformed refuses the table): a lineage record is written only
+    /// when this principal may read every source it names. Ignored with lineage off.
+    #[serde(default)]
+    owner_principal: Option<String>,
     /// S2.7 task 3 slice 2: the staged release's packed configuration descriptor (`config/descriptor.json` as
     /// `nv-stx-plugin pack` writes it); absolute. Read and admitted at start (a refused one stops the start): its
     /// installations pin its `schema_digest` and its bindings' settings are checked against it. Absent: the release is
@@ -848,6 +899,35 @@ fn dev_gate_descriptor(v: Option<&DevGateValues>) -> Result<Option<PathBuf>, Sto
 /// The key path of the derived-output grant's ID.
 #[cfg(feature = "dev-gate")]
 pub(crate) const OUTPUT_GRANT_KEY: &str = "dev_gate.output_grant";
+
+/// The key path of the lineage binding's owner principal.
+#[cfg(feature = "dev-gate")]
+pub(crate) const OWNER_PRINCIPAL_KEY: &str = "dev_gate.owner_principal";
+
+/// (S3.5 slice 4) The validated `[dev_gate] lineage` with its `owner_principal`: `None` with lineage off; with it on,
+/// the owner, which must be a PrincipalId (32 lower-case hex digits, not all zero).
+///
+/// # Errors
+/// [`OWNER_PRINCIPAL_KEY`] when lineage is on and the owner is absent or malformed.
+#[cfg(feature = "dev-gate")]
+fn lineage_owner(
+    v: Option<&DevGateValues>,
+) -> Result<Option<nv_stx_types::id::PrincipalId>, StorageConfigError> {
+    let Some(v) = v.filter(|v| v.lineage) else {
+        return Ok(None);
+    };
+    v.owner_principal
+        .as_deref()
+        .and_then(id16)
+        .and_then(|b| nv_stx_types::id::PrincipalId::from_bytes(b).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            field(
+                OWNER_PRINCIPAL_KEY,
+                "is required with lineage = true: a PrincipalId, 32 lower-case hex digits, not all zero",
+            )
+        })
+}
 
 /// A 16-byte opaque ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
 #[cfg(feature = "dev-gate")]
@@ -981,6 +1061,18 @@ struct DevWorkerValues {
     /// worker serves `put.admit` only, as before.
     #[serde(default)]
     committed: bool,
+    /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
+    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
+    /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
+    #[serde(default)]
+    capabilities: Vec<String>,
+    /// S4.23 piece B: the PEM certificates the webhook destinations' servers must chain to (never the OS store);
+    /// absolute. Required with a destination.
+    #[serde(default)]
+    webhook_trust_anchors: Option<String>,
+    /// S4.23 piece B: the webhook destinations (`[[dev_worker.webhook_destination]]`), each for one namespace.
+    #[serde(default)]
+    webhook_destination: Vec<WebhookDestinationValues>,
     /// S3.8 slice 3: `true` also runs every PutObject's `object.pre-publish` at W5 on this worker (its proposal
     /// rechecked and prefixed by storage, receipts minted on the bed's own node). Absent or `false`: no pre-publish.
     #[serde(default)]
@@ -989,6 +1081,53 @@ struct DevWorkerValues {
     /// required gate: a veto or a failure refuses the GET). Absent or `false`: no get.admit gate runs.
     #[serde(default)]
     get_admit: bool,
+}
+
+/// S4.23 piece B: one webhook destination the operator configures for a namespace. A binding's settings name it; the
+/// broker signs with the key (a 0600 or 0400 regular file, never followed through a symlink) and the worker never
+/// sees it.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookDestinationValues {
+    /// `[a-z0-9][a-z0-9._-]{0,63}`.
+    name: String,
+    /// `https://host[:port]/path`.
+    url: String,
+    /// The signing key file; absolute.
+    key_file: String,
+    /// The namespace whose bindings may use it (SEAM-02 text, `ns_…`); a binding of another namespace is told it does
+    /// not exist.
+    namespace: String,
+}
+
+/// S4.23 piece B: a validated webhook destination; its key is read at start, by the broker's reader. `Debug` names the
+/// destination and its namespace only (the URL is class S3, the key file's path is not needed in a log).
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DevWebhookDestination {
+    pub(crate) name: String,
+    pub(crate) url: String,
+    pub(crate) key_file: PathBuf,
+    pub(crate) namespace: [u8; 16],
+}
+
+#[cfg(feature = "dev-worker")]
+impl std::fmt::Debug for DevWebhookDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevWebhookDestination")
+            .field("name", &self.name)
+            .field("namespace", &self.namespace)
+            .finish()
+    }
+}
+
+/// S4.23 piece B: the operator's webhook configuration of `[dev_worker]`.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWebhooks {
+    pub(crate) trust_anchors: PathBuf,
+    pub(crate) destinations: Vec<DevWebhookDestination>,
 }
 
 /// The key path of the supervised worker's table.
@@ -1009,6 +1148,10 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
     /// S3.4: whether the committed feed delivers `object.committed` to this worker too (`[dev_worker] committed`).
     pub(crate) committed: bool,
+    /// S4.23 piece B: the operator's grant to the worker's binding (each in `UNIT_PLATFORM_CAPABILITIES`); empty: none.
+    pub(crate) capabilities: Vec<String>,
+    /// S4.23 piece B: the webhook destinations and their trust anchors; `None`: no destination, no egress.
+    pub(crate) webhooks: Option<DevWebhooks>,
     /// S3.8 slice 3: whether this worker also answers `object.pre-publish` at W5 (`[dev_worker] pre_publish`).
     pub(crate) pre_publish: bool,
     /// S3.8 slice 4: whether this worker also answers `get.admit` on every GET (`[dev_worker] get_admit`).
@@ -1047,15 +1190,96 @@ fn dev_worker(
             })?,
         ),
     };
+    let (capabilities, webhooks) = dev_worker_grant(v, slot.is_some())?;
     Ok(Some(DevWorkerConfig {
         exe,
         scratch,
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
         slot,
         committed: v.committed,
+        capabilities,
+        webhooks,
         pre_publish: v.pre_publish,
         get_admit: v.get_admit,
     }))
+}
+
+/// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. DENY (exit 78): a capability the worker unit does
+/// not implement, a grant without a slot (only the unit route applies one), a destination without trust anchors, a
+/// relative path, a namespace that is not an `ns_` ID, or two destinations of one name.
+#[cfg(feature = "dev-worker")]
+fn dev_worker_grant(
+    v: &DevWorkerValues,
+    slot: bool,
+) -> Result<(Vec<String>, Option<DevWebhooks>), StorageConfigError> {
+    use nv_stx_extension::sandbox::unit_launch::UNIT_PLATFORM_CAPABILITIES;
+    if v.capabilities
+        .iter()
+        .any(|c| !UNIT_PLATFORM_CAPABILITIES.contains(&c.as_str()))
+    {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "capabilities: each must be one the worker unit implements (log.emit, metric.emit, \
+             egress:https-webhook-v1)",
+        ));
+    }
+    if !v.capabilities.is_empty() && !slot {
+        return Err(field(
+            DEV_WORKER_KEY,
+            "capabilities need slot_uid: only the worker unit route applies a grant",
+        ));
+    }
+    if v.webhook_destination.is_empty() {
+        return Ok((v.capabilities.clone(), None));
+    }
+    let absolute = |p: &str| {
+        let p = PathBuf::from(p);
+        if p.is_absolute() {
+            Ok(p)
+        } else {
+            Err(field(
+                DEV_WORKER_KEY,
+                "webhook_trust_anchors and every key_file must be absolute paths",
+            ))
+        }
+    };
+    let trust_anchors = match &v.webhook_trust_anchors {
+        Some(p) => absolute(p)?,
+        None => {
+            return Err(field(
+                DEV_WORKER_KEY,
+                "a webhook_destination needs webhook_trust_anchors",
+            ));
+        }
+    };
+    let mut destinations: Vec<DevWebhookDestination> = Vec::new();
+    for d in &v.webhook_destination {
+        if destinations.iter().any(|e| e.name == d.name) {
+            return Err(field(
+                DEV_WORKER_KEY,
+                "webhook_destination: two destinations have one name",
+            ));
+        }
+        let namespace = nv_stx_types::id::NamespaceId::parse_text(&d.namespace).map_err(|_| {
+            field(
+                DEV_WORKER_KEY,
+                "webhook_destination: namespace is not an ns_ ID",
+            )
+        })?;
+        destinations.push(DevWebhookDestination {
+            name: d.name.clone(),
+            url: d.url.clone(),
+            key_file: absolute(&d.key_file)?,
+            namespace: *namespace.as_bytes(),
+        });
+    }
+    Ok((
+        v.capabilities.clone(),
+        Some(DevWebhooks {
+            trust_anchors,
+            destinations,
+        }),
+    ))
 }
 
 /// The validated `[dev_gate] buckets` list (WP-D1-07 task 3, interim); `None` binds every bucket.
@@ -1820,6 +2044,11 @@ pub(crate) struct StorageConfig {
     /// names none and every output is refused.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_output_grant: Option<nv_stx_types::id::DestinationGrantId>,
+    /// (S3.5 slice 3b-ii) `[dev_gate] lineage = true`: every derived output is published with its lineage record.
+    /// `None` (the default, lineage off): none is written. (S3.5 slice 4) With it on, the binding's owner principal
+    /// (`[dev_gate] owner_principal`, required), who must be allowed to read every source a record names.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_lineage: Option<nv_stx_types::id::PrincipalId>,
     /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_pre_publish: bool,
@@ -1851,6 +2080,9 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
+    /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership_release_after_ms: u64,
     /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) membership_lease_ttl_ms: u32,
@@ -2373,6 +2605,13 @@ fn parse_inner(
                 return Err(field(MEMBERSHIP_LEASE_RENEW_KEY, rule));
             }
         }
+        // S6.23 M6a (R2, B2): T at least 60 s and above the lease's self-fence bound plus the margin, never clamped
+        if let Err(rule) = crate::exec::membership::check_release_after(
+            v.membership.release_after_ms,
+            v.membership.lease_ttl_ms,
+        ) {
+            return Err(field(MEMBERSHIP_RELEASE_AFTER_KEY, rule));
+        }
     }
     // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
     #[cfg(feature = "provider-cp-018")]
@@ -2483,6 +2722,7 @@ fn parse_inner(
             v.data_zero_ahead_off,
             v.data_read_advice.as_deref(),
             v.data_random_below_bytes,
+            v.data_read_prefetch_bytes,
         )?,
         #[cfg(feature = "data-path")]
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
@@ -2506,6 +2746,8 @@ fn parse_inner(
         cp018_provider,
         #[cfg(feature = "dev-gate")]
         dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_lineage: lineage_owner(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
         #[cfg(feature = "dev-gate")]
@@ -2532,6 +2774,8 @@ fn parse_inner(
         catalog,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
+        #[cfg(feature = "bed-config-source")]
+        membership_release_after_ms: v.membership.release_after_ms,
         #[cfg(feature = "bed-config-source")]
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,
         #[cfg(feature = "bed-config-source")]

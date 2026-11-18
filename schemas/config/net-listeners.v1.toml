@@ -13,8 +13,9 @@ x-nv-stx-seam-version = "1.0"
 # - `id` is a u16, unique and non-zero; IDs are append-only and a retired ID is never reused (INV-NET-05, §3.3).
 # - `name` is dotted lowercase segments, unique.
 # - `service`: agent | lb | storage | kms | console | verifier | role-service | extension-host | frontend | os |
-#   third-party:<name>. `role-service`: each role service (nv-stx-lb, nv-stx-storage, nv-stx-kms) binds its own
-#   instance. A provider process unit (`nv-stx-provider@<unit>`) is not generated yet.
+#   provider:<unit> | third-party:<name>. `role-service`: each role service (nv-stx-lb, nv-stx-storage, nv-stx-kms)
+#   binds its own instance. `provider:<unit>`: the provider process unit `nv-stx-provider@<unit>` binds it; `<unit>` is
+#   1-63 bytes of lowercase letters, digits and `-`, starting with a letter (`ProviderUnit`).
 # - `plane`: local | management | frontend | control | fabric | client-rdma | kms-peer | external | platform (§3.1).
 # - `transport`: tcp-tls | tcp-proxy-v2-tls | udp-quic (each needs `alpn`, `default_port` and `tls_policy`) |
 #   unix-stream | unix-seqpacket (each needs `default_socket`, relative to the SEAM-19 runtime directory, on the `local`
@@ -23,7 +24,7 @@ x-nv-stx-seam-version = "1.0"
 # - `socket_mode` (unix rows only, §3.3.1): absent unless §3.3.1 states the mode, or, for a row §3.3.1 does not list
 #   yet, SEAM-19 §3.9's `/run/nv-stx/` entry citing the row (CT-NET-05 holds either); the unix Binder refuses `None`.
 # - `tls_policy`: tls.s3 | tls.mgmt | tls.console | tls.service | tls.kms | tls.quic (§3.6).
-# - `preauth`: s3 | mgmt | service-mtls | kms | local (§3.7).
+# - `preauth`: s3 | mgmt | service-mtls | kms | local | telemetry (§3.7).
 # - `enabled_when`: host-enabled | role-assigned:<SEAM-11 role> | provider-installed:<cp-NNN> | profile-selected:<name>
 #   | assignment-installed | role-service-installed | reserved.
 
@@ -65,6 +66,24 @@ tls_policy = "tls.s3"
 preauth = "s3"
 # §3.3 also needs the lb role and an Active endpoint; CP-021 is the condition the bed lb checks (WP-D0-16 P5-3d-0)
 enabled_when = "provider-installed:cp-021"
+
+[[listener]]
+id = 0x0013
+name = "lb.telemetry.wt"
+# S4.21 (XO decision (b), 15 Nov 2026): CP-020's 30 Hz fast listener, bound by nv-stx-provider@cp-020 in its publisher
+# role (OD-NET-08), never by nv-stx-lb or nv-stx-agent. WebTransport over HTTP/3 on QUIC (SEAM-18 §3.22), direct on
+# Management and never through HAProxy (INV-NET-22). Its address is NVSTX_CP020_FAST_ADDR (the node's Management-plane
+# address); the port is this row's when the address names none
+service = "provider:cp-020"
+plane = "management"
+transport = "udp-quic"
+alpn = ["h3"]
+default_port = 7446
+tls_policy = "tls.quic"
+preauth = "telemetry"
+# §3.3 also needs the RackTelemetryPublisher role and an installed publisher assignment; CP-020 installed is the
+# condition its process checks today (no assignment authority yet, SEAM-18 OD-TEL-20)
+enabled_when = "provider-installed:cp-020"
 
 [[listener]]
 id = 0x0020
