@@ -35,6 +35,8 @@ pub(crate) const RESOLVE_READ: u32 = 1;
 pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
 /// `ReadPolicyState`.
 pub(crate) const READ_POLICY_STATE: u32 = 8;
+/// (S4.20) `AppendMeterCheckpoint`.
+pub(crate) const APPEND_METER_CHECKPOINT: u32 = 7;
 /// `ListObjects`: the call of an authorized ListObjectsV2 (XO ruling R1).
 pub(crate) const LIST_OBJECTS: u32 = 10;
 /// `ListBuckets`: the call of an authorized ListBuckets (bucket ops PR2a).
@@ -119,6 +121,9 @@ pub(crate) struct Double {
     pub(crate) short_key: bool,
     /// What it saw: (method, namespace) per request.
     pub(crate) seen: Mutex<Vec<(u32, Vec<u8>)>>,
+    /// (S4.20) Every `AppendMeterCheckpoint` request body (method 7), exactly as it arrived; each is answered
+    /// `Committed` at order 1, 2, ... in arrival order.
+    pub(crate) meter_bodies: Mutex<Vec<Vec<u8>>>,
     /// (P5-3d-3a) Bucket IDs by name, over [`bucket_id`] (the stripe oracle's bucket IDs).
     pub(crate) ids: Vec<(Vec<u8>, [u8; 16])>,
     /// (P5-3d-3a) What the `n`th `ReadPolicyState` (0-based, failed ones counted) answers differently.
@@ -610,6 +615,7 @@ impl Double {
             answer_namespace_lookups: None,
             short_key: false,
             seen: Mutex::new(Vec::new()),
+            meter_bodies: Mutex::new(Vec::new()),
             ids: Vec::new(),
             tweaks: Vec::new(),
             credential_generation: 1,
@@ -886,6 +892,22 @@ impl Double {
             }
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
+            // S4.20: the body captured byte for byte (the lb half's oracle is the pinned golden), answered Committed
+            APPEND_METER_CHECKPOINT => {
+                let order = {
+                    let mut b = self.meter_bodies.lock().unwrap();
+                    b.push(body.to_vec());
+                    u64::try_from(b.len()).unwrap()
+                };
+                ok(proto::response_envelope::Body::AppendMeterCheckpointAnswer(
+                    wire::encode_append_meter_checkpoint_answer(
+                        &nv_stx_metadata::lb_adapter::AppendMeterCheckpointResult::Committed {
+                            commit_order: order,
+                        },
+                    )
+                    .expect("harness: an answer"),
+                ))
+            }
             // the double holds no objects and serves no read plan: its ResolveRead answers a queued refusal, else the
             // availability failure the relay passes through (`MetaError::resolve_code`), so an authorized GET that
             // reaches the relay is a 503

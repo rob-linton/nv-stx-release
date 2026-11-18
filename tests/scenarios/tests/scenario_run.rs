@@ -1310,6 +1310,29 @@ fn the_cli_binds_actors_and_refuses_mixed_flags() {
 // placeholder or a missing binding sends nothing and is `HarnessFailure`.
 
 const MGMT_TOKEN: &str = "nvx1a_throwaway-scenario-mgmt-token-0000"; // a fixture token, never used outside this test
+
+/// The one node identity of the stand-in agent.
+#[derive(Debug)]
+struct Node(Arc<rustls::sign::CertifiedKey>);
+
+impl nv_stx_net::tls::NodeCertSource for Node {
+    fn current(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// The agent's own `agent.mgmt` server config (`nv_stx_net::tls::server_config(tls.mgmt)`, node identity): the stub
+/// refuses a ClientHello without a management ALPN token (SEAM-12 INV-NET-38, alert `access_denied`) as the agent
+/// does, so a management client that offers none fails here as it did on the card (17 Nov row 39).
+fn agent_mgmt_tls(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Arc<rustls::ServerConfig> {
+    use nv_stx_net::tls::{ServerIdentity, TlsPolicyId, server_config};
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+    let node = Node(Arc::new(rustls::sign::CertifiedKey::new(chain, signer)));
+    Arc::new(server_config(TlsPolicyId::Mgmt, ServerIdentity::Node(Arc::new(node))).unwrap())
+}
 const PLUGIN: &str = "compress-zstd";
 const MGMT_OBJECT: &str = "scenarios/mgt/plugin-installation/object-1";
 
@@ -1551,7 +1574,7 @@ fn mgmt_stub(
 ) {
     let (ca, chain, key) = pki();
     let stub = Arc::new(MgmtStub {
-        tls: tls::server(chain, key).unwrap(),
+        tls: agent_mgmt_tls(chain, key),
         faults,
         log: Mutex::new(Vec::new()),
         installs: Mutex::new(BTreeMap::new()),

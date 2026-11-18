@@ -11,7 +11,9 @@
 //!   the policy), runs TLS 1.3 against the operator's trust anchors and POSTs the body with the three signature headers
 //!   the broker adds itself (`Injected` mode). A redirect is never followed: a 3xx is the answer.
 //!
-//! Piece A delivers once per call: no outbox, retry or dead-letter (piece B).
+//! Each call is one attempt. Retry and dead-letter are the host's (S4.23 piece C): an `object.committed` delivery
+//! whose egress got anything but a 2xx is answered undelivered by the session (`BrokerSession::notify`), and storage's
+//! committed feed retries the event's job on the `ext.job` backoff and dead-letters it after its attempts.
 
 use nv_stx_extension_api::errors::ExtError;
 

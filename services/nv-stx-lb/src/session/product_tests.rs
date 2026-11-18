@@ -488,6 +488,7 @@ fn l2b_stale_feed_a_revoked_storage_is_refused_at_every_unix_session_and_a_valid
         feed: Some(Arc::clone(&feed)),
         tcp: None,
         svc_anchors: Vec::new(),
+        meter: false,
     };
     let params = StartParams {
         budget: std::time::Duration::from_secs(10),
@@ -843,6 +844,7 @@ mod storage_rpc {
                 CertificateDer::from(w.svc_ca.cert_der().to_vec()),
                 CertificateDer::from(w.next_ca.cert_der().to_vec()),
             ],
+            meter: false,
         };
         let h = acceptor::spawn_tls(listener, Arc::new(server), id, script);
         let p = StartParams {
@@ -1146,6 +1148,7 @@ mod storage_rpc {
                     policy: Arc::new(LoopbackOnly),
                 }),
                 svc_anchors: svc_anchors.clone(),
+                meter: false,
             };
             let h = acceptor::spawn_tls(listener, Arc::clone(&server), id.clone(), script);
             let out = rt().block_on(async {
