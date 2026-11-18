@@ -45,6 +45,10 @@ struct Inner {
     carriers: BTreeMap<[u8; 16], Held>,
     /// How many held carriers each `(bucket, key)` has.
     keys: BTreeMap<([u8; 16], Vec<u8>), u32>,
+    /// (pilot review HIGH-1) The held keys that resolved (their last held carrier), by `(namespace, bucket, key)`, with
+    /// a carrier's context: their HeldKeyMarker rows are deleted after the rejoin ([`clear_markers`]) unless the
+    /// resolving write already did. Kept across [`HeldKeys::clear`] (the rows outlive a retried start attempt).
+    to_clear: BTreeMap<(NamespaceScope, [u8; 16], Vec<u8>), Arc<RequestContext>>,
 }
 
 /// This process's held carriers (module doc).
@@ -86,6 +90,8 @@ impl HeldKeys {
             },
         );
         *h.keys.entry((m.bucket, m.key.clone())).or_insert(0) += 1;
+        // held again: its marker is written again before the rejoin, and cleared only once it resolves again
+        h.to_clear.remove(&(*ctx.scope(), m.bucket, m.key.clone()));
     }
 
     /// The carrier of `commit` is resolved (published, withdrawn, found current or superseded): its key's gate opens
@@ -100,6 +106,8 @@ impl HeldKeys {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 h.keys.remove(&k);
+                // (pilot review HIGH-1) its marker goes once this node is unfenced, whether or not a write resolved it
+                h.to_clear.insert((*c.ctx.scope(), k.0, k.1), c.ctx);
             }
         }
         true
@@ -176,6 +184,54 @@ impl HeldKeys {
         out
     }
 
+    /// (pilot review HIGH-1) The HeldKeyMarker clean-up batches ([`clear_markers`]): the resolved keys no carrier holds
+    /// again, per namespace, at most [`MAX_MARKERS_PER_TXN`] a batch, with a carrier's context of that namespace.
+    pub(crate) fn clear_batches(&self) -> Vec<MarkerBatch> {
+        let h = self.inner();
+        let mut by_ns: BTreeMap<NamespaceScope, (Arc<RequestContext>, Vec<HeldKey>)> =
+            BTreeMap::new();
+        for ((ns, bucket, key), ctx) in &h.to_clear {
+            if h.keys.contains_key(&(*bucket, key.clone())) {
+                continue;
+            }
+            by_ns
+                .entry(*ns)
+                .or_insert_with(|| (Arc::clone(ctx), Vec::new()))
+                .1
+                .push(HeldKey {
+                    bucket: *bucket,
+                    key: key.clone(),
+                    carrier: [0; 16],
+                });
+        }
+        let mut out = Vec::new();
+        for (_, (ctx, keys)) in by_ns {
+            for chunk in keys.chunks(MAX_MARKERS_PER_TXN) {
+                out.push(MarkerBatch {
+                    ctx: Arc::clone(&ctx),
+                    keys: chunk.to_vec(),
+                });
+            }
+        }
+        out
+    }
+
+    /// The keys of `batch` are cleaned up: forgotten unless held again since.
+    fn cleared(&self, batch: &MarkerBatch) {
+        let mut h = self.inner();
+        let ns = *batch.ctx.scope();
+        for k in &batch.keys {
+            if !h.keys.contains_key(&(k.bucket, k.key.clone())) {
+                h.to_clear.remove(&(ns, k.bucket, k.key.clone()));
+            }
+        }
+    }
+
+    /// How many resolved keys still wait for their marker's clean-up.
+    pub(crate) fn uncleared(&self) -> usize {
+        self.inner().to_clear.len()
+    }
+
     /// `(writes refused, reads answered retryable)` so far.
     pub(crate) fn counters(&self) -> (u64, u64) {
         (
@@ -234,13 +290,11 @@ pub(crate) async fn write_markers<M: nv_stx_metadata::authority::MetadataAuthori
         let commit = ids::mint::<Storage, CommitKind>(&mut super::entropy::OsEntropy::new())
             .map_err(|_| internal())?;
         // SEAM-03 INV-MD-02: the scope comes from a held carrier's kernel-minted context; the purpose only narrows it
-        let scope = MetadataScope::for_held_key_marker(&batch.ctx, commit);
-        let mut t = md
-            .begin(
-                &scope,
-                TxnOptions::publication(super::bench_replay::deadline()),
-            )
-            .await?;
+        // pilot review HIGH-2: a fresh deadline per transaction, never the carrier context's (minted by the first pass,
+        // it may have run out before this write or a retry of it)
+        let deadline = super::bench_replay::deadline();
+        let scope = MetadataScope::for_held_key_marker(&batch.ctx, deadline, commit);
+        let mut t = md.begin(&scope, TxnOptions::publication(deadline)).await?;
         let at_tso = t.start_ts().max(1);
         let mut put = || -> Result<(), NvStxError> {
             for k in &batch.keys {
@@ -276,6 +330,83 @@ pub(crate) async fn write_markers<M: nv_stx_metadata::authority::MetadataAuthori
         );
     }
     Ok(written)
+}
+
+/// S6.23 MAJOR-B (pilot review HIGH-1): after this node's rejoin (unfenced), deletes the HeldKeyMarker row of each
+/// held key that resolved ([`HeldKeys::clear_batches`]) and whose row still names this `node` (any instance of it:
+/// an earlier instance is dead), so a key resolved with no write of its own (found current or superseded, or settled)
+/// never answers 503 forever; another node's marker of the same key is untouched. A key whose resolving write deleted
+/// its row reads absent and is only forgotten. Batches of at most [`MAX_MARKERS_PER_TXN`], each its own transaction
+/// under [`MetadataScope::for_held_key_marker_clear`] (not the put-only `HeldKeyMarker` scope) with a fresh deadline.
+/// Answers the number of rows deleted.
+///
+/// # Errors
+/// The first failing transaction's (its keys and every later batch's stay to be cleaned up; a row left is fail safe:
+/// its key answers a retryable 503); `ERR_INTERNAL` on an entropy failure or an invalid key.
+pub(crate) async fn clear_markers<M: nv_stx_metadata::authority::MetadataAuthority>(
+    md: &M,
+    keys: &HeldKeys,
+    node: [u8; 16],
+) -> Result<usize, NvStxError> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_metadata::authority::{GuardedTxn, MetadataScope, TxnOptions};
+    use nv_stx_types::id::CommitKind;
+    let internal = || NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build();
+    let mut deleted = 0usize;
+    for batch in keys.clear_batches() {
+        let commit = ids::mint::<Storage, CommitKind>(&mut super::entropy::OsEntropy::new())
+            .map_err(|_| internal())?;
+        let deadline = super::bench_replay::deadline();
+        // SEAM-03 INV-MD-02: the scope comes from a held carrier's kernel-minted context
+        let scope = MetadataScope::for_held_key_marker_clear(&batch.ctx, deadline, commit);
+        let mut t = md.begin(&scope, TxnOptions::publication(deadline)).await?;
+        let mut n = 0usize;
+        for k in &batch.keys {
+            match clear_one(&mut t, k, node).await {
+                Ok(true) => n += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = t.rollback().await;
+                    return Err(e);
+                }
+            }
+        }
+        t.commit(None).await?;
+        keys.cleared(&batch);
+        deleted = deleted.saturating_add(n);
+    }
+    if deleted > 0 {
+        tracing::info!(
+            markers = deleted,
+            "S6.23 MAJOR-B: this rejoined node deleted the HeldKeyMarker rows of its held keys that resolved"
+        );
+    }
+    Ok(deleted)
+}
+
+/// One key of [`clear_markers`]: deletes its HeldKeyMarker row in `t` when the row names `node`. Answers whether it did.
+async fn clear_one<T: nv_stx_metadata::authority::GuardedTxn>(
+    t: &mut T,
+    k: &HeldKey,
+    node: [u8; 16],
+) -> Result<bool, NvStxError> {
+    use nv_stx_metadata::authority::HeldKeyMarkerKey;
+    use nv_stx_types::id::BucketId;
+    use nv_stx_types::name::ObjectKey;
+    let internal = || NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build();
+    let key = HeldKeyMarkerKey {
+        bucket: BucketId::from_bytes(k.bucket).map_err(|_| internal())?,
+        key: ObjectKey::from_wire_bytes(&k.key).map_err(|_| internal())?,
+    };
+    // only this node's row: another node's marker of the key is its own to resolve
+    let ours = t
+        .get::<HeldKeyMarker>(&key)
+        .await?
+        .is_some_and(|v| v.record.node == node);
+    if ours {
+        t.delete::<HeldKeyMarker>(&key)?;
+    }
+    Ok(ours)
 }
 
 /// The retryable refusal of a held key (S3 503 with `Retry-After`, CP-019's held-key refusal).

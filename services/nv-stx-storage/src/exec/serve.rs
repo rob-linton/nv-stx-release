@@ -2001,6 +2001,47 @@ impl<S: ExecSource> ExecHost<S> {
                 "S6.23: the second pass after the rejoin panicked; its held answered PUTs are kept for the next start"
             ),
         }
+        // S6.23 MAJOR-B (pilot review HIGH-1): this node is unfenced now, so the markers of the held keys this pass (or
+        // an earlier one) resolved with no write of their own go too
+        self.held_markers_cleared();
+    }
+
+    /// S6.23 MAJOR-B (pilot review HIGH-1): after the rejoin, deletes this node's HeldKeyMarker rows of the held keys
+    /// that resolved ([`super::held_keys::clear_markers`]), on its own thread (this caller may be inside the runtime),
+    /// up to [`HELD_MARKER_ATTEMPTS`] attempts, each transaction with a fresh deadline. A row left is fail safe (its key
+    /// answers a retryable 503 until a later pass clears it): one WARN line with the number of keys left.
+    fn held_markers_cleared(&self) {
+        let Some(b) = self.bench.as_ref() else {
+            return;
+        };
+        if b.held.uncleared() == 0 {
+            return;
+        }
+        let node = *self.service.issuer.node.as_bytes();
+        let clear = || {
+            self.rt.block_on(super::held_keys::clear_markers(
+                self.meta.authority(),
+                &b.held,
+                node,
+            ))
+        };
+        let mut last = None;
+        for attempt in 0..HELD_MARKER_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200 << attempt.min(4)));
+            }
+            match std::thread::scope(|s| s.spawn(clear).join()) {
+                Ok(Ok(_)) => return,
+                Ok(Err(e)) => last = Some(e.code()),
+                Err(_) => last = None,
+            }
+        }
+        tracing::warn!(
+            code = ?last,
+            keys = b.held.uncleared(),
+            "S6.23 MAJOR-B: this rejoined node could not delete the HeldKeyMarker rows of its resolved held keys; each \
+             answers a retryable 503 until a later pass deletes it (fail safe)"
+        );
     }
 
     /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after

@@ -1128,7 +1128,7 @@ pub(crate) fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
 }
 
 /// [`job_of`] with its context's deadline `budget` from now.
-fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
+pub(crate) fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
     use std::cell::Cell;
     let captured: Cell<Option<Job>> = Cell::new(None);
     struct Capture<'a>(&'a Cell<Option<Job>>);

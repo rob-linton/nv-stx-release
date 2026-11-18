@@ -243,6 +243,9 @@ pub(crate) struct Mem {
     /// `held_marker::marker_only` against them (refused `MD_SCOPE_VIOLATION` otherwise, fenced or not), and such a set
     /// alone passes the fence. `None`: nothing bound, every marker write refused.
     pub(crate) marker_holder: Mutex<Option<([u8; 16], [u8; 16])>>,
+    /// S6.23 MAJOR-B (pilot review HIGH-2): `true`: `begin` refuses a scope whose deadline has run out with
+    /// `MD_DEADLINE`, as CP-019's `begin` does. `false` (the default): deadlines are not checked.
+    pub(crate) refuse_expired: std::sync::atomic::AtomicBool,
     /// S6.23 (XO ruling on Q4): every transaction's start timestamp (a DELETE's order stamp); 0 answers 1, as before.
     pub(crate) start_ts: std::sync::atomic::AtomicU64,
     /// S6.23 (the md.cleared_at gate, C1): the ClusterMembership record revision a transaction reads
@@ -471,7 +474,14 @@ impl MetadataAuthority for Mem {
     ) -> impl Future<Output = Result<MemTxn<'_>, MdError>> + Send {
         self.begins.fetch_add(1, Ordering::SeqCst);
         let id = self.next_txn.fetch_add(1, Ordering::SeqCst);
-        let t = ScopeGate::new(scope).map(|gate| MemTxn {
+        let expired = self.refuse_expired.load(Ordering::SeqCst)
+            && scope.deadline().expired(std::time::Instant::now());
+        let t = if expired {
+            Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE).build())
+        } else {
+            Ok(())
+        };
+        let t = t.and_then(|()| ScopeGate::new(scope)).map(|gate| MemTxn {
             mem: self,
             scope: scope.clone(),
             reads: vec![],

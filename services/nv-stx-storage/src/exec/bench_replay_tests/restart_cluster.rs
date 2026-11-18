@@ -2905,7 +2905,11 @@ fn s623_majb_exemption_a_fenced_x_writes_only_its_own_markers_then_rejoins() {
         "a marker naming another instance",
     );
     // DENY: another family under the marker scope (the scope gate, before the store)
-    let scope = MetadataScope::for_held_key_marker(&reader.ctx, tid(0xE1));
+    let scope = MetadataScope::for_held_key_marker(
+        &reader.ctx,
+        crate::exec::bench_replay::deadline(),
+        tid(0xE1),
+    );
     let mut t = block_on(mem.begin(&scope, TxnOptions::publication(scope.deadline()))).unwrap();
     let head = ObjectHeadKey {
         bucket: tid(BUCKET),
@@ -2989,6 +2993,143 @@ fn s623_majb_exemption_a_fenced_x_writes_only_its_own_markers_then_rejoins() {
     );
     assert_eq!(marker_rows(&mem), 0);
     assert!(keys.is_empty());
+}
+
+/// S6.23 MAJOR-B (pilot review HIGH-1): a held key that resolves with NO write of its own (found current: an earlier
+/// attempt's publication had committed) keeps no marker past the rejoin. X holds k1 and k2 and writes both markers under
+/// its fence; after the rejoin both are found current by the background pass (nothing written, so neither marker goes
+/// with a write). ALLOW: the post-rejoin clean-up (`clear_markers`, under the maintenance scope, not the put-only marker
+/// scope) deletes X's row of k1, and once k1 is DELETEd it reads 404, never 503. DENY: k2's row, rewritten meanwhile by
+/// another node Y, is not X's: it survives, and k2 DELETEd still reads 503.
+#[test]
+fn s623_majb_high1_a_key_resolved_with_no_write_loses_its_marker_after_the_rejoin() {
+    use majb::*;
+    use nv_stx_metadata::authority::{GuardedTxn, MetadataAuthority, TxnOptions};
+    let mem = Mem::default();
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let keys = Arc::new(crate::exec::held_keys::HeldKeys::default());
+    mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = Proc {
+        keys: Some(Arc::clone(&keys)),
+        ..released(&mem, first_pass())
+    };
+    let carriers = || vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 110)];
+    let r = replay(&first, &live(), carriers(), 10);
+    assert_eq!(r.held, 2);
+    bind_x(&mem);
+    assert_eq!(write_markers(&mem, &keys, x_holder()).unwrap(), 2);
+    // the rejoin: the fence lifts; both carriers' publications are found committed (the live arm, no marker touched)
+    mem.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for c in carriers() {
+            crate::exec::bench_ack::publish_settled(&Proc::new(&mem), rt.handle(), &job_of(c))
+                .unwrap();
+        }
+    }
+    // Y's row of k2 (another node's marker of the same key; written here through a self-marked scope)
+    {
+        let sc = MetadataScope::for_held_key_marker_clear(
+            &reader.ctx,
+            crate::exec::bench_replay::deadline(),
+            tid(0xE2),
+        );
+        let mut t = block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline()))).unwrap();
+        let mut y = marker_of(&mem, &reader, b"k2").unwrap();
+        y.node = Y.to_vec();
+        t.put(
+            &nv_stx_metadata::authority::HeldKeyMarkerKey {
+                bucket: tid(BUCKET),
+                key: ObjectKey::from_wire_bytes(b"k2").unwrap(),
+            },
+            &y,
+        )
+        .unwrap();
+        block_on(t.commit(None)).unwrap();
+    }
+    let bg = Proc {
+        keys: Some(Arc::clone(&keys)),
+        ..released(
+            &mem,
+            Reconcile {
+                background: true,
+                ..second_pass()
+            },
+        )
+    };
+    let r = replay(&bg, &live(), keys.metas_of(&HELD_ALLOCATION), 20);
+    assert_eq!((r.current, r.published), (2, 0), "{r:?}");
+    assert!(keys.is_empty());
+    assert_eq!(
+        marker_rows(&mem),
+        2,
+        "no write resolved them: both rows are left"
+    );
+    // the post-rejoin clean-up
+    assert_eq!(
+        block_on(crate::exec::held_keys::clear_markers(&mem, &keys, X)).unwrap(),
+        1
+    );
+    assert!(
+        marker_of(&mem, &reader, b"k1").is_none(),
+        "X's row of k1 is gone"
+    );
+    assert_eq!(
+        marker_of(&mem, &reader, b"k2").map(|m| m.node),
+        Some(Y.to_vec()),
+        "Y's row of k2 is untouched"
+    );
+    assert_eq!(keys.uncleared(), 0);
+    // a DELETE of k1 now reads 404, not 503; k2's (Y's marker) still 503
+    unstamped_delete(&mem, &reader.ctx, b"k1", 9);
+    assert_eq!(y_reads(&mem, &reader, b"k1"), 404);
+    unstamped_delete(&mem, &reader.ctx, b"k2", 9);
+    assert_eq!(y_reads(&mem, &reader, b"k2"), 503);
+    // a second run deletes nothing more
+    assert_eq!(
+        block_on(crate::exec::held_keys::clear_markers(&mem, &keys, X)).unwrap(),
+        0
+    );
+}
+
+/// S6.23 MAJOR-B (pilot review HIGH-2): the marker write takes a fresh deadline, never its carrier context's. The held
+/// carrier's context was minted by the first pass with a short deadline that has run out by the write (the store
+/// refuses an expired deadline, `MD_DEADLINE`, as CP-019's `begin` does: DENY for a scope that kept it); the markers
+/// still commit (ALLOW), so the returning node is not kept from rejoining.
+#[test]
+fn s623_majb_high2_markers_commit_after_the_carrier_context_deadline_ran_out() {
+    use majb::*;
+    use nv_stx_metadata::authority::{MetadataAuthority, TxnOptions};
+    let mem = Mem::default();
+    mem.refuse_expired
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    bind_x(&mem);
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let carrier = crate::exec::bench_replay_tests::job_within(
+        meta(BUCKET, b"k1", 1, 100),
+        std::time::Duration::from_millis(1),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(carrier.ctx.deadline().expired(std::time::Instant::now()));
+    // DENY: a scope that kept the carrier's deadline is refused
+    let stale = MetadataScope::for_maintenance(&carrier.ctx, carrier.ctx.deadline());
+    match block_on(mem.begin(&stale, TxnOptions::publication(stale.deadline()))) {
+        Err(e) => assert_eq!(e.code(), nv_stx_errors::md::MD_DEADLINE),
+        Ok(_) => panic!("an expired deadline begins"),
+    }
+    // ALLOW: the marker write
+    let keys = crate::exec::held_keys::HeldKeys::default();
+    let (m, receipt) = meta(BUCKET, b"k1", 1, 100);
+    keys.note(&carrier.ctx, HELD_ALLOCATION, &m, &receipt);
+    assert_eq!(write_markers(&mem, &keys, x_holder()).unwrap(), 1);
+    assert_eq!(
+        marker_of(&mem, &reader, b"k1").map(|m| m.node),
+        Some(X.to_vec())
+    );
 }
 
 /// S6.23 MAJOR-B (nv-stx5's yes, item 3): a restart that re-holds the same key upserts its one marker. Process 1 holds

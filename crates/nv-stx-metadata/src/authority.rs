@@ -724,16 +724,32 @@ impl MetadataScope {
     /// self-marked with `commit` (storage-minted per transaction: a marker write is an upsert, re-run after a crash, so
     /// an undetermined commit is settled by writing again). The store admits under it ONLY puts of the namespace's own
     /// HeldKeyMarker `0x1D` rows ([`crate::scope_gate`]); CP-019's writer refuses a marker naming another node or
-    /// process instance.
+    /// process instance. The deadline is `deadline` (as [`MetadataScope::for_maintenance`]'s): the carrier's context
+    /// was minted by an earlier pass, and its own deadline may have run out before the write (pilot review HIGH-2).
     // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; the purpose narrows it, never widens it
-    pub fn for_held_key_marker(ctx: &RequestContext, commit: CommitId) -> Self {
+    pub fn for_held_key_marker(ctx: &RequestContext, deadline: Deadline, commit: CommitId) -> Self {
+        let mut parts = Self::parts_of(ctx);
+        parts.deadline = deadline;
         Self {
             self_marked: Some(commit),
-            ..Self::build(
-                Self::parts_of(ctx),
-                ScopePurpose::HeldKeyMarker,
-                Some(ctx.operation()),
-            )
+            ..Self::build(parts, ScopePurpose::HeldKeyMarker, Some(ctx.operation()))
+        }
+    }
+
+    /// (S6.23 MAJOR-B, pilot review HIGH-1) The scope of a returning node's clean-up of its own HeldKeyMarker rows for
+    /// held keys that resolved with no write of their own (found current or superseded, or settled), after its rejoin
+    /// (unfenced): [`MetadataScope::for_maintenance`]'s scope of the carrier's kernel-minted context with `deadline`,
+    /// self-marked with `commit` (storage-minted per transaction: the clean-up only deletes, so an undetermined commit
+    /// is settled by running it again). It is not the `HeldKeyMarker` scope, which stays put-only.
+    // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; only the deadline is the maintainer's
+    pub fn for_held_key_marker_clear(
+        ctx: &RequestContext,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        Self {
+            self_marked: Some(commit),
+            ..Self::for_maintenance(ctx, deadline)
         }
     }
 
