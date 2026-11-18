@@ -993,6 +993,8 @@ pub(crate) async fn product_prestart(
                 // fallback: this server refuses every writer-lock acquire (`bench_ack::catalog_fallback`)
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
+                // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
+                let bench = crate::exec::bench_ack::product_reader_only(bench);
                 if let Some(ack) = &bench {
                     // S6.28 L1: group publication, off unless the product key turns it on
                     ack.set_group_publication(cfg.object_meta_group_publication);
@@ -1016,6 +1018,7 @@ pub(crate) async fn product_prestart(
                     let weak = Arc::downgrade(ack);
                     ack.set_windowless(Arc::new(crate::exec::membership::Windowless {
                         gate: crate::exec::membership::PeerGate::unread(),
+                        flaggable: cfg.object_meta_one_sync,
                         settled: Arc::new(move || {
                             weak.upgrade()
                                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())

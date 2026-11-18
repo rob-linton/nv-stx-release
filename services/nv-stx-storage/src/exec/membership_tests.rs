@@ -1357,6 +1357,7 @@ fn windowless_join(store: &Arc<Record>, ack: &Arc<BenchAck>) -> Join {
     let weak = Arc::downgrade(ack);
     let w = Arc::new(super::membership::Windowless {
         gate: super::membership::PeerGate::unread(),
+        flaggable: true,
         settled: Arc::new(move || {
             weak.upgrade()
                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())

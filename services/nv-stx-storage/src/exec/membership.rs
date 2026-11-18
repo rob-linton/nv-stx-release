@@ -238,6 +238,9 @@ impl PeerGate {
 pub(crate) struct Windowless {
     /// The newcomer's read gate.
     pub(crate) gate: PeerGate,
+    /// Whether this process may answer one-sync at all (one-sync on): only then may its join declare windowless acks.
+    /// A reader-only process (one-sync off, `bench_ack::product_reader_only`) joins with the flag never set.
+    pub(crate) flaggable: bool,
     /// Whether every one-sync ack this process answered before its demotion is published and its start replay done
     /// (`BenchAck::pending_all` 0 and `!replay_pending`); with #2997's held carriers, their HeldKeyMarker rows committed
     /// too (not on main yet). Read only after the demotion took effect.
@@ -530,7 +533,7 @@ pub(crate) fn join_once_as(
             generation,
             &join.holders,
             join.empty,
-            join.windowless.is_some(),
+            join.windowless.as_ref().is_some_and(|w| w.flaggable),
         ) else {
             // already joined at this generation: the stored entry is as the join would write it
             return Ok(stored.as_ref().map_or(

@@ -590,6 +590,7 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
         let weak = Arc::downgrade(&ack);
         let w = Arc::new(super::membership::Windowless {
             gate: super::membership::PeerGate::unread(),
+            flaggable: true,
             settled: Arc::new(move || {
                 weak.upgrade()
                     .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
@@ -680,4 +681,134 @@ fn resolve_read(bucket: nv_stx_types::id::BucketId, key: &[u8]) -> Vec<u8> {
         expected_selection: None,
     })
     .unwrap()
+}
+
+/// A product node's `BenchAck` with its windowless gate (as `serve.rs` sets them): `one_sync` false is the reader-only
+/// form (`bench_ack::product_reader_only`, the flag never set).
+fn product_node(
+    map: &Arc<Map>,
+    me: NodeId,
+    inst: u8,
+    one_sync: bool,
+) -> (Arc<super::bench_ack::BenchAck>, Arc<WriterLease>, Join) {
+    use super::bench_ack::{BenchAck, product_reader_only};
+    let ack = if one_sync {
+        Arc::new(BenchAck::default())
+    } else {
+        product_reader_only(None).unwrap()
+    };
+    let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
+    ack.set_lease(Arc::clone(&lease));
+    let weak = Arc::downgrade(&ack);
+    let w = Arc::new(super::membership::Windowless {
+        gate: super::membership::PeerGate::unread(),
+        flaggable: one_sync,
+        settled: Arc::new(move || {
+            weak.upgrade()
+                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+        }),
+    });
+    ack.set_windowless(Arc::clone(&w));
+    let a = Arc::clone(&ack);
+    let join = Join {
+        pending: Some(Arc::new(move || a.pending_all())),
+        windowless: Some(w),
+        create: true,
+        ..product_join(map)
+    };
+    (ack, lease, join)
+}
+
+/// SKEW-STALE-READ pilot review HIGH-1: the Dispatch-side barriers honour the gate. DENY: while the gate is not Clear,
+/// `read_barrier` (a holder-hinted GET, a DELETE, a Complete) and `cross_node_barrier` (a DeleteBucket, a conditional
+/// PUT, a lock change) refuse. ALLOW: once Clear, both pass.
+#[test]
+fn skew_the_dispatch_barriers_refuse_until_the_gate_is_clear() {
+    use super::bench_ack::{cross_node_barrier, read_barrier};
+    use super::membership::GateState;
+    use nv_stx_rpc::proto::exec as px;
+    let map = Arc::new(Map::default());
+    let (ack, _, join) = product_node(&map, id(0x52), 8, true);
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let b = nv_stx_types::id::BucketId::from_bytes([0x42; 16]).unwrap();
+    let get = px::target_identity::Kind::Read(px::ReadTarget {
+        key: b"k".to_vec(),
+        ..Default::default()
+    });
+    let gate = &join.windowless.as_ref().unwrap().gate;
+    for state in [GateState::Unread, GateState::Blocked] {
+        gate.set(state, &[]);
+        assert!(
+            !read_barrier(&ack, Some(&get), Some(b), &scope),
+            "{state:?}: read"
+        );
+        assert!(
+            !cross_node_barrier(&ack, &scope, b),
+            "{state:?}: cross-node"
+        );
+    }
+    gate.set(GateState::Clear, &[]);
+    assert!(read_barrier(&ack, Some(&get), Some(b), &scope));
+    assert!(cross_node_barrier(&ack, &scope, b));
+}
+
+/// SKEW-STALE-READ pilot review HIGH-2: a product node with one-sync off (reader-only `BenchAck`) still joins. X joins
+/// alone, windowless, and answers one-sync; one-sync-off Y self-adds with its flag never set. ALLOW/DENY: X's next pass
+/// sees Y and goes one-sync off; Y's barrier refuses while X's answered PUT is unpublished, and passes once X has
+/// published and cleared its flag.
+#[test]
+fn skew_a_one_sync_off_product_node_joins_and_gates_until_the_lone_node_clears() {
+    use super::bench_ack::cross_node_barrier;
+    let map = Arc::new(Map::default());
+    let (x, y) = (id(0x51), id(0x52));
+    let (xa, xl, xj) = product_node(&map, x, 7, true);
+    let (ya, yl, yj) = product_node(&map, y, 8, false);
+    let (xr, yr) = (Rows::default(), Rows::default());
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let b = nv_stx_types::id::BucketId::from_bytes([0x42; 16]).unwrap();
+    // X seeds alone (no record) and answers one-sync
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    let t = xa.admit(b, b"k").expect("X alone answers one-sync");
+    // Y (one-sync off) adds itself, flag never set, and never places
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    let rec = map.record.lock().unwrap().clone().unwrap().0;
+    assert!(rec.member(x.as_bytes()).unwrap().windowless_acks);
+    let ym = rec.member(y.as_bytes()).expect("Y self-added");
+    assert!(
+        !ym.windowless_acks,
+        "a one-sync-off node declared windowless acks"
+    );
+    assert!(ya.admit(b, b"y").is_none(), "reader-only places nothing");
+    // X sees Y: one-sync off
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(xl.one_sync_off());
+    assert!(xa.admit(b, b"k2").is_none());
+    // Y's barrier refuses while X's ack is unpublished
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(
+        !cross_node_barrier(&ya, &scope, b),
+        "Y read past X's unpublished ack"
+    );
+    // X publishes and clears; Y passes
+    xa.finish(&t);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(
+        !map.record
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .0
+            .member(x.as_bytes())
+            .unwrap()
+            .windowless_acks
+    );
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(cross_node_barrier(&ya, &scope, b));
 }
