@@ -512,6 +512,8 @@ message KmsUnsealShareSubmitted {
   uint32 threshold = 4;                         // outcome 1-7: 1-16, the manifest's k; else 0
   uint32 seal_state = 5;                        // outcome 1-7: 1 sealed, 2 unsealed (held 0); else 0
   bytes member_id = 6;                          // 16 B, the KMS member when known; else empty
+}
+
 // mgt.system.role_binding_created (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope
 // RoleBinding 0x06 created for a system-home principal, committed by CP-019 in the binding's own transaction (T2). The
 // binding itself is the envelope's target (resource_kind "role_binding", its ID); the actor is the granter.
