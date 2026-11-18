@@ -1056,6 +1056,13 @@ fn cli_calls_resolve_to_their_operations() {
                 namespace: namespace_text(),
             }),
         ),
+        // S4.22 task 2 slices 2-3: one namespace's metrics, one GET
+        (
+            "metrics",
+            get(Command::NsMetrics {
+                namespace: namespace_text(),
+            }),
+        ),
         (
             "racks watch",
             get_request(

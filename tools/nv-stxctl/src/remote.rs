@@ -49,6 +49,12 @@
 //!   [`racks`]): the namespace's reliable rack view and its 1 Hz event stream, served only at cluster authority
 //!   (`--authority cluster` or a cluster profile, the `agent.mgmt.cluster` endpoint; [`crate::profile`] refuses them
 //!   at node authority before any connection);
+//! - `metrics --namespace <ns_…>` (S4.22 task 2 slices 2-3): one namespace's metrics,
+//!   `GET /v1/namespaces/{namespace_id}/observability/metrics`, at cluster authority only, as `racks snapshot` (the
+//!   namespace is the only path parameter, checked `ns_…` text; the scope's tenant is the caller's own). A 2xx body
+//!   goes to stdout byte for byte in both output modes, as `system metrics`': the exposition, or the one line
+//!   `not recorded (recorder cap)` when the lb recorder could not admit every namespace. A namespace with no series is
+//!   the server's 404, an error exit, never an empty exposition;
 //! - `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
 //!   /v1/system/observability/config/validate` of the file's exact bytes, a candidate `nv-stx.telemetry-sinks.v1`
 //!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
@@ -288,6 +294,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
+     metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -435,6 +442,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("bucket versions", "namespaces.buckets.version_counts.get"),
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
+    ("metrics", "namespaces.observability.metrics.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -665,6 +673,13 @@ pub(crate) enum Command {
         count: u32,
         /// How long the watch runs at most, `1..=`[`racks::MAX_DURATION_S`] seconds.
         duration_s: u64,
+    },
+    /// `metrics --namespace <ns_…>` (S4.22 task 2 slices 2-3): `GET
+    /// /v1/namespaces/{namespace_id}/observability/metrics`, at cluster authority. A 2xx body is written to stdout
+    /// exactly as received in table and json mode alike, as [`Command::SystemMetrics`]'.
+    NsMetrics {
+        /// The canonical `ns_…` text.
+        namespace: String,
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
@@ -1681,6 +1696,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             Some(format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH))
         }
         Command::RacksSnapshot { namespace } => Some(racks::snapshot_path(namespace)),
+        Command::NsMetrics { namespace } => {
+            Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
+        }
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
@@ -2675,6 +2693,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
         }
         (["system", "metrics"], None) => Command::SystemMetrics,
+        // S4.22 task 2 slices 2-3: as `racks snapshot`, the namespace is the only path parameter, checked text
+        (["metrics"], None) => {
+            let n = namespace.ok_or("metrics needs --namespace <namespace_id>")?;
+            nv_stx_types::id::NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            Command::NsMetrics {
+                namespace: n.to_owned(),
+            }
+        }
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["config", "export"], None) => Command::ConfigExport,
@@ -2976,7 +3003,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     let racks_verb = matches!(
         command,
-        Command::RacksSnapshot { .. } | Command::RacksWatch { .. }
+        Command::RacksSnapshot { .. } | Command::RacksWatch { .. } | Command::NsMetrics { .. }
     );
     if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
@@ -2986,7 +3013,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only (--namespace \
-             also to `racks snapshot` and `racks watch`, whose tenant is the caller's own)"
+             also to `racks snapshot`, `racks watch` and `metrics`, whose tenant is the caller's own)"
                 .to_owned(),
         );
     }
@@ -4609,7 +4636,10 @@ pub(crate) fn run_paced(
                 };
             }
             // S4.22 step 2: the exposition is not JSON; its bytes go out exactly, in either mode, with no newline added
-            if matches!(command, Command::SystemMetrics) && (200..300).contains(&status) {
+            // S4.22 task 2 slices 2-3: so is the namespace exposition, and its `not recorded (recorder cap)` line
+            if matches!(command, Command::SystemMetrics | Command::NsMetrics { .. })
+                && (200..300).contains(&status)
+            {
                 let _ = out.write_all(&body);
                 return 0;
             }
