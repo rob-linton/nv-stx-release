@@ -33,7 +33,7 @@ pub(crate) const USAGE: &str =
 /// SEAM-20 §3.26 exit 5: not found.
 const EXIT_NOT_FOUND: u8 = 5;
 /// The span file in each service's spool directory.
-const SPAN_FILE: &str = "span.v1.jsonl";
+pub(crate) const SPAN_FILE: &str = "span.v1.jsonl";
 
 /// A parsed `development explain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub(crate) fn is_explain(argv: &[&str]) -> bool {
 }
 
 /// Whether `s` is a canonical request ID text (`rq_` and 26 base32 characters, SEAM-07 INV-S3-40).
-fn request_text(s: &str) -> bool {
+pub(crate) fn request_text(s: &str) -> bool {
     s.strip_prefix("rq_").is_some_and(|t| {
         t.len() == 26
             && t.bytes()
