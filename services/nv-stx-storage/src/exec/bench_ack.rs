@@ -1113,7 +1113,8 @@ impl BenchAck {
         let _ = self.lease.set(lease);
     }
 
-    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it).
+    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it; the stamp gate
+    /// and the second pass read it in every build).
     pub(crate) fn lease(&self) -> Option<Arc<super::writer_lease::WriterLease>> {
         self.lease.get().cloned()
     }
@@ -2732,7 +2733,8 @@ pub(crate) fn publish_settled_with(
 /// S6.23 restart replay: [`publish_settled`] for the start's replay, except that a writer lock's refusal over an absent
 /// marker (the job dropped, nothing written) answers the lock's code as an error. The replay then counts the answered
 /// PUT as left unpublished, never as published, so its segments stay off the replay floor and every later start
-/// replays it, as the alarm says (`super::bench_replay`'s publish step).
+/// replays it, as the alarm says (`super::bench_replay`'s publish step). S6.23 (XO design B): answers how it settled,
+/// so a superseded write is never counted published.
 ///
 /// # Errors
 /// As [`publish_settled`]; the writer lock's code ([`writer_lock_refusal`]) for a refusal over an absent marker.
@@ -2740,11 +2742,26 @@ pub(crate) fn publish_replayed(
     publisher: &dyn BgPublish,
     rt: &tokio::runtime::Handle,
     job: &Job,
-) -> Result<(), NvStxError> {
+) -> Result<Published, NvStxError> {
     match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)? {
-        Settled::Committed | Settled::Superseded => Ok(()),
+        Settled::Committed => Ok(Published::Committed),
+        Settled::Superseded => Ok(Published::Superseded),
+        Settled::Unordered => Ok(Published::Unordered),
         Settled::LockRefused(code) => Err(NvStxError::builder(code).build()),
     }
+}
+
+/// S6.23 (XO design B): how a replayed publication settled ([`publish_replayed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Published {
+    /// This job's own commit landed (or its marker says it did).
+    Committed,
+    /// A newer version, or a later DELETE's order stamp, won (G3): nothing was written.
+    Superseded,
+    /// A released node's held write (`PutCondition::HeadOrderedBefore`) met an emptied head with no DELETE order stamp
+    /// (an older binary's DELETE): it cannot be ordered against that DELETE, so nothing was written and its record is
+    /// kept (`held_unresolved`).
+    Unordered,
 }
 
 /// How [`settle_with`] settled a job.
@@ -2754,6 +2771,8 @@ enum Settled {
     Committed,
     /// A newer version of the key was current: nothing was written.
     Superseded,
+    /// S6.23 (XO design B): [`Published::Unordered`], nothing written (a replayed release-era job only).
+    Unordered,
     /// S6.25 slice 1 (note 1, S6.22 v5 §8): a writer lock on the key refused the publication (its code) and the
     /// marker, read only, is absent. The job is dropped for this process: nothing was written (the marker stays absent,
     /// never CASed), the head is untouched, and the next start's replay retries it: S6.23, the live arm keeps its
@@ -2792,9 +2811,23 @@ fn settle_with(
     use nv_stx_object_io::pipeline::engine::PutCondition;
     use nv_stx_object_io::pipeline::reconcile::MarkerState;
     // last writer wins (small-put-parity-replay.md §3): evaluated as G3 on the head the publication locks, so an older
-    // answer published late (after a newer PUT of the key committed) never replaces the newer version
+    // answer published late (after a newer PUT of the key committed) never replaces the newer version. S6.23 (XO design
+    // B): a released node's held write (the replay sets `HeadOrderedBefore` on a release-era job) is also never
+    // published over an emptied head it cannot order (no DELETE stamp), nor over an absent head the md.cleared_at gate
+    // does not vouch for (its `absent_after`, kept as the replay set it)
+    let absent_after = match job.put.conditional {
+        PutCondition::HeadOrderedBefore { absent_after, .. } => Some(absent_after),
+        _ => None,
+    };
+    let ordered = absent_after.is_some();
     let guarded = PutRequest {
-        conditional: PutCondition::HeadOlderThan(job.committed_at_ns),
+        conditional: match absent_after {
+            Some(absent_after) => PutCondition::HeadOrderedBefore {
+                at: job.committed_at_ns,
+                absent_after,
+            },
+            None => PutCondition::HeadOlderThan(job.committed_at_ns),
+        },
         ..job.put.clone()
     };
     let started = Instant::now();
@@ -2850,6 +2883,12 @@ fn settle_with(
                     );
                     settled(stalled, attempt);
                     return Ok(Settled::Superseded);
+                }
+                // S6.23 (XO design B): a held write over an emptied head with no DELETE stamp: never published, never
+                // retried (the head stays unorderable), the record kept by the replay
+                Err(e) if ordered && e.code() == io::IO_SELECTION_MOVED => {
+                    settled(stalled, attempt);
+                    return Ok(Settled::Unordered);
                 }
                 // SEAM-06 INV-LK-04: S6.25 note 1 (S6.22 v5 §8), a writer lock refused the publication inside its
                 // transaction; every retry would meet the same lock, so it is never retried without end. SEAM-05
@@ -2988,6 +3027,17 @@ pub(crate) fn publish_answered(
             Settled::Committed => Ok(()),
             Settled::Superseded => {
                 superseded_alarm(ack, job);
+                Ok(())
+            }
+            // S6.23 (XO design B): only a replayed release-era job is ordered strictly, never a live one; were one to
+            // reach here it is kept as a refused one is (never published over an unorderable DELETE, never dropped)
+            Settled::Unordered => {
+                tracing::error!(
+                    commit_id = ?job.commit_id,
+                    "S6.23: a live answered PUT met an emptied head with no DELETE stamp under the strict guard; kept \
+                     unpublished for the next start"
+                );
+                ack.hold_lock_refused(job);
                 Ok(())
             }
             // S6.25 note 1: counted; the ERROR alarm was logged by the settle. Dropped: terminal for this process (no
