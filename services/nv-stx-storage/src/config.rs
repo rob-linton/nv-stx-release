@@ -955,7 +955,17 @@ fn id16(hex: &str) -> Option<[u8; 16]> {
 fn output_grant(
     v: Option<&DevGateValues>,
 ) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
-    let Some(hex) = v.and_then(|v| v.output_grant.as_deref()) else {
+    destination_grant(OUTPUT_GRANT_KEY, v.and_then(|v| v.output_grant.as_deref()))
+}
+
+/// A derived-output grant at `key` (`[dev_gate] output_grant`, and S3.2's `[dev_worker] output_grant`): absent is
+/// `None`; present must be a DestinationGrant ID, 32 lower-case hex digits, not all zero.
+#[cfg(feature = "dev-gate")]
+fn destination_grant(
+    key: &'static str,
+    hex: Option<&str>,
+) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
+    let Some(hex) = hex else {
         return Ok(None);
     };
     id16(hex)
@@ -963,7 +973,7 @@ fn output_grant(
         .map(Some)
         .ok_or_else(|| {
             field(
-                OUTPUT_GRANT_KEY,
+                key,
                 "must be a DestinationGrant ID: 32 lower-case hex digits, not all zero",
             )
         })
@@ -1068,6 +1078,12 @@ struct DevWorkerValues {
     /// worker serves `put.admit` only, as before.
     #[serde(default)]
     committed: bool,
+    /// (S3.2 output methods) The DestinationGrant `0x44` the worker's derived outputs (0x0003-0x0005) are published
+    /// under, with `committed = true`: its ID, 32 lower-case hex digits, validated as `[dev_gate] output_grant`. A
+    /// pointer only, never authority: the sink reads and checks the grant record in each publication. Absent: no sink,
+    /// and the worker's output calls answer `EXT_UNSUPPORTED`.
+    #[serde(default)]
+    output_grant: Option<String>,
     /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
     /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
     /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
@@ -1141,6 +1157,10 @@ pub(crate) struct DevWebhooks {
 #[cfg(feature = "dev-worker")]
 pub(crate) const DEV_WORKER_KEY: &str = "dev_worker";
 
+/// The key path of the supervised worker's derived-output grant ID.
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEV_WORKER_OUTPUT_GRANT_KEY: &str = "dev_worker.output_grant";
+
 /// The validated `[dev_worker]` table.
 #[cfg(feature = "dev-worker")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1155,6 +1175,9 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
     /// S3.4: whether the committed feed delivers `object.committed` to this worker too (`[dev_worker] committed`).
     pub(crate) committed: bool,
+    /// S3.2 output methods: the DestinationGrant the worker's derived outputs are published under (`[dev_worker]
+    /// output_grant`); `None` publishes none.
+    pub(crate) output_grant: Option<nv_stx_types::id::DestinationGrantId>,
     /// S4.23 piece B: the operator's grant to the worker's binding (each in `UNIT_PLATFORM_CAPABILITIES`); empty: none.
     pub(crate) capabilities: Vec<String>,
     /// S4.23 piece B: the webhook destinations and their trust anchors; `None`: no destination, no egress.
@@ -1204,6 +1227,7 @@ fn dev_worker(
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
         slot,
         committed: v.committed,
+        output_grant: destination_grant(DEV_WORKER_OUTPUT_GRANT_KEY, v.output_grant.as_deref())?,
         capabilities,
         webhooks,
         pre_publish: v.pre_publish,

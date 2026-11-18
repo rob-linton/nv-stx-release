@@ -56,7 +56,7 @@ use nv_stx_errors::map::problem::{
     CONCEALED_CODES, FieldError, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry,
     http_status_for,
 };
-use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
+use nv_stx_errors::{ErrorCode, ErrorKind, auz, err, md, mgt, registry};
 use nv_stx_mgmt_api::auth::{
     ClaimInfoResponse, ClaimRequest, ClaimResponse, LOCAL_CLAIM_INFO_PATH, LOCAL_CLAIM_PATH,
     LoginResponse, PrincipalRef, Secret, SessionView, WARNING_LOGIN_REQUIRED, WarningView,
@@ -212,6 +212,9 @@ pub(crate) struct ClaimHost {
     /// The KMS relay behind `POST /v1/system/kms/admin-requests` (SEAM-17 §3.21.3); `None` off a KMS card, where the
     /// route is absent.
     pub(crate) kms_relay: Option<Arc<super::kms_relay::KmsRelay>>,
+    /// The KMS end behind `POST /v1/system/kms/unseal-shares` (WP-D3-14 task 5); `None` off a KMS card, where the route
+    /// is absent.
+    pub(crate) kms_unseal: Option<Arc<dyn super::kms_unseal::KmsUnseal>>,
     /// The cluster bearer check of `agent.mgmt.cluster` (S1.18); `None` until attached, and every request there is
     /// refused 503 `AUZ_DEPENDENCY_UNAVAILABLE` before anything is read.
     pub(crate) cluster_verifier: Option<Arc<super::cluster_session::ClusterVerifier>>,
@@ -392,6 +395,7 @@ impl ClaimHost {
                 data_stack: None,
                 broker: None,
                 kms_relay: None,
+                kms_unseal: None,
                 cluster_verifier: None,
                 cluster_dispatch: None,
                 racks_dispatch: None,
@@ -652,6 +656,15 @@ impl ClaimHost {
     /// The KMS relay (SEAM-17 §3.21.3): `Some` only on a KMS card.
     pub(crate) fn with_kms_relay(mut self, relay: Option<Arc<super::kms_relay::KmsRelay>>) -> Self {
         self.kms_relay = relay;
+        self
+    }
+
+    /// The KMS end of the officer unseal-share route (WP-D3-14 task 5): `Some` only on a KMS card.
+    pub(crate) fn with_kms_unseal(
+        mut self,
+        end: Option<Arc<dyn super::kms_unseal::KmsUnseal>>,
+    ) -> Self {
+        self.kms_unseal = end;
         self
     }
 
@@ -1973,6 +1986,21 @@ fn problem(
     ))
 }
 
+/// The kind a management problem renders as its `code` (and `type`, `title`): the detail code's own kind (SEAM-20
+/// §3.21), with one documented exception. Every problem this module renders answers a management route (SEAM-17:
+/// `agent.mgmt`, `agent.mgmt.cluster`, the local sockets), never S3 or an internal wire.
+// SEAM-20 OD-ERR-18: interim (b) (SEAM-17 §3.8): on management routes metadata quorum loss is `code =
+// dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, which still tells it from a dependency outage
+// (CT-ERR-09); S3 and internal wires keep kind `quorum_unavailable` (they render elsewhere). Only the code and title
+// change: status 503, retry class and effect stay MD_QUORUM_UNAVAILABLE's
+pub(crate) fn management_kind(entry: &registry::CodeEntry) -> ErrorKind {
+    if entry.code() == md::MD_QUORUM_UNAVAILABLE {
+        ErrorKind::DependencyUnavailable
+    } else {
+        entry.kind()
+    }
+}
+
 /// The status and SEAM-20 §3.21 problem document of `code`; `after_ms` fills `retry.after_ms`.
 pub(crate) fn problem_body(
     code: ErrorCode,
@@ -2008,11 +2036,12 @@ pub(crate) fn problem_body_reconciled(
     reconcile: Option<ProblemReconcile>,
 ) -> Option<(u16, Vec<u8>)> {
     let entry = registry::lookup(code)?;
-    let kind = entry.kind().public_code();
+    let shown = management_kind(entry);
+    let kind = shown.public_code();
     let status = status.unwrap_or_else(|| http_status_for(entry));
     let p = Problem {
         type_uri: format!("urn:nv-stx:problem:{kind}"),
-        title: entry.kind().title().to_owned(),
+        title: shown.title().to_owned(),
         status,
         code: kind.to_owned(),
         // SEAM-20 INV-ERR-06: a concealed rejection never names itself

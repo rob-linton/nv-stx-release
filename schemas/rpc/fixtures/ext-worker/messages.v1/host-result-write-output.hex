@@ -1,0 +1,7 @@
+# HOST_RESULT body (S3.2 output methods, WP-D2-02): the OK answer to host-call-write-output.hex, value a WriteOutputValue
+# (the chunk receipt): offset 7 (the output's length before the chunk), length 5
+# message: HostResult
+# expect: ok
+12 04                    # field 2 value (WriteOutputValue), length 4
+08 07                    #   field 1 offset 7
+10 05                    #   field 2 length 5

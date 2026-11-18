@@ -1653,12 +1653,54 @@ async fn start_and_serve(
                             host
                         };
                         // S3.4 (`[dev_worker] committed`): the same worker observes object.committed, each event a job
-                        // whose lease it heartbeats and checkpoints; no derived output is published (no sink)
+                        // whose lease it heartbeats and checkpoints. S3.2 output methods: with `[dev_worker]
+                        // output_grant`, the job's one staged derived output is published through a sink built exactly
+                        // as the dev-gate host's (the grant rechecked in each publication); without it, no sink and no
+                        // output, as before
+                        let sink = w.output_grant.map(|grant| {
+                            // SEAM-14 INV-AUZ-62: as the dev-gate host's sink (above), the evaluator only from the
+                            // admitted cp-018 release, and the folder window from the bed's qualified time
+                            let time = bed_time.clone();
+                            #[cfg(feature = "provider-cp-018")]
+                            let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                            #[cfg(not(feature = "provider-cp-018"))]
+                            let authz = None;
+                            let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> =
+                                host.derived_sink(
+                                    Some(grant),
+                                    crate::exec::derived::ExtensionRef {
+                                        release_digest: w.release_digest,
+                                        // the account the worker runs as: its slot's uid under the systemd unit
+                                        // route (`User=<slot uid>`), else the local-development launch's, which is
+                                        // this process's real uid (the broker requires that peer uid of the worker)
+                                        provider_uid: w.slot.map_or_else(
+                                            || rustix::process::getuid().as_raw(),
+                                            nv_stx_config::worker_slots::SlotUid::get,
+                                        ),
+                                        binding: [0u8; 16],
+                                    },
+                                    // no lineage: `[dev_gate] lineage` has no `[dev_worker]` counterpart yet
+                                    None,
+                                    Arc::new(move || {
+                                        let (q, _) = time.as_ref()?.now().ok()?;
+                                        Some(crate::exec::derived::window_of(&q))
+                                    }),
+                                    authz,
+                                );
+                            sink
+                        });
+                        // S3.2 output methods (SEAM-16 ruling Q4): the worker's outputs are bounded by the very
+                        // inline bound the sink publishes under
+                        let output = w.output_grant.map(|grant| {
+                            crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
+                        });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
                             w.release_digest,
                         ) {
-                            Some(d) if w.committed => host.with_committed(Box::new(d), None),
+                            Some(d) if w.committed => {
+                                host.with_committed(Box::new(d.with_output(output)), sink)
+                            }
                             _ => host,
                         }
                     }

@@ -196,13 +196,14 @@ impl ReplayPort for Port<'_> {
     }
 
     /// The background thread's (and the replay's) `publish_settled`.
-    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+    fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
         // with a timer: the real publication's conflict backoff sleeps on it (SEAM-05 INV-IO-52)
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         crate::exec::bench_ack::publish_settled(self, rt.handle(), job)
+            .map(|()| crate::exec::bench_ack::Published::Committed)
     }
 
     /// S6.25 (P): the product's hand-off, as `MdReplay` makes it (the committed feed; no index feed here).
@@ -555,4 +556,108 @@ fn a_put_refused_at_the_publication_commit_yields_no_event_and_no_job_even_after
     assert_eq!(events(&mem), 1);
     assert_eq!(jobs_of(&mem, 2), 1);
     assert_eq!(jobs(&mem), (1, 1));
+}
+
+/// S4.23 piece C (T4): a silent or failing webhook sink never holds a foreground call. The feed thread is held inside a
+/// delivery whose sink never answers (the port blocks, as a worker waits on a destination that does not answer) while
+/// the foreground runs 20 one-sync PUT publications (the REAL `MdPublisher` with this feed, which commits each event and
+/// hands it to the feed) and, for each, the metadata reads of a GET (head and version). ALLOW: every foreground call
+/// completes within [`FOREGROUND_BOUND`] and all 20 commit their events, while the sink still holds the feed thread: no
+/// foreground call waited on it. The released sink then fails (an undelivered webhook): its event's job is retried, not
+/// consumed. Test-only, a unit-level stand-in for S3 latency (no lb, no wire, no worker process; the bed is the real
+/// half).
+#[test]
+fn s423c_a_silent_or_failing_sink_never_holds_a_foreground_put_or_get() {
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+
+    use crate::exec::committed_feed::EGRESS_UNDELIVERED;
+
+    /// How long the sink holds at most (so a test that regressed ends instead of hanging).
+    const HOLD: Duration = Duration::from_secs(20);
+    /// The most one foreground call may take: far below [`HOLD`].
+    const FOREGROUND_BOUND: Duration = Duration::from_secs(2);
+
+    /// A sink that never answers until released, then fails.
+    struct Silent {
+        entered: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Deliver for Silent {
+        fn deliver(&self, _: &CommittedEvent) -> (Delivery, &'static str) {
+            let _ = self.entered.lock().unwrap().send(());
+            let _ = self.release.lock().unwrap().recv_timeout(HOLD);
+            (Delivery::Retry, EGRESS_UNDELIVERED)
+        }
+    }
+
+    let mem = Mem::default();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let n = Node {
+        feed: CommittedFeed::new(
+            Box::new(Silent {
+                entered: Mutex::new(entered_tx),
+                release: Mutex::new(release_rx),
+            }),
+            Arc::default(),
+            crate::stamp::tests::ANY,
+        )
+        .with_jobs(Jobs::with_holder([0xA5; 16], now)),
+        observed: Arc::new(AtomicUsize::new(0)),
+    };
+    let first = job_of(meta(BUCKET, b"t4-0", 1, 100));
+    ReplayPort::publish(&n.port(&mem), &first).unwrap();
+    std::thread::scope(|s| {
+        let feed = s.spawn(|| n.drain(&mem));
+        entered
+            .recv_timeout(HOLD)
+            .expect("the feed thread reached the silent sink");
+        let port = n.port(&mem);
+        let mut slowest = Duration::ZERO;
+        for i in 1..=20u8 {
+            let job = job_of(meta(
+                BUCKET,
+                format!("t4-{i}").as_bytes(),
+                i + 1,
+                100 + i64::from(i),
+            ));
+            let t = Instant::now();
+            ReplayPort::publish(&port, &job).unwrap();
+            let head = port.head(&job.ctx, job.put.bucket, &job.put.key).unwrap();
+            slowest = slowest.max(t.elapsed());
+            assert_eq!(
+                head.map(|h| h.generation),
+                Some(gen_id(i + 1)),
+                "the GET's reads see the PUT"
+            );
+            assert_eq!(
+                events_of(&mem, job.commit_id),
+                1,
+                "PUT {i} committed its event"
+            );
+        }
+        assert!(
+            !feed.is_finished(),
+            "the sink still holds the feed thread: no foreground call waited on it"
+        );
+        assert!(
+            slowest < FOREGROUND_BOUND,
+            "the slowest foreground PUT and GET took {slowest:?}"
+        );
+        release.send(()).unwrap();
+        assert_eq!(feed.join().unwrap(), 0, "the failed send is not a delivery");
+    });
+    // the failing sink's event is retried as its job, never consumed
+    let j = mem.rows_of::<JobRecord>();
+    assert_eq!(j.len(), 1);
+    assert_eq!(
+        (j[0].job_state(), j[0].outcome.as_str()),
+        (
+            Some(nv_stx_metadata::records::job::JobState::Retryable),
+            EGRESS_UNDELIVERED
+        )
+    );
+    assert_eq!(events(&mem), 21);
 }

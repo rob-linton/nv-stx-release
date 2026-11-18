@@ -2,7 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use nv_stx_telemetry::explain::{
-    GapReason, MAX_DEPTH, Publication, ROOT_PARENT, SourceRead, SpanLine, SpanService, explain,
+    GapReason, HookRef, MAX_DEPTH, Publication, ROOT_PARENT, SourceRead, SpanLine, SpanService,
+    explain,
 };
 
 const RQ: &str = "rq_0123456789abcdefghijklmnop";
@@ -261,4 +262,38 @@ fn json_escapes_spool_strings() {
     assert_eq!(v["final_response"]["code"], "X\\\u{1}");
     assert_eq!(v["coverage"]["missing"][0]["reason"], "source_unreadable");
     assert_eq!(v["instrumentation"]["sources"][1]["state"], "unreadable");
+}
+
+/// S3.7 (WP-D2-07 task 4): a hook step names the binding generation the hook ran under, and `null` when the span had
+/// none (an older spool line), beside the package digest, mode and outcome.
+#[test]
+fn a_hook_step_names_its_binding_generation() {
+    let root = span(SpanService::Lb, "PutObject", Some("aa"), ROOT_PARENT, 1);
+    let mut d = span(SpanService::Storage, "put", Some("bb"), "aa", 2);
+    d.op = "put".into();
+    let hook = |g: Option<u64>| HookRef {
+        hook: "put.admit".into(),
+        package_digest: "ab".repeat(32),
+        binding_generation: g,
+        mode: "veto".into(),
+        outcome: "continue".into(),
+    };
+    let mut h7 = span(SpanService::Storage, "ext.hook", None, "bb", 3);
+    h7.hook = Some(hook(Some(7)));
+    let mut hn = span(SpanService::Storage, "ext.hook", None, "bb", 4);
+    hn.hook = Some(hook(None));
+    let j = explain(RQ, &[root, d, h7, hn], &READ).to_json();
+    let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+    let hooks: Vec<_> = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["op"] == "ext.hook")
+        .map(|s| s["hook"]["binding_generation"].clone())
+        .collect();
+    assert_eq!(
+        hooks,
+        [serde_json::json!(7), serde_json::Value::Null],
+        "{j}"
+    );
 }

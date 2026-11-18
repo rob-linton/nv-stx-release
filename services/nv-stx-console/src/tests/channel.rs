@@ -3351,6 +3351,131 @@ fn dev_state_reaches_the_pinned_card_and_renders_u64s_as_decimal_strings() {
     });
 }
 
+/// S2.11 WP-D1-11, `GET D/cards/{node_id}/processes`. ALLOW: the owner's active session, for the card it pinned: the
+/// console sends `dev.processes.list` (group `dev`, no operation key, key 14 at the pinned epoch) and renders each
+/// entry in the card's order, the release as `sha256:<hex>` and the uptime as a decimal string (exact at `u64::MAX`),
+/// both `null` without a session. DENY: a card answer that does not decode (entries out of order) is a 500, never
+/// relayed; a card the session did not pin is the concealed 404, nothing sent.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_processes_reach_the_pinned_card_and_render_releases_and_uptimes() {
+    use nv_stx_console_proto::envelope::{DEV_PROCESSES_LIST_OP, DevProcess, DevProcesses};
+    use nv_stx_dcbor::DValue;
+    use nv_stx_types::ArtifactDigest;
+    rt().block_on(async {
+        let b = bed("chan-dev-processes").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x52, g);
+        let other = Card::new(&b.console, 0x53, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let read = |n: String| {
+            let (http, addr, token, ds) = (b.http.clone(), b.addr, b.token.clone(), ds.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{n}/processes HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let inline = |req: &ChannelRequest, body: Vec<u8>| ChannelResponse {
+            request_id: req.request_id,
+            http_status: 200,
+            error: None,
+            headers: Vec::new(),
+            operation_id: None,
+            body: BodyDescriptor::Inline(body),
+            critical_keys: Vec::new(),
+        };
+        let answer = DevProcesses {
+            processes: vec![
+                DevProcess {
+                    instance: "cp-005".to_owned(),
+                    state: "not_installed".to_owned(),
+                    running_release: None,
+                    up_for_s: None,
+                },
+                DevProcess {
+                    instance: "cp-023".to_owned(),
+                    state: "running".to_owned(),
+                    running_release: Some(ArtifactDigest([0xab; 32])),
+                    up_for_s: Some(u64::MAX),
+                },
+            ],
+            critical_keys: Vec::new(),
+        };
+        let p = read(node.clone());
+        let (stream, req) = s.dev_request_of(DEV_PROCESSES_LIST_OP).await;
+        let d = req.dev.clone().expect("key 14");
+        assert_eq!(
+            (
+                req.action_group,
+                req.operation_key.is_none(),
+                d.node_id,
+                d.development_epoch.get()
+            ),
+            (ActionGroup::Dev, true, card.node, 5)
+        );
+        s.respond(stream, &inline(&req, answer.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "processes": [
+                    {"instance": "cp-005", "state": "not_installed", "running_release": null, "up_for_s": null},
+                    {
+                        "instance": "cp-023",
+                        "state": "running",
+                        "running_release": format!("sha256:{}", "ab".repeat(32)),
+                        "up_for_s": "18446744073709551615",
+                    },
+                ]
+            })
+        );
+        // DENY: entries out of order do not decode, so nothing of the card's answer is relayed
+        let entry = |i: &str| {
+            DValue::Map(vec![
+                (DValue::Uint(1), DValue::Text(i.to_owned())),
+                (DValue::Uint(2), DValue::Text("not_installed".to_owned())),
+                (DValue::Uint(3), DValue::Null),
+                (DValue::Uint(4), DValue::Null),
+            ])
+        };
+        let unordered = nv_stx_dcbor::encode(&DValue::Map(vec![(
+            DValue::Uint(1),
+            DValue::Array(vec![entry("cp-023"), entry("cp-005")]),
+        )]))
+        .unwrap();
+        let p = read(node.clone());
+        let (stream, req) = s.dev_request_of(DEV_PROCESSES_LIST_OP).await;
+        s.respond(stream, &inline(&req, unordered));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 500, "{body}");
+        assert!(!body.contains("cp-023"), "{body}");
+        // DENY: a card the session did not pin
+        let (st, body) = read(other.node.to_text()).await.unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
+    });
+}
+
 /// nv-stx3's ruling (3), 10 November 2026: `GET D/cards/{node_id}/capabilities` and `…/state` are `dev.session` read
 /// rows of the action gate, through the real route. ALLOW: the session's owner, demoted to console.read-only, reads
 /// both (200, the card's answer). DENY: as console.read-only, `D/start` and `D/stop` stay console.admin (403
