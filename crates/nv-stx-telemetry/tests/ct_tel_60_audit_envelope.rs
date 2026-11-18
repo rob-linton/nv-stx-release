@@ -898,6 +898,16 @@ impl Flat {
                     f.u(&format!("{p}generation"), x.generation);
                     f.s(&format!("{p}code"), &x.code);
                 }
+                Some(Details::ExtJobRequestedMinted(x)) => {
+                    let p = f.m("details.ext_job_requested_minted");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.b(
+                        &format!("{p}request_audit_event_id"),
+                        &x.request_audit_event_id,
+                    );
+                    f.e(&format!("{p}outcome"), x.outcome);
+                    f.e(&format!("{p}refusal"), x.refusal);
+                }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
                     f.s(&format!("{p}instance"), &x.instance);

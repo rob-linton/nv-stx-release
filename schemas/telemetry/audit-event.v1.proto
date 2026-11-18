@@ -319,6 +319,7 @@ message AuditDetails {
     ExtInstallationRemoved ext_installation_removed = 524298;         // 0x0008000A, SEAM-16 (S2.2 task 5d-a)
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
+    ExtJobRequestedMinted ext_job_requested_minted = 524307;          // 0x00080013, SEAM-16 (S3.9 slice 5b)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -957,6 +958,34 @@ message TopMembershipChanged {
 }
 
 // --- SEAM-16 members ---
+
+// ext.job.requested_minted (S3.9 slice 5b; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): one
+// record per mint of a job.requested job's source context and per refusal at that mint, written by storage in the
+// mint's own transaction (T1; no record, no mint). Ids and closed sets only: never the context, a token or free text.
+message ExtJobRequestedMinted {
+  bytes job_id = 1;                             // 16 B JobId, never all zero
+  bytes request_audit_event_id = 2;             // 16 B: the POST's mgt.namespace.job_requested event ID, never all zero
+  ExtJobMintOutcome outcome = 3;                // required
+  ExtJobMintRefusal refusal = 4;                // refused only (0 when minted)
+}
+
+// The mint's outcome (S3.9 slice 5b): closed and append-only, 0 refused.
+enum ExtJobMintOutcome {
+  EXT_JOB_MINT_OUTCOME_UNSPECIFIED = 0;
+  EXT_JOB_MINT_OUTCOME_MINTED = 1;
+  EXT_JOB_MINT_OUTCOME_REFUSED = 2;
+}
+
+// Why a mint was refused (S3.9 slice 5b; SEAM-14 B2/B3 re-checks): closed and append-only, 0 refused.
+enum ExtJobMintRefusal {
+  EXT_JOB_MINT_REFUSAL_UNSPECIFIED = 0;
+  EXT_JOB_MINT_REFUSAL_PRINCIPAL_INACTIVE = 1;  // the requester's principal is no longer Active
+  EXT_JOB_MINT_REFUSAL_SCOPE_SUSPENDED = 2;     // the tenant or namespace is suspended or gone
+  EXT_JOB_MINT_REFUSAL_POLICY_CHANGED = 3;      // the recorded policy generation is no longer live
+  EXT_JOB_MINT_REFUSAL_EVENT_TRIMMED = 4;       // the request's event is gone (trimmed): never minted unbound
+  EXT_JOB_MINT_REFUSAL_BINDING_MISMATCH = 5;    // the event, its binding and the job row do not name one request
+  EXT_JOB_MINT_REFUSAL_CAPABILITY_GONE = 6;     // no job.requested binding with a covering grant any more
+}
 
 // ext.installation.activating, ext.installation.activated and ext.installation.failed (SEAM-16; SEAM-19 §3.17
 // installation activation): one shape for the three states of POST /v1/system/plugin-installations, written by

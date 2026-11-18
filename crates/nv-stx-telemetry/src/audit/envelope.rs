@@ -321,6 +321,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
+        (kinds::EXT_JOB_REQUESTED_MINTED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
@@ -434,6 +435,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationRemoved(_) => kinds::EXT_INSTALLATION_REMOVED,
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
+        Details::ExtJobRequestedMinted(_) => kinds::EXT_JOB_REQUESTED_MINTED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
@@ -1619,6 +1621,22 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtPackageStagedRemoved(r) => staged_removed_ok(r),
         Details::ExtInstallationRemoved(r) => installation_removed_ok(r),
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
+        Details::ExtJobRequestedMinted(m) => {
+            ensure(id16(&m.job_id), "details.job_id")?;
+            ensure(
+                id16(&m.request_audit_event_id),
+                "details.request_audit_event_id",
+            )?;
+            // closed sets: a mint names no refusal, a refusal names one the enum defines
+            match proto::ExtJobMintOutcome::try_from(m.outcome) {
+                Ok(proto::ExtJobMintOutcome::Minted) => ensure(m.refusal == 0, "details.refusal"),
+                Ok(proto::ExtJobMintOutcome::Refused) => ensure(
+                    m.refusal != 0 && proto::ExtJobMintRefusal::try_from(m.refusal).is_ok(),
+                    "details.refusal",
+                ),
+                _ => Err(AuditCodecError::Invalid("details.outcome")),
+            }
+        }
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")

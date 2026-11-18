@@ -447,6 +447,21 @@ details_schema = "audit-event.v1.proto#ExtInstallationChange"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MKT §8 L269 (package lifecycle audited); SEAM-19 §3.17 (installation records)"
 
+# `job.requested_minted` (S3.9 slice 5b; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): storage minted
+# a job.requested job's source context, or refused that mint, in the mint's own transaction (T1; INV-TEL-02: no record,
+# no mint), one record per mint and per refusal at the mint. `action` 124 = namespaces.jobs.create, the request the
+# job came from; the actor is the requester's principal; the target is the job (`resource_kind` "job", its ID).
+# Details: the job, the POST's mgt.namespace.job_requested event ID, the outcome and, when refused, its closed reason;
+# never the context, a token or free text. 0x00080012 is held by another lane's open PR.
+[[kind]]
+code           = 0x00080013
+name           = "ext.job.requested_minted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtJobRequestedMinted"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited: the job request's grant); SEAM-14 B2/B4 (nv-stx7, 18 Nov 2026: each mint audited, referencing the POST's audit record)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the

@@ -688,6 +688,17 @@ def validate_member(name, m):
         v = m.get("source_version_id", "")
         need(v == "null" or utf8len(v) == 27, "details.source_version_id")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "ext_job_requested_minted":
+        # S3.9 slice 5b: ids and closed sets only; a mint names no refusal, a refusal one the enum defines
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(id16(m.get("request_audit_event_id", b"")), "details.request_audit_event_id")
+        o, r = m.get("outcome", 0), m.get("refusal", 0)
+        if o == MINT_MINTED:
+            need(r == 0, "details.refusal")
+        elif o == MINT_REFUSED:
+            need(r in MINT_REFUSALS, "details.refusal")
+        else:
+            need(False, "details.outcome")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -1059,6 +1070,12 @@ K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the ca
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 # S3.9 slice 5: POST /v1/namespaces/{namespace_id}/jobs's T1 record, action 124 (SEAM-17 MGT audit_code)
 K_NS_JOB_REQUESTED, NAMESPACE_JOBS_CREATE = 0x0007001C, 124
+# S3.9 slice 5b: storage's T1 record of a job.requested job's source-context mint, or of its refusal; action 124, the
+# request the job came from. ExtJobMintOutcome and ExtJobMintRefusal (closed, 0 refused).
+K_JOB_MINTED = 0x00080013
+MINT_MINTED, MINT_REFUSED = 1, 2
+MINT_REFUSALS = (1, 2, 3, 4, 5, 6)
+MINT_REFUSAL_EVENT_TRIMMED = 4
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1829,6 +1846,20 @@ def goldens():
         "common": common("namespaces.jobs.create", origin=2), "job_id": JOB, "bucket_id": BUCKET,
         "source_version_id": "101h00000000000000000000039", "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-job-requested"] = ev
+    # S3.9 slice 5b: storage minted that job's source context (85), or refused the mint because the request's event was
+    # trimmed (86), each in the mint's own transaction; the job and the POST's record by ID only
+    for n, name, outcome, details in (
+            (85, "kind-ext-job-requested-minted", {"succeeded": {}}, {"outcome": MINT_MINTED}),
+            (86, "kind-ext-job-requested-minted-refused", {"failed": {"error_code": "MD_FEED_GAP"}},
+             {"outcome": MINT_REFUSED, "refusal": MINT_REFUSAL_EVENT_TRIMMED})):
+        ev = base(n, K_JOB_MINTED)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "job", "resource_id": JOB},
+                  action=NAMESPACE_JOBS_CREATE, outcome=outcome, request_id=b"")
+        ev["details"] = {"ext_job_requested_minted": dict(job_id=JOB, request_audit_event_id=eid(84), **details)}
+        g[name] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2301,6 +2332,18 @@ def refusals(g):
     mutate("refuse-namespace-job-requested-key-not-fingerprint", "kind-mgt-namespace-job-requested",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsj].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # S3.9 slice 5b: a mint record naming a refusal, a refusal naming none or one outside the set, no outcome, a short id
+    jm, jr, jmm = "kind-ext-job-requested-minted", "kind-ext-job-requested-minted-refused", "ext_job_requested_minted"
+    mutate("refuse-job-minted-with-a-refusal", jm, "Invalid(details.refusal)",
+           lambda e: e["details"][jmm].update(refusal=MINT_REFUSAL_EVENT_TRIMMED))
+    mutate("refuse-job-mint-refused-without-a-reason", jr, "Invalid(details.refusal)",
+           lambda e: e["details"][jmm].update(refusal=0))
+    mutate("refuse-job-mint-refused-reason-outside-the-set", jr, "Invalid(details.refusal)",
+           lambda e: e["details"][jmm].update(refusal=7))
+    mutate("refuse-job-mint-outcome-unspecified", jm, "Invalid(details.outcome)",
+           lambda e: e["details"][jmm].update(outcome=0))
+    mutate("refuse-job-mint-request-audit-id-short", jm, "Invalid(details.request_audit_event_id)",
+           lambda e: e["details"][jmm].update(request_audit_event_id=bytes([1] * 15)))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (
