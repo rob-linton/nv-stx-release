@@ -1782,6 +1782,40 @@ fn s419_t4_c1_the_limited_path_counts_unfolded_deltas_at_the_cap() {
     );
 }
 
+/// Pilot review HIGH (C1, constraint (1)): a limited bucket whose unfolded deltas are longer than one locked read
+/// (`DELTA_READ_PAGES` x `DELTA_PAGE` rows) is never checked against its ceiling on a partial sum. DENY: its W1 is
+/// refused `ADM_RATE_LIMITED` (retryable) with nothing written, although the rows read alone are far under the cap.
+/// ALLOW: after one fold pass drained them into shard 0, the same PUT is admitted and the sum is exact.
+#[test]
+fn s419_a_limited_bucket_with_a_backlog_past_one_read_refuses_until_the_fold_drains_it() {
+    let rows_over =
+        usage_deltas::DELTA_READ_PAGES * usize::try_from(usage_deltas::DELTA_PAGE).unwrap() + 1;
+    let (md, ctx, b) = limited(1_000_000);
+    for i in 0..rows_over {
+        let mut id = [0xD0; 16];
+        id[14..].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+        let (k, body) = delta_row(&ctx, b, CommitId::from_bytes(id).unwrap(), 1);
+        md.0.lock().unwrap().rows.insert(k, (body, 1));
+    }
+    let before = md.0.lock().unwrap().rows.clone();
+    let c = case_n(0, b"after-backlog", 10);
+    let e = w1(&md, &ctx, &c, [0x30; 16], 0, false).unwrap_err();
+    assert_eq!(
+        e.code(),
+        adm::ADM_RATE_LIMITED,
+        "a partial sum is never checked"
+    );
+    assert_eq!(md.0.lock().unwrap().rows, before, "nothing written");
+    fold(&md, &ctx, 0xE1);
+    assert!(
+        deltas_of(&md, &ctx, b).is_empty(),
+        "one pass drains the backlog"
+    );
+    assert_eq!(sum_of(&md, &ctx, b), i64::try_from(rows_over).unwrap());
+    let q = w1(&md, &ctx, &c, [0x30; 16], 0, false).unwrap();
+    assert!(q.is_some(), "admitted once the deltas are folded");
+}
+
 /// T5 (C1, the decrement clamp): an unlimited, counted bucket (shard 0 coverage SINCE_CREATE) whose counted bytes are
 /// all unfolded deltas. ALLOW: a DELETE of a counted object frees it exactly against the deltas (no clamp, coverage
 /// kept) and writes no delta. DENY pair: a DELETE of bytes stored while metering was off frees only what the shards

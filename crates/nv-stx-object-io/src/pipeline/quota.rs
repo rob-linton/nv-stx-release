@@ -260,10 +260,22 @@ impl ShardZero {
     ) -> Result<Self, NvStxError> {
         // SEAM-21 INV-ADM-03: (C1) the deltas this decision depends on are read locked after shard 0, so a fold that
         // moved them into shard 0 meanwhile is counted once
-        let deltas = usage_deltas::locked_sum(txn, &bucket, DIMENSION, None)
-            .await?
-            .sum;
-        Ok(Self { read, deltas })
+        let d = usage_deltas::locked_sum(txn, &bucket, DIMENSION, None).await?;
+        // SEAM-21 INV-ADM-03: (pilot review HIGH) a backlog longer than one locked read is a partial sum: the ceiling
+        // is never checked on it (it would admit past the cap by the unread rows). The limited path refuses, retryable
+        // (`503 SlowDown`), until the background fold has drained the bucket's deltas into shard 0
+        if !d.complete {
+            tracing::warn!(
+                bucket = ?bucket,
+                deltas_read = d.sum,
+                "quota: a limited bucket's unfolded usage deltas exceed one read; refused until the fold drains them"
+            );
+            return Err(refuse(adm::ADM_RATE_LIMITED));
+        }
+        Ok(Self {
+            read,
+            deltas: d.sum,
+        })
     }
 
     /// The limited path's counters: shard 0 plus the deltas (the sum never read below 0; (S4.19 PR-A) shard 0 alone
