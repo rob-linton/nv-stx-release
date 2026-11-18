@@ -376,8 +376,18 @@ const BACKUP_READ_MINT_FEATURE: &str = "dev-gate";
 /// The kernel functions only the backup read handler calls: the mint and its decision acceptance.
 const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_read_decision"];
 /// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
-const BACKUP_READ_CALLERS: &[(&str, &str)] =
-    &[("nv-stx-storage", "src/scc_metadata/repository_get.rs")];
+const BACKUP_READ_CALLERS: &[(&str, &str)] = &[
+    ("nv-stx-storage", "src/scc_metadata/repository_get.rs"),
+    // S3.9 slice 5 (nv-stx's kernel ruling (A) and nv-stx7's A1, 18 November 2026): the job request handler, which
+    // may name only [`JOB_ACCEPT_FNS`] (never the backup read mint)
+    ("nv-stx-storage", "src/scc_metadata/job_request.rs"),
+];
+/// S3.9 slice 5 (ruling (A)): of [`BACKUP_READ_FNS`], the one the job request handler may name: the decision
+/// acceptance, never `mint_backup_read_context`.
+const JOB_ACCEPT_FNS: [&str; 1] = ["accept_owner_read_decision"];
+/// `(package, file)` of the job request handler, held to [`JOB_ACCEPT_FNS`].
+const JOB_ACCEPT_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/scc_metadata/job_request.rs")];
 /// S4.20 slice 1 (XO, 16 November 2026, #2725's review M1): the package that defines the LbAdapter meter scope's
 /// constructor. Feature unification compiles it, behind `mint-lb-meter`, into every graph that holds CP-019 (storage
 /// included), so the `[mint]` grant alone does not keep it in CP-019: this call-site scan does.
@@ -4696,12 +4706,21 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
 /// defines them, a test target and a `#[cfg(test)]` item are not product callers.
 fn backup_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
     let mut v = Vec::new();
-    if pkg == KERNEL || test || is_dev_target(rel) || BACKUP_READ_CALLERS.contains(&(pkg, rel)) {
+    // S3.9 slice 5 (ruling (A)): the job request handler is a caller of the acceptance only
+    let job = JOB_ACCEPT_CALLERS.contains(&(pkg, rel));
+    if pkg == KERNEL
+        || test
+        || is_dev_target(rel)
+        || (BACKUP_READ_CALLERS.contains(&(pkg, rel)) && !job)
+    {
         return v;
     }
     let code = scan_code(text);
     let spans = cfg_test_spans(&code);
     for f in BACKUP_READ_FNS {
+        if job && JOB_ACCEPT_FNS.contains(&f) {
+            continue;
+        }
         if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
             for m in re.find_iter(&code) {
                 if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
@@ -8242,6 +8261,26 @@ mod tests {
         );
         assert_eq!(
             backup_read_call_violations("nv-stx-lb", "src/pipeline/authz.rs", accept, false).len(),
+            1
+        );
+    }
+
+    /// S3.9 slice 5 (nv-stx's kernel ruling (A), nv-stx7's A1): storage's job request handler may name the decision
+    /// acceptance and nothing else of the pair. ALLOW: `accept_owner_read_decision` there. DENY: the backup read mint
+    /// there, and the acceptance in any other job file.
+    #[test]
+    fn s39_5_the_job_request_handler_names_only_the_acceptance() {
+        let call = "fn f() { let _ = nv_stx_kernel::authority::mint_backup_read_context(a, b, c, d, e, f, g); }";
+        let accept =
+            "fn f() { let _ = authority::accept_owner_read_decision(a, b, c, d, e, f, g); }";
+        let job = "src/scc_metadata/job_request.rs";
+        assert!(backup_read_call_violations("nv-stx-storage", job, accept, false).is_empty());
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", job, call, false).len(),
+            1
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", "src/exec/jobs.rs", accept, false).len(),
             1
         );
     }

@@ -72,6 +72,12 @@
 //! put, marker, other family or domain; the unchecked operations are refused; its commit is self-marked (the document
 //! records the CommitId).
 //!
+//! (S3.9 slice 5; nv-stx5's SEAM-03 option (a) and nv-stx7's SEAM-14 condition 2 of 18 November 2026)
+//! [`ScopePurpose::JobRequestAdmin`] (purpose 43) reaches only its own namespace: its actor's Idempotency `0x0B` rows
+//! (point get, insert-if-absent) and outbox partition 0 (events inserted, the head moved by compare-and-set). Its events
+//! are `audit.required` or `job.requested` only. Under every other purpose, restricted or not, an OutboxEvent `0x70`
+//! write of class `job.requested` is refused: the job request's scope is the class's only producer.
+//!
 //! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
 //! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
 //! `0x29` (system scope, credential kind 1, one SHA-256 digest), Session `0x28` (system scope, one session ID) and
@@ -188,11 +194,14 @@ use crate::authority::StripeScope;
 use crate::authority::TenantRecordKey;
 use crate::authority::Versioned;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
+use crate::outbox::EventClass;
 use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
 };
 use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
 use crate::records::outbox::OutboxConsumer;
+use crate::records::outbox::OutboxEvent;
+use crate::records::outbox::event_type;
 use crate::records::role_binding::{
     FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
@@ -244,6 +253,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::FeedDelivery
             | ScopePurpose::IngressGroups
+            | ScopePurpose::JobRequestAdmin
             | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::MeteringReconcile
@@ -256,12 +266,15 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
     )
 }
 
-/// The grant-scoped single-namespace mutators that write insert-if-absent: `NamespaceProfileAdmin` and (S4.18 B4)
-/// `BackupPolicyAdmin`. `RoleBindingAdmin` has its own put rule (revoke by compare-and-set), so it is not one.
+/// The grant-scoped single-namespace mutators that write insert-if-absent: `NamespaceProfileAdmin`, (S4.18 B4)
+/// `BackupPolicyAdmin` and (S3.9 slice 5) `JobRequestAdmin`. `RoleBindingAdmin` has its own put rule (revoke by
+/// compare-and-set), so it is not one.
 fn admin_mutator(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::BackupPolicyAdmin
+        ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::JobRequestAdmin
     )
 }
 
@@ -450,6 +463,15 @@ pub fn family_admitted(
             (family, op),
             (FAMILY_BACKUP_RECORD | FAMILY_DESTINATION, Get | Put)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
+        // SEAM-03 INV-MD-02: (S3.9 slice 5, nv-stx5's option (a) of 18 November 2026) a job request writes exactly its
+        // own actor's idempotency record and outbox partition 0 (its T1 audit row and its one job.requested event);
+        // `ScopeGate` narrows each to the actor and partition 0, the events to insert-if-absent and their classes
+        ScopePurpose::JobRequestAdmin => matches!(
+            (family, op),
+            (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
@@ -677,8 +699,11 @@ impl ScopeGate {
                 p.extend_from_slice(actor.as_bytes());
                 Some(p)
             }
-            // (WP-D3-19 task 2) a namespace target's actor only; a tenant target has no namespace header
-            (ScopePurpose::LimitsAdmin, Some(actor)) if n.is_some() && !header.is_empty() => {
+            // (WP-D3-19 task 2) a namespace target's actor only; a tenant target has no namespace header; (S3.9
+            // slice 5) a job request's actor only
+            (ScopePurpose::LimitsAdmin | ScopePurpose::JobRequestAdmin, Some(actor))
+                if n.is_some() && !header.is_empty() =>
+            {
                 let mut p = header.clone();
                 p.push(FAMILY_IDEMPOTENCY);
                 p.extend_from_slice(actor.as_bytes());
@@ -844,14 +869,19 @@ impl ScopeGate {
     /// Under `LbAdapter` (S4.20 slice 1): `key` (of `family`, already checked to be this scope's) is one the meter
     /// append may name: a `0x0B` row of its own producer, outbox partition 0's head or an event in it. NsPolicy stripe 0
     /// is pinned exactly by [`Self::own_key`].
+    /// (S3.9 slice 5) Under `JobRequestAdmin` the same rule, less the stripes: its own actor's `0x0B` rows and outbox
+    /// partition 0.
     fn meter_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
-        if self.purpose != ScopePurpose::LbAdapter {
+        let job = self.purpose == ScopePurpose::JobRequestAdmin;
+        if self.purpose != ScopePurpose::LbAdapter && !job {
             return Ok(());
         }
         let tail = key
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
         let ok = match family {
+            // SEAM-03 INV-MD-02: (S3.9 slice 5) a job request never reaches a stripe
+            FAMILY_POLICY_STRIPE if job => false,
             // SEAM-03 INV-MD-61: only the scope's own producer's idempotency records, never another producer's
             FAMILY_IDEMPOTENCY => self
                 .profile_idem
@@ -1113,6 +1143,23 @@ impl ScopeGate {
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (S3.9 slice 5, nv-stx7's SEAM-14 condition 2 of 18 November 2026) OutboxEvent has no
+        // producer field, so the producer is the purpose: only a job request's own scope (purpose 43) appends a
+        // `job.requested` event, under every purpose, restricted or not; and it appends nothing but that event and its
+        // T1 `audit.required` row
+        if R::FAMILY == FAMILY_OUTBOX_EVENT {
+            let class = outbox_type_of(v);
+            let is = |c: EventClass| class.as_deref() == Some(event_type(c).as_str());
+            let requested = is(EventClass::JobRequested);
+            let ok = if self.purpose == ScopePurpose::JobRequestAdmin {
+                requested || is(EventClass::AuditRequired)
+            } else {
+                !requested
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-61: (S4.20 slice 1) the meter append inserts its events and its idempotency record, never
         // overwrites; the partition head moves only by compare-and-set at the revision read (INV-MD-31)
         if self.purpose == ScopePurpose::LbAdapter {
@@ -1322,6 +1369,8 @@ impl ScopeGate {
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin
+            // (S3.9 slice 5) a job request's commit is self-marked (its request's CommitId)
+            | ScopePurpose::JobRequestAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
@@ -1467,6 +1516,19 @@ fn exact_account_key(family: u8, key: &[u8]) -> bool {
 }
 
 /// The cursor body of a `0x72` record, through its own codec (`None` for any other record or a body that fails it).
+/// (S3.9 slice 5) The class string of an OutboxEvent `0x70` body, through its own codec (`None` for any other record
+/// or a body that fails it).
+fn outbox_type_of<R: Record>(v: &R) -> Option<String> {
+    if R::FAMILY != FAMILY_OUTBOX_EVENT {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <OutboxEvent as Record>::decode_body(&body, <OutboxEvent as Record>::SCHEMA_VERSION)
+        .ok()
+        .map(|e| e.r#type)
+}
+
 fn cursor_of<R: Record>(v: &R) -> Option<OutboxConsumer> {
     if R::FAMILY != FAMILY_OUTBOX_CONSUMER {
         return None;

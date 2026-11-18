@@ -3211,3 +3211,29 @@ fn s413_a_cp015_build_takes_the_shim_release_selector() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// (S3.9 slice 5) `[jobs] requested_events`: absent (no table, or a table without the key) is off; `true` turns it
+/// on; a non-boolean and an unknown key are refused.
+#[cfg(feature = "dev-gate")]
+#[test]
+fn s39_5_requested_events_is_off_unless_set() {
+    assert!(
+        !parse_t(&file(values("jobs-absent"), ROLE))
+            .expect("valid")
+            .requested_events
+    );
+    let mut v = values("jobs-empty");
+    v["jobs"] = json!({});
+    assert!(!parse_t(&file(v, ROLE)).expect("valid").requested_events);
+    let mut v = values("jobs-on");
+    v["jobs"] = json!({"requested_events": true});
+    assert!(parse_t(&file(v, ROLE)).expect("valid").requested_events);
+    for bad in [
+        json!({"requested_events": "yes"}),
+        json!({"requested": true}),
+    ] {
+        let mut v = values("jobs-bad");
+        v["jobs"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad}");
+    }
+}

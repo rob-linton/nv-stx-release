@@ -106,6 +106,16 @@ const ROLE_BINDING_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x71, Put),
 ];
 
+/// JobRequestAdmin (S3.9 slice 5, nv-stx5's SEAM-03 option (a) of 18 November 2026, purpose 43): Idempotency 0x0B get
+/// and put, OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put; nothing administrative, no delete.
+const JOB_REQUEST_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+];
+
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
     DomainClass::Administrative,
@@ -201,6 +211,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                 // listed by purpose name, one per entry
                 for (purpose, allows) in [
                     (ScopePurpose::FeedDelivery, FEED_DELIVERY_ALLOWS),
+                    (ScopePurpose::JobRequestAdmin, JOB_REQUEST_ALLOWS),
                     (ScopePurpose::LbAdapter, LB_METER_ALLOWS),
                     (ScopePurpose::MeteringReconcile, METERING_RECONCILE_ALLOWS),
                     (
@@ -238,6 +249,7 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
         allowed,
         2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
             + FEED_DELIVERY_ALLOWS.len()
+            + JOB_REQUEST_ALLOWS.len()
             + LB_METER_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
@@ -1280,6 +1292,7 @@ every_purpose! {
     GcPlanning,
     IdentityAdmin,
     IngressGroups,
+    JobRequestAdmin,
     LbAdapter,
     LimitsAdmin,
     Management,
@@ -1764,6 +1777,10 @@ mod lb_meter;
 // (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
+
+// (S3.9 slice 5) the JobRequestAdmin scope (purpose 43) and the job.requested producer rule
+#[path = "tests_job_request.rs"]
+mod job_request;
 
 // (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
 #[path = "tests_role_binding.rs"]

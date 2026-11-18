@@ -1,0 +1,204 @@
+//! S3.9 slice 5 (nv-stx5's SEAM-03 option (a) and nv-stx7's SEAM-14 condition 2 of 18 November 2026): the
+//! `JobRequestAdmin` scope (purpose 43) and the `job.requested` producer rule. One deny and one allow per rule: its
+//! actor's 0x0B rows only, inserted; outbox partition 0 only, events inserted and the head moved by compare-and-set;
+//! nothing administrative; its events are `audit.required` or `job.requested`; and every other purpose, restricted or
+//! not, is refused a `job.requested` event while its other classes are unchanged.
+
+use super::*;
+use crate::authority::IdempotencyRecordKey;
+use crate::records::cluster_session::PrincipalRecord;
+use crate::records::idempotency::IdempotencyRecord;
+use crate::records::outbox::event_type;
+use nv_stx_types::id::{CommitId, PrincipalId};
+
+fn actor() -> PrincipalId {
+    PrincipalId::from_bytes([0x5A; 16]).unwrap()
+}
+fn job_scope(n: u8) -> MetadataScope {
+    MetadataScope::for_test_job_request_admin(
+        tenant(),
+        ns(n),
+        CommitId::from_bytes([0x77; 16]).unwrap(),
+        deadline(),
+        actor(),
+    )
+}
+fn idem(a: u8, s: &MetadataScope) -> Vec<u8> {
+    IdempotencyRecordKey {
+        actor_id: [a; 16],
+        idem_key: "a1b2c3d401020304".into(),
+    }
+    .encode(s)
+    .unwrap()
+}
+fn event_key(s: &MetadataScope, p: u16) -> Vec<u8> {
+    OutboxEventKey {
+        partition: p,
+        commit_order: 1,
+        event: OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+    }
+    .encode(s)
+    .unwrap()
+}
+/// A well-formed event of `class` (the gate reads the class through the record's own codec).
+fn event_of(class: EventClass) -> OutboxEvent {
+    OutboxEvent {
+        id: vec![0xE1; 16],
+        r#type: event_type(class),
+        time_ns: 1,
+        partition: 0,
+        commit_order: 1,
+        commit_id: vec![0x77; 16],
+        policy_generation: 1,
+        ..OutboxEvent::default()
+    }
+}
+
+#[test]
+fn s39_5_job_request_admin_inserts_only_its_own_idempotency_record_and_partition_0() {
+    let s = job_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let rec = IdempotencyRecord::default();
+    let head = |p: u16| OutboxPartitionHeadKey { partition: p }.encode(&s).unwrap();
+    let h = OutboxPartitionHead::default();
+    // ALLOW: its own actor's 0x0B, read and inserted; partition 0's head read and moved by compare-and-set; one
+    // job.requested and one audit.required event inserted there
+    g.get::<IdempotencyRecord>(&idem(0x5A, &s)).unwrap();
+    g.put::<IdempotencyRecord>(&idem(0x5A, &s), &rec, Some(None))
+        .unwrap();
+    g.get::<OutboxPartitionHead>(&head(0)).unwrap();
+    g.put::<OutboxPartitionHead>(&head(0), &h, Some(Some(4)))
+        .unwrap();
+    for class in [EventClass::JobRequested, EventClass::AuditRequired] {
+        g.put::<OutboxEvent>(&event_key(&s, 0), &event_of(class), Some(None))
+            .unwrap();
+    }
+    // DENY: another actor's 0x0B; an overwrite; a delete; another namespace's row
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5B, &s)),
+        "another actor's 0x0B",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5A, &s), &rec, Some(Some(3))),
+        "0x0B overwrite",
+    );
+    scope_violation(
+        g.delete::<IdempotencyRecord>(&idem(0x5A, &s)),
+        "0x0B delete",
+    );
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5A, &job_scope(3))),
+        "another namespace's 0x0B",
+    );
+    // DENY: a plain head put; another partition; an event overwrite or read; a cursor
+    scope_violation(
+        g.put::<OutboxPartitionHead>(&head(0), &h, None),
+        "plain head put",
+    );
+    scope_violation(
+        g.put::<OutboxEvent>(
+            &event_key(&s, 5),
+            &event_of(EventClass::JobRequested),
+            Some(None),
+        ),
+        "partition 5 event",
+    );
+    scope_violation(
+        g.put::<OutboxEvent>(
+            &event_key(&s, 0),
+            &event_of(EventClass::JobRequested),
+            Some(Some(1)),
+        ),
+        "event overwrite",
+    );
+    scope_violation(g.get::<OutboxEvent>(&event_key(&s, 0)), "event read");
+    // DENY: nothing administrative (no owner check: the caller's read decision is the authority), no marker
+    if let Ok(k) = (crate::authority::TenantRecordKey { tenant: tenant() }).encode(&s) {
+        scope_violation(
+            g.get::<crate::records::tenant_record::TenantRecord>(&k),
+            "TenantRecord 0x01",
+        );
+    }
+    let p = crate::authority::PrincipalKey {
+        home: Some(tenant()),
+        principal: actor(),
+    };
+    if let Ok(k) = p.encode(&s) {
+        scope_violation(g.get::<PrincipalRecord>(&k), "Principal 0x04");
+    }
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+}
+
+#[test]
+fn s39_5_job_request_admin_appends_only_its_audit_row_and_job_requested() {
+    let s = job_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    // DENY: every other registered class, and an event whose type is not a class at all
+    for class in EventClass::ALL.iter() {
+        if matches!(class, EventClass::JobRequested | EventClass::AuditRequired) {
+            continue;
+        }
+        scope_violation(
+            g.put::<OutboxEvent>(&event_key(&s, 0), &event_of(*class), Some(None)),
+            class.as_str(),
+        );
+    }
+    scope_violation(
+        g.put::<OutboxEvent>(&event_key(&s, 0), &OutboxEvent::default(), Some(None)),
+        "an event with no class",
+    );
+    // ALLOW: the two it writes
+    g.put::<OutboxEvent>(
+        &event_key(&s, 0),
+        &event_of(EventClass::JobRequested),
+        Some(None),
+    )
+    .unwrap();
+}
+
+/// nv-stx7's condition 2: OutboxEvent has no producer field, so no purpose but 43 may append a `job.requested` event,
+/// restricted (the namespace-admin and LB meter scopes) or not (ObjectIo, Management, Restore, Export and every other
+/// pre-existing purpose). PRESERVE: the same purposes still append their own classes.
+#[test]
+fn s39_5_no_purpose_but_job_request_admin_appends_job_requested() {
+    let mut refused = 0usize;
+    for p in EVERY_PURPOSE {
+        if p == ScopePurpose::JobRequestAdmin {
+            continue;
+        }
+        let s = scope(p, 2);
+        let Ok(mut g) = ScopeGate::new(&s) else {
+            continue;
+        };
+        let Ok(key) = OutboxEventKey {
+            partition: 0,
+            commit_order: 1,
+            event: OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+        }
+        .encode(&s) else {
+            continue;
+        };
+        scope_violation(
+            g.put::<OutboxEvent>(&key, &event_of(EventClass::JobRequested), Some(None)),
+            &format!("{p:?} job.requested"),
+        );
+        refused += 1;
+        // PRESERVE: a purpose that could append an audit row before still can
+        if !restricts(p) {
+            g.put::<OutboxEvent>(&key, &event_of(EventClass::AuditRequired), Some(None))
+                .unwrap_or_else(|e| panic!("{p:?} audit.required: {e:?}"));
+            g.put::<OutboxEvent>(&key, &event_of(EventClass::ObjectCommitted), Some(None))
+                .unwrap_or_else(|e| panic!("{p:?} object.committed: {e:?}"));
+        }
+    }
+    // ObjectIo, the PUT's purpose, is among them: the one that writes object.committed
+    assert!(refused > 10, "{refused}");
+    let s = scope(ScopePurpose::ObjectIo, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let key = event_key(&s, 3);
+    scope_violation(
+        g.put::<OutboxEvent>(&key, &event_of(EventClass::JobRequested), None),
+        "ObjectIo plain put of job.requested",
+    );
+}
