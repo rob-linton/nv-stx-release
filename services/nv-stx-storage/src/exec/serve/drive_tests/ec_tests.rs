@@ -1603,6 +1603,7 @@ async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
@@ -2043,6 +2044,7 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2168,6 +2170,7 @@ async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> Mo
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2287,6 +2290,7 @@ async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears()
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -3959,6 +3963,7 @@ async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() 
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
@@ -5343,6 +5348,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
             release: None,
             versioning: None,
             retention_time: None,
+            metered: false,
         },
     )
     .await
@@ -5623,6 +5629,7 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })

@@ -100,6 +100,10 @@ pub struct DeleteRequest<'a> {
     /// `s3:BypassGovernanceRetention` and the request carried the bypass header), so a GOVERNANCE retention does not
     /// protect the named version. Never a legal hold or COMPLIANCE. `false` for every other DELETE.
     pub bypass_governance: bool,
+    /// (S4.19 PR-A) The node's metering switch is on (`[billing] metering_enabled`, `Metering::Enabled`): an unlimited
+    /// bucket's removed bytes leave its metered counter ([`super::quota::free_metered_in`]). `false` (the default
+    /// configuration) frees exactly as before ([`super::quota::free_in`]): no other usage read or write.
+    pub metered: bool,
 }
 
 /// The delete marker a DELETE wrote.
@@ -234,6 +238,22 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
 }
 
+/// The removed version's `len` bytes leave the bucket's usage in the DELETE's transaction: with metering off exactly
+/// as before ([`super::quota::free_in`], a limited bucket's shard 0); with it on, an unlimited bucket's metered counter
+/// too ([`super::quota::free_metered_in`]).
+async fn free<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    len: u64,
+) -> Result<(), NvStxError> {
+    // SEAM-21 INV-ADM-03: (S4.19 PR-A, XO ruling Q1) the metering-off DELETE gains no usage read or write
+    if req.metered {
+        super::quota::free_metered_in(txn, req.bucket, req.commit_id, len).await
+    } else {
+        super::quota::free_in(txn, req.bucket, len).await
+    }
+}
+
 /// One attempt's reads, checks and buffered deletes. Lock order: the head, then the version key, as a publication.
 async fn attempt<T: GuardedTxn + Send>(
     txn: &mut T,
@@ -309,7 +329,7 @@ async fn attempt<T: GuardedTxn + Send>(
     // SEAM-21 INV-ADM-03: (owner ruling R7) the removed version's bytes leave a limited bucket's usage in this
     // transaction (a bucket with no shard was never counted and writes nothing)
     *stage = "quota_free";
-    super::quota::free_in(txn, req.bucket, version.record.logical_length).await?;
+    free(txn, req, version.record.logical_length).await?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // R8: a head without current carries no kind, summary or manifest; its revision is the stored one + 1
@@ -484,7 +504,7 @@ async fn delete_named<T: GuardedTxn + Send>(
     // bucket's usage in this transaction; a versioned bucket counts every version (`quota::net_delta`), so without this
     // a permanent version delete would leave its bytes counted for good (a marker's length is 0)
     *stage = "quota_free";
-    super::quota::free_in(txn, req.bucket, version.record.logical_length).await?;
+    free(txn, req, version.record.logical_length).await?;
     let null_version = if named_null {
         Vec::new()
     } else {

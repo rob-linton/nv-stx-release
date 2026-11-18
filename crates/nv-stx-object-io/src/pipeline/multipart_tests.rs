@@ -648,6 +648,39 @@ fn complete_event(
     commit: u8,
     committed_event_id: Option<nv_stx_types::id::OutboxEventId>,
 ) -> Result<CompleteOutcome, NvStxError> {
+    complete_full(md, ctx, k, listed, commit, committed_event_id, false)
+}
+
+/// [`complete`] with the node's metering switch on (S4.19 PR-A): an unlimited bucket's Complete is counted.
+pub(crate) fn complete_metered(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    parts: &[(u32, &[u8])],
+    commit: u8,
+) -> Result<CompleteOutcome, NvStxError> {
+    let listed: Vec<ListedPart<'_>> = parts
+        .iter()
+        .map(|(n, e)| ListedPart {
+            part_number: *n,
+            etag: e,
+            checksum_alg: 0,
+            checksum: &[],
+        })
+        .collect();
+    complete_full(md, ctx, k, &listed, commit, None, true)
+}
+
+/// [`complete_event`] with the metering switch as given.
+fn complete_full(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    listed: &[ListedPart<'_>],
+    commit: u8,
+    committed_event_id: Option<nv_stx_types::id::OutboxEventId>,
+    metered: bool,
+) -> Result<CompleteOutcome, NvStxError> {
     let k = key(k);
     block_on(complete_upload(
         md,
@@ -673,6 +706,7 @@ fn complete_event(
             release: None,
             versioning: None,
             retention_time: None,
+            metered,
         },
     ))
 }
@@ -1090,6 +1124,7 @@ fn complete_bound_with(
             release: None,
             versioning: p,
             retention_time: None,
+            metered: false,
         },
     ))
 }
@@ -2090,6 +2125,7 @@ fn gated_req<'a>(
         gated,
         gate: None,
         release: None,
+        metered: false,
     }
 }
 
@@ -2447,6 +2483,7 @@ fn complete_req<'a>(
         gate: None,
         release: None,
         retention_time: None,
+        metered: false,
     }
 }
 

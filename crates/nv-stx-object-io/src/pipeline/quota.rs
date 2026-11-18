@@ -30,6 +30,18 @@
 //!   the holder's G10 (also a locked read) serialize, so either the PUT commits first and the record is gone, or the
 //!   sweep lands first and the PUT is refused `ADM_RESERVATION_FENCED`, nothing published. No byte is counted twice
 //!   or freed while in use.
+//!
+//! S4.19 PR-A (XO rulings of 18 November 2026; SEAM-21 owner nv-stx8's conditions of 18 November 2026): while
+//! storage's `[billing] metering_enabled` is on, an UNLIMITED bucket is counted too, at W6 only, in the same
+//! transaction as today's bucket write: a PUT publication and a multipart Complete ([`count_in`],
+//! [`charge_metered_in`]) and a DELETE ([`free_metered_in`]). It counts on shard
+//! `u16::from_be_bytes(commit_id[0..2]) % 8` ([`METERED_SHARDS`]), so concurrent writes of one bucket do not meet on one
+//! key; one shard may go negative (a delete on another shard than its PUT), the bucket's sum never does
+//! ([`free_metered_in`]). A bucket whose `logical_total_bytes` is explicitly `Disabled` stays uncounted. With the
+//! switch off, none of this runs: the PUT, DELETE and Complete paths read and write exactly what they did before.
+//! A LIMITED bucket counts exactly as before (R1-R7, shard 0 only); shards 1..7 never hold usage while it is limited,
+//! because the transaction that makes it limited folds them into shard 0 and seals them (CP-019 `bucket_limits`), and a
+//! metered write that meets a sealed shard (or a limited bucket) counts on shard 0 instead.
 
 use nv_stx_admission::escrow::{self, EscrowRefusal, ShardCounts};
 use nv_stx_admission::{DimensionCode, LimitValue};
@@ -46,8 +58,9 @@ use nv_stx_metadata::records::publication::{
     EntryKind, MarkerOutcome, ObjectHead, PublicationMarker,
 };
 use nv_stx_metadata::records::quota::{
-    QuotaReservation, RESERVATION_KIND_PUT_OBJECT, RESERVATION_STATE_RESERVED, ReservationEntry,
-    SCOPE_KIND_BUCKET, UsageCounterShard,
+    COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN, MAX_SHARDS, METERED_SHARDS, QuotaReservation,
+    RESERVATION_KIND_PUT_OBJECT, RESERVATION_STATE_RESERVED, ReservationEntry, SCOPE_KIND_BUCKET,
+    UsageCounterShard,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitId, ReservationId};
@@ -135,7 +148,11 @@ fn counts(v: Option<&Versioned<UsageCounterShard>>) -> ShardCounts {
     })
 }
 
-fn shard_body(bucket: BucketId, c: ShardCounts) -> Result<UsageCounterShard, NvStxError> {
+fn shard_body(
+    bucket: BucketId,
+    c: ShardCounts,
+    coverage: u32,
+) -> Result<UsageCounterShard, NvStxError> {
     Ok(UsageCounterShard {
         scope_kind: SCOPE_KIND_BUCKET,
         scope_id: bucket.as_bytes().to_vec(),
@@ -147,21 +164,258 @@ fn shard_body(bucket: BucketId, c: ShardCounts) -> Result<UsageCounterShard, NvS
         fence: 0,
         constraint_generation: 0,
         updated_tso_ms: 0,
+        coverage,
+        sealed: false,
     })
 }
 
 /// Writes `c` over the shard read as `read` (its revision, or expected absent), so a concurrent change conflicts.
+/// (S4.19 PR-A) Shard 0's `coverage` is kept as read (0 for a bucket created while metering was off).
 fn write_shard<T: GuardedTxn>(
     txn: &mut T,
     bucket: BucketId,
     read: Option<&Versioned<UsageCounterShard>>,
     c: ShardCounts,
 ) -> Result<(), NvStxError> {
+    let coverage = read.map_or(COVERAGE_UNKNOWN, |s| s.record.coverage);
     txn.put_if_revision(
         &shard_key(bucket),
-        &shard_body(bucket, c)?,
+        &shard_body(bucket, c, coverage)?,
         read.map(|s| s.revision),
     )
+}
+
+/// (S4.19 PR-A) A bucket's `logical_total_bytes` term as its limits document holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    /// A finite ceiling: counted by the limited path (R1-R7), shard 0 only.
+    Max(u64),
+    /// Explicitly `Disabled`: never counted by the metered path (SEAM-21 owner nv-stx8's condition (a)).
+    Disabled,
+    /// No document, no entry, or `UnlimitedWithinParent`: counted while metering is on.
+    Unlimited,
+}
+
+/// The `logical_total_bytes` term of `bucket`'s limits document, read in `txn` (one point read).
+async fn limit_in<T: GuardedTxn>(txn: &mut T, bucket: BucketId) -> Result<Limit, NvStxError> {
+    let Some(doc) = txn
+        .get::<BucketLimitsDocument>(&BucketLimitsKey { bucket })
+        .await?
+    else {
+        return Ok(Limit::Unlimited);
+    };
+    let Some(e) = doc
+        .record
+        .entries
+        .iter()
+        .find(|e| e.dimension == u32::from(DIMENSION))
+    else {
+        return Ok(Limit::Unlimited);
+    };
+    match LimitValue::decode(&e.ceiling) {
+        Ok(LimitValue::Max(n)) => Ok(Limit::Max(n)),
+        Ok(LimitValue::Disabled) => Ok(Limit::Disabled),
+        Ok(_) => Ok(Limit::Unlimited),
+        // SEAM-21 INV-ADM-16: a ceiling that does not decode is refused, never read as unlimited
+        Err(_) => Err(refuse(md::MD_VALUE_MALFORMED)),
+    }
+}
+
+/// (S4.19 PR-A) The shard a metered write of commit `commit` counts on: SEAM-21 §3.7.2's shard choice,
+/// `u16::from_be_bytes(id[0..2]) % S` with `S` = [`METERED_SHARDS`].
+#[must_use]
+pub fn metered_shard(commit: CommitId) -> u16 {
+    let b = commit.as_bytes();
+    u16::from_be_bytes([b[0], b[1]]) % METERED_SHARDS
+}
+
+/// (S4.19 PR-A) The shard key a metered write of `commit` in `bucket` counts on ([`metered_shard`]): a publication
+/// with metering on and no W1 decision locks it ahead, just before its outbox head.
+#[must_use]
+pub fn metered_key(bucket: BucketId, commit: CommitId) -> UsageCounterShardKey {
+    UsageCounterShardKey {
+        bucket,
+        dimension: DIMENSION,
+        shard: metered_shard(commit),
+    }
+}
+
+fn metered_body(
+    bucket: BucketId,
+    shard: u16,
+    committed: i64,
+    read: Option<&Versioned<UsageCounterShard>>,
+) -> UsageCounterShard {
+    let mut s = read.map_or_else(
+        || UsageCounterShard {
+            scope_kind: SCOPE_KIND_BUCKET,
+            scope_id: bucket.as_bytes().to_vec(),
+            dimension: u32::from(DIMENSION),
+            shard: u32::from(shard),
+            ..UsageCounterShard::default()
+        },
+        |v| v.record.clone(),
+    );
+    s.committed = committed;
+    s
+}
+
+/// The limited path's conversion of `d` on shard 0 with no ceiling check (a limited bucket's write that W1 did not
+/// reserve: a limit set since this PUT's W1, or a sealed shard met), as R6's in-process admission converts.
+async fn count_on_shard_zero<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    d: i128,
+) -> Result<(), NvStxError> {
+    let shard = txn
+        .get_for_update::<UsageCounterShard>(&shard_key(bucket))
+        .await?;
+    let next = escrow::commit_local(counts(shard.as_ref()), d);
+    write_shard(txn, bucket, shard.as_ref(), next)
+}
+
+/// (S4.19 PR-A) Counts the net change `d` of a metered write on an unlimited bucket, on its commit's shard; a sealed
+/// shard (the bucket became limited after this transaction's snapshot) sends it to shard 0.
+async fn count_unlimited<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    commit: CommitId,
+    d: i128,
+) -> Result<(), NvStxError> {
+    if d == 0 {
+        return Ok(());
+    }
+    let key = metered_key(bucket, commit);
+    // SEAM-21 INV-ADM-03: the shard this count depends on is read locked and written at that revision
+    let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;
+    if shard.as_ref().is_some_and(|s| s.record.sealed) {
+        // SEAM-21 INV-ADM-03: a sealed shard holds nothing while the bucket is limited: shard 0 counts it
+        return count_on_shard_zero(txn, bucket, d).await;
+    }
+    let held = shard.as_ref().map_or(0, |s| i128::from(s.record.committed));
+    let next = i64::try_from(held.saturating_add(d)).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    txn.put_if_revision(
+        &key,
+        &metered_body(bucket, key.shard, next, shard.as_ref()),
+        shard.as_ref().map(|s| s.revision),
+    )
+}
+
+/// (S4.19 PR-A) E8 of a publication with metering on and no W1 decision (an unlimited bucket at W1): the net change
+/// `d` counted on `bucket`'s metered shard of `commit`, inside the publication transaction. A limit set since W1 counts
+/// on shard 0 (R2's PUT is not lost); an explicitly `Disabled` bucket writes nothing. Called only with metering on.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a stored ceiling that does not decode; `ERR_INTERNAL` for a shard that would overflow;
+/// the store's failure class.
+pub async fn count_in<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    commit: CommitId,
+    d: i128,
+) -> Result<(), NvStxError> {
+    match limit_in(txn, bucket).await? {
+        Limit::Disabled => Ok(()),
+        Limit::Max(_) => count_on_shard_zero(txn, bucket, d).await,
+        Limit::Unlimited => count_unlimited(txn, bucket, commit, d).await,
+    }
+}
+
+/// (S4.19 PR-A) A DELETE with metering on: a limited (or `Disabled`) bucket frees as [`free_in`] does; an unlimited
+/// one frees `len` on the DELETE's own metered shard. When that shard would go below zero, every shard of the bucket
+/// is read locked and the bucket's sum must stay at or above zero: a free larger than the sum (bytes never counted:
+/// a bucket created while metering was off, or a metering-off interval) frees only the sum and drops shard 0's
+/// coverage, so the bucket reads uncounted, never negative and never silently exact.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a stored ceiling that does not decode or a bucket with more shards than
+/// [`MAX_SHARDS`]; the store's failure class.
+pub async fn free_metered_in<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    commit: CommitId,
+    len: u64,
+) -> Result<(), NvStxError> {
+    if limit_in(txn, bucket).await? != Limit::Unlimited {
+        return free_in(txn, bucket, len).await;
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    let key = metered_key(bucket, commit);
+    let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;
+    if shard.as_ref().is_some_and(|s| s.record.sealed) {
+        return free_in(txn, bucket, len).await;
+    }
+    let held = shard.as_ref().map_or(0, |s| i128::from(s.record.committed));
+    let wanted = held - i128::from(len);
+    if wanted >= 0 {
+        let next = i64::try_from(wanted).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        return txn.put_if_revision(
+            &key,
+            &metered_body(bucket, key.shard, next, shard.as_ref()),
+            shard.as_ref().map(|s| s.revision),
+        );
+    }
+    // SEAM-21 INV-ADM-03: (nv-stx8 condition (d)) this shard goes negative: the bucket's sum must not, so every other
+    // shard is read locked (a concurrent free on another shard conflicts instead of racing this check)
+    let rows = txn
+        .scan(
+            &ScopedRange::<UsageCounterShard>::bucket_shards(&bucket),
+            MAX_SHARDS + 1,
+        )
+        .await?;
+    if rows.len() > usize::try_from(MAX_SHARDS).unwrap_or(usize::MAX) {
+        return Err(refuse(md::MD_VALUE_MALFORMED));
+    }
+    let mut others: i128 = 0;
+    let mut zero: Option<Versioned<UsageCounterShard>> = None;
+    for (k, _) in rows
+        .iter()
+        .filter(|(k, _)| k.dimension == DIMENSION && k.shard != key.shard)
+    {
+        let Some(v) = txn.get_for_update::<UsageCounterShard>(k).await? else {
+            continue;
+        };
+        others = others.saturating_add(i128::from(v.record.committed));
+        if k.shard == SHARD {
+            zero = Some(v);
+        }
+    }
+    let total = others.saturating_add(held);
+    if total < 0 {
+        // nv-stx8 condition (d): a negative sum is corruption, refused and never clamped
+        tracing::error!(
+            origin = ORIGIN,
+            "quota: an unlimited bucket's counters sum below zero"
+        );
+        return Err(refuse(md::MD_VALUE_MALFORMED));
+    }
+    if total - i128::from(len) >= 0 {
+        let next = i64::try_from(wanted).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        return txn.put_if_revision(
+            &key,
+            &metered_body(bucket, key.shard, next, shard.as_ref()),
+            shard.as_ref().map(|s| s.revision),
+        );
+    }
+    // more is freed than the bucket counted: free only what it counted (its sum lands on 0), never below
+    tracing::warn!(
+        origin = ORIGIN,
+        "quota: a DELETE frees more than an unlimited bucket's counters hold; the bucket is marked uncounted"
+    );
+    let floor = i64::try_from(held - total).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let mut body = metered_body(bucket, key.shard, floor, shard.as_ref());
+    if key.shard == SHARD {
+        body.coverage = COVERAGE_UNKNOWN;
+    }
+    txn.put_if_revision(&key, &body, shard.as_ref().map(|s| s.revision))?;
+    if let Some(z) = zero.filter(|z| z.record.coverage == COVERAGE_SINCE_CREATE) {
+        let mut cleared = z.record.clone();
+        cleared.coverage = COVERAGE_UNKNOWN;
+        txn.put_if_revision(&shard_key(bucket), &cleared, Some(z.revision))?;
+    }
+    Ok(())
 }
 
 /// The finite `logical_total_bytes` ceiling of `bucket`'s limits document, read in `txn`; `None` for a bucket with no
@@ -776,12 +1030,41 @@ pub async fn charge_in<T: GuardedTxn + Send>(
     let Some(ceiling) = ceiling_in(txn, bucket).await? else {
         return Ok(());
     };
+    charge_limited(txn, bucket, delta, ceiling).await
+}
+
+/// [`charge_in`]'s limited half: W1 and E8 of `delta` against `ceiling` on shard 0.
+async fn charge_limited<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    delta: i128,
+    ceiling: u64,
+) -> Result<(), NvStxError> {
     let key = shard_key(bucket);
     let shard = txn.get_for_update::<UsageCounterShard>(&key).await?;
     let c = counts(shard.as_ref());
     let (reserved, amount) = escrow::reserve(c, 0, delta, ceiling).map_err(escrow_error)?;
     let next = escrow::commit_reserved(reserved, delta, amount, ceiling).map_err(escrow_error)?;
     write_shard(txn, bucket, shard.as_ref(), next)
+}
+
+/// (S4.19 PR-A) [`charge_in`] with metering on: a limited bucket is charged exactly as [`charge_in`] charges it (the
+/// same one read of its limits document); an unlimited one counts `delta` on the Complete's metered shard of `commit`;
+/// an explicitly `Disabled` one writes nothing. Called only with metering on.
+///
+/// # Errors
+/// As [`charge_in`]'s and [`count_in`]'s.
+pub async fn charge_metered_in<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    commit: CommitId,
+    delta: i128,
+) -> Result<(), NvStxError> {
+    match limit_in(txn, bucket).await? {
+        Limit::Max(ceiling) => charge_limited(txn, bucket, delta, ceiling).await,
+        Limit::Disabled => Ok(()),
+        Limit::Unlimited => count_unlimited(txn, bucket, commit, delta).await,
+    }
 }
 
 #[cfg(test)]

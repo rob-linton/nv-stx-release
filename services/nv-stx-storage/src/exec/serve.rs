@@ -4367,6 +4367,8 @@ impl<S: ExecSource> SessionExec<S> {
                     trace_id: Some(*admitted.ctx.request_id().as_bytes()),
                 }
             }),
+            // S4.19 PR-A: created while metering is on, the bucket is counted from its first byte (coverage)
+            metered: self.host.metering == nv_stx_kernel::resources::metering::Metering::Enabled,
         };
         match self
             .host
@@ -5579,6 +5581,7 @@ impl<S: ExecSource> SessionExec<S> {
                 .body()
                 .ops
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
+            metered: self.host.metering == nv_stx_kernel::resources::metering::Metering::Enabled,
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         let done = delete_commit(
@@ -6175,6 +6178,8 @@ impl<S: ExecSource> SessionExec<S> {
                 gated: None,
                 gate: None,
                 release: None,
+                metered: self.host.metering
+                    == nv_stx_kernel::resources::metering::Metering::Enabled,
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
                 return answer;
@@ -6236,6 +6241,7 @@ impl<S: ExecSource> SessionExec<S> {
             // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in the Complete's transaction, with
             // this publication's one time sample (7(iii)), taken here, before it
             retention_time: super::put::retention_time_sample(),
+            metered: self.host.metering == nv_stx_kernel::resources::metering::Metering::Enabled,
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session

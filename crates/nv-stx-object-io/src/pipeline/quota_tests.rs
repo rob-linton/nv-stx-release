@@ -657,6 +657,7 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             withdraw_ids: &[],
             withdraw_chunks: &[],
             removed_event_id: None,
+            metered: false,
         },
     ));
     assert!(out.is_ok(), "{out:?}");
@@ -746,4 +747,328 @@ fn s419b_a_configured_tenant_or_namespace_limit_changes_no_w1_decision() {
     assert_eq!(w1(&md, &ctx, &c, RES, 0, false).unwrap(), None);
     publish(&md, &ctx, &c, None).unwrap();
     assert_eq!(quota_rows(&md), 0);
+}
+
+// ---- S4.19 PR-A: metered unlimited counting (XO rulings of 18 November 2026; SEAM-21 owner nv-stx8's conditions) ----
+
+// the node's metering switch, as storage passes it
+use nv_stx_kernel::resources::metering::Metering;
+use nv_stx_metadata::records::quota::{COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN};
+
+/// A metered publication of `c` (metering on, its own `metering.evidence` event ID), carrying W1's decision `q`.
+fn publish_on(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    q: Option<QuotaCommit>,
+) -> Result<PublishOutcome, NvStxError> {
+    let mut r = c.req(ctx);
+    r.quota = q;
+    r.metering_event_id =
+        Some(nv_stx_types::id::OutboxEventId::from_bytes(*c.commit.as_bytes()).unwrap());
+    block_on(crate::pipeline::publication::publish_metered(
+        md,
+        &r,
+        Metering::Enabled,
+    ))
+    .map(|(o, _)| o)
+}
+
+/// W1 then a metered publication, as storage's PUT arm runs them with metering on.
+fn put_on(md: &Mem, ctx: &RequestContext, c: &Case, id: [u8; 16]) -> Option<QuotaCommit> {
+    let q = w1(md, ctx, c, id, 0, false).unwrap();
+    publish_on(md, ctx, c, q).unwrap();
+    q
+}
+
+/// A DELETE of `c`'s key with commit `[commit; 16]` and the metering switch `metered`.
+fn delete_of(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    commit: u8,
+    metered: bool,
+) -> Result<(), NvStxError> {
+    use crate::pipeline::delete::{DeleteRequest, delete_current};
+    block_on(delete_current(
+        md,
+        &DeleteRequest {
+            ctx,
+            bucket: c.put.bucket,
+            key: &c.put.key,
+            generation: c.put.generation,
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x01; 16])
+                .unwrap(),
+            now_ns: 1_762_000_000_000_000_000,
+            versioning: None,
+            marker_generation: None,
+            bypass_governance: false,
+            withdraw: &[],
+            withdraw_ids: &[],
+            withdraw_chunks: &[],
+            removed_event_id: None,
+            metered,
+        },
+    ))
+    .map(drop)
+}
+
+/// Every `logical_total_bytes` shard of `bucket` present, as (shard, committed, coverage, sealed).
+fn shards_of(md: &Mem, ctx: &RequestContext, bucket: BucketId) -> Vec<(u16, i64, u32, bool)> {
+    (0..64u16)
+        .filter_map(|s| {
+            read::<UsageCounterShard>(
+                md,
+                ctx,
+                &UsageCounterShardKey {
+                    bucket,
+                    dimension: DIMENSION,
+                    shard: s,
+                },
+            )
+            .map(|v| (s, v.record.committed, v.record.coverage, v.record.sealed))
+        })
+        .collect()
+}
+
+/// Σ committed over every shard of `bucket`.
+fn sum_of(md: &Mem, ctx: &RequestContext, bucket: BucketId) -> i64 {
+    shards_of(md, ctx, bucket).iter().map(|s| s.1).sum()
+}
+
+/// Stores shard `shard` of `bucket` as given (a bucket created with metering on has shard 0 with coverage 1).
+fn plant_shard(
+    md: &Mem,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    shard: u16,
+    committed: i64,
+    coverage: u32,
+) {
+    let body = UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        shard: u32::from(shard),
+        committed,
+        coverage,
+        ..UsageCounterShard::default()
+    };
+    let mut b = Vec::new();
+    body.encode_body(&mut b).unwrap();
+    let k = UsageCounterShardKey {
+        bucket,
+        dimension: DIMENSION,
+        shard,
+    }
+    .encode(&scope(ctx))
+    .unwrap();
+    md.0.lock().unwrap().rows.insert(k, (b, 1));
+}
+
+/// An unlimited bucket (the shared fixture's, unversioned, Active), no limits document.
+fn unlimited() -> (Mem, std::sync::Arc<RequestContext>, BucketId) {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Active);
+    (md, ctx, bucket_ctx().bucket)
+}
+
+/// S4.19 PR-A ALLOW: with metering on, an unlimited bucket's PUT reserves nothing at W1 and is counted once at W6 on
+/// its commit's shard (`commit_id[0..2] % 8`; commit 0x61.. is shard 1); the replay of the committed PUT is refused
+/// before E8 and counts nothing twice; a DELETE (commit 0xD0.., shard 0) frees the bytes once: its own shard goes
+/// negative, the bucket's sum is exactly 0.
+#[test]
+fn s419a_metered_unlimited_put_counts_once_and_delete_frees_once() {
+    let (md, ctx, b) = unlimited();
+    let c = Case::new(0x11, 0x61, &[60]);
+    assert_eq!(metered_shard(c.commit), 1);
+    assert_eq!(put_on(&md, &ctx, &c, RES), None, "W1 reserves nothing");
+    assert_eq!(
+        shards_of(&md, &ctx, b),
+        vec![(1, 60, COVERAGE_UNKNOWN, false)]
+    );
+    assert!(publish_on(&md, &ctx, &c, None).is_err());
+    assert_eq!(sum_of(&md, &ctx, b), 60, "a replay never counts twice");
+    // an overwrite counts its net change only
+    let c2 = Case::new(0x12, 0x62, &[100]);
+    put_on(&md, &ctx, &c2, [0x52; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 100);
+    delete_of(&md, &ctx, &c2, 0xD0, true).unwrap();
+    assert_eq!(metered_shard(CommitId::from_bytes([0xD0; 16]).unwrap()), 0);
+    assert_eq!(sum_of(&md, &ctx, b), 0, "the DELETE freed the bytes once");
+    assert!(shards_of(&md, &ctx, b).iter().any(|s| s.1 < 0));
+    assert_eq!(
+        quota_rows(&md),
+        shards_of(&md, &ctx, b).len(),
+        "no reservation"
+    );
+}
+
+/// S4.19 PR-A DENY (the D36 perf directive, XO ruling Q1): with metering off, an unlimited bucket's PUT and DELETE
+/// write no UsageCounterShard `0x61` row and read none but the one today's DELETE already reads (shard 0, the limited
+/// path's `free_in`), and read the limits document only at W1, as before.
+#[test]
+fn s419a_metering_off_writes_no_usage_row_for_an_unlimited_bucket() {
+    let (md, ctx, b) = unlimited();
+    let c = Case::new(0x11, 0x61, &[60]);
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    assert_eq!(q, None);
+    publish(&md, &ctx, &c, q).unwrap();
+    delete_of(&md, &ctx, &c, 0xD3, false).unwrap();
+    assert_eq!(quota_rows(&md), 0, "no 0x61 or 0x60 row");
+    let s = md.0.lock().unwrap();
+    let written: usize = s
+        .applied
+        .iter()
+        .flatten()
+        .filter(|(k, _)| family(k) == "UsageCounterShard")
+        .count();
+    assert_eq!(written, 0, "no 0x61 write in any commit");
+    let shard0 = shard_key(b).encode(&scope(&ctx)).unwrap();
+    for (k, n) in &s.reads_of {
+        match family(k) {
+            "UsageCounterShard" => {
+                assert_eq!(k, &shard0, "only the DELETE's existing shard-0 read");
+                assert_eq!(*n, 1);
+            }
+            "BucketConfigDocument" => assert_eq!(*n, 1, "W1's one limits read"),
+            _ => {}
+        }
+    }
+}
+
+/// S4.19 PR-A DENY (SEAM-21 owner nv-stx8's condition (a)): a bucket whose `logical_total_bytes` is explicitly
+/// `Disabled` stays uncounted with metering on: no row at W6 or at DELETE. ALLOW pair: `UnlimitedWithinParent` is
+/// counted.
+#[test]
+fn s419a_a_disabled_bucket_stays_uncounted_and_uwp_is_counted() {
+    let (md, ctx, b) = unlimited();
+    seed_limit(&md, &ctx, b, LimitValue::Disabled);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put_on(&md, &ctx, &c, RES);
+    delete_of(&md, &ctx, &c, 0xD0, true).unwrap();
+    assert_eq!(quota_rows(&md), 0);
+    let (md, ctx, b) = unlimited();
+    seed_limit(&md, &ctx, b, LimitValue::UnlimitedWithinParent);
+    put_on(&md, &ctx, &c, RES);
+    assert_eq!(sum_of(&md, &ctx, b), 60);
+}
+
+/// S4.19 PR-A PRESERVE (limited path unchanged): with `Max(100)` a metered PUT, overwrite and DELETE move shard 0
+/// exactly as with metering off, and no other shard is ever written.
+#[test]
+fn s419a_a_limited_bucket_counts_the_same_with_metering_on() {
+    let run = |on: bool| {
+        let (md, ctx, b) = limited(100);
+        let c = Case::new(0x11, 0x61, &[60]);
+        let c2 = Case::new(0x12, 0x62, &[30]);
+        if on {
+            put_on(&md, &ctx, &c, RES);
+            put_on(&md, &ctx, &c2, [0x52; 16]);
+            delete_of(&md, &ctx, &c2, 0xD5, true).unwrap();
+        } else {
+            put(&md, &ctx, &c, RES);
+            put(&md, &ctx, &c2, [0x52; 16]);
+            delete_of(&md, &ctx, &c2, 0xD5, false).unwrap();
+        }
+        shards_of(&md, &ctx, b)
+    };
+    assert_eq!(run(true), run(false));
+    assert_eq!(run(true), vec![(0, 0, COVERAGE_UNKNOWN, false)]);
+}
+
+/// S4.19 PR-A (the fold's other half): a metered PUT whose W1 saw an unlimited bucket, published after a limit was set
+/// (the limits document) or after its shard was sealed, counts on shard 0, never on a shard the limited path does not
+/// read; the bucket's total stays whole.
+#[test]
+fn s419a_a_metered_write_after_a_limit_counts_on_shard_zero() {
+    let (md, ctx, b) = unlimited();
+    let c = Case::new(0x11, 0x61, &[60]);
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    seed_limit(&md, &ctx, b, LimitValue::Max(1000));
+    publish_on(&md, &ctx, &c, q).unwrap();
+    assert_eq!(
+        shards_of(&md, &ctx, b),
+        vec![(0, 60, COVERAGE_UNKNOWN, false)]
+    );
+    // a sealed shard (the fold landed after this transaction's snapshot; no limits document seen)
+    let (md, ctx, b) = unlimited();
+    let sealed = UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: b.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        shard: 1,
+        sealed: true,
+        ..UsageCounterShard::default()
+    };
+    let mut body = Vec::new();
+    sealed.encode_body(&mut body).unwrap();
+    let k = metered_key(b, c.commit).encode(&scope(&ctx)).unwrap();
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+    put_on(&md, &ctx, &c, RES);
+    let got = shards_of(&md, &ctx, b);
+    assert_eq!(
+        got,
+        vec![
+            (0, 60, COVERAGE_UNKNOWN, false),
+            (1, 0, COVERAGE_UNKNOWN, true)
+        ]
+    );
+}
+
+/// S4.19 PR-A (nv-stx8 condition (d)): a DELETE freeing more than an unlimited bucket's counters hold (bytes stored
+/// while metering was off) never takes the sum below zero: it frees only what was counted, the sum lands on 0, and
+/// shard 0's coverage SINCE_CREATE is dropped (the bucket now reads uncounted, never silently exact). ALLOW pair: a
+/// free within the sum on another shard leaves coverage as it was.
+#[test]
+fn s419a_a_free_past_the_sum_stops_at_zero_and_drops_coverage() {
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    // counted: 10 bytes (shard 1); uncounted: 60 bytes published with metering off
+    put_on(&md, &ctx, &case_at(0x12, b"k", 10), [0x52; 16]);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put(&md, &ctx, &c, RES);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    // the counted key freed within the sum on another shard: coverage kept
+    let k = case_at(0x12, b"k", 10);
+    delete_of(&md, &ctx, &k, 0xD3, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0],
+        (0, 0, COVERAGE_SINCE_CREATE, false)
+    );
+    // the uncounted 60 bytes: freed past the sum
+    delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_UNKNOWN,
+        "coverage dropped"
+    );
+}
+
+/// S4.19 PR-A ALLOW: with metering on, an unlimited bucket's multipart Complete counts the assembled length once, on
+/// its commit's shard; DENY pair: with metering off it writes no usage row.
+#[test]
+fn s419a_a_metered_complete_counts_the_assembly() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, complete_metered, two_parts};
+    use crate::pipeline::publication::tests::KEY;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let b = bucket_ctx().bucket;
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    assert_eq!(quota_rows(&md), 0, "metering off: no usage row");
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    complete_metered(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    let len = i64::try_from(MIN_PART_SIZE + 7).unwrap();
+    let shard = metered_shard(CommitId::from_bytes([0xC5; 16]).unwrap());
+    assert_eq!(
+        shards_of(&md, &ctx, b),
+        vec![(shard, len, COVERAGE_UNKNOWN, false)]
+    );
 }

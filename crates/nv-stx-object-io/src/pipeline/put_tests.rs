@@ -1430,6 +1430,7 @@ async fn preserve_complete_then_get_round_trip() {
             release: None,
             versioning: None,
             retention_time: None,
+            metered: false,
         },
     )
     .await

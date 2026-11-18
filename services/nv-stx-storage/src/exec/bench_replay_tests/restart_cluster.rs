@@ -1073,6 +1073,7 @@ fn x_deletes(
                     withdraw_chunks: &[],
                     versioning: None,
                     marker_generation: None,
+                    metered: false,
                 },
             )
             .expect("the key DELETE commits");
