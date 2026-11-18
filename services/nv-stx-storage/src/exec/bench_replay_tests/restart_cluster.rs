@@ -55,6 +55,9 @@ struct Proc<'a> {
     left: LeftUnpublished,
     /// S6.23 (review M4): the process's kept-write registry, where both DELETE arms read their withdraw list.
     given_up: GivenUp,
+    /// S6.23 M6b-2: the port withdraws a fenced record (`MdReplay`'s `withdraw_reconciling` over the store); `false`
+    /// answers as a failed withdrawal (M6a's keep).
+    reconcile: bool,
 }
 
 impl<'a> Proc<'a> {
@@ -65,6 +68,7 @@ impl<'a> Proc<'a> {
             stale_head: false,
             left: LeftUnpublished::default(),
             given_up: GivenUp::default(),
+            reconcile: false,
         }
     }
 }
@@ -170,6 +174,28 @@ impl ReplayPort for Proc<'_> {
 
     fn left_unpublished(&self, bucket: BucketId) {
         self.left.note(bucket);
+    }
+
+    fn left_fenced(&self) {
+        self.left.note_fenced();
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    fn withdraw_fenced(&self, job: &Job) -> Result<(), NvStxError> {
+        if !self.reconcile {
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_NOT_AVAILABLE).build());
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let sealer = crate::exec::audit_sealer::AuditSealer::new(
+            [1; 16],
+            None,
+            None,
+            crate::stamp::tests::ANY,
+        );
+        crate::exec::bench_replay::withdraw_reconciling(self.mem, rt.handle(), &sealer, job)
     }
 
     // as `MdReplay` notes them (the replay's quarantine and context-refusal branches, then its writer-lock refusal)
@@ -669,6 +695,270 @@ fn s623_a_live_writer_lock_refusal_stays_off_the_floor_and_the_restart_replays_i
         read_back(&mem, &job, b"k1"),
         Some((gen_id(1), commit_of(1))),
         "the acked k1 reads back"
+    );
+}
+
+/// S6.23 M6a review HIGH-2 (a), the restart of a released node: X answered k1 one-sync and crashed unpublished; X was
+/// released (its holds settled), and a DELETE of k1 on Y answered over nothing (k1 has no head, no marker). X restarts:
+/// CP-019's membership fence refuses its replayed publication (`MD_INSTANCE_FENCED`, as the double answers it, nothing
+/// written), at this start and the next. DENY (no resurrection): k1 never reads back, its marker stays absent. Its record
+/// is kept (refused, never counted published: its segment stays off the replay floor) and marked fenced, so the start
+/// does not rejoin; its bucket is not held again (the fence keeps k1 unpublished, and Y goes on as the release allowed).
+/// S6.23 M6b-2: this is the case of a withdrawal that FAILED (the port answers an error): M6a's keep, fail closed;
+/// `s623_m6b2_a_released_nodes_restart_withdraws_its_record_with_a_reconcile_record` is the withdrawal itself.
+#[test]
+fn s623_m6a_a_released_nodes_restart_never_republishes_and_keeps_its_record() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = x_crashes_with_bucket_listed(scope);
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    for at in [10, 20] {
+        let released = Proc {
+            lock: Some(nv_stx_errors::md::MD_INSTANCE_FENCED),
+            ..Proc::new(&mem)
+        };
+        let r = replay(&released, &live(), vec![meta(BUCKET, b"k1", 1, 100)], at);
+        assert_eq!((r.published, r.refused), (0, 1), "start at {at}");
+        assert!(!floor_may_advance(&r), "the record is kept off the floor");
+        assert_eq!(
+            ReplayPort::marker(&released, &reader).unwrap(),
+            MarkerState::Absent
+        );
+        assert_eq!(read_back(&mem, &reader, b"k1"), None, "k1 stays deleted");
+        assert!(released.left.fenced(), "kept for M6b: no rejoin");
+        let w = start_window(&map, &released, scope);
+        assert_eq!(
+            map.row(&scope).unwrap().0.buckets.len(),
+            0,
+            "not held again"
+        );
+        assert!(y_passes(&map, &scope));
+        drop(w);
+    }
+    assert!(
+        mem.rows_of::<ObjectVersion>().is_empty(),
+        "no version written"
+    );
+}
+
+/// The committed `io.object.withdrawn` records in `mem`'s outbox, decoded by SEAM-18's codec.
+#[cfg(feature = "bed-config-source")]
+fn withdrawn_records(mem: &Mem) -> Vec<nv_stx_telemetry::audit::proto::AuditEvent> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    mem.rows_of::<OutboxEvent>()
+        .into_iter()
+        .filter(|e| e.r#type == "nvstx.audit.required.v1")
+        .map(|e| {
+            nv_stx_telemetry::audit::decode(&e.data)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter(|a| a.kind_code == nv_stx_telemetry::audit::kinds::IO_OBJECT_WITHDRAWN)
+        .collect()
+}
+
+/// S6.23 M6b-2 (option R-a), the restart of a released node: X answered k1 one-sync and crashed unpublished; X was
+/// released, and Y DELETEd k1 over nothing. X restarts: CP-019's membership fence refuses its replayed publication, and
+/// the replay withdraws k1 instead (`withdraw_reconciling`). ALLOW: k1's marker is `Abandoned`, counted
+/// `reconciled_dropped` (not refused, not fenced: the start may rejoin and its FINAL counts it), with exactly one
+/// `io.object.withdrawn` record naming the node's system actor and action 112, no `withdrawn_by`, no request ID. DENY
+/// (no resurrection, never a late publish): k1 never reads back and no version is written. The floor stays put at that
+/// start (the next start reads the record again as withdrawn, counted there: a crash before the FINAL loses no count),
+/// and the next start finds it withdrawn and lets the floor advance.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6b2_a_released_nodes_restart_withdraws_its_record_with_a_reconcile_record() {
+    use nv_stx_telemetry::audit::proto::{actor::Actor, audit_details::Details};
+    let mem = Mem::default();
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let released = || Proc {
+        lock: Some(nv_stx_errors::md::MD_INSTANCE_FENCED),
+        reconcile: true,
+        ..Proc::new(&mem)
+    };
+    let first = released();
+    let r = replay(&first, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 10);
+    assert_eq!((r.published, r.refused, r.reconciled_dropped), (0, 0, 1));
+    assert!(
+        !first.left.fenced(),
+        "nothing left fenced: the start may rejoin"
+    );
+    assert!(
+        !floor_may_advance(&r),
+        "the withdrawn record is read again next start"
+    );
+    assert_eq!(
+        ReplayPort::marker(&first, &reader).unwrap(),
+        MarkerState::Abandoned
+    );
+    assert_eq!(read_back(&mem, &reader, b"k1"), None, "k1 stays deleted");
+    let recs = withdrawn_records(&mem);
+    assert_eq!(recs.len(), 1, "exactly one io.object.withdrawn record");
+    let a = &recs[0];
+    assert!(matches!(
+        a.actor.as_ref().and_then(|x| x.actor.as_ref()),
+        Some(Actor::System(s)) if s.service == "nv-stx-storage"
+    ));
+    assert_eq!(
+        a.action, 112,
+        "membership.reconcile, never a DELETE's action"
+    );
+    assert!(a.request_id.is_empty());
+    let Some(Details::IoObjectWithdrawn(d)) = a.details.as_ref().and_then(|d| d.details.as_ref())
+    else {
+        panic!("not io.object.withdrawn");
+    };
+    assert!(d.withdrawn_by.is_empty(), "withdrawn_by stays absent");
+    // the next start: found withdrawn (counted for a FINAL there), nothing written, the floor advances
+    let next = released();
+    let r = replay(&next, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 20);
+    assert_eq!(
+        (r.published, r.refused, r.withdrawn, r.reconciled_dropped),
+        (0, 0, 1, 0)
+    );
+    assert!(floor_may_advance(&r));
+    assert_eq!(withdrawn_records(&mem).len(), 1, "no second record");
+    assert!(
+        mem.rows_of::<ObjectVersion>().is_empty(),
+        "no version written"
+    );
+}
+
+/// S6.23 M6b-2 (the SEAM-05 owner's ALLOW): one real `withdraw_given_up_only` batch, the replay's reconcile over the
+/// storage double, passes CP-019's fence exemption as CP-019 would buffer it (the double records the committed write
+/// set with the batch's own marker; it models no outbox partition head). DENY on the same set: without its marker it is
+/// an outbox-only batch, refused.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6b2_a_real_withdraw_only_batch_passes_the_fence_exemption() {
+    use nv_stx_cp_019_tikv_metadata::fence_exemption::{FencedWrite, withdraw_only};
+    let mem = Mem::default();
+    let job = job_of(meta(BUCKET, b"k1", 1, 100));
+    let released = Proc {
+        lock: Some(nv_stx_errors::md::MD_INSTANCE_FENCED),
+        reconcile: true,
+        ..Proc::new(&mem)
+    };
+    ReplayPort::withdraw_fenced(&released, &job).unwrap();
+    let set = mem.last_writes.lock().unwrap().clone();
+    let ns = live().scope;
+    let check = |set: &[crate::exec::audit_sealer::run_tests::BufferedWrite]| {
+        withdraw_only(
+            set.iter().map(|(k, v, a)| FencedWrite {
+                key: k,
+                put: v.as_deref(),
+                absent: *a,
+            }),
+            (*ns.tenant.as_bytes(), *ns.namespace.as_bytes()),
+        )
+    };
+    assert_eq!(
+        set.len(),
+        2,
+        "its marker and its io.object.withdrawn record: {set:?}"
+    );
+    assert_eq!(check(&set), Ok(1));
+    let marker_key = set.last().unwrap().0.clone();
+    let outbox_only: Vec<_> = set.into_iter().filter(|w| w.0 != marker_key).collect();
+    assert_eq!(
+        check(&outbox_only),
+        Err("no Abandoned marker (an outbox-only batch)")
+    );
+}
+
+/// S6.23 M6a review HIGH-2 (b), the live pipeline of a released process (cut off past its release, then healed): its
+/// queued one-sync publication of k1, started after the release, is refused by CP-019's membership fence (as the double
+/// answers it): the settle never retries it (it would never succeed) and never withdraws it, nothing is written, the
+/// answer stays `Ok` (the client has it) and the namespace stays off the replay floor (the record kept for M6b); BUCKET
+/// is not held once the place is released (the fence keeps k1 unpublished, and Y goes on as the release allowed).
+#[test]
+fn s623_m6a_a_released_processes_live_publication_is_refused_and_kept() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = Arc::new(MapPort::with(|_| {}));
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    let w = Arc::new(NodeWindows::new(
+        NodeId::from_bytes(X).unwrap(),
+        Arc::clone(&map) as _,
+    ));
+    w.ready();
+    ack.set_window(Arc::clone(&w));
+    let ticket = ack.admit(tid(BUCKET), b"k1").unwrap();
+    assert!(w.ensure_listed(&scope, tid(BUCKET), &*ack));
+    let job = job_of(meta(BUCKET, b"k1", 1, 100));
+    let released = Proc {
+        lock: Some(nv_stx_errors::md::MD_INSTANCE_FENCED),
+        ..Proc::new(&mem)
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let t = Instant::now();
+    publish_answered(&released, rt.handle(), &job, &ack).expect("Ok: the client has its answer");
+    assert!(t.elapsed() < Duration::from_secs(5), "never retried");
+    ack.finish(&ticket);
+    assert_eq!(ack.answered_publications_lock_refused(), 1);
+    assert_eq!(read_back(&mem, &job, b"k1"), None, "nothing written");
+    assert!(ack.floor_holds(scope.tenant.as_bytes(), scope.namespace.as_bytes()));
+    w.tick(&*ack, Instant::now() + Duration::from_secs(3600));
+    assert_eq!(
+        map.row(&scope).unwrap().0.buckets.len(),
+        0,
+        "BUCKET not held"
+    );
+    assert!(y_passes(&map, &scope));
+}
+
+/// S6.23 M1 (universal participation), 1 -> 2: node X runs on a ONE-holder bed config (it is the whole cluster) and acks
+/// a one-sync PUT of k1; node Y then starts on a two-holder config over the same store and rows. DENY (stale): while
+/// X's publication is pending, Y's barrier for BUCKET refuses (a read waits, then 503s), because X listed BUCKET before
+/// its stamp even alone. ALLOW: once X publishes and rewrites its row, Y passes and k1 reads back. Red with the
+/// single-node exemption (`starts_window(.., 1)` false: X keeps no window, its row never lists BUCKET, and Y passes
+/// over the unpublished k1, a stale read).
+#[test]
+fn s623_m1_one_to_two_a_lone_nodes_acked_write_holds_the_newcomers_reads_until_published() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = Arc::new(MapPort::with(|_| {}));
+    // X's start on a one-holder bed: the window starts whatever the count
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    assert!(crate::exec::bench_ack::starts_window(&ack, 1));
+    let w = Arc::new(NodeWindows::new(
+        NodeId::from_bytes(X).unwrap(),
+        Arc::clone(&map) as _,
+    ));
+    w.ready();
+    ack.set_window(Arc::clone(&w));
+    // the one-sync PUT of k1: its place, BUCKET listed before its stamp, then answered with its publication pending
+    let ticket = ack.admit(tid(BUCKET), b"k1").expect("a one-sync place");
+    assert!(w.ensure_listed(&scope, tid(BUCKET), &*ack));
+    let job = job_of(meta(BUCKET, b"k1", 1, 100));
+    assert_eq!(
+        read_back(&mem, &job, b"k1"),
+        None,
+        "harness: not published yet"
+    );
+    // Y starts (two holders) and reads k1: DENY, held by X's row, never served stale
+    assert!(
+        !y_passes(&map, &scope),
+        "Y must not serve BUCKET over X's acked write"
+    );
+    // X publishes; its place is released and the row's next rewrite drops BUCKET
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    publish_answered(&Proc::new(&mem), rt.handle(), &job, &ack).expect("published");
+    ack.finish(&ticket);
+    w.tick(&*ack, Instant::now() + Duration::from_secs(3600));
+    // ALLOW: Y serves it
+    assert!(y_passes(&map, &scope));
+    assert_eq!(
+        read_back(&mem, &job, b"k1"),
+        Some((gen_id(1), commit_of(1))),
+        "the acked k1 reads back on Y"
     );
 }
 

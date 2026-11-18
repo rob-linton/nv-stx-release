@@ -1021,6 +1021,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/nodes/{node_id}/topology",
         "GET /v1/system/observability/alerts",
         "GET /v1/system/observability/config",
+        "GET /v1/system/plugin-installations",
         "GET /v1/system/plugin-installations/{installation_id}",
         "GET /v1/system/plugin-packages/staged/{artifact_digest}",
         "GET /v1/system/plugin-packages/uploads/{upload_id}",
@@ -1107,9 +1108,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
-    // 17 November 2026; their served answers: cluster::broker) and S4.18 B5's backup-policy get (Backup, CP-005). By name,
-    // one "METHOD path" per line in byte order, as SERVED above.
+    // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
+    // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin). By name, one "METHOD path" per line in
+    // byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
+        "DELETE /v1/system/membership/members/{node_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
@@ -1119,6 +1122,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/usage",
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
+        "GET /v1/system/membership",
         "GET /v1/tenants/{tenant_id}/limits",
         "GET /v1/tenants/{tenant_id}/usage",
         "PATCH /v1/namespaces/{namespace_id}/limits",
@@ -1131,7 +1135,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
+        "POST /v1/system/membership/members/{node_id}/drain",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
+        "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch
         .iter()
@@ -3924,8 +3930,9 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     // 10: S2.2 task 5c's staged-artifact removal
     // 11: S2.2 task 5d-a's installation removal
     // 12: the revoke writer's installation revoke
-    // 13: EX-D0-04's staged-artifact inspection
-    assert_eq!(table.len(), 13);
+    // 13: the installation list
+    // 14: EX-D0-04's staged-artifact inspection
+    assert_eq!(table.len(), 14);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
