@@ -938,3 +938,51 @@ fn s27ti_a_disable_needs_no_staged_release_and_a_no_op_writes_no_row() {
     assert_eq!((again.generation, again.changed), (3, false));
     assert_eq!(mem.snapshot().get(&key).cloned(), row);
 }
+
+/// nv-stx5's SEAM-03 condition on the 0x07 compare-and-set replace (19 Nov 2026): the replacing row is the row read in
+/// the same transaction with only its generation, desired and effective state changed, so a replace can never re-home
+/// or re-pin an installation. Every identity field (installation ID, release and schema pins, hooks, revocation floor)
+/// stays byte-equal for every verb and staging outcome; a revoked installation keeps its floor through a disable.
+#[test]
+fn s27ti_a_replace_keeps_the_installations_identity_byte_equal() {
+    use crate::tenant_installation::next_installation;
+    for (floor, verbs) in [
+        (
+            0,
+            &[InstallationVerb::Enable, InstallationVerb::Disable][..],
+        ),
+        (5, &[InstallationVerb::Disable][..]),
+    ] {
+        // a Disabled row, so every verb on it changes something
+        let current = TenantInstallation {
+            install_id: vec![0x11; 16],
+            generation: 7,
+            release_digest: vec![0x22; 32],
+            schema_digest: vec![0x33; 32],
+            allowed_hooks: vec![1, 8],
+            desired_state: 2,
+            effective_state: 6,
+            revocation_floor: floor,
+        };
+        for &verb in verbs {
+            for staged in [true, false] {
+                let Some(next) = next_installation(&current, verb, staged).unwrap() else {
+                    // a no-op writes no row: nothing to replace
+                    continue;
+                };
+                assert_eq!(next.generation, 8, "{verb:?} staged {staged}");
+                let identity = |r: &TenantInstallation| TenantInstallation {
+                    generation: 0,
+                    desired_state: 0,
+                    effective_state: 0,
+                    ..r.clone()
+                };
+                assert_eq!(
+                    identity(&next),
+                    identity(&current),
+                    "{verb:?} staged {staged}: only generation, desired and effective state may change"
+                );
+            }
+        }
+    }
+}
