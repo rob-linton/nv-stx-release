@@ -76,6 +76,10 @@ crates = [
   # nv-stx-kms-core consensus engine, SEAM-22 OD-KMS-02 candidate (b) under test (WP-M0-16 task 1): the transitive
   # graph of openraft 0.9.25 (mandatory clap/chrono/byte-unit, the evidence note's "footprint flag", measured in task
   # 3), redb 4.4.0 and tokio 1.53.3. The android/windows/wasm/haiku/macOS crates are lockfile-only on our targets.
+  # S5.4 slice 2 (WP-D4-04 task 0, SEAM-13 OD-ID-03 (a); nv-stx's SEAM-01 ruling): nv-stx-verifier names openraft
+  # (feature storage-v2) and redb too, at the same workspace pins, for its own replicated journal module, under its
+  # `dev-host-verifier` feature and as dev-dependencies. Neither crate is confined to nv-stx-kms-core in this file or in
+  # deny.toml, so no confinement row changes; the graph gains no crate (same versions and features as kms-core's).
   "anyerror", "arrayvec", "borsh", "borsh-derive", "byte-unit", "bytes", "cfg_aliases", "chrono", "clap",
   "clap_builder", "clap_derive", "clap_lex", "anstream", "anstyle", "anstyle-parse", "anstyle-query", "anstyle-wincon",
   "colorchoice", "is_terminal_polyfill", "once_cell_polyfill", "strsim", "utf8parse", "heck", "derive_more",

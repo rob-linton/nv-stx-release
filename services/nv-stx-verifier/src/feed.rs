@@ -18,7 +18,13 @@
 //! generation is at least every journalled entry's and its delta floor is that generation, so a watch from before the
 //! restart gets a snapshot, never a delta with a gap.
 //!
-//! **Residuals.** Without `--journal` the log is memory only, as before: a restart loses the entries already
+//! **The replicated journal (S5.4 slice 2).** With `serve --journal-raft DIR` the journal is
+//! [`crate::journal::raft::ReplicatedJournal`] instead, under the same rule: an entry enters the feed only once it is
+//! committed by a majority of the journal's members and applied (one member in development), and a refusal (no
+//! quorum within the append timeout) leaves the feed unchanged. [`FeedLog::restore`] takes every committed entry, in
+//! commit order.
+//!
+//! **Residuals.** Without a journal the log is memory only, as before: a restart loses the entries already
 //! published (a consumer that applied them keeps them, `RevocationView` never removes an entry, but a fresh
 //! consumer's snapshot misses them until the decisions they revoked expire, 72 h at most). A crash never leaves a
 //! `(node, role)` with no live lineage. With a journal, decision generations drawn after the last journalled entry
@@ -29,7 +35,7 @@ use std::collections::VecDeque;
 
 use nv_stx_identity::revocation::{MAX_ENTRIES, RevocationEntry, RevocationFeed, Subject};
 
-use crate::journal::{Journal, JournalError};
+use crate::journal::{FeedJournal, JournalError};
 
 /// Deltas kept for `WatchRevocations`; a watch from before them gets a snapshot.
 pub(crate) const RETAINED: usize = 256;
@@ -48,8 +54,9 @@ pub(crate) struct FeedLog {
     log: VecDeque<RevocationEntry>,
     /// A delta from any generation at or above this is complete.
     floor: u64,
-    /// (S5.4) Where every entry is made durable before it enters the feed; `None` without `--journal`.
-    journal: Option<Journal>,
+    /// (S5.4) Where every entry is made durable before it enters the feed; `None` without `--journal` or
+    /// `--journal-raft`.
+    journal: Option<FeedJournal>,
 }
 
 /// Two entries with one key: the newer replaces the older in the snapshot (a `Service` entry's `below_generation`
@@ -90,16 +97,17 @@ impl FeedLog {
         }
     }
 
-    /// (S5.4) The feed over `journal`, holding the `entries` it returned at open, in append order (module docs, "The
-    /// journal"): the snapshot set is every subject key's newest entry; the generation and the clock are at least
-    /// `now_ms` and every entry's; no delta is retained, so a watch from before the restart gets a snapshot.
+    /// (S5.4) The feed over `journal`, holding the `entries` it returned at open, in append (commit) order (module
+    /// docs, "The journal"): the snapshot set is every subject key's newest entry; the generation and the clock are at
+    /// least `now_ms` and every entry's; no delta is retained, so a watch from before the restart gets a snapshot.
     pub(crate) fn restore(
         trust_domain: &str,
         cluster_id: [u8; 16],
         now_ms: u64,
-        journal: Journal,
+        journal: impl Into<FeedJournal>,
         entries: Vec<RevocationEntry>,
     ) -> Self {
+        let journal = journal.into();
         let mut f = Self::new(trust_domain, cluster_id, now_ms);
         for e in entries {
             f.clock = f.clock.max(e.effective_generation);
@@ -268,6 +276,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::journal::Journal;
     use nv_stx_identity::revocation::REASON_SUPERSEDED;
 
     fn svc(node: u8, role: u64, below: u64) -> RevocationEntry {
