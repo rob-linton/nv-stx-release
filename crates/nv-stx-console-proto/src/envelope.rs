@@ -62,6 +62,8 @@ const DELEGATION_LAST: u64 = 2;
 const DEV_CAPABILITIES_LAST: u64 = 3;
 /// The `dev.state.snapshot` answer's highest key.
 const DEV_STATE_LAST: u64 = 8;
+/// The `dev.processes.list` answer's highest key.
+const DEV_PROCESSES_LAST: u64 = 1;
 /// The `dev.faults.arm` request body's highest key (8: the storage selector, S2.13 PR-3).
 const DEV_FAULT_ARM_LAST: u64 = 8;
 /// The `dev.faults.arm` answer's highest key.
@@ -121,6 +123,9 @@ pub const DEV_CAPABILITIES_GET_OP: &str = "dev.capabilities.get";
 /// SEAM-17 §3.18.4 (WP-D1-01 T6d): a bounded card state snapshot (generations, digests, journal summary). A read; no
 /// grant.
 pub const DEV_STATE_SNAPSHOT_OP: &str = "dev.state.snapshot";
+/// SEAM-17 §3.18.4 (S2.11 WP-D1-11): the card's hosted provider processes, providers only in this build (plugin
+/// workers are not listed). A read; no grant. Its 200 body is [`DevProcesses`].
+pub const DEV_PROCESSES_LIST_OP: &str = "dev.processes.list";
 /// SEAM-17 §3.18.4 (WP-D1-11): arm one named failpoint (§3.18.6) on this card. A mutation (it carries an
 /// `operation_key`); its body is [`DevFaultArm`], its 200 body [`DevFaultArmed`].
 pub const DEV_FAULTS_ARM_OP: &str = "dev.faults.arm";
@@ -142,6 +147,7 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
         TRANSFER_OFFER_OP => Some(ActionGroup::Transfer),
         DEV_CAPABILITIES_GET_OP
         | DEV_STATE_SNAPSHOT_OP
+        | DEV_PROCESSES_LIST_OP
         | DEV_FAULTS_ARM_OP
         | DEV_FAULTS_DISARM_OP
         | DEV_WORKSPACE_RESET_OP
@@ -1750,6 +1756,145 @@ impl DevStateSnapshot {
                 .transpose()?,
             critical_keys: b.critical.clone(),
         })
+    }
+}
+
+// ---- dev.processes.list (S2.11 WP-D1-11)
+//
+// The 200 body: `{1: processes [* process]}`, `process = {1: instance tstr, 2: state tstr, 3: running_release
+// bstr(32) / null, 4: up_for_s uint / null}`, at most [`MAX_DEV_PROCESSES`] entries, strictly ascending by instance (so
+// one set has one encoding). Keys 3 and 4 are required and `null` when the card has no value (no session up), never
+// omitted. Providers only in this build: the card lists its hosted provider instances; plugin workers are not listed.
+// An entry is a nested map under owner ruling R-C1, as every read answer's: an unsigned-integer key above 4 is ignored,
+// key 0 or a key that is not an unsigned integer is refused.
+
+/// The most entries of a `dev.processes.list` answer (the card's hosted set is a fixed table, well below this).
+pub const MAX_DEV_PROCESSES: usize = 64;
+
+/// One process of a `dev.processes.list` answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevProcess {
+    /// Key 1: the instance name, [`valid_instance`].
+    pub instance: String,
+    /// Key 2: its state word as the card's services list reports it (`running`, `unavailable`, `not_installed`, ...),
+    /// [`valid_instance`]'s form.
+    pub state: String,
+    /// Key 3: the admitted release digest of the session up now; `None` (`null`) without one.
+    pub running_release: Option<ArtifactDigest>,
+    /// Key 4: whole seconds since that session came up; `None` (`null`) without one.
+    pub up_for_s: Option<u64>,
+}
+
+/// The `dev.processes.list` 200 body: the card's hosted provider processes (providers only in this build).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevProcesses {
+    /// Key 1, strictly ascending by instance.
+    pub processes: Vec<DevProcess>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevProcesses {
+    fn check(&self) -> Res<()> {
+        if self.processes.len() > MAX_DEV_PROCESSES {
+            return Err(BodyError::Rule("key 1 processes has too many entries"));
+        }
+        if !self
+            .processes
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.instance < b.instance))
+        {
+            return Err(BodyError::Rule(
+                "key 1 processes is not strictly ascending by instance",
+            ));
+        }
+        if !self
+            .processes
+            .iter()
+            .all(|p| valid_instance(&p.instance) && valid_instance(&p.state))
+        {
+            return Err(BodyError::Rule(
+                "a process instance or state is not 1-64 bytes of [a-z0-9._-]",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for too many entries, entries out of order or repeated, or a bad instance or state; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let entry = |p: &DevProcess| {
+            DValue::Map(vec![
+                (u(1), DValue::Text(p.instance.clone())),
+                (u(2), DValue::Text(p.state.clone())),
+                (
+                    u(3),
+                    p.running_release
+                        .as_ref()
+                        .map_or(DValue::Null, |d| bytes(d.as_bytes())),
+                ),
+                (u(4), p.up_for_s.map_or(DValue::Null, u)),
+            ])
+        };
+        encode_body(
+            vec![(
+                u(1),
+                DValue::Array(self.processes.iter().map(entry).collect()),
+            )],
+            &self.critical_keys,
+            DEV_PROCESSES_LAST,
+        )
+    }
+
+    /// Decode a `dev.processes.list` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `UnknownKey` (key 0 or a key that is not an unsigned integer in an entry),
+    /// `Rule` (a missing key, a wrong type, a digest that is not 32 bytes, a list breaking the encode rules).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevProcesses, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_PROCESSES_LAST, "the processes answer is not a map")?;
+        let processes = array(
+            b.need(1, "key 1 processes is missing")?,
+            "key 1 processes is not an array",
+        )?
+        .iter()
+        .map(|p| {
+            let e = nested_map(p, "a process is not a map")?;
+            Ok(DevProcess {
+                instance: text(
+                    need(e, 1, "a process has no instance")?,
+                    "a process instance is not text",
+                )?
+                .to_owned(),
+                state: text(
+                    need(e, 2, "a process has no state")?,
+                    "a process state is not text",
+                )?
+                .to_owned(),
+                running_release: match need(e, 3, "a process has no running_release")? {
+                    DValue::Null => None,
+                    d => Some(ArtifactDigest(fixed::<32>(
+                        d,
+                        "a process running_release is not a 32-byte digest or null",
+                    )?)),
+                },
+                up_for_s: match need(e, 4, "a process has no up_for_s")? {
+                    DValue::Null => None,
+                    s => Some(uint(s, "a process up_for_s is not a uint or null")?),
+                },
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+        let r = DevProcesses {
+            processes,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
     }
 }
 

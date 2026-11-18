@@ -40,28 +40,27 @@ pub(crate) static COMPLETE_EARLY: AtomicU64 = AtomicU64::new(0);
 /// seam registers it.
 pub(crate) static COMPLETE_MULTI_HOLDER: AtomicU64 = AtomicU64::new(0);
 
-/// q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE and C8d ruling, condition 3): whether a Complete may take the
-/// one-sync path on a start whose source names `holders` storage nodes (`ExecSource::window_source`: `None` when it
-/// keeps no NodeWindow rows), with `cross_node` whether CP-017's cross-node barrier is installed
-/// (`LiveLeases::has_remote`, C8d). A one-sync Complete's pinned ASSEMBLY lives only in its carrier until its background
-/// publication: one storage node sees it through its own pending-Complete hold (C8a); another node's CP-017 sees it only
-/// through that barrier, which waits on the NodeWindow rows. So exactly one holder answers one-sync, and more than one
-/// only with the barrier installed. Fail closed: no window, an unknown or zero count, or several holders without the
-/// barrier take two-sync, which records the completion before its answer. The client never sees a refusal; only the
-/// mode falls back (counted in [`COMPLETE_MULTI_HOLDER`]).
+/// q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE and C8d ruling, condition 3), S6.23 M3: whether a Complete may
+/// take the one-sync path, with `window` whether this start keeps NodeWindow rows (S6.23 M1: every bed node does, a lone
+/// one too) and `cross_node` whether CP-017's cross-node barrier is installed (`LiveLeases::has_remote`, C8d: every bed
+/// start installs it, whatever its node count) AND every ack-capable member of the membership record advertises it
+/// (`bench_ack::holders_advertise_barrier`). A one-sync Complete's pinned ASSEMBLY lives only in its carrier until its
+/// background publication: this node sees it through its own pending-Complete hold (C8a); another node's CP-017,
+/// present now or joining later, sees it only through that barrier, which waits on the NodeWindow rows. On a bed every
+/// node keeps rows, so the member count no longer decides (never `holders[]`): one-sync iff both hold. Fail closed: no
+/// window, or no barrier, takes two-sync, which records the completion before its answer. The client never sees a
+/// refusal; only the mode falls back (counted in [`COMPLETE_MULTI_HOLDER`]).
 #[cfg_attr(
     not(feature = "bed-config-source"),
     allow(dead_code, reason = "the one-sync Complete arm is bed-only")
 )]
-pub(crate) fn one_sync_membership(holders: Option<usize>, cross_node: bool) -> bool {
-    match holders {
-        Some(1) => return true,
-        Some(n) if n > 1 && cross_node => return true,
-        _ => {}
+pub(crate) fn one_sync_membership(window: bool, cross_node: bool) -> bool {
+    if window && cross_node {
+        return true;
     }
     COMPLETE_MULTI_HOLDER.fetch_add(1, Ordering::Relaxed);
     tracing::info!(
-        holders = ?holders,
+        window,
         cross_node,
         "q79 C10: a Complete whose storage membership does not admit one-sync takes two-sync"
     );
@@ -310,6 +309,9 @@ pub(crate) fn complete_early(
             // the caller attaches its hold (`SessionExec::complete_one_sync`)
             pending: None,
         }),
+        // S6.24 slice 1: a one-sync Complete serves only an unversioned bucket (an Enabled one's take two-sync,
+        // `BenchAck::puts_only`), so no versioning was decided for it
+        disposition: None,
     };
     EarlyComplete::Acked(
         CompleteOutcome {

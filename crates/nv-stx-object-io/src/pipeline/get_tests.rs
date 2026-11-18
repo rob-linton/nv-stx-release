@@ -883,6 +883,7 @@ fn head_body(
         head_revision: 1,
         last_commit_id: fresh().to_vec(),
         payload_inline: false,
+        cleared_at_tso: 0,
     }
 }
 
@@ -4994,6 +4995,8 @@ const TEST_KEY_CONTEXT: [u8; 40] = [0x4B; 40];
 #[derive(Default)]
 struct XorOpener {
     key_error: bool,
+    /// (S4.12b part (b), R3) `Some(busy)`: every open is refused as the KMS's `KeyUnavailable { busy }`.
+    key_unavailable: Option<bool>,
     opens: AtomicUsize,
     /// (S4.3 PR-B) The superseding envelope each open was handed, in call order.
     seen: std::sync::Mutex<Vec<Option<crate::pipeline::seal::Superseding>>>,
@@ -5022,6 +5025,10 @@ impl RecordOpener for XorOpener {
             return Err(OpenError::Key(
                 NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build(),
             ));
+        }
+        if let Some(busy) = self.key_unavailable {
+            buf.fill(0);
+            return Err(OpenError::KeyUnavailable { busy });
         }
         let tlv = |typ| header.tlvs.iter().find(|t| t.typ == typ);
         for b in buf.iter_mut() {
@@ -5230,6 +5237,48 @@ async fn deny_a_tampered_sealed_record_releases_no_byte() {
     assert!(matches!(e.cause(), GetError::Key(_)), "{e:?}");
     assert_eq!(e.into_error().code(), err::ERR_DEPENDENCY_UNAVAILABLE);
     assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// S4.12b part (b), nv-stx7's R3: a GET whose unwrap the KMS refused with a status that is not the envelope's integrity
+/// (`KeyUnavailable`, quiet or busy) answers exactly today's error, the one a refused envelope (`Authentication`) gets:
+/// `Integrity::Sealed`, `IO_INTEGRITY_FAILURE`, no byte of the record and no lease left. PRESERVE: the same object with an
+/// opener that opens reads back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s412b_r3_a_get_with_a_refused_unwrap_answers_todays_exact_error() {
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(9_000, 45);
+    let o = Opts::default();
+    let mut answers = Vec::new();
+    for unavailable in [None, Some(false), Some(true)] {
+        let w = world();
+        w.engine.set_record_opener(Arc::new(XorOpener {
+            key_unavailable: unavailable,
+            ..XorOpener::default()
+        }));
+        let wr = put(&w, &ctx, BUCKET, b"refused", &bytes, &o);
+        seal_written(&w, &ctx, &wr, &bytes, &o);
+        let mut s = open(&w, &ctx, &whole(b"refused")).await.unwrap();
+        let d = drain(&mut s).await;
+        if unavailable.is_none() {
+            assert!(d.failure.is_none(), "PRESERVE: {:?}", d.failure);
+            assert_eq!(d.bytes, bytes);
+            continue;
+        }
+        assert!(d.bytes.is_empty(), "{unavailable:?}: no byte of the record");
+        assert_eq!(
+            integrity(&d.failure),
+            Some(Integrity::Sealed),
+            "{unavailable:?}"
+        );
+        answers.push(d.failure.unwrap().into_error().code());
+        assert_eq!(w.pool.stats().in_use, 0);
+    }
+    // today's error: the one a tampered envelope gets (`deny_a_tampered_sealed_record_releases_no_byte`)
+    assert_eq!(
+        answers,
+        vec![io::IO_INTEGRITY_FAILURE, io::IO_INTEGRITY_FAILURE],
+        "a refused unwrap answers exactly as a refused envelope"
+    );
 }
 
 /// A SupersedingEnvelope `0x26` row of `record` under key version `v` of key ID `[0x0D; 16]`: KEY_CONTEXT `kc`, a

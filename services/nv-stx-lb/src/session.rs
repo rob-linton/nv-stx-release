@@ -155,6 +155,9 @@ pub(crate) struct Inputs {
     /// S5.6-3a: the svc-plane CA certificates, DER, the `storage.rpc` TLS check verifies storage's chain to (the same
     /// certificates as `anchors`).
     svc_anchors: Vec<CertificateDer<'static>>,
+    /// (S4.20) The HELLO offers bit 14 `meta.meter-checkpoint`: only when `metering.append` is on and this lb has a
+    /// producer that appends ([`Inputs::with_meter_checkpoint`]).
+    meter: bool,
 }
 
 /// WP-D3-17 L2b (S4.17; operator ruling q122, XO-approved): the lb's revocation feed, SEAM-13's
@@ -444,6 +447,16 @@ impl Inputs {
         Ok(self)
     }
 
+    /// (S4.20) These inputs' sessions offer bit 14 `meta.meter-checkpoint` (`metering.append` with a producer).
+    #[cfg_attr(
+        not(feature = "bed-file-identity"),
+        allow(dead_code, reason = "only a bed build has a producer that appends")
+    )]
+    pub(crate) fn with_meter_checkpoint(mut self) -> Inputs {
+        self.meter = true;
+        self
+    }
+
     /// S5.6-3a: the svc-plane CA certificates (DER) of a product start's verified bundle, for a `tcp://` target's TLS
     /// check.
     #[cfg(not(feature = "bed-file-identity"))]
@@ -476,6 +489,7 @@ impl Inputs {
                     feed: None,
                     tcp: None,
                     svc_anchors: Vec::new(),
+                    meter: false,
                 }
                 .with_target(t, cfg)
                 // the config's generation is non-zero (the effective config refuses 0), so this never drops one
@@ -514,6 +528,7 @@ impl Inputs {
             feed: None,
             tcp: None,
             svc_anchors,
+            meter: false,
         })
     }
 }
@@ -1529,17 +1544,18 @@ impl SessionKind {
     }
 }
 
-/// The AF_UNIX offer of [`local_hello_for`]: bit 19 as the relay knob says.
+/// The AF_UNIX offer of [`local_hello_for`]: bit 19 as the relay knob says; no bit 14 (no producer appends).
 #[cfg(test)]
 pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
-    local_hello_for(kind, relay::offered())
+    local_hello_for(kind, relay::offered(), false)
 }
 
 /// The lb's own HELLO offer for a `kind` session, fixed in code (agreed with storage, #576): `CORE_V1` required, and
 /// only it, so a storage build without one of the other bits still forms a session; supported `CORE_V1`,
 /// `TRANSPORT_LOCAL_OWNED`, `PERMIT_SHA256` and `META_POLICY_STATE`. Bit 19 is offered on an exec session only when
-/// `relay` (S5.6-3a: never on a `storage.rpc` TCP session).
-fn local_hello_for(kind: SessionKind, relay: bool) -> Option<LocalHello> {
+/// `relay` (S5.6-3a: never on a `storage.rpc` TCP session). (S4.20) Bit 14 `meta.meter-checkpoint` is offered only when
+/// `meter` (`metering.append` with a producer), on every session kind, since any session may carry META.
+fn local_hello_for(kind: SessionKind, relay: bool, meter: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
@@ -1574,6 +1590,11 @@ fn local_hello_for(kind: SessionKind, relay: bool) -> Option<LocalHello> {
     // D36 (c): an exec session posts a PutObject's first windows with its Dispatch when storage offers bit 20 and a cap
     if kind == SessionKind::Exec {
         supported = supported.with(Feature::EXEC_EARLY_WINDOWS);
+    }
+    // SEAM-08 INV-RPC-05: (S4.20) the one C2 write is sent only on a session that negotiated bit 14, offered only by an
+    // lb whose producer appends
+    if meter {
+        supported = supported.with(Feature::META_METER_CHECKPOINT);
     }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
@@ -2805,7 +2826,8 @@ const BIND_WAIT: Duration = Duration::from_secs(5);
 async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, SessionError> {
     use nv_stx_rpc::exec::{method, service};
     use nv_stx_transport::local_ipc::relay::RelayPool;
-    // the slot-size knob: the pool's bytes stay POOL_BYTES at either size
+    // the slot-size knob: the pool's bytes stay relay::pool_bytes() (NVSTX_RELAY_POOL_MIB, 4 MiB by default) at either
+    // size
     let slot_size = relay::slot_size();
     let pool = match RelayPool::create(relay::pool_slots(slot_size), slot_size) {
         Ok(p) => p,
@@ -2988,7 +3010,7 @@ async fn handshake(
         return Err(SessionError::Local("the session's channel"));
     }
     // S5.6-3a: a TCP session never offers bit 19 (the relay pool is a local descriptor)
-    let ours = local_hello_for(kind, !mtls && relay::offered())
+    let ours = local_hello_for(kind, !mtls && relay::offered(), inputs.meter)
         .ok_or(SessionError::Local("the lb's feature offer"))?;
     let rng = SystemRandom::new();
     let mut nonce = [0u8; hello::NONCE_LEN];

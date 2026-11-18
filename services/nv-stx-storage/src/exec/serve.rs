@@ -50,8 +50,8 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
-    DeleteOutcome, DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current,
-    withdraw_given_up_only, written_marker,
+    DeleteOutcome, DeleteRequest, OrderStamp, WithdrawActor, WithdrawRequest, WithdrawalIds,
+    delete_current_ordered, withdraw_given_up_only, withdraw_reconciled, written_marker,
 };
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
@@ -117,6 +117,12 @@ mod repository_read;
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
 pub(in crate::exec) mod drive_tests;
+
+// S3.5 pre-key item 6: the derived-output sink with `[dev_gate] lineage` on, end to end over CP-019's pinned real
+// TiKV/PD (`#[ignore]`, run with `--ignored`), both halves read back from the store
+#[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
+#[cfg(test)]
+mod lineage_e2e_tests;
 
 /// The inline window that fits a 64 KiB frame body: 60 KiB, so an encoded `StreamEvent` fits (nv-stx8's pilot framing,
 /// 6 November 2026). A GET now sends the plan's `window_size` where the stream can carry it ([`get_window`]); this is
@@ -483,7 +489,8 @@ fn allocated(pools: &[PoolData], scope: &NamespaceScope) -> bool {
 
 /// S6.27: the kernel WRITE store scope of a request on every pool of `pools` whose allocation of the namespace has a
 /// valid placement (re-checked for capacity), in pool order; or, when no pool has one, why the first pool has none
-/// (with one pool: exactly its answer, as before S6.27).
+/// (with one pool: exactly its answer, as before S6.27). S4.5 slice 5: none while the open pools' summed free capacity
+/// would fall below the cluster repair reserve ([`placement::cluster_reserve_refusal`]).
 fn write_scopes(
     pools: &[PoolData],
     ctx: &RequestContext,
@@ -515,7 +522,11 @@ fn write_scopes(
     match (out.is_empty(), first) {
         (true, Some(r)) => Err(r),
         (true, None) => Err(placement::WriteRefusal::NoAllocation),
-        (false, _) => Ok(out),
+        (false, _) => match placement::cluster_reserve_refusal(pools, now) {
+            // S4.5 slice 5 (S11:1160): the shared repair reserve holds for every pool's writes
+            Some(r) => Err(placement::WriteRefusal::Refused(r)),
+            None => Ok(out),
+        },
     }
 }
 
@@ -553,7 +564,9 @@ fn reclaim_scope(
     let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
     // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling M1) a scrub context's relocation scope carries the repair ops only,
     // never RECLAIM, so its pool refuses every unlink (sweep, orphan, compaction source) whatever the caller does
-    let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB;
+    // (S4.12b part (b)) likewise a scrub-open context, should one ever reach here
+    let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB
+        || ctx.operation() == nv_stx_kernel::authority::op::SCRUB_OPEN;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
     let ops = match (a.gate.compacts(), scrub) {
         (true, false) => nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS,
@@ -748,6 +761,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.23 restart replay: the buckets of answered PUTs the start's replay left unpublished for a later start, emptied
     /// at each attempt; a cluster node's window rows keep them listed ([`super::bench_replay::LeftUnpublished`]).
     left_unpublished: Arc<super::bench_replay::LeftUnpublished>,
+    /// S6.23 (the SEAM-03 owner's md.cleared_at gate): the cached gate of this process's DELETE order stamps
+    /// ([`ExecHost::order_stamp`]).
+    stamp_gate: Arc<super::cleared_at_gate::StampGate>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -784,8 +800,14 @@ pub(crate) struct ExecHost<S: ExecSource> {
     early_cap: u32,
     /// S6.23 C1: the writer lease's settings ([`ExecHost::with_member_lease`]): this process's instance ID (the bed's
     /// `holders[]` row; `None`: one is minted at the start), `membership.lease_ttl_ms` and `membership.lease_renew_ms`.
-    #[cfg(feature = "bed-config-source")]
+    /// A product start keeps the defaults (no `[membership]` key outside the bed).
     member_lease: (Option<[u8; 16]>, u32, u32),
+    /// S6.23 M6a: `membership.release_after_ms` (T, checked at load: `super::membership::check_release_after`).
+    release_after_ms: u64,
+    /// S6.23 M9-1: a product start whose ClusterMembership record names this node ([`ExecHost::with_product_membership`]):
+    /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
+    /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
+    product_membership: bool,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -882,13 +904,14 @@ impl ExecHost<ProductSource> {
     }
 }
 
-/// E4c: whether a node marks its replay done without a pool. Only a pool-less node of a bed with more than one holder:
-/// there every node that answers a one-sync PUT lists its bucket in its window row first, so an empty own row proves
-/// nothing is left to replay. A single-holder bed writes no window rows, so an empty row proves nothing (#1872 review
-/// M1): such a node stays refused, as before E4c. A node with a pool waits for its own replay (`hosted`).
+/// E4c: whether a node marks its replay done without a pool. Only a pool-less node of a bed: there every node that
+/// answers a one-sync PUT lists its bucket in its window row first (S6.23 M1: on any number of nodes, a lone one too),
+/// so an empty own row proves nothing is left to replay. A start that keeps no window rows (a product source,
+/// `bed` false) proves nothing by an empty row (#1872 review M1): such a node stays refused. A node with a pool waits
+/// for its own replay (`hosted`).
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn pool_less_start(has_pool: bool, holders: usize) -> bool {
-    !has_pool && holders > 1
+pub(crate) fn pool_less_start(has_pool: bool, bed: bool) -> bool {
+    !has_pool && bed
 }
 
 /// S6.29 q121 (#2545 finding): `limits` with the start's configured keys applied, what
@@ -1052,6 +1075,7 @@ impl<S: ExecSource> ExecHost<S> {
             bench: None,
             given_up: Arc::default(),
             left_unpublished: Arc::default(),
+            stamp_gate: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
@@ -1063,12 +1087,13 @@ impl<S: ExecSource> ExecHost<S> {
             lock_seen: super::writer_lock::LockObservations::default(),
             stamp,
             early_cap: knobs.early_cap,
-            #[cfg(feature = "bed-config-source")]
             member_lease: (
                 None,
                 super::writer_lease::DEFAULT_TTL_MS,
                 super::writer_lease::DEFAULT_RENEW_MS,
             ),
+            release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
+            product_membership: false,
             #[cfg(test)]
             test_now: None,
         }
@@ -1219,6 +1244,14 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
+    /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
+    /// after [`Self::with_config_limits`].
+    #[cfg(feature = "dev-worker")]
+    pub(crate) fn inline_max(&self) -> u64 {
+        self.limits.inline_max
+    }
+
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
     /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
@@ -1230,6 +1263,7 @@ impl<S: ExecSource> ExecHost<S> {
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
+        lineage: Option<super::derived::LineageBinding>,
         time: super::derived::FolderClock,
         authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     ) -> Arc<super::derived::DerivedSink>
@@ -1239,6 +1273,11 @@ impl<S: ExecSource> ExecHost<S> {
         if grant.is_none() {
             tracing::warn!(
                 "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+            );
+        }
+        if lineage.is_some() {
+            tracing::warn!(
+                "exec: [dev_gate] lineage is on: every derived output is published with its lineage record"
             );
         }
         Arc::new(super::derived::DerivedSink {
@@ -1256,8 +1295,11 @@ impl<S: ExecSource> ExecHost<S> {
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
+            lineage,
             time,
             authz,
+            #[cfg(test)]
+            between: None,
         })
     }
 
@@ -1314,6 +1356,21 @@ impl<S: ExecSource> ExecHost<S> {
         renew_ms: u32,
     ) -> Self {
         self.member_lease = (instance, ttl_ms, renew_ms);
+        self
+    }
+
+    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_release_after(mut self, ms: u64) -> Self {
+        self.release_after_ms = ms;
+        self
+    }
+
+    /// S6.23 M9-1: the product start read a ClusterMembership record naming this node (`declared`): this host fences
+    /// its commits before its replay and runs the writer lease and the join after it (no window). Only with one-sync
+    /// on (a `bench`); `false` changes nothing.
+    pub(crate) fn with_product_membership(mut self, declared: bool) -> Self {
+        self.product_membership = declared;
         self
     }
 
@@ -1380,9 +1437,9 @@ impl<S: ExecSource> ExecHost<S> {
     /// failed read is retried every second. A node with a pool does all this in `hosted` after its replay.
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn start_without_pool(self: &Arc<Self>) {
-        // main's `ExecSource::window_source` gives the bed's holder count; a product source keeps no window (0: refused)
-        let holders = self.source.window_source().map_or(0, |(h, _)| h);
-        if !pool_less_start(!self.pools.is_empty(), holders) {
+        // main's `ExecSource::window_source` is a bed's; a product source keeps no window (refused)
+        let bed = self.source.window_source().is_some();
+        if !pool_less_start(!self.pools.is_empty(), bed) {
             return;
         }
         let host = Arc::clone(self);
@@ -1426,12 +1483,13 @@ impl<S: ExecSource> ExecHost<S> {
                 }
             }
         }
-        // #1870: every node of a multi-holder bed starts its window, a one-sync-off or two-sync node too (review L1)
+        // #1870: every node of a bed starts its window (S6.23 M1: a lone one too), a one-sync-off or two-sync node too
+        // (review L1)
         if let Some(b) = self.bench.as_ref()
             && let Some((holders, namespaces)) = window
             && super::bench_ack::starts_window(b, holders)
         {
-            self.start_window(b, holders, namespaces);
+            self.start_window(b, namespaces);
         }
         if let Some(b) = self.bench.as_ref() {
             b.mark_replayed();
@@ -1443,6 +1501,22 @@ impl<S: ExecSource> ExecHost<S> {
         );
     }
 
+    /// S6.23 M9-1: a declared product node's writer lease and join (required: no one-sync ack until held and joined),
+    /// rejoining over a release only when the replay left nothing unpublished, as [`Self::start_window`] decides it. No
+    /// namespaces and no window: a release by this node settles no window rows.
+    fn start_product_lease(&self, bench: &Arc<super::bench_ack::BenchAck>) {
+        let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
+        let left = self.left_unpublished.take();
+        let fenced = self.left_unpublished.fenced();
+        self.start_lease(
+            bench,
+            node.ok(),
+            &[],
+            (left.is_empty() && !fenced).then(|| self.left_unpublished.counts()),
+            true,
+        );
+    }
+
     /// q90 Q2: this node's NodeWindow rows over the bed metadata: settled for every namespace of the bed source, set on
     /// `bench` (listing from now on) and rewritten by their own thread. A thread that cannot start leaves the rows set
     /// and settled but never rewritten, so their buckets keep waiting elsewhere (fail closed), with one ERROR line.
@@ -1450,15 +1524,26 @@ impl<S: ExecSource> ExecHost<S> {
     fn start_window(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
-        holders: usize,
         namespaces: Vec<NamespaceScope>,
     ) {
         use super::node_window::{MdWindow, NodeWindows, PendingPlaces, spawn_ticks};
         let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
         // S6.23 C1: the writer lease first, before the window and before any PUT is served (the exec server refuses
-        // every PUT until the replay gate opens, after this): with more than one storage node no one-sync write is
-        // admitted or acked until this process holds it
-        self.start_lease(bench, holders, node.as_ref().ok().copied());
+        // every PUT until the replay gate opens, after this): on a bed (S6.23 M1: any number of nodes) no one-sync
+        // write is admitted or acked until this process holds it and its own membership entry is Joining (M2)
+        // S6.23 M6a: a released node rejoins only when its replay left nothing unpublished. S6.23 (XO design B): a
+        // record the membership fence refused is HELD, not left: it does not stop the rejoin (the second pass publishes
+        // it after it); a record is left fenced only by a failed superseded withdrawal. The rejoin writes the FINAL
+        // record with the replay's four counts
+        let left = self.left_unpublished.take();
+        let fenced = self.left_unpublished.fenced();
+        self.start_lease(
+            bench,
+            node.as_ref().ok().copied(),
+            &namespaces,
+            (left.is_empty() && !fenced).then(|| self.left_unpublished.counts()),
+            true,
+        );
         let Ok(node) = node else {
             return;
         };
@@ -1467,8 +1552,12 @@ impl<S: ExecSource> ExecHost<S> {
             rt: self.rt.clone(),
         });
         let windows = Arc::new(NodeWindows::new(node, port));
+        // S6.23 M4: while this node is Joining, its cross-node barrier waits on the membership's UNKNOWN members
+        if let Some(lease) = bench.lease() {
+            windows.gate_on(lease);
+        }
         // S6.23 restart replay: before any rewrite, the buckets the replay left unpublished stay held
-        windows.hold_replayed(self.left_unpublished.take());
+        windows.hold_replayed(left);
         windows.ready();
         bench.set_window(Arc::clone(&windows));
         let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
@@ -1482,19 +1571,31 @@ impl<S: ExecSource> ExecHost<S> {
         }
     }
 
-    /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, required with more than one storage
-    /// node (`holders`), renewed by its own thread over the bed metadata. With no node identity, an instance ID that
-    /// cannot be minted or a thread that cannot start, the lease stays installed and never held: every one-sync write
-    /// of this process takes two-sync (fail closed), with one ERROR line.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, renewed by its own thread over the bed
+    /// metadata. S6.23 M1: required on every bed node, a lone one too (no `holders > 1` exemption). S6.23 M2: held for
+    /// an ack only once the same thread has CASed this node's own ClusterMembership entry to Joining
+    /// (`super::membership`, seeded from the bed source's `holders[]`; the record is `created_on_empty` when
+    /// `namespaces`, the bed source's, is empty). S6.23 M6a: the release observer reads and settles window rows in
+    /// `namespaces`; `rejoin`: the start replay left nothing unpublished, so a row its release fenced is re-acquired
+    /// (S6.23 XO design B: with the FINAL record, carrying these counts).
+    /// With no node identity, an instance ID that cannot be minted or a thread that cannot start, the lease stays
+    /// installed and never held: every one-sync write of this process takes two-sync (fail closed), with one ERROR line.
+    /// S6.23 M9-1: a product start ([`Self::product_membership`]) passes no namespaces, seeds nothing (it joins only the
+    /// entry the record holds for it) and keeps no holders.
     fn start_lease(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
-        holders: usize,
         node: Option<nv_stx_types::id::NodeId>,
+        namespaces: &[NamespaceScope],
+        rejoin: Option<super::bench_replay::FinalCounts>,
+        required: bool,
     ) {
+        use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
-        let required = holders > 1;
+        #[cfg(feature = "bed-config-source")]
+        let holders = self.source.holder_nodes();
+        #[cfg(not(feature = "bed-config-source"))]
+        let holders = Vec::new();
         let (instance, ttl_ms, renew_ms) = self.member_lease;
         let instance = instance.or_else(|| {
             use nv_stx_types::id::IdEntropy as _;
@@ -1519,19 +1620,250 @@ impl<S: ExecSource> ExecHost<S> {
             );
             return;
         };
-        let lease = Arc::new(WriterLease::new(required, node, instance, ttl_ms, renew_ms));
-        bench.set_lease(Arc::clone(&lease));
-        if !required {
-            return;
+        let lease = WriterLease::new(required, node, instance, ttl_ms, renew_ms).require_join();
+        if let Some(counts) = rejoin {
+            lease.allow_rejoin(counts);
         }
+        let lease = Arc::new(lease);
+        bench.set_lease(Arc::clone(&lease));
         let port = Arc::new(MdLease {
             meta: self.meta.clone(),
             rt: self.rt.clone(),
         });
-        if spawn_renewals(lease, port).is_err() {
+        let join = Join {
+            port: Arc::new(MdMembership {
+                meta: self.meta.clone(),
+                rt: self.rt.clone(),
+                namespaces: namespaces.to_vec(),
+            }),
+            holders,
+            empty: namespaces.is_empty(),
+            create: !self.product_membership,
+            release_after: std::time::Duration::from_millis(self.release_after_ms),
+            // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
+            pending: Some({
+                let ack = Arc::clone(bench);
+                Arc::new(move || ack.pending_all())
+            }),
+        };
+        if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
                 "S6.23 C1: the writer lease has no renewal thread; this process's one-sync PUTs take two-sync"
             );
+        }
+    }
+
+    /// S6.23 (XO design B, reconcile on return): this start's [`super::bench_replay::Reconcile`] from this node's last
+    /// release (CP-019 `last_release_of`): its TSO bounds the release-era carriers (M1: the strict guard at every start),
+    /// and while its FINAL is not written this start reconciles (withdraws superseded release-era carriers and counts
+    /// them for the FINAL its rejoin writes).
+    ///
+    /// # Errors
+    /// The read's (the attempt fails and is retried: never a reconcile on an unread stream).
+    fn reconcile_of(&self) -> Result<super::bench_replay::Reconcile, NvStxError> {
+        let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+            .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+        let (last, done) = self
+            .rt
+            .block_on(self.meta.authority().last_release_of(node))?;
+        let Some(r) = last else {
+            return Ok(super::bench_replay::Reconcile::default());
+        };
+        // S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): an absent head lets a release-era carrier publish
+        // only above all_capable_since + the gate's cache bound; read here, BEFORE this start's rejoin, so this node is
+        // judged at its last generation, and the second pass reuses it (its first-pass classification stands). A failed
+        // read is a closed gate (every such carrier held, never published over a DELETE it cannot order)
+        // the SEAM-03 owner's ruling: for this node's OWN carriers its own row's capable_since is left out (its row must
+        // still be current and list the capability): its own DELETE of a key whose one-sync ack is unsettled waits for
+        // that ack (`bench_ack::fence_key_writer`, INV-IO-45), and it admits no write before its second pass ends
+        let absent_after_ns = match self.rt.block_on(self.meta.authority().md_capability_gate(
+            nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
+            Some(node),
+        )) {
+            Ok(gate) => super::bench_replay::absent_after_ns(&gate, self.member_lease.2),
+            Err(e) => {
+                tracing::warn!(
+                    code = %e.code(),
+                    "S6.23: the md.cleared_at gate could not be read at the start; a released node's answered PUTs on \
+                     absent heads are held"
+                );
+                i64::MAX
+            }
+        };
+        Ok(super::bench_replay::Reconcile {
+            release_ns: super::route_put::tso_ns(r.release_tso),
+            withdraw: !done,
+            pending_final: !done,
+            absent_after_ns,
+        })
+    }
+
+    /// S6.23 (the SEAM-03 owner's md.cleared_at gate): THE stamp-or-not decision of this process's DELETEs
+    /// ([`super::cleared_at_gate::StampGate::order_stamp`]): the cached gate, keyed by this process's lease generation and
+    /// the ClusterMembership revision its lease thread read last, re-read at most every renewal interval (CP-019
+    /// `md_capability_gate`, `md.cleared_at`). To stamp unconditionally, this would answer `OrderStamp::Gated` of the
+    /// current revision; never without the gate (old readers).
+    ///
+    /// # Errors
+    /// `MD_AUTHORITY_UNAVAILABLE` (retryable) when the gate could not be read (never a closed gate, HIGH-1).
+    fn order_stamp(&self) -> Result<OrderStamp, NvStxError> {
+        let (key, renew) = self.stamp_gate_key();
+        self.stamp_gate
+            .order_stamp(key, std::time::Instant::now(), renew, || {
+                self.read_stamp_gate()
+            })
+    }
+
+    /// S6.23 HIGH-1: [`Self::order_stamp`] over a gate read now (the cached one dropped), for a DELETE whose stamping
+    /// transaction met another membership revision.
+    ///
+    /// # Errors
+    /// As [`Self::order_stamp`]'s.
+    fn fresh_order_stamp(&self) -> Result<OrderStamp, NvStxError> {
+        let (key, _) = self.stamp_gate_key();
+        self.stamp_gate
+            .fresh_stamp(key, std::time::Instant::now(), || self.read_stamp_gate())
+    }
+
+    /// The stamp gate's cache key and renewal interval.
+    fn stamp_gate_key(&self) -> (super::cleared_at_gate::GateKey, std::time::Duration) {
+        let lease = self.bench.as_ref().and_then(|b| b.lease());
+        let key = super::cleared_at_gate::GateKey {
+            lease_generation: lease.as_ref().map_or(0, |l| l.generation()),
+            membership_revision: lease.as_ref().map_or(0, |l| l.membership_revision()),
+        };
+        let renew = lease.as_ref().map_or_else(
+            || std::time::Duration::from_millis(u64::from(self.member_lease.2)),
+            |l| l.renew_interval(),
+        );
+        (key, renew)
+    }
+
+    /// One read of the md.cleared_at gate (CP-019 `md_capability_gate`).
+    fn read_stamp_gate(
+        &self,
+    ) -> Result<nv_stx_metadata::records::node_md_capabilities::CapabilityGate, NvStxError> {
+        self.rt.block_on(self.meta.authority().md_capability_gate(
+            nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
+            None,
+        ))
+    }
+
+    /// The start replay of every pool (`bench_replay`), each against its own allocations' floors (S6.27, the SEAM-04
+    /// owner's Q2: one per pool, never one for the set), under `reconcile`. Answers the namespaces replayed.
+    ///
+    /// # Errors
+    /// The first pool's failure ([`Self::bench_replay`]).
+    fn replay_pools(
+        &self,
+        drives: &DriveSet<OpenPool>,
+        pools: &[PoolData],
+        upto: Option<u64>,
+        quarantine: &super::bench_replay::Quarantine,
+        reconcile: super::bench_replay::Reconcile,
+    ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
+        let mut scopes: Vec<NamespaceScope> = Vec::new();
+        // q79 slice 4: a v5 carrier's earlier records may sit on any of the node's pools
+        let node: Vec<_> = drives
+            .each()
+            .zip(pools)
+            .map(|((_, open), p)| (open.store(), &p.allocations[..]))
+            .collect();
+        for ((_, open), p) in drives.each().zip(pools) {
+            for s in self.bench_replay(
+                open.store(),
+                &p.allocations,
+                &node,
+                upto,
+                quarantine,
+                reconcile,
+            )? {
+                if !scopes.contains(&s) {
+                    scopes.push(s);
+                }
+            }
+        }
+        Ok(scopes)
+    }
+
+    /// S6.23 (XO design B, reconcile on return): the second pass of a returning released node's start. It waits, at most
+    /// [`REJOIN_WAIT`] (or three renewals), for the lease thread's rejoin (`WriterLease::acquired`: the row re-acquired
+    /// at a new generation, unfenced, with its FINAL), then replays the pools once more with withdrawal on and no FINAL
+    /// pending: the held carriers (their own segments are all the floor left unsettled) publish as ordinary
+    /// publications under the new generation, a carrier superseded since the FINAL is withdrawn (WARN: its FINAL counted
+    /// it late_published, an over-count by that race, never an under-count), and one still unorderable stays held. A
+    /// lease that was not re-acquired, or a pass that fails, leaves every held record kept (its segments off the floor,
+    /// its records held from the sweep), never withdrawn or dropped: the next start publishes it in its ordinary replay
+    /// (one ERROR line).
+    fn second_pass(
+        &self,
+        drives: &DriveSet<OpenPool>,
+        pools: &[PoolData],
+        upto: Option<u64>,
+        reconcile: super::bench_replay::Reconcile,
+    ) {
+        let Some(lease) = self.bench.as_ref().and_then(|b| b.lease()) else {
+            tracing::error!(
+                "S6.23: a released node's held answered PUTs have no lease to rejoin with; kept for the next start"
+            );
+            return;
+        };
+        let bound = REJOIN_WAIT.max(lease.renew_interval().saturating_mul(3));
+        let started = std::time::Instant::now();
+        loop {
+            match lease.acquired() {
+                Some(true) => break,
+                Some(false) => {
+                    tracing::error!(
+                        "S6.23: this released node did not rejoin (its lease was refused); its held answered PUTs are \
+                         kept (never dropped) for the next start"
+                    );
+                    return;
+                }
+                None if started.elapsed() >= bound => {
+                    tracing::error!(
+                        bound_ms = bound.as_millis(),
+                        "S6.23: this released node's rejoin did not commit within its bound; its held answered PUTs \
+                         are kept (never dropped) for the next start"
+                    );
+                    return;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        // the first pass's gate (`absent_after_ns`, read before the rejoin) is kept: each held record is decided here as
+        // its first pass classified it for the FINAL
+        let pass = super::bench_replay::Reconcile {
+            withdraw: true,
+            pending_final: false,
+            ..reconcile
+        };
+        let quarantine = super::bench_replay::Quarantine::new();
+        let before = self.left_unpublished.counts();
+        self.left_unpublished.clear();
+        // its own thread, as the first pass: this one is inside the runtime, where `block_on` panics
+        let done = std::thread::scope(|s| {
+            s.spawn(|| self.replay_pools(drives, pools, upto, &quarantine, pass))
+                .join()
+        });
+        let after = self.left_unpublished.counts();
+        self.left_unpublished.clear();
+        match done {
+            Ok(Ok(_)) => tracing::warn!(
+                late_published = before.late_published,
+                still_held = after.late_published,
+                superseded_in_window = after.superseded,
+                held_unresolved = after.held_unresolved,
+                "S6.23: this released node rejoined and its second pass published its held answered PUTs"
+            ),
+            Ok(Err(f)) => tracing::error!(
+                code = %f.error.code(),
+                "S6.23: the second pass after the rejoin failed; its held answered PUTs are kept (never dropped), and \
+                 the next start publishes them"
+            ),
+            Err(_) => tracing::error!(
+                "S6.23: the second pass after the rejoin panicked; its held answered PUTs are kept for the next start"
+            ),
         }
     }
 
@@ -1551,6 +1883,7 @@ impl<S: ExecSource> ExecHost<S> {
         node: &[(&nv_stx_cp_014_xfs_store::store::XfsStore, &[Allocation])],
         upto: Option<u64>,
         quarantine: &super::bench_replay::Quarantine,
+        reconcile: super::bench_replay::Reconcile,
     ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
         use super::bench_replay::{MdReplay, deadline, replay_namespace_quarantining};
         use nv_stx_kernel::ids::{self, Storage};
@@ -1678,6 +2011,8 @@ impl<S: ExecSource> ExecHost<S> {
                 link: Box::new(move |entry, carrier| read_link(node, cap, entry, carrier)),
                 given_up: Arc::clone(&self.given_up),
                 left: Arc::clone(&self.left_unpublished),
+                reconcile,
+                held: super::bench_replay::HeldRecords::default(),
             };
             let found = metas.len();
             let holds = Unpublished::of(&metas);
@@ -1699,10 +2034,35 @@ impl<S: ExecSource> ExecHost<S> {
                 quarantine,
                 &scan_quarantined,
             )?;
+            // S6.23 (XO design B): this namespace's part of the FINAL record's counts
+            self.left_unpublished.note_counts(&n);
             // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
             // skips them. A refused meta was not published, so its namespace's segments stay off the floor (review M2)
+            // S6.23 (XO design B, per-record holds): a HELD record keeps only its own carrier segment off the floor and
+            // its records from the sweep; every other segment settles, so it never pins the namespace's floor
+            let (held_carriers, held_segments, held_chained) = port.held.take();
             if super::bench_replay::floor_may_advance(&n) {
-                settle_floor(store, &read, &scanned, "start");
+                if held_carriers.is_empty() {
+                    settle_floor(store, &read, &scanned, "start");
+                } else {
+                    let settle = super::bench_replay::floor_segments(&scanned, &held_carriers);
+                    settle_floor(store, &read, &settle, "start");
+                    self.reclaim.hold(held_segments);
+                    if held_chained {
+                        self.reclaim
+                            .hold_orphans(*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+                    }
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        held = n.held,
+                        held_unresolved = n.held_unresolved,
+                        reconciled_superseded = n.reconciled_superseded,
+                        held_segments = held_carriers.len(),
+                        settled_segments = settle.len(),
+                        "BENCH REPLAY: a released node's answered PUTs are held; only their own segments stay off \
+                         the replay floor"
+                    );
+                }
             } else {
                 // their records have no metadata row, so the sweep would take them as orphans: kept
                 holds.hold(&self.reclaim, &scope);
@@ -1710,6 +2070,7 @@ impl<S: ExecSource> ExecHost<S> {
                     namespace = %scope.namespace,
                     refused = n.refused,
                     quarantined = n.quarantined,
+                    kept_versioned = n.kept_versioned,
                     segments = scanned.len(),
                     "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, a bucket not \
                      Active, or a writer lock) or quarantined; their segments stay off the replay floor and every \
@@ -1732,7 +2093,11 @@ impl<S: ExecSource> ExecHost<S> {
                 settled = n.settled,
                 refused = n.refused,
                 withdrawn = n.withdrawn,
+                held = n.held,
+                held_unresolved = n.held_unresolved,
+                reconciled_superseded = n.reconciled_superseded,
                 replay_quarantined = n.quarantined,
+                kept_versioned = n.kept_versioned,
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
@@ -1996,9 +2361,33 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // followed by a start with it off still publishes every answered PUT; the switch only chooses how new PUTs
         // are written
         {
+            // S6.23 M6a (review HIGH-2): a node of the membership fences its write commits on its own MemberLease row
+            // BEFORE its replay publishes anything: a released node's replay (and, later, its live publication) commits
+            // nothing over a DELETE committed after its release; its records are kept and their buckets held (M6b)
+            #[cfg(feature = "bed-config-source")]
+            if let Some(b) = self.bench.as_ref()
+                && let Some((holders, _)) = self.source.window_source()
+                && super::bench_ack::starts_window(b, holders)
+                && let Ok(node) =
+                    nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+            {
+                let fresh_ms = super::membership::self_fence_bound_ms(self.member_lease.1);
+                self.meta.authority().install_member_fence(node, fresh_ms);
+            }
+            // S6.23 M9-1: a product node the ClusterMembership record names fences its commits the same way (no window)
+            if self.product_membership
+                && self.bench.is_some()
+                && let Ok(node) =
+                    nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+            {
+                let fresh_ms = super::membership::self_fence_bound_ms(self.member_lease.1);
+                self.meta.authority().install_member_fence(node, fresh_ms);
+            }
+            // S6.23 (XO design B): a fenced member reads its last release at each start attempt (`reconcile_of`)
+            let member = self.meta.authority().member_fence_installed();
             // both run on their own thread: this one is inside the runtime, where `block_on` panics. A failed attempt is
             // retried with backoff until one succeeds (review M3, raised to HIGH): nothing is served meanwhile
-            let (scopes, upto) = super::bench_ack::replay_until_done(
+            let (scopes, upto, reconcile) = super::bench_ack::replay_until_done(
                 |quarantine| {
                     // S6.23: only the attempt that succeeds names the buckets it left unpublished
                     self.left_unpublished.clear();
@@ -2013,29 +2402,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                             let upto = Some(super::bench_ack::seed_commit_clock(
                                 self.rt.block_on(self.meta.authority().current_ts()),
                             )?);
-                            // S6.27 (SEAM-04 owner's Q2): every pool is scanned for carriers, each against its own
-                            // allocations' replay floors (one per pool, never one for the set)
-                            let mut scopes: Vec<NamespaceScope> = Vec::new();
-                            // q79 slice 4: a v5 carrier's earlier records may sit on any of the node's pools
-                            let node: Vec<_> = drives
-                                .each()
-                                .zip(&pools)
-                                .map(|((_, open), p)| (open.store(), &p.allocations[..]))
-                                .collect();
-                            for ((_, open), p) in drives.each().zip(&pools) {
-                                for s in self.bench_replay(
-                                    open.store(),
-                                    &p.allocations,
-                                    &node,
-                                    upto,
-                                    quarantine,
-                                )? {
-                                    if !scopes.contains(&s) {
-                                        scopes.push(s);
-                                    }
-                                }
-                            }
-                            Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto))
+                            // S6.23 (XO design B): this node's last release, read at each attempt (fail closed: a
+                            // failed read fails the attempt, retried); a node of no membership reconciles nothing
+                            let reconcile = if member {
+                                self.reconcile_of()?
+                            } else {
+                                super::bench_replay::Reconcile::default()
+                            };
+                            let scopes =
+                                self.replay_pools(&drives, &pools, upto, quarantine, reconcile)?;
+                            Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto, reconcile))
                         })
                         .join()
                         .unwrap_or_else(|_| {
@@ -2045,16 +2421,33 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 },
                 super::bench_ack::start_replay_pause,
             );
-            // q90 Q2: with more than one storage node, this node's window rows exist before any one-sync write is
-            // admitted: the crashed process's rows are settled (their drained buckets dropped), then rewritten by
-            // their own thread. Every node of such a bed starts them, a two-sync one included: its reads wait on
-            // the others' (`starts_window`). A bed's only: a product source keeps no window (`ExecSource::window_source`)
+            // q90 Q2: this node's window rows exist before any one-sync write is admitted: the crashed process's rows
+            // are settled (their drained buckets dropped), then rewritten by their own thread. Every node of a bed
+            // starts them (S6.23 M1: a lone one too), a two-sync one included: its reads wait on the others'
+            // (`starts_window`). A bed's only: a product source keeps no window (`ExecSource::window_source`)
             #[cfg(feature = "bed-config-source")]
             if let Some(b) = self.bench.as_ref()
                 && let Some((holders, namespaces)) = self.source.window_source()
                 && super::bench_ack::starts_window(b, holders)
             {
-                self.start_window(b, holders, namespaces);
+                self.start_window(b, namespaces);
+            }
+            // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
+            // window (multi-node product writes stay two-sync, `bench_ack::catalog_fallback`)
+            if self.product_membership
+                && let Some(b) = self.bench.as_ref()
+            {
+                self.start_product_lease(b);
+            }
+            // S6.23 (XO design B, reconcile on return): the second pass. Its first pass held answered PUTs the membership
+            // fence refused; once the lease thread's rejoin committed (the node unfenced at its new lease generation,
+            // with the FINAL), they are published here as ordinary publications (G3, strict for release-era ones). It
+            // runs BEFORE `replayed` is set below, so no local write of this process (a PUT, a DELETE: every write kind
+            // is refused by `replay_write_gate` until then) is admitted before the second pass ends: a held key's late
+            // publication never races a newer local writer that would not wait for it (the held carriers are not in
+            // the ack state's keys or window rows)
+            if reconcile.pending_final && self.left_unpublished.counts().late_published > 0 {
+                self.second_pass(&drives, &pools, upto, reconcile);
             }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
@@ -2180,7 +2573,12 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
         #[cfg(feature = "provider-cp-011")]
         if matches!(self.keys, KeyProviderHandle::Present(_)) {
-            engine.set_record_opener(Arc::new(crate::cp011::Cp011Opener::new(self.keys.clone())));
+            let opener: Arc<dyn nv_stx_object_io::pipeline::seal::RecordOpener> =
+                Arc::new(crate::cp011::Cp011Opener::new(self.keys.clone()));
+            engine.set_record_opener(Arc::clone(&opener));
+            // S4.12b part (b): the parity scrub verifies a sealed stripe's lost data member with the same opener, under
+            // the kernel's scrub-open context only (never a request's)
+            self.reclaim.set_record_opener(opener);
         }
         let _ = self.data.set(DataPath {
             engine,
@@ -2228,6 +2626,20 @@ pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthorit
     Option<nv_stx_metadata::records::publication::ManifestRootRef>,
     Result<DeleteOutcome, NvStxError>,
 ) {
+    delete_steps_ordered(meta, req, fp, OrderStamp::None).await
+}
+
+/// S6.23 (the md.cleared_at gate): [`delete_steps`] whose DELETE writes its order stamp under `stamp`
+/// (`ExecHost::order_stamp`, the one stamp-or-not decision; object-io `delete_current_ordered`).
+pub(super) async fn delete_steps_ordered<M: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &M,
+    req: &DeleteRequest<'_>,
+    fp: Option<W6>,
+    stamp: OrderStamp,
+) -> (
+    Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    Result<DeleteOutcome, NvStxError>,
+) {
     let root_before = match MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo) {
         Ok(scope) => {
             let t = super::spans::Timer::start();
@@ -2243,10 +2655,10 @@ pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthorit
     let t = super::spans::Timer::start();
     let deleted = match fp {
         Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, req.commit_id)),
-        Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
+        Some(p @ W6::AfterCommitBeforeReply) => delete_current_ordered(meta, req, stamp)
             .await
             .and_then(|_| Err(failpoint::ambiguous(p, req.commit_id))),
-        None => delete_current(meta, req).await,
+        None => delete_current_ordered(meta, req, stamp).await,
     };
     t.end("cp019.delete", deleted.is_ok());
     (root_before, deleted)
@@ -2442,6 +2854,63 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::reclaim::ScrubMint
             }
         })
     }
+
+    /// S4.12b part (b) (SEAM-14/SEAM-15 owner nv-stx7's conditions 1-3): the kernel's scrub-open context for one
+    /// stripe of `bucket`, from the namespace's live view with that bucket read now (`ExecReads::recovery_live`), under
+    /// this instance's own admission and admitted cluster, with a fresh request ID and a 10 s deadline; a view not read or
+    /// a refused mint is logged (namespace, code) and the stripe's sealed members stay unverifiable this pass.
+    fn mint_open(
+        &self,
+        scope: NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> nv_stx_object_io::pipeline::scrub_open::MintedOpen<'_, Arc<RequestContext>> {
+        use nv_stx_types::id::IdEntropy;
+        Box::pin(async move {
+            let local = self.live.local;
+            let live = match self
+                .live
+                .reads
+                .recovery_live(local, &*self.live.admitted, scope, &[bucket])
+                .await
+            {
+                Ok(l) => l,
+                Err(f) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        code = %f.error.code(),
+                        "exec: no scrub-open context for a stripe (the live view was not read)"
+                    );
+                    return None;
+                }
+            };
+            let mut request = [0u8; 16];
+            super::entropy::OsEntropy::new().fill(&mut request).ok()?;
+            let request = nv_stx_types::id::RequestId::from_bytes(request).ok()?;
+            let deadline = nv_stx_errors::Deadline::after(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(10),
+            );
+            match nv_stx_kernel::authority::mint_scrub_open_context(
+                &live,
+                &local,
+                scope,
+                self.cluster,
+                bucket,
+                request,
+                deadline,
+            ) {
+                Ok(ctx) => Some(ctx),
+                Err(e) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        error = ?e,
+                        "exec: the kernel refused a stripe's scrub-open context"
+                    );
+                    None
+                }
+            }
+        })
+    }
 }
 
 /// WP-D1-07 task 5 slice 2: the `object.committed` feed's thread, one pass every [`FEED_TICK`] for the life of the
@@ -2483,6 +2952,11 @@ fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
 
 /// Option (A), S6.20 E5: how often the replay-floor thread looks for segments this process closed.
 pub(crate) const FLOOR_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// S6.23 (XO design B): the least a returning released node's start waits for its lease thread's rejoin before the
+/// second pass (`ExecHost::second_pass`; three renewals when longer). Past it the held answered PUTs are kept for the
+/// next start, never dropped.
+pub(crate) const REJOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Option (A), S6.20 E5: how long one pass waits for the publications answered before it to settle (longer than one
 /// publication's settle budget); past it the pass lists nothing and the next one tries again.
@@ -2688,7 +3162,7 @@ fn answered_chunks(
 /// ID (SEAM-02 INV-DM-24).
 /// q79 C8c: with each withdrawn given-up Complete's upload (`uploads`, parallel to the list), the ID of the `gc.handoff`
 /// that wakes the upload's reclaim gate in the withdrawal's transaction (SEAM-02 0x0022).
-fn mint_withdrawal_ids(
+pub(crate) fn mint_withdrawal_ids(
     uploads: &[Option<nv_stx_types::id::UploadId>],
 ) -> Option<Vec<WithdrawalIds>> {
     uploads
@@ -4553,12 +5027,23 @@ impl<S: ExecSource> SessionExec<S> {
             events,
             window: None,
         };
-        // S6.25 slices 1 and 2b: the local fence, the cross-node barrier and the transaction's window check, in one place
-        // a bed's holders[] (`ExecSource::holder_nodes`); a product source keeps no window and so drains no other node
+        // S6.25 slices 1 and 2b, S6.23 M3: the local fence, the cross-node barrier and the transaction's window check, in
+        // one place, over every node with a NodeWindow row in the namespace, read fresh (never the bed's holders[]); a
+        // product source keeps no window and so drains no other node
         #[cfg(feature = "bed-config-source")]
-        let holders = self.host.source.holder_nodes();
+        let bed = super::writer_lock::BedWindows {
+            meta: self.host.meta.authority(),
+            ns: *admitted.ctx.scope(),
+        };
+        #[cfg(feature = "bed-config-source")]
+        let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> =
+            if self.host.source.window_source().is_some() {
+                Some(&bed)
+            } else {
+                None
+            };
         #[cfg(not(feature = "bed-config-source"))]
-        let holders: Vec<nv_stx_types::id::NodeId> = Vec::new();
+        let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> = None;
         // this node is its service identity's node (as `start_window`'s), never its window: review HIGH-1
         let own =
             nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
@@ -4566,7 +5051,7 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.meta.authority(),
             &self.host.rt,
             self.host.bench.as_ref(),
-            &holders,
+            windows,
             own,
             admitted.ctx.deadline(),
             req,
@@ -5316,11 +5801,20 @@ impl<S: ExecSource> SessionExec<S> {
             Some(Some(id)) => Some(id),
             Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
         };
-        // E3b-2 HIGH fix: a DELETE takes no commit time today (`now_ns` is advisory), so an answered one-sync PUT's
-        // head-age guard never compares against it and it needs no key writer fence: a DELETE that commits first leaves
-        // no head, and the answered PUT still publishes (pinned by `e3b_a_delete_before_the_publication_keeps_its_audit`).
-        // Once S6.23's `Deleted{order_ts}` tombstone gives it a commit time, it calls `bench_ack::fence_key_writer`
-        // before taking it, as the normal-path PUT and the Complete do.
+        // E3b-2 HIGH fix, as planned for S6.23's DELETE order stamp (XO ruling on Q4): an unversioned DELETE now takes
+        // an order time (its transaction's TSO, `ObjectHead.cleared_at_tso`) that an answered one-sync PUT's head-age
+        // guard compares against, so it is a key writer: it fences the key first (`bench_ack::fence_key_writer`: every
+        // answered PUT of the key on this node settles before it, and none is answered early until it ends), as the
+        // normal-path PUT and the Complete do. SEAM-05 INV-IO-45
+        let fence = match super::bench_ack::fence_key_writer(
+            self.host.bench.as_ref(),
+            bucket,
+            key.as_bytes(),
+            a.ctx.deadline(),
+        ) {
+            Ok(f) => f,
+            Err(e) => return failure(RpcStatus::AuthorityUnavailable, &e),
+        };
         // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
         let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
         // S6.23 D2-2: each withdrawal's `io.object.withdrawn` record IDs, kernel-minted before the transaction
@@ -5370,7 +5864,12 @@ impl<S: ExecSource> SessionExec<S> {
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
-        let done = delete_commit(
+        // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above. A gate
+        // that could not be read writes no stamp here: a removed version leaves an emptied head with no stamp, which a
+        // late publication holds on (`held_unresolved`); a key with no current version goes on to `stamp_cleared`,
+        // which refuses the DELETE retryable instead (HIGH-1)
+        let stamp = self.host.order_stamp().unwrap_or(OrderStamp::None);
+        let done = delete_commit_ordered(
             self.host.meta.authority(),
             &self.host.rt,
             self.host.failpoints.at(&a.ctx, bucket, &key),
@@ -5378,6 +5877,7 @@ impl<S: ExecSource> SessionExec<S> {
             &self.host.sealer,
             cap,
             &req,
+            stamp,
         );
         match done {
             Ok((deleted, _root, marker)) => {
@@ -5424,6 +5924,16 @@ impl<S: ExecSource> SessionExec<S> {
                 }))
             }
             Err(e) => {
+                // S6.23 (XO ruling on Q4): no current version to remove (a concurrent DELETE won): the 204 still orders
+                // this DELETE after an answered PUT a released node may publish late (its order stamp); a stamp that
+                // fails answers its error, never the 204
+                if e.code() == io::IO_NOT_FOUND
+                    && let Err(s) = self.stamp_cleared(a, bucket, &key)
+                {
+                    tracing::info!(code = %s.code(), "exec: DELETE order stamp refused");
+                    return failure(engine_status(&s), &s);
+                }
+                drop(fence);
                 let status = if e.code() == err::ERR_UNSUPPORTED {
                     RpcStatus::MethodUnsupported
                 } else {
@@ -5437,6 +5947,66 @@ impl<S: ExecSource> SessionExec<S> {
                 failure(status, &e)
             }
         }
+    }
+
+    /// S6.23 (XO ruling on Q4; the SEAM-03 owner's ObjectHead field 10 and Q-B): the order stamp of a DELETE of `key`
+    /// that found no current version (object-io `stamp_cleared`: on an unversioned bucket only, while the md.cleared_at
+    /// gate is open, [`ExecHost::order_stamp`]; a versioned bucket answers no one-sync PUT), so an answered one-sync PUT a released node publishes late is ordered
+    /// against this DELETE instead of resurrecting the key. Under the key writer fence the caller holds. Answers whether
+    /// a stamp was written.
+    ///
+    /// S6.23 HIGH-1 (nv-stx5's C1 ruling: a join between the gate and the stamp aborts): only a gate actually read
+    /// closed skips the stamp. A gate that moved under the stamping transaction is dropped, re-read once and the stamp
+    /// retried once; a gate that cannot be read, or moves again, refuses the DELETE retryable. Never `Ok` with an open
+    /// gate and no stamp: the absent-head bound would let a late publication resurrect the key.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` on an entropy failure; `MD_AUTHORITY_UNAVAILABLE` (retryable, S3 503) when the gate cannot be
+    /// read or moved twice; the stamp transaction's.
+    fn stamp_cleared(
+        &self,
+        a: &Admitted,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<bool, NvStxError> {
+        // S6.23 (the md.cleared_at gate): the one stamp-or-not decision; each attempt mints a fresh CommitId and
+        // marker generation (SEAM-05 INV-IO-03; a moved attempt wrote nothing)
+        super::cleared_at_gate::clear_ordered(
+            || self.host.order_stamp(),
+            || self.host.fresh_order_stamp(),
+            |stamp| self.stamp_cleared_once(a, bucket, key, stamp),
+        )
+    }
+
+    /// One stamping transaction of [`Self::stamp_cleared`] under `stamp`, with a freshly minted commit identity.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` on an entropy failure; the stamp transaction's.
+    fn stamp_cleared_once(
+        &self,
+        a: &Admitted,
+        bucket: BucketId,
+        key: &ObjectKey,
+        stamp: OrderStamp,
+    ) -> Result<nv_stx_object_io::pipeline::delete::ClearOutcome, NvStxError> {
+        use nv_stx_object_io::pipeline::delete::{ClearRequest, stamp_cleared};
+        let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let commit_id =
+            ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()).map_err(|_| internal())?;
+        let marker_generation = ids::mint::<Storage, InternalGenerationKind>(&mut OsEntropy::new())
+            .map_err(|_| internal())?;
+        self.host.rt.block_on(stamp_cleared(
+            self.host.meta.authority(),
+            &ClearRequest {
+                ctx: &a.ctx,
+                bucket,
+                key,
+                commit_id,
+                marker_generation,
+                stamp,
+            },
+        ))
     }
 
     /// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker, admitted under an
@@ -5455,10 +6025,32 @@ impl<S: ExecSource> SessionExec<S> {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
         let gone = NvStxError::builder(io::IO_NOT_FOUND).build();
+        // S6.23 (XO ruling on Q4): a key writer, as the key DELETE (its order stamp below)
+        let fence = match super::bench_ack::fence_key_writer(
+            self.host.bench.as_ref(),
+            bucket,
+            key.as_bytes(),
+            a.ctx.deadline(),
+        ) {
+            Ok(f) => f,
+            Err(e) => return failure(RpcStatus::AuthorityUnavailable, &e),
+        };
+        // S6.23 (XO ruling on Q4; the SEAM-03 owner's Q-B): the DELETE of a key with no current version writes its order
+        // stamp, so an answered one-sync PUT a released node publishes late never resurrects the key over it; a stamp
+        // that fails answers its error, never the 204
+        let stamped = |s: &Self| match s.stamp_cleared(a, bucket, &key) {
+            Ok(_) => failure(engine_status(&gone), &gone),
+            Err(e) => {
+                tracing::info!(code = %e.code(), "exec: blind DELETE order stamp refused");
+                failure(engine_status(&e), &e)
+            }
+        };
         let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
-        // nothing given up: no transaction at all
+        // nothing given up: no withdrawal transaction, only the stamp
         if withdraw.is_empty() {
-            return failure(engine_status(&gone), &gone);
+            let answer = stamped(self);
+            drop(fence);
+            return answer;
         }
         // S6.23 D2-2: each withdrawal's audit record, minted once here, so a settling re-run writes the same records
         let uploads = self.host.given_up.uploads_of(bucket, &key, &withdraw);
@@ -5500,7 +6092,9 @@ impl<S: ExecSource> SessionExec<S> {
                 }
                 // every listed commit is settled now (withdrawn here or before), so none is offered again
                 self.host.given_up.withdrawn(bucket, &key, &withdraw);
-                failure(engine_status(&gone), &gone)
+                let answer = stamped(self);
+                drop(fence);
+                answer
             }
             Err(e) => {
                 let status = engine_status(&e);
@@ -6127,15 +6721,38 @@ pub(crate) fn withdraw_commit<Md: nv_stx_metadata::authority::MetadataAuthority>
     sealer: &AuditSealer,
     req: &WithdrawRequest<'_>,
 ) -> Result<nv_stx_object_io::pipeline::delete::Withdrawn, NvStxError> {
+    withdraw_commit_as(meta, rt, sealer, req, WithdrawActor::Delete)
+}
+
+/// [`withdraw_commit`] by `actor`: S6.23 M6b-2, a returning released node's start reconcile of its own pending acks
+/// (`WithdrawActor::Reconcile`, object-io's `withdraw_reconciled`), with the same settling re-run and T1 reserve step.
+///
+/// # Errors
+/// As [`withdraw_commit`].
+pub(crate) fn withdraw_commit_as<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    sealer: &AuditSealer,
+    req: &WithdrawRequest<'_>,
+    actor: WithdrawActor,
+) -> Result<nv_stx_object_io::pipeline::delete::Withdrawn, NvStxError> {
+    let run = || async {
+        match actor {
+            WithdrawActor::Delete => withdraw_given_up_only(meta, req).await,
+            WithdrawActor::Reconcile { service, action } => {
+                withdraw_reconciled(meta, req, service, action).await
+            }
+        }
+    };
     let done = rt.block_on(async {
-        match withdraw_given_up_only(meta, req).await {
+        match run().await {
             // SEAM-05 INV-IO-21: an undetermined withdrawal is settled by running it again, never by a blind replay:
             // its marker read skips what landed, and a late landing writes the same Abandoned bytes
             Err(e) if e.effect() == Effect::Unknown => {
                 tracing::info!(
                     "exec: blind DELETE withdrawal undetermined; settling by re-reading its markers"
                 );
-                withdraw_given_up_only(meta, req).await
+                run().await
             }
             done => done,
         }
@@ -6170,19 +6787,38 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
     sealer: &AuditSealer,
     cap: [u8; 16],
     req: &DeleteRequest<'_>,
-) -> Result<
-    (
-        InternalGenerationId,
-        Option<nv_stx_metadata::records::publication::ManifestRootRef>,
-        Option<nv_stx_object_io::pipeline::delete::WrittenMarker>,
-    ),
-    NvStxError,
-> {
+) -> Result<DeleteCommitted, NvStxError> {
+    delete_commit_ordered(meta, rt, fp, reclaim, sealer, cap, req, OrderStamp::None)
+}
+
+/// What [`delete_commit`] answers: the removed generation, the version's root and the delete marker written.
+pub(crate) type DeleteCommitted = (
+    InternalGenerationId,
+    Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    Option<nv_stx_object_io::pipeline::delete::WrittenMarker>,
+);
+
+/// S6.23 (the md.cleared_at gate): [`delete_commit`] whose DELETE writes its order stamp under `stamp`
+/// ([`delete_steps_ordered`]).
+///
+/// # Errors
+/// As [`delete_commit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delete_commit_ordered<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    fp: Option<W6>,
+    reclaim: &Reclaimer,
+    sealer: &AuditSealer,
+    cap: [u8; 16],
+    req: &DeleteRequest<'_>,
+    stamp: OrderStamp,
+) -> Result<DeleteCommitted, NvStxError> {
     let (ctx, bucket, key, generation, commit_id) =
         (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
     let done = rt.block_on(async {
         // the version's root read, then the DELETE's transaction, each its own span class (`delete_steps`)
-        let (root_before, deleted) = delete_steps(meta, req, fp).await;
+        let (root_before, deleted) = delete_steps_ordered(meta, req, fp, stamp).await;
         match deleted {
             // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
             Err(e) if e.effect() == Effect::Unknown => {
@@ -6319,18 +6955,22 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
-        // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE): one storage node answers a Complete one-sync, several
-        // only under CP-017's cross-node barrier (C8d), installed here AND advertised by every holder's fresh window row
-        // (XO must-fix (1): a peer on an older build, or one rolled back, has no barrier); none, unknown, or several
-        // without it take two-sync, decided before anything is written
-        let holders = self.host.source.window_source().map(|(holders, _)| holders);
+        // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE), S6.23 M3: a Complete answers one-sync only on a start
+        // that keeps a window, under CP-017's cross-node barrier (C8d), installed here AND advertised by the fresh window
+        // row of every ack-capable member of the membership record (XO must-fix (1): a peer on an older build, or one
+        // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written
+        let window = self.host.source.window_source().is_some();
         if !super::complete_sync::one_sync_membership(
-            holders,
+            window,
             self.host.reclaim.live().has_remote()
-                && holders.is_some_and(|n| {
-                    super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope(), n)
-                }),
+                && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
         ) {
+            ack.fell_back();
+            return two_sync();
+        }
+        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // one-sync Complete names no version); decided before anything is written
+        if ack.puts_only(bucket) {
             ack.fell_back();
             return two_sync();
         }

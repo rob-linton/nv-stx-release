@@ -8,9 +8,9 @@
 //!   `package-provider`).
 //! - **The role.** [`ROLES`] names each role this command packages, with its `artifact_kind`, `execution_class` and
 //!   the shipped unit, read byte for byte from `packaging/` (none for the verifier until `packaging/` ships one). The
-//!   kms and storage rows match `nv-stx-helper`'s `ROLE_UNITS` (kind, class, entrypoint and unit name), so the release
-//!   the helper's InstallRelease takes is one its role activation accepts; lb, verifier and console follow SEAM-19
-//!   §3.2's process table and have no helper row yet.
+//!   kms, storage and (S4.22) lb rows match `nv-stx-helper`'s `ROLE_UNITS` (kind, class, entrypoint and unit name), so
+//!   the release the helper's InstallRelease takes is one its role activation accepts; verifier and console follow
+//!   SEAM-19 §3.2's process table and have no helper row yet.
 //! - **The manifest.** SEAM-19's core from the record and the caller's flags, the configless descriptor of
 //!   `package-core`, no `extension` (not a plugin or provider), empty `privileges`, and `units` naming the packed
 //!   unit file by path and SHA-256 (SEAM-19 §3.14 `units`; the verifier binds it, the helper's activation requires it).
@@ -50,11 +50,12 @@ pub struct Role {
 
 /// The roles `package-service` packages (SEAM-19 §3.2's process table: kind, class, entrypoint and unit). kms is the
 /// role `nv-stx-helper` installs (InstallRelease takes kms-service, the SEAM-19 co-owners' ruling 3, 13 November 2026)
-/// and activates (`Activation::Required`); its row and storage's match the helper's `ROLE_UNITS`. storage (S5.3 T1),
-/// lb, verifier and console are packaged and signed so a production policy can admit their releases: the helper's
-/// storage row is still `Activation::NotYet`, InstallRelease takes kms-service only, and lb, verifier and console have
-/// no helper row, so each of their signed releases is admission evidence, not an install. lb is a data-service release
-/// (its role unit; the worker template, slice and polkit rule are a later row), verifier and console management-service
+/// and activates (`Activation::Required`); its row, storage's and the lb's match the helper's `ROLE_UNITS`. storage
+/// (S5.3 T1; activated since the XO's q134) and lb (activated since S4.22), both data-service releases installed by
+/// InstallRelease and activated through the data-service service upgrade, which tells them apart by the unit their
+/// manifest lists; verifier and console are packaged and signed so a production policy can admit their releases, and
+/// have no helper row, so each of their signed releases is admission evidence, not an install. lb is a data-service
+/// release (its role unit; the worker template, slice and polkit rule are a later row), verifier and console management-service
 /// releases (SEAM-19 §3.14 OD-DEP-09). The verifier's `nv-stx-verifier.service` (SEAM-19 §3.2) is not shipped in
 /// `packaging/` yet, so its release carries no unit until it is.
 pub const ROLES: [Role; 5] = [
@@ -119,7 +120,8 @@ pub const ROLES: [Role; 5] = [
 pub const UNIT_DIR: &str = "units";
 /// The configless descriptor, as `package-core` packs it.
 pub const CONFIG_PATH: &str = "share/config.schema.json";
-const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
+/// The configless descriptor's bytes (also `package-profile`'s).
+pub const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
 
 /// The row of `name`, if [`ROLES`] has one.
 pub fn role(name: &str) -> Option<&'static Role> {

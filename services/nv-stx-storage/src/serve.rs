@@ -1014,7 +1014,16 @@ pub(crate) async fn product_prestart(
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
                 }
-                let e = e.with_bench(bench);
+                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node (read once,
+                // bounded); no record, a failed read or no entry leaves it off: no lease, no fence, no thread
+                let declared = bench.is_some()
+                    && crate::exec::membership::product_declared(
+                        authority.authority().cluster_membership(),
+                        service.issuer.node,
+                        crate::product_meta::PD_CONNECT_TIMEOUT,
+                    )
+                    .await;
+                let e = e.with_bench(bench).with_product_membership(declared);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
@@ -1182,14 +1191,14 @@ async fn start_and_serve(
     let product = match &cfg.identity_store {
         None => None,
         Some(store) => Some(
-            match product_prestart(
+            match Box::pin(product_prestart(
                 cfg,
                 store,
                 crate::product_start::synced_clock,
                 nv_stx_net::proc_ids::read_account_uid,
                 &time_status,
                 Some(&agent),
-            )
+            ))
             .await
             {
                 Ok(p) => p,
@@ -1261,13 +1270,10 @@ async fn start_and_serve(
                     None
                 }
             });
-    // q90 (pilot review HIGH): with one-sync off on a multi-node bed, a reader-only BenchAck, so this node's reads and
-    // DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
+    // q90 (pilot review HIGH): with one-sync off on a bed (S6.23 M1: any number of nodes), a reader-only BenchAck, so
+    // this node's reads and DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
     #[cfg(feature = "bed-config-source")]
-    let bench = crate::exec::bench_ack::reader_only(
-        bench,
-        bed.as_ref().map_or(0, |b| b.source.source().holder_count()),
-    );
+    let bench = crate::exec::bench_ack::reader_only(bench, bed.is_some());
     // BENCH CEILING ONLY: the META host's ResolveRead and listing calls wait on the bench read barrier
     #[cfg(feature = "bed-config-source")]
     if let (Some(b), Some(ack)) = (&bed, &bench) {
@@ -1378,6 +1384,48 @@ async fn start_and_serve(
                 )));
             }
         }
+        // WP-D3-02 task 2: CP-023's mandatory `cp023.metering` consumer (metering.evidence only) in every partition of
+        // the same namespaces, before anything is served, so their evidence is retained for CP-023; a stored
+        // registration is kept. A failure or a timeout refuses the start (fail closed)
+        let updated_ns = nv_stx_kernel_clock::read()
+            .ok()
+            .and_then(|r| i64::try_from(r.realtime_ns).ok())
+            .unwrap_or(0);
+        let pass = crate::exec::metering_consumer::register_at_start(
+            b.meta.authority(),
+            &namespaces,
+            updated_ns,
+        );
+        match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
+            Ok(Ok(registered)) => tracing::info!(
+                registered,
+                namespaces = namespaces.len(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer is registered"
+            ),
+            Ok(Err(e)) => {
+                tracing::error!(
+                    code = %e.code(),
+                    consumer = crate::exec::metering_consumer::CONSUMER,
+                    "storage: the metering outbox consumer could not be registered; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "metering consumer: not registered ({})",
+                    e.code()
+                )));
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout_s = INDEX_START_TIMEOUT.as_secs(),
+                    consumer = crate::exec::metering_consumer::CONSUMER,
+                    "storage: the metering outbox consumer was not registered in time; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "metering consumer: not registered within {} s",
+                    INDEX_START_TIMEOUT.as_secs()
+                )));
+            }
+        }
     }
     // step 5
     prepare_pools(cfg)?;
@@ -1444,6 +1492,8 @@ async fn start_and_serve(
                 cfg.membership_lease_ttl_ms,
                 cfg.membership_lease_renew_ms,
             )
+            // S6.23 M6a: T of the release observer
+            .with_release_after(cfg.membership_release_after_ms)
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,
@@ -1538,10 +1588,22 @@ async fn start_and_serve(
                             provider_uid: g.provider_uid,
                             binding: [0u8; 16],
                         },
+                        // S3.5 slice 3b-ii: lineage only with `[dev_gate] lineage = true` (absent: none written),
+                        // naming the gate's binding as its receipts do; (slice 4) owned by `[dev_gate]
+                        // owner_principal`, which the config requires with the key
+                        cfg.dev_gate_lineage.map(|owner| {
+                            crate::exec::derived::LineageBinding::dev_gate(
+                                g.release_digest,
+                                cfg.dev_gate_binding_generation,
+                                owner,
+                            )
+                        }),
                         Arc::new(move || {
                             let (q, _) = time.as_ref()?.now().ok()?;
                             Some(crate::exec::derived::window_of(&q))
                         }),
+                        // S3.5 slice 4 and SEAM-14 §3.16: the owner-read check and the invoking principal's product
+                        // decision both resolve through the admitted providers of the broker's search
                         authz,
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
@@ -1587,12 +1649,54 @@ async fn start_and_serve(
                             host
                         };
                         // S3.4 (`[dev_worker] committed`): the same worker observes object.committed, each event a job
-                        // whose lease it heartbeats and checkpoints; no derived output is published (no sink)
+                        // whose lease it heartbeats and checkpoints. S3.2 output methods: with `[dev_worker]
+                        // output_grant`, the job's one staged derived output is published through a sink built exactly
+                        // as the dev-gate host's (the grant rechecked in each publication); without it, no sink and no
+                        // output, as before
+                        let sink = w.output_grant.map(|grant| {
+                            // SEAM-14 INV-AUZ-62: as the dev-gate host's sink (above), the evaluator only from the
+                            // admitted cp-018 release, and the folder window from the bed's qualified time
+                            let time = bed_time.clone();
+                            #[cfg(feature = "provider-cp-018")]
+                            let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                            #[cfg(not(feature = "provider-cp-018"))]
+                            let authz = None;
+                            let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> =
+                                host.derived_sink(
+                                    Some(grant),
+                                    crate::exec::derived::ExtensionRef {
+                                        release_digest: w.release_digest,
+                                        // the account the worker runs as: its slot's uid under the systemd unit
+                                        // route (`User=<slot uid>`), else the local-development launch's, which is
+                                        // this process's real uid (the broker requires that peer uid of the worker)
+                                        provider_uid: w.slot.map_or_else(
+                                            || rustix::process::getuid().as_raw(),
+                                            nv_stx_config::worker_slots::SlotUid::get,
+                                        ),
+                                        binding: [0u8; 16],
+                                    },
+                                    // no lineage: `[dev_gate] lineage` has no `[dev_worker]` counterpart yet
+                                    None,
+                                    Arc::new(move || {
+                                        let (q, _) = time.as_ref()?.now().ok()?;
+                                        Some(crate::exec::derived::window_of(&q))
+                                    }),
+                                    authz,
+                                );
+                            sink
+                        });
+                        // S3.2 output methods (SEAM-16 ruling Q4): the worker's outputs are bounded by the very
+                        // inline bound the sink publishes under
+                        let output = w.output_grant.map(|grant| {
+                            crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
+                        });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
                             w.release_digest,
                         ) {
-                            Some(d) if w.committed => host.with_committed(Box::new(d), None),
+                            Some(d) if w.committed => {
+                                host.with_committed(Box::new(d.with_output(output)), sink)
+                            }
                             _ => host,
                         }
                     }

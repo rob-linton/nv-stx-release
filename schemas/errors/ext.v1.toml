@@ -333,3 +333,21 @@ message        = "Access to this derived object is denied."
 status         = "active"
 since          = "1.0"
 source         = "(MKT §8 L269; MKT §14 L677); SEAM-16 §3.17, §6.1, INV-EXT-27; SEAM-20 §3.6"
+
+# S3.5 slice 4 (WP-D2-05; INV-EXT-35): storage's derived writer refuses an output whose hop count (1 + its sources'
+# greatest) would exceed SEAM-16 §3.18.5's bound (the [PROPOSED] default `max_hop_count = 4`). Refused before anything
+# is written: no derived version and no DerivedArtifact row (effect none); the same output is refused again (retry no).
+# Kind and retry as SEAM-16 §6.1's row ("Workflow bounds", limit_exceeded, no). Never an S3 answer: the refusal ends a
+# job. Ordinal 20: next free ordinal after 19. Its SEAM-20 §3.6 row follows in the daily docs PR.
+[[code]]
+name           = "EXT_FANOUT_EXCEEDED"
+ordinal        = 20
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "ext.fanout_exceeded"
+message        = "The derived output exceeds the workflow's hop or fan-out bound."
+status         = "active"
+since          = "1.0"
+source         = "(MKT §10 L501; MVP §20 L1509); SEAM-16 §3.18.5, §6.1, INV-EXT-35; SEAM-20 §3.6"

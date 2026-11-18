@@ -1060,8 +1060,80 @@ fn log_data_io(io: &nv_stx_cp_014_xfs_store::data_io::DataIo) {
         zero_ahead = io.zero_ahead,
         read_advice = io.read_advice.as_str(),
         random_below_bytes = io.random_below_bytes,
+        read_prefetch_bytes = io.read_prefetch_bytes,
         "storage data I/O mode"
     );
+}
+
+/// q134 (S6.27 read depth): the `read_ahead_kb` the x86_64 product sets on every pool drive (nv-stx-helper
+/// `pool-readahead`, its `READ_AHEAD_KB`); `None` is no target (aarch64, where the helper writes nothing). An
+/// `Option`, not 0 for none, so no build compares a drive's value against a constant 0 (clippy
+/// `absurd_extreme_comparisons` on aarch64).
+#[cfg(feature = "provider-cp-014")]
+pub(crate) const READ_AHEAD_TARGET_KB: Option<u64> = if cfg!(target_arch = "x86_64") {
+    Some(4096)
+} else {
+    None
+};
+
+// CT-TEL-20: the gauge field `check_read_ahead` logs is a registered metric; removing or renaming its row fails this
+// build.
+#[cfg(feature = "provider-cp-014")]
+const _: () = assert!(nv_stx_telemetry::metric::const_str_eq(
+    nv_stx_telemetry::metric::metrics::PF_READ_AHEAD_SHORT_POOLS.name,
+    "nvstx_pf_read_ahead_short_pools"
+));
+
+/// The `read_ahead_kb` of the block device holding `mount`, read beneath `sys` (`/sys` in a product): the device
+/// number's own queue, else its parent's (a partition has none of its own), with the device as `major:minor`. `None`
+/// when the mount or both queue files cannot be read.
+#[cfg(feature = "provider-cp-014")]
+pub(crate) fn read_ahead_kb(sys: &Path, mount: &Path) -> Option<(String, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let dev = std::fs::metadata(mount).ok()?.dev();
+    let device = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
+    let node = sys.join("dev/block").join(&device);
+    let read = |p: PathBuf| -> Option<u64> { std::fs::read_to_string(p).ok()?.trim().parse().ok() };
+    let kb = read(node.join("queue/read_ahead_kb"))
+        .or_else(|| read(node.join("../queue/read_ahead_kb")))?;
+    Some((device, kb))
+}
+
+/// q134 (S6.27 read depth, XO order of 17 November 2026): at opening, once per process, one WARN for each pool mount
+/// whose drive's `read_ahead_kb` is below [`READ_AHEAD_TARGET_KB`] (the helper did not run or failed: GETs then keep
+/// their depth from `data_read_prefetch_bytes` alone), and one INFO line with the gauge
+/// `nvstx_pf_read_ahead_short_pools`, 0 included, so the regression is visible with no operator step. Returns the
+/// gauge. A drive whose value cannot be read is not counted, and is named on the INFO line's `unread` count.
+#[cfg(feature = "provider-cp-014")]
+pub(crate) fn check_read_ahead(sys: &Path, mounts: &[PathBuf]) -> u64 {
+    let Some(target) = READ_AHEAD_TARGET_KB else {
+        return 0;
+    };
+    let (mut short, mut unread) = (0u64, 0u64);
+    for m in mounts {
+        match read_ahead_kb(sys, m) {
+            Some((device, kb)) if kb < target => {
+                short = short.saturating_add(1);
+                tracing::warn!(
+                    mount = %mount_text(m),
+                    device = %device,
+                    read_ahead_kb = kb,
+                    target_kb = target,
+                    "pool drive read_ahead_kb below target: GET read depth comes from data_read_prefetch_bytes alone"
+                );
+            }
+            Some(_) => {}
+            None => unread = unread.saturating_add(1),
+        }
+    }
+    tracing::info!(
+        nvstx_pf_read_ahead_short_pools = short,
+        pools = mounts.len(),
+        unread,
+        target_kb = target,
+        "pool drive read-ahead check"
+    );
+    short
 }
 
 /// The bed build's opening: CP-014's lifecycle over the bed file's pool rows, the GET engine over the shared
@@ -1096,6 +1168,8 @@ pub(crate) fn bed_opening(
         .iter()
         .map(|r| ConfiguredRow::from_row(cluster, r))
         .collect();
+    // q134: a pool drive below the product's read_ahead_kb is logged once and counted (the regression stays visible)
+    check_read_ahead(Path::new("/sys"), mounts);
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),
@@ -1178,6 +1252,8 @@ pub(crate) fn product_opening(
     // (no catalog loads without one either, so every mount refuses first)
     const UNKNOWN: [u8; 16] = [0; 16];
     let cluster = rows.cluster;
+    // q134: a pool drive below the product's read_ahead_kb is logged once and counted (the regression stays visible)
+    check_read_ahead(Path::new("/sys"), mounts);
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),

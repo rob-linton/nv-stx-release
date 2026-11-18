@@ -198,7 +198,11 @@ fn hello_order_and_nothing_before_it() {
     assert_eq!(i.send(PeerFrameType::Ping), Err(PeerGateError::Closed));
     // admission needs the hello exchange first
     let mut s = PeerSession::new(PeerRole::Initiator);
-    assert!(s.admit().is_err());
+    assert_eq!(
+        s.admit(&World::ok().facts()),
+        Err(PeerAdmitError::Gate(PeerGateError::AdmitBeforeHello))
+    );
+    assert!(s.is_closed());
     // after the hello, PING/PONG flow without admission
     let (mut i, mut r) = after_hello();
     i.send(PeerFrameType::Ping).unwrap();
@@ -228,8 +232,8 @@ fn deny_admission_frames_before_admit_allow_after() {
         PeerFrameType::MembershipNotice,
     ] {
         let (mut i, mut r) = after_hello();
-        i.admit().unwrap();
-        r.admit().unwrap();
+        i.admit(&World::ok().facts()).unwrap();
+        r.admit(&World::ok().facts()).unwrap();
         i.send(t).unwrap();
         r.receive(t).unwrap();
     }
@@ -242,8 +246,8 @@ fn deny_admission_frames_before_admit_allow_after() {
 fn deny_unsolicited_or_repeated_unseal_transfer_allow_the_answer_to_a_request() {
     // the sealed member (initiator) asks; the unsealed peer (responder) answers once
     let (mut sealed, mut peer) = after_hello();
-    sealed.admit().unwrap();
-    peer.admit().unwrap();
+    sealed.admit(&World::ok().facts()).unwrap();
+    peer.admit(&World::ok().facts()).unwrap();
     // deny: the unsealed peer pushes ARR/SEK nobody asked for
     let mut push = peer.clone();
     assert_eq!(
@@ -285,7 +289,10 @@ fn goaway_and_session_error_close() {
         let (mut i, _) = after_hello();
         i.receive(t).unwrap();
         assert_eq!(i.send(PeerFrameType::Ping), Err(PeerGateError::Closed));
-        assert_eq!(i.admit(), Err(PeerGateError::Closed));
+        assert_eq!(
+            i.admit(&World::ok().facts()),
+            Err(PeerAdmitError::Gate(PeerGateError::Closed))
+        );
     }
 }
 
@@ -293,4 +300,286 @@ fn goaway_and_session_error_close() {
 fn constants() {
     assert_eq!(PEER_ALPN, b"nvkms-peer/1");
     assert_eq!(PEER_MAGIC, [0x4E, 0x56, 0x4B, 0x50]);
+}
+
+// ---- peer admission (§3.13, INV-KMS-09) ---------------------------------------------------------------------
+
+fn mid(b: u8) -> KmsMemberId {
+    KmsMemberId::from_bytes([b; 16]).unwrap()
+}
+
+fn authority(b: u8) -> KeyAuthorityId {
+    KeyAuthorityId::from_bytes([b; 16]).unwrap()
+}
+
+/// Member 0x31's record: its certificate's SPKI hash and hardening digest.
+fn member_31() -> PeerMemberView {
+    PeerMemberView {
+        member_id: mid(0x31),
+        kms_cert_spki_sha256: [0xc1; 32],
+        hardening_digest: [0xd1; 32],
+        admission_id: [0xa1; 16],
+    }
+}
+
+/// Another card, admitted for its own certificate (SPKI `c2`), presenting that certificate.
+fn another_card(w: &mut World) {
+    w.peer_spki_sha256 = [0xc2; 32];
+    w.admission.as_mut().unwrap().subject_spki_sha256 = [0xc2; 32];
+}
+
+/// The owned facts of one admission: member 0x31 of authority 0x0a, epoch 4, `prod`, every check passing.
+struct World {
+    chain_valid: bool,
+    peer_spki_sha256: [u8; 32],
+    admission: Option<PeerAdmissionDecision>,
+    tls_profile_verified: bool,
+    presented_hardening_digest: Option<[u8; 32]>,
+    hello: PeerHelloView,
+    authority_id: KeyAuthorityId,
+    epoch: u32,
+    trust_domain: TrustDomain,
+    committed: Vec<PeerMemberView>,
+    pending_joins: Vec<PeerMemberView>,
+    removed: Vec<KmsMemberId>,
+}
+
+impl World {
+    fn ok() -> World {
+        let other = PeerMemberView {
+            member_id: mid(0x32),
+            kms_cert_spki_sha256: [0xc2; 32],
+            hardening_digest: [0xd2; 32],
+            admission_id: [0xa2; 16],
+        };
+        World {
+            chain_valid: true,
+            peer_spki_sha256: member_31().kms_cert_spki_sha256,
+            admission: Some(PeerAdmissionDecision {
+                role_kms: true,
+                current: true,
+                admission_id: member_31().admission_id,
+                subject_spki_sha256: member_31().kms_cert_spki_sha256,
+                floor: AdmissionFloorRead::Clear,
+            }),
+            tls_profile_verified: true,
+            presented_hardening_digest: Some(member_31().hardening_digest),
+            hello: PeerHelloView {
+                authority_id: authority(0x0a),
+                epoch: 4,
+                member_id: mid(0x31),
+                trust_domain: TrustDomain::production(),
+            },
+            authority_id: authority(0x0a),
+            epoch: 4,
+            trust_domain: TrustDomain::production(),
+            committed: vec![member_31(), other],
+            pending_joins: vec![],
+            removed: vec![mid(0x29)],
+        }
+    }
+
+    fn facts(&self) -> PeerAdmissionFacts<'_> {
+        PeerAdmissionFacts {
+            chain_valid: self.chain_valid,
+            peer_spki_sha256: self.peer_spki_sha256,
+            admission: self.admission,
+            tls_profile_verified: self.tls_profile_verified,
+            presented_hardening_digest: self.presented_hardening_digest,
+            hello: &self.hello,
+            authority_id: self.authority_id,
+            epoch: self.epoch,
+            trust_domain: &self.trust_domain,
+            committed: &self.committed,
+            pending_joins: &self.pending_joins,
+            removed: &self.removed,
+        }
+    }
+}
+
+/// Allow: a committed member with every fact in order, and an approved pending join (learner not yet added) that
+/// matches its approved record.
+#[test]
+fn allow_a_committed_member_and_an_approved_pending_join() {
+    let w = World::ok();
+    assert_eq!(
+        check_peer_admission(&w.facts()),
+        Ok(PeerAdmitted {
+            member_id: mid(0x31),
+            pending_join: false
+        })
+    );
+    let mut j = World::ok();
+    j.committed.retain(|m| m.member_id != mid(0x31));
+    j.pending_joins.push(member_31());
+    assert_eq!(
+        check_peer_admission(&j.facts()),
+        Ok(PeerAdmitted {
+            member_id: mid(0x31),
+            pending_join: true
+        })
+    );
+}
+
+/// Deny (keys, INV-KMS-09): each §3.13 check failing alone refuses with its own cause and
+/// `KMS_MEMBER_NOT_ADMITTED`, for a committed member and for an approved pending join.
+#[test]
+fn deny_each_of_the_eight_checks_alone() {
+    type Break = fn(&mut World);
+    let cases: [(Break, PeerAdmissionRefusal); 16] = [
+        // 1. chain
+        (
+            |w| w.chain_valid = false,
+            PeerAdmissionRefusal::ChainInvalid,
+        ),
+        // 2. admission decision: none, another role, stale, for another SPKI, floored, stale feed watermark
+        (|w| w.admission = None, PeerAdmissionRefusal::NoAdmission),
+        (
+            |w| w.admission.as_mut().unwrap().role_kms = false,
+            PeerAdmissionRefusal::AdmissionNotKms,
+        ),
+        (
+            |w| w.admission.as_mut().unwrap().current = false,
+            PeerAdmissionRefusal::AdmissionStale,
+        ),
+        (
+            |w| w.admission.as_mut().unwrap().subject_spki_sha256 = [0xc2; 32],
+            PeerAdmissionRefusal::AdmissionSubjectMismatch,
+        ),
+        (
+            |w| w.admission.as_mut().unwrap().floor = AdmissionFloorRead::Floored,
+            PeerAdmissionRefusal::AdmissionFloored,
+        ),
+        (
+            |w| w.admission.as_mut().unwrap().floor = AdmissionFloorRead::FeedStale,
+            PeerAdmissionRefusal::AdmissionFeedStale,
+        ),
+        // 3. membership: an unknown ID; another card's certificate claiming this member; a decision for another
+        //    admission than the member's record names
+        (
+            |w| w.hello.member_id = mid(0x77),
+            PeerAdmissionRefusal::NotAMember,
+        ),
+        (another_card, PeerAdmissionRefusal::CertificateMismatch),
+        (
+            |w| w.admission.as_mut().unwrap().admission_id = [0xa2; 16],
+            PeerAdmissionRefusal::AdmissionIdMismatch,
+        ),
+        // 4. a removed ID, even if it still sits in a list
+        (
+            |w| {
+                w.removed.push(mid(0x31));
+            },
+            PeerAdmissionRefusal::RemovedMember,
+        ),
+        // 5. authority and epoch
+        (
+            |w| w.hello.authority_id = authority(0x0b),
+            PeerAdmissionRefusal::AuthorityMismatch,
+        ),
+        (|w| w.hello.epoch = 3, PeerAdmissionRefusal::EpochMismatch),
+        // 6. trust domain
+        (
+            |w| w.hello.trust_domain = TrustDomain::new("dev-a1").unwrap(),
+            PeerAdmissionRefusal::TrustDomainMismatch,
+        ),
+        // 7. TLS profile
+        (
+            |w| w.tls_profile_verified = false,
+            PeerAdmissionRefusal::TlsProfileUnverified,
+        ),
+        // 8. hardening digest: another one (absent is checked below)
+        (
+            |w| w.presented_hardening_digest = Some([0xd2; 32]),
+            PeerAdmissionRefusal::HardeningMismatch,
+        ),
+    ];
+    for pending in [false, true] {
+        for (i, (brk, want)) in cases.iter().enumerate() {
+            let mut w = World::ok();
+            if pending {
+                w.committed.retain(|m| m.member_id != mid(0x31));
+                w.pending_joins.push(member_31());
+            }
+            brk(&mut w);
+            let got = check_peer_admission(&w.facts());
+            assert_eq!(got, Err(*want), "case {i} pending={pending}");
+            assert_eq!(want.as_str(), "KMS_MEMBER_NOT_ADMITTED");
+        }
+        let mut w = World::ok();
+        w.presented_hardening_digest = None;
+        assert_eq!(
+            check_peer_admission(&w.facts()),
+            Err(PeerAdmissionRefusal::HardeningMismatch)
+        );
+    }
+}
+
+/// Through the session: a refused admission closes the gate, so no consensus, snapshot or unseal frame can follow;
+/// an admitted peer opens it.
+#[test]
+fn a_refused_admission_closes_the_session_an_admitted_one_opens_it() {
+    let (mut i, mut r) = after_hello();
+    let mut bad = World::ok();
+    another_card(&mut bad);
+    assert_eq!(
+        r.admit(&bad.facts()),
+        Err(PeerAdmitError::Refused(
+            PeerAdmissionRefusal::CertificateMismatch
+        ))
+    );
+    assert!(r.is_closed() && !r.admitted());
+    assert_eq!(
+        r.receive(PeerFrameType::UnsealRequest),
+        Err(PeerGateError::Closed)
+    );
+    assert_eq!(
+        r.admit(&World::ok().facts()),
+        Err(PeerAdmitError::Gate(PeerGateError::Closed))
+    );
+    // allow
+    assert_eq!(
+        i.admit(&World::ok().facts()).map(|a| a.member_id),
+        Ok(mid(0x31))
+    );
+    i.send(PeerFrameType::UnsealRequest).unwrap();
+    // close() ends a session the caller gives up on
+    i.close();
+    assert_eq!(i.send(PeerFrameType::Ping), Err(PeerGateError::Closed));
+}
+
+/// Keys (§3.13 `UNSEAL_TRANSFER` row, INV-KMS-10): deny every unseal frame, both ways, on a session whose peer is an
+/// approved pending join (not yet in committed membership), while consensus and snapshots still flow; allow the
+/// unseal exchange for a committed member.
+#[test]
+fn deny_unseal_frames_to_a_pending_join_allow_them_to_a_committed_member() {
+    let mut join = World::ok();
+    join.committed.retain(|m| m.member_id != mid(0x31));
+    join.pending_joins.push(member_31());
+    for (t, outbound) in [
+        (PeerFrameType::UnsealRequest, true),
+        (PeerFrameType::UnsealRequest, false),
+        (PeerFrameType::UnsealTransfer, true),
+        (PeerFrameType::UnsealTransfer, false),
+    ] {
+        let (mut s, _) = after_hello();
+        assert!(s.admit(&join.facts()).unwrap().pending_join);
+        s.send(PeerFrameType::Consensus).unwrap();
+        s.receive(PeerFrameType::SnapshotChunk).unwrap();
+        let got = if outbound { s.send(t) } else { s.receive(t) };
+        assert_eq!(
+            got,
+            Err(PeerGateError::NotCommitted(t)),
+            "{t:?} outbound={outbound}"
+        );
+        assert!(s.is_closed());
+    }
+    // allow: the same peer once committed
+    let (mut sealed, mut peer) = after_hello();
+    sealed.admit(&World::ok().facts()).unwrap();
+    assert!(!peer.admit(&World::ok().facts()).unwrap().pending_join);
+    sealed.send(PeerFrameType::UnsealRequest).unwrap();
+    peer.receive(PeerFrameType::UnsealRequest).unwrap();
+    peer.send(PeerFrameType::UnsealTransfer).unwrap();
+    sealed.receive(PeerFrameType::UnsealTransfer).unwrap();
 }

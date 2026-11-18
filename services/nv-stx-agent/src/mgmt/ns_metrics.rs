@@ -5,9 +5,9 @@
 //! - **Client.** [`SupervisorLbScc`] dials `<runtime>/supervisor/lb/supervisor.sock` (SEAM-12 0x0005) and keeps one
 //!   session, opened with `Hello` and the lb's `HelloAck` checked against the instance token of the lb launch it holds
 //!   ([`SupervisorLbScc::hold`]); without one it dials nothing ("not sent", as storage's handle). It queries only an lb
-//!   that offered `ns-metrics.v1` (`nv_stx_mgmt_api::scc::SccSession::namespace_metrics`). Ruling R13: on main nothing
-//!   launches the lb with a token yet, so in production the handle holds none and the store stays empty; slice 1b-2
-//!   adds the launcher.
+//!   that offered `ns-metrics.v1` (`nv_stx_mgmt_api::scc::SccSession::namespace_metrics`). On an lb card the agent's
+//!   lb launcher (`super::lb_launch`; S4.22, the lb an activated role) launches or adopts the lb and holds its token
+//!   here; until it holds one (no lb card, no activated lb release, a launch that did not run) the store stays empty.
 //! - **Store.** [`NamespaceMetricStore`] holds the last fetched snapshot (per namespace its families, the fetch time
 //!   and the lb recorder's epoch) and refreshes it through the client when it is older than [`CACHE_FOR`]. A refresh
 //!   replaces the whole snapshot, never adds to it; a failed refresh (no launch, the lb unreachable, no capability, a
@@ -20,7 +20,9 @@
 //!   [`NOT_RECORDED`]: the namespace may be one the recorder could not admit, so it is never shown as having no data
 //!   (XO rulings on #2692 review L4 and M2, 16 November 2026).
 //! - **Isolation.** Namespace samples never enter `SystemMetricSource` or `system_exposition` (SEAM-18 INV-TEL-09,
-//!   INV-TEL-10); this module is their only holder. No route reads it in this slice (slices 2-3).
+//!   INV-TEL-10); this module is their only holder. Its one reader is the cluster-authority route
+//!   `GET /v1/namespaces/{namespace_id}/observability/metrics` (S4.22 task 2 slices 2-3, [`super::ns_metrics_route`]),
+//!   through [`NamespaceMetricStore::read`] for the namespace storage's evaluate allowed, and only after that allow.
 //!
 //! Blocking: a refresh does socket I/O (each send and receive bounded by [`SCC_TIMEOUT`]); an async caller runs it on a
 //! blocking thread.
@@ -91,16 +93,38 @@ impl SupervisorLbScc {
     }
 
     /// Holds `token` as the current lb launch's: only an lb whose `HelloAck` returns it is queried from now on, and a
-    /// session opened under an earlier launch is dropped by the next fetch.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "S4.22 slice 1b-2 adds the lb launcher that holds its token"
-        )
-    )]
+    /// session opened under an earlier launch is dropped by the next fetch. Called only after the helper's result says
+    /// the launch carrying it ran, or after the running lb proved it ([`SupervisorLbScc::proves`],
+    /// `super::lb_launch`).
     pub(crate) fn hold(&self, token: InstanceToken) {
         *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(token));
+    }
+
+    /// Holds no launch: every fetch is "not sent", without a dial, until the next [`SupervisorLbScc::hold`].
+    pub(crate) fn release(&self) {
+        *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether the lb behind the socket is the launch carrying `token`: one fresh SCC session's `Hello`, its `HelloAck`
+    /// checked against `token` as the lb role (`check_hello_ack`, constant-time token match), then closed. The agent's
+    /// start adopts a running lb only on `Ok` (`super::lb_launch`); nothing else is sent.
+    ///
+    /// # Errors
+    /// The dial failed, the lb did not answer, or its `HelloAck` was refused (the text names why, never a token).
+    pub(crate) fn proves(&self, token: &InstanceToken) -> Result<(), String> {
+        let t = (self.dial)().map_err(|e| format!("the supervisor socket was not reached: {e}"))?;
+        SccSession::open(t, token, Role::Lb)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether a launch is held: the lb relaunch ticker's stop condition (`super::lb_launch`: it never restarts an lb
+    /// whose token is held), and the tests' view of the launch state.
+    pub(crate) fn holds_launch(&self) -> bool {
+        self.launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -154,13 +178,6 @@ impl NsMetricsSource for SupervisorLbScc {
 
 /// What the store shows for one namespace ([`NamespaceMetricStore::exposition`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.22 slices 2-3 serve the namespace exposition routes"
-    )
-)]
 pub(crate) enum NsExposition {
     /// The namespace's exposition, rendered under `ExportScope::Namespace` only.
     Rendered(String),
@@ -176,14 +193,24 @@ pub(crate) enum NsExposition {
 }
 
 /// The text a caller shows for [`NsExposition::NotRecorded`], never "no data".
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.22 slices 2-3 serve the namespace exposition routes"
-    )
-)]
 pub(crate) const NOT_RECORDED: &str = "not recorded (recorder cap)";
+
+/// What [`NamespaceMetricStore::read`] found for one namespace: [`NamespaceMetricStore::exposition`]'s `None` split by
+/// its cause, so a route can tell "nothing to read from" (no snapshot) from "nothing recorded" (absent) and from a
+/// render it refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NsRead {
+    /// No snapshot: the lb is not launched under a token this agent holds, unreachable, without the capability, or
+    /// its report was refused. Nothing is known about any namespace.
+    NoSnapshot,
+    /// A snapshot that holds no series of the namespace, from a recorder that held both its limits: absent, never 0
+    /// (SEAM-18 INV-TEL-15).
+    Absent,
+    /// The namespace's families did not render under its own scope (a foreign sample refuses the whole render).
+    RenderRefused,
+    /// What the namespace shows.
+    Shown(NsExposition),
+}
 
 /// The last fetched snapshot and when it was fetched.
 struct Held {
@@ -210,7 +237,7 @@ impl std::fmt::Debug for NamespaceMetricStore {
     not(test),
     allow(
         dead_code,
-        reason = "S4.22 slices 2-3 serve the namespace exposition routes"
+        reason = "the route reads `read`; `fetch`, `render`, `exposition` and `epoch` are the tests' views of it"
     )
 )]
 impl NamespaceMetricStore {
@@ -261,20 +288,38 @@ impl NamespaceMetricStore {
     /// series cap or left requests unrecorded at its namespace limit; `None` when there is no snapshot, the snapshot
     /// holds no series of `ns` and the recorder held both limits (absent, never 0), or the render refuses.
     pub(crate) fn exposition(&self, ns: &NamespaceId) -> Option<NsExposition> {
-        let (families, series_dropped, unrecorded) = self.lookup(ns)?;
+        match self.read(ns) {
+            NsRead::Shown(shown) => Some(shown),
+            NsRead::NoSnapshot | NsRead::Absent | NsRead::RenderRefused => None,
+        }
+    }
+
+    /// [`NamespaceMetricStore::exposition`] with its `None` split by cause ([`NsRead`]). Blocking (a refresh does
+    /// socket I/O).
+    pub(crate) fn read(&self, ns: &NamespaceId) -> NsRead {
+        let Some((families, series_dropped, unrecorded)) = self.lookup(ns) else {
+            return NsRead::NoSnapshot;
+        };
         let Some(families) = families else {
             // XO rulings on #2692 L4 and M2: past either recorder limit an absent namespace is "not recorded", never
             // "no data"
-            return (series_dropped > 0 || unrecorded > 0).then_some(NsExposition::NotRecorded {
-                series_dropped,
-                unrecorded,
-            });
+            return if series_dropped > 0 || unrecorded > 0 {
+                NsRead::Shown(NsExposition::NotRecorded {
+                    series_dropped,
+                    unrecorded,
+                })
+            } else {
+                NsRead::Absent
+            };
         };
         // SEAM-18 INV-TEL-09: one namespace's scope; a foreign sample refuses the whole render
-        render(&ExportScope::Namespace(ns.to_text()), &families)
-            .map(NsExposition::Rendered)
-            .map_err(|e| tracing::warn!(error = ?e, "namespace metrics: the render was refused"))
-            .ok()
+        match render(&ExportScope::Namespace(ns.to_text()), &families) {
+            Ok(text) => NsRead::Shown(NsExposition::Rendered(text)),
+            Err(e) => {
+                tracing::warn!(error = ?e, "namespace metrics: the render was refused");
+                NsRead::RenderRefused
+            }
+        }
     }
 
     /// `ns`'s rendered text only: [`NamespaceMetricStore::exposition`]'s `Rendered`, else `None`. A caller that
@@ -296,5 +341,6 @@ impl NamespaceMetricStore {
     }
 }
 
+// the scripted lb is shared with `super::lb_launch`'s token hand-off tests (S4.22)
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

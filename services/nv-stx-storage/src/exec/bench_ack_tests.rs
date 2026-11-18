@@ -113,25 +113,38 @@ fn s625_writer_lock_acquire_on_more_than_one_node_keeps_one_sync() {
         )));
         ack
     };
+    // S6.23 M3: the drain set is every other node with a row, read from the rows, never holders[]
+    let row = |n: u8| nv_stx_metadata::records::node_window::NodeWindow {
+        node: vec![n; 16],
+        s: 1,
+        mark: 1,
+        buckets: Vec::new(),
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
     for n in [2u8, 3, 64] {
         assert!(cluster_window(true, usize::from(n)));
         let ack = windowed();
-        let holders: Vec<_> = (1..=n).map(node).collect();
-        let (own, others) =
-            lock_window(node(1), &holders).expect("a lock change drains the others");
+        let rows: Vec<_> = (1..=n).map(row).collect();
+        let (own, others) = lock_window(node(1), &rows);
         assert_eq!(own, node(1));
         assert_eq!(others, (2..=n).map(node).collect::<Vec<_>>());
         assert!(
             ack.admit(bucket(1), b"k").is_some(),
-            "{n} holders: one-sync kept"
+            "{n} rows: one-sync kept"
         );
     }
-    // DENY (review HIGH-1): the drain set is the node's identity against the holders, never its window, so a node
-    // with no window of its own (two-sync at its start, or one-sync off) still drains the others
-    let (own, others) =
-        lock_window(node(1), &[node(1), node(2)]).expect("no window still drains the others");
+    // DENY (review HIGH-1): the drain set is the node's identity against the rows, never its window, so a node with no
+    // window of its own (two-sync at its start, or one-sync off) still drains the others
+    let (own, others) = lock_window(node(1), &[row(1), row(2)]);
     assert_eq!((own, others), (node(1), vec![node(2)]));
-    assert!(lock_window(node(1), &[node(1)]).is_none(), "only this node");
+    // a node outside any holders[] (a joiner) with a row is drained; only this node's row: no other
+    assert_eq!(lock_window(node(1), &[row(9)]).1, vec![node(9)]);
+    assert!(
+        lock_window(node(1), &[row(1)]).1.is_empty(),
+        "only this node"
+    );
 }
 
 /// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with
@@ -152,29 +165,30 @@ fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
 }
 
 /// q90 (nv-stx8's finding, 10 November 2026). DENY: a node whose own PUTs all take two-sync still starts its window on
-/// a multi-node bed, so its reads and DeleteBucket wait on the other nodes' answered, unpublished PUTs and never pass
-/// them. The cases are the start's automatic fallback (versioning unread within the PD timeout, writer-lock acquire)
-/// and one-sync off (a reader-only BenchAck). ALLOW: one storage node needs no window. Red with the old start
-/// condition (`object_meta() && !two_sync_everywhere()`), and red without `reader_only` (no BenchAck, no barrier).
+/// a bed, so its reads and DeleteBucket wait on the other nodes' answered, unpublished PUTs and never pass them. The
+/// cases are the start's automatic fallback (versioning unread within the PD timeout, writer-lock acquire) and one-sync
+/// off (a reader-only BenchAck). S6.23 M1 (universal participation): on every bed, whatever `holders[]` counts, ONE
+/// node included (another may join at any time); a product start (no bed) gets no reader-only BenchAck. Red with the
+/// old start condition (`object_meta() && !two_sync_everywhere()`), red without `reader_only` (no BenchAck, no
+/// barrier), and red with the single-node exemption (`holders > 1`) put back.
 // a bed's rule (the window and the multi-node writer-lock fallback are bed-only)
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn q90_a_two_sync_node_of_a_multi_node_bed_still_waits_on_the_others() {
     let fallback = object_meta_gate(None, true).expect("on");
     fallback.two_sync_process("test: versioning unread within the PD timeout");
-    // one-sync off: the start's gate gives no BenchAck; a multi-node bed gets a reader-only one (review HIGH)
+    // one-sync off: the start's gate gives no BenchAck; a bed gets a reader-only one (review HIGH; S6.23 M1: any count)
     assert!(object_meta_gate(None, false).is_none());
-    let off = reader_only(None, 2).expect("a reader-only BenchAck on a multi-node bed");
-    assert!(reader_only(None, 1).is_none());
+    let off = reader_only(None, true).expect("a reader-only BenchAck on a bed");
+    assert!(reader_only(None, false).is_none(), "a product start");
     assert!(Arc::ptr_eq(
-        &reader_only(Some(Arc::clone(&fallback)), 2).unwrap(),
+        &reader_only(Some(Arc::clone(&fallback)), true).unwrap(),
         &fallback
     ));
     for ack in [&*fallback, &*off] {
-        for holders in [2, 3, 16] {
-            assert!(starts_window(ack, holders));
+        for holders in [0, 1, 2, 3, 16] {
+            assert!(starts_window(ack, holders), "{holders} holders");
         }
-        assert!(!starts_window(ack, 1));
     }
     // its own row never lists a bucket and nothing is answered early: neither node takes a place
     assert!(fallback.admit(bucket(1), b"k").is_none());
@@ -866,9 +880,10 @@ fn the_meta_barrier_ignores_other_methods_and_garbage() {
     }
 }
 
-/// Option (A)'s versioning rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: with any bucket Enabled,
-/// Suspended or of an unknown state, that bucket's PUTs take two-sync (no early place). ALLOW: an Unversioned bucket's
-/// PUTs keep one-sync; the start is never refused.
+/// Option (A)'s versioning rule (XO, 9 November 2026) as S6.19's automatic fallback. DENY: with any bucket Suspended or
+/// of an unknown state, and (S6.24 XO ruling R0) an Enabled one outside a `bed-config-source` build, that bucket's PUTs
+/// take two-sync (no early place). ALLOW: an Unversioned bucket's PUTs keep one-sync; the start is never refused. The
+/// bed build's Enabled bucket is `s624_r0_an_enabled_bucket_keeps_one_sync_at_the_start_on_a_bed_build_only`.
 #[test]
 fn option_a_sends_a_versioned_buckets_puts_to_two_sync_and_keeps_unversioned_ones() {
     use nv_stx_metadata::records::policy_state::Versioning;
@@ -879,6 +894,10 @@ fn option_a_sends_a_versioned_buckets_puts_to_two_sync_and_keeps_unversioned_one
         Versioning::Unspecified as i32,
         9,
     ] {
+        // S6.24 R0: a bed build keeps an Enabled bucket's PUTs one-sync (the test named above)
+        if cfg!(feature = "bed-config-source") && v == Versioning::Enabled as i32 {
+            continue;
+        }
         let states = [un.clone(), (vec![2u8; 16], v)];
         // S6.19: the versioned bucket is named for two-sync, the unversioned one is not; nothing refuses the start
         assert_eq!(versioned_buckets(&states), Some(vec![bucket(2)]));
@@ -1168,13 +1187,20 @@ fn one_sync_falls_back_when_versioning_is_unreadable() {
     let (f, ack) = run(9);
     assert_eq!((f.process.as_deref(), f.buckets.len()), (None, 0));
     assert!(ack.admit(bucket(1), b"k").is_some() && ack.admit(bucket(2), b"k").is_some());
-    // PRESERVE: a readable versioned bucket takes two-sync alone
+    // PRESERVE: a readable versioned bucket takes two-sync alone (S6.24 R0: an Enabled one keeps one-sync for its PUTs
+    // on a bed build only)
     let (f, ack) = run(3);
+    let bed = cfg!(feature = "bed-config-source");
+    let (two_sync, puts_only) = if bed {
+        (vec![], vec![bucket(2)])
+    } else {
+        (vec![bucket(2)], vec![])
+    };
     assert_eq!(
-        (f.process.as_deref(), f.buckets.clone()),
-        (None, vec![bucket(2)])
+        (f.process.as_deref(), f.buckets.clone(), f.puts_only.clone()),
+        (None, two_sync, puts_only)
     );
-    assert!(ack.admit(bucket(2), b"k").is_none() && ack.admit(bucket(1), b"k").is_some());
+    assert!(ack.admit(bucket(2), b"k").is_some() == bed && ack.admit(bucket(1), b"k").is_some());
     // PRESERVE: one-sync off reads nothing and falls back to nothing
     let mut off = OneSyncFallback::default();
     rt.block_on(off.read_versioning(false, &[ns(1)], bound, |_| async {
@@ -1402,6 +1428,55 @@ fn e3b2_a_writer_behind_a_place_that_never_settles_is_refused_retryable_and_its_
     );
 }
 
+/// S6.23 (the SEAM-03 owner's condition 1 on the own-row exclusion of the md.cleared_at gate; SEAM-05 INV-IO-45): node
+/// X's DELETE of a key whose one-sync ack is unsettled never commits before that ack settles. DENY: with an answered
+/// PUT of `k` unsettled, the DELETE's key writer fence (the first step of both exec DELETE arms, the key DELETE and the
+/// blind DELETE) waits and is refused retryable, nothing written; PRESERVE: the fence is granted once the ack settled.
+/// Pin: in `serve.rs` both arms take `fence_key_writer` before their commit (`delete_commit_ordered`) and their order
+/// stamp (`stamp_cleared`), so no DELETE of X writes before its own unsettled acks of the key.
+#[test]
+fn s623_a_delete_of_a_key_with_an_unsettled_ack_waits_for_it_and_is_refused() {
+    use super::bench_ack::fence_key_writer;
+    let ack = Arc::new(BenchAck::default());
+    let unsettled = ack
+        .admit(bucket(1), b"k")
+        .expect("X's answered one-sync PUT of k, unsettled");
+    let t0 = Instant::now();
+    let e = fence_key_writer(
+        Some(&ack),
+        bucket(1),
+        b"k",
+        deadline_in(Duration::from_millis(120)),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::None, "nothing written");
+    assert!(t0.elapsed() >= Duration::from_millis(110), "it waited");
+    ack.finish(&unsettled);
+    assert!(
+        fence_key_writer(
+            Some(&ack),
+            bucket(1),
+            b"k",
+            deadline_in(Duration::from_secs(1))
+        )
+        .unwrap()
+        .is_some(),
+        "granted once the ack settled"
+    );
+    // the pin: each DELETE arm fences the key before it writes
+    let src = include_str!("serve.rs");
+    for (arm, writes) in [
+        ("fn delete(", "delete_commit_ordered("),
+        ("fn withdraw_only(", "stamp_cleared(a, bucket, &key)"),
+    ] {
+        let body = &src[src.find(arm).unwrap_or_else(|| panic!("{arm} not found"))..];
+        let fence = body.find("fence_key_writer(").expect("fenced");
+        let write = body.find(writes).expect("writes");
+        assert!(fence < write, "{arm} fences the key before {writes}");
+    }
+}
+
 /// E3b-2 HIGH-2 fix, the order the fence gives (SEAM-05 INV-IO-45; SEAM-05 owner ruling (b): raw TSO stamps): a
 /// one-sync PUT takes its place before its view and its commit time after it (`admit`, then `issue`). A key's
 /// publications run in commit-time order, never place order; a key writer's time, issued through its fence after the
@@ -1577,4 +1652,127 @@ fn e5b_a_hold_file_holds_a_publication_while_it_exists() {
     assert!(h.join().unwrap(), "it waited, then went on");
     assert!(done.load(Ordering::SeqCst));
     let _ = std::fs::remove_dir(&dir);
+}
+
+/// S6.24 slice 1, XO ruling R0 (ALLOW/DENY; run plain AND with `bed-config-source`), the start's fallback and the PUT's
+/// decision at `T`:
+/// - ALLOW, bed build: an Enabled bucket keeps one-sync for its PUTs (its place is taken; its answer is versioned by
+///   the provider at `T`), while its Completes take two-sync (`BenchAck::puts_only`: a one-sync Complete names no
+///   version);
+/// - DENY, product/default/generic build: the Enabled bucket's PUTs take two-sync (`place` refuses: `admit` is `None`)
+///   and the decision at `T` refuses one-sync (`early_disposition` is `None`);
+/// - DENY, both builds: a Suspended bucket is two-sync; a bucket changed to Enabled at run time stays two-sync (the
+///   drain), so only a start's read lifts it;
+/// - PRESERVE, both builds: an Unversioned bucket keeps one-sync and its answer names no version.
+#[test]
+fn s624_r0_an_enabled_bucket_keeps_one_sync_at_the_start_on_a_bed_build_only() {
+    use super::bench_ack::enabled_one_sync;
+    use super::put::early_disposition;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_object_io::pipeline::versioning::{PublicVersion, UNVERSIONED_PUBLISH};
+    let bed = cfg!(feature = "bed-config-source");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (un, en, su) = (
+        Versioning::Unversioned as i32,
+        Versioning::Enabled as i32,
+        Versioning::Suspended as i32,
+    );
+    let mut f = OneSyncFallback::default();
+    rt.block_on(
+        f.read_versioning(true, &[ns(1)], Duration::from_secs(1), |_| async move {
+            Ok(vec![
+                (vec![1u8; 16], un),
+                (vec![2u8; 16], en),
+                (vec![3u8; 16], su),
+            ])
+        }),
+    );
+    let ack = object_meta_gate(None, true).expect("on");
+    f.apply(&ack);
+    assert!(
+        f.process.is_none(),
+        "never a refused start or a process fallback"
+    );
+    let (two_sync, puts_only) = if bed {
+        (vec![bucket(3)], vec![bucket(2)])
+    } else {
+        (vec![bucket(2), bucket(3)], vec![])
+    };
+    assert_eq!(
+        (f.buckets.clone(), f.puts_only.clone()),
+        (two_sync, puts_only)
+    );
+    let place = |b: u8| {
+        ack.admit(bucket(b), b"k").map(|t| {
+            ack.finish(&t);
+        })
+    };
+    // PRESERVE: Unversioned keeps one-sync
+    assert!(place(1).is_some());
+    // DENY, both builds: Suspended takes two-sync
+    assert!(place(3).is_none());
+    // R0: Enabled is one-sync on a bed build only; its Completes are two-sync there
+    assert_eq!(place(2).is_some(), bed, "Enabled, bed {bed}");
+    assert_eq!(ack.puts_only(bucket(2)), bed);
+    assert!(!ack.puts_only(bucket(1)) && !ack.puts_only(bucket(3)));
+    // the decision at T, on the state the permit view read
+    assert_eq!(enabled_one_sync(en), bed);
+    assert!(!enabled_one_sync(su) && !enabled_one_sync(un));
+    assert_eq!(early_disposition(un), Some(UNVERSIONED_PUBLISH));
+    assert!(early_disposition(su).is_none(), "Suspended: two-sync");
+    match early_disposition(en) {
+        Some(d) => {
+            assert!(
+                bed,
+                "a product build answered an Enabled bucket's PUT one-sync"
+            );
+            assert_eq!(d.version, PublicVersion::Versioned, "its own version ID");
+        }
+        None => assert!(!bed, "a bed build refused an Enabled bucket's PUT one-sync"),
+    }
+    // DENY, both builds: a change to Enabled at run time drains the bucket and keeps it two-sync
+    let soon = || nv_stx_errors::Deadline::after(Instant::now(), Duration::from_millis(200));
+    rt.block_on(versioning_drain(Some(&ack), true, bucket(1), soon()))
+        .unwrap();
+    assert!(place(1).is_none(), "two-sync after a versioning change");
+}
+
+/// S6.24 slice 1, review MED-3 (XO, 17 November 2026: single node only): on a bed whose `holders[]` names two storage
+/// nodes (q90's window keeps one-sync on), an Enabled bucket keeps the two-sync fallback in every build, because the
+/// other node may commit Enabled -> Suspended while this one holds an answered version ID.
+/// - DENY, both builds: two holders, Enabled is two-sync and nothing is puts-only;
+/// - ALLOW (PRESERVE): the same bed keeps one-sync for an Unversioned bucket, with no process fallback.
+#[test]
+fn s624_med3_a_two_holder_bed_keeps_the_enabled_fallback() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut f = OneSyncFallback::of_holders(true, 2, "the bed source", true);
+    assert!(f.process.is_none() && f.multi_holder);
+    rt.block_on(
+        f.read_versioning(true, &[ns(1)], Duration::from_secs(1), |_| async move {
+            Ok(vec![
+                (vec![1u8; 16], Versioning::Unversioned as i32),
+                (vec![2u8; 16], Versioning::Enabled as i32),
+            ])
+        }),
+    );
+    assert!(f.process.is_none(), "never a process fallback");
+    assert_eq!(f.buckets, vec![bucket(2)]);
+    assert!(f.puts_only.is_empty(), "no puts-only bucket on two holders");
+    let ack = object_meta_gate(None, true).expect("on");
+    f.apply(&ack);
+    let place = |b: u8| {
+        ack.admit(bucket(b), b"k").map(|t| {
+            ack.finish(&t);
+        })
+    };
+    assert!(place(2).is_none(), "Enabled on two holders: two-sync");
+    assert!(!ack.puts_only(bucket(2)));
+    assert!(place(1).is_some(), "Unversioned keeps one-sync");
 }
