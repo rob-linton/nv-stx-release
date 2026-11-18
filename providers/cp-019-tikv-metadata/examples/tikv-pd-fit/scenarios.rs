@@ -3216,7 +3216,8 @@ pub(crate) async fn run(
     out.push(("s6_foreign_stamp_refused", s6));
 
     // S7: the inline page and the RecordDirectory entry, written in the publication transaction (SEAM-05 E3, E9)
-    let s7 = async {
+    // boxed (clippy large_futures): the scope grew with S2.7's binding/installation fields and S4.19's usage prefix
+    let s7 = Box::pin(async {
         let manifest = ids(ManifestId::from_bytes(run_bytes(0x4D)?), "manifest")?;
         let record = ids(RecordId::from_bytes(run_bytes(0x5E)?), "record")?;
         let page =
@@ -3308,7 +3309,7 @@ pub(crate) async fn run(
             Err(e) => Err(format!("R9 refusal {:?}", e.code())),
             Ok(()) => Err("an entry was accepted under another record's key".into()),
         }
-    }
+    })
     .await;
     out.push(("s7_inline_page_and_directory", s7));
 
