@@ -469,7 +469,8 @@ pub enum ScopeKind {
     Tenant = 1,
     /// A namespace (`ns_`).
     Namespace = 2,
-    // 3 is `Bucket` (#2394), not declared on this branch: a 3 decodes as unknown and is refused. None is ever reused.
+    /// A bucket (`bk_`), only as the last entry of `[tenant, namespace, bucket]` (S2.7 task 3).
+    Bucket = 3,
     /// S5.8, nv-stx3 SEAM-17 ruling (15 November 2026; System = 4 in the ruling change of 16 November, Bucket = 3 in
     /// #2394): the cluster's system scope; its id is the cluster ID.
     System = 4,
@@ -714,10 +715,28 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     let scope_ok = |s: &ScopeRef| {
         matches!(
             ScopeKind::try_from(s.kind),
-            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::System | ScopeKind::Cluster)
+            Ok(ScopeKind::Tenant
+                | ScopeKind::Namespace
+                | ScopeKind::Bucket
+                | ScopeKind::System
+                | ScopeKind::Cluster)
         ) && id_ok(&s.id)
     };
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
+        return Err(DispatchRefusal::TargetChain);
+    }
+    // (S2.7 task 3; SEAM-17 owners' ruling of 14 November 2026) a chain that names a bucket is exactly
+    // [tenant, namespace, bucket], once each: a bucket is only ever looked up under its namespace
+    let bucket_chain = [
+        ScopeKind::Tenant as i32,
+        ScopeKind::Namespace as i32,
+        ScopeKind::Bucket as i32,
+    ];
+    if r.target_chain
+        .iter()
+        .any(|s| s.kind == ScopeKind::Bucket as i32)
+        && !r.target_chain.iter().map(|s| s.kind).eq(bucket_chain)
+    {
         return Err(DispatchRefusal::TargetChain);
     }
     // S4.18 B3a: each name once, so a handler reading a parameter reads the one the agent matched; S5.8 slice 1: the
@@ -1086,7 +1105,8 @@ pub fn check_route_audit(
 }
 
 /// (S4.2-B, WP-D3-02 task 5) The INV-MGT-12 check of a TENANT administrative route's committed 2xx (`PATCH
-/// /v1/tenants/{tenant_id}/limits`): the answer carries a SEAM-18 `AuditRef` of tier T2 at a head position (seq ≥ 1),
+/// /v1/tenants/{tenant_id}/limits`; S2.7 task 3 slice 1's tenant installation create, nv-stx3's T2 ruling of 14
+/// November 2026): the answer carries a SEAM-18 `AuditRef` of tier T2 at a head position (seq ≥ 1),
 /// partition 0, whose stream scope is `Tenant` with exactly `tenant` (no namespace). CP-019 appends that event in the
 /// mutation's own transaction, so a 2xx without one, or with another tier's, position's or scope's, is the caller's
 /// `ERR_OUTCOME_UNKNOWN`, never the 2xx. A non-2xx answer is not checked.
