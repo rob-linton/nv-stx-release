@@ -1,0 +1,283 @@
+//! (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling of 14 November 2026; nv-stx3's T2 ruling) The
+//! `InstallationAdmin` gate: the table written out by hand (family codes as literals, never derived from the gate's own
+//! table), ALLOW for the rows one tenant installation create touches, and DENY for each way out: another tenant's
+//! installation, another actor's idempotency rows, another tenant's TenantRecord or another principal's row, an
+//! overwrite where only insert-if-absent is ruled, a write to the owner check's rows, any namespace family, a marker and
+//! a spent deadline.
+use super::*;
+use crate::admin_audit::{AdminAuditEventKey, AdminAuditHeadKey};
+use crate::authority::{AdminIdempotencyKey, AdminIdempotencyRecord, TenantInstallationKey};
+use crate::records::admin_audit::{AdminAuditEvent, AdminAuditHead};
+use crate::records::cluster_session::PrincipalRecord;
+use crate::records::idempotency::IdempotencyRecord;
+use crate::records::tenant_installation::TenantInstallation;
+use crate::records::tenant_record::TenantRecord;
+use nv_stx_types::id::{CommitId, InstallationId, PrincipalId};
+
+const TA: [u8; 16] = [0xA1; 16];
+const TB: [u8; 16] = [0xB2; 16];
+const ACTOR: [u8; 16] = [0x5A; 16];
+const OTHER: [u8; 16] = [0x5B; 16];
+
+/// InstallationAdmin, Administrative domain only: TenantInstallation 0x07 get and put, AdminIdempotency 0x0B get and
+/// put, TenantRecord 0x01 and Principal 0x04 get, and the T2 append's AuditEvent 0x20 put, AuditHead 0x21 get and put,
+/// AuditBatch 0x22 range read.
+const INSTALLATION_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x01, Get),
+    (0x04, Get),
+    (0x07, Get),
+    (0x07, Put),
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x20, Put),
+    (0x21, Get),
+    (0x21, Put),
+    (0x22, Scan),
+];
+
+fn tid(t: [u8; 16]) -> TenantId {
+    TenantId::from_bytes(t).unwrap()
+}
+fn pid(p: [u8; 16]) -> PrincipalId {
+    PrincipalId::from_bytes(p).unwrap()
+}
+fn iscope_at(t: [u8; 16], d: Deadline) -> MetadataScope {
+    MetadataScope::for_test_installation_admin(
+        tid(t),
+        CommitId::from_bytes([0xC7; 16]).unwrap(),
+        d,
+        pid(ACTOR),
+    )
+}
+fn iscope(t: [u8; 16]) -> MetadataScope {
+    iscope_at(t, deadline())
+}
+fn install_key(s: &MetadataScope, n: u8) -> Vec<u8> {
+    TenantInstallationKey {
+        install: InstallationId::from_bytes([n; 16]).unwrap(),
+    }
+    .encode(s)
+    .unwrap()
+}
+fn idem_key(s: &MetadataScope, actor: [u8; 16]) -> Vec<u8> {
+    let mut k = crate::key::KeyBuf::administrative(
+        AdminScope::Tenant(*s.tenant_id().unwrap().as_bytes()),
+        0x0B,
+    )
+    .unwrap();
+    k.id(&actor).unwrap().esc(b"0011223344556677");
+    k.finish().unwrap()
+}
+
+/// The table: every family, domain and operation, checked against the literal list above.
+#[test]
+fn s27_installation_admin_family_table_is_exactly_the_ruled_rows() {
+    let mut allowed = 0;
+    for domain in DOMAINS {
+        for family in 0..=u8::MAX {
+            for op in OPS {
+                let want = domain == DomainClass::Administrative
+                    && INSTALLATION_ADMIN_ALLOWS.contains(&(family, op));
+                assert_eq!(
+                    family_admitted(ScopePurpose::InstallationAdmin, domain, family, op),
+                    want,
+                    "{domain:?} family {family:#04x} {op:?}"
+                );
+                allowed += usize::from(want);
+            }
+        }
+    }
+    assert_eq!(allowed, INSTALLATION_ADMIN_ALLOWS.len());
+    assert!(restricts(ScopePurpose::InstallationAdmin));
+}
+
+/// ALLOW: the reads and writes one create makes under its own tenant and actor: the owner check's two locked gets, the
+/// idempotency get and insert, the installation get and insert, and the T2 append (head get and put, event insert).
+#[test]
+fn s27_an_installation_admin_scope_reaches_its_own_tenant_and_actor() {
+    let s = iscope(TA);
+    let mut g = ScopeGate::new(&s).unwrap();
+    g.get::<TenantRecord>(&TenantRecordKey { tenant: tid(TA) }.encode(&s).unwrap())
+        .unwrap();
+    let own = PrincipalKey {
+        home: Some(tid(TA)),
+        principal: pid(ACTOR),
+    }
+    .encode(&s)
+    .unwrap();
+    g.get::<PrincipalRecord>(&own).unwrap();
+    let k = AdminIdempotencyKey {
+        actor_id: ACTOR,
+        idem_key: "0011223344556677".into(),
+    }
+    .encode(&s)
+    .unwrap();
+    assert_eq!(k, idem_key(&s, ACTOR));
+    g.get::<AdminIdempotencyRecord>(&k).unwrap();
+    g.put(
+        &k,
+        &AdminIdempotencyRecord(IdempotencyRecord::default()),
+        Some(None),
+    )
+    .unwrap();
+    g.get::<TenantInstallation>(&install_key(&s, 0x42)).unwrap();
+    g.put(
+        &install_key(&s, 0x42),
+        &TenantInstallation::default(),
+        Some(None),
+    )
+    .unwrap();
+    let head = AdminAuditHeadKey { partition: 0 }.encode(&s).unwrap();
+    g.get::<AdminAuditHead>(&head).unwrap();
+    g.put(&head, &AdminAuditHead { next_seq: 2 }, Some(None))
+        .unwrap();
+    let ev = AdminAuditEventKey {
+        partition: 0,
+        seq: 1,
+    }
+    .encode(&s)
+    .unwrap();
+    g.put(&ev, &AdminAuditEvent::new(vec![1; 8]).unwrap(), Some(None))
+        .unwrap();
+}
+
+/// DENY (tenancy): tenant B's installation, tenant B's TenantRecord, another actor's idempotency row and another
+/// principal's Principal row are refused under tenant A's scope, as is the reverse (A's rows under B's scope).
+#[test]
+fn s27_an_installation_admin_scope_never_reaches_another_tenant_or_actor() {
+    let a = iscope(TA);
+    let b = iscope(TB);
+    let ga = ScopeGate::new(&a).unwrap();
+    let gb = ScopeGate::new(&b).unwrap();
+    assert!(
+        ga.get::<TenantInstallation>(&install_key(&b, 0x42))
+            .is_err()
+    );
+    assert!(
+        gb.get::<TenantInstallation>(&install_key(&a, 0x42))
+            .is_err()
+    );
+    assert!(gb.get::<TenantInstallation>(&install_key(&b, 0x42)).is_ok());
+    let b_tenant = TenantRecordKey { tenant: tid(TB) }.encode(&b).unwrap();
+    assert!(ga.get::<TenantRecord>(&b_tenant).is_err());
+    assert!(
+        ga.get::<AdminIdempotencyRecord>(&idem_key(&a, OTHER))
+            .is_err()
+    );
+    assert!(
+        ga.get::<AdminIdempotencyRecord>(&idem_key(&b, ACTOR))
+            .is_err()
+    );
+    let mut other = crate::key::KeyBuf::administrative(AdminScope::Tenant(TA), 0x04).unwrap();
+    other.id(&OTHER).unwrap();
+    assert!(ga.get::<PrincipalRecord>(&other.finish().unwrap()).is_err());
+    // a key the scope cannot build for another purpose: the installation key under a binding-free namespace scope
+    assert!(
+        TenantInstallationKey {
+            install: InstallationId::from_bytes([1; 16]).unwrap()
+        }
+        .encode(&scope(ScopePurpose::ObjectIo, 2))
+        .is_err()
+    );
+}
+
+/// (S2.7 task 3 slice 1 merged with S4.2-B; XO MAJOR of 18 November 2026) ONE AdminIdempotency `0x0B` key serves two
+/// principals. ALLOW: the installation create's scope and a tenant target's `LimitsAdmin` scope each build and reach
+/// their own tenant's row, byte for byte the same key. DENY (tenancy): tenant B's scope of either purpose never reaches
+/// tenant A's row, and builds B's key, never A's. DENY (actor): `LimitsAdmin` builds no key for another actor and
+/// reaches no other actor's row.
+#[test]
+fn s27_s42b_one_admin_idempotency_key_admits_each_principal_on_its_own_scope_only() {
+    let key = |actor: [u8; 16]| AdminIdempotencyKey {
+        actor_id: actor,
+        idem_key: "0011223344556677".into(),
+    };
+    let limits = |t: [u8; 16]| {
+        MetadataScope::for_test_limits_admin(
+            tid(t),
+            None,
+            CommitId::from_bytes([0xC7; 16]).unwrap(),
+            deadline(),
+            Some(pid(ACTOR)),
+        )
+    };
+    let (inst_a, inst_b, lim_a, lim_b) = (iscope(TA), iscope(TB), limits(TA), limits(TB));
+    // ALLOW: each principal on its own tenant, the same bytes under tenant A's header
+    let by_inst = key(ACTOR).encode(&inst_a).unwrap();
+    let by_lim = key(ACTOR).encode(&lim_a).unwrap();
+    assert_eq!(by_inst, idem_key(&inst_a, ACTOR));
+    assert_eq!(by_lim, by_inst);
+    ScopeGate::new(&inst_a)
+        .unwrap()
+        .get::<AdminIdempotencyRecord>(&by_inst)
+        .unwrap();
+    ScopeGate::new(&lim_a)
+        .unwrap()
+        .get::<AdminIdempotencyRecord>(&by_lim)
+        .unwrap();
+    // DENY (tenancy): tenant B's scopes refuse tenant A's row and build only B's key, for either principal
+    for b in [&inst_b, &lim_b] {
+        assert!(
+            ScopeGate::new(b)
+                .unwrap()
+                .get::<AdminIdempotencyRecord>(&by_inst)
+                .is_err()
+        );
+        let own_b = key(ACTOR).encode(b).unwrap();
+        assert_ne!(own_b, by_inst);
+        assert_eq!(own_b, idem_key(&inst_b, ACTOR));
+    }
+    // DENY (actor): the tenant target builds no key for another actor and reaches no other actor's row
+    assert!(key(OTHER).encode(&lim_a).is_err());
+    assert!(
+        ScopeGate::new(&lim_a)
+            .unwrap()
+            .get::<AdminIdempotencyRecord>(&idem_key(&lim_a, OTHER))
+            .is_err()
+    );
+}
+
+/// DENY: an installation or idempotency record overwritten (anything but insert-if-absent), a write or delete of the
+/// owner check's rows, a delete of the installation, any namespace-domain family, a marker, and every call once the
+/// deadline has passed.
+#[test]
+fn s27_an_installation_admin_scope_only_inserts_and_expires() {
+    let s = iscope(TA);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let ik = install_key(&s, 0x42);
+    assert!(
+        g.put(&ik, &TenantInstallation::default(), Some(Some(1)))
+            .is_err()
+    );
+    assert!(g.put(&ik, &TenantInstallation::default(), None).is_err());
+    let k = idem_key(&s, ACTOR);
+    assert!(
+        g.put(
+            &k,
+            &AdminIdempotencyRecord(IdempotencyRecord::default()),
+            None
+        )
+        .is_err()
+    );
+    let t = TenantRecordKey { tenant: tid(TA) }.encode(&s).unwrap();
+    assert!(g.put(&t, &TenantRecord::default(), None).is_err());
+    assert!(g.delete::<TenantInstallation>(&ik).is_err());
+    assert!(g.scan(0x11).is_err());
+    let ev = AdminAuditEventKey {
+        partition: 0,
+        seq: 1,
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(
+        g.put(&ev, &AdminAuditEvent::new(vec![1; 8]).unwrap(), None)
+            .is_err()
+    );
+    let spent = iscope_at(TA, Deadline::after(Instant::now(), Duration::ZERO));
+    std::thread::sleep(Duration::from_millis(2));
+    let g = ScopeGate::new(&spent).unwrap();
+    assert!(
+        g.get::<TenantInstallation>(&install_key(&spent, 0x42))
+            .is_err()
+    );
+}

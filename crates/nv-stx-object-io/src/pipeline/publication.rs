@@ -84,6 +84,7 @@ use nv_stx_types::processing::{ReceiptRef, ReleaseState};
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{ExpectedHead, MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
 use super::gc_handoff::{self, Handoff};
+use super::lease_guard::{LeaseGuard, guarded_commit};
 use super::put::{InlineBody, PermitVerdict, RAW};
 use super::versioning::{PublicVersion, PublishDisposition, Supersede};
 use super::write::LostAt;
@@ -138,8 +139,15 @@ pub struct PublishRequest<'a> {
     /// (q79 C3b, lane nv-stx's SEAM-05 ruling of 13 November 2026) The PUT was answered before this publication (a
     /// one-sync or background publication, or its replay). A chunked PUT's first chunk transaction then emits
     /// [`Handoff::AnsweredStagedChunks`] (its chunks retire only under its own `Abandoned` marker) instead of
-    /// [`Handoff::StagedChunks`] (retired once its lease is gone and no version exists). Read by chunked PUTs only.
+    /// [`Handoff::StagedChunks`] (retired once its lease is gone and no version exists). (S4.3 C2, R-S43C1-c) It also
+    /// exempts the publication from [`Self::lease_guard`]: the guard refuses only a publication whose client answer has
+    /// not been sent ([`super::lease_guard::guard_of`]).
     pub answered: bool,
+    /// (S4.3 C2, SEAM-03 ruling R-S43C1-c) The publication guard of its sealed records' DEK leases
+    /// ([`super::lease_guard`]): checked inside the publication transaction just before its commit, which then runs
+    /// within D. `None` for a body with no lease deadline (raw, or a sealer without leases). Never applied when
+    /// [`Self::answered`] is set: an acknowledged write is never refused for its lease.
+    pub lease_guard: Option<LeaseGuard<'a>>,
     /// The placement generation the records were written under (SEAM-11; supplied by the exec layer, D9-3); never 0.
     pub placement_generation: u64,
     /// (SEAM-21 slice 2) What the PUT's W1 decided for a bucket with a finite `logical_total_bytes` ceiling, converted
@@ -231,6 +239,7 @@ impl<'a> PublishRequest<'a> {
             inline: None,
             etag: Vec::new(),
             committed_at_ns: 0,
+            lease_guard: None,
             tso_ordered: false,
             answered: false,
             placement_generation: 1,
@@ -1662,8 +1671,14 @@ async fn stage_chunks<Md: MetadataAuthority>(
             let _ = txn.rollback().await;
             return Err(chunk_failed(req, index, &e));
         }
-        match txn.commit(Some(marker)).await {
+        // S4.3 C2 (R-S43C1-c): a chunk's directory rows name its sealed records, so its commit is guarded as the
+        // version's is
+        let guard = super::lease_guard::guard_of(req);
+        match guarded_commit(guard, txn, c.ids.commit_id, |t| t.commit(Some(marker))).await {
             Ok(CommitOutcome::Committed { .. }) => {}
+            // the guard's refusal stays retryable (503 SlowDown); the chunks staged before it are unreferenced staging,
+            // handed to CP-017 by the first chunk's event
+            Err(e) if e.code() == io::IO_ADMISSION_REJECTED => return Err(e),
             // a conflict on fresh keys, or an undetermined chunk commit: either way no version references the chunk,
             // so the PUT ends definitely, with nothing published
             Err(e) => return Err(chunk_failed(req, index, &e)),
@@ -1958,7 +1973,10 @@ pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>
 /// member may have deleted the never-published key without writing a stamped head).
 pub(crate) fn g3_unordered(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     #[cfg(feature = "object-meta")]
-    if let PutCondition::HeadOrderedBefore { at, absent_after } = cond {
+    if let PutCondition::HeadOrderedBefore {
+        at, absent_after, ..
+    } = cond
+    {
         return match head {
             None => at <= absent_after,
             Some(h) => h.record.current.is_empty() && h.record.cleared_at_tso == 0,
@@ -1966,6 +1984,35 @@ pub(crate) fn g3_unordered(cond: &PutCondition, head: Option<&Versioned<ObjectHe
     }
     let _ = (cond, head);
     false
+}
+
+/// S6.23 (b2): whether `bucket`'s UnstampedDeleteMark, read locked in `txn`, holds a late publication answered at
+/// `at` (`mark + window > at`, both as order times; `mark_holds`). No mark holds nothing; a mark that does not decode
+/// is the read's error (the publication fails and its record is kept, never published over an unread mark).
+///
+/// # Errors
+/// The read's.
+#[cfg(feature = "object-meta")]
+async fn unstamped_delete_holds<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: nv_stx_types::id::BucketId,
+    at: i64,
+    window: i64,
+) -> Result<bool, NvStxError> {
+    use nv_stx_metadata::authority::UnstampedDeleteMarkKey;
+    use nv_stx_metadata::records::delete_mark::{UnstampedDeleteMark, mark_holds};
+    let mark = txn
+        .get_for_update::<UnstampedDeleteMark>(&UnstampedDeleteMarkKey { bucket })
+        .await?;
+    let held = mark
+        .is_some_and(|m| mark_holds(tso_order_ns(m.record.unstamped_delete_at_tso), window, at));
+    if held {
+        tracing::info!(
+            "S6.23 (b2): a released node's late publication over a key with no current version is held: its bucket \
+             marks a DELETE with no order stamp within the window of the answer"
+        );
+    }
+    Ok(held)
 }
 
 /// S6.23: a PD TSO as an order time in ns, the same mapping as storage's commit stamps (`route_put::tso_ns`): its
@@ -2205,6 +2252,13 @@ async fn attempt<T: GuardedTxn + Send>(
             ahead.push(r);
         }
     }
+    // SEAM-21 INV-ADM-03: (S4.19 PR-A) with metering on and no W1 decision, the commit's metered shard locks here too,
+    // in the same place; with metering off nothing is added (the D36 default path reads and writes no usage)
+    let metered_key = (metering == Metering::Enabled && req.quota.is_none())
+        .then(|| super::quota::metered_key(req.put.bucket, req.commit_id));
+    if let Some(k) = &metered_key {
+        ahead.push(k);
+    }
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
     // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
@@ -2348,6 +2402,18 @@ async fn attempt<T: GuardedTxn + Send>(
     if g3_unordered(&req.put.conditional, current.as_ref()) {
         return Err(selection_moved());
     }
+    // SEAM-05 INV-IO-45: S6.23 (b2), the SEAM-03 owner's mark rule: a held late publication over a head with no current
+    // version is also held while its bucket's UnstampedDeleteMark is within the window of its answer (a DELETE with no
+    // order stamp ran then, which no head records). Read locked here, so a DELETE marking concurrently conflicts
+    #[cfg(feature = "object-meta")]
+    if let PutCondition::HeadOrderedBefore {
+        at, mark_window, ..
+    } = &req.put.conditional
+        && current.as_ref().is_none_or(|h| h.record.current.is_empty())
+        && unstamped_delete_holds(txn, req.put.bucket, *at, *mark_window).await?
+    {
+        return Err(selection_moved());
+    }
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }
@@ -2377,6 +2443,14 @@ async fn attempt<T: GuardedTxn + Send>(
             .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
         let d = super::quota::net_delta(req.put.len, unversioned, current.as_ref());
         super::quota::convert_in(txn, req.put.bucket, q, d).await?;
+    } else if metered_key.is_some() && metered.is_some() {
+        // SEAM-21 INV-ADM-02: (S4.19 PR-A, XO ruling Q1) metering on, no W1 decision: an unlimited bucket's net change
+        // is counted at W6 on the head read above, in this transaction; never reached with metering off
+        let unversioned = bucket
+            .as_ref()
+            .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
+        let d = super::quota::net_delta(req.put.len, unversioned, current.as_ref());
+        super::quota::count_in(txn, req.put.bucket, req.commit_id, d).await?;
     }
     let mut set = build_over(req, current.as_ref(), body.clone(), disposition)?;
     // S3.5 slice 2 (SEAM-16 §3.17, INV-EXT-27): a derived output's lineage. The version names the artifact (field 24,
@@ -2809,6 +2883,9 @@ async fn publish_scoped<Md: MetadataAuthority, P: Pacer>(
         return Err(refuse(err::ERR_INTERNAL));
     }
     let bucket = precheck(req)?.bucket;
+    // S4.3 C2 (R-S43C1-c): a publication already past its lease deadline + G stages no chunk and opens no transaction
+    super::lease_guard::precheck(req)?;
+    let guard = super::lease_guard::guard_of(req);
     let deadline = scope.deadline();
     let head_key = ObjectHeadKey {
         bucket,
@@ -2837,8 +2914,14 @@ async fn publish_scoped<Md: MetadataAuthority, P: Pacer>(
         }
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
             Ok((set, evidence, superseded, audit, outbox_events, unversioned)) => {
-                // D37 K1: the publication's marker is grouped under its object
-                match commit_placed(txn, MarkerPut::object, set.marker.clone()).await {
+                // D37 K1: the publication's marker is grouped under its object. S4.3 C2 (R-S43C1-c): the lease guard's
+                // check, here inside the transaction just before its commit, and the commit within D of it
+                let marker = set.marker.clone();
+                let committed = guarded_commit(guard, txn, req.commit_id, |t| {
+                    commit_placed(t, MarkerPut::object, marker)
+                })
+                .await;
+                match committed {
                     // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
                     Ok(CommitOutcome::Committed { commit_ts }) => {
                         let outcome = PublishOutcome {
@@ -2969,8 +3052,10 @@ pub(crate) async fn publish_group_paced<Md: MetadataAuthority, P: Pacer>(
     let mut members = Vec::with_capacity(reqs.len());
     for (i, req) in reqs.iter().enumerate() {
         // as `publish_scoped` and `publish_metered_paced` refuse them, before any transaction
+        // S4.3 C2: a lease-guarded member too, so its guard is checked in its own transaction (`publish_scoped`)
         if !req.chunks.is_empty()
             || req.gate.is_some()
+            || super::lease_guard::guard_of(req).is_some()
             || (metering == Metering::Enabled && req.metering_event_id.is_none())
         {
             return GroupOutcome::Member(i, refuse(err::ERR_INTERNAL));

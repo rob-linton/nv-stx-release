@@ -23,7 +23,11 @@
 //!
 //! At least once (SEAM-16 INV-EXT-34): a delivery the observer answered (an ack or its own error) counts as delivered;
 //! a failed one (no provider, a broken session, a timeout) stops the partition at that event, which is delivered
-//! again on the next tick, and so is every event delivered before a crash between steps 2 and 3. Nothing here reaches
+//! again on the next tick, and so is every event delivered before a crash between steps 2 and 3. (S4.23 piece C) An
+//! answered delivery whose webhook was not delivered (the session's `EXT_DEPENDENCY_UNAVAILABLE`) is a failed one,
+//! recorded as [`EGRESS_UNDELIVERED`]: retried on the job's `ext.job` backoff and dead-lettered after its attempts, and
+//! that dead-letter is never replayed automatically (the code is not in `jobs::REPLAYABLE`), so a delivered or
+//! dead-lettered webhook event is not sent again, after a restart either. Nothing here reaches
 //! a PUT: the event is read only after its PUT committed and was answered (INV-EXT-24), and the deliverer is its own
 //! provider session, never the one `put.admit` uses, so a slow, crashed or wedged observer cannot delay or refuse a
 //! gate (the XO's slice 2 condition, 8 November 2026).
@@ -65,10 +69,12 @@ use nv_stx_extension_api::publication::{
 use nv_stx_kernel::authority::OutboxScanGrant;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
-    ObjectVersionKey, OutboxConsumerKey, TxnOptions, commit_placed,
+    BucketRecordKey, DestinationGrantKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut,
+    MetadataAuthority, MetadataScope, ObjectVersionKey, OutboxConsumerKey, TxnOptions,
+    commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::destination_grant::DestinationGrant;
 use nv_stx_metadata::records::outbox::OutboxConsumer;
 use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, PublicationMarker};
@@ -226,7 +232,8 @@ pub(crate) struct CommittedEvent {
 pub(crate) enum Delivery {
     /// The observer answered (its ack, or its own error): the event is consumed.
     Delivered,
-    /// Not delivered (no provider, a broken session, a timeout): the event is delivered again later.
+    /// Not delivered (no provider, a broken session, a timeout; S4.23 piece C: a webhook the observer sent that was not
+    /// delivered): the event is delivered again later.
     Retry,
     /// (WP-D2-04 slice 5) The provider refused it for good (a denial, a suspended or revoked binding, a call outside
     /// its capabilities): its job is dead-lettered with that code at once and never replayed automatically.
@@ -263,26 +270,45 @@ pub(crate) trait Deliver: Send + Sync {
     }
 
     /// (S3.4) As [`Self::deliver_output`], for an event delivered as a job under `lease`: the worker's heartbeats and
-    /// checkpoints reach the coordinator through it. Called only when [`Self::takes_job`]; it runs on a thread that is
-    /// not the runtime's, and `lease` blocks it until the coordinator answers.
+    /// checkpoints reach the coordinator through it, and (S3.2 output methods) its output port reads the destination
+    /// grant's record through it. Called only when [`Self::takes_job`]; it runs on a thread that is not the runtime's,
+    /// and `lease` blocks it until the feed's task answers.
     fn deliver_job(
         &self,
         ev: &CommittedEvent,
-        lease: &dyn JobLease,
+        lease: &dyn FeedLease,
     ) -> (Delivery, &'static str, Option<DerivedOutput>) {
         let _ = lease;
         self.deliver_output(ev)
     }
 }
 
+/// (S3.2 output methods) The lease a job delivery's port is handed: the broker's [`JobLease`] steps, and a read of a
+/// DestinationGrant `0x44` record under the job's own namespace scope, which the output port checks at `begin_output`
+/// and again at `finish_output` (SEAM-16 owner's ruling Q1). A pointer read only: the sink still rechecks the record in
+/// the publication transaction.
+pub(crate) trait FeedLease: JobLease {
+    /// The grant's record as the job's namespace scope reads it now; `None` when absent (or another tenant's, which the
+    /// scoped read conceals). A failed read is `EXT_DEPENDENCY_UNAVAILABLE`, never a pass.
+    fn destination_grant(
+        &self,
+        grant: nv_stx_types::id::DestinationGrantId,
+    ) -> Result<Option<DestinationGrant>, ExtError>;
+}
+
 /// (S3.4) One step a job's worker asks of its lease, from the delivery thread to the feed's coordinator.
 enum LeaseStep {
     Heartbeat,
     Checkpoint(Vec<u8>),
+    /// (S3.2 output methods) A read of a DestinationGrant record ([`FeedLease::destination_grant`]).
+    Grant(nv_stx_types::id::DestinationGrantId),
 }
 
-/// (S3.4) A step and where its answer goes.
-type LeaseCall = (LeaseStep, std::sync::mpsc::Sender<Result<(), ExtError>>);
+/// (S3.4) A step and where its answer goes: the grant read answers its record, the lease steps `None`.
+type LeaseCall = (
+    LeaseStep,
+    std::sync::mpsc::Sender<Result<Option<DestinationGrant>, ExtError>>,
+);
 
 /// (S3.4) The [`JobLease`] a delivery thread hands the port: each step goes to the feed's task, which runs it through the
 /// job coordinator under the event's lease and answers from the coordinator's record (module docs of `jobs`: holder,
@@ -292,7 +318,7 @@ struct ChannelLease {
 }
 
 impl ChannelLease {
-    fn ask(&self, step: LeaseStep) -> Result<(), ExtError> {
+    fn ask(&self, step: LeaseStep) -> Result<Option<DestinationGrant>, ExtError> {
         let (reply, answer) = std::sync::mpsc::channel();
         self.tx
             .blocking_send((step, reply))
@@ -303,12 +329,39 @@ impl ChannelLease {
 
 impl JobLease for ChannelLease {
     fn heartbeat(&self) -> Result<(), ExtError> {
-        self.ask(LeaseStep::Heartbeat)
+        self.ask(LeaseStep::Heartbeat).map(|_| ())
     }
 
     fn checkpoint(&self, progress: &[u8]) -> Result<(), ExtError> {
         self.ask(LeaseStep::Checkpoint(progress.to_vec()))
+            .map(|_| ())
     }
+}
+
+impl FeedLease for ChannelLease {
+    fn destination_grant(
+        &self,
+        grant: nv_stx_types::id::DestinationGrantId,
+    ) -> Result<Option<DestinationGrant>, ExtError> {
+        self.ask(LeaseStep::Grant(grant))
+    }
+}
+
+/// (S3.2 output methods) `grant`'s DestinationGrant record, read under `scope` in a snapshot of its own (the job's
+/// namespace: the output's, since a derived output goes to the source version's bucket).
+async fn read_destination_grant<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    grant: nv_stx_types::id::DestinationGrantId,
+) -> Result<Option<DestinationGrant>, NvStxError> {
+    let mut t = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let got = t
+        .get::<DestinationGrant>(&DestinationGrantKey { grant })
+        .await;
+    let _ = t.rollback().await;
+    Ok(got?.map(|v| v.record))
 }
 
 /// (S3.4) The coordinator's refusal of a worker's step, as the worker sees it: a lease the coordinator no longer holds
@@ -336,6 +389,13 @@ struct JobStep<'a, M> {
 pub(crate) const ACK: &str = "ack";
 /// The outcome of a delivery the observer answered with its own error (`EXT_HOOK_ERROR` is not registered yet).
 pub(crate) const OBSERVER_ERROR: &str = "error";
+/// (S4.23 piece C) The recorded outcome of a delivery the observer answered after a webhook it sent was not delivered
+/// (a non-2xx answer, no answer, or the broker's refusal; the session answers it `EXT_DEPENDENCY_UNAVAILABLE`): retried
+/// on the `ext.job` backoff and dead-lettered once its attempts are spent. A registered SEAM-20 code (kind
+/// `dependency_unavailable`, retry `backoff`) that is not in [`super::jobs::REPLAYABLE`], so such a dead-letter is never
+/// replayed automatically: a dead-lettered webhook event is not sent again.
+#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+pub(crate) const EGRESS_UNDELIVERED: &str = "ERR_DEPENDENCY_UNAVAILABLE";
 
 /// What a namespace's pages run under.
 #[derive(Clone)]
@@ -406,6 +466,9 @@ pub(crate) struct FeedRun {
     /// (WP-D1-07 task 3 part 2) Events of a bucket whose stored binding records observe nothing now: consumed with no
     /// job and no delivery.
     pub(crate) skipped: usize,
+    /// (S3.7, WP-D2-07 task 3) Settled events delivered a second time by the `ext.outbox.duplicate` failpoint (0 in a
+    /// build without `dev-failpoints`).
+    pub(crate) duplicated: usize,
 }
 
 /// What came of one event's job ([`CommittedFeed::deliver_job`]).
@@ -446,6 +509,9 @@ pub(crate) struct CommittedFeed {
     idle: Mutex<IdleList>,
     /// (S3.4) The lifetime of the grants this feed mints, in ms: [`GRANT_TTL`] (a test shortens it).
     grant_ttl_ms: AtomicU64,
+    /// (S3.7, WP-D2-07 task 3) The object-key prefixes `ext.outbox.duplicate` is armed for ([`Self::with_duplicates`]).
+    #[cfg(feature = "dev-failpoints")]
+    duplicate: Vec<Vec<u8>>,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -472,7 +538,26 @@ impl CommittedFeed {
             grant_live: None,
             idle: Mutex::new(IdleList::default()),
             grant_ttl_ms: AtomicU64::new(GRANT_TTL.as_secs().saturating_mul(1_000)),
+            #[cfg(feature = "dev-failpoints")]
+            duplicate: Vec::new(),
         }
+    }
+
+    /// (S3.7, WP-D2-07 task 3; SEAM-20 §3.28 `ext.outbox.duplicate`, CT-ERR-30) This feed with the failpoint armed for
+    /// the object keys starting with any of `prefixes` (from [`super::failpoint::outbox_duplicates_from_env`]): each
+    /// such event this feed settles is delivered once more at the end of its page, after the events behind it, so the
+    /// consumer sees it twice and out of order. A job port's second delivery finds the event's job already ended and
+    /// calls no provider (applied once); a port without jobs is called again, and must itself apply it once.
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn with_duplicates(mut self, prefixes: Vec<Vec<u8>>) -> Self {
+        self.duplicate = prefixes;
+        self
+    }
+
+    /// Whether `ext.outbox.duplicate` is armed for `ev`'s key.
+    #[cfg(feature = "dev-failpoints")]
+    fn duplicated(&self, ev: &CommittedEvent) -> bool {
+        self.duplicate.iter().any(|p| ev.key.starts_with(p))
     }
 
     /// (S3.4) The feed's clock (Unix ms): its job coordinator's, its tick stamp's without one; `None`: no reading
@@ -746,6 +831,7 @@ impl CommittedFeed {
                     outcome,
                     binding_generation: None,
                 },
+                Some(ev.generation),
             ));
         }
         (delivery, outcome, output)
@@ -787,12 +873,14 @@ impl CommittedFeed {
                 Some((step, reply)) = steps.recv() => {
                     let r = match step {
                         LeaseStep::Heartbeat => {
-                            job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await
+                            job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await.map(|_| None)
                         }
                         LeaseStep::Checkpoint(p) => {
                             // slice 5b: the worker's checkpoint is rate bounded; the feed's own outcome write is not
-                            job.jobs.worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await
+                            job.jobs.worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await.map(|_| None)
                         }
+                        // S3.2 output methods: the output port's grant read, under the job's own namespace scope
+                        LeaseStep::Grant(g) => read_destination_grant(job.md, job.scope, g).await,
                     };
                     if let Err(e) = &r {
                         tracing::warn!(code = %e.code(), "object.committed feed: a job worker's lease step was refused");
@@ -1550,6 +1638,9 @@ impl CommittedFeed {
         let mut last = through;
         let mut stopped = None;
         let mut one_job = false;
+        // (S3.7, WP-D2-07 task 3) the settled events `ext.outbox.duplicate` delivers again after the loop
+        #[cfg(feature = "dev-failpoints")]
+        let mut again = Vec::new();
         for (i, (order, ev)) in events.iter().enumerate() {
             let Some((plan, ev)) = ev else { continue };
             match self
@@ -1571,12 +1662,36 @@ impl CommittedFeed {
                     break;
                 }
             }
+            #[cfg(feature = "dev-failpoints")]
+            if self.duplicated(ev) {
+                again.push((*order, *plan, ev));
+            }
             // S3.4 (review H1): a job port's page settles one event, so the next job runs under a fresh page scope
             if self.deliver.takes_job() && i + 1 < events.len() {
                 last = *order;
                 one_job = true;
                 break;
             }
+        }
+        // (S3.7, WP-D2-07 task 3; SEAM-20 §3.28, CT-ERR-30) `ext.outbox.duplicate`: each armed event settled above is
+        // delivered once more, after the events behind it and before the cursor moves. What it settles to is only
+        // counted: the first delivery already settled the event, so a duplicate never stops the partition
+        #[cfg(feature = "dev-failpoints")]
+        for (order, plan, ev) in again {
+            tracing::warn!(
+                partition,
+                order,
+                "bed failpoint hit: ext.outbox.duplicate delivers a settled object.committed event again"
+            );
+            let settled = self
+                .deliver_job(md, ctx, scope, bucket, ns, partition, order, (plan, ev))
+                .await;
+            tracing::info!(
+                ?settled,
+                order,
+                "ext.outbox.duplicate: the duplicate delivery settled"
+            );
+            run.duplicated = run.duplicated.saturating_add(1);
         }
         // step 3: advance the cursor past what was delivered (or consumed: other classes, undecodable payloads); only
         // once that commits are the settled events' jobs forgotten
@@ -2006,6 +2121,13 @@ fn delivered(
             };
             (Delivery::Refused, name, None)
         }
+        // S4.23 piece C: the observer answered, but a webhook it sent was not delivered: retried, never replayed
+        Err(ExtError::DependencyUnavailable) => {
+            tracing::warn!(
+                "object.committed feed: a webhook was not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)"
+            );
+            (Delivery::Retry, EGRESS_UNDELIVERED, None)
+        }
         Err(e) => {
             tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");
             (Delivery::Retry, failure_name(e), None)
@@ -2077,6 +2199,57 @@ pub(crate) struct WorkerDeliver {
     hook: nv_stx_extension_api::hooks::HookId,
     /// The release digest the worker is pinned to, named on each delivery's `ext.hook` span.
     package: [u8; 32],
+    /// (S3.2 output methods) What the worker's derived output is published under (`[dev_worker] output_grant`, with
+    /// the sink's inline bound). `None`: the worker's output calls answer `EXT_UNSUPPORTED` and nothing is staged.
+    output: Option<OutputPort>,
+}
+
+/// (S3.2 output methods) The default `[worker_resources] output_ratio`, in permille, of a plugin that requests
+/// `derived.create` (SEAM-16 §3.4.1 and §3.30: ratio 8). [DESIGN] the dev worker's manifest and binding limits are not
+/// plumbed to the feed, so its `max_output_ratio` is this default; a worker calling the output methods holds
+/// `derived.create` (its allowlist refuses them otherwise).
+#[cfg(feature = "dev-worker")]
+pub(crate) const DEFAULT_OUTPUT_RATIO_PERMILLE: u64 = 8000;
+
+/// (S3.2 output methods) The worker port's output terms: the grant its outputs are published under and what bounds
+/// them.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutputPort {
+    /// The DestinationGrant `[dev_worker] output_grant` names: the only grant the worker's `begin_output` may name. A
+    /// pointer only: the port reads its record at begin and at finish, and the sink again in the publication.
+    pub(crate) grant: nv_stx_types::id::DestinationGrantId,
+    /// The sink's inline bound (`EngineLimits::inline_max`, `namespace_profiles.inline_max_bytes`): slice 1 publishes
+    /// inline only, so a larger output could never be published.
+    pub(crate) inline_max: u64,
+    /// `max_output_ratio` in permille (output bytes per 1000 source bytes).
+    pub(crate) ratio_permille: u64,
+    /// The grant check's clock, Unix ms (the sink's: `derived::bed_now_ms`).
+    pub(crate) now_ms: fn() -> u64,
+}
+
+#[cfg(feature = "dev-worker")]
+impl OutputPort {
+    /// The terms of a port publishing under `grant` with the sink's `inline_max`, the default ratio and the bed's clock.
+    pub(crate) fn new(grant: nv_stx_types::id::DestinationGrantId, inline_max: u64) -> Self {
+        Self {
+            grant,
+            inline_max,
+            ratio_permille: DEFAULT_OUTPUT_RATIO_PERMILLE,
+            now_ms: super::derived::bed_now_ms,
+        }
+    }
+
+    /// SEAM-16 §3.12.4 (owner's ruling Q4): the most bytes an output of a `source_len`-byte source may have:
+    /// min(sink inline bound, 1 MiB, max_output_ratio × input), rounded down.
+    pub(crate) fn bound(&self, source_len: u64) -> usize {
+        let by_ratio =
+            u128::from(source_len).saturating_mul(u128::from(self.ratio_permille)) / 1000;
+        let bound = by_ratio
+            .min(u128::from(self.inline_max))
+            .min(nv_stx_extension_api::publication::MAX_OUTPUT_BODY as u128);
+        usize::try_from(bound).unwrap_or(0)
+    }
 }
 
 // S3.4 (review H1): a job delivery ends within its page's extra budget
@@ -2095,14 +2268,27 @@ impl WorkerDeliver {
             worker,
             hook: nv_stx_extension_api::hooks::HookId::from_name("object.committed")?,
             package,
+            output: None,
         })
+    }
+
+    /// (S3.2 output methods) This port with the worker's derived output published on `output`'s terms (`[dev_worker]
+    /// output_grant`): a job's worker may stage one output under exactly that grant, which the feed then publishes
+    /// through its sink. `None` keeps every output call `EXT_UNSUPPORTED`.
+    pub(crate) fn with_output(mut self, output: Option<OutputPort>) -> Self {
+        self.output = output;
+        self
     }
 
     fn observe(
         &self,
         ev: &CommittedEvent,
-        lease: Option<&dyn JobLease>,
+        lease: Option<&dyn FeedLease>,
     ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        // S3.2 output methods: the job's lease, answering the host's grant, checking it at begin and finish, and holding
+        // the one output the worker stages
+        let staging = lease.map(|l| OutputLease::new(l, self.output, ev, self.package));
+        let lease = staging.as_ref().map(|l| l as &dyn JobLease);
         let md: Vec<(&[u8], &[u8])> = ev
             .user_metadata
             .iter()
@@ -2138,7 +2324,194 @@ impl WorkerDeliver {
                 .worker
                 .observe(self.hook, object, Self::DEADLINE, lease),
         };
-        delivered(r.map(|()| None))
+        // S3.2 output methods: only an acknowledged job answers its staged output, which the feed then publishes
+        // through its sink (SEAM-16 INV-EXT-26: staging is a proposal; the sink rechecks the grant and the job fence)
+        delivered(r.map(|()| staging.and_then(OutputLease::take)))
+    }
+}
+
+/// (S3.2 output methods) The lease a [`WorkerDeliver`] job hands its worker, the output port of SEAM-16's rulings of
+/// 16 November 2026: heartbeat and checkpoint go to the feed's lease unchanged; it names the port's output grant,
+/// checks the grant's record at `begin_output` and again before staging at `finish_output`, bounds the output, and
+/// keeps the one output the worker stages (INV-EXT-35, [DESIGN] min(max_fanout, 1): the feed publishes one output per
+/// job), refusing a second.
+#[cfg(feature = "dev-worker")]
+struct OutputLease<'a> {
+    inner: &'a dyn FeedLease,
+    port: Option<OutputPort>,
+    /// The source version's bucket: the one bucket a derived output goes to, which the grant must cover.
+    bucket: BucketId,
+    /// The source's length, which bounds the output by `max_output_ratio`.
+    source_len: u64,
+    /// The worker's release, which the grant must name.
+    release: [u8; 32],
+    /// What `begin_output`'s check read of the grant, which `finish_output` rechecks.
+    begun: Mutex<Option<GrantSeen>>,
+    staged: Mutex<Option<DerivedOutput>>,
+}
+
+/// (S3.2 output methods) What the port read of the grant at `begin_output` (SEAM-16 owner's ruling Q1: at finish the
+/// grant must still be live with the same generation and binding), and the output's bound.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GrantSeen {
+    generation: u64,
+    binding_id: Vec<u8>,
+    binding_generation: u64,
+    bound: usize,
+}
+
+#[cfg(feature = "dev-worker")]
+impl<'a> OutputLease<'a> {
+    fn new(
+        inner: &'a dyn FeedLease,
+        port: Option<OutputPort>,
+        ev: &CommittedEvent,
+        release: [u8; 32],
+    ) -> Self {
+        Self {
+            inner,
+            port,
+            bucket: ev.bucket_id,
+            source_len: ev.size,
+            release,
+            begun: Mutex::new(None),
+            staged: Mutex::new(None),
+        }
+    }
+
+    /// The output the worker staged, if any.
+    fn take(self) -> Option<DerivedOutput> {
+        self.staged.into_inner().ok().flatten()
+    }
+
+    /// The grant's record, read now through the feed's lease, if it covers this job's output now (live, unexpired,
+    /// this bucket and release, `nvstx:derived.create`); otherwise `EXT_CAPABILITY_DENIED`. A failed read is the
+    /// read's own refusal, never a pass.
+    fn covering_grant(
+        &self,
+        port: &OutputPort,
+        at: &'static str,
+    ) -> Result<DestinationGrant, ExtError> {
+        let Some(row) = self.inner.destination_grant(port.grant)? else {
+            tracing::warn!(
+                at,
+                "object.committed feed: a job worker's destination grant has no record; refused"
+            );
+            return Err(ExtError::CapabilityDenied);
+        };
+        if let Err(why) = row.covers(self.bucket.as_bytes(), &self.release, (port.now_ms)()) {
+            tracing::warn!(at, why = ?why, "object.committed feed: a job worker's destination grant does not cover its output; refused");
+            return Err(ExtError::CapabilityDenied);
+        }
+        Ok(row)
+    }
+}
+
+#[cfg(feature = "dev-worker")]
+impl JobLease for OutputLease<'_> {
+    fn heartbeat(&self) -> Result<(), ExtError> {
+        self.inner.heartbeat()
+    }
+
+    fn checkpoint(&self, progress: &[u8]) -> Result<(), ExtError> {
+        self.inner.checkpoint(progress)
+    }
+
+    fn output_grant(&self) -> Option<[u8; 16]> {
+        self.port.map(|p| *p.grant.as_bytes())
+    }
+
+    fn open_output(
+        &self,
+        grant: [u8; 16],
+        key: &[u8],
+        content_type: &[u8],
+    ) -> Result<usize, ExtError> {
+        let _ = content_type;
+        // no grant: nothing may be opened (the broker refuses begin_output first; this holds without it)
+        let Some(port) = self.port else {
+            return Err(ExtError::Unsupported);
+        };
+        // SEAM-16 INV-EXT-14: only the port's own grant, whatever the caller names (SEAM-14 INV-AUZ-36)
+        if grant != *port.grant.as_bytes() {
+            return Err(ExtError::CapabilityDenied);
+        }
+        let mut begun = self
+            .begun
+            .lock()
+            .map_err(|_| ExtError::DependencyUnavailable)?;
+        // SEAM-16 INV-EXT-35: one output per job ([DESIGN] min(max_fanout, 1)); the broker dedupes a repeat first
+        if begun.is_some() {
+            return Err(ExtError::WorkerResourceExceeded);
+        }
+        // SEAM-16 INV-EXT-14: (ruling Q1) the OutputPort checks the grant's record at begin
+        let row = self.covering_grant(&port, "begin_output")?;
+        // SEAM-16 INV-EXT-14: (ruling Q3, §3.12.4) besides DerivedOutput::check (at finish), the key must sit inside the
+        // grant's folder prefix whenever the grant names one. The DestinationGrant 0x44 record (SEAM-03
+        // `destination_grant`, SEAM-14 §3.16) carries no folder or key prefix today (bucket, release, binding, actions,
+        // expiry, generation, state), so it never names one and only the generated prefix applies; when the record
+        // gains a prefix, refuse here (and in the finish recheck) unless `key.starts_with(prefix)`.
+        let _ = key;
+        let seen = GrantSeen {
+            generation: row.generation,
+            binding_id: row.binding_id,
+            binding_generation: row.binding_generation,
+            // §3.12.4 of SEAM-16 (ruling Q4): min(sink inline bound, 1 MiB, max_output_ratio × input)
+            bound: port.bound(self.source_len),
+        };
+        let bound = seen.bound;
+        *begun = Some(seen);
+        Ok(bound)
+    }
+
+    fn stage_output(&self, out: DerivedOutput) -> Result<(), ExtError> {
+        // no grant: nothing may be staged (the broker refuses begin_output first; this holds without it)
+        let Some(port) = self.port else {
+            return Err(ExtError::Unsupported);
+        };
+        let begun = self
+            .begun
+            .lock()
+            .map_err(|_| ExtError::DependencyUnavailable)?
+            .clone();
+        // nothing is staged without begin's grant check
+        let Some(begun) = begun else {
+            return Err(ExtError::CapabilityDenied);
+        };
+        // §3.12.4 of SEAM-16 (ruling Q4): the broker refused every chunk past the bound; this holds without it
+        if out.body.len() > begun.bound {
+            return Err(ExtError::WorkerResourceExceeded);
+        }
+        let mut staged = self
+            .staged
+            .lock()
+            .map_err(|_| ExtError::DependencyUnavailable)?;
+        // SEAM-16 INV-EXT-35: one output per job ([DESIGN] min(max_fanout, 1))
+        if staged.is_some() {
+            tracing::warn!(
+                "object.committed feed: a job worker staged a second derived output; refused"
+            );
+            return Err(ExtError::WorkerResourceExceeded);
+        }
+        // SEAM-16 INV-EXT-14: (ruling Q1, with INV-EXT-26) the grant is checked again at finish, before anything is
+        // staged and so before the PublicationSink can publish: still live, the same generation, the same binding. A
+        // grant revoked (or reissued) between begin and finish is EXT_CAPABILITY_DENIED and nothing is staged
+        let row = self.covering_grant(&port, "finish_output")?;
+        if (row.generation, &row.binding_id, row.binding_generation)
+            != (
+                begun.generation,
+                &begun.binding_id,
+                begun.binding_generation,
+            )
+        {
+            tracing::warn!(
+                "object.committed feed: a job worker's destination grant changed between begin_output and finish_output; refused"
+            );
+            return Err(ExtError::CapabilityDenied);
+        }
+        *staged = Some(out);
+        Ok(())
     }
 }
 
@@ -2160,7 +2533,7 @@ impl Deliver for WorkerDeliver {
     fn deliver_job(
         &self,
         ev: &CommittedEvent,
-        lease: &dyn JobLease,
+        lease: &dyn FeedLease,
     ) -> (Delivery, &'static str, Option<DerivedOutput>) {
         self.observe(ev, Some(lease))
     }

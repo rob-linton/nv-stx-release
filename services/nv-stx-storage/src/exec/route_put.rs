@@ -270,6 +270,13 @@ pub(crate) fn metering_at_start(enabled: bool) -> Metering {
     Metering::Enabled
 }
 
+/// (S4.19 PR-A) Whether the node's metering switch `m` is on: the `metered` flag storage hands a DELETE, a multipart
+/// Complete and a CreateBucket (an unlimited bucket's usage is counted, and a new bucket's coverage recorded, only
+/// then; XO ruling Q1). Kept here so `serve.rs` names no `Metering` constant (its host-wiring guard).
+pub(crate) fn metered(m: Metering) -> bool {
+    m == Metering::Enabled
+}
+
 impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
     /// [`Publish::publish`], within `deadline` when given, else within `req.ctx`'s.
     async fn publish_within(
@@ -331,7 +338,12 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
             }
         }
         .map(|(outcome, _evidence)| outcome);
-        t.end("cp019.publish", out.is_ok());
+        // S3.7: the committed version, the join to its object.committed deliveries
+        t.end_with(
+            "cp019.publish",
+            out.is_ok(),
+            Some(SpanAttr::VersionGeneration(*req.put.generation.as_bytes())),
+        );
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
         }
@@ -1638,6 +1650,13 @@ where
             Early::LockEnabled => {
                 drop(slot);
                 bench.ack.lock_enabled_two_sync();
+            }
+            // S6.24 slice 1: a bucket versioning this build does not answer one-sync, read at this PUT's T (Suspended;
+            // Enabled outside bed builds, XO ruling R0); the slot is dropped (nothing published, its place released),
+            // and the PUT is a key writer on the normal path below, answered only after its publication
+            Early::Versioned => {
+                drop(slot);
+                bench.ack.versioned_two_sync();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),

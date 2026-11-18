@@ -42,7 +42,9 @@ use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz,
 use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
+use nv_stx_locks::time::MonotonicClock;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::lease_guard::{LeaseGuard, PublicationTiming};
 use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
@@ -264,6 +266,43 @@ pub(super) fn version_policy()
     {
         None
     }
+}
+
+/// S6.24 slice 1: the versioning a one-sync PUT is answered under, decided at its `T` on `state`, the bucket's stored
+/// `versioning` in its permit view (`0`: no active bucket, which the permit then refuses as before). An Unversioned
+/// bucket takes the unversioned row, unchanged; a state [`super::bench_ack::enabled_one_sync`] admits (Enabled, bed builds
+/// only) takes the bound provider's `on_publish` (the decision its background publication makes again on the same
+/// state); `None` sends the PUT to two-sync: any other state, or no provider able to decide.
+#[cfg(any(test, feature = "data-path"))]
+pub(crate) fn early_disposition(
+    state: i32,
+) -> Option<nv_stx_object_io::pipeline::versioning::PublishDisposition> {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_object_io::pipeline::versioning::{UNVERSIONED_PUBLISH, publish_disposition};
+    if state == Versioning::Unversioned as i32 || state == Versioning::Unspecified as i32 {
+        return Some(UNVERSIONED_PUBLISH);
+    }
+    // a build without the data path has no one-sync window (`bench_ack`), so no versioned state is answered early
+    #[cfg(feature = "data-path")]
+    let one_sync = super::bench_ack::enabled_one_sync(state);
+    #[cfg(not(feature = "data-path"))]
+    let one_sync = false;
+    if !one_sync {
+        return None;
+    }
+    publish_disposition(version_policy(), state).ok()
+}
+
+/// S6.24 slice 1: `committed_outcome`'s `(versioned, unversioned)` for a PUT answered under `d`: the unversioned row
+/// names no version (`(false, true)`, as before); any other names `null` or its own version ID.
+pub(crate) fn answer_versioning(
+    d: nv_stx_object_io::pipeline::versioning::PublishDisposition,
+) -> (bool, bool) {
+    use nv_stx_object_io::pipeline::versioning::{PublicVersion, UNVERSIONED_PUBLISH};
+    if d == UNVERSIONED_PUBLISH {
+        return (false, true);
+    }
+    (d.version == PublicVersion::Versioned, false)
 }
 
 /// The one place a publication samples qualified time for its bucket's default retention rule (owner ruling
@@ -527,6 +566,36 @@ fn abandoned(reason: AbandonReason) -> PutRefused {
         ),
         AbandonReason::Order | AbandonReason::Fenced => out_of_order(),
     }
+}
+
+/// S4.3 C2 (SEAM-03 ruling R-S43C1-c): the G and D storage hands the publication guard, the KMS's own numbers (one
+/// definition, `nv_stx_kms_proto::retire`, read by the KMS's RetireKey gate too).
+pub(crate) const PUBLICATION_TIMING: PublicationTiming = PublicationTiming {
+    grace_ms: nv_stx_kms_client::retire::PUBLISH_GRACE_MS,
+    commit_max_ms: nv_stx_kms_client::retire::PUBLICATION_COMMIT_MAX_MS,
+};
+
+/// `CLOCK_BOOTTIME`, the clock a pool lease's `local_deadline` is kept on (SEAM-15 §3.11.1, SEAM-06 `MonotonicClock`),
+/// which the publication guard reads; never a wall clock or trusted time.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LeaseClock;
+
+impl MonotonicClock for LeaseClock {
+    fn boottime_ns(&self) -> u64 {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        let s = u64::try_from(t.tv_sec).unwrap_or(0);
+        let ns = u64::try_from(t.tv_nsec).unwrap_or(0);
+        s.saturating_mul(1_000_000_000).saturating_add(ns)
+    }
+}
+
+/// S4.3 C2: the publication guard of a body whose sealed records' oldest DEK lease deadline is `oldest` (a
+/// `PutReady::oldest_lease_deadline_ns`), under [`PUBLICATION_TIMING`] and [`LeaseClock`]; `None` (unguarded) for a
+/// body with none. Only a publication before its answer takes one: an answered one-sync publication passes `None` and
+/// is marked `answered` (`bench_ack::publish_request`), which object-io never refuses for a lease.
+pub(crate) fn lease_guard(oldest: Option<u64>) -> Option<LeaseGuard<'static>> {
+    static CLOCK: LeaseClock = LeaseClock;
+    oldest.map(|d| LeaseGuard::new(d, PUBLICATION_TIMING, &CLOCK))
 }
 
 /// The status of an engine or publication error, by its SEAM-20 effect and kind.
@@ -2161,6 +2230,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 return PutAnswer::Refused(self.abandon(r));
             }
             let staged = PublishRequest {
+                // S4.3 C2 (R-S43C1-c): the part is committed before its answer, so its sealed records' leases guard it
+                lease_guard: lease_guard(ready.oldest_lease_deadline_ns()),
                 ctx: &self.ctx,
                 put: &self.req,
                 verdict: &prepared.verdict,
@@ -2292,6 +2363,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         #[cfg(not(feature = "data-path"))]
         let publish_gate: Option<&dyn PublishGate> = gate.as_ref().map(|g| g as &dyn PublishGate);
         let req = PublishRequest {
+            // S4.3 C2 (R-S43C1-c): a two-sync PUT (a CopyObject destination too) publishes before its answer, so its
+            // sealed records' leases guard it
+            lease_guard: lease_guard(ready.oldest_lease_deadline_ns()),
             ctx: &self.ctx,
             put: &self.req,
             verdict: &prepared.verdict,
@@ -2574,6 +2648,10 @@ pub(crate) enum Early {
     /// the bucket is lock-enabled: nothing was prepared or published, and the PUT takes the two-sync path, answered only
     /// after its publication (whose G11 judges the default rule).
     LockEnabled,
+    /// S6.24 slice 1: the permit view (at this PUT's `T`) holds a bucket versioning this build does not answer one-sync
+    /// (`bench_ack::enabled_one_sync`: Suspended always, Enabled outside bed builds, or no bound provider): nothing was
+    /// prepared or published, and the PUT takes the two-sync path, answered after its publication.
+    Versioned,
 }
 
 /// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync PUT's permit view, read on its own thread while the PUT's body streamed
@@ -3257,8 +3335,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 Ok((v, ts, Some(_))) => (Some(v), ts),
                 Err(_) => (None, None),
             };
+            // a part is never a version: no versioning is decided for it
             return self
-                .permit_early_over(session, view, order_ts, p, audit, at, issue)
+                .permit_early_over(session, view, order_ts, p, audit, at, issue, None)
                 .await;
         }
         // S6.28 A′ (XO ruling (a), 12 Nov 2026): the view read while the body streamed answers only while its decision is
@@ -3306,7 +3385,17 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Ok((v, ts, _, _)) => (Some(v), ts),
             Err(_) => (None, None),
         };
-        self.permit_early_over(session, view, order_ts, p, audit, at, issue)
+        // S6.24 slice 1: the answer's versioning is decided here, at T, on the bucket's state in this view; a state this
+        // build does not answer one-sync takes two-sync (no view: refused below, never answered)
+        let disposition = match view
+            .as_ref()
+            .map(|v| early_disposition(v.bucket_versioning()))
+        {
+            Some(None) => return Early::Versioned,
+            Some(Some(d)) => Some(d),
+            None => None,
+        };
+        self.permit_early_over(session, view, order_ts, p, audit, at, issue, disposition)
             .await
     }
 
@@ -3325,6 +3414,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         audit: px::AuditEvidence,
         at: Instant,
         issue: impl FnOnce(u64) -> i64,
+        disposition: Option<nv_stx_object_io::pipeline::versioning::PublishDisposition>,
     ) -> Early {
         // TEST ONLY: the E3b-2 HIGH-2 DENY tests hold the PUT here, between its view read and its issue
         #[cfg(test)]
@@ -3355,7 +3445,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             );
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         };
-        self.early_answer(prepared, audit, committed_at_ns).await
+        self.early_answer(prepared, audit, committed_at_ns, disposition)
+            .await
     }
 
     /// The `Completed` of a prepared stream and its background publication (see [`Self::permit_early`]).
@@ -3364,7 +3455,19 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         prepared: Prepared,
         audit: px::AuditEvidence,
         committed_at_ns: i64,
+        disposition: Option<nv_stx_object_io::pipeline::versioning::PublishDisposition>,
     ) -> Early {
+        // S6.24 slice 1: a PUT's answer names the version its disposition at T gives it (`x-amz-version-id`, the
+        // generation's token, for an Enabled bucket's), none for an Unversioned bucket's; a PUT reaches here only with
+        // its view's disposition (a part has none and names no version)
+        let (versioned, unversioned) = match (&self.part, disposition) {
+            (Some(_), _) => (false, true),
+            (None, Some(d)) => answer_versioning(d),
+            (None, None) => {
+                let r = internal(PutCheck::Engine);
+                return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+            }
+        };
         // ruling A5's pre-ack site: the T1 outbox reserve tier is re-read below, before the carrier's flush (S6.20 E3b-3)
         // the IDs publish_folded draws, drawn here, before the probe and the answer (the T1 event's ID rides the
         // OBJECT_META, E3, and names the event in the answer's carried ref, E3b-2)
@@ -3417,16 +3520,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // q87 MP1: a part's answer is its PartStaged at its order stamp (the part generation its publication commits)
         let part_generation = u64::try_from(committed_at_ns).unwrap_or(0);
         // D9: evidence that could never make a valid Completed is refused before anything is answered or published
-        // one-sync PUTs take only Unversioned buckets (bench_ack.rs, option (A)'s versioning rule), which name no
-        // version
+        // S6.24 slice 1: the answer is versioned by the disposition decided at T (an Unversioned bucket's names no
+        // version, as before)
         let (kind, probe) = match &self.part {
             None => (
                 TargetKind::Put,
                 px::outcome::Kind::Committed(self.committed_outcome(
                     self.req.generation,
                     &prepared.etag,
-                    false,
-                    true,
+                    versioned,
+                    unversioned,
                 )),
             ),
             Some(part) => (
@@ -3505,14 +3608,19 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         };
         // from here metadata may reference the records: the stream's segments are kept whatever the outcome
         self.publish_began = true;
-        // a PUT is answered before its publication only in a bucket that is not two-sync, and every bucket that is not
-        // Unversioned is two-sync (S6.19: `BenchAck::admit` refuses its ticket; a versioning change must make it
-        // two-sync before it commits), so this bucket was never versioned and the answer names no version
+        // a PUT is answered before its publication only in a bucket that is not two-sync: an Unversioned one, whose
+        // answer names no version, or (S6.24 slice 1, XO ruling R0, bed builds only) an Enabled one, whose answer names
+        // the version ID its disposition at T gives it, the generation's token, which its publication commits (a
+        // versioning change makes the bucket two-sync and drains it before it commits, so the state does not move)
         // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)
         let answered = match &self.part {
             None => {
-                let outcome =
-                    self.committed_outcome(self.req.generation, &prepared.etag, false, true);
+                let outcome = self.committed_outcome(
+                    self.req.generation,
+                    &prepared.etag,
+                    versioned,
+                    unversioned,
+                );
                 self.worker.committed(outcome, audit).map_err(|_| ())
             }
             Some(part) => {
@@ -3560,6 +3668,12 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                         staged_event_id,
                         part: job_part,
                         complete: None,
+                        // S6.24 slice 1: the versioning this PUT was answered under, decided at its T
+                        disposition: if self.part.is_some() {
+                            None
+                        } else {
+                            disposition
+                        },
                     }),
                 )
             }

@@ -4167,3 +4167,7 @@ mod publication_ec_tests;
 // S4.18 T2-1c-1: a backup writer's repository publication under its ticket rows
 #[path = "publication_backup_tests.rs"]
 pub(crate) mod publication_backup_tests;
+
+// S4.3 C2: the publication guard of SEAM-03 ruling R-S43C1-c (a sealed record's DEK lease deadline + G, D)
+#[path = "lease_guard_tests.rs"]
+pub(crate) mod lease_guard_tests;

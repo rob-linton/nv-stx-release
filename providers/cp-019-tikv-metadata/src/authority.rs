@@ -1307,6 +1307,16 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     })
 }
 
+/// (S4.3 PR-C C1) The §3.5 header of the stored `bytes` of `key`, through `decode_value`'s checks (the value's bound,
+/// CRC, owner stamp against the key, protection and required capabilities), for a family with no registered body
+/// schema (StagingLease `0x24`, read by the retirement census). The body is never decoded or returned.
+pub(crate) fn decode_header(key: &[u8], bytes: &[u8]) -> Result<ValueHeader, MdError> {
+    // SEAM-03 INV-MD-05: decode_value refuses a value whose owner stamp differs from the key it was read under
+    // (MD_OWNERSHIP_MISMATCH), before any field is used
+    let (kh, _) = validate_key(key)?;
+    Ok(decode_value(&kh, bytes, KNOWN_CAPS)?.header)
+}
+
 /// What one TiKV batch read may answer: tikv-client refuses a response over its gRPC decoding cap (4 MiB by default;
 /// [`crate::client::client_config`] keeps the default), and a refused batch would turn a readable object into a
 /// retryable store failure. 64 KiB is left for the response's own framing (`batch_lens_keep_every_answer_under_the_
@@ -1606,6 +1616,10 @@ impl crate::read_snapshot::SnapshotSource for TikvAuthority {
     async fn raw_snapshot(&self, at: Option<u64>) -> Result<(u64, TikvPolicySnapshot), MdError> {
         self.snapshot_at(at).await
     }
+
+    fn gc_lease(&self) -> Option<std::sync::Arc<crate::gc_safepoint::BrokerLease>> {
+        self.gc.clone()
+    }
 }
 
 impl TikvAuthority {
@@ -1699,7 +1713,14 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 /// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5) and `md.cleared_at` (S6.23). A record
 /// requiring any other code is unreadable here, never stripped or downgraded. Ascending: it is also the set this
 /// binary advertises in its `NodeMdCapabilities` row.
-pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP, LINEAGE_CAP, CLEARED_AT_CAP];
+pub const KNOWN_CAPS: &[u16] = &[
+    BINDING_SETTINGS_CAP,
+    LINEAGE_CAP,
+    CLEARED_AT_CAP,
+    // S6.23 (b2): advertised only (no record requires it): this binary marks every head-clearing write with no order
+    // stamp (UnstampedDeleteMark 0x1C)
+    nv_stx_metadata::records::binding_settings::DELETE_MARK_CAP,
+];
 
 /// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
 pub const NODE_WINDOW_PAGE: u32 = 256;
@@ -3016,9 +3037,36 @@ impl TikvAuthority {
                 return Err(e);
             }
         };
+        // S6.23 (b2): every node this write adds is an add under the S6.23 floor (its capabilities row checked and its
+        // added_tso written in this transaction, or nothing is written); the stored record decoded above already
+        let added = match stored
+            .as_deref()
+            .map(|v| decode_cluster_membership(&key, v))
+            .transpose()
+        {
+            Ok(old) => delete_mark_floor::added_nodes(old.as_ref().map(|(r, _)| r), &new),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e.into());
+            }
+        };
+        let tso = txn.start_timestamp().version();
+        let joins = match Self::join_floor_writes(&mut txn, &added, tso).await {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
         if let Err(e) = txn.put(key, value).await {
             let _ = txn.rollback().await;
             return Err(map_client_error(&e, None));
+        }
+        for (k, v) in joins {
+            if let Err(e) = txn.put(k, v).await {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
         }
         // a concurrent writer of the record surfaces here as MD_CONFLICT (the caller re-reads and retries)
         match txn.commit().await {
@@ -4129,8 +4177,12 @@ impl MetadataAuthority for TikvAuthority {
         at: Option<nv_stx_metadata::authority::ReadTs>,
     ) -> Result<crate::read_snapshot::ScopedSnapshot<TikvPolicySnapshot>, MdError> {
         // SEAM-03 INV-MD-62: §3.7b, one read-only snapshot at one timestamp under the caller's scope
-        // SEAM-03 INV-MD-02: S6.25 (F) D3, never under a grant scope
-        refuse_grant_scope(scope)?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, never under a grant scope, except (S4.3 PR-C C1, R-S43C1) the read-only
+        // retirement census, whose snapshot reads `snapshot_key`, `snapshot_range` and the census ranges narrow to its
+        // own families
+        if scope.purpose() != nv_stx_metadata::authority::ScopePurpose::RetireCensus {
+            refuse_grant_scope(scope)?;
+        }
         crate::read_snapshot::open(self, scope, at).await
     }
 
@@ -4709,6 +4761,8 @@ impl TikvTxn<'_> {
                     Op::Put {
                         header: ValueHeader {
                             required_caps: v.required_caps(),
+                            // (S4.19 PR-A) the body's own version: an older one when it needs no newer field
+                            schema_version: v.schema_version(),
                             ..header_of::<R>(&self.scope)?
                         },
                         body,
@@ -5366,12 +5420,13 @@ impl GuardedTxn for TikvTxn<'_> {
         R::Key: ScanKey,
     {
         check_scan_limit(limit)?;
-        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
-        self.gate.scan_of::<R>()?;
         // SEAM-03 INV-MD-07: the bounds are built by the codec under this transaction's own scope (the family header,
         // the lead when named, a resume key only inside them); bounded by `limit` (INV-MD-08); read at the start
         // timestamp, never locked
         let b = r.bounds(&self.scope)?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked; (S2.7 task 3) with the
+        // bounds, so a BindingAdmin scope reads only its bucket's rows
+        self.gate.scan_range::<R>(&b)?;
         let pairs = self
             .txn
             .scan(b.start..b.end, limit)
@@ -5888,6 +5943,9 @@ impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
 /// so its pessimistic transaction runs on this authority's own client.
 #[path = "membership_declare.rs"]
 pub mod membership_declare;
+// S6.23 (b2): the join declaration (advertise), the S6.23 floor, the add's floor rule and the absent-head bound
+#[path = "delete_mark_floor.rs"]
+pub mod delete_mark_floor;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]

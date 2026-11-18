@@ -49,6 +49,12 @@
 //!   [`racks`]): the namespace's reliable rack view and its 1 Hz event stream, served only at cluster authority
 //!   (`--authority cluster` or a cluster profile, the `agent.mgmt.cluster` endpoint; [`crate::profile`] refuses them
 //!   at node authority before any connection);
+//! - `metrics --namespace <ns_…>` (S4.22 task 2 slices 2-3): one namespace's metrics,
+//!   `GET /v1/namespaces/{namespace_id}/observability/metrics`, at cluster authority only, as `racks snapshot` (the
+//!   namespace is the only path parameter, checked `ns_…` text; the scope's tenant is the caller's own). A 2xx body
+//!   goes to stdout byte for byte in both output modes, as `system metrics`': the exposition, or the one line
+//!   `not recorded (recorder cap)` when the lb recorder could not admit every namespace. A namespace with no series is
+//!   the server's 404, an error exit, never an empty exposition;
 //! - `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
 //!   /v1/system/observability/config/validate` of the file's exact bytes, a candidate `nv-stx.telemetry-sinks.v1`
 //!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
@@ -179,7 +185,7 @@
 
 mod declarative;
 pub(crate) mod idem;
-mod import_dir;
+pub(crate) mod import_dir;
 pub(crate) mod upload;
 
 pub(crate) mod login;
@@ -234,7 +240,7 @@ use rustls::{ClientConnection, StreamOwned};
 
 mod call;
 mod family;
-// WP-D3-14 task 5: `keys unseal-share submit --share-fd N`
+// WP-D3-14 task 5: `keys unseal-share submit --share-fd N` and the `keys unseal-share status` table
 mod unseal;
 // S4.21: `racks snapshot` and `racks watch`, the commands this build serves at cluster authority
 pub(crate) mod racks;
@@ -282,12 +288,14 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent; or --password-ssm <parameter> for the file, through the profile's ssm_helper)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      keys unseal-share submit --share-fd <n>   (one officer share, its raw bytes on an inherited descriptor, never an argument; a KMS card, node.admin)\n          \
+     keys unseal-share status   (the KMS's seal state, threshold and held share count; a KMS card, any node role)\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...   (--authority cluster: the agent.mgmt.cluster endpoint)\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>   (--authority cluster)\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
+     metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -429,12 +437,14 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "keys unseal-share submit",
         "system.kms.unseal_shares.create",
     ),
+    ("keys unseal-share status", "system.kms.status.get"),
     ("me show", "me.get"),
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("bucket versions", "namespaces.buckets.version_counts.get"),
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
+    ("metrics", "namespaces.observability.metrics.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -666,6 +676,13 @@ pub(crate) enum Command {
         /// How long the watch runs at most, `1..=`[`racks::MAX_DURATION_S`] seconds.
         duration_s: u64,
     },
+    /// `metrics --namespace <ns_…>` (S4.22 task 2 slices 2-3): `GET
+    /// /v1/namespaces/{namespace_id}/observability/metrics`, at cluster authority. A 2xx body is written to stdout
+    /// exactly as received in table and json mode alike, as [`Command::SystemMetrics`]'.
+    NsMetrics {
+        /// The canonical `ns_…` text.
+        namespace: String,
+    },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
     /// `system diagnostics show` (S1.6 task 5): `GET /v1/system/diagnostics`. The table is [`diagnostics_table`]'s
@@ -746,6 +763,9 @@ pub(crate) enum Command {
     /// `keys unseal-share submit --share-fd <n>` (WP-D3-14 task 5, [`unseal`]): `POST /v1/system/kms/unseal-shares` with
     /// the officer share read from descriptor `share_fd` when the request is built, never from argv.
     UnsealShareSubmit { share_fd: u32 },
+    /// `keys unseal-share status` (WP-D3-14 task 5): `GET /v1/system/kms/status`, the KMS's unseal progress. The table is
+    /// key/value rows STATE, HELD and THRESHOLD.
+    UnsealStatus,
     /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
@@ -1681,6 +1701,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             Some(format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH))
         }
         Command::RacksSnapshot { namespace } => Some(racks::snapshot_path(namespace)),
+        Command::NsMetrics { namespace } => {
+            Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
+        }
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
@@ -1731,6 +1754,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::AccountsList => Some(nv_stx_mgmt_api::accounts::ACCOUNTS_PATH.to_owned()),
         Command::MeShow => Some(ME_PATH.to_owned()),
+        Command::UnsealStatus => Some(nv_stx_mgmt_api::kms::STATUS_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::StagedShow(digest) => Some(format!(
@@ -2675,6 +2699,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
         }
         (["system", "metrics"], None) => Command::SystemMetrics,
+        // S4.22 task 2 slices 2-3: as `racks snapshot`, the namespace is the only path parameter, checked text
+        (["metrics"], None) => {
+            let n = namespace.ok_or("metrics needs --namespace <namespace_id>")?;
+            nv_stx_types::id::NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            Command::NsMetrics {
+                namespace: n.to_owned(),
+            }
+        }
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["config", "export"], None) => Command::ConfigExport,
@@ -2688,6 +2721,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 share_fd: unseal::share_fd(fd)?,
             }
         }
+        (["keys", "unseal-share", "status"], None) => Command::UnsealStatus,
         (["accounts", "create"], None) => {
             let (Some(l), Some(r)) = (login, roles) else {
                 return Err(
@@ -2976,7 +3010,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     let racks_verb = matches!(
         command,
-        Command::RacksSnapshot { .. } | Command::RacksWatch { .. }
+        Command::RacksSnapshot { .. } | Command::RacksWatch { .. } | Command::NsMetrics { .. }
     );
     if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
@@ -2986,7 +3020,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only (--namespace \
-             also to `racks snapshot` and `racks watch`, whose tenant is the caller's own)"
+             also to `racks snapshot`, `racks watch` and `metrics`, whose tenant is the caller's own)"
                 .to_owned(),
         );
     }
@@ -4554,6 +4588,7 @@ pub(crate) fn run_paced(
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),
                     Command::MeShow => me_table(&body),
+                    Command::UnsealStatus => unseal::status_table(&body),
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
                     Command::BucketVersions { .. } => versions_table(&body),
@@ -4609,7 +4644,10 @@ pub(crate) fn run_paced(
                 };
             }
             // S4.22 step 2: the exposition is not JSON; its bytes go out exactly, in either mode, with no newline added
-            if matches!(command, Command::SystemMetrics) && (200..300).contains(&status) {
+            // S4.22 task 2 slices 2-3: so is the namespace exposition, and its `not recorded (recorder cap)` line
+            if matches!(command, Command::SystemMetrics | Command::NsMetrics { .. })
+                && (200..300).contains(&status)
+            {
                 let _ = out.write_all(&body);
                 return 0;
             }

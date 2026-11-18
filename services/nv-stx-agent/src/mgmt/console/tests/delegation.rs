@@ -571,6 +571,7 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
         mode: DEV_NOW.0,
         development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
         devmode: None,
+        providers: None,
     };
     let mut names: Vec<&str> = DEV_OPS.iter().map(|o| o.name).collect();
     names.sort_unstable();
@@ -588,7 +589,8 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
             r.operation_key = Some(format!("con-dev-write-{i:032x}"));
         }
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        if op.read {
+        // dev.dumps.list is answered off the channel's task by `dev::dumps` (its tests: mgmt::dev_dumps's)
+        if op.read && op.handler != crate::mgmt::console::dev::Handler::DumpsList {
             let resp = answer(op, &r, Instant::now(), Instant::now(), &ctx);
             assert_eq!(
                 (resp.http_status, resp.error.is_none()),
@@ -642,6 +644,7 @@ fn the_state_snapshot_reads_the_journal_at_the_request() {
                 mode: DEV_NOW.0,
                 development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
                 devmode: None,
+                providers: None,
             },
         );
         assert_eq!((resp.http_status, resp.error), (200, None));
@@ -682,6 +685,116 @@ fn the_state_snapshot_reads_the_journal_at_the_request() {
     assert_eq!(fields(&second), oracle());
     assert_eq!(second.delegation_revision, 2);
     assert!(second.journal_high_seq > first.journal_high_seq);
+}
+
+/// S2.11 WP-D1-11, `dev.processes.list`: the card answers one entry per hosted provider instance, sorted by instance,
+/// from the provider set's statuses at the request (oracle: the statuses this test fixed, and the instance names
+/// written out here, never read from `HOSTED`). ALLOW: a running instance carries its admitted release and its uptime
+/// in whole seconds; an unavailable and a not-installed one carry `null` for both. Without a provider set (a store with
+/// none) every instance is `not_installed`. Providers only: no plugin worker is listed.
+#[test]
+fn the_processes_list_reads_the_provider_set_at_the_request() {
+    use std::sync::Arc;
+
+    use nv_stx_config::bootstrap::Providers;
+    use nv_stx_console_proto::envelope::{DEV_PROCESSES_LIST_OP, DevProcess, DevProcesses};
+    use nv_stx_types::ArtifactDigest;
+
+    use crate::mgmt::console::dev::{DevContext, answer, lookup};
+    use crate::mgmt::providers::{ProviderSet, ProviderState, ProviderStatus, SupervisorConfig};
+    let card = DelegationCard::new("deleg-dev-processes");
+    let op = lookup(DEV_PROCESSES_LIST_OP).expect("listed");
+    assert!(op.read);
+    let up = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(90))
+        .unwrap();
+    // HOSTED order: cp-023, cp-020, cp-006, cp-005, nvi-06-dts; no supervisor runs (no run set is ever applied)
+    let set = Arc::new(
+        ProviderSet::new(
+            Providers::default(),
+            Box::new(|spec| {
+                SupervisorConfig::bed(
+                    std::path::Path::new("/nonexistent/deleg-dev-processes"),
+                    0,
+                    spec,
+                )
+            }),
+        )
+        .with_statuses([
+            ProviderStatus::running_since([0xcd; 32], up),
+            ProviderStatus::fixed(ProviderState::Unavailable),
+            ProviderStatus::not_installed(),
+            ProviderStatus::not_installed(),
+            ProviderStatus::not_installed(),
+            ProviderStatus::not_installed(),
+        ]),
+    );
+    let read = |providers: Option<&ProviderSet>| {
+        let t = card.store.current(DelegationCard::binding_id()).unwrap();
+        let resp = answer(
+            op,
+            &dev_req(8),
+            Instant::now(),
+            Instant::now(),
+            &DevContext {
+                target: &t,
+                mode: DEV_NOW.0,
+                development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+                devmode: None,
+                providers,
+            },
+        );
+        assert_eq!((resp.http_status, resp.error), (200, None));
+        let BodyDescriptor::Inline(b) = resp.body else {
+            panic!("an inline answer")
+        };
+        DevProcesses::decode(&b).unwrap()
+    };
+    let none = |instance: &str, state: &str| DevProcess {
+        instance: instance.to_owned(),
+        state: state.to_owned(),
+        running_release: None,
+        up_for_s: None,
+    };
+    let got = read(Some(&set));
+    let running = got
+        .processes
+        .iter()
+        .find(|p| p.instance == "cp-023")
+        .expect("cp-023 listed");
+    // whole seconds since the session came up: 90 unless this test stalled for seconds
+    let up_for = running.up_for_s.expect("an uptime");
+    assert!((90..100).contains(&up_for), "{up_for}");
+    assert_eq!(
+        got.processes,
+        vec![
+            none("cp-005", "not_installed"),
+            none("cp-006", "not_installed"),
+            none("cp-020", "unavailable"),
+            DevProcess {
+                instance: "cp-023".to_owned(),
+                state: "running".to_owned(),
+                running_release: Some(ArtifactDigest([0xcd; 32])),
+                up_for_s: Some(up_for),
+            },
+            none("nvi-06-dts", "not_installed"),
+            none("nvi-11-bmc", "not_installed"),
+        ]
+    );
+    // no provider set: every hosted instance is not_installed
+    assert_eq!(
+        read(None).processes,
+        [
+            "cp-005",
+            "cp-006",
+            "cp-020",
+            "cp-023",
+            "nvi-06-dts",
+            "nvi-11-bmc"
+        ]
+        .map(|i| none(i, "not_installed"))
+        .to_vec()
+    );
 }
 
 /// A console HTTP request `method path` in `group`, request ID byte `id`, with an operation key.
@@ -1043,6 +1156,7 @@ impl FaultsCard {
                         mode: mode.0,
                         development_epoch: NonZeroU64::new(mode.1).unwrap(),
                         devmode: Some(self.dev.dev.as_ref()),
+                        providers: None,
                     },
                 )
             }
