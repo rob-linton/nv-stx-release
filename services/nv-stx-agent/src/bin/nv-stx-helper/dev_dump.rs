@@ -470,6 +470,8 @@ fn root_file(h: &Host, dir: &OwnedFd, name: &str, perm: u32) -> Result<OwnedFd, 
 /// [`MAX_CORE_BYTES`] of memory. A longer file grew after the writer (a handle the account still held): refused.
 pub(crate) const MAX_CORE_FILE: u64 =
     (EHDR + PHDR * (MAX_SEGMENTS as u64 + 1) + NOTE).div_ceil(PAGE) * PAGE + MAX_CORE_BYTES;
+// the agent's `dev.dumps.fetch` bound covers every core the writer can write
+const _: () = assert!(MAX_CORE_FILE <= dd::MAX_CORE_FILE_BYTES);
 
 /// Step 8, after [`seal`]: the label (root 0440, checked, naming exactly the request's capture, instance,
 /// installation, session, epoch and release) and the core's (root 0440) size and SHA-256, at most [`MAX_CORE_FILE`].

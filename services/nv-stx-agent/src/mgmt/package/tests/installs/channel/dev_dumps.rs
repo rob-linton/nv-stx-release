@@ -316,3 +316,112 @@ fn s211_only_an_executed_capture_is_audited_before_its_answer() {
         )]
     );
 }
+
+/// ALLOW and DENY of `dev.dumps.fetch` (S2.11 slice 2b): the owner reads the recorded capture's core in chunks, the
+/// first carrying the `tel.capture.created` record's SHA-256; another binding's and a FIFO core answer
+/// `ERR_CONCEALED_NOT_FOUND`, an unrecorded capture is not fetched at offset 0, and a zero length is malformed.
+#[test]
+fn s211_the_owner_fetches_a_recorded_capture_in_chunks() {
+    use nv_stx_console_proto::envelope::{DevDumpChunk, DevDumpFetch};
+    let d = tmp("dd-fetch");
+    let (h, id) = mine(&d.0);
+    let p = h.packages.clone().unwrap();
+    let dumps = d.0.join("dumps");
+    let cp = |b: u8| CaptureId::from_bytes([b; 16]).unwrap();
+    let core: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let put = |c: CaptureId, fifo: bool| {
+        let dir = dumps.join(c.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(dd::label_name(c)), label(c, id).to_json()).unwrap();
+        if fifo {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                dir.join(dd::core_name(c)),
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o644),
+                0,
+            )
+            .unwrap();
+        } else {
+            fs::write(dir.join(dd::core_name(c)), &core).unwrap();
+        }
+    };
+    put(cp(0x41), false);
+    put(cp(0x42), false);
+    put(cp(0x43), true);
+    // the record of 0x41 (and of the FIFO's 0x43), as an executed capture writes it
+    for c in [cp(0x41), cp(0x43)] {
+        let pending = dev_dumps::Pending {
+            principal: principal(BINDING),
+            node: node(),
+            capture_id: c,
+            request_id: nv_stx_types::id::OperationId::from_bytes([0x32; 16]).unwrap(),
+            installation_id: id,
+            instance: "cp-023".parse().unwrap(),
+            dev_session: DevSessionId::from_bytes([0x42; 16]).unwrap(),
+            development_epoch: NonZeroU64::new(2).unwrap(),
+            journal_seq: 7,
+            release: provider().0,
+        };
+        let detail = dd::DumpReport {
+            capture_id: c,
+            size: 100_000,
+            sha256: nv_stx_package::sha256(&core),
+            truncated_bytes: 0,
+            unreadable_segments: 0,
+        }
+        .to_detail();
+        dev_dumps::settle(&p, &pending, Ok(Some((Outcome::Executed, None, detail)))).unwrap();
+    }
+    let req = |c: CaptureId, offset: u64, length: u64| {
+        DevDumpFetch {
+            capture_id: c,
+            offset,
+            length,
+            critical_keys: Vec::new(),
+        }
+        .encode()
+        .unwrap()
+    };
+    let fetch = |who: [u8; 16], body: &[u8]| dev_dumps::fetch(&p, principal(who), body, &dumps);
+    // ALLOW: the whole core in 60 KiB chunks, the first with the recorded digest
+    let mut got = Vec::new();
+    let mut offset = 0;
+    let mut digest = None;
+    while offset < 100_000 {
+        let c: DevDumpChunk = fetch(BINDING, &req(cp(0x41), offset, 61_440)).unwrap();
+        assert_eq!((c.offset, c.total), (offset, 100_000));
+        assert_eq!(c.sha256.is_some(), offset == 0);
+        digest = digest.or(c.sha256);
+        offset += u64::try_from(c.data.len()).unwrap();
+        got.extend(c.data);
+    }
+    assert_eq!(got, core);
+    assert_eq!(digest, Some(nv_stx_package::sha256(&core)));
+    // past the end: no bytes
+    assert!(
+        fetch(BINDING, &req(cp(0x41), 200_000, 10))
+            .unwrap()
+            .data
+            .is_empty()
+    );
+    // DENY: another binding, an unknown capture and a FIFO core answer alike
+    for (who, c) in [(OTHER, cp(0x41)), (BINDING, cp(0x44)), (BINDING, cp(0x43))] {
+        assert_eq!(
+            fetch(who, &req(c, 0, 10)).err(),
+            Some(err::ERR_CONCEALED_NOT_FOUND)
+        );
+    }
+    // DENY: a capture with no tel.capture.created record is not fetched
+    assert_eq!(
+        fetch(BINDING, &req(cp(0x42), 0, 10)).err(),
+        Some(err::ERR_FAILED_PREREQUISITE)
+    );
+    // DENY: a zero length is malformed
+    let mut zero = req(cp(0x41), 0, 1);
+    *zero.last_mut().unwrap() = 0;
+    assert_eq!(
+        fetch(BINDING, &zero).err(),
+        Some(err::ERR_MALFORMED_MESSAGE)
+    );
+}

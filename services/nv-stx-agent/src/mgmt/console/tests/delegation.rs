@@ -589,8 +589,14 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
             r.operation_key = Some(format!("con-dev-write-{i:032x}"));
         }
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        // dev.dumps.list is answered off the channel's task by `dev::dumps` (its tests: mgmt::dev_dumps's)
-        if op.read && op.handler != crate::mgmt::console::dev::Handler::DumpsList {
+        // dev.dumps.list and dev.dumps.fetch are answered off the channel's task by `dev::dumps` (their tests: mgmt::dev_dumps's)
+        if op.read
+            && !matches!(
+                op.handler,
+                crate::mgmt::console::dev::Handler::DumpsList
+                    | crate::mgmt::console::dev::Handler::DumpsFetch
+            )
+        {
             let resp = answer(op, &r, Instant::now(), Instant::now(), &ctx);
             assert_eq!(
                 (resp.http_status, resp.error.is_none()),

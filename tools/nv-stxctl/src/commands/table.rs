@@ -1851,6 +1851,18 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Captures a controlled core dump of an installation's provider process on a session card.",
     ),
     console(
+        "console.dev.sessions.dumps.fetch",
+        &["console", "dev", "sessions", "dumps", "fetch"],
+        &[D("dev.sessions.cards.dumps.core.get")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::pos("capture_id"),
+            Arg::req("--out", "new_file"),
+        ],
+        "Fetches a controlled dump's core file into a new 0600 file, checked against the card's recorded SHA-256.",
+    ),
+    console(
         "console.dev.sessions.dumps.list",
         &["console", "dev", "sessions", "dumps", "list"],
         &[D("dev.sessions.cards.dumps.list")],
@@ -2205,6 +2217,11 @@ pub(crate) const VALUES: &[Value] = &[
     v("build_profile", "dev or release", "dev"),
     v("bundle_label", "a bundle label", "repro-1"),
     v("bytes", "a size in bytes, a decimal", "1024"),
+    v(
+        "capture_id",
+        "a development capture ID (cp_…)",
+        "cp_00000000000000000000000001",
+    ),
     v(
         "channel_groups",
         "a comma-separated list of 1-16 unique channel group names",

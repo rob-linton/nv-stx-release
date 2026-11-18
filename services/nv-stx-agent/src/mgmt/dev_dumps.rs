@@ -32,7 +32,8 @@ use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::helper::{self, HelperAction, HelperRequest, HostedInstance, Outcome};
 use nv_stx_config::provider_run;
 use nv_stx_console_proto::envelope::{
-    DevBinding, DevDump, DevDumpCapture, DevDumpCaptured, DevDumps, MAX_DEV_DUMPS,
+    DevBinding, DevDump, DevDumpCapture, DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps,
+    MAX_DEV_DUMPS,
 };
 use nv_stx_errors::{ErrorCode, con, err, registry};
 use nv_stx_types::id::{CaptureId, InstallationId, NodeId, OperationId, PrincipalId};
@@ -295,6 +296,126 @@ pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<De
         omitted,
         critical_keys: Vec::new(),
     })
+}
+
+/// `dev.dumps.fetch` of `body` for the binding's console delegate `owner`, from the captures below `dir` (S2.11 slice
+/// 2b; a read). In order, each refusal before the next step:
+/// 1. the body decodes (`length` 1..=61440), else `ERR_MALFORMED_MESSAGE`;
+/// 2. the capture's label is sealed ([`open_sealed`]), names this capture and an installation the delegate created
+///    ([`installations::created_ids`]), and its core is sealed and at most [`dd::MAX_CORE_FILE_BYTES`] long, else
+///    `ERR_CONCEALED_NOT_FOUND` (another binding's, an unknown and an unreadable capture answer alike);
+/// 3. at offset 0 only: the journal holds the capture's `tel.capture.created` record, whose core SHA-256 the answer
+///    carries for the client's whole-file check, else `ERR_FAILED_PREREQUISITE` (a capture whose outcome was unknown
+///    was never recorded, and is not fetched);
+/// 4. the core's bytes from `offset`, at most `length` (none at or past the end), and its size when read.
+///
+/// Blocking: run it off the channel's task.
+///
+/// # Errors
+/// As above; `ERR_DEPENDENCY_UNAVAILABLE` when the journal or the core cannot be read.
+pub(crate) fn fetch(
+    p: &PackageHost,
+    owner: PrincipalId,
+    body: &[u8],
+    dir: &Path,
+) -> Result<DevDumpChunk, ErrorCode> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let f = DevDumpFetch::decode(body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    let cp = f.capture_id;
+    let want_record = f.offset == 0;
+    let (owned, recorded) = p.install_txn(|t| {
+        let frames = t.journal.frames();
+        let owned: Vec<InstallationId> = installations::created_ids(frames, owner).collect();
+        let recorded = if want_record {
+            recorded_sha256(frames, cp)
+        } else {
+            None
+        };
+        Ok((owned, recorded))
+    })?;
+    let hidden = err::ERR_CONCEALED_NOT_FOUND;
+    let owner_uid = std::fs::metadata(dir).map_err(|_| hidden)?.uid();
+    let capture_dir = dir.join(cp.to_string());
+    let label = read_label(&capture_dir.join(dd::label_name(cp)), owner_uid).ok_or(hidden)?;
+    if label.capture_id != cp || !owned.contains(&label.installation_id) {
+        return Err(hidden);
+    }
+    let core = open_sealed(&capture_dir.join(dd::core_name(cp)), owner_uid).ok_or(hidden)?;
+    let total = core
+        .metadata()
+        .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?
+        .len();
+    if total > dd::MAX_CORE_FILE_BYTES {
+        tracing::warn!(f.capture_id = %cp, f.size = total, "dev.dumps.fetch: the core is longer than the writer can write");
+        return Err(hidden);
+    }
+    let sha256 = if want_record {
+        let Some(h) = recorded else {
+            tracing::warn!(f.capture_id = %cp, "dev.dumps.fetch: no tel.capture.created record for the capture");
+            return Err(err::ERR_FAILED_PREREQUISITE);
+        };
+        Some(h)
+    } else {
+        None
+    };
+    let n = f.length.min(total.saturating_sub(f.offset));
+    let mut data = vec![0u8; usize::try_from(n).map_err(|_| err::ERR_INTERNAL)?];
+    let mut got = 0usize;
+    while got < data.len() {
+        let at = f
+            .offset
+            .saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
+        match core.read_at(data.get_mut(got..).unwrap_or_default(), at) {
+            Ok(0) => break,
+            Ok(k) => got = got.saturating_add(k),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
+        }
+    }
+    data.truncate(got);
+    Ok(DevDumpChunk {
+        offset: f.offset,
+        data,
+        total,
+        sha256,
+        critical_keys: Vec::new(),
+    })
+}
+
+/// The core SHA-256 of capture `cp`'s `tel.capture.created` record in `frames` (the newest, if repeated), if any.
+fn recorded_sha256(frames: &[nv_stx_journal::frame::Frame], cp: CaptureId) -> Option<[u8; 32]> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    frames
+        .iter()
+        .rev()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .find_map(|f| {
+            let ev = nv_stx_telemetry::audit::decode(&f.payload).ok()?;
+            match ev.event().details.as_ref()?.details.as_ref()? {
+                Details::TelCaptureCreated(c) if c.capture_id.as_slice() == cp.as_bytes() => {
+                    hex32(&c.core_sha256)
+                }
+                _ => None,
+            }
+        })
+}
+
+/// 64 lowercase hex digits as 32 bytes.
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (o, &[hi, lo]) in out.iter_mut().zip(b.as_chunks::<2>().0) {
+        *o = nib(hi)? << 4 | nib(lo)?;
+    }
+    Some(out)
 }
 
 /// A sealed file of the capture (its label or core) opened for reading, `None` unless it is a regular file of the

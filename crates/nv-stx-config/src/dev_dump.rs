@@ -45,6 +45,13 @@ pub const WRITER_UNIT_PREFIX: &str = "nvstx-dev-dump@";
 /// The hard cap on the bytes of memory a core carries; readable bytes past it are left out and counted.
 pub const MAX_CORE_BYTES: u64 = 512 << 20;
 
+/// The most bytes of a core's headers (ELF header, program headers, note), page-aligned: the writer's at most 65,001
+/// program headers take 3,641,344.
+pub const MAX_CORE_HEADER_BYTES: u64 = 4 << 20;
+
+/// The longest core file the writer can write; a longer one grew after it (a handle its account still held).
+pub const MAX_CORE_FILE_BYTES: u64 = MAX_CORE_BYTES + MAX_CORE_HEADER_BYTES;
+
 /// The largest request file and label file.
 pub const MAX_FILE_BYTES: u64 = 64 << 10;
 
