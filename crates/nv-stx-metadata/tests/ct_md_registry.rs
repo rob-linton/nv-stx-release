@@ -71,7 +71,7 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 143);
+    assert_eq!(toml.len(), 145);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
@@ -81,7 +81,8 @@ fn code_table_equals_toml_registry() {
     // K-6 adds namespace 0xE7 ObjectGroup; #1140 namespace 0x1A ReadLease; D37 K2 namespace 0x2B RecordOwner; WP-D2-04
     // namespace 0x86 JobIdempotencyIndex; q90 namespace 0x1B NodeWindow; P9 9b-1 administrative 0x2B ClusterBootstrap;
     // S6.23 C1 infrastructure 0x21 MemberLease; S6.23 M2 infrastructure 0x22 ClusterMembership; S6.23 infrastructure
-    // 0x23 NodeMdCapabilities; S6.23 MAJOR-B namespace 0x1D HeldKeyMarker)
+    // 0x23 NodeMdCapabilities; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and infrastructure 0x24 DeleteMarkFloor;
+    // S6.23 MAJOR-B namespace 0x1D HeldKeyMarker)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -90,7 +91,7 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (73, 35, 27, 8)
+        (74, 36, 27, 8)
     );
 }
 
@@ -215,12 +216,13 @@ fn ct_md_04_every_family_key_fixture() {
     // WP-D2-04 adds namespace 0x86 JobIdempotencyIndex and its key fixture; q90 adds namespace 0x1B NodeWindow and its
     // key fixture; P9 9b-1 administrative 0x2B ClusterBootstrap and its key fixture; S6.23 C1 infrastructure 0x21
     // MemberLease and its key fixture; S6.23 M2 infrastructure 0x22 ClusterMembership and its key fixture; S6.23
-    // infrastructure 0x23 NodeMdCapabilities and its key fixture; S6.23 MAJOR-B namespace 0x1D HeldKeyMarker and its key
-    // fixture
-    assert_eq!(seen, 159, "fixture set changed or missing");
+    // infrastructure 0x23 NodeMdCapabilities and its key fixture; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and
+    // infrastructure 0x24 DeleteMarkFloor and their key fixtures; S6.23 MAJOR-B namespace 0x1D HeldKeyMarker and its
+    // key fixture
+    assert_eq!(seen, 161, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        143,
+        145,
         "every registered family has a validating key fixture"
     );
 }

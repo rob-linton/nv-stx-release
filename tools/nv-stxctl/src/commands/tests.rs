@@ -66,6 +66,9 @@ fn local_family(argv: &[&str]) -> Option<(&'static str, Result<(), String>)> {
     if crate::explain::is_explain(argv) {
         return Some(("explain", crate::explain::parse_argv(argv).map(drop)));
     }
+    if crate::traces::is_traces(argv) {
+        return Some(("traces", crate::traces::parse_argv(argv).map(drop)));
+    }
     if crate::development::is_development(argv) {
         return Some((
             "development",
@@ -364,6 +367,7 @@ fn usage_texts_name_only_table_commands_and_options() {
         crate::reprovision::USAGE,
         crate::recovery::USAGE,
         crate::explain::USAGE,
+        crate::traces::USAGE,
         crate::s3::USAGE,
         crate::s3::identity::USAGE,
         crate::s3::folder::USAGE,
@@ -488,6 +492,7 @@ fn no_argument_takes_a_secret_value() {
         "--key-file",
         "--token-file",
         "--credentials",
+        "--share-fd",
     ];
     let forbidden = [
         "--password",
@@ -495,6 +500,7 @@ fn no_argument_takes_a_secret_value() {
         "--secret",
         "--key",
         "--private-key",
+        "--share",
     ];
     let secret = |v: Option<&str>| VALUES.iter().any(|x| Some(x.name) == v && x.secret_source);
     let mut bad = Vec::new();

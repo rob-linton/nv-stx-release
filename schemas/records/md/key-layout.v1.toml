@@ -156,5 +156,7 @@ family = [
   { domain = "infrastructure", tag = 0x21, name = "MemberLease", tuple = ["node_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x22, name = "ClusterMembership", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x23, name = "NodeMdCapabilities", tuple = ["node_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x1C, name = "UnstampedDeleteMark", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "infrastructure", tag = 0x24, name = "DeleteMarkFloor", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "namespace", tag = 0x1D, name = "HeldKeyMarker", tuple = ["bucket_id:id128", "key:esc"], shape = "plain", optional = false, schemas = [] },
 ]

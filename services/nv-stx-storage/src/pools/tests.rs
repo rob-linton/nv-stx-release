@@ -1733,7 +1733,7 @@ fn q134_a_pool_drive_below_the_read_ahead_target_is_counted_once() {
     let dev = std::fs::metadata(&mount).unwrap().dev();
     let device = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
     let mounts = [mount.clone()];
-    let short = u64::from(READ_AHEAD_TARGET_KB > 0);
+    let short = u64::from(READ_AHEAD_TARGET_KB.is_some());
 
     // the device's own queue
     let sys = base.join("sys-disk");

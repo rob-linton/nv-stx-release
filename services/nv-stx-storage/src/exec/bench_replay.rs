@@ -100,6 +100,9 @@ pub(crate) struct RecoveryLive {
     pub(crate) scope: NamespaceScope,
     pub(crate) namespace: Option<LiveNamespace>,
     pub(crate) buckets: HashMap<BucketId, BucketContext>,
+    /// S6.24 slice 1: the buckets of [`Self::buckets`] whose stored versioning is not Unversioned, read in the same
+    /// snapshots. Their carriers take the versioned replay rule ([`replay_one`]): the marker first, never Superseded.
+    pub(crate) versioned: std::collections::HashSet<BucketId>,
 }
 
 impl LiveAuthority for RecoveryLive {
@@ -614,6 +617,9 @@ pub(crate) struct Replayed {
     /// Answered PUTs whose record was refused permanently on consecutive start attempts: never published, bytes kept,
     /// reported (XO follow-up to review M3).
     pub(crate) quarantined: u64,
+    /// S6.24 slice 1 (d): carriers of a versioned bucket under a newer head whose marker is absent: kept unpublished
+    /// for a later start (slice 2 publishes them noncurrent), never dropped; each with an ERROR alarm.
+    pub(crate) kept_versioned: u64,
     /// E3: published v1 metas (written before E3, no audit IDs), whose T1 event got a fresh ID.
     pub(crate) v1_audit_ids_reminted: u64,
     /// S6.23 (XO design B): answered PUTs the membership fence refused (this node was released), HELD: never withdrawn,
@@ -630,7 +636,7 @@ pub(crate) struct Replayed {
 
 /// S6.23 (XO design B, reconcile on return): what this start knows of its node's last release, read once per start
 /// attempt from the infrastructure stream (CP-019 `last_release_of`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reconcile {
     /// The release transaction's TSO as an order time in ns (`route_put::tso_ns`); 0: never released. A carrier whose
     /// `committed_at_ns` is below it is release-era (answered before the release): published only under
@@ -646,12 +652,28 @@ pub(crate) struct Reconcile {
     /// S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): the order time above which an ABSENT head lets a
     /// release-era carrier publish (`PutCondition::HeadOrderedBefore`'s `absent_after`): `all_capable_since` plus the
     /// gate's cache bound ([`absent_after_ns`]); `i64::MAX` while the gate is closed or unread (every such carrier on an
-    /// absent head is held, counted `held_unresolved`).
+    /// absent head is held, counted `held_unresolved`). S6.23 (b2): over the members that always count (the (a)
+    /// bound); the members added under the S6.23 floor are in `late`.
     pub(crate) absent_after_ns: i64,
     /// S6.23 MAJOR-B: the second pass runs in the background, after the rejoin wait's cap (the write gate open): it
     /// replays only the held carriers in memory (`super::held_keys::HeldKeys::metas_of`), reads no segment and settles
     /// no floor.
     pub(crate) background: bool,
+    /// S6.23 (b2), the SEAM-03 owner's X bound: the members added under the S6.23 floor, each left out of the bound for
+    /// an answer older than its add ([`Self::absent_after_at`]).
+    pub(crate) late: std::sync::Arc<[LateBound]>,
+    /// S6.23 (b2): the UnstampedDeleteMark window in order ns (this node's renewal interval): over a head with no current
+    /// version a release-era carrier is also held while its bucket's mark is within it of the answer.
+    pub(crate) mark_window_ns: i64,
+}
+
+/// S6.23 (b2): one member added under the S6.23 floor, as a release-era carrier's bound counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LateBound {
+    /// Its add's order time (`added_tso`): left out for an answer before it.
+    pub(crate) added_ns: i64,
+    /// Its `capable_since` plus the renewal interval, as an order time; `i64::MAX` when it is not capable.
+    pub(crate) after_ns: i64,
 }
 
 impl Default for Reconcile {
@@ -663,6 +685,9 @@ impl Default for Reconcile {
             pending_final: false,
             absent_after_ns: i64::MAX,
             background: false,
+            late: std::sync::Arc::from(Vec::new()),
+            // fail safe: every mark holds
+            mark_window_ns: i64::MAX,
         }
     }
 }
@@ -672,6 +697,39 @@ impl Reconcile {
     pub(crate) fn release_era(&self, committed_at_ns: i64) -> bool {
         self.release_ns > 0 && committed_at_ns < self.release_ns
     }
+
+    /// S6.23 (b2): the absent-head bound of a carrier answered at `at`: the (a) bound, raised by every member added under
+    /// the floor at or before `at` (a member added after the answer is left out: it was not a member when the answer
+    /// was given, and every DELETE it made with no order stamp marked its bucket).
+    pub(crate) fn absent_after_at(&self, at: i64) -> i64 {
+        self.late
+            .iter()
+            // SEAM-03 INV-MD-38: members present at `at` stay in the (a) bound
+            .filter(|m| m.added_ns <= at)
+            .fold(self.absent_after_ns, |b, m| b.max(m.after_ns))
+    }
+}
+
+/// S6.23 (b2): the [`Reconcile`] bound fields of a released node's start over the SEAM-03 owner's X bound `bound`
+/// (CP-019 `md_absent_bound`, own node left out) and this node's renewal interval `renew_ms`: the (a) bound
+/// ([`absent_after_ns`] over `bound.base`) and one [`LateBound`] per member added under the floor.
+pub(crate) fn bound_of(
+    bound: &nv_stx_metadata::records::node_md_capabilities::AbsentBound,
+    renew_ms: u32,
+) -> (i64, std::sync::Arc<[LateBound]>) {
+    use nv_stx_object_io::pipeline::publication::tso_order_ns;
+    let renew_ns = i64::from(renew_ms).saturating_mul(1_000_000);
+    let late: Vec<LateBound> = bound
+        .late
+        .iter()
+        .map(|m| LateBound {
+            added_ns: tso_order_ns(m.added_tso),
+            after_ns: m
+                .capable_since
+                .map_or(i64::MAX, |c| tso_order_ns(c).saturating_add(renew_ns)),
+        })
+        .collect();
+    (absent_after_ns(&bound.base, renew_ms), late.into())
 }
 
 /// S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): the order time above which an absent head is trusted
@@ -723,7 +781,8 @@ pub(crate) fn carrier_segments(
 /// S6.23 (XO design B): a HELD record (`Replayed::held`, `held_unresolved`, a superseded withdrawal awaiting its
 /// FINAL) does not stop the floor: only its own segments stay off it ([`ReplayPort::held`], [`floor_segments`]).
 pub(crate) fn floor_may_advance(n: &Replayed) -> bool {
-    n.refused == 0 && n.quarantined == 0
+    // S6.24 slice 1 (d): a kept versioned carrier is read again by every later start, as a refused one is
+    n.refused == 0 && n.quarantined == 0 && n.kept_versioned == 0
 }
 
 /// S6.23 (XO design B, per-record holds): the segments of `scanned` a start settles onto the replay floor when its
@@ -1669,6 +1728,20 @@ fn replay_one(
     } else {
         decision
     };
+    // SEAM-05 INV-IO-44: S6.24 slice 1 (d), a carrier of a versioned bucket is never called Superseded: under S3
+    // versioning a newer head does not end an acked version. Its marker is read first (the Publish arm): Committed is
+    // settled (never resurrected, a DELETE of that version included), Absent under a newer head is kept with an alarm
+    // (fail closed; slice 2 publishes it noncurrent), Absent under an older or no head is published as before.
+    // Unversioned carriers are unchanged
+    let newer_head = decision == Decision::Superseded
+        && part.is_none()
+        && m.complete.is_none()
+        && live.versioned.contains(&n.bucket);
+    let decision = if newer_head {
+        Decision::Publish
+    } else {
+        decision
+    };
     match decision {
         Decision::Current => {
             out.current = out.current.saturating_add(1);
@@ -1687,7 +1760,7 @@ fn replay_one(
             // earlier record) is replayed with its whole chain, walked only once its marker reads Absent
             let v6 = !m.carrier_is_object && m.chain.is_some();
             let v5 = !m.carrier_is_object && !m.earlier.is_empty() && !v6;
-            if !m.carrier_is_object && !v5 && !v6 {
+            if !m.carrier_is_object && !v5 && !v6 && !newer_head {
                 tracing::error!(
                     namespace = %live.scope.namespace,
                     "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
@@ -1769,7 +1842,9 @@ fn replay_one(
                     conditional: if release_era {
                         PutCondition::HeadOrderedBefore {
                             at: m.committed_at_ns,
-                            absent_after: reconcile.absent_after_ns,
+                            // S6.23 (b2): this carrier's own bound (members added under the floor after it left out)
+                            absent_after: reconcile.absent_after_at(m.committed_at_ns),
+                            mark_window: reconcile.mark_window_ns,
                         }
                     } else {
                         PutCondition::None
@@ -1804,6 +1879,8 @@ fn replay_one(
                 staged_event_id: None,
                 part,
                 complete,
+                // S6.24 slice 1: a carrier holds no disposition (slice 3); the replay decides by its bucket's state
+                disposition: None,
             };
             // R3: the marker under this CommitId, read only, before any write
             match port.marker(&job).map_err(|e| step_failed("marker", e))? {
@@ -1839,6 +1916,25 @@ fn replay_one(
                          never be published: a named loss unless that DELETE's WARN names its commit"
                     );
                     out.withdrawn = out.withdrawn.saturating_add(1);
+                }
+                // S6.24 slice 1 (d): absent under a newer head in a versioned bucket: kept, never dropped and never
+                // published over the newer version (slice 2's noncurrent publication), its segments off the replay
+                // floor and its bucket held, so every later start reads it again
+                MarkerState::Absent if newer_head => {
+                    tracing::error!(
+                        code = %io::IO_INTEGRITY_FAILURE,
+                        namespace = %live.scope.namespace,
+                        bucket = ?n.bucket,
+                        key = %super::bench_ack::redacted_key(job.put.key.as_bytes()),
+                        generation = ?n.generation,
+                        commit_id = %hex16(n.commit_id.as_bytes()),
+                        committed_at_ns = m.committed_at_ns,
+                        "S6.24 INTEGRITY ALARM: an answered PUT of a versioned bucket is unpublished under a newer \
+                         version (marker absent); kept for a later start, never dropped, its segments off the replay \
+                         floor"
+                    );
+                    out.kept_versioned = out.kept_versioned.saturating_add(1);
+                    port.left_unpublished(n.bucket);
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
@@ -2260,7 +2356,7 @@ impl ReplayPort for MdReplay<'_> {
         )
     }
     fn reconcile(&self) -> Reconcile {
-        self.reconcile
+        self.reconcile.clone()
     }
     fn held(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
         self.held.note(m, receipt);

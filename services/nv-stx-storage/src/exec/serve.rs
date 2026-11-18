@@ -1248,6 +1248,14 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
+    /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
+    /// after [`Self::with_config_limits`].
+    #[cfg(feature = "dev-worker")]
+    pub(crate) fn inline_max(&self) -> u64 {
+        self.limits.inline_max
+    }
+
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
     /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
@@ -1635,6 +1643,7 @@ impl<S: ExecSource> ExecHost<S> {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
                 namespaces: namespaces.to_vec(),
+                floor: std::sync::OnceLock::new(),
             }),
             holders,
             empty: namespaces.is_empty(),
@@ -1736,18 +1745,20 @@ impl<S: ExecSource> ExecHost<S> {
         // the SEAM-03 owner's ruling: for this node's OWN carriers its own row's capable_since is left out (its row must
         // still be current and list the capability): its own DELETE of a key whose one-sync ack is unsettled waits for
         // that ack (`bench_ack::fence_key_writer`, INV-IO-45), and it admits no write before its second pass ends
-        let absent_after_ns = match self.rt.block_on(self.meta.authority().md_capability_gate(
+        // S6.23 (b2), the SEAM-03 owner's X bound: the same gate at one snapshot with the S6.23 floor, a member added
+        // under the floor left out for a carrier answered before its add (CP-019 `md_absent_bound`)
+        let (absent_after_ns, late) = match self.rt.block_on(self.meta.authority().md_absent_bound(
             nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
             Some(node),
         )) {
-            Ok(gate) => super::bench_replay::absent_after_ns(&gate, self.member_lease.2),
+            Ok(bound) => super::bench_replay::bound_of(&bound, self.member_lease.2),
             Err(e) => {
                 tracing::warn!(
                     code = %e.code(),
                     "S6.23: the md.cleared_at gate could not be read at the start; a released node's answered PUTs on \
                      absent heads are held"
                 );
-                i64::MAX
+                (i64::MAX, std::sync::Arc::from(Vec::new()))
             }
         };
         Ok(super::bench_replay::Reconcile {
@@ -1756,6 +1767,9 @@ impl<S: ExecSource> ExecHost<S> {
             pending_final: !done,
             absent_after_ns,
             background: false,
+            late,
+            // S6.23 (b2): the mark window is this node's renewal interval, the one its DELETEs rate-limit by
+            mark_window_ns: i64::from(self.member_lease.2).saturating_mul(1_000_000),
         })
     }
 
@@ -1837,7 +1851,7 @@ impl<S: ExecSource> ExecHost<S> {
                 &node,
                 upto,
                 quarantine,
-                reconcile,
+                reconcile.clone(),
             )? {
                 if !scopes.contains(&s) {
                     scopes.push(s);
@@ -1987,7 +2001,7 @@ impl<S: ExecSource> ExecHost<S> {
             Ok(Ok(super::bench_ack::replay_until_done(
                 |q| {
                     self.left_unpublished.clear();
-                    self.replay_pools(drives, pools, upto, q, pass)
+                    self.replay_pools(drives, pools, upto, q, pass.clone())
                 },
                 super::bench_ack::start_replay_pause,
             )))
@@ -2124,7 +2138,7 @@ impl<S: ExecSource> ExecHost<S> {
                         metas,
                         quarantine,
                         &[],
-                        reconcile,
+                        reconcile.clone(),
                         &mut entropy,
                     )?;
                     self.left_unpublished.note_counts(&n);
@@ -2228,7 +2242,7 @@ impl<S: ExecSource> ExecHost<S> {
                 metas,
                 quarantine,
                 &scan_quarantined,
-                reconcile,
+                reconcile.clone(),
                 &mut entropy,
             )?;
             // S6.23 (XO design B): this namespace's part of the FINAL record's counts
@@ -2266,6 +2280,7 @@ impl<S: ExecSource> ExecHost<S> {
                     namespace = %scope.namespace,
                     refused = n.refused,
                     quarantined = n.quarantined,
+                    kept_versioned = n.kept_versioned,
                     segments = scanned.len(),
                     "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, a bucket not \
                      Active, or a writer lock) or quarantined; their segments stay off the replay floor and every \
@@ -2292,6 +2307,7 @@ impl<S: ExecSource> ExecHost<S> {
                 held_unresolved = n.held_unresolved,
                 reconciled_superseded = n.reconciled_superseded,
                 replay_quarantined = n.quarantined,
+                kept_versioned = n.kept_versioned,
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
@@ -2700,8 +2716,13 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                             } else {
                                 super::bench_replay::Reconcile::default()
                             };
-                            let scopes =
-                                self.replay_pools(&drives, &pools, upto, quarantine, reconcile)?;
+                            let scopes = self.replay_pools(
+                                &drives,
+                                &pools,
+                                upto,
+                                quarantine,
+                                reconcile.clone(),
+                            )?;
                             Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto, reconcile))
                         })
                         .join()
@@ -2742,7 +2763,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // background (`background_pass`), so the per-key gate keeps the same guarantee for every held key
             let mut held_pass = None;
             if reconcile.pending_final && self.left_unpublished.counts().late_published > 0 {
-                held_pass = Some(self.second_pass(&drives, &pools, upto, reconcile));
+                held_pass = Some(self.second_pass(&drives, &pools, upto, reconcile.clone()));
             }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
@@ -2752,7 +2773,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 .store(true, std::sync::atomic::Ordering::Release);
             // S6.23 MAJOR-B: past the cap, the held keys resolve on their own thread
             if held_pass == Some(SecondPass::Background) {
-                self.spawn_held(&drives, &pools, upto, reconcile);
+                self.spawn_held(&drives, &pools, upto, reconcile.clone());
             }
             // S6.23 MAJOR-B (pilot review HIGH-1, the sweep): a start with no second pass and no FINAL pending (a later
             // start after the FINAL, or no release) is unfenced, and its own markers are written (`start_lease`):
@@ -7349,6 +7370,12 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.reclaim.live().has_remote()
                 && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
         ) {
+            ack.fell_back();
+            return two_sync();
+        }
+        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // one-sync Complete names no version); decided before anything is written
+        if ack.puts_only(bucket) {
             ack.fell_back();
             return two_sync();
         }

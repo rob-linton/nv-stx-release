@@ -1066,12 +1066,14 @@ fn log_data_io(io: &nv_stx_cp_014_xfs_store::data_io::DataIo) {
 }
 
 /// q134 (S6.27 read depth): the `read_ahead_kb` the x86_64 product sets on every pool drive (nv-stx-helper
-/// `pool-readahead`, its `READ_AHEAD_KB`); 0 is no target (aarch64, where the helper writes nothing).
+/// `pool-readahead`, its `READ_AHEAD_KB`); `None` is no target (aarch64, where the helper writes nothing). An
+/// `Option`, not 0 for none, so no build compares a drive's value against a constant 0 (clippy
+/// `absurd_extreme_comparisons` on aarch64).
 #[cfg(feature = "provider-cp-014")]
-pub(crate) const READ_AHEAD_TARGET_KB: u64 = if cfg!(target_arch = "x86_64") {
-    4096
+pub(crate) const READ_AHEAD_TARGET_KB: Option<u64> = if cfg!(target_arch = "x86_64") {
+    Some(4096)
 } else {
-    0
+    None
 };
 
 // CT-TEL-20: the gauge field `check_read_ahead` logs is a registered metric; removing or renaming its row fails this
@@ -1104,19 +1106,19 @@ pub(crate) fn read_ahead_kb(sys: &Path, mount: &Path) -> Option<(String, u64)> {
 /// gauge. A drive whose value cannot be read is not counted, and is named on the INFO line's `unread` count.
 #[cfg(feature = "provider-cp-014")]
 pub(crate) fn check_read_ahead(sys: &Path, mounts: &[PathBuf]) -> u64 {
-    if READ_AHEAD_TARGET_KB == 0 {
+    let Some(target) = READ_AHEAD_TARGET_KB else {
         return 0;
-    }
+    };
     let (mut short, mut unread) = (0u64, 0u64);
     for m in mounts {
         match read_ahead_kb(sys, m) {
-            Some((device, kb)) if kb < READ_AHEAD_TARGET_KB => {
+            Some((device, kb)) if kb < target => {
                 short = short.saturating_add(1);
                 tracing::warn!(
                     mount = %mount_text(m),
                     device = %device,
                     read_ahead_kb = kb,
-                    target_kb = READ_AHEAD_TARGET_KB,
+                    target_kb = target,
                     "pool drive read_ahead_kb below target: GET read depth comes from data_read_prefetch_bytes alone"
                 );
             }
@@ -1128,7 +1130,7 @@ pub(crate) fn check_read_ahead(sys: &Path, mounts: &[PathBuf]) -> u64 {
         nvstx_pf_read_ahead_short_pools = short,
         pools = mounts.len(),
         unread,
-        target_kb = READ_AHEAD_TARGET_KB,
+        target_kb = target,
         "pool drive read-ahead check"
     );
     short

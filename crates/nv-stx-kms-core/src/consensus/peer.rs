@@ -349,6 +349,19 @@ pub struct PeerMemberView {
     pub kms_cert_spki_sha256: [u8; 32],
     /// The committed hardening record digest (`MemberRecord.hardening_digest`, SEAM-19 `CardHardeningRecord`).
     pub hardening_digest: [u8; 32],
+    /// The admission the member joined under (`MemberRecord.admission_id`, SEAM-22 §3.12).
+    pub admission_id: [u8; 16],
+}
+
+/// What the caller read for the decision's admission in `AdmissionFloor` (family 0x31, SEAM-22 §3.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionFloorRead {
+    /// No floor row for the admission, under a feed watermark still valid at the caller's trusted time.
+    Clear,
+    /// A floor row exists for the admission.
+    Floored,
+    /// The feed watermark's `valid_until` has passed: the floor cannot be read as clear (fail closed).
+    FeedStale,
 }
 
 /// The verifier's admission decision for the peer's `kms` certificate (SEAM-13), as the caller read it.
@@ -358,8 +371,12 @@ pub struct PeerAdmissionDecision {
     pub role_kms: bool,
     /// The decision is current (not expired, not superseded) at the caller's trusted time.
     pub current: bool,
-    /// The decision's admission is in `AdmissionFloor` (family 0x31).
-    pub floored: bool,
+    /// The decision's admission.
+    pub admission_id: [u8; 16],
+    /// SHA-256 of the SPKI the decision admits (its subject).
+    pub subject_spki_sha256: [u8; 32],
+    /// The admission against `AdmissionFloor` and the feed watermark's freshness.
+    pub floor: AdmissionFloorRead,
 }
 
 /// What the peer said in `PEER_HELLO` / `PEER_HELLO_ACK` (§3.13 body), the fields the checks compare.
@@ -428,6 +445,12 @@ pub enum PeerAdmissionRefusal {
     AdmissionStale,
     /// 2. The admission is in `AdmissionFloor`.
     AdmissionFloored,
+    /// 2. The verifier-feed watermark is stale, so the floor cannot be read as clear.
+    AdmissionFeedStale,
+    /// 2. The decision admits another SPKI than the one presented on this session.
+    AdmissionSubjectMismatch,
+    /// 3. The decision's admission is not the one the member's record names.
+    AdmissionIdMismatch,
     /// 4. The member ID was removed (removed IDs are never reused).
     RemovedMember,
     /// 3. The member ID is neither in the committed membership nor an approved pending join.
@@ -484,9 +507,11 @@ impl std::error::Error for PeerAdmitError {}
 /// The §3.13 peer admission checks, in the seam's order, before any `CONSENSUS`, snapshot or unseal frame
 /// (SEAM-22 INV-KMS-09; MVP §3 L269, L274):
 /// 1. the `kms`-plane chain is valid;
-/// 2. the verifier decision is for role `kms`, current, and not in `AdmissionFloor`;
+/// 2. the verifier decision is for role `kms`, current, admits the SPKI on this session, and is not in
+///    `AdmissionFloor` under a feed watermark still valid (a stale watermark fails closed);
 /// 3. the member ID is in the committed membership or an approved pending join, and the certificate on this session
-///    is the one that member's record names [PROPOSED reading of `MemberRecord.kms_cert_spki_sha256`];
+///    and the decision's admission are the ones that member's record names [PROPOSED reading of
+///    `MemberRecord.kms_cert_spki_sha256` and `admission_id`];
 /// 4. the member ID was not removed (checked before 3, so a removed ID is named as such);
 /// 5. the same `authority_id` and `AuthorityEpoch`;
 /// 6. the same trust domain;
@@ -508,8 +533,14 @@ pub fn check_peer_admission(
     if !d.current {
         return Err(PeerAdmissionRefusal::AdmissionStale);
     }
-    if d.floored {
-        return Err(PeerAdmissionRefusal::AdmissionFloored);
+    // the decision is bound to the certificate on this session, never used as a bearer value (INV-KMS-39)
+    if d.subject_spki_sha256 != f.peer_spki_sha256 {
+        return Err(PeerAdmissionRefusal::AdmissionSubjectMismatch);
+    }
+    match d.floor {
+        AdmissionFloorRead::Clear => {}
+        AdmissionFloorRead::Floored => return Err(PeerAdmissionRefusal::AdmissionFloored),
+        AdmissionFloorRead::FeedStale => return Err(PeerAdmissionRefusal::AdmissionFeedStale),
     }
     let id = f.hello.member_id;
     // SEAM-22 INV-KMS-24: a removed member ID is never admitted again (a replacement is a new ID)
@@ -528,6 +559,9 @@ pub fn check_peer_admission(
     };
     if member.kms_cert_spki_sha256 != f.peer_spki_sha256 {
         return Err(PeerAdmissionRefusal::CertificateMismatch);
+    }
+    if member.admission_id != d.admission_id {
+        return Err(PeerAdmissionRefusal::AdmissionIdMismatch);
     }
     if f.hello.authority_id != f.authority_id {
         return Err(PeerAdmissionRefusal::AuthorityMismatch);

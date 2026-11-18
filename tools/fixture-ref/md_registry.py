@@ -60,6 +60,15 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # branch (18 Nov 2026); the §3.4.5 row follows in the daily docs PR
            dict(domain="infrastructure", tag=0x23, name="NodeMdCapabilities",
                 tuple=["node_id:id128"], alt=[], shape="plain", optional=False),
+           # S6.23 (b2) (the SEAM-03 owner's yes, 18 Nov 2026): one bucket's UnstampedDeleteMark row, its latest
+           # head-clearing write with no order stamp; tag cleared against main and every open PR branch (18 Nov 2026);
+           # the §3.4.4 row follows in the daily docs PR
+           dict(domain="namespace", tag=0x1C, name="UnstampedDeleteMark",
+                tuple=["bucket_id:id128"], alt=[], shape="plain", optional=False),
+           # S6.23 (b2): the cluster's one DeleteMarkFloor row, the S6.23 floor (tuple none); tag cleared against main
+           # and every open PR branch (18 Nov 2026); the §3.4.5 row follows in the daily docs PR
+           dict(domain="infrastructure", tag=0x24, name="DeleteMarkFloor",
+                tuple=[], alt=[], shape="plain", optional=False),
            # S6.23 MAJOR-B (H2 ruled (A), the SEAM-03 owner nv-stx5's yes of 18 Nov 2026): one key a returning node
            # still holds unpublished, the ObjectHead key tail under its own tag; the §3.4.4 row follows in the daily
            # docs PR
@@ -156,11 +165,12 @@ def rows(exact=True):
     # JobIdempotencyIndex 0x86 (WP-D2-04, #1655; document row since the 10 Nov 2026 docs PR); 138 with the pending
     # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1); 140 with the
     # pending infrastructure MemberLease 0x21 (S6.23 C1); 141 with the pending infrastructure ClusterMembership 0x22
-    # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 143 with the
+    # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 144 with the
+    # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 145 with the
     # pending namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B).
     # --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 143, f"expected 143 families, found {len(out)}"
+        assert len(out) == 145, f"expected 145 families, found {len(out)}"
     return out
 
 

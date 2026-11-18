@@ -22,6 +22,10 @@ use crate::secret::{Dek, SecretSlot, SingleUseDek};
 pub use nv_stx_kms_proto::keyref::KeyDomain;
 // (S4.3 PR-B) The version a rewrap names (storage's `rewrap_object`), for the same reason.
 pub use nv_stx_kms_proto::keyref::KeyVersion;
+// (S4.3 PR-C C1) The exact key a retirement census counts and the census it reports (storage's `retire_census`, the
+// `RetireKeyBody.census` it signs), for the same reason.
+pub use nv_stx_kms_proto::admin::RewrapCensus;
+pub use nv_stx_kms_proto::keyref::KeyRef;
 
 /// (S4.3 PR-B) The SEAM-15 `KeyRef v1` (96 bytes) of the key `wrapped_dek_value` is wrapped under, in `domain`: the
 /// authority from the record's KEY_CONTEXT (`key_provider`), the key ID and version from the WRAPPED_DEK value itself
