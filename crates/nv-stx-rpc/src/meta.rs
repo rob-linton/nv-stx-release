@@ -38,9 +38,10 @@ pub mod method {
     /// `AppendMeterCheckpoint` (S4.20 slice 1): the adapter's single write, one SEAM-25 counter checkpoint. It needs
     /// feature bit 14 `meta.meter-checkpoint` negotiated and declared as required, as method 8 needs bit 15.
     pub const APPEND_METER_CHECKPOINT: u32 = 7;
-    /// `ReadClusterMembership` (S6.23 M5a, bed only): the cluster's ClusterMembership `0x22` record, which the lb
-    /// routes by. An infrastructure read: like SEAM-08's `ReadTimeState` it carries no `EnvelopeScope`. No feature
-    /// bit: a storage that does not serve it (every product build) answers `METHOD_UNSUPPORTED`.
+    /// `ReadClusterMembership` (S6.23 M5a; served by every storage that links CP-019 since S6.23 L1): the cluster's
+    /// ClusterMembership `0x22` record, which the lb routes by. An infrastructure read: like SEAM-08's `ReadTimeState`
+    /// it carries no `EnvelopeScope`. No feature bit: an older storage that does not serve it answers
+    /// `METHOD_UNSUPPORTED`, and the lb then keeps its last view (none at first: it fails static).
     pub const READ_CLUSTER_MEMBERSHIP: u32 = 14;
     /// `OwnMeterProducer` (S4.21 5b-2; the next free ID after main's 14 `ReadClusterMembership`, SEAM-08 owner
     /// nv-stx, 17 November 2026): the calling lb's own SEAM-18 `LbRelay` producer, which storage mints and records the

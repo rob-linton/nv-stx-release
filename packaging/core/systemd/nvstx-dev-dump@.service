@@ -1,0 +1,47 @@
+# nv-stx core-only package: /usr/lib/systemd/system/nvstx-dev-dump@.service (S2.11 slice 2, WP-D1-11; the operator and
+# XO rulings of 17 November 2026). The controlled development dump writer: one instance per capture, %i the capture ID
+# (cp_...). Only nv-stx-helper drain-queue starts it, for a dev_dump request it checked in development mode (the unit
+# name rule, the journal binding, the MainPID), after writing the request file this unit reads; it is never enabled
+# (no [Install] section) and never runs outside development mode. It reads /proc/<pid>/{cgroup,maps,mem,...} of one
+# hosted provider process and writes <capture>.core and <capture>.label.json: the process keeps running (no signal, no
+# ptrace attach or stop, no kernel, sysctl or core_pattern change).
+#
+# It runs as the TARGET provider's own service account (XO ruling (b), 17 November 2026): the helper reads the target
+# unit's User= through systemd, refuses an empty, root or non-provider account, and writes the runtime drop-in
+# /run/systemd/system/nvstx-dev-dump@<cp>.service.d/60-nv-stx-dev-dump-user.conf (User=, Group=) before it starts this
+# unit and removes it after. Without that drop-in the writer would be root, and it refuses to run. CAP_SYS_PTRACE (the
+# ptrace access check of ptrace_scope 1) is its only capability, ambient, and lives only here, in nvstx-dev.slice,
+# never in the agent or the helper's own unit; no DAC capability: as the target's account it can open only that
+# account's /proc files. It writes only its capture directory, which the helper creates for it first and seals (root,
+# read-only) after it exits.
+[Unit]
+Description=nv-stx development dump writer %i
+
+[Service]
+Type=oneshot
+Slice=nvstx-dev.slice
+ExecStart=/usr/lib/nv-stx/core/bin/nv-stx-helper dev-dump %i
+CapabilityBoundingSet=CAP_SYS_PTRACE
+AmbientCapabilities=CAP_SYS_PTRACE
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths=/var/lib/nv-stx/dev/dumps/%i
+ReadOnlyPaths=/run/nv-stx/helper/dev-dump
+# within nvstx-dev.slice's budget; the writer streams 1 MiB at a time
+MemoryMax=256M
+TimeoutStartSec=180s
+# counted like every nv-stx unit (§3.5); with PrivateNetwork=yes it should read zero
+IPAccounting=yes
