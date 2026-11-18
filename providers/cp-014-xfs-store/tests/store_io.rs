@@ -4214,7 +4214,7 @@ fn ct_pf_19_scrub_reports_exactly_the_corrupt_record_of_a_sealed_segment() {
 /// counts from here. The failpoint registry is process-global and keyed by that ID, so with the default start (0)
 /// `s44_scrub_reports_eio_...`'s armed `pf.scrub.read_eio` fired in the concurrent
 /// `s44_scrub_reports_a_bad_segment_header_...`, which sealed the same ID (arm-main-red 1c394f57243e).
-#[cfg(feature = "object-meta")]
+#[cfg(all(feature = "object-meta", feature = "failpoints"))]
 const FAILPOINT_IDS: u64 = 0xF417 << 32;
 
 /// S4.4 slice 3: three records (3 blocks + 100 B each) in one segment of `pool`, sealed.
