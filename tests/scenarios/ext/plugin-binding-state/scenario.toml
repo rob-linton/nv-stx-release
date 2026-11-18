@@ -1,12 +1,16 @@
-# A bucket binding's effective state at create, Pending or Active, read from the create's 201 and from its replay
+# A bucket binding's effective state at create (Active on one node), read from the create's 201 and from its replay
 # (S2.9 part A, WP-D1-09 §9.5.17 configuration scenarios; S3.3 #2919: the create's 201 is
 # {"binding_id","generation":"1","effective_state"}, and a replay reads the stored binding's current state).
 # Format: tests/scenarios/src/scenario/mod.rs (`mgmt` steps). Routes (SEAM-17 API-B29, cluster authority):
 #   POST /v1/tenants/{tenant_id}/plugin-installations
 #   POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings
-# `{effective_state}` is what the bed must answer (storage scc_metadata/plugin_binding.rs, `ReleaseStaging::staged_here`):
-#   active   the release `{release_digest}` is staged on the node (`[dev_gate] release_digest`; one serving node in DEV-1)
-#   pending  the node resolves the release only from its installed tree (S2.7 3e) and has not staged it
+# On a single serving node (the DEV-1 bed) the answer is always `active` (storage scc_metadata/plugin_binding.rs, the
+# staged-release choice before the settings check): with `[dev_gate] release_digest` set, the installation create
+# accepts only that release and CP-019's pin makes the binding's release the installation's, so it is the staged one;
+# without it (S2.7 3e) storage stages the binding's own release digest from its installed tree. Either way CP-019's
+# `StagedRelease::staged_here` is true, and a release that cannot be staged is refused (EXT_PROVIDER_MISSING, 503),
+# never created `pending`. `pending` needs the bind to land on a serving node that has not staged the installation's
+# release (a second node), which this scenario cannot arrange; it is not checked here (pilot review HIGH-1).
 # Enable and disable are not in this scenario: main has no route that changes a tenant installation's or a bucket
 # binding's state (the route registry has only the two creates above).
 # Bed preconditions (pilot review of #3094):
@@ -22,12 +26,12 @@
 #      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket-a> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket-b>
 #      --mgmt-actor a=<https://host[:port]>,<root token-a 0600 file> --mgmt-actor b=<https://host[:port]>,<token-b 0600 file>
 #      --var tenant=<tenant A id> --var namespace=<namespace A id> --var bucket_id=<throwaway bucket A id>
-#      --var release_digest=<sha256:...> --var run=<unique slug> --var effective_state=active|pending
+#      --var release_digest=<sha256:...> --var run=<unique slug>
 schema  = "nv-stx.scenario.v1"
 code    = "ext"
 name    = "plugin-binding-state"
 seed    = 20261119
-purpose = "A tenant root binds a plugin release to its own throwaway bucket; the create's 201 and its replay both report the binding's effective state (active with the release staged on the node, pending without), and another tenant's admin sees no bucket."
+purpose = "A tenant root binds a plugin release to its own throwaway bucket; the create's 201 and its replay both report the binding as active (one serving node with its release staged), and another tenant's admin sees no bucket."
 
 [health]
 probes = ["s3-endpoint-reachable"]
@@ -57,7 +61,7 @@ method          = "POST"
 path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
 body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
 idempotency_key = "ext-state-bind-{run}"
-expect          = { status = 201, json = { "/generation" = "1", "/effective_state" = "{effective_state}" } }
+expect          = { status = 201, json = { "/generation" = "1", "/effective_state" = "active" } }
 save            = { binding = "/binding_id" }
 
 [[step]]
@@ -67,7 +71,7 @@ method          = "POST"
 path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
 body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
 idempotency_key = "ext-state-bind-{run}"
-expect          = { status = 201, json = { "/binding_id" = "{binding}", "/effective_state" = "{effective_state}" } }
+expect          = { status = 201, json = { "/binding_id" = "{binding}", "/effective_state" = "active" } }
 
 [[step]]
 actor           = "b"

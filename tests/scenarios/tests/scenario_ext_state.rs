@@ -1,7 +1,7 @@
 //! The plugin-binding state scenario (S2.9 part A; `ext/plugin-binding-state/scenario.toml`). Its expectations are
 //! checked against the sources that define them, read as text and independently of the scenario crate: the route
-//! registry for every path, and storage's 201 renderer for the `effective_state` field and the two values the
-//! scenario documents, so a renamed route, field or state turns this red before a bed run would.
+//! registry for every path, and storage's 201 renderer for the `effective_state` field and the value the
+//! scenario expects, so a renamed route, field or state turns this red before a bed run would.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nv_stx_scenarios::scenario::{Method, Op, Scenario};
@@ -60,24 +60,17 @@ fn the_binding_state_scenario_reads_the_state_storage_renders() {
         );
     }
 
-    // storage's 201 names the field and renders both documented values (S3.3 `created_body`)
+    // storage's 201 names the field and renders `active` (S3.3 `created_body`)
     let storage = source("services/nv-stx-storage/src/scc_metadata/plugin_binding.rs");
     assert!(
         storage.contains("\\\"effective_state\\\":\\\"{state}\\\""),
         "the 201 field"
     );
-    for v in ["pending", "active"] {
-        assert!(
-            storage.contains(&format!("EffectiveState::{} => \"{v}\"", capitalised(v))),
-            "storage renders {v}"
-        );
-    }
-    let header = std::fs::read_to_string(STATE).unwrap();
-    for v in ["#   active ", "#   pending "] {
-        assert!(header.contains(v), "the header documents `{}`", v.trim());
-    }
-
-    // the create and its replay both expect the run's `{effective_state}`, and the replay names the saved binding
+    assert!(
+        storage.contains("EffectiveState::Active => \"active\""),
+        "storage renders active"
+    );
+    // the create and its replay both expect `active` (one serving node), and the replay names the saved binding
     let bind: Vec<_> = sc
         .steps
         .iter()
@@ -91,7 +84,7 @@ fn the_binding_state_scenario_reads_the_state_storage_renders() {
         assert_eq!(e.status, Some(201));
         assert_eq!(
             e.json.get("/effective_state").map(String::as_str),
-            Some("{effective_state}")
+            Some("active")
         );
         assert_eq!(s.idempotency_key.as_deref(), Some("ext-state-bind-{run}"));
     }
@@ -124,11 +117,4 @@ fn the_binding_state_scenario_reads_the_state_storage_renders() {
         ("bind", "not_found")
     );
     assert_eq!(s.expect.as_ref().unwrap().status, Some(404));
-}
-
-fn capitalised(v: &str) -> String {
-    let mut c = v.chars();
-    c.next()
-        .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
-        .unwrap_or_default()
 }
