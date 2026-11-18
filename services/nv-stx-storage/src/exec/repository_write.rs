@@ -586,6 +586,9 @@ where
         // SEAM-05 INV-IO-48: (S4.3 PR-B) the engine's own key refs; with no receipts any ref is refused, so a sealed
         // repository body fails closed
         key_refs: ready.key_refs(),
+        // (S4.3 C2) no publication guard, as a derived output's (`derived.rs`): the inline body carries no receipts,
+        // so the publisher refuses any sealed body (its key refs, above) before a lease could matter
+        lease_guard: None,
         inline: Some(inline),
         etag: etag.clone(),
         committed_at_ns: p.committed_at_ns,

@@ -1222,6 +1222,8 @@ async fn route<S: AsyncRead + Unpin>(
             None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         // T6c/T6d: D/cards/{node_id}/capabilities and /state send dev.capabilities.get or dev.state.snapshot to the card
+        // S2.11: D/cards/{node_id}/processes sends dev.processes.list
+        // S2.11 slice 2: GET D/cards/{node_id}/dumps sends dev.dumps.list, its POST dev.dumps.capture
         // WP-D1-04 task 3: D/readiness, the session's cards' readiness projection
         ("GET", _) if dev_readiness.is_some() => {
             dev::readiness(dev_readiness.unwrap_or_default(), &session, console)
@@ -1230,6 +1232,12 @@ async fn route<S: AsyncRead + Unpin>(
             Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,
             None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
+        ("POST", _) if matches!(dev_card_read, Some((_, _, dev::CardRead::Dumps))) => {
+            match dev_card_read {
+                Some((ds, node, _)) => dev::capture_dump(ds, node, &body, &session, console).await,
+                None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+            }
+        }
         // the D/deployments routes (SEAM-17 §3.18.5; S2.6): a core deployment is an ordinary deployment job, so its
         // create takes the request's one Idempotency-Key as S/deployment-jobs does
         (method, _) if dev_deployment.is_some() => match (method, dev_deployment) {

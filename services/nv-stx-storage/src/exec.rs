@@ -129,6 +129,9 @@ mod membership_tests;
 // S6.23 M9-1: the product join, the declared node's lease thread and the hosted start's product arms
 #[cfg(all(test, feature = "data-path"))]
 mod membership_product_tests;
+// S6.23 L1: a product node releases a dead peer after T (the product default)
+#[cfg(all(test, feature = "data-path"))]
+mod membership_release_product_tests;
 // S6.23 P1: a deterministic simulation driving the window, the writer lease and the join, checked from its own log
 #[cfg(all(test, feature = "bed-config-source"))]
 mod membership_sim;
@@ -203,9 +206,13 @@ pub(crate) mod put;
 pub(crate) mod put_admit;
 pub(crate) mod quota_cache;
 // WP-D2-02 slice 2: object.pre-publish at W5 and the kernel recheck of its proposal. Compiled with the exec server
-// (`data-path`, P3b-2 S4); its gates are set only by the `dev-gate` bed's `[dev_gate]`, so a product build runs none
+// (`data-path`, P3b-2 S4); its gates are set by the `dev-gate` bed's `[dev_gate]` or, on a product start, per PUT by
+// the binding resolver (S2.7 3e)
 #[cfg(feature = "data-path")]
 pub(crate) mod pre_publish;
+// S2.7 3e: the binding resolver, a bound bucket's gates on its binding's own supervised worker (product starts)
+#[cfg(feature = "data-path")]
+pub(crate) mod resolver;
 // WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (gate set on a `dev-gate` bed only)
 #[cfg(feature = "data-path")]
 pub(crate) mod put_inspect;

@@ -10,8 +10,15 @@
 //!   session's principal state generation; SEAM-14 INV-AUZ-62). The change, the actor's idempotency record and its T1
 //!   `mgt.namespace.limits_updated` row commit in one CP-019 transaction (XO ruling R(1), 14 November 2026;
 //!   `nv_stx_cp_019_tikv_metadata::scope_limits`), and the 2xx carries that row's `AuditRef`.
-//! - A tenant's PATCH is not on the allowlist: no transactional tenant audit stream exists yet (ruling R(2)), so CP-023
-//!   answers it `ERR_FEATURE_PLANNED` without dispatching.
+//! - (S4.2-B, WP-D3-02 task 5) `metadata.tenant_limits.update` (`[tenant]`, `If-Match` required, fields 4, 9 and 14
+//!   required): the same PATCH JSON, for a SUPER ADMINISTRATOR only (SEAM-21 INV-ADM-19). It names no role either:
+//!   CP-019's `put_tenant_limits` reads and LOCKS the actor's system-home `0x04` and System `0x06` bindings inside the
+//!   write's own transaction and hands them to SEAM-14's system decision ([`crate::scc_session::evaluate_system`]'s
+//!   `decide_on`, the one `internal.auz.evaluate` runs) for `mgmt:tenants.limits.update`; only its `ALLOW` sets the
+//!   ceilings. `CONCEALED` (a tenant-home principal, the tenant's root included; no `system.super-admin` binding) is
+//!   `AUZ_DENIED`; `STALE` (the principal moved since its session) `AUZ_POLICY_CHANGED`; a time-limited binding with no
+//!   qualified time `AUZ_TIME_UNTRUSTED` (nv-stx7's rulings E and F). The change, the actor's AdminIdempotency record and its T2
+//!   `mgt.tenant.limits_updated` event commit together, and the 2xx carries that event's T2 `AuditRef` (head seq).
 //!
 //! Every write and read runs under a `LimitsAdmin` scope of a kernel-minted `LimitsAdminGrant`: this instance admitted
 //! now and, for a namespace, the namespace live, `Active` and of the named tenant (an unknown namespace or another
@@ -19,10 +26,11 @@
 
 use nv_stx_admission::DimensionRegistry;
 use nv_stx_admission::bucket::LimitsPatch;
-use nv_stx_admission::scope::{LimitsScope, scope_view, usage_view};
+use nv_stx_admission::scope::{LimitsScope, OwnerLevel, scope_view, usage_view};
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::scope_limits::{
-    NamespaceLimitsWritten, PutScopeLimitsRequest, put_namespace_limits, read_scope_limits,
+    NamespaceLimitsWritten, PutScopeLimitsRequest, TenantLimitsWritten, put_namespace_limits,
+    put_tenant_limits, read_scope_limits,
 };
 use nv_stx_cp_019_tikv_metadata::scope_usage::{NamespaceUsage, read_namespace_usage};
 use nv_stx_errors::{ErrorCode, err};
@@ -45,10 +53,17 @@ pub(crate) const OP_NAMESPACE_USAGE_GET: &str = "metadata.namespace_usage.get";
 /// (S4.19 slice (c)) A tenant's usage read: the sum of its namespaces'.
 pub(crate) const OP_TENANT_USAGE_GET: &str = "metadata.tenant_usage.get";
 
+/// (S4.2-B) A tenant's limits change, for a super administrator.
+pub(crate) const OP_TENANT_LIMITS_UPDATE: &str = "metadata.tenant_limits.update";
+
 /// The route's registry operation (SEAM-17), recorded in the idempotency record and the audit details.
 const LIMITS_OPERATION: &str = "namespaces.limits.update";
 /// The route's registry `audit_code` (SEAM-17; the event's `action`).
 const LIMITS_ACTION: u32 = 101;
+/// (S4.2-B) The tenant route's registry operation, recorded in the AdminIdempotency record.
+const TENANT_LIMITS_OPERATION: &str = "tenants.limits.update";
+/// (S4.2-B) The tenant route's registry `audit_code` (the T2 event's `action`).
+const TENANT_LIMITS_ACTION: u32 = 100;
 
 /// The `[tenant]` a request's `target_chain` names, or `None` for any other chain.
 fn tenant_of(chain: &[dispatch::ScopeRef]) -> Option<nv_stx_types::id::TenantId> {
@@ -302,6 +317,18 @@ impl ProductHandler {
             Ok(u) => u,
             Err(code) => return problem(code, id),
         };
+        // S4.19 PR-A owners[]: CP-019 listed only owners homed in the caller's own tenant (SEAM-17 co-owner nv-stx3)
+        let owners: Vec<OwnerLevel> = usage
+            .owners
+            .iter()
+            .map(|o| OwnerLevel {
+                principal_id: o.owner.to_text(),
+                buckets: o.buckets,
+                committed: o.committed,
+                reserved: o.reserved,
+                counted: o.counted,
+            })
+            .collect();
         usage_answer(
             usage_view(
                 LimitsScope::Namespace,
@@ -309,6 +336,7 @@ impl ProductHandler {
                 usage.reserved,
                 usage.uncounted_buckets,
                 None,
+                Some(&owners),
             ),
             id,
         )
@@ -376,6 +404,7 @@ impl ProductHandler {
                     t.reserved,
                     t.uncounted_buckets,
                     Some(t.unreadable_namespaces),
+                    None,
                 ),
                 id,
             ),
@@ -466,6 +495,342 @@ impl ProductHandler {
             move |from, to| event.draft(from, to),
         ));
         limits_answer(result, scope, id, commit)
+    }
+
+    /// (S4.2-B) `metadata.tenant_limits.update` (module docs): a super administrator's change of a tenant's limits.
+    pub(super) fn tenant_limits_update(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        use crate::scc_session::SessionResolveDeps as _;
+        let input = match tenant_update_input(request) {
+            Ok(i) => i,
+            Err(code) => return problem(code, id),
+        };
+        let Some(boot_epoch) = boot_epoch_of(self.boot_epoch) else {
+            return problem(err::ERR_DEPENDENCY_UNAVAILABLE, id);
+        };
+        // the System target's cluster: this storage's own verified one (as `internal.auz.evaluate`'s), never a request's
+        let Some(cluster) = self.cluster() else {
+            return problem(err::ERR_DEPENDENCY_UNAVAILABLE, id);
+        };
+        let Some(generation) = nv_stx_types::generation::PrincipalStateGeneration::new(
+            input.caller.principal_state_generation,
+        ) else {
+            return problem(err::ERR_MALFORMED_MESSAGE, id);
+        };
+        let Ok(action) = nv_stx_auth::catalogue::ACTION_TENANT_LIMITS_UPDATE
+            .parse::<nv_stx_types::action::ActionId>()
+        else {
+            return problem(err::ERR_INTERNAL, id);
+        };
+        let (grant, _) = match self.limits_grant(input.tenant, None, request.deadline_unix_ms) {
+            Ok(g) => g,
+            Err(code) => return problem(code, id),
+        };
+        // CommitId (0x0013) and AuditEventId (0x00A3) are the storage kernel's to mint (SEAM-02)
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let ids = (
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::CommitKind>(
+                &mut entropy,
+            ),
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::AuditEventKind>(
+                &mut entropy,
+            ),
+        );
+        let (Ok(commit), Ok(audit_event)) = ids else {
+            tracing::error!("SCC tenant limits update: no CommitId or AuditEventId drawn");
+            return problem(err::ERR_INTERNAL, id);
+        };
+        let event = TenantLimitsEvent {
+            event_id: *audit_event.as_bytes(),
+            node: *self.local.issuer.node.as_bytes(),
+            boot_epoch,
+            tenant: input.tenant,
+            actor: *input.caller.principal.as_bytes(),
+            request_id: *id,
+            occurred_unix_ns: crate::exec::audit_s1::wall_ns(),
+            idempotency_digest: input.caller.actor_key_digest,
+        };
+        let md_scope = nv_stx_metadata::authority::MetadataScope::for_limits_admin(
+            grant,
+            commit,
+            input.caller.principal,
+        );
+        let idem = ProfileIdempotency {
+            actor: input.caller.principal,
+            key_fingerprint: input.caller.fingerprint,
+            binding_digest: input.caller.digest,
+            operation: TENANT_LIMITS_OPERATION.into(),
+            committed_unix_ms: crate::exec::audit_s1::wall_ns()
+                .div_euclid(1_000_000)
+                .max(1),
+            principal_state_generation: input.caller.principal_state_generation,
+        };
+        // SEAM-21 INV-ADM-19: the System decision `internal.auz.evaluate` takes, over the rows CP-019 locked in the write
+        let rq = nv_stx_auth::authz_evaluate::SystemEvaluateRequest {
+            request_id: *id,
+            principal: input.caller.principal,
+            principal_state_generation: generation,
+            action,
+            cluster,
+        };
+        // SEAM-14 OD-AUZ-05: (XO ruling TT-A1; nv-stx7's ruling E) only storage's qualified trusted time, the reading the
+        // cluster sessions' expiry uses, decides a time-limited binding; none is AUZ_TIME_UNTRUSTED, never the local clock
+        let now = self
+            .time()
+            .filter(|t| t.quality == nv_stx_auth::cluster_session::wire::QUALITY_QUALIFIED);
+        let root = self.system_root();
+        let decide = move |facts: &nv_stx_cp_019_tikv_metadata::system_authz::SystemAuthzFacts| {
+            super_admin_answer(crate::scc_session::evaluate_system::decide_timed(
+                &rq,
+                facts,
+                now.as_ref(),
+                root,
+            ))
+        };
+        let registry = DimensionRegistry::production();
+        let result = self.rt.block_on(put_tenant_limits(
+            self.authority.authority(),
+            &PutScopeLimitsRequest {
+                scope: &md_scope,
+                expected_generation: input.if_match,
+                patch: &input.patch,
+                registry: &registry,
+                idem: &idem,
+            },
+            decide,
+            move |from, to| event.draft(from, to),
+        ));
+        tenant_limits_answer(result, input.tenant, id, commit)
+    }
+}
+
+/// (S4.2-B) SEAM-14's system answer as the tenant write's refusal: only `ALLOW` is a super administrator.
+/// `CONCEALED` is `AUZ_DENIED` (the established deny, never a hint of which bindings exist); `STALE` (the principal moved,
+/// or is no longer Active, between its session's validation and this commit) `AUZ_POLICY_CHANGED` (409, retried on a
+/// fresh read; nv-stx7's ruling F); a time-limited binding that only qualified time could decide, with none,
+/// `AUZ_TIME_UNTRUSTED` (503, never a deny and never the local clock; ruling E); quorum loss `MD_QUORUM_UNAVAILABLE`
+/// and any other unavailability `AUZ_DEPENDENCY_UNAVAILABLE`.
+pub(crate) fn super_admin_answer(
+    answer: Result<
+        nv_stx_auth::authz_evaluate::SystemAnswer,
+        crate::scc_session::evaluate_system::TimeUntrusted,
+    >,
+) -> Result<(), ErrorCode> {
+    use nv_stx_auth::authz_evaluate::{SystemAnswer, Unavailable};
+    let Ok(answer) = answer else {
+        return Err(nv_stx_errors::auz::AUZ_TIME_UNTRUSTED);
+    };
+    match answer {
+        // SEAM-14 INV-AUZ-22: only an explicit allow grants
+        SystemAnswer::Allow { .. } => Ok(()),
+        SystemAnswer::Concealed => Err(nv_stx_errors::auz::AUZ_DENIED),
+        SystemAnswer::Stale => Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED),
+        SystemAnswer::Unavailable(Unavailable::Quorum) => {
+            Err(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE)
+        }
+        SystemAnswer::Unavailable(_) => Err(nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE),
+    }
+}
+
+/// (S4.2-B) A tenant limits change's request, checked before anything is granted, read or written.
+struct TenantUpdateInput {
+    tenant: nv_stx_types::id::TenantId,
+    caller: Caller,
+    if_match: u64,
+    patch: LimitsPatch,
+}
+
+/// `request`'s [`TenantUpdateInput`].
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant]` or an absent or malformed field 4, 9 or 14;
+/// `ERR_PRECONDITION_REQUIRED` without `If-Match`; `ADM_LIMIT_ENCODING_INVALID` for a body the admission codec refuses.
+fn tenant_update_input(request: &DispatchRequest) -> Result<TenantUpdateInput, ErrorCode> {
+    let tenant = tenant_of(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let caller = caller_of(request).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let if_match = request.if_match.ok_or(err::ERR_PRECONDITION_REQUIRED)?;
+    let patch = LimitsPatch::from_json(&request.body)
+        .map_err(|e| nv_stx_cp_019_tikv_metadata::bucket_limits::patch_error(e).code())?;
+    Ok(TenantUpdateInput {
+        tenant,
+        caller,
+        if_match,
+        patch,
+    })
+}
+
+/// (S4.2-B) The tenant's T2 administrative stream: partition 0 of its Administrative scope (SEAM-18 §3.7).
+fn tenant_t2_stream(
+    tenant: nv_stx_types::id::TenantId,
+) -> nv_stx_telemetry::audit::proto::AuditStreamRef {
+    use nv_stx_telemetry::audit::proto;
+    proto::AuditStreamRef {
+        scope: Some(tenant_scope(tenant)),
+        stream_kind: proto::StreamKind::T2 as i32,
+        partition: nv_stx_metadata::admin_audit::T2_PARTITION
+            .to_be_bytes()
+            .to_vec(),
+    }
+}
+
+fn tenant_scope(
+    tenant: nv_stx_types::id::TenantId,
+) -> nv_stx_telemetry::audit::proto::TelemetryScope {
+    use nv_stx_telemetry::audit::proto;
+    proto::TelemetryScope {
+        kind: proto::ScopeKind::Tenant as i32,
+        tenant_id: tenant.as_bytes().to_vec(),
+        ..Default::default()
+    }
+}
+
+/// (S4.2-B) Everything of the change's `mgt.tenant.limits_updated` event but its generations, which only the transaction
+/// reads (kind 0x00070018, T2).
+struct TenantLimitsEvent {
+    event_id: [u8; 16],
+    node: [u8; 16],
+    /// The S1 spool's boot (>= 1), this process's audit `boot_epoch`.
+    boot_epoch: u32,
+    tenant: nv_stx_types::id::TenantId,
+    actor: [u8; 16],
+    request_id: [u8; 16],
+    occurred_unix_ns: i64,
+    /// The dispatch's `actor_key_digest`, the event's `idempotency_digest` (field 15) verbatim; `None` leaves it unset.
+    idempotency_digest: Option<[u8; 32]>,
+}
+
+impl TenantLimitsEvent {
+    /// The unencoded event of the generation change `from` → `to`: no details message, the generations in field 16.
+    fn event(&self, from: u64, to: u64) -> nv_stx_telemetry::audit::proto::AuditEvent {
+        use nv_stx_telemetry::audit::proto::{
+            self, actor::Actor as ActorForm, audit_outcome::Outcome, audit_source::Source,
+            mode_stamp::Mode,
+        };
+        proto::AuditEvent {
+            schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+            event_id: self.event_id.to_vec(),
+            kind_code: nv_stx_telemetry::audit::kinds::MGT_TENANT_LIMITS_UPDATED,
+            stream: Some(tenant_t2_stream(self.tenant)),
+            occurred_unix_ns: self.occurred_unix_ns,
+            clock: Some(proto::ClockQualityStamp {
+                state: proto::ClockState::Unqualified as i32,
+                uncertainty_ns: None,
+                policy_generation: 0,
+            }),
+            source: Some(proto::AuditSource {
+                source: Some(Source::Live(proto::LiveSource {
+                    node_id: self.node.to_vec(),
+                    service: "storage".into(),
+                    boot_epoch: u64::from(self.boot_epoch),
+                    console_id: Vec::new(),
+                })),
+            }),
+            actor: Some(proto::Actor {
+                actor: Some(ActorForm::Principal(proto::PrincipalActor {
+                    principal_id: self.actor.to_vec(),
+                    ..Default::default()
+                })),
+            }),
+            target: Some(proto::AuditTarget {
+                scope: Some(tenant_scope(self.tenant)),
+                resource_kind: "tenant".into(),
+                resource_id: self.tenant.as_bytes().to_vec(),
+            }),
+            action: TENANT_LIMITS_ACTION,
+            outcome: Some(proto::AuditOutcome {
+                outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+            }),
+            request_id: self.request_id.to_vec(),
+            idempotency_digest: self
+                .idempotency_digest
+                .map_or_else(Vec::new, |d| d.to_vec()),
+            // SEAM-18 INV-TEL-43: the old and new generations; no limit value is recorded
+            revisions: Some(proto::Revisions {
+                old_revision: from,
+                new_revision: to,
+            }),
+            mode: Some(proto::ModeStamp {
+                mode: Some(Mode::Production(proto::Production {})),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The T2 draft carrying the encoded event of `from` → `to`, and its ID.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault): nothing commits without its audit event.
+    fn draft(
+        self,
+        from: u64,
+        to: u64,
+    ) -> Result<
+        (
+            nv_stx_cp_019_tikv_metadata::audit_t2::AdminAuditDraft,
+            [u8; 16],
+        ),
+        nv_stx_errors::NvStxError,
+    > {
+        let data = nv_stx_telemetry::audit::encode(&self.event(from, to)).map_err(|e| {
+            tracing::error!(
+                err.reason = e.reason(),
+                "SCC tenant limits update: the audit event was refused by its codec; nothing commits"
+            );
+            nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build()
+        })?;
+        Ok((
+            nv_stx_cp_019_tikv_metadata::audit_t2::AdminAuditDraft::new(data),
+            self.event_id,
+        ))
+    }
+}
+
+/// (S4.2-B) The dispatch answer to CP-019's tenant result: a commit or a replay is 200 with the generation, its ETag and
+/// the encoded T2 `AuditRef` (the event's head seq in its tenant's stream); `MD_AMBIGUOUS_COMMIT` carries `commit`; any
+/// other refusal is its registered problem document.
+fn tenant_limits_answer(
+    result: Result<TenantLimitsWritten, nv_stx_errors::NvStxError>,
+    tenant: nv_stx_types::id::TenantId,
+    id: &[u8; 16],
+    commit: nv_stx_types::id::CommitId,
+) -> DispatchResponse {
+    use nv_stx_telemetry::audit::proto::{AuditRef, HeadPosition, audit_ref::Position};
+    match result {
+        Ok(w) => {
+            tracing::info!(
+                configured_generation = w.generation,
+                replayed = w.replayed,
+                audit.seq = w.audit_seq,
+                "SCC tenant limits update: LimitsConfig committed with its T2 audit event and idempotency record"
+            );
+            DispatchResponse {
+                status: 200,
+                body: written_body(w.generation),
+                etag_revision: Some(w.generation),
+                audit_ref: AuditRef {
+                    stream: Some(tenant_t2_stream(tenant)),
+                    event_id: w.audit_event_id.to_vec(),
+                    position: Some(Position::Head(HeadPosition { seq: w.audit_seq })),
+                }
+                .encode_to_vec(),
+            }
+        }
+        // SEAM-20 INV-ERR-13: an unknown outcome carries the commit identity to reconcile by
+        Err(e) if e.code() == nv_stx_errors::md::MD_AMBIGUOUS_COMMIT => {
+            let reconcile = nv_stx_errors::map::problem::ProblemReconcile {
+                kind: nv_stx_errors::map::problem::ProblemReconcileKind::Commit,
+                id: commit.to_text(),
+            };
+            dispatch::problem_response_reconciled(e.code(), id, Some(reconcile))
+                .unwrap_or_else(|| problem(err::ERR_INTERNAL, id))
+        }
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "SCC tenant limits update refused by CP-019");
+            problem(e.code(), id)
+        }
     }
 }
 

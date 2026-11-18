@@ -209,6 +209,7 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
             scope,
             namespace: None,
             buckets: std::collections::HashMap::new(),
+            versioned: std::collections::HashSet::new(),
         };
         // a namespace with no bucket named still needs its values (none are asked then)
         for b in buckets
@@ -230,6 +231,12 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
                 .or_else(|| facts.namespace.as_ref().map(live_namespace));
             if let (Some(id), Some(ctx)) = (b, facts.bucket) {
                 live.buckets.insert(*id, ctx);
+                // S6.24 slice 1 (d): read in the same snapshot as its context; the replay's versioned rule
+                if facts.bucket_versioning
+                    != nv_stx_metadata::records::policy_state::Versioning::Unversioned as i32
+                {
+                    live.versioned.insert(*id);
+                }
             }
         }
         Ok(live)
@@ -406,6 +413,8 @@ pub(crate) struct ExecView {
     bucket: Option<(BucketId, BucketContext)>,
     /// The bucket's field 64 ([`ExecView::bucket_lock`]).
     bucket_lock: Vec<u8>,
+    /// The bucket's stored versioning ([`ExecView::bucket_versioning`]).
+    bucket_versioning: i32,
     endpoints: Vec<(EndpointId, EndpointGeneration)>,
 }
 
@@ -430,6 +439,7 @@ impl ExecView {
             read_audit: None,
             bucket: None,
             bucket_lock: Vec::new(),
+            bucket_versioning: 0,
             endpoints: Vec::new(),
         }
     }
@@ -455,6 +465,11 @@ impl ExecView {
             } else {
                 Vec::new()
             },
+            bucket_versioning: if bucket.is_some() && facts.bucket.is_some() {
+                facts.bucket_versioning
+            } else {
+                0
+            },
             bucket: bucket.zip(facts.bucket),
             endpoints: facts.endpoints,
         }
@@ -464,6 +479,12 @@ impl ExecView {
     /// not lock-enabled, or no bucket). Storage's own read, never the lb's (owner ruling nv-stx-8c condition 3).
     pub(crate) fn bucket_lock(&self) -> &[u8] {
         &self.bucket_lock
+    }
+
+    /// S6.24 slice 1: the asked bucket's stored BucketRecord `versioning`, read in this view's snapshot (`0`,
+    /// `Unspecified`, when there is no bucket): the state a one-sync PUT's early answer is versioned on, at its `T`.
+    pub(crate) fn bucket_versioning(&self) -> i32 {
+        self.bucket_versioning
     }
 }
 
