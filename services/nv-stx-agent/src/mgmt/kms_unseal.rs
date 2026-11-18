@@ -39,6 +39,16 @@
 //!   progress of this op is 500 `ERR_INTERNAL`. A refusal inside the progress (an already submitted share, a set that
 //!   does not match the commitment, ...) is the KMS's and is answered 200 with its `refusal` word.
 //!
+//! **Status** (`GET /v1/system/kms/status`, `system.kms.status.get`; the SEAM-17 owner's ruling of 16 November 2026):
+//! the same KMS end asked `GetMemberStatus` (kms-proto admin op `0x0120`), its `UnsealProgress` answered as
+//! [`nv_stx_mgmt_api::kms::KmsStatusView`]: the seal state, the threshold and the held count only (the ruling's C1).
+//! [`status_route`] reads no body and writes no audit record (a read). Any of `node.admin`, `node.operator`,
+//! `node.read-only` and `node.kms-officer` ([`STATUS_ROLES`], no development-mode interim), checked before the KMS-card
+//! check, so a caller without one (the claim's restricted session, a principal holding none) gets the same 403 on a KMS
+//! card and off one; off a KMS card a caller holding one gets the concealed 404. The KMS end, its launch rule and its
+//! peer-uid rule are the share's ([`SupervisorUnseal`]): no answer is 503, an answer that is not the status progress
+//! (another op, a refusal, an unknown state) 500.
+//!
 //! **Interim, owed:** the KMS's own K1 records of the ceremony (`kms.unseal.share_received`, SEAM-22) are its to write;
 //! this J1 record is the node's account of who submitted what outcome. The seam documents name the route
 //! `S/kms/members/{member_id}/unseal-shares`; this member-local path without a member ID is the SEAM-17 owner's ruled
@@ -55,7 +65,8 @@ use nv_stx_kms_proto::admin::{
     UnsealRefusal,
 };
 use nv_stx_mgmt_api::kms::{
-    OPERATION, SealStateView, UNSEAL_SHARES_PATH, UnsealProgressView, UnsealRefusalView,
+    KmsStatusView, OPERATION, STATUS_PATH, SealStateView, UNSEAL_SHARES_PATH, UnsealProgressView,
+    UnsealRefusalView,
 };
 use nv_stx_telemetry::audit::AuditCodecError;
 use nv_stx_types::id::RequestId;
@@ -72,6 +83,14 @@ use nv_stx_auth::session::VerifiedSession;
 pub(crate) const ACTION_UNSEAL_SHARES_CREATE: u32 = 116;
 /// The registry row's role (SEAM-14 §3.19 `node.kms-officer`).
 pub(crate) const KMS_OFFICER_ROLE: &str = "node.kms-officer";
+/// The status row's roles (the SEAM-17 owner's ruling of 16 November 2026): every node role and the officer's, in any
+/// mode.
+pub(crate) const STATUS_ROLES: [&str; 4] = [
+    NODE_ADMIN_ROLE,
+    "node.operator",
+    "node.read-only",
+    KMS_OFFICER_ROLE,
+];
 
 /// The bound on the unseal connection's send and receive: inside the request deadline (`listener::HEAD_TIMEOUT`).
 const UNSEAL_TIMEOUT: Duration = Duration::from_secs(4);
@@ -88,8 +107,8 @@ pub(crate) enum UnsealError {
 
 /// The KMS end of the route: one unseal request packet in, the one answer packet out.
 pub(crate) trait KmsUnseal: Send + Sync {
-    /// Sends `packet` (an encoded unseal request, wiped by the caller) on a fresh unseal connection and returns the
-    /// KMS's one answer packet.
+    /// Sends `packet` (an encoded unseal request: a share, wiped by the caller, or a status read) on a fresh unseal
+    /// connection and returns the KMS's one answer packet.
     ///
     /// # Errors
     /// [`UnsealError`].
@@ -117,7 +136,7 @@ impl KmsUnseal for SupervisorUnseal {
         let _launch = self.scc.current().ok_or(UnsealError::Unavailable)?;
         let Some(expected) = self.kms_uid else {
             tracing::warn!(
-                route = UNSEAL_SHARES_PATH,
+                socket = %self.scc.socket.display(),
                 "kms unseal: the KMS unit account's uid is unresolved; nothing is dialled"
             );
             return Err(UnsealError::Unavailable);
@@ -130,7 +149,7 @@ impl KmsUnseal for SupervisorUnseal {
         let ids = nv_stx_net::proc_ids::current().map_err(|_| UnsealError::Unavailable)?;
         if let Err(why) = nv_stx_net::proc_ids::peer_uid_allowed(peer.uid(), &[expected], ids) {
             tracing::warn!(
-                route = UNSEAL_SHARES_PATH,
+                socket = %self.scc.socket.display(),
                 expected_uid = expected,
                 peer_uid = peer.uid(),
                 refusal = %why,
@@ -165,6 +184,59 @@ fn roles(host: &ClaimHost) -> &'static [&'static str] {
 /// Whether `head` is this route's request: `POST` on exactly [`UNSEAL_SHARES_PATH`] (a query string is not it).
 pub(crate) fn is_route(head: &Head) -> bool {
     head.method == "POST" && head.target == UNSEAL_SHARES_PATH
+}
+
+/// Whether `head` is the status route's request: `GET` on exactly [`STATUS_PATH`] (a query string is not it).
+pub(crate) fn is_status_route(head: &Head) -> bool {
+    head.method == "GET" && head.target == STATUS_PATH
+}
+
+/// Serves one status request of the verified `session` (module docs, "Status"): no body is read, nothing is audited.
+pub(crate) async fn status_route(session: &VerifiedSession, host: &Arc<ClaimHost>) -> Answer {
+    // the role before the route's presence: a caller without one learns nothing about whether this is a KMS card
+    if let Err(r) = host.require_any_role(session, &STATUS_ROLES) {
+        return Answer::Refused(r);
+    }
+    // off a KMS card the route is absent
+    let Some(end) = host.kms_unseal.clone() else {
+        return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    let Ok(packet) = AdminRequest::Status.encode_packet() else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
+    let view = match tokio::task::spawn_blocking(move || end.submit(&packet)).await {
+        Ok(Ok(answer)) => match status_view(&answer) {
+            Some(view) => view,
+            None => {
+                tracing::warn!(
+                    route = STATUS_PATH,
+                    answer_len = answer.len(),
+                    "kms status: the KMS answer is not the progress of GetMemberStatus"
+                );
+                return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+            }
+        },
+        Ok(Err(UnsealError::Unavailable)) => {
+            tracing::warn!(
+                route = STATUS_PATH,
+                "kms status: the KMS role is unavailable on its supervisor socket"
+            );
+            return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        Err(_) => return Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    };
+    tracing::debug!(
+        route = STATUS_PATH,
+        principal = %session.principal_id.to_text(),
+        held = view.held,
+        threshold = view.threshold,
+        state = ?view.state,
+        "kms status: read"
+    );
+    match serde_json::to_vec(&view) {
+        Ok(b) => Answer::Json(200, b),
+        Err(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    }
 }
 
 /// Serves one request `request` of the verified `session` (module docs).
@@ -453,17 +525,37 @@ pub(crate) fn audit_record(
     encode(&ev)
 }
 
-/// The JSON view of the KMS's answer `bytes`: a strictly decoded `UnsealProgress` of `SubmitUnsealShare`; `None` for
-/// anything else.
-pub(crate) fn progress_view(bytes: &[u8]) -> Option<UnsealProgressView> {
+/// The strictly decoded `UnsealProgress` in `bytes` answering `op`, with its seal state; `None` for anything else.
+fn progress_of(bytes: &[u8], op: AdminOp) -> Option<(UnsealProgress, SealStateView)> {
     let p = UnsealProgress::decode_body(bytes).ok()?;
-    if p.op != u32::from(AdminOp::SubmitUnsealShare.code()) {
+    if p.op != u32::from(op.code()) {
         return None;
     }
     let state = match p.seal_state()? {
         SealState::Sealed => SealStateView::Sealed,
         SealState::Unsealed => SealStateView::Unsealed,
     };
+    Some((p, state))
+}
+
+/// The status view of the KMS's answer `bytes`: a strictly decoded `UnsealProgress` of `GetMemberStatus` with no
+/// refusal (a status read refuses nothing); `None` for anything else. Its counts and seal state only.
+pub(crate) fn status_view(bytes: &[u8]) -> Option<KmsStatusView> {
+    let (p, state) = progress_of(bytes, AdminOp::GetMemberStatus)?;
+    if p.unseal_refusal()? != UnsealRefusal::None {
+        return None;
+    }
+    Some(KmsStatusView {
+        state,
+        held: p.received,
+        threshold: p.k,
+    })
+}
+
+/// The JSON view of the KMS's answer `bytes`: a strictly decoded `UnsealProgress` of `SubmitUnsealShare`; `None` for
+/// anything else.
+pub(crate) fn progress_view(bytes: &[u8]) -> Option<UnsealProgressView> {
+    let (p, state) = progress_of(bytes, AdminOp::SubmitUnsealShare)?;
     let refusal = match p.unseal_refusal()? {
         UnsealRefusal::None => UnsealRefusalView::None,
         UnsealRefusal::MalformedShare => UnsealRefusalView::MalformedShare,

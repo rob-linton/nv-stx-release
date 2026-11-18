@@ -146,4 +146,6 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Infrastructure, 0x21, "MemberLease", Plain, false, [("node_id", Id)]),
     f!(Domain::Infrastructure, 0x22, "ClusterMembership", Plain, false, []),
     f!(Domain::Infrastructure, 0x23, "NodeMdCapabilities", Plain, false, [("node_id", Id)]),
+    f!(Domain::Namespace, 0x1C, "UnstampedDeleteMark", Plain, false, [("bucket_id", Id)]),
+    f!(Domain::Infrastructure, 0x24, "DeleteMarkFloor", Plain, false, []),
 ];

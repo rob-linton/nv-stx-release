@@ -1,8 +1,9 @@
-//! `nv-stxctl console dev deployments …` (S2.6, WP-D1-06 task 6 client slice): the core deployments of a PDK
+//! `nv-stxctl console dev deployments …` (S2.6, WP-D1-06 tasks 3 and 6 client slices): the deployments of a PDK
 //! development session (`/dev/v1/sessions/{ds}/deployments`, per SEAM-17 §3.18.5 `D/deployments`), through the
 //! console client of [`super`].
 //!
-//! - `console dev deployments create <ds> <sha256:…> --target <nd_…> [--idempotency-key <key>]`:
+//! - `console dev deployments create <ds> <sha256:…> --target <nd_…> [--kind core|plugin|provider] [--instance <name>]
+//!   [--idempotency-key <key>]`:
 //!   `POST /dev/v1/sessions/{ds}/deployments` `{artifact_digest, artifact_kind: "core", target}` with an
 //!   `Idempotency-Key`: the one given, else one the CLI generates (SEAM-17 §3.24.1), printed on stderr with the replay
 //!   line, as `console deploy` does. The console runs it as the ordinary `S/deployment-jobs` `core_upgrade` job on the
@@ -13,15 +14,20 @@
 //! - `console dev deployments list <ds>`: `GET /dev/v1/sessions/{ds}/deployments`, the session's deployments.
 //! - `console dev deployments show <ds> <dj_…>`: `GET /dev/v1/sessions/{ds}/deployments/{dj}`.
 //!
-//! The kind is always `core`: the console serves no other yet (any other is its `ERR_UNSUPPORTED`), so this command has
-//! no option that names one and never sends one. The body has exactly the three members above, which is all the
-//! console takes (its `deny_unknown_fields` refuses any other, a `mode` or a `development_epoch` among them).
+//! `--kind core` is the default, and its body has exactly the three members above. `--kind plugin` and `--kind provider`
+//! (S2.6 task 3, the console's `D/deployments` plugin-installation actions) send `action: "install"` and the card's v1
+//! `InstallationCreate` as `create`: `{release: {artifact_digest}, expected_generation: "0", desired_state: "active"}`,
+//! with `target_instance` for a provider only (`--instance <name>`, required for a provider and refused for a plugin,
+//! which the card serves by its plugin form and never by an instance). The console takes no other member (its
+//! `deny_unknown_fields` refuses any other, a `mode` or a `development_epoch` among them); a console without the
+//! plugin actions answers `ERR_UNSUPPORTED` with nothing recorded.
 //!
 //! Every argument is checked to the console's own rules (`nv-stx-console` `api/dev.rs` `create_deployment`) before any
 //! connection (exit 2, nothing sent): `ds` is a `ds_…` ID and `dj` a `dj_…` ID, each in its canonical text form, so
 //! neither can reshape the path; the artifact is the one canonical `ArtifactDigest` text form, `sha256:` and 64
-//! lowercase hex (its `FromStr`); the target is one canonical `nd_…`; the key is 16-128 of `[A-Za-z0-9._~-]`. `--target`
-//! belongs to `create` only, and so does `--idempotency-key` among the `console dev` verbs.
+//! lowercase hex (its `FromStr`); the target is one canonical `nd_…`; the kind is one of the three; the instance is
+//! `[a-z][a-z0-9-]{0,63}`; the key is 16-128 of `[A-Za-z0-9._~-]`. `--target`, `--kind` and `--instance` belong to
+//! `create` only, and so does `--idempotency-key` among the `console dev` verbs.
 //!
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
 //! and any other answers the concealed 404 (5); a session that is not the caller's, or none, or an expired or stopped
@@ -48,15 +54,20 @@ use crate::remote::{EXIT_INTERNAL, EXIT_USAGE, idem};
 const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
 /// The `D/deployments` suffix.
 const DEPLOYMENTS_SUFFIX: &str = "/deployments";
-/// The one `artifact_kind` the console deploys (SEAM-02 §3.7c `ArtifactKind::Core`'s text form).
+/// The default `artifact_kind` (SEAM-02 §3.7c `ArtifactKind::Core`'s text form).
 const CORE: &str = "core";
+/// The kinds that install as a plugin installation (SEAM-02 §3.7c text forms).
+const PLUGIN: &str = "plugin";
+const PROVIDER: &str = "provider";
 
 /// The options of `create` that only the `console dev` verbs take; each takes a value, as `profile::parse`'s option
-/// scan assumes. `--idempotency-key` is the console's shared option, filed by its own slot.
-pub(crate) const FLAGS: [&str; 1] = ["--target"];
+/// scan assumes. `--idempotency-key` is the console's shared option, filed by its own slot, and `--instance`, also
+/// `console deploy`'s, is handed over by the `console dev deployments` arm.
+pub(crate) const FLAGS: [&str; 2] = ["--target", "--kind"];
 
 pub(super) const USAGE: &str = "console dev deployments serves `create <ds> <sha256:…> --target <nd_…> \
-                     [--idempotency-key <key>]`, `list <ds>` and `show <ds> <dj_…>`";
+                     [--kind core|plugin|provider] [--instance <name>] [--idempotency-key <key>]`, `list <ds>` and \
+                     `show <ds> <dj_…>`";
 
 /// A `console dev deployments` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +89,10 @@ pub(crate) struct Create {
     artifact_digest: String,
     /// The card, canonical `nd_…`.
     target: String,
+    /// `core`, `plugin` or `provider`.
+    kind: &'static str,
+    /// A provider's hosted instance; `None` for a core or a plugin.
+    instance: Option<String>,
     /// The `Idempotency-Key` given, checked; `None` to generate one when the command runs.
     key: Option<String>,
 }
@@ -104,17 +119,40 @@ fn create(
     flags: &[(&str, &str)],
     key: Option<&str>,
 ) -> Result<Create, String> {
-    let mut target = None;
+    let (mut target, mut kind, mut instance) = (None, None, None);
     for &(f, v) in flags {
-        if f != "--target" {
-            return Err(format!(
-                "{f} does not apply to `console dev deployments create`"
-            ));
-        }
-        if target.replace(v).is_some() {
-            return Err("--target given twice".to_owned());
+        let slot = match f {
+            "--target" => &mut target,
+            "--kind" => &mut kind,
+            "--instance" => &mut instance,
+            _ => {
+                return Err(format!(
+                    "{f} does not apply to `console dev deployments create`"
+                ));
+            }
+        };
+        if slot.replace(v).is_some() {
+            return Err(format!("{f} given twice"));
         }
     }
+    let kind = match kind.unwrap_or(CORE) {
+        CORE => CORE,
+        PLUGIN => PLUGIN,
+        PROVIDER => PROVIDER,
+        k => return Err(format!("--kind {k} is not core, plugin or provider")),
+    };
+    let instance = match (kind, instance) {
+        (PROVIDER, Some(i)) => Some(super::jobs::instance(i)?),
+        (PROVIDER, None) => {
+            return Err("--kind provider needs --instance <name>".to_owned());
+        }
+        (_, Some(_)) => {
+            return Err(format!(
+                "--instance belongs to --kind provider only: a {kind} names no instance"
+            ));
+        }
+        (_, None) => None,
+    };
     let ds = session_id(ds)?;
     let artifact_digest = digest
         .parse::<ArtifactDigest>()
@@ -140,6 +178,8 @@ fn create(
         ds,
         artifact_digest,
         target: target.to_owned(),
+        kind,
+        instance,
         key,
     })
 }
@@ -175,14 +215,38 @@ pub(crate) fn parse(
     })
 }
 
-/// The `create` body: exactly the three members the console takes, the kind always `core`.
+/// The `create` body: a core's three members, or a plugin or provider's `install` with its `InstallationCreate`.
 fn body(c: &Create) -> String {
-    serde_json::json!({
+    let mut b = serde_json::json!({
         "artifact_digest": c.artifact_digest,
-        "artifact_kind": CORE,
+        "artifact_kind": c.kind,
         "target": c.target,
-    })
-    .to_string()
+    });
+    if c.kind != CORE {
+        let mut create = serde_json::json!({
+            "release": {"artifact_digest": c.artifact_digest},
+            "expected_generation": "0",
+            "desired_state": "active",
+        });
+        if let Some(i) = &c.instance {
+            create["target_instance"] = i.clone().into();
+        }
+        b["action"] = "install".into();
+        b["create"] = create;
+    }
+    b.to_string()
+}
+
+/// The `create` options as given, for the replay line.
+fn replay_flags(c: &Create) -> String {
+    let mut s = format!("--target {}", c.target);
+    if c.kind != CORE {
+        s.push_str(&format!(" --kind {}", c.kind));
+    }
+    if let Some(i) = &c.instance {
+        s.push_str(&format!(" --instance {i}"));
+    }
+    s
 }
 
 /// Runs `d` against the console of `c` (`host` its `host:port`).
@@ -228,9 +292,11 @@ fn run_create(
     };
     let _ = writeln!(
         err,
-        "idempotency key: {key} (replay: nv-stxctl ... console dev deployments create {} {} --target {} \
+        "idempotency key: {key} (replay: nv-stxctl ... console dev deployments create {} {} {} \
          --idempotency-key {key})",
-        r.ds, r.artifact_digest, r.target
+        r.ds,
+        r.artifact_digest,
+        replay_flags(r)
     );
     let path = format!("{DEV_SESSIONS_PATH}/{}{DEPLOYMENTS_SUFFIX}", r.ds);
     let payload = body(r);

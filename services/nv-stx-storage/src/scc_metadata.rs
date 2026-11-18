@@ -83,6 +83,18 @@ const CP_023: &str = "cp-023";
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     const PROVIDER: &[(u32, &str, &str)] = &[
         (HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE),
+        // S2.7 task 3 slice 1: the bucket owner's binding create
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CREATE,
+        ),
+        // S2.7 task 3 slice 1: the tenant root's installation create
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_CREATE,
+        ),
         // (S4.7 slice 5) the tenant root's role-binding create and revoke (nv-stx5's SEAM-03 ruling, purpose 26)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -812,6 +824,15 @@ pub(crate) struct ProductHandler {
     /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
     /// qualified time.
     time: crate::time_sampler::TimeHandle,
+    /// The release staged on this node (a bed `dev-gate` build's `[dev_gate] release_digest`; S3.6 replaces it), or
+    /// `None`: every binding create is refused `EXT_PROVIDER_MISSING` (no binding this build cannot enforce).
+    staged_release: Option<[u8; 32]>,
+    /// The staged release's admitted descriptor (`[dev_gate] descriptor`, slice 2), or `None`: the release is
+    /// configless, its installations pin the all-zero schema digest and its bindings carry no settings.
+    staged_descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    /// (S2.7 3e) The plugin releases installed on this node ([`crate::releases`]), consulted when no `[dev_gate]`
+    /// release is staged: a create names a release by digest, and only one whose tree is here is staged.
+    releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
     /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
     /// ([`backup_policy::backup_development`]); never a request field.
     backup_development: bool,
@@ -1247,6 +1268,9 @@ impl ProductHandler {
             rt,
             boot_epoch,
             time,
+            staged_release: None,
+            staged_descriptor: None,
+            releases: None,
             backup_development: false,
             #[cfg(feature = "dev-gate")]
             repository: None,
@@ -1280,6 +1304,49 @@ impl ProductHandler {
     #[must_use]
     pub(crate) fn with_statement_digest(mut self, digest: Option<[u8; 32]>) -> Self {
         self.statement_digest = digest;
+        self
+    }
+
+    /// This handler with `descriptor` as the staged release's admitted descriptor (S2.7 task 3 slice 2).
+    pub(crate) fn with_staged_descriptor(
+        mut self,
+        descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    ) -> Self {
+        self.staged_descriptor = descriptor;
+        self
+    }
+
+    /// The schema digest an installation of the staged release pins: its descriptor's, or all-zero for a configless
+    /// release.
+    fn staged_schema_digest(&self) -> [u8; 32] {
+        self.staged_descriptor
+            .as_deref()
+            .map_or([0; 32], descriptor::StagedDescriptor::schema_digest)
+    }
+
+    /// (S2.7 3e) This handler with `releases` as the node's installed plugin releases.
+    pub(crate) fn with_releases(
+        mut self,
+        releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    ) -> Self {
+        self.releases = releases;
+        self
+    }
+
+    /// (S2.7 3e) The installed release `release` and its admitted descriptor, from the node's release store
+    /// ([`crate::releases`]): `EXT_PROVIDER_MISSING` with no store or no such release here, `EXT_PROVIDER_UNAVAILABLE`
+    /// when its tree, or its descriptor, is refused (never a configless fallback, SEAM-16 INV-EXT-08).
+    fn installed(
+        &self,
+        release: &[u8; 32],
+    ) -> Result<Arc<descriptor::StagedDescriptor>, ErrorCode> {
+        installed_release(self.releases.as_deref(), release)
+    }
+
+    /// This handler with `staged` as the release staged on this node (S2.7 task 3 slice 1; `None` refuses every
+    /// binding create `EXT_PROVIDER_MISSING`).
+    pub(crate) fn with_staged_release(mut self, staged: Option<[u8; 32]>) -> Self {
+        self.staged_release = staged;
         self
     }
 
@@ -1577,6 +1644,8 @@ impl MetadataHandler for ProductHandler {
         };
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
+            plugin_binding::OP_BINDING_CREATE => self.create_binding(&id, request),
+            tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
@@ -1647,7 +1716,7 @@ impl MetadataHandler for ProductHandler {
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
 #[allow(
     clippy::too_many_arguments,
-    reason = "a backup destination switch (S4.18 B4), the bootstrap statement digest (S1.18) and the capability answer (S4.13) are all start-time inputs of the one channel"
+    reason = "the staged release (S2.7), a backup destination switch (S4.18 B4), the bootstrap statement digest (S1.18) and the capability answer (S4.13) are all start-time inputs of the one handler"
 )]
 pub(crate) fn start(
     authority: &crate::meta_serve::SharedAuthority,
@@ -1656,6 +1725,7 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
+    staged: Staged,
     backup_development: bool,
     statement_digest: Option<[u8; 32]>,
     capability: Arc<crate::capability::Held>,
@@ -1680,12 +1750,52 @@ pub(crate) fn start(
                 boot_epoch,
                 time,
             )
+            .with_staged_release(staged.release)
+            .with_staged_descriptor(staged.descriptor)
+            .with_releases(staged.releases)
             .with_backup_development(backup_development)
             .with_statement_digest(statement_digest),
         ),
         capability,
         Arc::new(crate::pools::HostDiscovery::host(cluster)),
     );
+}
+
+/// (S2.7 3e) [`ProductHandler::installed`] over `store`: the installed release `release` and its admitted descriptor
+/// (`EXT_PROVIDER_MISSING` with no store).
+///
+/// # Errors
+/// The store's refusal, or `EXT_PROVIDER_UNAVAILABLE` for a refused descriptor.
+pub(crate) fn installed_release(
+    store: Option<&dyn crate::releases::ReleaseStore>,
+    release: &[u8; 32],
+) -> Result<Arc<descriptor::StagedDescriptor>, ErrorCode> {
+    let Some(store) = store else {
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    };
+    let r = store.plugin(release)?;
+    let d = descriptor::StagedDescriptor::admit(&r.descriptor).map_err(|e| {
+        tracing::warn!(reason = %e, "releases: an installed release's descriptor is refused");
+        nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+    })?;
+    // the manifest pins the schema digest the descriptor declares (SEAM-16 §3.22); any other is refused
+    if d.schema_digest() != r.schema_digest {
+        tracing::warn!(
+            "releases: the descriptor's schema digest is not the manifest's config.schema_sha256"
+        );
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE);
+    }
+    Ok(Arc::new(d))
+}
+
+/// The release staged on this node and its admitted descriptor ([`start`]'s input; S2.7 task 3 slices 1 and 2).
+pub(crate) struct Staged {
+    /// `[dev_gate] release_digest`; `None` refuses every create `EXT_PROVIDER_MISSING`.
+    pub(crate) release: Option<[u8; 32]>,
+    /// `[dev_gate] descriptor`, admitted; `None`: the release is configless.
+    pub(crate) descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    /// (S2.7 3e) The node's installed plugin releases, used when `release` is `None`.
+    pub(crate) releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
 }
 
 /// [`start`]'s body over an already built handler, the capability answer decided at start and the discovery behind
@@ -1730,9 +1840,12 @@ fn spawn(
 }
 
 pub(crate) mod backup_policy;
+pub(crate) mod descriptor;
+mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "dev-gate")]
 pub(crate) mod repository_get;
+mod tenant_installation;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations

@@ -16,7 +16,19 @@ fn storage_slot(s: &str) -> Option<u32> {
     SlotUid::parse(s).map(SlotUid::get)
 }
 
+/// sysexits `EX_SOFTWARE`, the launcher's own code for a failure after its checks: the process default could not be set.
+#[cfg(feature = "provider-cp-019")]
+const EX_SOFTWARE: u8 = 70;
+
 fn main() -> ExitCode {
+    // Rule (SEAM-01 INV-WS-52): this package's rustls carries the `ring` provider, so every artifact of it installs
+    // aws-lc-rs as the process default first, as `nv-stx-storage` does (S2.7 3e: the shipped resolver starts every
+    // bound worker through this bin, so it ships in the storage dist). It only sets an in-process default: nothing is
+    // opened or connected before the identity check (R-03 (c)).
+    #[cfg(feature = "provider-cp-019")]
+    if nv_stx_cp_019_tikv_metadata::client::install_crypto_provider().is_err() {
+        return ExitCode::from(EX_SOFTWARE);
+    }
     launcher::run(storage_slot)
 }
 
