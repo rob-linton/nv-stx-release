@@ -83,6 +83,8 @@ const BODIES: &[(&str, u16)] = bodies![
     role_binding::NamespaceRoleBinding,
     role_binding::RoleBinding,
     principal_mirror::PrincipalMirror,
+    service_assignment::ServiceAssignment,
+    telemetry_assignment::TelemetryAssignment,
     publication::ObjectHead,
     publication::ObjectVersion,
     publication::ObjectVersionOrder,
