@@ -917,6 +917,9 @@ impl CommittedFeed {
         // S3.9 slice 3: a source read that was not answered now (retryable) makes the delivery a retry, whatever the
         // worker answered without those bytes, so a summary is never lost to an outage
         let mut read_retry = false;
+        // S3.9 slice 3 (#2987 review M2, XO MAJOR): a source read refused for good, after which the worker answered
+        // with no output, ends the job refused (dead-lettered), never `succeeded` with its output missing
+        let mut read_refused = false;
         loop {
             tokio::select! {
                 r = &mut done => {
@@ -924,6 +927,10 @@ impl CommittedFeed {
                     if read_retry && r.0 == Delivery::Delivered {
                         tracing::warn!("object.committed feed: a job's source read was not answered now; delivered again");
                         return (Delivery::Retry, "EXT_DEPENDENCY_UNAVAILABLE", None);
+                    }
+                    if read_refused && r.0 == Delivery::Delivered && r.2.is_none() {
+                        tracing::warn!("object.committed feed: a job's source read was refused and it answered no output; dead-lettered");
+                        return (Delivery::Refused, "EXT_HANDLE_INVALID", None);
                     }
                     return r;
                 }
@@ -954,6 +961,7 @@ impl CommittedFeed {
                             Some(source) => match source.read(job.ctx, ev, offset, len).await {
                                 Ok(b) => Ok(StepAnswer::Bytes(b)),
                                 Err(SourceReadError::Refused) => {
+                                    read_refused = true;
                                     tracing::warn!("object.committed feed: a job worker's source read was refused");
                                     Err(ExtError::HandleInvalid)
                                 }

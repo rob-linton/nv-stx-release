@@ -3084,6 +3084,127 @@ mod s32_output_port {
         }
     }
 
+    /// (S3.9 slice 3) A source that answers a job's first chunk and fails the second with `fail`: a store failure part-way
+    /// through the read.
+    struct MidStream {
+        fail: SourceReadError,
+        calls: Mutex<u32>,
+    }
+
+    impl SourceRead for MidStream {
+        fn read<'a>(
+            &'a self,
+            _: Option<&'a RequestContext>,
+            _: &'a CommittedEvent,
+            _: u64,
+            len: u32,
+        ) -> core::pin::Pin<
+            Box<dyn core::future::Future<Output = Result<Vec<u8>, SourceReadError>> + Send + 'a>,
+        > {
+            let n = {
+                let mut c = self.calls.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            let fail = self.fail;
+            Box::pin(async move {
+                if n == 1 {
+                    Ok(vec![0xAB; len as usize])
+                } else {
+                    Err(fail)
+                }
+            })
+        }
+    }
+
+    /// A job worker that reads its source in two chunks, as CP-008 does, and answers an author error (no output) when a
+    /// read fails.
+    struct TwoChunks;
+
+    impl Observe for TwoChunks {
+        fn observe(
+            &self,
+            _: HookId,
+            _: ObservedObject<'_>,
+            _: Duration,
+            lease: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            let l = lease.ok_or(ExtError::HookError)?;
+            l.read_source(0, 4).map_err(|_| ExtError::HookError)?;
+            l.read_source(4, 4).map_err(|_| ExtError::HookError)?;
+            Ok(())
+        }
+        fn observe_bound(
+            &self,
+            _: &WorkerKey,
+            _: &BindingConfigOffer,
+            hook: HookId,
+            object: ObservedObject<'_>,
+            deadline: Duration,
+            lease: Option<&dyn JobLease>,
+        ) -> Result<(), ExtError> {
+            self.observe(hook, object, deadline, lease)
+        }
+    }
+
+    /// (S3.9 slice 3; #2987 pilot review M2, XO MAJOR) Through the real feed and its job coordinator: a store failure
+    /// part-way through a job's source read never ends the job `succeeded` with its summary missing. A transient failure
+    /// leaves it `retryable` (delivered again); a permanent one dead-letters it. Either way the source was read part-way
+    /// (two reads) and nothing was proposed to the sink.
+    #[test]
+    fn s39_a_store_failure_mid_read_never_ends_the_job_succeeded_without_its_summary() {
+        for (fail, want) in [
+            (SourceReadError::Retry, JobState::Retryable),
+            (SourceReadError::Refused, JobState::DeadLetter),
+        ] {
+            let (mem, c) = (Arc::new(Mem::default()), ctx());
+            put_grant(&mem, &c, &live(1));
+            emitted(
+                &mem,
+                P,
+                1,
+                EventClass::ObjectCommitted,
+                committed(b"k1", 0x21, 5).encode().unwrap(),
+            );
+            let sink = Arc::new(Sink::default());
+            let src = Arc::new(MidStream {
+                fail,
+                calls: Mutex::new(0),
+            });
+            let as_sink: Arc<dyn PublicationSink> = sink.clone();
+            let worker: Arc<dyn Observe> = Arc::new(TwoChunks);
+            let f = CommittedFeed::new(
+                Box::new(
+                    WorkerDeliver::new(worker, DEV)
+                        .unwrap()
+                        .with_output(Some(terms(128 * 1024))),
+                ),
+                Arc::default(),
+                crate::stamp::tests::ANY,
+            )
+            .with_jobs(Jobs::with_holder(HOLDER, job_now))
+            .with_sink(as_sink)
+            .with_source(src.clone());
+            f.committed(&c, bucket(), P);
+            let _ = block_on(f.run_once(&*mem));
+            assert_eq!(
+                *src.calls.lock().unwrap(),
+                2,
+                "{fail:?}: read part-way, then the store failed"
+            );
+            assert!(
+                sink.seen.lock().unwrap().is_empty(),
+                "{fail:?}: no summary written"
+            );
+            let jid = f.jobs.as_ref().unwrap().enqueued.lock().unwrap()[0];
+            let j = mem
+                .get::<Job>(&scope(&c), &JobKey { job: jid })
+                .expect("the job row");
+            assert_ne!(j.job_state(), Some(JobState::Succeeded), "{fail:?}");
+            assert_eq!(j.job_state(), Some(want), "{fail:?}");
+        }
+    }
+
     /// WP-D2-09 slice 1 (S3.9): the reference plugin CP-008, built from the checked-in `plugins/cp-008-derived-output`
     /// (`--offline --locked`) and run as storage's own supervised `[dev_worker]` (the local launch), stages its JSON
     /// summary of a committed object as the job's one derived output, under the grant the host names
