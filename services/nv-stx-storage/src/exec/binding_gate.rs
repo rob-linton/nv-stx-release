@@ -289,7 +289,7 @@ pub(crate) fn requested_runs(
 ) -> bool {
     match page {
         Some((bindings, false)) => matches!(
-            bound_from(JOB_REQUESTED, bindings, package),
+            bound_from(JOB_REQUESTED, bindings, Serves::One(package)),
             (Plan::Run, Some(_))
         ),
         _ => false,
