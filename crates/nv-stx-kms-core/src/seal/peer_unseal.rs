@@ -251,7 +251,7 @@ pub fn answer_request(
     req: &UnsealRequest,
     held: Option<&HeldArr>,
 ) -> Result<TransferBody, UnsealRefused> {
-    // SEAM-22 INV-KMS-09, INV-KMS-10: ARR goes only to the member admission checked on this session, a committed
+    // SEAM-22 INV-KMS-10: ARR goes only to the member admission checked on this session (INV-KMS-09), a committed
     // member that asked on it; never to a peer ID the caller names
     let peer = session
         .unseal_requester()
