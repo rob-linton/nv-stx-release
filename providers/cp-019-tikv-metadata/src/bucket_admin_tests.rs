@@ -217,18 +217,39 @@ pub(crate) struct MemTxn<'a> {
     /// The real gate of this transaction's scope, on a [`Mem::gated`] store, and (S4.2-B) always for a tenant target's
     /// LimitsAdmin scope.
     gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
+    /// (S5.8 slice 2) As `TikvTxn`'s: the joined audit scope and its own real gate, answering for the T2 audit families.
+    audit: Option<(MetadataScope, nv_stx_metadata::scope_gate::ScopeGate)>,
 }
 
 impl MemTxn<'_> {
+    /// (S5.8 slice 2) `TikvTxn::audit_lane`: a T2 audit family once a scope was joined.
+    fn audit_lane<R: Record>(&self) -> bool {
+        self.audit.is_some()
+            && nv_stx_metadata::admin_audit::is_admin_audit_family(R::DOMAIN, R::FAMILY)
+    }
+    fn scope_of<R: Record>(&self) -> &MetadataScope {
+        match &self.audit {
+            Some((s, _)) if self.audit_lane::<R>() => s,
+            _ => &self.scope,
+        }
+    }
+    fn gate_of<R: Record>(&mut self) -> Option<&mut nv_stx_metadata::scope_gate::ScopeGate> {
+        let lane = self.audit_lane::<R>();
+        match &mut self.audit {
+            Some((_, g)) if lane => Some(g),
+            _ => self.gate.as_mut(),
+        }
+    }
+
     fn read<R: Record>(
         &mut self,
         k: &R::Key,
         locked: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
         self.mem.reads.fetch_add(1, Ordering::SeqCst);
-        let key = k.encode(&self.scope)?;
+        let key = k.encode(self.scope_of::<R>())?;
         // TikvTxn's order: the purpose's gate before the store is asked
-        if let Some(g) = &self.gate {
+        if let Some(g) = self.gate_of::<R>() {
             g.get::<R>(&key)?;
         }
         self.mem
@@ -244,7 +265,7 @@ impl MemTxn<'_> {
         let got = bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
             .transpose()?;
-        if let Some(g) = &mut self.gate {
+        if let Some(g) = self.gate_of::<R>() {
             g.read::<R>(&key, got.as_ref());
         }
         Ok(got)
@@ -264,16 +285,16 @@ impl MemTxn<'_> {
             nv_stx_metadata::scope_gate::FamilyOp::Delete
         };
         if !nv_stx_metadata::scope_gate::family_admitted(
-            self.scope.purpose(),
+            self.scope_of::<R>().purpose(),
             R::DOMAIN,
             R::FAMILY,
             op,
         ) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        let key = k.encode(&self.scope)?;
+        let key = k.encode(self.scope_of::<R>())?;
         // (S4.21 task 5) TikvTxn's `queue`: every put and delete passes the real gate on a gated store
-        if let Some(g) = &mut self.gate {
+        if let Some(g) = self.gate_of::<R>() {
             match v {
                 Some(v) => g.put(
                     &key,
@@ -375,15 +396,17 @@ impl GuardedTxn for MemTxn<'_> {
         )>,
         MdError,
     > {
-        let r = nv_stx_metadata::admin_audit::admin_audit_batch_range(&self.scope, partition)?;
-        if let Some(g) = &self.gate {
-            g.scan_range::<nv_stx_metadata::records::admin_audit::AdminAuditBatch>(&r)?;
+        use nv_stx_metadata::records::admin_audit::AdminAuditBatch;
+        let scope = self.scope_of::<AdminAuditBatch>().clone();
+        let r = nv_stx_metadata::admin_audit::admin_audit_batch_range(&scope, partition)?;
+        if let Some(g) = self.gate_of::<AdminAuditBatch>() {
+            g.scan_range::<AdminAuditBatch>(&r)?;
         }
         let rows = self.mem.visible();
         let Some((k, v)) = rows.range(r.start..r.end).next_back() else {
             return Ok(None);
         };
-        let key = nv_stx_metadata::admin_audit::AdminAuditBatchKey::decode_under(&self.scope, k)?;
+        let key = nv_stx_metadata::admin_audit::AdminAuditBatchKey::decode_under(&scope, k)?;
         let body = crate::authority::decode_record::<
             nv_stx_metadata::records::admin_audit::AdminAuditBatch,
         >(k, v)?
@@ -407,6 +430,16 @@ impl GuardedTxn for MemTxn<'_> {
     }
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
         self.queue::<R>(k, None, Expect::Any)
+    }
+    // (S5.8 slice 2) `TikvTxn::join_admin_audit`: the one rule, once, with the audit scope's own real gate
+    fn join_admin_audit(&mut self, audit: &MetadataScope) -> Result<(), MdError> {
+        if self.audit.is_some() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        MetadataScope::check_admin_audit_join(&self.scope, audit)?;
+        let gate = nv_stx_metadata::scope_gate::ScopeGate::new(audit)?;
+        self.audit = Some((audit.clone(), gate));
+        Ok(())
     }
     async fn guard(&mut self, _g: nv_stx_metadata::authority::Guard) -> Result<(), MdError> {
         self.mem.guards.fetch_add(1, Ordering::SeqCst);
@@ -546,7 +579,11 @@ impl MetadataAuthority for Mem {
         self.begins.fetch_add(1, Ordering::SeqCst);
         // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
         // `TikvTxn` does, even on an ungated store; other scopes are gated only on a `Mem::gated` store
-        let gate = if self.gated || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope) {
+        // (S5.8 slice 2) and so does an IngressGroupsWrite transaction
+        let gate = if self.gated
+            || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
+            || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::IngressGroupsWrite
+        {
             Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
         } else {
             None
@@ -556,6 +593,7 @@ impl MetadataAuthority for Mem {
             scope: scope.clone(),
             writes: Vec::new(),
             gate,
+            audit: None,
         })
     }
 
