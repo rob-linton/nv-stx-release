@@ -9,7 +9,9 @@
 //! 2. **The call**, under the derived `Idempotency-Key` `installation` (the channel's `operation_key`):
 //!    - `install` and `update`: `POST S/plugin-installations` with the card's v1 `InstallationCreate`, exactly
 //!      `{release: {artifact_digest}, target_instance, expected_generation, desired_state: "active"}` (SEAM-17 owner
-//!      ruling of 10 November 2026; the card refuses every other member). `expected_generation` is the job's frozen
+//!      ruling of 10 November 2026; the card refuses every other member), without `target_instance` for a plugin
+//!      release (the card's plugin form, S2.7 3e B1; the job froze which form at create). `expected_generation` is the
+//!      job's frozen
 //!      `n` (`0` for an install, `≥ 1` for an update); the card's activation writes `n + 1`. The card refuses a stale
 //!      `n` `DEP_GENERATION_CONFLICT` (retry class `refresh`, nothing changed): the card is `failed` with that code
 //!      and the call is never re-sent with another `n` (the job's `n` is frozen).
@@ -100,7 +102,8 @@ fn mutation(s: &Snapshot, node: &str) -> Option<HttpOp> {
             package_id: None,
             release_id: None,
         },
-        target_instance: Some(job.target_instance.clone()?),
+        // the job's frozen form (jobs::plugin_spec): a provider's hosted instance, or none for a plugin release
+        target_instance: job.target_instance.clone(),
         expected_generation: DesiredGeneration::new(job.expected_generation?),
         desired_state: DESIRED_ACTIVE.to_owned(),
         initial_config: None,

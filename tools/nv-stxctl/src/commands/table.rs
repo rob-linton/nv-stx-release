@@ -578,6 +578,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::req("--share-fd", "secret_fd")],
         "Submits one officer unseal share to the card's sealed KMS; its raw bytes only from an inherited descriptor.",
     ),
+    // WP-D3-14 task 5 (the SEAM-17 owner's ruling of 16 November 2026): the unseal progress, counts and seal state only
+    node(
+        "keys.unseal-share.status",
+        &["keys", "unseal-share", "status"],
+        &[R("system.kms.status.get")],
+        &[],
+        "The card's KMS unseal progress: its seal state, threshold and held share count.",
+    ),
     node(
         "me.show",
         &["me", "show"],
@@ -911,6 +919,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.",
     ),
+    // S4.22 task 2 slices 2-3: one namespace's metrics, cluster authority only, as the racks snapshot
+    cluster(
+        "metrics",
+        &["metrics"],
+        &[R("namespaces.observability.metrics.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's metrics (Prometheus text), or `not recorded (recorder cap)`.",
+    ),
     node(
         "logout",
         &["logout"],
@@ -1029,6 +1045,17 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--mount", "path"),
         ],
         "A request's causal explanation, read from the local span spools (no route).",
+    ),
+    offline(
+        "development.traces",
+        &["development", "traces"],
+        &[
+            Arg::req("--mount", "path"),
+            Arg::opt("--request", "request_id"),
+            Arg::opt("--limit", "count"),
+            Arg::opt("--after", "count"),
+        ],
+        "One bounded page (at most 10,000) of the local span spools' lines, optionally of one request (no route).",
     ),
     local(
         AdminLocal,
@@ -1535,6 +1562,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Uploads a .nvx package into the console's package cache.",
     ),
     console(
+        "console.packages.import-dir",
+        &["console", "packages", "import-dir"],
+        &[
+            C("POST /v1/system/plugin-packages/uploads"),
+            C("PUT /v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}"),
+            C("POST /v1/system/plugin-packages/uploads/{upload_id}/complete"),
+            C("GET /v1/system/plugin-packages/uploads/{upload_id}"),
+        ],
+        &[Arg::pos("path")],
+        "Stages a profile bundle directory into the console's package cache: its pinned .nvx files, then the profile; \
+         installs nothing.",
+    ),
+    console(
         "console.packages.cache",
         &["console", "packages", "cache"],
         &[C("GET /v1/system/package-cache")],
@@ -1808,6 +1848,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A session card's development state snapshot, relayed from the card.",
     ),
     console(
+        "console.dev.sessions.processes",
+        &["console", "dev", "sessions", "processes"],
+        &[D("dev.sessions.cards.processes.get")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's hosted provider processes (providers only in this build), relayed from the card.",
+    ),
+    console(
         "console.dev.sessions.start",
         &["console", "dev", "sessions", "start"],
         &[D("dev.sessions.start")],
@@ -1976,19 +2023,43 @@ pub(crate) const COMMANDS: &[Command] = &[
         "console.dev.deployments.create",
         &["console", "dev", "deployments", "create"],
         &[D("dev.sessions.deployments.create")],
-        &[DS, Arg::pos("digest"), Arg::req("--target", "node_id"), KEY],
-        "Deploys a core artifact to one of the session's cards (a core_upgrade deployment job).",
+        &[
+            DS,
+            Arg::pos("digest"),
+            Arg::req("--target", "node_id"),
+            Arg::opt("--kind", "deployment_kind"),
+            Arg::opt("--instance", "instance").cond(),
+            KEY,
+        ],
+        "Deploys a core (a core_upgrade deployment job), or installs a plugin or a provider (--instance, provider \
+         only), on one of the session's cards.",
     )
-    .ex(&[&[
-        "console",
-        "dev",
-        "deployments",
-        "create",
-        "ds_00000000000000000000000001",
-        "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-        "--target",
-        "nd_00000000000000000000000001",
-    ]]),
+    .ex(&[
+        &[
+            "console",
+            "dev",
+            "deployments",
+            "create",
+            "ds_00000000000000000000000001",
+            "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "--target",
+            "nd_00000000000000000000000001",
+        ],
+        &[
+            "console",
+            "dev",
+            "deployments",
+            "create",
+            "ds_00000000000000000000000001",
+            "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "--target",
+            "nd_00000000000000000000000001",
+            "--kind",
+            "provider",
+            "--instance",
+            "cp-023",
+        ],
+    ]),
     console(
         "console.dev.deployments.list",
         &["console", "dev", "deployments", "list"],
@@ -2174,6 +2245,11 @@ pub(crate) const VALUES: &[Value] = &[
         "deploy_action",
         "stage, core_upgrade, service_upgrade, install, update or set_state",
         "stage",
+    ),
+    v(
+        "deployment_kind",
+        "core (the default), plugin or provider",
+        "plugin",
     ),
     v("desired_state", "enabled or disabled", "enabled"),
     v(
@@ -2547,6 +2623,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.accounts.create", "AccountView"),
     ("system.accounts.disable", "AccountView"),
     ("system.kms.unseal_shares.create", "UnsealProgressView"),
+    ("system.kms.status.get", "KmsStatusView"),
     ("system.console_bindings.create", "RegisterConsoleAccepted"),
     ("system.console_bindings.get", "ConsoleBindingView"),
     (
