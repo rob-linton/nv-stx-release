@@ -1111,6 +1111,7 @@ const NVI11BMC_SHAPE: ProviderSpec = ProviderSpec {
     unit_socket: "providers/nvi-11-bmc/nvpv.sock",
     exclusive: true,
     thread: "nvstx-nvi11-supervisor",
+    dump: nv_stx_config::dev_dump::DumpPolicy::Refused,
 };
 
 /// S4.28 R2, DENY: `integration_status` is refused to every provider but the two hosted adapters (CP-023, CP-020,
@@ -1281,9 +1282,9 @@ const CP005_SHAPE: ProviderSpec = ProviderSpec {
 };
 
 /// S2.11 slice 2 (the XO's ruling of 18 November 2026): the dump marker is positive and closed. Exactly CP-023 and the
-/// DTS adapter are `NoKeyMaterial`, spelled out here independently of the specs; CP-020, CP-006, CP-005 and the
-/// login broker's provider are `Refused`; and the helper's own list (`NO_KEY_MATERIAL_PROVIDERS`, which it checks
-/// without these specs) names the same instances.
+/// DTS adapter are `NoKeyMaterial`, spelled out here independently of the specs; CP-020, CP-006, CP-005, the BMC
+/// adapter and the login broker's provider are `Refused`; and the helper's own list (`NO_KEY_MATERIAL_PROVIDERS`,
+/// which it checks without these specs) names the same instances.
 #[test]
 fn s211_only_cp023_and_the_dts_adapter_may_be_dumped() {
     let marked = |p: DumpPolicy| -> Vec<&str> {
@@ -1300,7 +1301,13 @@ fn s211_only_cp023_and_the_dts_adapter_may_be_dumped() {
     assert_eq!(marked(DumpPolicy::NoKeyMaterial), ["cp-023", "nvi-06-dts"]);
     assert_eq!(
         marked(DumpPolicy::Refused),
-        ["authn-reference", "cp-005", "cp-006", "cp-020"]
+        [
+            "authn-reference",
+            "cp-005",
+            "cp-006",
+            "cp-020",
+            "nvi-11-bmc"
+        ]
     );
     let mut helper = nv_stx_config::dev_dump::NO_KEY_MATERIAL_PROVIDERS.to_vec();
     helper.sort_unstable();
