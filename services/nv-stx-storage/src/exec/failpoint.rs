@@ -169,13 +169,12 @@ impl Failpoints {
         let mut arms = Vec::new();
         #[cfg(feature = "dev-failpoints")]
         let mut after_ack = Vec::new();
-        // the `audit.t1.*` seal failpoints are the audit sealer's (`audit_sealer::SealFailpoint`), and in a
-        // `dev-worker` + `dev-failpoints` build the `ext.*` ones are the worker supervisor's ([`ExtArms`])
-        for item in spec
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with("audit.t1.") && !ext_owned(s))
-        {
+        // the `audit.t1.*` seal failpoints are the audit sealer's (`audit_sealer::SealFailpoint`), in a
+        // `dev-worker` + `dev-failpoints` build the `ext.*` ones are the worker supervisor's ([`ExtArms`]), and in a
+        // `dev-failpoints` build `ext.outbox.duplicate` is the committed feed's ([`outbox_duplicates`])
+        for item in spec.split(',').map(str::trim).filter(|s| {
+            !s.is_empty() && !s.starts_with("audit.t1.") && !ext_owned(s) && !feed_owned(s)
+        }) {
             #[cfg(feature = "dev-failpoints")]
             if let Some((W7::AfterAck, prefix)) = item
                 .split_once('=')
@@ -276,7 +275,46 @@ impl Failpoints {
 /// Whether the spec item `item` is the worker supervisor's (an `ext.*` name, in a build that has [`ExtArms`]); every
 /// other build treats it as any unknown name (logged, never armed).
 fn ext_owned(item: &str) -> bool {
-    cfg!(all(feature = "dev-worker", feature = "dev-failpoints")) && item.starts_with("ext.")
+    cfg!(all(feature = "dev-worker", feature = "dev-failpoints"))
+        && item.starts_with("ext.")
+        && !feed_owned(item)
+}
+
+/// The committed feed's own `ext.*` point (S3.7, WP-D2-07 task 3; SEAM-20 §3.28): it acts on the feed, not on a worker.
+pub(crate) const OUTBOX_DUPLICATE: &str = "ext.outbox.duplicate";
+
+/// Whether the spec item `item` is the committed feed's (`ext.outbox.duplicate=<prefix>`), in a build that compiles
+/// it; every other build treats it as any unknown name.
+fn feed_owned(item: &str) -> bool {
+    cfg!(feature = "dev-failpoints")
+        && item.split_once('=').map_or(item, |(n, _)| n) == OUTBOX_DUPLICATE
+}
+
+/// (S3.7, WP-D2-07 task 3) The object-key prefixes `ext.outbox.duplicate` is armed for in `spec`
+/// (`ext.outbox.duplicate=<prefix>`, any number of items), each logged as armed; an empty prefix is logged as an error
+/// and arms nothing ([`super::committed_feed::CommittedFeed::with_duplicates`]).
+#[cfg(feature = "dev-failpoints")]
+pub(crate) fn outbox_duplicates(spec: &str) -> Vec<Vec<u8>> {
+    let mut prefixes = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|s| feed_owned(s)) {
+        match item.split_once('=') {
+            Some((_, prefix)) if !prefix.is_empty() => {
+                tracing::warn!(failpoint = OUTBOX_DUPLICATE, prefix, "bed failpoint armed");
+                prefixes.push(prefix.as_bytes().to_vec());
+            }
+            _ => tracing::error!(
+                item,
+                "bed failpoint refused: not ext.outbox.duplicate=<non-empty key prefix>; nothing armed"
+            ),
+        }
+    }
+    prefixes
+}
+
+/// [`outbox_duplicates`] of [`ENV`], read once at start; unset arms nothing. A bed build only.
+#[cfg(all(feature = "dev-failpoints", feature = "bed-config-source"))]
+pub(crate) fn outbox_duplicates_from_env() -> Vec<Vec<u8>> {
+    std::env::var(ENV).map_or_else(|_| Vec::new(), |spec| outbox_duplicates(&spec))
 }
 
 /// S3.7 (WP-D2-07 task 3; SEAM-20 §3.28 names): the worker supervisor's failpoints from the same [`ENV`] spec, by
