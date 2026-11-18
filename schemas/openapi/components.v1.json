@@ -2730,6 +2730,70 @@
           "etag": { "type": "string" }
         }
       },
+      "IngressGroupNet": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PUT /v1/system/ingress-groups/{ingress_group_id} (S5.8 slice 2): one ingress group's network desired state (SEAM-12 IngressGroupNet v1), the JSON GET emits without the server-owned revision and etag. Decoded strictly: an unknown or duplicate key, a missing required field, a wrong type or a value its type refuses is MGT_FIELD_INVALID naming the field's path. group_id may be absent, and is the path's group when present; weights (equal), slow_start_s (60), proxy_protocol (off) and drain_bound_s (120) default as SEAM-12 §3.9 says, and a member's s3_proxied may be absent or null. Every frontend must render (NET_FRONTEND_RENDER_INVALID otherwise)",
+        "required": ["schema_version", "endpoints", "members", "frontends"],
+        "properties": {
+          "schema_version": { "type": "integer", "minimum": 1, "maximum": 1 },
+          "group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["endpoint_id", "aliases"],
+              "properties": {
+                "endpoint_id": { "type": "string" },
+                "aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "virtual_hosted"],
+                    "properties": { "name": { "type": "string" }, "virtual_hosted": { "type": "boolean" } }
+                  }
+                }
+              }
+            }
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "node_id", "s3", "readiness_port", "weight", "desired"],
+              "properties": {
+                "name": { "type": "string" },
+                "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+                "s3": { "type": "string" },
+                "s3_proxied": { "type": ["string", "null"] },
+                "readiness_port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "weight": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "desired": { "type": "string", "enum": ["serve", "drain", "remove"] }
+              }
+            }
+          },
+          "weights": { "type": "string", "enum": ["equal", "capacity"] },
+          "slow_start_s": { "type": "integer", "minimum": 0, "maximum": 65535 },
+          "proxy_protocol": { "type": "string", "enum": ["off", "v2"] },
+          "frontends": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["frontend_id", "mode", "vips"],
+              "properties": {
+                "frontend_id": { "type": "string" },
+                "mode": { "type": "string", "enum": ["managed", "customer_managed"] },
+                "vips": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          },
+          "drain_bound_s": { "type": "integer", "minimum": 0 }
+        }
+      },
       "FrontendConfigView": {
         "type": "object",
         "additionalProperties": false,

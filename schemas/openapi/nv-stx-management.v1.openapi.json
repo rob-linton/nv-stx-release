@@ -526,6 +526,70 @@
         "required": ["indexes"],
         "type": "object"
       },
+      "IngressGroupNet": {
+        "additionalProperties": false,
+        "description": "PUT /v1/system/ingress-groups/{ingress_group_id} (S5.8 slice 2): one ingress group's network desired state (SEAM-12 IngressGroupNet v1), the JSON GET emits without the server-owned revision and etag. Decoded strictly: an unknown or duplicate key, a missing required field, a wrong type or a value its type refuses is MGT_FIELD_INVALID naming the field's path. group_id may be absent, and is the path's group when present; weights (equal), slow_start_s (60), proxy_protocol (off) and drain_bound_s (120) default as SEAM-12 §3.9 says, and a member's s3_proxied may be absent or null. Every frontend must render (NET_FRONTEND_RENDER_INVALID otherwise)",
+        "properties": {
+          "drain_bound_s": { "minimum": 0, "type": "integer" },
+          "endpoints": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "aliases": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": { "name": { "type": "string" }, "virtual_hosted": { "type": "boolean" } },
+                    "required": ["name", "virtual_hosted"],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "endpoint_id": { "type": "string" }
+              },
+              "required": ["endpoint_id", "aliases"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "frontends": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "frontend_id": { "type": "string" },
+                "mode": { "enum": ["managed", "customer_managed"], "type": "string" },
+                "vips": { "items": { "type": "string" }, "type": "array" }
+              },
+              "required": ["frontend_id", "mode", "vips"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "group_id": { "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "members": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "desired": { "enum": ["serve", "drain", "remove"], "type": "string" },
+                "name": { "type": "string" },
+                "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "readiness_port": { "maximum": 65535, "minimum": 0, "type": "integer" },
+                "s3": { "type": "string" },
+                "s3_proxied": { "type": ["string", "null"] },
+                "weight": { "maximum": 65535, "minimum": 0, "type": "integer" }
+              },
+              "required": ["name", "node_id", "s3", "readiness_port", "weight", "desired"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "proxy_protocol": { "enum": ["off", "v2"], "type": "string" },
+          "schema_version": { "maximum": 1, "minimum": 1, "type": "integer" },
+          "slow_start_s": { "maximum": 65535, "minimum": 0, "type": "integer" },
+          "weights": { "enum": ["equal", "capacity"], "type": "string" }
+        },
+        "required": ["schema_version", "endpoints", "members", "frontends"],
+        "type": "object"
+      },
       "IngressGroupView": {
         "additionalProperties": false,
         "description": "One ingress group's network desired state (S5.8 slice 1; SEAM-12 IngressGroupNet v1, the IngressGroup 0x0B record): IDs and addresses in their text forms, codes as lowercase names. revision is the group's SEAM-11 IngressRevision (the semantic desired-state revision agents converge on) as a decimal string; etag is the quoted stored record revision, \"r<record_revision>\", which moves independently of revision",
@@ -5536,7 +5600,68 @@
           "required": true,
           "schema": { "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
-      ]
+      ],
+      "put": {
+        "operationId": "system.ingress_groups.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/IngressGroupNet" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/IngressGroupView" } }
+            },
+            "description": "The group as stored",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<record_revision>\"`, the stored record's new revision (not the IngressRevision)",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Create or replace one ingress group's network desired state (S5.8 slice 2, WP-D4-08; SEAM-12 IngressGroupNet v1 into the IngressGroup 0x0B record; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.ingress_group.put). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.ingress_groups.write on the system target first; storage evaluates it again and seals the allow on the granting binding (built-in system.infrastructure-admin only, SEAM-14): a tenant principal, an unbound or otherwise-bound system principal and the system root without a binding are 403. If-Match is required (missing 428 ERR_PRECONDITION_REQUIRED): \"0\" creates the group only if it is absent, \"r<n>\" or \"<n>\" replaces it only at record revision n; anything else is 412 with nothing written. Idempotency-Key is required (400 without it). The body is the group's JSON as GET emits it without revision and etag (group_id optional, and the path's group when present), at most 16384 bytes; an unknown, missing or ill-typed field is 422 MGT_FIELD_INVALID naming its path, a group any frontend cannot render is 422 NET_FRONTEND_RENDER_INVALID, both with nothing stored. The write, its guards (the principal's state and the granting binding, as evaluated) and its T2 audit event mgt.system.ingress_group_updated (action 136) commit in one CP-019 transaction (INV-MGT-12). The answer is the group as stored: revision its new SEAM-11 IngressRevision (server-owned), the ETag \"r<record_revision>\"",
+        "x-nv-stx-action": "mgmt:system.ingress_groups.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B19",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/system/ingress-groups/{ingress_group_id}/frontend-config": {
       "get": {

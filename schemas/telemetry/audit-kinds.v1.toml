@@ -775,6 +775,22 @@ details_schema = "none"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §6 L208 (the super administrator sets tenant ceilings); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
+# S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17/18 ruling): an infrastructure administrator created or replaced one ingress
+# group (`PUT /v1/system/ingress-groups/{ingress_group_id}`, MGT audit_code 136). Written by CP-019 into the system's T2
+# administrative stream (partition 0) by `append_admin_audit`, in the group write's own transaction (the #2382 shape);
+# never sampled. Actor the dispatch's principal, target the group (`resource_kind` "ingress_group"). Details: the
+# group's ID, the prior record revision (0 on a create), the new one and `created`; the revisions are also field 16. No
+# address, hostname, alias or SNI of the body. Code 0x0007001C: 0x00070017 is #2821's and 0x00070019-1B are held by open
+# PR branches (lane nv-stx8's re-check, 18 November 2026; the ruling named 0x00070017).
+[[kind]]
+code           = 0x0007001C
+name           = "mgt.system.ingress_group_updated"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtSystemIngressGroupUpdated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-12 §3.9 IngressGroupNet"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

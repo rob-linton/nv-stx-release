@@ -2701,6 +2701,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
     ),
+    ("system.ingress_groups.update", "IngressGroupView"),
     ("system.membership.get", "MembershipView"),
     ("system.membership.members.declare", "MembershipDeclared"),
     ("system.membership.members.drain", "MembershipMemberChanged"),
