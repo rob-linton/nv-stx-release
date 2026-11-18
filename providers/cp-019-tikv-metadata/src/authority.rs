@@ -4928,6 +4928,21 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(out)
     }
 
+    async fn cluster_membership_for_update(
+        &mut self,
+    ) -> Result<Option<ClusterMembership>, MdError> {
+        // S6.25 (F) D3: an infrastructure key names no family of the namespace gate; refused under a grant scope
+        self.gate.unchecked()?;
+        // S6.29-P4b: the 0x22 record locked in this transaction (its key in the write set, never written), so a member
+        // release or rejoin committing the record and this fence serialise on it; the codec's checks, never a raw read
+        let key = cluster_membership_key()?;
+        let got = self.read_raw(key.clone(), true).await?;
+        Ok(got
+            .map(|v| decode_cluster_membership(&key, &v))
+            .transpose()?
+            .map(|(r, _)| r))
+    }
+
     async fn lock_ahead(&mut self, keys: &[&dyn RecordKey]) -> Result<(), MdError> {
         // S6.25 (F) D3: untyped keys name no family the gate can check; refused under a grant scope
         self.gate.unchecked()?;

@@ -31,8 +31,8 @@ use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, CreateDestinationGrantRequest, DeleteBucketRequest, OWNER_ONLY_POLICY,
     PutBucketPolicyRequest, PutBucketVersioningRequest, RevokeDestinationGrantRequest,
-    create_bucket, create_destination_grant, delete_bucket_fenced, put_bucket_policy,
-    put_bucket_versioning, revoke_destination_grant,
+    create_bucket, create_destination_grant, delete_bucket_fenced, delete_bucket_member_fenced,
+    put_bucket_policy, put_bucket_versioning, revoke_destination_grant,
 };
 use nv_stx_cp_019_tikv_metadata::bucket_limits::{
     PutBucketLimitsRequest, ReadBucketLimitsRequest, put_bucket_limits, read_bucket_limits,
@@ -823,6 +823,18 @@ impl<S: ExecSource> ExecHost<S> {
             return Ok(now);
         }
         product_retention_now()
+    }
+
+    /// Whether this host serves a bed source (its window and its fences are the bed's), never a product start.
+    fn bed_source(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        {
+            self.source.window_source().is_some()
+        }
+        #[cfg(not(feature = "bed-config-source"))]
+        {
+            false
+        }
     }
 }
 
@@ -4830,22 +4842,17 @@ impl<S: ExecSource> SessionExec<S> {
             window: None,
         };
         // S6.25 slices 1 and 2b, S6.23 M3: the local fence, the cross-node barrier and the transaction's window check, in
-        // one place, over every node with a NodeWindow row in the namespace, read fresh (never the bed's holders[]); a
-        // product source keeps no window and so drains no other node
-        #[cfg(feature = "bed-config-source")]
-        let bed = super::writer_lock::BedWindows {
+        // one place, over every node with a NodeWindow row in the namespace, read fresh (never the bed's holders[]).
+        // S6.29-P4b: a multi-holder product node (its window kept) drains the others the same way, its transaction also
+        // point-reading ClusterMembership 0x22 (`membership`); a lone product node keeps no window and reads nothing
+        let rows = super::writer_lock::MetaWindows {
             meta: self.host.meta.authority(),
             ns: *admitted.ctx.scope(),
         };
-        #[cfg(feature = "bed-config-source")]
+        let bed = self.host.bed_source();
+        let product = super::bench_ack::product_fences(self.host.bench.as_deref(), bed);
         let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> =
-            if self.host.source.window_source().is_some() {
-                Some(&bed)
-            } else {
-                None
-            };
-        #[cfg(not(feature = "bed-config-source"))]
-        let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> = None;
+            if bed || product { Some(&rows) } else { None };
         // this node is its service identity's node (as `start_window`'s), never its window: review HIGH-1
         let own =
             nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
@@ -4854,6 +4861,7 @@ impl<S: ExecSource> SessionExec<S> {
             &self.host.rt,
             self.host.bench.as_ref(),
             windows,
+            product,
             own,
             admitted.ctx.deadline(),
             req,
@@ -5016,30 +5024,61 @@ impl<S: ExecSource> SessionExec<S> {
             bucket,
             commit_id,
         };
+        let bed = self.host.bed_source();
+        // S6.29-P4b: a multi-holder product node (its window kept) fences the other nodes in the delete's own
+        // transaction: the bucket record locked, ClusterMembership 0x22 point-read locked, every NodeWindow row read
+        // fresh; another live node's listing refuses it retryably (503). A lone product node takes the plain delete
+        // below: no NodeWindow or 0x22 read
+        let product = super::bench_ack::product_fences(self.host.bench.as_deref(), bed);
         // q90 Q3 (review M2): the delete's own transaction locks the other nodes' window rows and refuses while one
         // lists the bucket, so no PUT another node answers after the barrier above lands in a bucket this deletes
-        // (a bed's only: no window, nothing fenced, in a product start)
+        // (a bed's: no window, nothing fenced, in a lone product start)
         #[cfg(feature = "bed-config-source")]
-        let others =
-            self.host.bench.as_deref().and_then(|ack| {
-                super::bench_ack::fence_nodes(ack, self.host.source.holder_nodes())
-            });
+        let others = if bed {
+            self.host
+                .bench
+                .as_deref()
+                .and_then(|ack| super::bench_ack::fence_nodes(ack, self.host.source.holder_nodes()))
+        } else {
+            None
+        };
         #[cfg(not(feature = "bed-config-source"))]
         let others: Option<Vec<nv_stx_types::id::NodeId>> = None;
         // S6.23 J1b: with a bench (a bed start), every NodeWindow row but this node's own is scanned in the same
         // transaction, so a joiner the bed's holders do not name is fenced too; this node is its service identity
-        #[cfg(feature = "bed-config-source")]
-        let own = self.host.bench.as_ref().and_then(|_| {
-            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok()
-        });
-        #[cfg(not(feature = "bed-config-source"))]
-        let own: Option<nv_stx_types::id::NodeId> = None;
-        match self.host.rt.block_on(delete_bucket_fenced(
-            self.host.meta.authority(),
-            &req,
-            others.as_deref().unwrap_or(&[]),
-            own,
-        )) {
+        let node =
+            || nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
+        let own = if bed {
+            self.host.bench.as_ref().and_then(|_| node())
+        } else {
+            None
+        };
+        let deleted = if product {
+            // SEAM-05 INV-IO-01: a node that cannot name itself cannot tell its own row from the others'; it never
+            // deletes over their unseen pendings (fail closed, retryable)
+            let Some(own) = node() else {
+                tracing::error!(
+                    "exec: DeleteBucket on a multi-holder product node with no node identity; refused as unavailable"
+                );
+                return code(
+                    RpcStatus::AuthorityUnavailable,
+                    md::MD_AUTHORITY_UNAVAILABLE,
+                );
+            };
+            self.host.rt.block_on(delete_bucket_member_fenced(
+                self.host.meta.authority(),
+                &req,
+                own,
+            ))
+        } else {
+            self.host.rt.block_on(delete_bucket_fenced(
+                self.host.meta.authority(),
+                &req,
+                others.as_deref().unwrap_or(&[]),
+                own,
+            ))
+        };
+        match deleted {
             Ok(_) => {
                 tracing::info!("exec: DeleteBucket committed");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {

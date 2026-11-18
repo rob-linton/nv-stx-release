@@ -418,6 +418,7 @@ fn s625_2b_another_nodes_listing_refuses_the_lock_change_and_writes_nothing() {
         own: node(1),
         others: &others,
         fresh: None,
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -448,6 +449,7 @@ fn s625_2b_a_listing_row_refuses_even_when_settled_past_the_start_timestamp() {
         own: node(1),
         others: &others,
         fresh: None,
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -477,6 +479,7 @@ fn s625_2b_a_listing_written_during_the_lock_transaction_conflicts_it() {
         own: node(1),
         others: &others,
         fresh: None,
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -506,6 +509,7 @@ fn s625_2b_rows_that_do_not_list_the_bucket_never_refuse_and_none_reads_no_row()
         own: node(1),
         others: &others,
         fresh: None,
+        membership: false,
     });
     let a = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
     assert_eq!(a.record.state, WriterLockState::Active);
@@ -575,6 +579,7 @@ fn s623_m3_a_joiners_listing_outside_the_callers_set_refuses_the_lock_change() {
         own: node(1),
         others: &others,
         fresh: Some(&fresh),
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -606,6 +611,7 @@ fn s623_m3_the_bucket_record_is_locked_before_the_fresh_scan() {
         own: node(1),
         others: &[],
         fresh: Some(&fresh),
+        membership: false,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
@@ -615,6 +621,189 @@ fn s623_m3_the_bucket_record_is_locked_before_the_fresh_scan() {
         "no scan before the lock"
     );
     nothing_written(&md, &ctx);
+}
+
+// ---- S6.29-P4b: the multi-holder product's lock-change fence with liveness ----
+
+/// A [`FreshWindows`] double that also notes how many membership reads the store had answered when it scanned.
+struct OrderFresh {
+    inner: Fresh,
+    membership_reads_at_scan: std::sync::Mutex<Vec<usize>>,
+}
+
+impl core::fmt::Debug for OrderFresh {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OrderFresh").finish_non_exhaustive()
+    }
+}
+
+impl FreshWindows for OrderFresh {
+    fn rows(
+        &self,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Vec<NodeWindow>, NvStxError>> + Send + '_>,
+    > {
+        let n = self.inner.md.0.lock().unwrap().membership_reads.len();
+        self.membership_reads_at_scan.lock().unwrap().push(n);
+        self.inner.rows()
+    }
+}
+
+fn order_fresh(md: &Mem, ctx: &RequestContext) -> OrderFresh {
+    OrderFresh {
+        inner: Fresh {
+            md: md.clone(),
+            scope: MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap(),
+            calls: Default::default(),
+        },
+        membership_reads_at_scan: Default::default(),
+    }
+}
+
+/// A ClusterMembership record naming node 1 Active and node `n` in state `s` (a valid entry for its state).
+fn membership_with(
+    n: u8,
+    s: nv_stx_metadata::records::cluster_membership::MemberState,
+) -> nv_stx_metadata::records::cluster_membership::ClusterMembership {
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    let entry = |n: u8, s: MemberState| {
+        let running = !s.declared();
+        Member {
+            node: node(n).as_bytes().to_vec(),
+            state: s as i32,
+            instance_generation: u64::from(running),
+            protocol: u32::from(running),
+            fenced_at_generation: 0,
+        }
+    };
+    ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: vec![entry(1, MemberState::Active), entry(n, s)],
+    }
+}
+
+/// S6.29-P4b DENY/ALLOW (ruling 1, membership off): with `membership` on and no ClusterMembership record, node 2's row
+/// listing the bucket (in `others` and in the fresh scan) counts as a live node's: the acquire is refused
+/// `MD_AUTHORITY_UNAVAILABLE` (retryable 503) with nothing written. ALLOW: once node 2's row settles, it commits.
+#[test]
+fn p4b_product_lock_change_refuses_while_a_live_nodes_row_lists_the_bucket() {
+    let (md, ctx) = setup(0);
+    let b = bucket_ctx().bucket;
+    seed_window(&md, &ctx, 2, &[b], 100, 90);
+    let fresh = order_fresh(&md, &ctx);
+    let others = [node(2)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+        fresh: Some(&fresh),
+        membership: true,
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    nothing_written(&md, &ctx);
+    seed_window(&md, &ctx, 2, &[], 200, 200);
+    let a = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
+    assert_eq!(a.record.state, WriterLockState::Active);
+}
+
+/// S6.29-P4b ruling 2: node 2's row lists the bucket. With node 2 Fenced, Removed, Drained or Declared-api in the
+/// record, the product fence skips the row (ALLOW: the acquire commits); with it Joining, Active, Draining or
+/// Declared-seeded (a may-hold-ack member, whatever its lease) it refuses `MD_AUTHORITY_UNAVAILABLE`, nothing written.
+/// PRESERVE: the bed fence (`membership` off) counts the row of a Fenced member too, and reads no record.
+#[test]
+fn p4b_only_rows_of_members_that_hold_no_ack_are_skipped_by_the_lock_change() {
+    use nv_stx_metadata::records::cluster_membership::MemberState;
+    let b = bucket_ctx().bucket;
+    for (s, allowed) in [
+        (MemberState::Fenced, true),
+        (MemberState::Removed, true),
+        (MemberState::Drained, true),
+        (MemberState::DeclaredApi, true),
+        (MemberState::Joining, false),
+        (MemberState::Active, false),
+        (MemberState::Draining, false),
+        (MemberState::DeclaredSeeded, false),
+    ] {
+        let (md, ctx) = setup(0);
+        seed_window(&md, &ctx, 2, &[b], 100, 90);
+        md.0.lock().unwrap().membership = Some(membership_with(2, s));
+        let fresh = order_fresh(&md, &ctx);
+        let others = [node(2)];
+        let guard = Some(WindowGuard {
+            own: node(1),
+            others: &others,
+            fresh: Some(&fresh),
+            membership: true,
+        });
+        let out = run_guarded(&md, &ctx, 8, &acquire_op(1), guard);
+        if allowed {
+            assert_eq!(
+                out.unwrap_or_else(|e| panic!("{s:?}: {}", e.code()))
+                    .record
+                    .state,
+                WriterLockState::Active,
+                "{s:?}"
+            );
+        } else {
+            assert_eq!(
+                out.unwrap_err().code(),
+                md::MD_AUTHORITY_UNAVAILABLE,
+                "{s:?}"
+            );
+            nothing_written(&md, &ctx);
+        }
+    }
+    let (md, ctx) = setup(0);
+    seed_window(&md, &ctx, 2, &[b], 100, 90);
+    md.0.lock().unwrap().membership = Some(membership_with(2, MemberState::Fenced));
+    let fresh = order_fresh(&md, &ctx);
+    let others = [node(2)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+        fresh: Some(&fresh),
+        membership: false,
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert!(
+        md.0.lock().unwrap().membership_reads.is_empty(),
+        "the bed reads no record"
+    );
+}
+
+/// S6.29-P4b ruling 2 (the 0x22 read is in the lock transaction): with `membership` on, the record is read once per
+/// attempt, through the lock transaction, while it already holds the bucket record locked, and before the fresh scan.
+#[test]
+fn p4b_the_membership_read_sits_inside_the_lock_transaction_after_the_bucket_lock() {
+    let (md, ctx) = setup(0);
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let bk = BucketRecordKey {
+        bucket: bucket_ctx().bucket,
+    }
+    .encode(&scope)
+    .unwrap();
+    let fresh = order_fresh(&md, &ctx);
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &[],
+        fresh: Some(&fresh),
+        membership: true,
+    });
+    run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
+    let reads = md.0.lock().unwrap().membership_reads.clone();
+    assert_eq!(reads.len(), 1, "one membership read, in the one attempt");
+    assert!(
+        reads.first().unwrap().contains(&bk),
+        "the bucket record is locked before the 0x22 read"
+    );
+    assert_eq!(
+        *fresh.membership_reads_at_scan.lock().unwrap(),
+        vec![1],
+        "the fresh scan after the 0x22 read"
+    );
 }
 
 // ---- slice 3: use-site orphaning, owner reconcile and administrative break (SEAM-06 §3.7, §3.11) ----

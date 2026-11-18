@@ -827,8 +827,8 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
 /// S6.29-P4a: THE product predicate for multi-node one-sync writes. `false`: a product start on a multi-holder catalog
 /// keeps its window (its reads wait on the other nodes' rows) but every PUT of the process takes two-sync, counted, the
 /// client never refused ([`catalog_fallback`] through [`OneSyncFallback::of_holders`]). Multi-node one-sync needs the
-/// cross-node fences on DeleteBucket and writer-lock changes (P4b) and CP-017's cross-node reclaim barrier, C8d (P4c),
-/// in a product build; the PR that lands the last of them flips this one function, and nothing else gates product
+/// cross-node fences on DeleteBucket and writer-lock changes (P4b: wired, [`product_fences`]) and CP-017's cross-node
+/// reclaim barrier, C8d (P4c), in a product build; the PR that lands the last of them flips this one function, and nothing else gates product
 /// multi-node one-sync. A gate of its own: it is not "the C8d hook is installed" (q79 C10 reads that hook separately).
 pub(crate) const fn product_cluster_one_sync_ready() -> bool {
     false
@@ -904,7 +904,7 @@ impl OneSyncFallback {
     /// The multi-node rule ([`cluster_window`]; q90 Q3): with one-sync on and more than one storage node in
     /// `source`'s `holders[]`, a start whose window serves cross-node one-sync (`window`: a bed's, whose exec host
     /// installs its rows and CP-017's barrier) goes on one-sync under the cross-node barrier, and any other (a product
-    /// start until [`product_cluster_one_sync_ready`]; S6.29-P4a: it keeps rows, but not yet the fences) sends every PUT
+    /// start until [`product_cluster_one_sync_ready`]; S6.29-P4a/P4b: it keeps rows and its fences) sends every PUT
     /// of the process to two-sync (S6.19's fallback, never a refused start). S6.23 M1: a bed keeps its window on any
     /// number of nodes (`starts_window`), so a bed never takes this fallback.
     pub(crate) fn of_holders(one_sync: bool, holders: usize, source: &str, window: bool) -> Self {
@@ -2246,6 +2246,16 @@ pub(crate) fn fence_nodes(
 ) -> Option<Vec<nv_stx_types::id::NodeId>> {
     let me = ack.window.get()?.node();
     Some(holders.into_iter().filter(|n| *n != me).collect())
+}
+
+/// S6.29-P4b: whether this start's cross-node fences (DeleteBucket, a writer-lock change) run as a multi-holder product
+/// node's: a product start (`bed` false) that keeps a window (`ack`'s, set only on a multi-holder catalog,
+/// `node_window::starts_product_window`). Those fences read the other nodes' NodeWindow rows and point-read the
+/// ClusterMembership `0x22` record inside the change's own CP-019 transaction (CP-019 `delete_bucket_member_fenced`,
+/// object-io `WindowGuard::membership`). `false` for a bed (its own fences, unchanged) and for a lone product node,
+/// which keeps no window: its DeleteBucket and lock changes take no fence and make no NodeWindow or `0x22` call.
+pub(crate) fn product_fences(ack: Option<&BenchAck>, bed: bool) -> bool {
+    !bed && ack.is_some_and(|a| a.window.get().is_some())
 }
 
 /// The exec server's read barrier for one Dispatch: a GET, DELETE or Complete of a key waits for that key's background

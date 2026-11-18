@@ -295,6 +295,13 @@ pub(crate) struct Mem {
     /// S6.23 M6b-2: the last committed transaction's write set as CP-019 buffers it: (key, put body or `None` for a
     /// delete, expected absent), its own marker included (the outbox partition head is not modelled).
     pub(crate) last_writes: Mutex<Vec<BufferedWrite>>,
+    /// S6.29-P4b: the ClusterMembership `0x22` record `cluster_membership_for_update` answers (`None`: no record).
+    pub(crate) membership:
+        Mutex<Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>>,
+    /// S6.29-P4b: `cluster_membership_for_update` calls through a transaction.
+    pub(crate) membership_reads: AtomicUsize,
+    /// S6.29-P4b: point reads of a NodeWindow `0x1B` row through a transaction.
+    pub(crate) window_reads: AtomicUsize,
 }
 
 /// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
@@ -550,6 +557,9 @@ impl MemTxn<'_> {
         // S6.25 (F) D3: the purpose's family gate, before the rows are asked
         self.gate.get::<R>(&key)?;
         let found = self.mem.rows.lock().unwrap().get(&key).cloned();
+        if R::FAMILY == nv_stx_metadata::authority::FAMILY_NODE_WINDOW {
+            self.mem.window_reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.reads
             .push((key.clone(), found.as_ref().map(|(r, _)| *r)));
         let got = found
@@ -660,6 +670,19 @@ impl GuardedTxn for MemTxn<'_> {
     }
     /// As CP-019 (S6.23 D2-1): another commit's `Abandoned` marker, through the purpose's gate, expected absent, in
     /// this transaction's write set (the blind DELETE's withdrawal, E3b-3 residual test).
+    // S6.29-P4b: as CP-019's locked point read of the 0x22 record (counted)
+    fn cluster_membership_for_update(
+        &mut self,
+    ) -> impl Future<
+        Output = Result<
+            Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>,
+            MdError,
+        >,
+    > + Send {
+        self.mem.membership_reads.fetch_add(1, Ordering::SeqCst);
+        let got = self.mem.membership.lock().unwrap().clone();
+        async move { Ok(got) }
+    }
     fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
         nv_stx_metadata::authority::check_withdrawal(&m)?;
         self.gate.marker(&m)?;

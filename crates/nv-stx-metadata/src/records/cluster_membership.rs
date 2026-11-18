@@ -88,6 +88,34 @@ impl MemberState {
     pub fn declared(self) -> bool {
         matches!(self, Self::DeclaredSeeded | Self::DeclaredApi)
     }
+
+    /// S6.29-P4b: Fenced, Removed, Drained or Declared-api, the states whose member holds no answered, unpublished
+    /// one-sync write (released, a tombstone, drained to nothing, or provably never ran): exactly the set nv-stx-storage's
+    /// `exec::membership::activate` (its `active_check`) lets pass without a live lease. Any other state (Joining,
+    /// Active, Draining, Declared-seeded, an unknown value) may hold one, live or stale.
+    #[must_use]
+    pub fn holds_no_ack(self) -> bool {
+        matches!(
+            self,
+            Self::Fenced | Self::Removed | Self::Drained | Self::DeclaredApi
+        )
+    }
+}
+
+/// S6.29-P4b: whether a cross-node fence (DeleteBucket, a writer-lock change) counts `node`'s NodeWindow row, given the
+/// ClusterMembership record its transaction point-read (`None`: no record, membership off). Without a record every row
+/// counts; with one, a row is ignored only when its node's entry [`MemberState::holds_no_ack`], so the row of a node the
+/// record does not name, or of a may-hold-ack member whose lease is stale, still counts (fail closed).
+#[must_use]
+pub fn window_row_counts(record: Option<&ClusterMembership>, node: &[u8]) -> bool {
+    let Some(rec) = record else {
+        return true;
+    };
+    let Ok(node) = <&[u8; 16]>::try_from(node) else {
+        return true;
+    };
+    rec.member(node)
+        .is_none_or(|m| !m.member_state().holds_no_ack())
 }
 
 /// One member entry.
@@ -1404,6 +1432,46 @@ mod tests {
             let mut added = old.clone();
             added.members.push(in_state(joining(X, 1), s));
             assert!(denied(Some(&old), &added, X), "added {s:?}");
+        }
+    }
+
+    /// S6.29-P4b: a fence counts every row without a record (DENY: membership off ignores nothing); with one, it skips
+    /// only a Fenced, Removed, Drained or Declared-api member's row (ALLOW), and counts a may-hold-ack member's
+    /// (Joining, Active, Draining, Declared-seeded, Unspecified) and a node the record does not name (DENY, fail
+    /// closed); a node that is not 16 bytes counts.
+    #[test]
+    fn p4b_a_fence_skips_only_the_rows_of_members_that_hold_no_ack() {
+        assert!(window_row_counts(None, &X));
+        let all = [
+            MemberState::Unspecified,
+            MemberState::DeclaredSeeded,
+            MemberState::DeclaredApi,
+            MemberState::Joining,
+            MemberState::Active,
+            MemberState::Draining,
+            MemberState::Drained,
+            MemberState::Fenced,
+            MemberState::Removed,
+        ];
+        for s in all {
+            let rec = record(vec![in_state(joining(X, 1), s)]);
+            let skipped = matches!(
+                s,
+                MemberState::Fenced
+                    | MemberState::Removed
+                    | MemberState::Drained
+                    | MemberState::DeclaredApi
+            );
+            assert_eq!(window_row_counts(Some(&rec), &X), !skipped, "{s:?}");
+            assert_eq!(s.holds_no_ack(), skipped, "{s:?}");
+            assert!(
+                window_row_counts(Some(&rec), &Z),
+                "{s:?}: an unnamed node counts"
+            );
+            assert!(
+                window_row_counts(Some(&rec), &X[..15]),
+                "{s:?}: a short node counts"
+            );
         }
     }
 }

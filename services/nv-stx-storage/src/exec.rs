@@ -107,6 +107,9 @@ pub(crate) mod node_window;
 // S6.29-P4a: the product window's start, holders floor and fail-closed barrier
 #[cfg(all(test, feature = "data-path"))]
 mod node_window_product_tests;
+// S6.29-P4b: the product's cross-node fences on DeleteBucket and writer-lock changes: which start fences how
+#[cfg(all(test, feature = "data-path"))]
+mod fences_product_tests;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
