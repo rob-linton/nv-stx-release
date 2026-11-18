@@ -115,8 +115,8 @@ pub const CODES: &[(u32, &str)] = &[
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
     // 111-117 are on open PR branches (membership 111-115, the KMS unseal share 116, the binding config 117); q143 PR 3
-    // takes the next free code
-    (118, "namespaces.buckets.integrity.update"),
+    // takes 125 (the SEAM-18 owner's ledger ruling: 118 stays with namespaces.backups.create, #2803)
+    (125, "namespaces.buckets.integrity.update"),
     // S6.23 M6b-1 (the XO's register, 16 November 2026): a storage member released by another member, the action of
     // its top.membership.changed record (CP-019, the release transaction). 106-110 are held by other lanes.
     (111, "membership.release"),
