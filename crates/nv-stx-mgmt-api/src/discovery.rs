@@ -314,9 +314,31 @@ pub struct Capabilities {
     pub features: Vec<FeatureStatus>,
 }
 
+/// The exact v1 members of [`Readiness`], in wire order. A response view: a reader tolerates members it does not know
+/// (SEAM-17 §3 "response types tolerate unknown members on read"; new optional response fields are additive within v1;
+/// SEAM-17 owner ruling R40, 18 November 2026), so the view and its parts do not deny unknown fields; these lists pin
+/// what v1 emits.
+pub const READINESS_MEMBERS: [&str; 8] = [
+    "authority_scope",
+    "node_id",
+    "as_of",
+    "management",
+    "data",
+    "roles",
+    "installed_count",
+    "development",
+];
+/// The exact members of [`ManagementReadiness`] (`management`), in wire order.
+pub const MANAGEMENT_MEMBERS: [&str; 2] = ["ready", "listeners"];
+/// The exact members of [`DataReadiness`] (`data`), in wire order; `advisories` is omitted when empty.
+pub const DATA_MEMBERS: [&str; 4] = ["ready", "state", "reasons", "advisories"];
+/// The exact members of a [`RoleReadiness`] (`roles[]`), in wire order.
+pub const ROLE_MEMBERS: [&str; 3] = ["role", "assigned", "ready"];
+/// The exact members of [`DevelopmentSummary`] (`development`), in wire order.
+pub const DEVELOPMENT_MEMBERS: [&str; 2] = ["mode", "development_epoch"];
+
 /// `management` of [`Readiness`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ManagementReadiness {
     /// The management host is ready (it answered).
     pub ready: bool,
@@ -326,7 +348,6 @@ pub struct ManagementReadiness {
 
 /// `data` of [`Readiness`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DataReadiness {
     /// Data service readiness.
     pub ready: bool,
@@ -352,7 +373,6 @@ impl DataReadiness {
 
 /// One role of [`Readiness`] (MVP §3 L236: readiness is kept per role).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RoleReadiness {
     /// `lb`, `storage` or `kms`.
     pub role: String,
@@ -364,7 +384,6 @@ pub struct RoleReadiness {
 
 /// `development` of [`Readiness`]: the read-only mode projection (§3.18.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DevelopmentSummary {
     /// The SEAM-19 §3.21 mode text, e.g. `production`.
     pub mode: String,
@@ -379,7 +398,6 @@ pub struct DevelopmentSummary {
 /// ([`crate::recovery::ResumeReadiness`]), where an unreadable count is JSON `null` (SEAM-17 owner ruling,
 /// 13 November 2026). The member is required on decode for every `C`, so `null` is never confused with an omission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Readiness<C = u32> {
     /// The authority that answered.
     pub authority_scope: AuthorityScopeWire,
@@ -1243,6 +1261,95 @@ mod tests {
         assert!(serde_json::from_value::<Readiness>(v).is_err());
         // the u32 form is unchanged
         assert_eq!(serde_json::to_value(&r).unwrap()["installed_count"], 0);
+    }
+
+    /// A readiness body with every optional member present (an advisory in `data`).
+    fn full_readiness() -> Readiness {
+        let mut r = Readiness::empty_host(
+            "nd_x".to_owned(),
+            Rfc3339Millis::from_unix_millis(0).unwrap(),
+            vec!["agent.mgmt".to_owned()],
+            DevelopmentSummary {
+                mode: "production".to_owned(),
+                development_epoch: "1".to_owned(),
+            },
+        );
+        r.data
+            .advise(nv_stx_config::readiness::AdvisoryCode::RevocationFeedStale);
+        r
+    }
+
+    /// SEAM-17 owner ruling R40 (18 November 2026): readiness is a response view, so a reader tolerates members it does
+    /// not know. ALLOW: an extra member at every level (the body, `management`, `data`, `roles[]`, `development`)
+    /// still decodes, to the same value, for the `u32` form and the resume form. PRESERVE: a required member is still
+    /// required, and a closed value set (`advisories`) stays closed.
+    #[test]
+    fn readiness_tolerates_unknown_members_at_every_level() {
+        use crate::recovery::ResumeReadiness;
+        let r = full_readiness();
+        let base = serde_json::to_value(&r).unwrap();
+        for at in [
+            None,
+            Some("management"),
+            Some("data"),
+            Some("development"),
+            Some("roles"),
+        ] {
+            let mut v = base.clone();
+            let obj = match at {
+                None => &mut v,
+                Some("roles") => &mut v["roles"][0],
+                Some(k) => &mut v[k],
+            };
+            obj.as_object_mut()
+                .unwrap()
+                .insert("added_later".to_owned(), serde_json::json!({"x": 1}));
+            assert_ne!(v, base);
+            assert_eq!(
+                serde_json::from_value::<Readiness>(v.clone()).unwrap(),
+                r,
+                "{at:?}"
+            );
+            assert!(
+                serde_json::from_value::<ResumeReadiness>(v).is_ok(),
+                "{at:?}"
+            );
+        }
+        // PRESERVE: tolerance is for unknown members only
+        let mut missing = base.clone();
+        missing["management"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ready");
+        assert!(serde_json::from_value::<Readiness>(missing).is_err());
+        let mut closed = base;
+        closed["data"]["advisories"] = serde_json::json!(["revocation_feed_gone"]);
+        assert!(serde_json::from_value::<Readiness>(closed).is_err());
+    }
+
+    /// R40: the members the server emits are pinned exactly at every level, and the body's in wire order.
+    #[test]
+    fn the_readiness_members_are_pinned_and_exact() {
+        fn keys(v: &Value) -> BTreeSet<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        }
+        fn set(want: &[&str]) -> BTreeSet<String> {
+            want.iter().map(|w| (*w).to_owned()).collect()
+        }
+        let r = full_readiness();
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(keys(&v), set(&READINESS_MEMBERS));
+        assert_eq!(keys(&v["management"]), set(&MANAGEMENT_MEMBERS));
+        assert_eq!(keys(&v["data"]), set(&DATA_MEMBERS));
+        assert_eq!(keys(&v["roles"][0]), set(&ROLE_MEMBERS));
+        assert_eq!(keys(&v["development"]), set(&DEVELOPMENT_MEMBERS));
+        // wire order: the body's members are unique names in its serialised form
+        let s = serde_json::to_string(&r).unwrap();
+        let pos = |k: &str| s.find(&format!("\"{k}\":")).unwrap();
+        assert!(
+            READINESS_MEMBERS.windows(2).all(|w| pos(w[0]) < pos(w[1])),
+            "{s}"
+        );
     }
 
     /// S6-R10: the empty host passes (the agent service passes; the unassigned roles and the unassociated cluster are
