@@ -452,3 +452,173 @@ fn s419_t3_limits_admin_range_reads_its_own_grant_instances_only() {
         "a namespace target's shard range read",
     );
 }
+
+/// The tenant envelope as a transaction read it at `revision`, with a `logical_total_bytes` ceiling of `max`.
+fn envelope_body(t: [u8; 16], max: u64) -> BudgetGrant {
+    BudgetGrant {
+        grant_id: vec![0x47; 16],
+        grant_kind: 0x03,
+        tenant_id: t.to_vec(),
+        namespace_id: vec![0; 16],
+        user_id: vec![0; 16],
+        amounts: vec![GrantAmount {
+            dimension: 0x0004,
+            amount: [vec![3], max.to_be_bytes().to_vec()].concat(),
+        }],
+        grant_generation: 1,
+        fence: 1,
+        state: 2,
+        ..BudgetGrant::default()
+    }
+}
+
+/// S4.19 envelope refresh ALLOW: the envelope-refresh scope (tenant, no namespace, kind 0x03) scans its tenant's prefix,
+/// point-reads its own envelope and rewrites it by compare-and-set at the revision read with a CHANGED body (new
+/// amounts, next generation), and appends the partition-0 audit event and head. DENY: another tenant's envelope (get
+/// and put), a namespace grant key (get and put, insert or compare-and-set), an unconditional envelope put, an envelope
+/// compare-and-set at another revision, an envelope insert, and every administrative read the issue scope may make.
+#[test]
+fn s419_envelope_refresh_allows_a_changed_body_cas_of_its_own_envelope_only() {
+    let s =
+        MetadataScope::for_test_budget_envelope_refresh(tenant(), actor(), commit(), deadline());
+    assert_eq!(s.purpose(), ScopePurpose::BudgetGrantAdmin);
+    let mut g = ScopeGate::new(&s).unwrap();
+    assert!(g.restricted());
+    let t = *tenant().as_bytes();
+    let env = BudgetGrantKey::tenant_envelope(tenant())
+        .encode(&s)
+        .unwrap();
+    assert_eq!(env, grant_key_bytes(t, 0x03, None));
+    // ALLOW: the one tenant scan
+    let own = ScopedRange::<BudgetGrant>::tenant_budgets()
+        .bounds(&s)
+        .unwrap();
+    assert_eq!(own, tenant_range(t));
+    g.scan_of::<BudgetGrant>().unwrap();
+    g.scan_bounded::<BudgetGrant>(&own, MAX_BUDGET_GRANT_SCAN + 1)
+        .unwrap();
+    // ALLOW: the envelope's locked read, then its changed-body compare-and-set at that revision
+    g.get::<BudgetGrant>(&env).unwrap();
+    let read_env = envelope_body(t, 1000);
+    g.read::<BudgetGrant>(
+        &env,
+        Some(&Versioned {
+            record: read_env.clone(),
+            revision: 3,
+        }),
+    );
+    let raised = BudgetGrant {
+        grant_generation: 2,
+        ..envelope_body(t, 5000)
+    };
+    // DENY first (the gate keeps no write state that would mask them)
+    scope_violation(
+        g.put(&env, &raised, Some(Some(2))),
+        "an envelope compare-and-set at another revision",
+    );
+    scope_violation(g.put(&env, &raised, None), "an unconditional envelope put");
+    scope_violation(g.put(&env, &raised, Some(None)), "an envelope insert");
+    let other_env = grant_key_bytes([9; 16], 0x03, None);
+    scope_violation(
+        g.get::<BudgetGrant>(&other_env),
+        "another tenant's envelope read",
+    );
+    scope_violation(
+        g.put(&other_env, &raised, Some(Some(3))),
+        "another tenant's envelope compare-and-set",
+    );
+    let ns_grant = grant_key_bytes(t, 0x01, Some([2; 16]));
+    scope_violation(g.get::<BudgetGrant>(&ns_grant), "a namespace grant read");
+    scope_violation(
+        g.put(&ns_grant, &BudgetGrant::default(), Some(None)),
+        "a namespace grant insert",
+    );
+    scope_violation(
+        g.put(&ns_grant, &BudgetGrant::default(), Some(Some(3))),
+        "a namespace grant compare-and-set",
+    );
+    scope_violation(
+        g.get::<LimitsConfigDocument>(
+            &LimitsConfigKey::tenant(tenant()).encode(&budget()).unwrap(),
+        ),
+        "the tenant's document read",
+    );
+    scope_violation(
+        g.get::<TenantRecord>(
+            &TenantRecordKey { tenant: tenant() }
+                .encode(&budget())
+                .unwrap(),
+        ),
+        "the TenantRecord read",
+    );
+    scope_violation(
+        g.get::<PrincipalRecord>(
+            &PrincipalKey {
+                home: Some(tenant()),
+                principal: actor(),
+            }
+            .encode(&budget())
+            .unwrap(),
+        ),
+        "the actor's Principal read",
+    );
+    scope_violation(
+        g.scan_bounded::<BudgetGrant>(&tenant_range([9; 16]), 10),
+        "another tenant's prefix",
+    );
+    scope_violation(g.delete::<BudgetGrant>(&env), "an envelope delete");
+    // ALLOW: the changed body at the read revision, then the audit append
+    g.put(&env, &raised, Some(Some(3))).unwrap();
+    let event = infra_audit_event_key(0, 1).unwrap();
+    g.put(
+        &event,
+        &InfraAuditEventRow(AdminAuditEvent::new(vec![1; 8]).unwrap()),
+        Some(None),
+    )
+    .unwrap();
+    let head = InfraAuditHeadKey { partition: 0 }.encode(&s).unwrap();
+    g.get::<InfraAuditHeadRow>(&head).unwrap();
+    g.read::<InfraAuditHeadRow>(
+        &head,
+        Some(&Versioned {
+            record: InfraAuditHeadRow(AdminAuditHead { next_seq: 1 }),
+            revision: 4,
+        }),
+    );
+    g.put(
+        &head,
+        &InfraAuditHeadRow(AdminAuditHead { next_seq: 2 }),
+        Some(Some(4)),
+    )
+    .unwrap();
+}
+
+/// S4.19 envelope refresh REGRESSION: the namespace-kind issue scope keeps exactly its rule for the envelope: the
+/// compare-and-set rewrite of the body it read is admitted, and a changed body at the same revision is still refused.
+#[test]
+fn s419_envelope_refresh_namespace_scope_still_denies_a_changed_envelope_body() {
+    let s = budget();
+    let mut g = ScopeGate::new(&s).unwrap();
+    let t = *tenant().as_bytes();
+    let env = BudgetGrantKey::tenant_envelope(tenant())
+        .encode(&s)
+        .unwrap();
+    g.get::<BudgetGrant>(&env).unwrap();
+    let read_env = envelope_body(t, 1000);
+    g.read::<BudgetGrant>(
+        &env,
+        Some(&Versioned {
+            record: read_env.clone(),
+            revision: 3,
+        }),
+    );
+    let raised = BudgetGrant {
+        grant_generation: 2,
+        ..envelope_body(t, 5000)
+    };
+    scope_violation(
+        g.put(&env, &raised, Some(Some(3))),
+        "a namespace-kind scope's changed-body envelope compare-and-set",
+    );
+    g.put(&env, &read_env, Some(Some(3))).unwrap();
+}

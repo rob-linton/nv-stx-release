@@ -1652,40 +1652,48 @@ pub fn mint_limits_admin_grant(
     ))
 }
 
-/// SEAM-21 §3.8.1 `grant_kind` 0x01, NamespaceGrant: the only kind [`mint_budget_grant_admin_grant`] admits in S4.19.
+/// SEAM-21 §3.8.1 `grant_kind` 0x01, NamespaceGrant: the kind [`mint_budget_grant_admin_grant`] admits for a namespace.
 #[cfg(feature = "namespace-profile-mint")]
 const BUDGET_GRANT_KIND_NAMESPACE: u8 = 0x01;
+/// SEAM-21 §3.8.1 `grant_kind` 0x03, TenantEnvelope: the kind [`mint_budget_grant_admin_grant`] admits with no namespace
+/// (S4.19 envelope refresh of a tenant limits change).
+#[cfg(feature = "namespace-profile-mint")]
+const BUDGET_GRANT_KIND_TENANT_ENVELOPE: u8 = 0x03;
 
 /// S4.19, WP-D3-19 task 3 (SEAM-21 §3.8.2 two-step; kernel feature `namespace-profile-mint`, the CP-023-forwarded
 /// metadata dispatch's one mint feature): the [`BudgetGrantAdminGrant`] one forwarded BudgetGrant issue or accept
 /// writes under (`MetadataScope::for_budget_grant_admin`). Shaped like [`mint_limits_admin_grant`]: this instance must
-/// be an admitted storage instance now, the namespace live and `Active` under `tenant`, and `grant_kind` 0x01
-/// (NamespaceGrant), the only kind this slice issues. The deadline is the dispatch's own, cut to
-/// [`NAMESPACE_PROFILE_GRANT_MAX`].
+/// be an admitted storage instance now, and either `grant_kind` 0x01 (NamespaceGrant) with the namespace live and
+/// `Active` under `tenant`, or (S4.19 envelope refresh, a tenant limits change) `grant_kind` 0x03 (TenantEnvelope) with
+/// no namespace, as [`mint_limits_admin_grant`] mints a tenant target (no tenant record is on the live view). The
+/// deadline is the dispatch's own, cut to [`NAMESPACE_PROFILE_GRANT_MAX`].
 ///
 /// # Errors
 /// - `ScopeMismatch` (concealed): this instance is not an admitted storage instance, the namespace is unknown, another
-///   tenant's or not `Active`, or `grant_kind` is not 0x01.
+///   tenant's or not `Active`, or the pair is not 0x01 with a namespace or 0x03 without one.
 /// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
 // SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
-// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace of the tenant; nothing else
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace of the tenant or its envelope only
 #[cfg(feature = "namespace-profile-mint")]
 pub fn mint_budget_grant_admin_grant(
     live: &dyn LiveAuthority,
     local: &LocalService,
     tenant: TenantId,
-    namespace: NamespaceId,
+    namespace: Option<NamespaceId>,
     grant_kind: u8,
     deadline: Deadline,
 ) -> Result<BudgetGrantAdminGrant, DomainError> {
     storage_admitted_now(live, local)?;
-    // SEAM-21 INV-ADM-04: (fail closed: only NamespaceGrant 0x01 in this slice; 0x02 principal grants and the 0x03
-    // envelope are written only as a side of a 0x01 issue, never minted for directly)
-    if grant_kind != BUDGET_GRANT_KIND_NAMESPACE {
-        return Err(DomainError::ScopeMismatch);
+    // SEAM-21 INV-ADM-04: (fail closed: 0x02 principal grants have no writer; the 0x03 envelope is minted for only with
+    // no namespace, for a tenant limits change's refresh, and a 0x01 grant only for a live namespace)
+    match (grant_kind, namespace) {
+        (BUDGET_GRANT_KIND_NAMESPACE, Some(namespace)) => {
+            live.namespace(&NamespaceScope { tenant, namespace })
+                .ok_or(DomainError::ScopeMismatch)?;
+        }
+        (BUDGET_GRANT_KIND_TENANT_ENVELOPE, None) => {}
+        _ => return Err(DomainError::ScopeMismatch),
     }
-    live.namespace(&NamespaceScope { tenant, namespace })
-        .ok_or(DomainError::ScopeMismatch)?;
     let now = std::time::Instant::now();
     if deadline.expired(now) {
         return Err(DomainError::StaleGeneration);
@@ -3910,14 +3918,14 @@ mod tests {
 
         /// S4.19 T3 ALLOW: an admitted storage instance mints a BudgetGrant admin grant for an Active namespace of the
         /// named tenant and grant kind 0x01; the minter is this instance, the deadline is capped and Debug redacts the
-        /// minter. DENY: an unknown namespace, another tenant's namespace, grant kind 0x02 (and 0x03, 0x00), an lb
-        /// instance, an unadmitted instance and a spent deadline are each refused.
+        /// minter. DENY: an unknown namespace, another tenant's namespace, grant kind 0x02 (and 0x03, 0x00) with a
+        /// namespace, an lb instance, an unadmitted instance and a spent deadline are each refused.
         #[cfg(feature = "namespace-profile-mint")]
         #[test]
         fn s419_t3_budget_grant_admin_grant_allow_and_deny() {
             let l = storage_live();
             let t = ns(2).tenant;
-            let n = ns(2).namespace;
+            let n = Some(ns(2).namespace);
             let far = Deadline::after(Instant::now(), Duration::from_secs(60));
             let g = mint_budget_grant_admin_grant(&l, &local(), t, n, 0x01, far).unwrap();
             assert_eq!((g.tenant(), g.namespace(), g.grant_kind()), (t, n, 0x01));
@@ -3932,7 +3940,7 @@ mod tests {
                 mint_budget_grant_admin_grant(live, local, t, n, k, d).unwrap_err()
             };
             assert_eq!(
-                refused(&l, &local(), t, ns(9).namespace, 0x01, deadline()),
+                refused(&l, &local(), t, Some(ns(9).namespace), 0x01, deadline()),
                 DomainError::ScopeMismatch
             );
             let other = TenantId::from_bytes([7; 16]).unwrap();
@@ -3960,6 +3968,49 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
             assert_eq!(
                 refused(&l, &local(), t, n, 0x01, spent),
+                DomainError::StaleGeneration
+            );
+        }
+
+        /// S4.19 envelope refresh ALLOW: an admitted storage instance mints the tenant-envelope grant (kind 0x03, no
+        /// namespace) for a tenant limits change. DENY: 0x03 with a namespace, any other kind with no namespace
+        /// (0x01 included), an lb instance, an unadmitted instance and a spent deadline.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn s419_envelope_refresh_grant_allow_and_deny() {
+            let l = storage_live();
+            let t = ns(2).tenant;
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g = mint_budget_grant_admin_grant(&l, &local(), t, None, 0x03, far).unwrap();
+            assert_eq!((g.tenant(), g.namespace(), g.grant_kind()), (t, None, 0x03));
+            assert_eq!(g.minted_by(), local().issuer);
+            let refused = |live: &Live, local: &LocalService, n, k, d| {
+                mint_budget_grant_admin_grant(live, local, t, n, k, d).unwrap_err()
+            };
+            assert_eq!(
+                refused(&l, &local(), Some(ns(2).namespace), 0x03, deadline()),
+                DomainError::ScopeMismatch
+            );
+            for k in [0x00, 0x01, 0x02, 0xFF] {
+                assert_eq!(
+                    refused(&l, &local(), None, k, deadline()),
+                    DomainError::ScopeMismatch
+                );
+            }
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                refused(&lb_admitted, &lb(), None, 0x03, deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&live(), &local(), None, 0x03, deadline()),
+                DomainError::ScopeMismatch
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                refused(&l, &local(), None, 0x03, spent),
                 DomainError::StaleGeneration
             );
         }

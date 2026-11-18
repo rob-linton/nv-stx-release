@@ -563,8 +563,9 @@ pub struct MetadataScope {
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
     /// (S4.19 T3) A `BudgetGrantAdmin` scope's grant: the namespace and SEAM-21 `grant_kind` whose BudgetGrant `0x0A`
-    /// row it may write (beside its tenant's envelope). `None` for every other scope.
-    budget_grant: Option<(NamespaceId, u8)>,
+    /// row it may write (beside its tenant's envelope); (S4.19 envelope refresh) no namespace and kind 0x03 for the
+    /// tenant envelope's own refresh. `None` for every other scope.
+    budget_grant: Option<(Option<NamespaceId>, u8)>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -1662,12 +1663,33 @@ impl MetadataScope {
         commit: CommitId,
         deadline: Deadline,
     ) -> Self {
-        Self::budget_grant_admin(tenant, namespace, grant_kind, actor, commit, deadline)
+        Self::budget_grant_admin(tenant, Some(namespace), grant_kind, actor, commit, deadline)
+    }
+
+    /// (S4.19 envelope refresh) A test `BudgetGrantAdmin` scope of `tenant`'s envelope (kind 0x03, no namespace) that no
+    /// kernel minted, as [`MetadataScope::for_budget_grant_admin`] builds one from the kernel's envelope grant.
+    /// `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_budget_envelope_refresh(
+        tenant: TenantId,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::budget_grant_admin(
+            tenant,
+            None,
+            crate::records::budget_grant::GRANT_KIND_TENANT_ENVELOPE,
+            actor,
+            commit,
+            deadline,
+        )
     }
 
     fn budget_grant_admin(
         tenant: TenantId,
-        namespace: NamespaceId,
+        namespace: Option<NamespaceId>,
         grant_kind: u8,
         actor: PrincipalId,
         commit: CommitId,
@@ -1695,9 +1717,9 @@ impl MetadataScope {
         }
     }
 
-    /// (S4.19 T3) A `BudgetGrantAdmin` scope's grant: the namespace and SEAM-21 `grant_kind` it may write; `None` for
-    /// every other scope.
-    pub fn budget_grant(&self) -> Option<(NamespaceId, u8)> {
+    /// (S4.19 T3) A `BudgetGrantAdmin` scope's grant: the namespace and SEAM-21 `grant_kind` it may write (no namespace:
+    /// the tenant envelope's refresh, kind 0x03); `None` for every other scope.
+    pub fn budget_grant(&self) -> Option<(Option<NamespaceId>, u8)> {
         self.budget_grant
     }
 

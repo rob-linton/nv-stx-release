@@ -50,7 +50,7 @@ fn violation(r: Result<Vec<u8>, MdError>, what: &str) {
 fn s419_t3_budget_grant_keys_are_built_only_under_the_tenants_scope() {
     let s = budget_scope(1);
     assert_eq!(s.domain(), DomainClass::Infrastructure);
-    assert_eq!(s.budget_grant(), Some((ns(2), GRANT_KIND_NAMESPACE)));
+    assert_eq!(s.budget_grant(), Some((Some(ns(2)), GRANT_KIND_NAMESPACE)));
     assert_eq!(s.namespace_id(), None);
     assert!(s.self_marked_commit().is_some());
     let g = BudgetGrantKey::namespace_grant(tenant(1), ns(2))

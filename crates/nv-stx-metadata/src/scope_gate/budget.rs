@@ -11,6 +11,11 @@
 //! - Administrative: exact point gets of the tenant's own LimitsConfig `0x09` document, its TenantRecord `0x01` and the
 //!   actor's Principal `0x04` homed in the tenant.
 //!
+//! (S4.19 envelope refresh) A scope of the tenant envelope itself (no namespace, `grant_kind` 0x03: a tenant limits
+//! change's refresh step) is narrower: the tenant prefix range read, the envelope's point get and its compare-and-set
+//! at the revision read with a CHANGED body allowed (never an insert), and the infrastructure audit partition 0 as
+//! above. No namespace grant key, no administrative read. A scope of no namespace and any other kind reaches nothing.
+//!
 //! Nothing else: no delete, no marker, no other key, family or domain (`MD_SCOPE_VIOLATION`).
 
 use crate::authority::{
@@ -18,6 +23,7 @@ use crate::authority::{
     MetadataScope, PrincipalKey, RecordKey, TenantRecordKey,
 };
 use crate::key::{DomainClass, KeyRange, read_header, strinc};
+use crate::records::budget_grant::GRANT_KIND_TENANT_ENVELOPE;
 use crate::records::infra_audit::{
     FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD, INFRA_AUDIT_PARTITION,
 };
@@ -48,6 +54,9 @@ pub(super) struct BudgetGate {
     /// The tenant envelope's body bytes as this transaction point-read them (`None`: absent, unread or not
     /// encodable): the only body its compare-and-set rewrite may write back.
     envelope_body: Option<Vec<u8>>,
+    /// (S4.19 envelope refresh) The scope is the tenant envelope's own (no namespace, kind 0x03): its compare-and-set
+    /// may change the envelope's body, and nothing outside the module doc's narrower set is pinned.
+    refresh: bool,
 }
 
 impl BudgetGate {
@@ -60,38 +69,53 @@ impl BudgetGate {
         ) else {
             return Self::default();
         };
-        let grant = BudgetGrantKey {
-            tenant,
-            grant_kind: kind,
-            namespace: Some(namespace),
-            user: None,
+        // SEAM-21 INV-ADM-04: (S4.19 envelope refresh) no namespace is the envelope's own refresh scope, of kind 0x03
+        // only; any other kind without a namespace reaches nothing
+        let refresh = namespace.is_none();
+        if refresh && kind != GRANT_KIND_TENANT_ENVELOPE {
+            return Self::default();
         }
-        .encode(scope)
-        .ok();
+        let grant = namespace.and_then(|namespace| {
+            BudgetGrantKey {
+                tenant,
+                grant_kind: kind,
+                namespace: Some(namespace),
+                user: None,
+            }
+            .encode(scope)
+            .ok()
+        });
         let envelope = BudgetGrantKey::tenant_envelope(tenant).encode(scope).ok();
         let tenant_prefix = {
             let mut p = crate::key::KeyBuf::infrastructure(FAMILY_BUDGET_GRANT);
             p.id(tenant.as_bytes()).ok().map(|p| p.as_bytes().to_vec())
         };
         let mut admin = Vec::new();
-        for (family, key) in [
-            (
-                FAMILY_LIMITS_CONFIG,
-                LimitsConfigKey::tenant(tenant).encode(scope),
-            ),
-            (
-                FAMILY_TENANT_RECORD,
-                TenantRecordKey { tenant }.encode(scope),
-            ),
-            (
-                FAMILY_PRINCIPAL,
-                PrincipalKey {
-                    home: Some(tenant),
-                    principal: actor,
-                }
-                .encode(scope),
-            ),
-        ] {
+        // SEAM-03 INV-MD-02: (S4.19 envelope refresh) the refresh reads no administrative row (its amounts come from
+        // the tenant change's candidate document, checked in the change's own scope)
+        let admin_keys = if refresh {
+            Vec::new()
+        } else {
+            vec![
+                (
+                    FAMILY_LIMITS_CONFIG,
+                    LimitsConfigKey::tenant(tenant).encode(scope),
+                ),
+                (
+                    FAMILY_TENANT_RECORD,
+                    TenantRecordKey { tenant }.encode(scope),
+                ),
+                (
+                    FAMILY_PRINCIPAL,
+                    PrincipalKey {
+                        home: Some(tenant),
+                        principal: actor,
+                    }
+                    .encode(scope),
+                ),
+            ]
+        };
+        for (family, key) in admin_keys {
             if let Ok(k) = key {
                 admin.push((family, k));
             }
@@ -115,6 +139,7 @@ impl BudgetGate {
             audit_events,
             reads: Vec::new(),
             envelope_body: None,
+            refresh,
         }
     }
 
@@ -199,6 +224,12 @@ impl BudgetGate {
     ) -> Result<(), MdError> {
         let insert = expected == Some(None);
         let ok = match family {
+            // SEAM-21 INV-ADM-04: (S4.19 envelope refresh) only the envelope's own refresh scope changes its body, by
+            // compare-and-set at the revision this transaction read; never an insert (an absent envelope is the first
+            // namespace grant's to write) and never an unconditional put
+            FAMILY_BUDGET_GRANT if self.refresh && Self::is(self.envelope.as_ref(), key) => {
+                self.cas_at_read(key, expected) && body.is_some()
+            }
             FAMILY_BUDGET_GRANT if Self::is(self.envelope.as_ref(), key) => {
                 insert
                     || (self.cas_at_read(key, expected)

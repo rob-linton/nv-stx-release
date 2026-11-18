@@ -1825,7 +1825,8 @@ impl core::fmt::Debug for LimitsAdminGrant {
 /// forwarded over the supervisor channel. Like [`LimitsAdminGrant`] it is NOT a [`RequestContext`] and names no
 /// principal: who may change a grant is CP-019's owner check in the write's own transaction, and this grant only binds
 /// the write to an admitted storage instance, now, to a namespace the live view knows live and Active under `tenant`,
-/// and to one `grant_kind` (0x01 NamespaceGrant in this slice). The fields are private and the one constructor takes the
+/// and to one `grant_kind` (0x01 NamespaceGrant), or (S4.19 envelope refresh) to `tenant`'s own envelope (0x03, no
+/// namespace) for a tenant limits change. The fields are private and the one constructor takes the
 /// kernel's [`crate::MintToken`] behind `mint-context` (`nv_stx_kernel::authority::mint_budget_grant_admin_grant`).
 ///
 /// Not constructible outside the kernel:
@@ -1847,9 +1848,10 @@ impl core::fmt::Debug for LimitsAdminGrant {
 // SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
 pub struct BudgetGrantAdminGrant {
     tenant: crate::id::TenantId,
-    /// The namespace the grant is for, live and Active under `tenant` when minted.
-    namespace: crate::id::NamespaceId,
-    /// SEAM-21 §3.8.1 `grant_kind`; the kernel admits only 0x01 (NamespaceGrant) in this slice.
+    /// The namespace the grant is for, live and Active under `tenant` when minted; `None` for the tenant envelope.
+    namespace: Option<crate::id::NamespaceId>,
+    /// SEAM-21 §3.8.1 `grant_kind`; the kernel admits 0x01 (NamespaceGrant) with a namespace and 0x03 (TenantEnvelope)
+    /// without one.
     grant_kind: u8,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
@@ -1862,7 +1864,7 @@ impl BudgetGrantAdminGrant {
     pub fn mint(
         _seal: &crate::MintToken,
         tenant: crate::id::TenantId,
-        namespace: crate::id::NamespaceId,
+        namespace: Option<crate::id::NamespaceId>,
         grant_kind: u8,
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
@@ -1880,8 +1882,8 @@ impl BudgetGrantAdminGrant {
     pub fn tenant(&self) -> crate::id::TenantId {
         self.tenant
     }
-    /// The namespace the grant is for.
-    pub fn namespace(&self) -> crate::id::NamespaceId {
+    /// The namespace the grant is for (`None`: the tenant envelope).
+    pub fn namespace(&self) -> Option<crate::id::NamespaceId> {
         self.namespace
     }
     /// The SEAM-21 `grant_kind` the grant may touch.
