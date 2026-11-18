@@ -963,7 +963,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         );
         // The KMS relay hop (SEAM-17 §3.21.3) is served on a KMS card only, to CP-023's svc leaf (its own tests are
         // crate::mgmt::kms_relay's); this host runs no KMS role, so the route is absent here (checked below)
-        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH) {
+        // WP-D3-14 task 5: so is the officer unseal-share route (its own tests are crate::mgmt::kms_unseal's)
+        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH)
+            || (method, path) == ("POST", nv_stx_mgmt_api::kms::UNSEAL_SHARES_PATH)
+        {
             kms_card_only.push((method.to_owned(), path.to_owned()));
             continue;
         }
@@ -1070,12 +1073,20 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
-    // 1 KMS-card-only row (WP-M0-20 task 4c slice 2d): absent on this host, the concealed 404 for a verified caller, a
-    // status its document lists
-    assert_eq!(kms_card_only.len(), 1, "{kms_card_only:?}");
+    // 2 KMS-card-only rows (WP-M0-20 task 4c slice 2d's relay, WP-D3-14 task 5's unseal share): absent on this host,
+    // the concealed 404 for a verified caller whose role passes (the administrator; for the share route a
+    // node.kms-officer account, its role on a production node), a status its document lists
+    assert_eq!(kms_card_only.len(), 2, "{kms_card_only:?}");
+    crate::mgmt::kms_unseal::tests::officer_account(&h);
+    let officer = format!("Bearer {}", login(&h, "officer"));
     for (method, path) in &kms_card_only {
+        let caller = if path == nv_stx_mgmt_api::kms::UNSEAL_SHARES_PATH {
+            &officer
+        } else {
+            &bearer
+        };
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {caller}\r\ncontent-length: 0\r\n\r\n"
         );
         let (status, _, body) = ask(&h, req.as_bytes());
         assert_eq!(status, 404, "{method} {path}: {body}");
@@ -1533,9 +1544,13 @@ fn every_served_row_enforces_the_roles_it_declares() {
     let mut gated = 0;
     for r in &rows {
         assert!(
-            r.roles
-                .iter()
-                .all(|role| [NODE_ADMIN_ROLE, "node.operator", "node.read-only"].contains(role)),
+            r.roles.iter().all(|role| [
+                NODE_ADMIN_ROLE,
+                crate::mgmt::kms_unseal::KMS_OFFICER_ROLE,
+                "node.operator",
+                "node.read-only"
+            ]
+            .contains(role)),
             "{}: a role the agent has no gate for: {:?}",
             r.operation.0,
             r.roles
