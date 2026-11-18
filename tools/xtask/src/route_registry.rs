@@ -75,6 +75,12 @@ pub(crate) const OFF_NETWORK: [&str; 2] = ["local_only", "recovery"];
 /// The node roles a row may require (WP-M0-07 task 7; SEAM-14 node roles the host enforces today): `node.admin`, and
 /// the two a node administrator grants to node-local accounts (`system.accounts.create`).
 const NODE_ROLES: [&str; 3] = ["node.admin", "node.operator", "node.read-only"];
+/// `node.kms-officer` (SEAM-14 §3.19): granted only on a KMS card, from the unseal manifest, so only a KMS card's own
+/// rows (operations under [`KMS_OFFICER_OPERATIONS`]) may require it (the SEAM-17 owner's ruling on #2723, 16 November
+/// 2026: the officer unseal-share route).
+const KMS_OFFICER_ROLE: &str = "node.kms-officer";
+/// The operation prefix of the rows that may require [`KMS_OFFICER_ROLE`].
+const KMS_OFFICER_OPERATIONS: &str = "system.kms.";
 /// SEAM-17 §3.2 `ProviderRole`: (wire name, `nv_stx_mgmt_api::discovery::ProviderRole` variant), in §3.2 order. A
 /// `product_dispatch` row names one of these; the test `provider_roles_match_the_mgmt_api_enum` reads the enum's
 /// `as_str` arms from its source, so this table cannot drift from it.
@@ -465,8 +471,12 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         }
         // WP-M0-07 task 7: the role column names only roles the host knows, each once
         for (i, r) in row.roles.iter().enumerate() {
-            if !NODE_ROLES.contains(&r.as_str()) {
-                err(format!("role {r:?} is not a node role ({NODE_ROLES:?})"));
+            let officer = r == KMS_OFFICER_ROLE && op.starts_with(KMS_OFFICER_OPERATIONS);
+            if !NODE_ROLES.contains(&r.as_str()) && !officer {
+                err(format!(
+                    "role {r:?} is not a node role ({NODE_ROLES:?}, or {KMS_OFFICER_ROLE} on a \
+                     {KMS_OFFICER_OPERATIONS}* row)"
+                ));
             }
             if row.roles[..i].contains(r) {
                 err(format!("role {r:?} is listed twice"));
@@ -1419,11 +1429,24 @@ mod tests {
         );
         let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.admin\",\"node.admin\"]")]);
         assert!(e.contains("role \"node.admin\" is listed twice"), "{e}");
-        // a role no route may require: node.kms-officer is granted only on a KMS card (SEAM-14 §3.19)
+        // node.kms-officer is granted only on a KMS card (SEAM-14 §3.19): refused on any row but a system.kms.* one
         let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.kms-officer\"]")]);
         assert!(
             e.contains("role \"node.kms-officer\" is not a node role"),
             "{e}"
+        );
+        // ALLOW: a KMS card's row may require it (the officer unseal-share route)
+        let kms = row(
+            "system.kms.unseal_shares.create",
+            "POST",
+            "/v1/system/kms/unseal-shares",
+        );
+        let e = errs(&[kms.replace("[\"node.admin\"]", "[\"node.kms-officer\"]")]);
+        assert!(!e.contains("not a node role"), "{e}");
+        assert_eq!(
+            e,
+            errs(&[kms]),
+            "the officer role adds no finding on a KMS row"
         );
         let mut rows = good();
         rows[0] = rows[0].replace(
