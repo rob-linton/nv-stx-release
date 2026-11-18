@@ -66,6 +66,7 @@ use nv_stx_metadata::records::member_lease::{
 use nv_stx_types::id::AuditEventKind;
 use nv_stx_types::id::NodeId;
 
+use super::complete_sync::ProductMembership;
 use super::member_clock::WindowClock;
 use super::writer_lease::WriterLease;
 
@@ -911,36 +912,71 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
 /// joined or was fenced before), awaited once within `bound` at a product start. No record, a failed or late read, or
 /// no entry for `node`: `false` (membership stays off: no lease, no fence, no thread), with one INFO line saying which.
 /// S6.23 M9-2b: a Removed entry is `false` too: a removed node that restarts runs no membership (as before M9), rather
-/// than a join refused on every pass.
+/// than a join refused on every pass. q150 P1: [`product_membership`]'s `Declared`.
 pub(crate) async fn product_declared<F>(read: F, node: NodeId, bound: Duration) -> bool
 where
     F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
 {
-    let why = match tokio::time::timeout(bound, read).await {
+    matches!(
+        product_membership(read, node, bound).await,
+        ProductMembership::Declared { .. }
+    )
+}
+
+/// q150 P1: what the ClusterMembership record `read` answers says of `node`, awaited once within `bound` at a product
+/// start ([`product_declared`]'s read, with its INFO lines): `Declared` carries the count of the record's other members
+/// whose state may hold a one-sync ack ([`may_hold_ack`]); a failed or late read is `Unreadable`, never `NoRecord`.
+pub(crate) async fn product_membership<F>(
+    read: F,
+    node: NodeId,
+    bound: Duration,
+) -> ProductMembership
+where
+    F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
+{
+    let (view, why) = match tokio::time::timeout(bound, read).await {
         Ok(Ok(Some((r, _))))
             if r.member(node.as_bytes())
                 .is_some_and(|m| m.member_state() == MemberState::Removed) =>
         {
-            "the ClusterMembership record names this node Removed"
+            (
+                ProductMembership::Removed,
+                "the ClusterMembership record names this node Removed",
+            )
         }
         Ok(Ok(Some((r, revision)))) if r.member(node.as_bytes()).is_some() => {
+            let others = r
+                .members
+                .iter()
+                .filter(|m| m.node.as_slice() != node.as_bytes() && may_hold_ack(m.member_state()))
+                .count();
             tracing::info!(
                 revision,
+                others,
                 "S6.23 M9-1: the ClusterMembership record names this node; membership is on (writer lease, join, \
                  commit fence; no cross-node window)"
             );
-            return true;
+            return ProductMembership::Declared { others };
         }
-        Ok(Ok(Some(_))) => "the ClusterMembership record does not name this node",
-        Ok(Ok(None)) => "no ClusterMembership record",
-        Ok(Err(_)) => "the ClusterMembership read failed",
-        Err(_) => "the ClusterMembership read did not finish in time",
+        Ok(Ok(Some(_))) => (
+            ProductMembership::NotNamed,
+            "the ClusterMembership record does not name this node",
+        ),
+        Ok(Ok(None)) => (ProductMembership::NoRecord, "no ClusterMembership record"),
+        Ok(Err(_)) => (
+            ProductMembership::Unreadable,
+            "the ClusterMembership read failed",
+        ),
+        Err(_) => (
+            ProductMembership::Unreadable,
+            "the ClusterMembership read did not finish in time",
+        ),
     };
     tracing::info!(
         why,
         "S6.23 M9-1: membership is off for this process (no lease, no fence)"
     );
-    false
+    view
 }
 
 /// The [`MembershipPort`] over CP-019's ClusterMembership calls (the bed's, and a declared product node's).

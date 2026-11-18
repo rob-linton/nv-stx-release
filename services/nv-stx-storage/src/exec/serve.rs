@@ -805,6 +805,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
     product_membership: bool,
+    /// q150 P1: a product start decided alone ([`ExecHost::with_product_alone`]): its Completes may take the one-sync
+    /// path (`complete_sync::one_sync_alone`). `false` (the default, and the bed, whose gate is its window): two-sync.
+    product_alone: bool,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1090,6 +1093,7 @@ impl<S: ExecSource> ExecHost<S> {
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             product_membership: false,
+            product_alone: false,
             #[cfg(test)]
             test_now: None,
         }
@@ -1359,6 +1363,14 @@ impl<S: ExecSource> ExecHost<S> {
     /// on (a `bench`); `false` changes nothing.
     pub(crate) fn with_product_membership(mut self, declared: bool) -> Self {
         self.product_membership = declared;
+        self
+    }
+
+    /// q150 P1: the product start decided it is alone (`complete_sync::product_alone`: one catalog holder, and no
+    /// membership record or one naming no other ack-capable member), so a CompleteMultipartUpload may take the
+    /// one-sync path; `false` keeps every Complete two-sync.
+    pub(crate) fn with_product_alone(mut self, alone: bool) -> Self {
+        self.product_alone = alone;
         self
     }
 
@@ -6134,14 +6146,13 @@ impl<S: ExecSource> SessionExec<S> {
                 checksum: &p.checksum,
             })
             .collect();
-        // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
-        // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
-        // is data-path because main's product crash replay reads carriers on every build)
+        // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. q150 P1:
+        // a product build too, only on a start decided alone (`complete_one_sync`'s gate); the replay side is data-path
+        // because main's product crash replay reads carriers on every build
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): with a bound object.pre-publish gate a Complete is never
         // answered before its publication (the gate runs on the synchronous path only), as a PUT's early answer
         // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
         // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
-        #[cfg(feature = "bed-config-source")]
         // S3 If-None-Match: a conditional Complete is held to the head as a pinned one is (G3 in W6), so two-sync
         if super::complete_sync::may_try_one_sync(
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
@@ -6523,9 +6534,8 @@ pub(crate) fn complete_failed(
     sealer.publish_failed(ctx, bucket, e);
 }
 
-#[cfg(feature = "bed-config-source")]
 impl<S: ExecSource> SessionExec<S> {
-    /// q87 MP2b (BENCH ARM (A) ONLY): the one-sync Complete of `tmpl` (`complete_sync` module doc): its key's next
+    /// q87 MP2b (option (A); q150 P1: a product start decided alone too): the one-sync Complete of `tmpl` (`complete_sync` module doc): its key's next
     /// place, then `T_c` (a TSO), then [`super::complete_sync::complete_early`] off the session thread, then the answer
     /// and the publication's hand-off. `None`: nothing was written, the slot is dropped and the key's earlier answered
     /// publications have ended; the caller takes the two-sync path.
@@ -6556,13 +6566,20 @@ impl<S: ExecSource> SessionExec<S> {
         // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE), S6.23 M3: a Complete answers one-sync only on a start
         // that keeps a window, under CP-017's cross-node barrier (C8d), installed here AND advertised by the fresh window
         // row of every ack-capable member of the membership record (XO must-fix (1): a peer on an older build, or one
-        // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written
+        // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written.
+        // q150 P1: a start that keeps no window (a product start) answers one-sync only when decided alone at its start
+        // (one catalog holder, no other ack-capable member) and, with a writer lease, while the lease reads one member
         let window = self.host.source.window_source().is_some();
-        if !super::complete_sync::one_sync_membership(
-            window,
-            self.host.reclaim.live().has_remote()
-                && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
-        ) {
+        let admitted = if window {
+            super::complete_sync::one_sync_membership(
+                window,
+                self.host.reclaim.live().has_remote()
+                    && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
+            )
+        } else {
+            super::complete_sync::one_sync_alone(self.host.product_alone, ack.lease().as_deref())
+        };
+        if !admitted {
             ack.fell_back();
             return two_sync();
         }

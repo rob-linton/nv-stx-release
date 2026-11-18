@@ -50,10 +50,6 @@ pub(crate) static COMPLETE_MULTI_HOLDER: AtomicU64 = AtomicU64::new(0);
 /// node keeps rows, so the member count no longer decides (never `holders[]`): one-sync iff both hold. Fail closed: no
 /// window, or no barrier, takes two-sync, which records the completion before its answer. The client never sees a
 /// refusal; only the mode falls back (counted in [`COMPLETE_MULTI_HOLDER`]).
-#[cfg_attr(
-    not(feature = "bed-config-source"),
-    allow(dead_code, reason = "the one-sync Complete arm is bed-only")
-)]
 pub(crate) fn one_sync_membership(window: bool, cross_node: bool) -> bool {
     if window && cross_node {
         return true;
@@ -72,12 +68,73 @@ pub(crate) fn one_sync_membership(window: bool, cross_node: bool) -> bool {
 /// (`pre_publish_bound`, WP-D2-02), and no folder pin (`pinned`: `CompleteTarget.expected_head` carried). A pinned
 /// Complete is never answered before its W6 transaction, which alone holds the head to the pin (SEAM-05 G3 `HeadIs`):
 /// it always takes two-sync. An unpinned Complete keeps today's early path unchanged.
-#[cfg_attr(
-    not(feature = "bed-config-source"),
-    allow(dead_code, reason = "the one-sync Complete arm is bed-only")
-)]
 pub(crate) fn may_try_one_sync(object_meta: bool, pre_publish_bound: bool, pinned: bool) -> bool {
     object_meta && !pre_publish_bound && !pinned
+}
+
+/// q150 P1: what a product start read of the ClusterMembership record, for this node ([`product_alone`]). Read once,
+/// bounded, by `membership::product_membership`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProductMembership {
+    /// The read answered: no record (membership off).
+    NoRecord,
+    /// A record that does not name this node.
+    NotNamed,
+    /// A record that names this node Removed.
+    Removed,
+    /// The read failed or did not finish in time.
+    Unreadable,
+    /// A record that names this node, with `others` other members in a state that may hold a one-sync ack.
+    Declared {
+        /// The ack-capable members other than this node.
+        others: usize,
+    },
+}
+
+/// q150 P1: whether a product start is provably alone, so its Completes may take the one-sync path: the signed
+/// catalog names exactly one storage node (`holders`: `Catalog::holder_count`, `None` with no catalog) and the
+/// membership record is absent or names no ack-capable member besides this node. A failed or late read, a record that
+/// does not name this node, or names it Removed, is never alone (fail closed: two-sync).
+pub(crate) fn product_alone(holders: Option<usize>, view: &ProductMembership) -> bool {
+    holders == Some(1)
+        && matches!(
+            view,
+            ProductMembership::NoRecord | ProductMembership::Declared { others: 0 }
+        )
+}
+
+/// q150 P1: a product Complete's membership gate (the bed's is [`one_sync_membership`]): one-sync only on a start
+/// decided alone (`at_start`, [`product_alone`]) and, with a writer lease set (a declared node), only while the lease's
+/// last read of the record counts exactly one ack-capable member (`WriterLease::ack_members`, `None` before a read or
+/// after a failed one: two-sync). A no is counted in [`COMPLETE_MULTI_HOLDER`] and logged at a limited rate (the first,
+/// then every 100th); the client never sees a refusal, only the mode falls back.
+pub(crate) fn one_sync_alone(
+    at_start: bool,
+    lease: Option<&super::writer_lease::WriterLease>,
+) -> bool {
+    let members = lease.map(super::writer_lease::WriterLease::ack_members);
+    if at_start && members.is_none_or(|m| m == Some(1)) {
+        return true;
+    }
+    let n = COMPLETE_MULTI_HOLDER
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if n == 1 || n % 100 == 0 {
+        if at_start {
+            tracing::warn!(
+                complete_multi_holder = n,
+                ack_members = ?members.flatten(),
+                "q150 P1: the writer lease does not read this node as the only ack-capable member; a Complete takes \
+                 two-sync"
+            );
+        } else {
+            tracing::info!(
+                complete_multi_holder = n,
+                "q150 P1: this start is not alone; a Complete takes two-sync"
+            );
+        }
+    }
+    false
 }
 
 /// SEAM-21 INV-ADM-02 (#1743 over q87 MP2b): whether a Complete into `key`'s bucket may take the one-sync path. A

@@ -53,7 +53,6 @@ pub(crate) trait ExecSource: Clone + Send + Sync + 'static {
     /// at its start (`bench_ack::starts_window` decides from the count), `None` when it keeps no window: a product
     /// source never does (the window is a bed's only: its multi-holder one-sync falls back to two-sync,
     /// `bench_ack::catalog_fallback`).
-    #[cfg(feature = "bed-config-source")]
     fn window_source(&self) -> Option<(usize, Vec<NamespaceScope>)> {
         None
     }

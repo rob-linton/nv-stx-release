@@ -1016,14 +1016,54 @@ pub(crate) async fn product_prestart(
                 }
                 // S6.23 M9-1: membership runs only when the ClusterMembership record names this node (read once,
                 // bounded); no record, a failed read or no entry leaves it off: no lease, no fence, no thread
-                let declared = bench.is_some()
-                    && crate::exec::membership::product_declared(
-                        authority.authority().cluster_membership(),
-                        service.issuer.node,
-                        crate::product_meta::PD_CONNECT_TIMEOUT,
+                let view = if bench.is_some() {
+                    Some(
+                        crate::exec::membership::product_membership(
+                            authority.authority().cluster_membership(),
+                            service.issuer.node,
+                            crate::product_meta::PD_CONNECT_TIMEOUT,
+                        )
+                        .await,
                     )
-                    .await;
-                let e = e.with_bench(bench).with_product_membership(declared);
+                } else {
+                    None
+                };
+                let declared = matches!(
+                    view,
+                    Some(crate::exec::complete_sync::ProductMembership::Declared { .. })
+                );
+                // q150 P1: a Complete answers one-sync only on a start provably alone: one-sync on, exactly one
+                // holder in the signed catalog (as `catalog_fallback` reads it), and no membership record or one
+                // naming no other ack-capable member; anything else (a failed or late read included) is two-sync
+                let holders = match &start.catalog {
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
+                        Some(c.holder_count())
+                    }
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => None,
+                };
+                let alone = view
+                    .as_ref()
+                    .is_some_and(|v| crate::exec::complete_sync::product_alone(holders, v));
+                tracing::info!(
+                    one_sync = bench.is_some(),
+                    holders = ?holders,
+                    membership = ?view,
+                    "q150 P1: one-sync Complete {} ({})",
+                    if alone { "on" } else { "off" },
+                    if alone {
+                        "one catalog holder and no other ack-capable member"
+                    } else if bench.is_none() {
+                        "one-sync is off"
+                    } else if holders != Some(1) {
+                        "the signed catalog does not name exactly one holder"
+                    } else {
+                        "the membership record does not show this node alone"
+                    }
+                );
+                let e = e
+                    .with_bench(bench)
+                    .with_product_membership(declared)
+                    .with_product_alone(alone);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery

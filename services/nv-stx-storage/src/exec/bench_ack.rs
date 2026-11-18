@@ -1114,7 +1114,6 @@ impl BenchAck {
     }
 
     /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it).
-    #[cfg(any(test, feature = "bed-config-source"))]
     pub(crate) fn lease(&self) -> Option<Arc<super::writer_lease::WriterLease>> {
         self.lease.get().cloned()
     }
@@ -1455,7 +1454,8 @@ impl BenchAck {
     }
 
     /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path, superseded
-    /// after the answer, pre-TSO, locked keys taken two-sync, lock-refused after the answer).
+    /// after the answer, pre-TSO, locked keys taken two-sync, lock-refused after the answer; q150 P1: one-sync Completes
+    /// answered early and Completes the membership gate sent to two-sync, the A/B arm oracle).
     pub(crate) fn log_counts(&self) {
         tracing::info!(
             published = self.published.load(Ordering::Relaxed),
@@ -1477,6 +1477,9 @@ impl BenchAck {
             no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
             grouped = self.groups.grouped.load(Ordering::Relaxed),
             groups = self.groups.groups.load(Ordering::Relaxed),
+            complete_early = super::complete_sync::COMPLETE_EARLY.load(Ordering::Relaxed),
+            complete_multi_holder =
+                super::complete_sync::COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
     }

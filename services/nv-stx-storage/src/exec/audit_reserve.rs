@@ -608,8 +608,8 @@ impl ReserveCheck {
 }
 
 /// What the namespace's T1 reserve lets a one-sync CompleteMultipartUpload do (B8 for Complete, nv-stx6's finding of 11
-/// November 2026: #1804's one-sync Complete answered with no reserve read). Bed builds only, as the one-sync Complete.
-#[cfg(feature = "bed-config-source")]
+/// November 2026: #1804's one-sync Complete answered with no reserve read). q150 P1: every data-path build, as the
+/// one-sync Complete; a product start arms no sealer, so it answers [`CompleteGate::OneSync`].
 #[derive(Debug)]
 pub(crate) enum CompleteGate {
     /// Below the floors (or no sealer on this start): the Complete may take its place and answer one-sync.
@@ -623,7 +623,6 @@ pub(crate) enum CompleteGate {
 /// The reserve step of a one-sync Complete of `bucket` in `ctx`'s namespace, at the point a one-sync PUT takes its own
 /// (`route_put::bench_permit`): before the key's place, so a refusal leaves no place, carrier, marker or version, and
 /// the sealer is kicked so the reserve drains. Unknown counts a fallback and goes two-sync, as a PUT's.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn complete_gate(
     ack: &Arc<BenchAck>,
     ctx: &RequestContext,
