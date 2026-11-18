@@ -880,6 +880,58 @@ pub(crate) fn hook_line(
     )
 }
 
+/// The class prefix of a job lease step's line ([`job_line`]).
+pub(crate) const EXT_JOB: &str = "ext.job.";
+
+/// One step a job took under its lease (S3.7, WP-D2-07 task 1: lease, checkpoint and output proposal spans), as
+/// [`job_line`] writes it: the step (`lease`, `heartbeat`, `checkpoint`, `output`, `finish`), who asked for it (the
+/// feed itself, or the job's worker through its channel lease), and, on a refusal, the registered code name it was
+/// refused with. Catalogue names and code names only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobStepSpan {
+    pub(crate) step: &'static str,
+    pub(crate) by: &'static str,
+    pub(crate) code: Option<&'static str>,
+}
+
+/// One job lease step's root line (no newline; S3.7, WP-D2-07 task 1): op `ext.job.<step>`, timed, under no request
+/// or trace (the job runs on the committed feed's thread, as its delivery line does), naming the delivered version
+/// (the join to the PUT that published it) and, in `job`, the job, the lease's fence and attempt and who asked. IDs,
+/// counters and names only: never a key, bucket or metadata value (INV-TEL-09, INV-TEL-10).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn job_line(
+    span_id: [u8; 8],
+    correlation: u128,
+    start_unix_ns: u64,
+    duration_ns: u64,
+    ok: bool,
+    s: JobStepSpan,
+    version: [u8; 16],
+    job: JobSpan,
+) -> String {
+    let mut attr = String::new();
+    SpanAttr::VersionGeneration(version).push_json(&mut attr);
+    // a code name matches `[A-Z][A-Z0-9_]*`, so it needs no JSON escaping
+    let code = s
+        .code
+        .map_or(String::new(), |c| format!(",\"code\":\"{c}\""));
+    // a JobId's text is `jb_` and Crockford base32: no JSON escaping
+    format!(
+        "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"span_id\":\"{}\",\"op\":\"{EXT_JOB}{}\",\
+         \"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\"calls\":1,\"failed\":{},\"status\":\"{}\"\
+         {code},\"correlation\":\"{correlation:032x}\"{attr},\"job\":{{\"job_id\":\"{}\",\"lease_fence\":{},\
+         \"attempt\":{},\"by\":\"{}\"}}}}",
+        hex(&span_id),
+        s.step,
+        u8::from(!ok),
+        if ok { "OK" } else { "FAILED" },
+        job.job.to_text(),
+        job.fence,
+        job.attempt,
+        s.by
+    )
+}
+
 /// The Dispatch's span line followed by its child lines (`children` only under a span ID), newline-separated with no
 /// trailing newline, for one [`ExecSpans::record`]: one lock and one write per Dispatch instead of one per line (x86
 /// attribution, 7 November 2026: the per-line writes were 1.7 % of storage CPU at 64 KiB PUT c32), and a Dispatch's
@@ -1090,6 +1142,58 @@ mod tests {
             (Some("FAILED"), Some(1))
         );
         assert!(f.get("version_generation").is_none());
+    }
+
+    /// S3.7 (WP-D2-07 task 1): a job lease step's line names the step, the job, its lease, who asked and the version,
+    /// under no request; a refused step names its code, and a granted one none.
+    #[test]
+    fn a_job_step_line_names_its_lease_and_a_refusal_its_code() {
+        let job: nv_stx_types::id::JobId = format!("jb_{}1", "0".repeat(25)).parse().unwrap();
+        let line = |ok: bool, code: Option<&'static str>| {
+            let l = job_line(
+                [0x77; 8],
+                0x31,
+                5,
+                9,
+                ok,
+                JobStepSpan {
+                    step: "checkpoint",
+                    by: "worker",
+                    code,
+                },
+                [0x41; 16],
+                JobSpan {
+                    job,
+                    fence: 3,
+                    attempt: 2,
+                },
+            );
+            serde_json::from_str::<serde_json::Value>(&l).unwrap_or_else(|e| panic!("{e}: {l}"))
+        };
+        let v = line(false, Some("EXT_LEASE_FENCED"));
+        assert_eq!(v["op"], "ext.job.checkpoint");
+        assert_eq!(
+            (v["status"].as_str(), v["failed"].as_u64()),
+            (Some("FAILED"), Some(1))
+        );
+        assert_eq!(v["code"], "EXT_LEASE_FENCED");
+        assert_eq!(v["version_generation"], "41".repeat(16));
+        assert_eq!(v["job"]["job_id"], job.to_text());
+        assert_eq!(
+            (
+                v["job"]["lease_fence"].as_u64(),
+                v["job"]["attempt"].as_u64()
+            ),
+            (Some(3), Some(2))
+        );
+        assert_eq!(v["job"]["by"], "worker");
+        assert!(
+            v.get("request_id").is_none() && v.get("trace_id").is_none(),
+            "{v}"
+        );
+        let v = line(true, None);
+        assert_eq!(v["status"], "OK");
+        assert!(v.get("code").is_none(), "{v}");
     }
 
     /// S3.7 (WP-D2-07 task 1): an `object.pre-publish` line names its receipt step and the kernel's release decision.

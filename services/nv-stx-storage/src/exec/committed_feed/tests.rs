@@ -380,11 +380,37 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         !text.contains("secret-key") && !text.contains(&hex_str(b"secret-key")),
         "{text}"
     );
-    let lines: Vec<serde_json::Value> = text
+    let all: Vec<serde_json::Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
         .collect();
+    // S3.7 (WP-D2-07 task 1): each attempt's lease steps are `ext.job.<step>` lines beside its delivery line
+    let (lines, steps): (Vec<_>, Vec<_>) = all.into_iter().partition(|v| v["op"] == "ext.hook");
     assert_eq!(lines.len(), 2, "{text}");
+    let ops: Vec<&str> = steps.iter().map(|v| v["op"].as_str().unwrap()).collect();
+    let attempt_ops = [
+        "ext.job.lease",
+        "ext.job.heartbeat",
+        "ext.job.checkpoint",
+        "ext.job.finish",
+    ];
+    assert_eq!(ops, [attempt_ops, attempt_ops].concat(), "{text}");
+    for (i, v) in steps.iter().enumerate() {
+        // the step names the attempt's job and lease, as its delivery line does, and was asked for by the feed
+        let hook = &lines[i / attempt_ops.len()]["ext"];
+        assert_eq!(v["job"]["job_id"], hook["job_id"], "{v}");
+        assert_eq!(v["job"]["lease_fence"], hook["lease_fence"], "{v}");
+        assert_eq!(v["job"]["attempt"], hook["attempt"], "{v}");
+        assert_eq!(v["job"]["by"], "feed");
+        assert_eq!(v["status"], "OK");
+        assert!(v.get("code").is_none(), "{v}");
+        assert_eq!(v["version_generation"], "41".repeat(16));
+        assert_eq!(v["correlation"], "31".repeat(16));
+        assert!(
+            v.get("request_id").is_none() && v.get("ext").is_none(),
+            "{v}"
+        );
+    }
     for (v, (outcome, status)) in lines
         .iter()
         .zip([("EXT_PROVIDER_UNAVAILABLE", "FAILED"), ("ack", "OK")])

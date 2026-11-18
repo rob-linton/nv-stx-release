@@ -778,6 +778,44 @@ impl CommittedFeed {
             .and_then(|p| p.get(&(ns, partition, order)).copied())
     }
 
+    /// The registered code name a refused lease step names on its span line (S3.7), `None` when it was not refused.
+    fn refused<T>(r: &Result<T, nv_stx_errors::NvStxError>) -> Option<&'static str> {
+        r.as_ref().err().and_then(|e| e.code().name())
+    }
+
+    /// Records one step `ev`'s job took under `lease` as an `ext.job.<step>` root line (S3.7, WP-D2-07 task 1), timed
+    /// from `at`; only when the port names its package, as [`Self::deliver_one`] records the delivery itself. `code` is
+    /// the registered code name of a refusal.
+    fn lease_step(
+        &self,
+        ev: &CommittedEvent,
+        lease: &super::jobs::Lease,
+        at: (u64, Instant),
+        ok: bool,
+        step: spans::JobStepSpan,
+    ) {
+        if self.deliver.package().is_none() {
+            return;
+        }
+        let took = u64::try_from(at.1.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Some(span) = spans::span_id() {
+            self.spans.record(&spans::job_line(
+                span,
+                ev.operation_id,
+                at.0,
+                took,
+                ok,
+                step,
+                ev.generation,
+                spans::JobSpan {
+                    job: lease.job,
+                    fence: lease.fence,
+                    attempt: lease.attempt,
+                },
+            ));
+        }
+    }
+
     /// Delivers `ev` and, when the port names its package, records the call as an `ext.hook` root line (WP-D1-07 task
     /// 6; SEAM-18 §3.14): hook `object.committed`, mode `async`, the outcome, and the commit as its correlation. A
     /// failed delivery is a `failed` span, and so is an observer's own error; each retry of an event is its own line.
@@ -861,17 +899,29 @@ impl CommittedFeed {
                     return r.unwrap_or((Delivery::Retry, "ERR_INTERNAL", None));
                 }
                 Some((step, reply)) = steps.recv() => {
-                    let r = match step {
-                        LeaseStep::Heartbeat => {
-                            job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await.map(|_| None)
-                        }
-                        LeaseStep::Checkpoint(p) => {
+                    let at = (spans::now_unix_ns(), Instant::now());
+                    let (r, name) = match step {
+                        LeaseStep::Heartbeat => (
+                            job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await.map(|_| None),
+                            Some("heartbeat"),
+                        ),
+                        LeaseStep::Checkpoint(p) => (
                             // slice 5b: the worker's checkpoint is rate bounded; the feed's own outcome write is not
-                            job.jobs.worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await.map(|_| None)
-                        }
-                        // S3.2 output methods: the output port's grant read, under the job's own namespace scope
-                        LeaseStep::Grant(g) => read_destination_grant(job.md, job.scope, g).await,
+                            job.jobs.worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await.map(|_| None),
+                            Some("checkpoint"),
+                        ),
+                        // S3.2 output methods: the output port's grant read, under the job's own namespace scope; a
+                        // read, not a step under the lease, so it has no span line
+                        LeaseStep::Grant(g) => (read_destination_grant(job.md, job.scope, g).await, None),
                     };
+                    // S3.7 (WP-D2-07 task 1): the worker's step under the job's lease
+                    if let Some(name) = name {
+                        self.lease_step(ev, job.lease, at, r.is_ok(), spans::JobStepSpan {
+                            step: name,
+                            by: "worker",
+                            code: Self::refused(&r),
+                        });
+                    }
                     if let Err(e) = &r {
                         tracing::warn!(code = %e.code(), "object.committed feed: a job worker's lease step was refused");
                     }
@@ -1054,8 +1104,19 @@ impl CommittedFeed {
                 }
             }
         };
+        // S3.7 (WP-D2-07 task 1): each step the job takes under its lease is a span line (`lease_step`); a claim that
+        // was refused has no lease to name, so only a granted lease is recorded
+        let feed = |step: &'static str, code: Option<&'static str>| spans::JobStepSpan {
+            step,
+            by: "feed",
+            code,
+        };
+        let at = (spans::now_unix_ns(), Instant::now());
         let lease = match jobs.claim(md, scope, bucket, job).await {
-            Ok(l) => l,
+            Ok(l) => {
+                self.lease_step(ev, &l, at, true, feed("lease", None));
+                l
+            }
             Err(_) => {
                 // a job whose finish committed although its commit answered an error is not claimable again: it is
                 // delivered, so the partition moves on instead of stopping at it (review M1)
@@ -1074,7 +1135,16 @@ impl CommittedFeed {
                 return Settled::Retry;
             }
         };
-        if jobs.heartbeat(md, scope, bucket, &lease).await.is_err() {
+        let at = (spans::now_unix_ns(), Instant::now());
+        let beat = jobs.heartbeat(md, scope, bucket, &lease).await;
+        self.lease_step(
+            ev,
+            &lease,
+            at,
+            beat.is_ok(),
+            feed("heartbeat", Self::refused(&beat)),
+        );
+        if beat.is_err() {
             return Settled::Retry;
         }
         let step = JobStep {
@@ -1089,7 +1159,17 @@ impl CommittedFeed {
         // delivery never publishes
         let (delivery, outcome) = match (delivery, output) {
             (Delivery::Delivered, Some(o)) => {
-                match self.publish_output(ctx, ns, &lease, ev, o).await {
+                // the output proposal: published (OK), refused for good or for now (its code), or the fence moved
+                // (FAILED with no code: nothing was published)
+                let at = (spans::now_unix_ns(), Instant::now());
+                let published = self.publish_output(ctx, ns, &lease, ev, o).await;
+                let (ok, code) = match published {
+                    Some((Delivery::Delivered, _)) => (true, None),
+                    Some((_, code)) => (false, Some(code)),
+                    None => (false, None),
+                };
+                self.lease_step(ev, &lease, at, ok, feed("output", code));
+                match published {
                     Some(d) => d,
                     None => return Settled::Retry,
                 }
@@ -1098,11 +1178,18 @@ impl CommittedFeed {
         };
         // the checkpoint records what the observer answered; a lease lost meanwhile refuses it, and the event is then
         // delivered again (at least once, SEAM-16 INV-EXT-34)
-        if jobs
+        let at = (spans::now_unix_ns(), Instant::now());
+        let checkpoint = jobs
             .checkpoint(md, scope, bucket, &lease, outcome.as_bytes())
-            .await
-            .is_err()
-        {
+            .await;
+        self.lease_step(
+            ev,
+            &lease,
+            at,
+            checkpoint.is_ok(),
+            feed("checkpoint", Self::refused(&checkpoint)),
+        );
+        if checkpoint.is_err() {
             return Settled::Retry;
         }
         let how = match delivery {
@@ -1111,7 +1198,16 @@ impl CommittedFeed {
             // slice 5: a refusal is recorded once, never retried or replayed
             Delivery::Refused => Finish::Refused(outcome),
         };
-        let settled = match jobs.finish(md, scope, bucket, &lease, how).await {
+        let at = (spans::now_unix_ns(), Instant::now());
+        let finished = jobs.finish(md, scope, bucket, &lease, how).await;
+        self.lease_step(
+            ev,
+            &lease,
+            at,
+            finished.is_ok(),
+            feed("finish", Self::refused(&finished)),
+        );
+        let settled = match finished {
             Ok(JobState::Succeeded) => Settled::Delivered,
             Ok(JobState::DeadLetter) => Settled::Recorded,
             Ok(_) | Err(_) => return Settled::Retry,
