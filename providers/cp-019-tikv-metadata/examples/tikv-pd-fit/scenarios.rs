@@ -9309,6 +9309,7 @@ async fn s34_delete(
             head_revision: h.revision + 1,
             last_commit_id: commit.as_bytes().to_vec(),
             payload_inline: false,
+            cleared_at_tso: 0,
         };
         t.put_if_revision(&hk, &emptied, Some(h.revision))?;
         t.delete::<ObjectVersion>(&vk)?;
