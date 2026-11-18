@@ -2435,8 +2435,7 @@ impl PackageHost {
         self.preset_dropins.get().cloned().unwrap_or_default()
     }
 
-    /// See [`Self::set_providers`].
-    #[cfg(test)]
+    /// See [`Self::set_providers`]; `None` before it (a test's store). `dev.processes.list` reads the statuses here.
     pub(crate) fn providers(&self) -> Option<&Arc<super::providers::ProviderSet>> {
         self.providers.get()
     }

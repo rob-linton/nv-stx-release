@@ -2266,6 +2266,98 @@ impl core::fmt::Debug for NamespaceAuthzReadGrant {
     }
 }
 
+/// (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) A storage instance's authority to
+/// read, for one key-retirement census pass, one namespace's RecordDirectory `0x22` rows (plain and object-grouped),
+/// StagingLease `0x24` rows and SupersedingEnvelope `0x26` rows, read only, through read snapshots. It is NOT a
+/// [`RequestContext`] and grants no write; its actor is [`RetireCensusGrant::minted_by`], the storage instance. The
+/// kernel mints it from its live view only (`nv_stx_kernel::authority::mint_retire_census_grant`, kernel feature
+/// `retire-census-mint`, storage's alone), for an `Active` namespace, at that namespace's live epoch and policy
+/// generation; its deadline is capped by the kernel.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it
+/// (`MetadataScope::for_retire_census`). Its `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{RetireCensusGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &RetireCensusGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::RetireCensusGrant;
+/// let _ = RetireCensusGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::RetireCensusGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::RetireCensusGrant>();
+/// fn by(g: &nv_stx_types::context::RetireCensusGrant) -> nv_stx_errors::Deadline { g.deadline() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct RetireCensusGrant {
+    scope: NamespaceScope,
+    namespace_epoch: NamespaceEpoch,
+    policy_generation: PolicyGeneration,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl RetireCensusGrant {
+    /// The kernel's constructor. The values are the kernel's live view's (its caller checks them); `deadline` is the
+    /// kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        scope: NamespaceScope,
+        namespace_epoch: NamespaceEpoch,
+        policy_generation: PolicyGeneration,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            scope,
+            namespace_epoch,
+            policy_generation,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The one namespace the census reads.
+    pub fn scope(&self) -> NamespaceScope {
+        self.scope
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The policy generation the grant was minted at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The storage instance that minted it: the actor of the read (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for RetireCensusGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RetireCensusGrant").finish_non_exhaustive()
+    }
+}
+
 /// (S5.8 slice 1, `GET S/ingress-groups/{ig}` and `.../frontend-config`; SEAM-03 owner nv-stx5's ruling of 15 November
 /// 2026, item 3) CP-023's authority to read, for ONE management dispatch, infrastructure IngressGroup `0x0B` rows by
 /// exact point get, and nothing else: no range read, no write, no other family or domain. It is NOT a
