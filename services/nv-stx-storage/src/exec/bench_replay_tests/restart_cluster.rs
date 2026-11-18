@@ -1849,6 +1849,7 @@ fn gate_over(
         state: MemberState::Active as i32,
         instance_generation: generation,
         protocol: 1,
+        windowless_acks: false,
         fenced_at_generation: 0,
     };
     let record = ClusterMembership {

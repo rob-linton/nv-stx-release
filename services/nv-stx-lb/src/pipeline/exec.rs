@@ -4437,6 +4437,7 @@ mod membership_pool_tests {
                 state: *state as i32,
                 instance_generation: *generation,
                 protocol: 1,
+                windowless_acks: false,
                 fenced_at_generation: if *state == MemberState::Fenced {
                     *generation
                 } else {

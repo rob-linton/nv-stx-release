@@ -113,6 +113,7 @@ fn declared(n: u8) -> Member {
         state: MemberState::DeclaredApi as i32,
         instance_generation: 0,
         protocol: 0,
+        windowless_acks: false,
         fenced_at_generation: 0,
     }
 }

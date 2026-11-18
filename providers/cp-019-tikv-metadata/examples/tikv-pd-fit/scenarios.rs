@@ -4521,6 +4521,7 @@ async fn s44_release_audit_race(
         instance_generation: g,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
     let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
@@ -4774,6 +4775,7 @@ async fn s45_member_methods_product(
             instance_generation: 1,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         };
         let created = ClusterMembership {
             cluster_epoch: 3,

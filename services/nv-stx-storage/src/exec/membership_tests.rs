@@ -691,7 +691,11 @@ fn s623_m4_the_active_check_by_member_state() {
         cluster_epoch: 1,
         protocol_floor: MEMBERSHIP_PROTOCOL,
         created_on_empty: false,
-        members: [vec![entry(X, MemberState::Joining, 1)], others].concat(),
+        members: [
+            vec![entry(X, MemberState::Joining, MEMBERSHIP_PROTOCOL)],
+            others,
+        ]
+        .concat(),
     };
     let none = std::collections::BTreeSet::new();
     let passing = rec(vec![
@@ -708,7 +712,7 @@ fn s623_m4_the_active_check_by_member_state() {
         MemberState::Active,
         MemberState::Draining,
     ] {
-        let r = rec(vec![entry(Y, state, 1)]);
+        let r = rec(vec![entry(Y, state, MEMBERSHIP_PROTOCOL)]);
         let c = active_check(&r, id(X), &none);
         assert!(
             !c.active && c.unknown.is_empty(),

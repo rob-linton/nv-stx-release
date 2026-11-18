@@ -70,7 +70,13 @@ use super::member_clock::WindowClock;
 use super::writer_lease::WriterLease;
 
 /// This binary's membership protocol (design §3 M7): written on its own entry and as the floor of a record it creates.
-pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 1;
+/// SKEW-STALE-READ (the SEAM-03 co-owners' condition 1): 2, the first protocol that knows `Member::windowless_acks`
+/// (tag 6): a record this binary creates carries floor 2, so no binary that would drop the flag on a re-encode ever
+/// writes it (M7).
+pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 2;
+const _: () = assert!(
+    MEMBERSHIP_PROTOCOL >= nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL
+);
 /// How many CAS attempts one join makes before it gives up until the next renewal.
 pub(crate) const JOIN_TRIES: u32 = 5;
 /// The first backoff after a conflict (doubled per attempt: 50, 100, 200, 400 ms).
@@ -165,6 +171,7 @@ fn own_entry(node: NodeId, generation: u64) -> Member {
         state: MemberState::Joining as i32,
         instance_generation: generation,
         protocol: MEMBERSHIP_PROTOCOL,
+        windowless_acks: false,
         fenced_at_generation: 0,
     }
 }
@@ -637,6 +644,11 @@ pub(crate) fn drain_pass(
                     pending,
                     "S6.23 M9-2b: draining; one-sync acks still unpublished"
                 );
+                return;
+            }
+            // SKEW-STALE-READ (the SEAM-03 co-owners' condition 1): never a write over a record above this binary's
+            // protocol (it may carry fields this binary would drop), as the join, the Active CAS and the release
+            if rec.protocol_floor > MEMBERSHIP_PROTOCOL {
                 return;
             }
             let Some(new) = drained_own_record(rec, node, lease.generation()) else {

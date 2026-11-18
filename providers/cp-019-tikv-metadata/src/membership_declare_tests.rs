@@ -210,7 +210,8 @@ fn s623_m9_2_a_system_admin_declares_a_node_into_no_record_with_r0() {
         rec,
         ClusterMembership {
             cluster_epoch: 1,
-            protocol_floor: 1,
+            // SKEW-STALE-READ: a declare creates at floor 2 (`WINDOWLESS_PROTOCOL`)
+            protocol_floor: 2,
             created_on_empty: false,
             members: vec![Member::declared_api(N)],
         }
@@ -546,6 +547,7 @@ fn running(node: [u8; 16], state: MemberState, generation: u64) -> Member {
         instance_generation: generation,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     }
 }
 
