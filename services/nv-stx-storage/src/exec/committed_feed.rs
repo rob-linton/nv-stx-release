@@ -608,6 +608,9 @@ pub(crate) struct FeedRun {
     /// (S3.9 slice 5b) Dead-letter `job.requested` jobs whose replay was refused because the retention trim removed
     /// their request event (`MD_FEED_GAP`).
     pub(crate) replay_refused: usize,
+    /// (S3.7, WP-D2-07 task 3) Settled events delivered a second time by the `ext.outbox.duplicate` failpoint (0 in a
+    /// build without `dev-failpoints`).
+    pub(crate) duplicated: usize,
 }
 
 /// What came of one event's job ([`CommittedFeed::deliver_job`]).
@@ -663,6 +666,9 @@ pub(crate) struct CommittedFeed {
     /// (S3.9 slice 5b) The node's namespace list [`Self::rescan`] reads every [`REQUESTED_RESCAN`]: set once, at the
     /// start replay's hand-over, on the `job.requested` feed only; unset, no re-scan runs.
     namespace_list: std::sync::OnceLock<NamespaceList>,
+    /// (S3.7, WP-D2-07 task 3) The object-key prefixes `ext.outbox.duplicate` is armed for ([`Self::with_duplicates`]).
+    #[cfg(feature = "dev-failpoints")]
+    duplicate: Vec<Vec<u8>>,
 }
 
 /// (S3.9 slice 5b) A read of the node's namespace list: the namespaces of its pools' active allocations, as the start
@@ -725,6 +731,8 @@ impl CommittedFeed {
             unreplayable: Mutex::new(std::collections::HashSet::new()),
             requested_mint: RequestedMint::Off,
             namespace_list: std::sync::OnceLock::new(),
+            #[cfg(feature = "dev-failpoints")]
+            duplicate: Vec::new(),
         }
     }
 
@@ -732,6 +740,23 @@ impl CommittedFeed {
     pub(crate) fn with_kind(mut self, kind: FeedKind) -> Self {
         self.kind = kind;
         self
+    }
+
+    /// (S3.7, WP-D2-07 task 3; SEAM-20 §3.28 `ext.outbox.duplicate`, CT-ERR-30) This feed with the failpoint armed for
+    /// the object keys starting with any of `prefixes` (from [`super::failpoint::outbox_duplicates_from_env`]): each
+    /// such event this feed settles is delivered once more at the end of its page, after the events behind it, so the
+    /// consumer sees it twice and out of order. A job port's second delivery finds the event's job already ended and
+    /// calls no provider (applied once); a port without jobs is called again, and must itself apply it once.
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn with_duplicates(mut self, prefixes: Vec<Vec<u8>>) -> Self {
+        self.duplicate = prefixes;
+        self
+    }
+
+    /// Whether `ext.outbox.duplicate` is armed for `ev`'s key.
+    #[cfg(feature = "dev-failpoints")]
+    fn duplicated(&self, ev: &CommittedEvent) -> bool {
+        self.duplicate.iter().any(|p| ev.key.starts_with(p))
     }
 
     /// (S3.4) The feed's clock (Unix ms): its job coordinator's, its tick stamp's without one; `None`: no reading
@@ -1165,6 +1190,7 @@ impl CommittedFeed {
                     outcome,
                     binding_generation: None,
                 },
+                Some(ev.generation),
             ));
         }
         (delivery, outcome, output)
@@ -2428,6 +2454,9 @@ impl CommittedFeed {
         let mut last = through;
         let mut stopped = None;
         let mut one_job = false;
+        // (S3.7, WP-D2-07 task 3) the settled events `ext.outbox.duplicate` delivers again after the loop
+        #[cfg(feature = "dev-failpoints")]
+        let mut again = Vec::new();
         for (i, (order, ev)) in events.iter().enumerate() {
             let Some((plan, ev)) = ev else { continue };
             // (S3.9 slice 5b, SEAM-03 nv-stx5's condition 2) the job.requested feed acknowledges an event once its job
@@ -2463,12 +2492,36 @@ impl CommittedFeed {
                     break;
                 }
             }
+            #[cfg(feature = "dev-failpoints")]
+            if self.duplicated(ev) {
+                again.push((*order, *plan, ev));
+            }
             // S3.4 (review H1): a job port's page settles one event, so the next job runs under a fresh page scope
             if self.deliver.takes_job() && i + 1 < events.len() {
                 last = *order;
                 one_job = true;
                 break;
             }
+        }
+        // (S3.7, WP-D2-07 task 3; SEAM-20 §3.28, CT-ERR-30) `ext.outbox.duplicate`: each armed event settled above is
+        // delivered once more, after the events behind it and before the cursor moves. What it settles to is only
+        // counted: the first delivery already settled the event, so a duplicate never stops the partition
+        #[cfg(feature = "dev-failpoints")]
+        for (order, plan, ev) in again {
+            tracing::warn!(
+                partition,
+                order,
+                "bed failpoint hit: ext.outbox.duplicate delivers a settled object.committed event again"
+            );
+            let settled = self
+                .deliver_job(md, ctx, scope, bucket, ns, partition, order, (plan, ev))
+                .await;
+            tracing::info!(
+                ?settled,
+                order,
+                "ext.outbox.duplicate: the duplicate delivery settled"
+            );
+            run.duplicated = run.duplicated.saturating_add(1);
         }
         // step 3: advance the cursor past what was delivered (or consumed: other classes, undecodable payloads); only
         // once that commits are the settled events' jobs forgotten

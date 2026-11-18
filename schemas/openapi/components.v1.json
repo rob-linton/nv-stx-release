@@ -326,6 +326,17 @@
           "refusal": { "type": "string", "enum": ["none", "malformed_share", "not_an_officer", "already_submitted", "commitment_mismatch", "already_unsealed", "unseal_failed"], "description": "why this share was refused; none when it was held" }
         }
       },
+      "KmsStatusView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "This card's nv-stx-kms unseal progress (SEAM-22 §3.14 UnsealProgress of GetMemberStatus, the progress subset; nv_stx_mgmt_api::kms::KmsStatusView): counts and the seal state only, never a share byte, a holder or officer identity, or which shares arrived.",
+        "required": ["state", "held", "threshold"],
+        "properties": {
+          "state": { "type": "string", "enum": ["sealed", "unsealed"] },
+          "held": { "type": "integer", "minimum": 0, "maximum": 16, "description": "distinct valid shares the KMS holds now (0 when unsealed or when no ceremony is under way)" },
+          "threshold": { "type": "integer", "minimum": 1, "maximum": 16, "description": "the manifest's threshold k" }
+        }
+      },
       "HealthView": {
         "type": "object",
         "additionalProperties": false,
@@ -2468,6 +2479,69 @@
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "PluginBindingCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "required": ["installation_id", "release_digest", "subscriptions"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "subscriptions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 26,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["hook", "mode"],
+              "properties": {
+                "hook": { "type": "string", "pattern": "^[a-z]+(\\.[a-z-]+)+$" },
+                "mode": { "type": "string", "enum": ["sync", "streaming", "async", "job", "best-effort"] },
+                "required": { "type": "boolean" },
+                "deadline_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
+              }
+            }
+          },
+          "settings": { "type": "object" }
+        }
+      },
+      "PluginBindingCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A plugin binding as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "required": ["binding_id", "generation"],
+        "properties": {
+          "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "TenantInstallationCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/plugin-installations (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.7 TenantInstallation): the admitted release to install for the tenant, by digest only (a name is never resolved), and the hooks its bindings may subscribe (1-26 distinct subscribable hook names). The release must be the one staged on the storage node. automatic_bucket_activation, when present, must be false; config is not accepted in slice 1 (the release is configless)",
+        "required": ["release_digest", "allowed_hooks"],
+        "properties": {
+          "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "allowed_hooks": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 26,
+            "items": { "type": "string", "pattern": "^[a-z]+(\\.[a-z-]+)+$" }
+          },
+          "automatic_bucket_activation": { "type": "boolean", "enum": [false] }
+        }
+      },
+      "TenantInstallationCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant installation as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "required": ["installation_id", "generation"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "LimitsPatch": {
         "type": "object",
         "additionalProperties": false,
@@ -2603,7 +2677,7 @@
       "UsageView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
+        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. A bucket is counted since its creation only when it was created while storage's metering switch was on (S4.19 PR-A); its level is the sum of every usage shard it has. A namespace's view (scope \"namespace\") also lists owners[]: per bucket owner homed in the caller's own tenant (an owner of another tenant or the system is never listed; its buckets stay in the sums), the sum of its buckets' levels, with counted false when any of them is uncounted (the sums then a lower bound). A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
         "required": ["scope", "dimensions"],
         "properties": {
           "scope": { "type": "string", "enum": ["namespace", "tenant"] },
@@ -2627,6 +2701,22 @@
                     "coverage": { "type": "string", "enum": ["complete", "partial"] },
                     "uncounted_buckets": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
                     "unreadable_namespaces": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                  }
+                },
+                "owners": {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["principal_id", "buckets", "committed", "reserved", "counted"],
+                    "properties": {
+                      "principal_id": { "type": "string" },
+                      "buckets": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                      "committed": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                      "reserved": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                      "counted": { "type": "boolean" }
+                    }
                   }
                 }
               }

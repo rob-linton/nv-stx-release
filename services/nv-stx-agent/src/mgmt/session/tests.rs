@@ -964,8 +964,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // The KMS relay hop (SEAM-17 §3.21.3) is served on a KMS card only, to CP-023's svc leaf (its own tests are
         // crate::mgmt::kms_relay's); this host runs no KMS role, so the route is absent here (checked below)
         // WP-D3-14 task 5: so is the officer unseal-share route (its own tests are crate::mgmt::kms_unseal's)
+        // and so is its status read
         if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH)
             || (method, path) == ("POST", nv_stx_mgmt_api::kms::UNSEAL_SHARES_PATH)
+            || (method, path) == ("GET", nv_stx_mgmt_api::kms::STATUS_PATH)
         {
             kms_card_only.push((method.to_owned(), path.to_owned()));
             continue;
@@ -1076,10 +1078,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
-    // 2 KMS-card-only rows (WP-M0-20 task 4c slice 2d's relay, WP-D3-14 task 5's unseal share): absent on this host,
-    // the concealed 404 for a verified caller whose role passes (the administrator; for the share route a
-    // node.kms-officer account, its role on a production node), a status its document lists
-    assert_eq!(kms_card_only.len(), 2, "{kms_card_only:?}");
+    // 3 KMS-card-only rows (WP-M0-20 task 4c slice 2d's relay, WP-D3-14 task 5's unseal share and its status read):
+    // absent on this host, the concealed 404 for a verified caller whose role passes (the administrator, one of the
+    // status row's four roles; for the share route a node.kms-officer account, its role on a production node), a
+    // status its document lists
+    assert_eq!(kms_card_only.len(), 3, "{kms_card_only:?}");
     crate::mgmt::kms_unseal::tests::officer_account(&h);
     let officer = format!("Bearer {}", login(&h, "officer"));
     for (method, path) in &kms_card_only {
@@ -1144,12 +1147,14 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "PATCH /v1/tenants/{tenant_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         "POST /v1/namespaces/{namespace_id}/jobs",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
         "POST /v1/system/membership/members/{node_id}/drain",
+        "POST /v1/tenants/{tenant_id}/plugin-installations",
         "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch
@@ -3931,7 +3936,14 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
         if row_dependency(r.operation.0).is_some() {
             table.push(r);
-        } else if r.feature == "API-B29" {
+        } else if r.feature == "API-B29"
+            && !matches!(
+                r.class,
+                nv_stx_mgmt_api::route::RouteClass::ProductDispatch { .. }
+            )
+        {
+            // S2.7 task 3 slice 1's two creates are CP-023's cluster rows (ct_mgt_35 checks their answers), not
+            // this node host's
             others.push(r);
         }
     }

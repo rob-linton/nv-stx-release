@@ -108,6 +108,7 @@ fn live(scope: NamespaceScope, namespace: Option<LiveNamespace>) -> RecoveryLive
         scope,
         namespace,
         buckets: HashMap::new(),
+        versioned: Default::default(),
     }
 }
 

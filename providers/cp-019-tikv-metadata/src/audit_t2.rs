@@ -4,7 +4,7 @@
 //! commits, and an aborted transaction consumes no seq: the head is gap-free (SEAM-18 §3.7).
 //!
 //! The order, before anything is written:
-//! 1. (review M2) refuse a scope whose purpose is not `AdminAudit`;
+//! 1. (review M2) refuse a scope whose purpose is not `AdminAudit` or (S4.2-B) a tenant target's `LimitsAdmin`;
 //! 2. (review M5) refuse a draft that no sealer batch could carry, before any read;
 //! 3. `get_for_update` the AuditHead `0x21` of `(scope, 0)` (absent: `next_seq` 1);
 //! 4. snapshot-read the newest AuditBatch `0x22` of `(scope, 0)` and decode its `last_audit_seq` with SEAM-18's batch
@@ -21,6 +21,7 @@
 use nv_stx_errors::{NvStxError, md, tel};
 use nv_stx_metadata::admin_audit::{
     AdminAuditBatchKey, AdminAuditEventKey, AdminAuditHeadKey, T2_PARTITION, admin_scope_of,
+    is_tenant_limits_admin,
 };
 use nv_stx_metadata::authority::{GuardedTxn, MdError, MetadataScope, ScopePurpose};
 use nv_stx_metadata::error::MdCodecError;
@@ -161,8 +162,15 @@ pub async fn append_admin_audit<T: GuardedTxn>(
     draft: AdminAuditDraft,
 ) -> Result<AdminAuditPosition, MdError> {
     // (a) SEAM-03 INV-MD-02: (review M2) only the AdminAudit purpose appends, and only on an Administrative,
-    // namespace-free scope (a tenant's or the system's): the purpose on a namespace scope is refused too
-    if scope.purpose() != ScopePurpose::AdminAudit {
+    // namespace-free scope (a tenant's or the system's): the purpose on a namespace scope is refused too. (S2.7 task 3
+    // slice 1, nv-stx3's T2 ruling) InstallationAdmin appends its own event in its own transaction, with the same rights.
+    // (S4.2-B, WP-D3-02 task 5) A tenant target's LimitsAdmin scope also appends, its tenant's change's T2 event in the
+    // change's own transaction; a namespace target's LimitsAdmin scope (T1) and every other purpose stay refused
+    if !matches!(
+        scope.purpose(),
+        ScopePurpose::AdminAudit | ScopePurpose::InstallationAdmin
+    ) && !is_tenant_limits_admin(scope)
+    {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
     admin_scope_of(scope)?;

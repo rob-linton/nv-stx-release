@@ -12,8 +12,8 @@
 //!   key, family, schema, R8, R12) and the R9 self-key check before the caller sees a field (INV-MD-05). A missing key
 //!   is `Ok(None)`; a store failure keeps its class (INV-MD-19).
 //!
-//! The scope and `at` checks run before the store is asked (`snapshot_scope`): a non-`ObjectIo` scope is
-//! `MD_SCOPE_VIOLATION`, an expired deadline `MD_DEADLINE`, an `at` past its hold bound `MD_SNAPSHOT_TOO_OLD`. `at` is
+//! The scope and `at` checks run before the store is asked (`snapshot_scope`): a scope that is neither `ObjectIo` nor
+//! (S4.3 PR-C C1) the read-only `RetireCensus` is `MD_SCOPE_VIOLATION`, an expired deadline `MD_DEADLINE`, an `at` past its hold bound `MD_SNAPSHOT_TOO_OLD`. `at` is
 //! an opaque `ReadTs` that only another snapshot's `read_ts()` mints, so it is never a number from client data. The
 //! snapshot keeps the scope `snapshot_scope` returns, whose deadline is the hold bound (at most `MAX_SNAPSHOT_HOLD`,
 //! below the GC `min_mvcc_history`), and `snapshot_key` rechecks it on every `get`: past it, `MD_DEADLINE` with no
@@ -40,17 +40,22 @@
 //! ```
 
 use core::future::Future;
+use std::sync::Arc;
 use std::time::Instant;
 
 use core::num::NonZeroU64;
 use nv_stx_errors::{NvStxError, md};
 
 use nv_stx_metadata::authority::{
-    MdError, MetadataScope, ReadSnapshot, ReadTs, RecordKey, ScanKey, ScanRows, ScopedRange,
-    SnapshotRecord, Versioned, snapshot_key, snapshot_range, snapshot_scope,
+    CensusCursor, CensusPage, CensusPart, MdError, MetadataScope, ReadSnapshot, ReadTs, RecordKey,
+    ScanKey, ScanRows, ScopePurpose, ScopedRange, SnapshotRecord, StagingLeasePage, Versioned,
+    directory_census_page, directory_census_range, snapshot_key, snapshot_range, snapshot_scope,
+    staging_lease_page, staging_lease_range,
 };
+use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
 
 use crate::authority::decode_record;
+use crate::gc_safepoint::BrokerLease;
 use crate::lb_adapter::PolicySnapshot;
 
 /// Opens raw read-only snapshots at one timestamp: `TikvAuthority` in production, an in-memory store in unit tests.
@@ -65,6 +70,12 @@ pub(crate) trait SnapshotSource: Send + Sync {
         &self,
         at: Option<u64>,
     ) -> impl Future<Output = Result<(u64, Self::Raw), MdError>> + Send;
+
+    /// (S4.3 C2) This source's broker lease, whose `check_read_ts` the retirement census's pin check runs; `None` for
+    /// a source without one (unit tests and bed tools, as `TikvAuthority::gc_enter`).
+    fn gc_lease(&self) -> Option<Arc<BrokerLease>> {
+        None
+    }
 }
 
 /// A §3.7b `ReadSnapshot` over one raw snapshot, under one scope.
@@ -73,14 +84,16 @@ pub struct ScopedSnapshot<S> {
     /// The scope `snapshot_scope` returned: the caller's, with the hold bound as its deadline.
     scope: MetadataScope,
     ts: NonZeroU64,
+    /// (S4.3 C2) The opening source's broker lease (`SnapshotSource::gc_lease`), for the census pin check.
+    gc: Option<Arc<BrokerLease>>,
 }
 
 /// Opens a [`ScopedSnapshot`] under `scope` from `src`: the checks first, then exactly one raw snapshot.
 ///
 /// # Errors
-/// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's deadline and `MD_SNAPSHOT_TOO_OLD`
-/// for an `at` past its hold bound, all before `src` is asked; `MD_AUTHORITY_UNAVAILABLE` if the store answers a
-/// timestamp of 0 (never a TSO); otherwise `src`'s failure class.
+/// `MD_SCOPE_VIOLATION` for a scope neither `ObjectIo` nor `RetireCensus`, `MD_DEADLINE` past the scope's deadline and
+/// `MD_SNAPSHOT_TOO_OLD` for an `at` past its hold bound, all before `src` is asked; `MD_AUTHORITY_UNAVAILABLE` if the
+/// store answers a timestamp of 0 (never a TSO); otherwise `src`'s failure class.
 pub(crate) async fn open<Src: SnapshotSource>(
     src: &Src,
     scope: &MetadataScope,
@@ -95,6 +108,7 @@ pub(crate) async fn open<Src: SnapshotSource>(
         raw,
         scope: kept,
         ts,
+        gc: src.gc_lease(),
     })
 }
 
@@ -122,6 +136,8 @@ pub(crate) fn scoped_from_open<S: PolicySnapshot>(
         raw,
         scope: kept,
         ts,
+        // an exec view (ObjectIo) runs no census; its pin check would still read the SafePoint in the snapshot
+        gc: None,
     })
 }
 
@@ -203,6 +219,69 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
                 Ok((R::Key::decode_under(&self.scope, &k)?, row))
             })
             .collect()
+    }
+
+    async fn scan_directory_census(
+        &mut self,
+        part: CensusPart,
+        after: Option<CensusCursor>,
+        limit: u32,
+    ) -> Result<CensusPage, MdError> {
+        // SEAM-03 INV-MD-62: (R-S43C1) the deadline, the purpose, the limit and both bounds (the cursor re-checked inside
+        // this snapshot's own range) before a read
+        let range =
+            directory_census_range(&self.scope, part, after.as_ref(), limit, Instant::now())?;
+        let pairs = self.raw.scan(range.start, range.end, limit).await?;
+        // SEAM-03 INV-MD-05: every returned row passes the §3.5 owner check and R9 against its key; one failure fails
+        // the page (a row stamped for another namespace is MD_OWNERSHIP_MISMATCH, never skipped)
+        directory_census_page(&self.scope, part, pairs, limit, |k, v| {
+            self.verified(k, decode_record::<RecordDirectoryEntry>(k, v)?)
+        })
+    }
+
+    async fn scan_staging_leases(
+        &mut self,
+        after: Option<CensusCursor>,
+        limit: u32,
+    ) -> Result<StagingLeasePage, MdError> {
+        // SEAM-03 INV-MD-62: (R-S43C1) as `scan_directory_census`, over `ns ‖ 0x24 ‖ *`
+        let range = staging_lease_range(&self.scope, after.as_ref(), limit, Instant::now())?;
+        let pairs = self.raw.scan(range.start, range.end, limit).await?;
+        // SEAM-03 INV-MD-05: the family has no registered value schema, so only the §3.5 header is decoded, with the
+        // owner stamp checked against the key before any field is used
+        staging_lease_page(&self.scope, pairs, limit, |k, v| {
+            crate::authority::decode_header(k, v)
+        })
+    }
+
+    async fn census_pin_blocks(&mut self) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-62: the hold bound, before any read
+        if self.scope.deadline().expired(Instant::now()) {
+            return Err(NvStxError::builder(md::MD_DEADLINE).build());
+        }
+        // SEAM-03 INV-MD-02: (R-S43C1-d) the pin check exists under the RetireCensus purpose only, for the scope's own
+        // namespace (both from the kernel's grant, never from a caller's field)
+        if self.scope.purpose() != ScopePurpose::RetireCensus {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let (Some(tenant), Some(namespace)) = (self.scope.tenant_id(), self.scope.namespace_id())
+        else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        let census_ts = self.ts.get();
+        // SEAM-03 OD-MD-35: never a census read at or below the SafePoint this broker last read
+        if let Some(gc) = &self.gc {
+            gc.check_read_ts(census_ts)?;
+        }
+        // SEAM-03 INV-MD-07: (R-S43C1-d) the deployment-domain lease rows are read here, inside CP-019, in this same
+        // snapshot; the RetireCensus scope's family gate still admits none of them, and only the bool leaves
+        crate::gc_safepoint::census_pin_blocks(
+            &mut self.raw,
+            tenant.as_bytes(),
+            namespace.as_bytes(),
+            census_ts,
+        )
+        .await
     }
 }
 

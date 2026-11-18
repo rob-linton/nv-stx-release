@@ -5700,6 +5700,12 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S1.18 cluster session verifier step 3 (SEAM-03 owner's ruling of 13 November 2026): the read-only cluster session
     // grant, built only by the kernel's `mint_cluster_session_read_grant` (kernel feature `cluster-session-mint`)
     ("ClusterSessionReadGrant", "mint"),
+    // S2.7 task 3 (SEAM-02 owner's ruling of 14 November 2026): the bucket-binding grant, built only by the kernel's
+    // `mint_bucket_binding_grant` (kernel feature `bucket-binding-mint`)
+    ("BucketBindingGrant", "mint"),
+    // S2.7 task 3 slice 1 (SEAM-03 owner's ruling of 14 November 2026): the tenant-installation grant, built only by the
+    // kernel's `mint_tenant_installation_grant` (kernel feature `installation-admin-mint`)
+    ("TenantInstallationGrant", "mint"),
     // S4.18 B4 (SEAM-03 owner nv-stx5): the backup-policy grant, built only by the kernel's `mint_backup_policy_grant`
     // (kernel feature `backup-policy-mint`)
     ("BackupPolicyGrant", "mint"),
@@ -8229,6 +8235,8 @@ mod tests {
                 "buffers",
                 "recovery-mint",
                 "outbox-scan-mint",
+                "bucket-binding-mint",
+                "installation-admin-mint",
             ] {
                 p.features.insert(feat.into(), vec![]);
             }
@@ -8240,7 +8248,14 @@ mod tests {
                 .insert("data-path".into(), vec![format!("nv-stx-kernel/{feat}")]);
             p
         };
-        for feat in ["outbox-scan-mint", "recovery-mint"] {
+        // S2.7 task 3 (nv-stx's SEAM-01 ruling of 14 November 2026): bucket-binding-mint is storage's alone too
+        // S2.7 task 3 slice 1: installation-admin-mint likewise
+        for feat in [
+            "outbox-scan-mint",
+            "recovery-mint",
+            "bucket-binding-mint",
+            "installation-admin-mint",
+        ] {
             let ok = ws(vec![kernel(), via_feature("nv-stx-storage", feat)]);
             let f = check_feature_grants(&ok, &l);
             assert!(f.ok(), "storage {feat}: {f:?}");
@@ -8264,6 +8279,16 @@ mod tests {
             feature_closure(storage, "bed-config-source")
                 .contains("nv-stx-kernel/outbox-scan-mint"),
             "storage's data path enables the grant mint"
+        );
+        assert!(
+            feature_closure(storage, "provider-cp-019")
+                .contains("nv-stx-kernel/bucket-binding-mint"),
+            "storage's CP-019 build enables the bucket-binding mint"
+        );
+        assert!(
+            feature_closure(storage, "provider-cp-019")
+                .contains("nv-stx-kernel/installation-admin-mint"),
+            "storage's CP-019 build enables the installation-admin mint"
         );
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");
@@ -9364,6 +9389,8 @@ mod tests {
             "InstallationId",
             // the login transaction ID (WP-D3-07 slice 4b, XO GO option 4, code first)
             "LoginTransactionId",
+            // the dump capture ID (S2.11 slice 2, XO rulings of 17 November 2026, code first)
+            "CaptureId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -9399,7 +9426,7 @@ mod tests {
             Some(
                 [
                     "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E",
-                    "0x00A3", "0x00D0", "0x00D5"
+                    "0x00A3", "0x00A8", "0x00D0", "0x00D5"
                 ]
                 .map(String::from)
                 .to_vec()
@@ -9407,9 +9434,12 @@ mod tests {
         );
     }
 
-    /// S1.7 PR-2 (nv-stx ruling of 10 November 2026, condition 4): `InstallationId` 0x0042 is the agent's alone.
-    /// DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and the
-    /// verifier. ALLOW: the agent's row holds it and the agent's generate call passes.
+    /// S1.7 PR-2, as amended (nv-stx amended ruling of 14 November 2026): `InstallationId` 0x0042 for a SYSTEM
+    /// installation (host journal 0x8032) is minted by nv-stx-agent alone, through `[mint.kinds]`; for a TENANT
+    /// installation (MD 0x07) by the nv-stx-storage kernel alone, through `ids::mint` (`STORAGE_PILOT_ISSUED`); no other
+    /// crate mints it. DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and
+    /// the verifier. ALLOW: the agent's row holds it, the agent's generate call passes, and the storage kernel's pilot
+    /// list names it.
     #[test]
     fn ct_ws_23_only_the_agent_mints_installation_ids() {
         let l = layers();
@@ -9440,6 +9470,17 @@ mod tests {
             }
             assert!(mint_call_violations("nv-stx-agent", src, &l).is_empty());
         }
+        // the amended ruling's storage half: the kernel's STORAGE_PILOT_ISSUED list names InstallationKind (0x0042)
+        let ids = include_str!("../../../crates/nv-stx-kernel/src/ids.rs");
+        let pilot = ids
+            .split_once("pub const STORAGE_PILOT_ISSUED: &[u16] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .unwrap_or_default();
+        assert!(
+            pilot.contains("<nv_stx_types::id::InstallationKind as IdKind>::KIND_CODE"),
+            "STORAGE_PILOT_ISSUED: {pilot}"
+        );
     }
 
     /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,

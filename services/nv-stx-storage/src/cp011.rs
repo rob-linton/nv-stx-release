@@ -264,6 +264,12 @@ impl RecordSealer for Cp011Sealer {
         // entry's `key_ref`, which a retirement census counts)
         self.batch.as_ref().map(|b| b.lease().key().to_bytes())
     }
+
+    fn last_lease_deadline_boottime_ns(&self) -> Option<u64> {
+        // S4.3 C2 (R-S43C1-c): the same lease's CLOCK_BOOTTIME local deadline, for the publication guard; in process
+        // only, never written
+        self.batch.as_ref().map(|b| b.lease().deadline().as_nanos())
+    }
 }
 
 /// Opens records for every GET of the process (module doc, GET); shared by the read path's workers.
@@ -657,6 +663,8 @@ fn wall_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
+
+pub(crate) mod retire_census;
 
 #[cfg(test)]
 pub(crate) mod tests;

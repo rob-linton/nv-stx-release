@@ -1038,6 +1038,7 @@ fn cli_calls_resolve_to_their_operations() {
             "keys unseal-share submit",
             client.unseal_share_head(33).unwrap(),
         ),
+        ("keys unseal-share status", get(Command::UnsealStatus)),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
         (
