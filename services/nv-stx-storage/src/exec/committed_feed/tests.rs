@@ -3107,7 +3107,7 @@ mod s32_output_port {
         let bucket_text = String::from_utf8(hex(bucket().as_bytes())).unwrap();
         let expected = |kind: &str, seq: u64| {
             format!(
-                "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v3\",\"key\":\"k1\",\"sha256\":\"{oracle}\",\"size\":{SIZE},\"version_kind\":\"{kind}\",\"version_seq\":{seq}}}"
+                "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v4\",\"key\":\"k1\",\"sha256\":\"{oracle}\",\"size\":{SIZE},\"version_kind\":\"{kind}\",\"version_seq\":{seq}}}"
             )
         };
         let mut grant = live(1);
