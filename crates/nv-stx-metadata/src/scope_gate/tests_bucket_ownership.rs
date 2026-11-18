@@ -278,3 +278,36 @@ fn s419_t3_bucket_ownership_admin_reads_role_bindings_and_its_principals_only() 
         "a transfer scope with no bucket or target",
     );
 }
+
+/// (S4.19 PR-B) ALLOW: a point get of any of its own bucket's counter shards (any dimension, any shard number), and the
+/// 0x03 / 0x61 range reads of its namespace. DENY: a point get of another bucket's shard, and any 0x61 write (no fence,
+/// no level is written by a transfer).
+#[test]
+fn s419_prb_bucket_ownership_admin_reads_its_buckets_counter_shards_and_writes_none() {
+    use crate::authority::UsageCounterShardKey;
+    use crate::records::quota::UsageCounterShard;
+    let s = bo_scope(2, BUCKET);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let shard = |b: [u8; 16], dimension: u16, shard: u16| {
+        UsageCounterShardKey {
+            bucket: BucketId::from_bytes(b).unwrap(),
+            dimension,
+            shard,
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    for (d, n) in [(4, 0), (4, 7), (4, 63), (1, 0)] {
+        g.get::<UsageCounterShard>(&shard(BUCKET, d, n)).unwrap();
+    }
+    g.scan_of::<UsageCounterShard>().unwrap();
+    g.scan_of::<BucketRecord>().unwrap();
+    scope_violation(
+        g.get::<UsageCounterShard>(&shard([0x3C; 16], 4, 0)),
+        "another bucket's shard",
+    );
+    scope_violation(
+        g.put(&shard(BUCKET, 4, 0), &UsageCounterShard::default(), None),
+        "a shard write",
+    );
+}
