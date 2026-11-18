@@ -137,7 +137,6 @@ fn unavailable(why: &'static str, e: &MdError) -> NvStxError {
 pub const HELD_RETRY_AFTER_MS: u32 = 1_000;
 
 /// The retryable refusal a held key's not-found read answers (S3 503 with `Retry-After`).
-#[must_use]
 pub fn held_refusal() -> NvStxError {
     NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE)
         .retry_after(HELD_RETRY_AFTER_MS)
