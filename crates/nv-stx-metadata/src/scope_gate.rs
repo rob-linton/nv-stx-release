@@ -219,6 +219,7 @@ use crate::authority::StripeScope;
 use crate::authority::TenantRecordKey;
 use crate::authority::Versioned;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
+use crate::outbox::EventClass;
 use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
 };
@@ -226,7 +227,8 @@ use crate::records::idempotency::IdempotencyRecord;
 use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
 use crate::records::infra_audit::{FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD};
 use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
-use crate::records::outbox::OutboxConsumer;
+use crate::records::limits_changed::LimitsChanged;
+use crate::records::outbox::{OutboxConsumer, OutboxEvent, class_of};
 use crate::records::role_binding::{
     FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
@@ -662,6 +664,11 @@ pub struct ScopeGate {
     /// (S4.19 T3) Whether the scope is a namespace target's `LimitsAdmin` scope: then the namespace of its `header` is
     /// the one namespace whose `0x61` shards (`scope_kind` `0x03`) it may read and write.
     limits_ns: bool,
+    /// (S4.19 T3 follow-up) A namespace target's `LimitsAdmin`: whether this transaction wrote its GrantInstance `0x62`
+    /// (an install or change): only then may it append `limits.changed`.
+    limits_installed: bool,
+    /// (S4.19 T3 follow-up) Whether this transaction appended its one `limits.changed`.
+    limits_emitted: bool,
 }
 
 /// (S4.19 T3) The BudgetGrantAdmin pins.
@@ -914,6 +921,8 @@ impl ScopeGate {
             limits_ns: scope.purpose() == ScopePurpose::LimitsAdmin
                 && scope.limits_namespace().is_some()
                 && scope.limits_namespace() == n,
+            limits_installed: false,
+            limits_emitted: false,
         })
     }
 
@@ -1006,6 +1015,43 @@ impl ScopeGate {
             && own.is_some()
             && tail.first() == Some(&QUOTA_SCOPE_NAMESPACE)
             && tail.get(1..17) == own
+    }
+
+    /// (S4.19 T3 follow-up) Under `LimitsAdmin`: whether the OutboxEvent `v` (its key already pinned to partition 0 of
+    /// the scope's own header) may be appended: `audit.required` (the document write's T1 row), or one `limits.changed`
+    /// on a namespace target, after this transaction wrote its GrantInstance, whose data decodes and names the scope's
+    /// own namespace. Anything else (another class, an undecodable body or data, another namespace, a second event, no
+    /// install in this transaction) is refused.
+    fn limits_event_ok<R: Record>(&mut self, v: &R) -> bool {
+        if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_OUTBOX_EVENT {
+            return false;
+        }
+        let mut body = Vec::new();
+        if v.encode_body(&mut body).is_err() {
+            return false;
+        }
+        let Ok(e) = <OutboxEvent as ::prost::Message>::decode(body.as_slice()) else {
+            return false;
+        };
+        match class_of(&e.r#type) {
+            Some(EventClass::AuditRequired) => true,
+            Some(EventClass::LimitsChanged) => {
+                let own = self
+                    .header
+                    .get(self.header.len().saturating_sub(16)..)
+                    .filter(|n| n.len() == 16);
+                // SEAM-03 INV-MD-02: (nv-stx5's condition 2) its own namespace only, never another's scope ID
+                let ok = self.limits_ns
+                    && self.limits_installed
+                    && !self.limits_emitted
+                    && own.is_some()
+                    && LimitsChanged::decode_data(&e.data)
+                        .is_ok_and(|d| Some(d.scope_id.as_slice()) == own);
+                self.limits_emitted |= ok;
+                ok
+            }
+            _ => false,
+        }
     }
 
     /// Under `LbAdapter` (S4.20 slice 1): `key` (of `family`, already checked to be this scope's) is one the meter
@@ -1456,7 +1502,15 @@ impl ScopeGate {
                 FAMILY_ADMIN_AUDIT_HEAD => expected.is_some() && self.limits_tenant,
                 // SEAM-21 INV-ADM-03: (S4.19 T3) the accepted grant's install: its instance and its OWN namespace's
                 // shards, inserted or moved by compare-and-set; a bucket shard (0x04) is never written here
-                FAMILY_GRANT_INSTANCE => expected.is_some(),
+                FAMILY_GRANT_INSTANCE => {
+                    let ok = expected.is_some();
+                    self.limits_installed |= ok && self.limits_ns;
+                    ok
+                }
+                // SEAM-21 INV-ADM-17: (S4.19 T3 follow-up, SEAM-03 owner nv-stx5's condition 2) an outbox event is
+                // inserted and is either the document write's T1 `audit.required` or, after this transaction wrote its
+                // namespace's GrantInstance, the one `limits.changed` of its OWN namespace; any other class is refused
+                FAMILY_OUTBOX_EVENT => expected == Some(None) && self.limits_event_ok(v),
                 FAMILY_USAGE_COUNTER_SHARD => {
                     expected.is_some()
                         && self.own_namespace_shard(

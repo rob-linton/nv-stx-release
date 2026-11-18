@@ -128,6 +128,8 @@ struct EnforceSteps {
     accept: nv_stx_metadata::authority::MetadataScope,
     grant_id: nv_stx_types::id::GrantId,
     envelope_id: nv_stx_types::id::GrantId,
+    limits_event_id: nv_stx_types::id::OutboxEventId,
+    policy_generation: u64,
     audit: IssueAuditContext,
 }
 
@@ -139,6 +141,8 @@ impl EnforceSteps {
             accept_scope: &self.accept,
             grant_id: self.grant_id,
             envelope_id: self.envelope_id,
+            limits_event_id: self.limits_event_id,
+            policy_generation: self.policy_generation,
             audit: self.audit,
         }
     }
@@ -561,7 +565,14 @@ impl ProductHandler {
             Some(scope.namespace),
             deadline,
         )?;
-        // CommitId (0x0013), GrantId (0x00B1) and AuditEventId (0x00A3) are the storage kernel's to mint (SEAM-02)
+        // the install's limits.changed carries the namespace's policy generation as the live view holds it (the doc
+        // write's audit reads the same source)
+        let policy_generation = live
+            .namespace
+            .as_ref()
+            .map_or(0, |n| n.policy_generation.get());
+        // CommitId (0x0013), GrantId (0x00B1), AuditEventId (0x00A3) and OutboxEventId (0x0022) are the storage kernel's
+        // to mint (SEAM-02)
         let mut entropy = crate::exec::entropy::OsEntropy::new();
         let mut commit = || {
             nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::CommitKind>(
@@ -580,9 +591,13 @@ impl ProductHandler {
             nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::AuditEventKind>(
                 &mut entropy,
             ),
+            nv_stx_kernel::ids::mint::<
+                nv_stx_kernel::ids::Storage,
+                nv_stx_types::id::OutboxEventKind,
+            >(&mut entropy),
         );
-        let (Ok(grant_id), Ok(envelope_id), Ok(event_id)) = ids else {
-            tracing::error!("SCC limits update: no GrantId or AuditEventId drawn");
+        let (Ok(grant_id), Ok(envelope_id), Ok(event_id), Ok(limits_event_id)) = ids else {
+            tracing::error!("SCC limits update: no GrantId, AuditEventId or OutboxEventId drawn");
             return Err(err::ERR_INTERNAL);
         };
         let actor = input.caller.principal;
@@ -604,6 +619,8 @@ impl ProductHandler {
             ),
             grant_id,
             envelope_id,
+            limits_event_id,
+            policy_generation,
             audit: IssueAuditContext {
                 event_id,
                 occurred_ns: crate::exec::audit_s1::wall_ns(),

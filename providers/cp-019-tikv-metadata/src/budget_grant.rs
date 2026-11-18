@@ -23,8 +23,12 @@
 //! A failure after step 2 leaves the committed steps in place; the PUT's retry under the same key finds the grant
 //! with equal amounts and finishes the remaining steps as no-ops or completions (no reconciler in this slice).
 //!
-//! Gaps (fail closed, listed in the slice report): no `limits.changed` emitter exists, so none is emitted; the tenant
-//! envelope is written once and never refreshed by a tenant limits change; a decrease (reclaim) is not offered.
+//! (S4.19 T3 follow-up, SEAM-21 §3.8.3) The INSTALL transaction that writes or changes the instance also appends one
+//! `limits.changed { Namespace, namespace_id, grant_generation }` (`limits-changed.v1.proto`) to the namespace's outbox
+//! partition 0; an install that finds the same generation and fence already Active writes and emits nothing.
+//!
+//! Gaps (fail closed, listed in the slice report): the tenant envelope is written once and never refreshed by a tenant
+//! limits change; a decrease (reclaim) is not offered; bucket and principal scopes emit no `limits.changed` yet.
 
 use std::collections::BTreeMap;
 
@@ -34,10 +38,11 @@ use nv_stx_errors::{NvStxError, adm, auz, err, md, tel};
 use nv_stx_metadata::authority::{
     BudgetGrantKey, GrantInstanceKey, GuardedTxn, InfraAuditEventKey, InfraAuditEventRow,
     InfraAuditHeadKey, InfraAuditHeadRow, LimitsConfigKey, MAX_BUDGET_GRANT_SCAN, MdError,
-    MetadataAuthority, MetadataScope, PrincipalKey, ScopePurpose, ScopedRange, TenantRecordKey,
-    TxnOptions, UsageCounterShardKey, Versioned,
+    MetadataAuthority, MetadataScope, OutboxEventDraft, PrincipalKey, ScopePurpose, ScopedRange,
+    TenantRecordKey, TxnOptions, UsageCounterShardKey, Versioned,
 };
 use nv_stx_metadata::error::MdCodecError;
+use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::admin_audit::{AdminAuditEvent, AdminAuditHead};
 use nv_stx_metadata::records::budget_grant::{
     BudgetGrant, GRANT_KIND_NAMESPACE, GRANT_KIND_TENANT_ENVELOPE, GRANT_STATE_ACCEPTED,
@@ -45,12 +50,15 @@ use nv_stx_metadata::records::budget_grant::{
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::infra_audit::INFRA_AUDIT_PARTITION;
+use nv_stx_metadata::records::limits_changed::LimitsChanged;
 use nv_stx_metadata::records::limits_config::LimitsConfigDocument;
 use nv_stx_metadata::records::quota::UsageCounterShard;
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_telemetry::audit::proto::ReserveTier;
 use nv_stx_telemetry::audit::reserve::tier_of;
-use nv_stx_types::id::{AuditEventId, GrantId, NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{
+    AuditEventId, CommitId, GrantId, NamespaceId, OutboxEventId, PrincipalId, TenantId,
+};
 
 use crate::bucket_admin::{BucketAdminTxn, integrity, refuse};
 use crate::budget_grant_audit::{BudgetGrantIssuedFacts, budget_grant_issued_event};
@@ -97,6 +105,12 @@ pub struct EnforceFirst<'a> {
     pub grant_id: GrantId,
     /// Another fresh GrantId, never `grant_id`; used only when the tenant has no envelope yet.
     pub envelope_id: GrantId,
+    /// (S4.19 T3 follow-up) A fresh OutboxEventId (SEAM-02 0x0022, storage kernel mint) for the install's
+    /// `limits.changed`; used only when the install writes.
+    pub limits_event_id: OutboxEventId,
+    /// (S4.19 T3 follow-up) The namespace's policy generation as the dispatch read it: the `limits.changed` event's
+    /// `policy_generation`.
+    pub policy_generation: u64,
     /// The issue record's facts.
     pub audit: IssueAuditContext,
 }
@@ -649,11 +663,23 @@ pub(crate) async fn stage_issue<T: GuardedTxn>(
     Ok((Some(issued), true))
 }
 
+/// (S4.19 T3 follow-up) The outbox facts of the install's `limits.changed` (the rest are the install's own).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InstallEvent {
+    pub(crate) event_id: OutboxEventId,
+    /// Advisory (ordering is the commit order): the change's wall-clock time.
+    pub(crate) time_ns: i64,
+    /// The install scope's own CommitId.
+    pub(crate) commit_id: Option<CommitId>,
+    pub(crate) policy_generation: u64,
+}
+
 /// Step 3 inside the install scope's transaction (module docs). The `bool` is whether anything was queued.
 pub(crate) async fn stage_install<T: GuardedTxn>(
     txn: &mut T,
     namespace: NamespaceId,
     issued: &Issued,
+    event: &InstallEvent,
 ) -> Result<((), bool), MdError> {
     let key = GrantInstanceKey {
         grant_kind: GRANT_KIND_NAMESPACE,
@@ -709,6 +735,22 @@ pub(crate) async fn stage_install<T: GuardedTxn>(
         };
         txn.put_if_revision(&skey, &body, shard.map(|v| v.revision))?;
     }
+    // SEAM-21 INV-ADM-17: (§3.8.3, S4.19 T3 follow-up) the transaction that installs or changes the namespace's enforced
+    // limits emits exactly one `limits.changed` at the installed grant generation, the value `/limits` reports as
+    // `enforced_generation` (never the configured document's); the no-op return above emits nothing
+    let data = LimitsChanged::namespace(*namespace.as_bytes(), issued.generation).encode_data()?;
+    // SEAM-03 INV-MD-30: a namespace-level event: partition 0, at the head's next order through `emit` (INV-MD-31)
+    txn.emit(OutboxEventDraft {
+        event_id: event.event_id,
+        class: EventClass::LimitsChanged,
+        partition: 0,
+        time_ns: event.time_ns,
+        commit_id: event.commit_id,
+        policy_generation: event.policy_generation,
+        trace_id: None,
+        data,
+    })
+    .await?;
     Ok(((), true))
 }
 
@@ -803,7 +845,13 @@ where
     let mut txn = authority
         .begin(s, TxnOptions::publication(s.deadline()))
         .await?;
-    let r = stage_install(&mut txn, namespace, &issued).await;
+    let event = InstallEvent {
+        event_id: enforce.limits_event_id,
+        time_ns: enforce.audit.occurred_ns,
+        commit_id: s.self_marked_commit().copied(),
+        policy_generation: enforce.policy_generation,
+    };
+    let r = stage_install(&mut txn, namespace, &issued, &event).await;
     settle(txn, r).await?;
     // 4. ACCEPT
     let s = enforce.accept_scope;

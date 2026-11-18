@@ -82,6 +82,8 @@ pub mod limits_config;
 pub mod quota;
 // S4.19 (WP-D3-19 task 3): BudgetGrant infrastructure 0x0A and GrantInstance 0x62 (pilot schemas 0x1505, 0x1506).
 pub mod budget_grant;
+// S4.19 T3 follow-up (SEAM-21 §3.8.3): the `limits.changed` outbox event data (`limits-changed.v1.proto`).
+pub mod limits_changed;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
 pub mod identity_mapping;
 // The SEAM-14 §3.14 namespace folder security: FolderSecurity 0x40 and SecurityDescriptor 0x41 (S4.7; pilot

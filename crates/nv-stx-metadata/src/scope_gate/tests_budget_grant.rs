@@ -452,3 +452,129 @@ fn s419_t3_limits_admin_range_reads_its_own_grant_instances_only() {
         "a namespace target's shard range read",
     );
 }
+
+/// (S4.19 T3 follow-up; nv-stx5's condition 2) ALLOW under a namespace target's LimitsAdmin: after its GrantInstance
+/// write, one `limits.changed` of its OWN namespace inserted in partition 0; PRESERVE: the doc write's T1
+/// `audit.required`. DENY: `limits.changed` before any instance write, a second one, one naming another namespace, one
+/// whose data does not decode, one filed under another namespace's outbox, another event class, an overwrite, and a
+/// tenant target's `limits.changed`.
+#[test]
+fn s419_t3_limits_admin_appends_limits_changed_for_its_own_namespace_only() {
+    use crate::authority::OutboxEventKey;
+    use crate::outbox::EventClass;
+    use crate::records::limits_changed::LimitsChanged;
+    use crate::records::outbox::{OutboxEvent, event_type};
+    use nv_stx_types::id::OutboxEventId;
+    let s = MetadataScope::for_test_limits_admin(
+        tenant(),
+        Some(ns(2)),
+        commit(),
+        deadline(),
+        Some(actor()),
+    );
+    let key = |order: u64, under: &MetadataScope| {
+        OutboxEventKey {
+            partition: 0,
+            commit_order: order,
+            event: OutboxEventId::from_bytes([0xE2; 16]).unwrap(),
+        }
+        .encode(under)
+        .unwrap()
+    };
+    // a body `emit` would write (its own rules pass), so each DENY below is the gate's, never the body codec's
+    let ev = |class: EventClass, data: Vec<u8>| OutboxEvent {
+        id: vec![0xE2; 16],
+        r#type: event_type(class),
+        commit_order: 1,
+        policy_generation: 1,
+        data,
+        ..OutboxEvent::default()
+    };
+    let own = || {
+        ev(
+            EventClass::LimitsChanged,
+            LimitsChanged::namespace(*ns(2).as_bytes(), 1)
+                .encode_data()
+                .unwrap(),
+        )
+    };
+    let instance = GrantInstanceKey {
+        grant_kind: 0x01,
+        grant: GrantId::from_bytes([0x47; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    // DENY before the install: no instance written in this transaction
+    let mut g = ScopeGate::new(&s).unwrap();
+    scope_violation(
+        g.put(&key(1, &s), &own(), Some(None)),
+        "limits.changed before any instance write",
+    );
+    // PRESERVE: the doc write's T1 audit row (no install in its transaction)
+    g.put(
+        &key(1, &s),
+        &ev(EventClass::AuditRequired, b"t1".to_vec()),
+        Some(None),
+    )
+    .unwrap();
+    // DENY on a gate that installed: every wrong event first, then the ALLOW, then a second one
+    let mut g = ScopeGate::new(&s).unwrap();
+    g.put(&instance, &GrantInstance::default(), Some(None))
+        .unwrap();
+    let other_ns = ev(
+        EventClass::LimitsChanged,
+        LimitsChanged::namespace(*ns(3).as_bytes(), 1)
+            .encode_data()
+            .unwrap(),
+    );
+    scope_violation(
+        g.put(&key(1, &s), &other_ns, Some(None)),
+        "limits.changed naming another namespace",
+    );
+    scope_violation(
+        g.put(
+            &key(1, &s),
+            &ev(EventClass::LimitsChanged, vec![0x12, 0x10, 0x11]),
+            Some(None),
+        ),
+        "limits.changed data that does not decode",
+    );
+    scope_violation(
+        g.put(
+            &key(1, &scope(ScopePurpose::ObjectIo, 3)),
+            &own(),
+            Some(None),
+        ),
+        "limits.changed in another namespace's outbox",
+    );
+    for class in [
+        EventClass::RoutingInvalidate,
+        EventClass::ObjectCommitted,
+        EventClass::MeteringEvidence,
+        EventClass::BucketConfigChanged,
+    ] {
+        scope_violation(
+            g.put(&key(1, &s), &ev(class, Vec::new()), Some(None)),
+            "another event class",
+        );
+    }
+    scope_violation(
+        g.put(&key(1, &s), &own(), Some(Some(1))),
+        "an event overwrite",
+    );
+    // ALLOW: the install's one event
+    g.put(&key(1, &s), &own(), Some(None)).unwrap();
+    // DENY a second one in the same transaction
+    scope_violation(
+        g.put(&key(2, &s), &own(), Some(None)),
+        "a second limits.changed",
+    );
+    // DENY a tenant target's: it installs nothing and has no namespace
+    let tenant_target =
+        MetadataScope::for_test_limits_admin(tenant(), None, commit(), deadline(), Some(actor()));
+    let mut tg = ScopeGate::new(&tenant_target).unwrap();
+    scope_violation(
+        tg.put(&key(1, &s), &own(), Some(None)),
+        "a tenant target's limits.changed",
+    );
+}

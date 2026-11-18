@@ -84,6 +84,8 @@ impl Steps {
             accept_scope: &self.accept,
             grant_id: self.grant_id,
             envelope_id: GrantId::from_bytes([0xE7; 16]).unwrap(),
+            limits_event_id: OutboxEventId::from_bytes([0xE2; 16]).unwrap(),
+            policy_generation: 1,
             audit: IssueAuditContext {
                 event_id: AuditEventId::from_bytes([0xA7; 16]).unwrap(),
                 occurred_ns: 1_800_000_000_000_000_000,
@@ -806,4 +808,150 @@ fn deny_step_scopes_that_are_not_this_changes() {
     }
     assert_eq!(mem.begins(), 0, "every refusal came before a transaction");
     assert_nothing_written(&mem, 2);
+}
+
+// ---- S4.19 T3 follow-up: limits.changed (SEAM-21 §3.8.3) in the install transaction ----
+
+/// Namespace `ns`'s partition-0 `limits.changed` events, in commit order (the key's header is the namespace's own:
+/// an event filed under any other namespace is not counted here).
+fn limits_events(mem: &Mem, ns: u8) -> Vec<nv_stx_metadata::records::outbox::OutboxEvent> {
+    use nv_stx_metadata::authority::OutboxPartitionHeadKey;
+    let s = scope_as(Some(ns), 0x70, actor());
+    // head key = header ‖ 0x71 ‖ partition (2 bytes); an event key = header ‖ 0x70 ‖ partition ‖ order ‖ id
+    let head = OutboxPartitionHeadKey { partition: 0 }.encode(&s).unwrap();
+    let mut prefix = head[..head.len() - 3].to_vec();
+    prefix.extend_from_slice(&[0x70, 0, 0]);
+    mem.snapshot()
+        .into_iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, v)| {
+            crate::authority::decode_record::<nv_stx_metadata::records::outbox::OutboxEvent>(&k, &v)
+                .unwrap()
+                .record
+        })
+        .filter(|e| {
+            nv_stx_metadata::records::outbox::class_of(&e.r#type) == Some(EventClass::LimitsChanged)
+        })
+        .collect()
+}
+fn enforced(mem: &Mem, ns: u8) -> Option<u64> {
+    block_on(read_scope_limits(
+        mem,
+        &scope_as(Some(ns), 0x70, actor()),
+        GEN,
+    ))
+    .unwrap()
+    .enforced_generation
+}
+
+/// ALLOW (nv-stx8's conditions 1 and 2, nv-stx5's 1 and 3): the PUT that installs a grant appends exactly ONE
+/// `limits.changed` to its own namespace's partition 0, under the install scope's CommitId, whose data decodes to
+/// `{ Namespace, namespace_id, limits_generation }` with `limits_generation` = the `/limits` `enforced_generation`;
+/// no other namespace's outbox gets one.
+#[test]
+fn allow_an_install_appends_one_limits_changed_at_the_enforced_generation() {
+    let mem = owned();
+    put(&mem, 2, 0, 4096, 51).unwrap();
+    let ev = limits_events(&mem, 2);
+    assert_eq!(ev.len(), 1);
+    let e = &ev[0];
+    assert_eq!(e.partition, 0);
+    assert_eq!(e.id, vec![0xE2; 16]);
+    assert_eq!(e.commit_id, commit(0xB2).as_bytes().to_vec());
+    let d = LimitsChanged::decode_data(&e.data).unwrap();
+    assert_eq!(d, LimitsChanged::namespace(*namespace(2).as_bytes(), 1));
+    assert_eq!(enforced(&mem, 2), Some(d.limits_generation));
+    assert!(limits_events(&mem, 3).is_empty());
+}
+
+/// Same transaction (independent oracle: the store's own atomicity): the install's commit fails (transaction 3:
+/// PRE, ISSUE, INSTALL), and neither the instance nor the event exists; the retry installs and emits exactly one.
+#[test]
+fn a_failed_install_commit_leaves_neither_the_instance_nor_the_event() {
+    let mem = owned();
+    mem.on_begin(3, |m| m.fail_next_commit(md::MD_AUTHORITY_UNAVAILABLE));
+    assert_eq!(
+        code(put(&mem, 2, 0, 4096, 52)),
+        md::MD_AUTHORITY_UNAVAILABLE
+    );
+    assert!(instance(&mem, 2, grant_id_of(2)).is_none());
+    assert!(limits_events(&mem, 2).is_empty());
+    put(&mem, 2, 0, 4096, 52).unwrap();
+    assert!(instance(&mem, 2, grant_id_of(2)).is_some());
+    assert_eq!(limits_events(&mem, 2).len(), 1);
+}
+
+/// Exactly once (nv-stx8's condition 2, nv-stx5's 4): two identical PUTs (a replay) emit one event; a same-value PUT
+/// under a new key (configured generation 2, grant unchanged: the install is a no-op) emits none, and the enforced
+/// generation stays 1 while the configured document moves to 2 (never the configured generation).
+#[test]
+fn a_replay_or_a_no_op_reapply_appends_no_second_event() {
+    let mem = owned();
+    put(&mem, 2, 0, 4096, 53).unwrap();
+    put(&mem, 2, 0, 4096, 53).unwrap();
+    assert_eq!(limits_events(&mem, 2).len(), 1);
+    let w = put(&mem, 2, 1, 4096, 54).unwrap();
+    assert_eq!((w.generation, w.replayed), (2, false));
+    assert_eq!(limits_events(&mem, 2).len(), 1);
+    assert_eq!(enforced(&mem, 2), Some(1));
+}
+
+/// nv-stx5's condition 4: across two installs (an increase) the events' `limits_generation` strictly increases, in
+/// commit order, and the newest equals the `/limits` `enforced_generation`.
+#[test]
+fn two_installs_emit_strictly_increasing_generations() {
+    let mem = owned();
+    put(&mem, 2, 0, 4096, 55).unwrap();
+    put(&mem, 2, 1, 8192, 56).unwrap();
+    let ev = limits_events(&mem, 2);
+    assert_eq!(ev.len(), 2);
+    assert!(ev[0].commit_order < ev[1].commit_order);
+    let g: Vec<u64> = ev
+        .iter()
+        .map(|e| {
+            LimitsChanged::decode_data(&e.data)
+                .unwrap()
+                .limits_generation
+        })
+        .collect();
+    assert_eq!(g, vec![1, 2]);
+    assert_eq!(enforced(&mem, 2), Some(2));
+}
+
+/// LB compatibility (nv-stx5's condition 5, SEAM-03 INV-MD-34): the stored event, as the LB invalidation stream
+/// carries it, passes the consumer's batch check (`outbox::check_batch`, the two-class filter) and its data decodes;
+/// PRESERVE: the filter still refuses the partition's `audit.required` neighbour.
+#[test]
+fn the_installed_event_passes_the_lb_streams_batch_check() {
+    use nv_stx_metadata::outbox::{Frontier, InvalidationEvent, MAX_PARTITIONS, check_batch};
+    let mem = owned();
+    put(&mem, 2, 0, 4096, 57).unwrap();
+    let e = limits_events(&mem, 2).remove(0);
+    let class = nv_stx_metadata::records::outbox::class_of(&e.r#type).unwrap();
+    assert!(class.streams_to_lb());
+    let from = Frontier::new(MAX_PARTITIONS).unwrap();
+    let mut orders = vec![0; usize::from(MAX_PARTITIONS)];
+    orders[0] = e.commit_order;
+    let reached = Frontier::from_orders(orders).unwrap();
+    let ev = InvalidationEvent {
+        partition: u16::try_from(e.partition).unwrap(),
+        commit_order: e.commit_order,
+        class,
+        data: e.data.clone(),
+    };
+    assert_eq!(
+        check_batch(&from, &from, std::slice::from_ref(&ev), &reached),
+        Ok(reached.clone())
+    );
+    assert_eq!(
+        LimitsChanged::decode_data(&ev.data)
+            .unwrap()
+            .limits_generation,
+        1
+    );
+    let audit = InvalidationEvent {
+        class: EventClass::AuditRequired,
+        ..ev
+    };
+    assert!(check_batch(&from, &from, &[audit], &reached).is_err());
 }
