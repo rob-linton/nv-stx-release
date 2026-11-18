@@ -49,8 +49,14 @@ pub const LK_WRITER_LOCK_ACQUIRE_DENIED: u32 = 0x0003_0006;
 /// `kms.downgrade.rejected` (owner SEAM-22).
 pub const KMS_DOWNGRADE_REJECTED: u32 = 0x0004_0001;
 
+/// `kms.unseal.share_submitted` (owner SEAM-22).
+pub const KMS_UNSEAL_SHARE_SUBMITTED: u32 = 0x0004_0002;
+
 /// `id.recovery.mk_rotated` (owner SEAM-13).
 pub const ID_RECOVERY_MK_ROTATED: u32 = 0x0005_0001;
+
+/// `top.membership.changed` (owner SEAM-11).
+pub const TOP_MEMBERSHIP_CHANGED: u32 = 0x0006_0001;
 
 /// `mgt.session.bootstrap_consumed` (owner SEAM-14).
 pub const MGT_SESSION_BOOTSTRAP_CONSUMED: u32 = 0x0007_0001;
@@ -443,6 +449,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-22",
     },
     KindRow {
+        code: KMS_UNSEAL_SHARE_SUBMITTED,
+        name: "kms.unseal.share_submitted",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#KmsUnsealShareSubmitted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-22",
+    },
+    KindRow {
         code: ID_RECOVERY_MK_ROTATED,
         name: "id.recovery.mk_rotated",
         streams: &[Stream::Node],
@@ -450,6 +465,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "none",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-13",
+    },
+    KindRow {
+        code: TOP_MEMBERSHIP_CHANGED,
+        name: "top.membership.changed",
+        streams: &[Stream::Infrastructure],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#TopMembershipChanged",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-11",
     },
     KindRow {
         code: MGT_SESSION_BOOTSTRAP_CONSUMED,

@@ -963,7 +963,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         );
         // The KMS relay hop (SEAM-17 §3.21.3) is served on a KMS card only, to CP-023's svc leaf (its own tests are
         // crate::mgmt::kms_relay's); this host runs no KMS role, so the route is absent here (checked below)
-        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH) {
+        // WP-D3-14 task 5: so is the officer unseal-share route (its own tests are crate::mgmt::kms_unseal's)
+        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH)
+            || (method, path) == ("POST", nv_stx_mgmt_api::kms::UNSEAL_SHARES_PATH)
+        {
             kms_card_only.push((method.to_owned(), path.to_owned()));
             continue;
         }
@@ -994,6 +997,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/events",
         "GET /v1/health",
         "GET /v1/me",
+        // S4.22 task 2 slices 2-3: builtin at cluster authority only, so here (agent.mgmt) its 421 before any handler;
+        // its cluster answers are session::tests::cluster::ns_metrics's
+        "GET /v1/namespaces/{namespace_id}/observability/metrics",
         "GET /v1/openapi.json",
         "GET /v1/operations",
         "GET /v1/operations/{operation_id}",
@@ -1021,6 +1027,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/nodes/{node_id}/topology",
         "GET /v1/system/observability/alerts",
         "GET /v1/system/observability/config",
+        "GET /v1/system/plugin-installations",
         "GET /v1/system/plugin-installations/{installation_id}",
         "GET /v1/system/plugin-packages/staged/{artifact_digest}",
         "GET /v1/system/plugin-packages/uploads/{upload_id}",
@@ -1069,12 +1076,20 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
-    // 1 KMS-card-only row (WP-M0-20 task 4c slice 2d): absent on this host, the concealed 404 for a verified caller, a
-    // status its document lists
-    assert_eq!(kms_card_only.len(), 1, "{kms_card_only:?}");
+    // 2 KMS-card-only rows (WP-M0-20 task 4c slice 2d's relay, WP-D3-14 task 5's unseal share): absent on this host,
+    // the concealed 404 for a verified caller whose role passes (the administrator; for the share route a
+    // node.kms-officer account, its role on a production node), a status its document lists
+    assert_eq!(kms_card_only.len(), 2, "{kms_card_only:?}");
+    crate::mgmt::kms_unseal::tests::officer_account(&h);
+    let officer = format!("Bearer {}", login(&h, "officer"));
     for (method, path) in &kms_card_only {
+        let caller = if path == nv_stx_mgmt_api::kms::UNSEAL_SHARES_PATH {
+            &officer
+        } else {
+            &bearer
+        };
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {caller}\r\ncontent-length: 0\r\n\r\n"
         );
         let (status, _, body) = ask(&h, req.as_bytes());
         assert_eq!(status, 404, "{method} {path}: {body}");
@@ -1107,9 +1122,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // S4.21's racks snapshot and its SSE twin (RackTelemetry), S4.18's backup-policies create (B4) and interim verify
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
-    // 17 November 2026; their served answers: cluster::broker) and S4.18 B5's backup-policy get (Backup, CP-005). By name,
-    // one "METHOD path" per line in byte order, as SERVED above.
+    // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
+    // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin). By name, one "METHOD path" per line in
+    // byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
+        "DELETE /v1/system/membership/members/{node_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
         "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
@@ -1119,6 +1136,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/namespaces/{namespace_id}/usage",
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
+        "GET /v1/system/membership",
         "GET /v1/tenants/{tenant_id}/limits",
         "GET /v1/tenants/{tenant_id}/usage",
         "PATCH /v1/namespaces/{namespace_id}/limits",
@@ -1130,6 +1148,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
+        "POST /v1/system/membership/members/{node_id}/drain",
+        "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch
         .iter()
@@ -1523,9 +1543,13 @@ fn every_served_row_enforces_the_roles_it_declares() {
     let mut gated = 0;
     for r in &rows {
         assert!(
-            r.roles
-                .iter()
-                .all(|role| [NODE_ADMIN_ROLE, "node.operator", "node.read-only"].contains(role)),
+            r.roles.iter().all(|role| [
+                NODE_ADMIN_ROLE,
+                crate::mgmt::kms_unseal::KMS_OFFICER_ROLE,
+                "node.operator",
+                "node.read-only"
+            ]
+            .contains(role)),
             "{}: a role the agent has no gate for: {:?}",
             r.operation.0,
             r.roles
@@ -3915,8 +3939,9 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
     // 10: S2.2 task 5c's staged-artifact removal
     // 11: S2.2 task 5d-a's installation removal
     // 12: the revoke writer's installation revoke
-    // 13: EX-D0-04's staged-artifact inspection
-    assert_eq!(table.len(), 13);
+    // 13: the installation list
+    // 14: EX-D0-04's staged-artifact inspection
+    assert_eq!(table.len(), 14);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);

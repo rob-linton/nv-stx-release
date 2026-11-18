@@ -103,6 +103,29 @@ fn the_storage_row_matches_the_helper_role_and_the_shipped_unit() {
     );
 }
 
+/// S4.22: the lb row is `nv-stx-helper`'s lb `ROLE_UNITS` row (data-service, entrypoint `nv-stx-lb`, unit
+/// `nv-stx-lb.service`; spelled out here, xtask may not link the agent), its unit is the shipped file byte for byte, and
+/// it lists only its own role unit, so the data-service service upgrade resolves its release to the lb alone.
+#[test]
+fn the_lb_row_matches_the_helper_role_and_the_shipped_unit() {
+    let r = role("lb").unwrap();
+    assert_eq!(
+        (r.package, r.kind, r.class, unit_name(r)),
+        (
+            "nv-stx-lb",
+            "data-service",
+            "data-service",
+            "nv-stx-lb.service"
+        )
+    );
+    assert_eq!(
+        unit_text(r),
+        std::fs::read(tree("packaging/lb/systemd/nv-stx-lb.service")).unwrap()
+    );
+    // DENY: storage's row is never the lb's: their units differ, so no release names both roles
+    assert_ne!(unit_name(role("storage").unwrap()), unit_name(r));
+}
+
 /// S5.3 T1. ALLOW: a clean release record of `nv-stx-storage`, produced and signed as `nvx-sign.py` signs, is admitted
 /// in production mode as a data-service release with its role unit listed and bound. DENY: the same release unsigned
 /// is refused (`DEP_SIGNATURE_REQUIRED`); a dist of another binary, and one recording a bed-only feature, are refused

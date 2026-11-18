@@ -1,0 +1,552 @@
+//! S6.23 M9-1: the membership protocol in a product build (built in every `data-path` test build, the product's
+//! included). A product node joins only the entry the ClusterMembership record already holds for it (`Join::create`
+//! false: no record is ever built from nothing), and runs its writer lease and join on the `writer-lease` thread.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome, release_allowed};
+use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
+use nv_stx_errors::{NvStxError, err};
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, Member, MemberState, check_release, released_record,
+};
+use nv_stx_metadata::records::member_lease::MemberLease;
+use nv_stx_types::id::NodeId;
+
+use super::member_clock::Boottime;
+use super::membership::{
+    DEFAULT_RELEASE_AFTER_MS, Join, MEMBERSHIP_PROTOCOL, MembershipPort, join_once,
+    product_declared,
+};
+use super::writer_lease::{LeaseCas, LeasePort, WriterLease, renew_and_join, spawn_renewals};
+
+fn id(n: u8) -> NodeId {
+    NodeId::from_bytes([n; 16]).unwrap()
+}
+
+/// A one-record map with a put counter (no CP-019 rules: the join's own refusals are what is tested). S6.23 (XO design
+/// B) (c): with the members' lease rows and TiKV time (ms), it answers `activity` and commits a `release` under CP-019's
+/// `release_apply` rule (a product keeps no window rows).
+#[derive(Default)]
+struct Map {
+    record: Mutex<Option<(ClusterMembership, u64)>>,
+    puts: AtomicU64,
+    rows: Mutex<std::collections::BTreeMap<[u8; 16], MemberLease>>,
+    now_ms: AtomicU64,
+}
+
+impl MembershipPort for Map {
+    fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
+        Ok(self.record.lock().unwrap().clone())
+    }
+    fn put(
+        &self,
+        _writer: NodeId,
+        expected: Option<u64>,
+        new: &ClusterMembership,
+    ) -> Result<u64, NvStxError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        let mut r = self.record.lock().unwrap();
+        assert_eq!(r.as_ref().map(|(_, rev)| *rev), expected, "harness CAS");
+        let rev = expected.unwrap_or(0) + 1;
+        *r = Some((new.clone(), rev));
+        Ok(rev)
+    }
+    fn leases(&self, nodes: &[NodeId]) -> Result<Vec<Option<MemberLease>>, NvStxError> {
+        Ok(vec![None; nodes.len()])
+    }
+    // a lease row's revision is its renew_seq + 1 here (each write bumps it once)
+    fn activity(&self, nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
+        let rows = self.rows.lock().unwrap();
+        let acts = nodes
+            .iter()
+            .map(|n| MemberActivity {
+                lease: rows.get(n.as_bytes()).map(|r| (r.clone(), r.renew_seq + 1)),
+                windows: Vec::new(),
+            })
+            .collect();
+        Ok((self.now_ms.load(Ordering::SeqCst), acts))
+    }
+    fn release(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+        _ids: &ReleaseAuditIds,
+    ) -> Result<ReleaseOutcome, NvStxError> {
+        let now = self.activity(&[victim])?.1.remove(0);
+        let mut rec = self.record.lock().unwrap();
+        let (old, rev) = rec.clone().expect("a record");
+        if rev != expected || now.revisions() != seen.revisions() {
+            return Ok(ReleaseOutcome::Changed);
+        }
+        if !release_allowed(old.created_on_empty, now.lease.is_some(), false) {
+            return Ok(ReleaseOutcome::NotAllowed);
+        }
+        let fenced_at = now.lease.as_ref().map_or(0, |(r, _)| r.generation);
+        let Some(new) = released_record(&old, victim.as_bytes(), fenced_at) else {
+            return Ok(ReleaseOutcome::Changed);
+        };
+        check_release(&old, &new, writer.as_bytes(), victim.as_bytes())
+            .map_err(NvStxError::from)?;
+        *rec = Some((new.clone(), rev + 1));
+        if let Some(r) = self.rows.lock().unwrap().get_mut(victim.as_bytes()) {
+            r.fenced_at_generation = r.generation;
+            r.renew_seq += 1;
+        }
+        Ok(ReleaseOutcome::Released {
+            cluster_epoch: new.cluster_epoch,
+            pending_buckets: 0,
+            audit_seq: 1,
+        })
+    }
+}
+
+fn declared(n: u8) -> Member {
+    Member {
+        node: vec![n; 16],
+        state: MemberState::DeclaredApi as i32,
+        instance_generation: 0,
+        protocol: 0,
+        fenced_at_generation: 0,
+    }
+}
+
+fn record(members: Vec<Member>) -> ClusterMembership {
+    ClusterMembership {
+        cluster_epoch: 3,
+        protocol_floor: MEMBERSHIP_PROTOCOL,
+        created_on_empty: false,
+        members,
+    }
+}
+
+fn product_join(port: &Arc<Map>) -> Join {
+    Join {
+        port: Arc::clone(port) as Arc<dyn MembershipPort>,
+        holders: Vec::new(),
+        empty: true,
+        create: false,
+        release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        pending: None,
+    }
+}
+
+/// DENY: a product join (`create` false) with no record, or over a record that holds no entry for this node, is
+/// refused `ERR_FAILED_PREREQUISITE` and writes nothing (the stored record is unchanged). ALLOW: a record holding this
+/// node's DeclaredApi entry is joined: the entry becomes Joining at the lease generation, one put, the other entry
+/// unchanged.
+#[test]
+fn s623_m9_1_a_product_join_needs_its_own_entry_and_never_creates_the_record() {
+    let me = id(0x4C);
+    // DENY: no record
+    let map = Arc::new(Map::default());
+    let e = join_once(&product_join(&map), me, 1, &Boottime).unwrap_err();
+    assert_eq!(e.code(), err::ERR_FAILED_PREREQUISITE);
+    assert!(map.record.lock().unwrap().is_none(), "a record was created");
+    assert_eq!(map.puts.load(Ordering::Relaxed), 0);
+    // DENY: a record that names another node only
+    let other = record(vec![declared(0x4D)]);
+    *map.record.lock().unwrap() = Some((other.clone(), 8));
+    let e = join_once(&product_join(&map), me, 1, &Boottime).unwrap_err();
+    assert_eq!(e.code(), err::ERR_FAILED_PREREQUISITE);
+    assert_eq!(
+        *map.record.lock().unwrap(),
+        Some((other, 8)),
+        "the record changed"
+    );
+    assert_eq!(map.puts.load(Ordering::Relaxed), 0);
+    // ALLOW: this node's DeclaredApi entry
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x4D), declared(0x4C)]), 8));
+    join_once(&product_join(&map), me, 1, &Boottime).unwrap();
+    let (r, rev) = map.record.lock().unwrap().clone().unwrap();
+    assert_eq!(rev, 9);
+    assert_eq!(map.puts.load(Ordering::Relaxed), 1);
+    let own = r.member(me.as_bytes()).unwrap();
+    assert_eq!(own.member_state(), MemberState::Joining);
+    assert_eq!(own.instance_generation, 1);
+    assert_eq!(
+        r.member(id(0x4D).as_bytes()).unwrap().member_state(),
+        MemberState::DeclaredApi
+    );
+}
+
+/// The lease row as a counting port: acquire writes generation 1, each renewal the next revision; `fence` turns every
+/// later write into `Fenced` (the thread then ends).
+#[derive(Default)]
+struct Rows {
+    acquires: AtomicU64,
+    renewals: AtomicU64,
+    fence: AtomicBool,
+}
+
+impl LeasePort for Rows {
+    fn acquire(
+        &self,
+        _node: NodeId,
+        _instance: [u8; 16],
+        _ttl_ms: u32,
+        _renew_ms: u32,
+    ) -> Result<LeaseCas, NvStxError> {
+        self.acquires.fetch_add(1, Ordering::Relaxed);
+        Ok(LeaseCas::Written {
+            generation: 1,
+            revision: 1,
+            took_over: false,
+        })
+    }
+    fn renew(
+        &self,
+        _node: NodeId,
+        _instance: [u8; 16],
+        generation: u64,
+        _expected: Option<u64>,
+    ) -> Result<LeaseCas, NvStxError> {
+        if self.fence.load(Ordering::Acquire) {
+            return Ok(LeaseCas::Fenced);
+        }
+        let n = self.renewals.fetch_add(1, Ordering::Relaxed);
+        Ok(LeaseCas::Written {
+            generation,
+            revision: n + 2,
+            took_over: false,
+        })
+    }
+}
+
+/// ALLOW (the SEAM-03 owner's D3-a condition, storage side): a declared product node's required lease acquires, joins
+/// its declared entry and is then held for an ack; the next pass renews it. DENY: before the join (no entry for it) the
+/// lease is never held, whatever the row says.
+#[test]
+fn s623_m9_1_a_declared_product_node_acquires_renews_and_joins() {
+    let me = id(0x4C);
+    let rows = Rows::default();
+    // DENY: undeclared: the row is acquired but the join is refused, so no one-sync ack
+    let map = Arc::new(Map::default());
+    let lease = WriterLease::new(true, me, [7; 16], 20_000, 5_000).require_join();
+    let _ = renew_and_join(&lease, &rows, Some(&product_join(&map)));
+    assert!(
+        !lease.held_for_ack(),
+        "held without its own membership entry"
+    );
+    assert!(map.record.lock().unwrap().is_none());
+    // ALLOW: declared
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x4C)]), 4));
+    let lease = WriterLease::new(true, me, [7; 16], 20_000, 5_000).require_join();
+    let _ = renew_and_join(&lease, &rows, Some(&product_join(&map)));
+    assert!(lease.joined());
+    assert!(
+        lease.held_for_ack(),
+        "a declared, joined product node holds its lease"
+    );
+    let before = rows.renewals.load(Ordering::Relaxed);
+    let _ = renew_and_join(&lease, &rows, Some(&product_join(&map)));
+    assert_eq!(rows.renewals.load(Ordering::Relaxed), before + 1, "renewed");
+    assert!(lease.held_for_ack());
+}
+
+/// A product start with membership on runs the `writer-lease` thread (counted on the port): the lease is acquired and
+/// the declared entry joined, so the lease is held; a fence at the next renewal ends the thread and the lease is never
+/// held again. The start-time read: a record naming this node turns membership on; no record, a failed read, a record
+/// that names another node, or a read slower than its bound leaves it off.
+#[test]
+fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let me = id(0x4C);
+    let bound = Duration::from_millis(200);
+    let named = record(vec![declared(0x4C)]);
+    let ok = |r: Option<(ClusterMembership, u64)>| async move { Ok::<_, NvStxError>(r) };
+    assert!(rt.block_on(product_declared(ok(Some((named.clone(), 2))), me, bound)));
+    assert!(!rt.block_on(product_declared(ok(None), me, bound)));
+    assert!(!rt.block_on(product_declared(
+        ok(Some((record(vec![declared(0x4D)]), 2))),
+        me,
+        bound
+    )));
+    // S6.23 M9-2b DENY: a record naming this node Removed (a tombstone) leaves membership off; PRESERVE: Drained and
+    // Fenced still turn it on (a drained node's restart keeps its entry)
+    for (state, on) in [
+        (MemberState::Removed, false),
+        (MemberState::Drained, true),
+        (MemberState::Fenced, true),
+    ] {
+        let mut m = declared(0x4C);
+        m.state = state as i32;
+        assert_eq!(
+            rt.block_on(product_declared(ok(Some((record(vec![m]), 3))), me, bound)),
+            on,
+            "{state:?}"
+        );
+    }
+    assert!(!rt.block_on(product_declared(
+        async { Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()) },
+        me,
+        bound
+    )));
+    assert!(!rt.block_on(product_declared(
+        async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(None)
+        },
+        me,
+        bound
+    )));
+    // the thread
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((named, 2));
+    let rows = Arc::new(Rows::default());
+    let lease = Arc::new(WriterLease::new(true, me, [7; 16], 20_000, 50).require_join());
+    spawn_renewals(
+        Arc::clone(&lease),
+        Arc::clone(&rows) as Arc<dyn LeasePort>,
+        Some(product_join(&map)),
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !lease.held_for_ack() {
+        assert!(
+            Instant::now() < until,
+            "the lease thread never held the lease"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rows.acquires.load(Ordering::Relaxed), 1);
+    rows.fence.store(true, Ordering::Release);
+    while lease.held_for_ack() {
+        assert!(Instant::now() < until, "a fenced lease stayed held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The hosted start's product arms. A product `ExecHost` needs a live CP-019 authority (as
+/// `s629_both_starts_build_the_exec_host_with_the_config_limits` says), so the arms are read from `serve.rs`, comments
+/// and whitespace removed: the fence install is guarded by `product_membership` and comes before the start replay, the
+/// product lease start comes after it, and the product lease start passes no namespaces, requires its lease and never
+/// calls `start_window`.
+#[test]
+fn s623_m9_1_the_product_arms_fence_then_lease_and_never_start_the_window() {
+    let src: String = include_str!("serve.rs")
+        .lines()
+        .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let at = |needle: &str| {
+        assert_eq!(src.matches(needle).count(), 1, "once: {needle}");
+        src.find(needle).unwrap()
+    };
+    let fence = at(
+        "ifself.product_membership&&self.bench.is_some()&&letOk(node)=\
+         nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes()){\
+         letfresh_ms=super::membership::self_fence_bound_ms(self.member_lease.1);\
+         self.meta.authority().install_member_fence(node,fresh_ms);}",
+    );
+    let replay = at("let(scopes,upto,reconcile)=super::bench_ack::replay_until_done(");
+    let lease = at(
+        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b);}",
+    );
+    assert!(
+        fence < replay && replay < lease,
+        "fence, replay, lease in that order"
+    );
+    // S6.23 (XO design B): the second pass runs after the lease start and ends before the write gate opens
+    // (`replay_write_gate` refuses every local write until `replayed`), so no local writer races a held publication
+    let second = at(
+        "ifreconcile.pending_final&&self.left_unpublished.counts().late_published>0{\
+         self.second_pass(&drives,&pools,upto,reconcile);}\
+         ifletSome(b)=self.bench.as_ref(){b.mark_replayed();}\
+         self.replayed.store(true,std::sync::atomic::Ordering::Release);",
+    );
+    assert!(lease < second, "the second pass after the lease start");
+    let start = at("fnstart_product_lease(");
+    let body = &src[start..start + src[start + 3..].find("fn").unwrap()];
+    assert!(!body.contains("start_window"), "{body}");
+    assert!(
+        body.contains("self.start_lease(bench,node.ok(),&[],"),
+        "{body}"
+    );
+    assert!(body.contains("true,);}"), "required: {body}");
+}
+
+/// S6.23 (XO design B) (c): a node's lease row in [`Map`]: acquire and renew write it (each its next revision) until
+/// a release fences it at its generation; then only `rejoin` writes it again, at the next generation, recording its
+/// FINAL's counts.
+#[cfg(feature = "bed-config-source")]
+struct RowOf<'a>(&'a Map, Mutex<Vec<super::bench_replay::FinalCounts>>);
+
+#[cfg(feature = "bed-config-source")]
+impl LeasePort for RowOf<'_> {
+    fn acquire(
+        &self,
+        node: NodeId,
+        inst: [u8; 16],
+        ttl: u32,
+        renew: u32,
+    ) -> Result<LeaseCas, NvStxError> {
+        let mut rows = self.0.rows.lock().unwrap();
+        let r = rows.entry(*node.as_bytes()).or_insert_with(|| MemberLease {
+            node: node.as_bytes().to_vec(),
+            instance: inst.to_vec(),
+            generation: 1,
+            renew_seq: 0,
+            ttl_ms: ttl,
+            renew_ms: renew,
+            fenced_at_generation: 0,
+        });
+        if r.fenced_at_generation == r.generation {
+            return Ok(LeaseCas::Fenced);
+        }
+        Ok(LeaseCas::Written {
+            generation: r.generation,
+            revision: r.renew_seq + 1,
+            took_over: false,
+        })
+    }
+    fn renew(
+        &self,
+        node: NodeId,
+        _: [u8; 16],
+        generation: u64,
+        _: Option<u64>,
+    ) -> Result<LeaseCas, NvStxError> {
+        let mut rows = self.0.rows.lock().unwrap();
+        let r = rows.get_mut(node.as_bytes()).unwrap();
+        if r.generation != generation || r.fenced_at_generation == generation {
+            return Ok(LeaseCas::Fenced);
+        }
+        r.renew_seq += 1;
+        Ok(LeaseCas::Written {
+            generation,
+            revision: r.renew_seq + 1,
+            took_over: false,
+        })
+    }
+    fn rejoin(
+        &self,
+        node: NodeId,
+        _: [u8; 16],
+        _: u32,
+        _: u32,
+        counts: super::bench_replay::FinalCounts,
+    ) -> Result<LeaseCas, NvStxError> {
+        let mut rows = self.0.rows.lock().unwrap();
+        let r = rows.get_mut(node.as_bytes()).unwrap();
+        assert_eq!(
+            r.fenced_at_generation, r.generation,
+            "a rejoin over a released row only"
+        );
+        self.1.lock().unwrap().push(counts);
+        r.generation += 1;
+        r.fenced_at_generation = 0;
+        r.renew_seq += 1;
+        Ok(LeaseCas::Written {
+            generation: r.generation,
+            revision: r.renew_seq + 1,
+            took_over: true,
+        })
+    }
+}
+
+/// S6.23 (XO design B) (c), the XO's product case (M9): a single-holder catalog (A) whose ClusterMembership record also
+/// declares a second member, B. FIRST (the precondition): A still acks one-sync with B declared (one holder: no
+/// fallback; A's declared, joined lease is held and its PUT is admitted one-sync). A is killed; B's renewals observe A's
+/// lease row unchanged for T on TiKV time and B's `release_pass` releases A (A's entry Fenced at its generation, its row
+/// fenced: A's old process never acks again). A returns with its disk: its fenced first pass holds every answered PUT
+/// (`restart_cluster::released_node_returns`), its new process rejoins with exactly one FINAL carrying the first
+/// pass's counts (late_published 3, superseded 0, dropped 0) at a new generation, its entry Joining again, and the second
+/// pass publishes every ack: each reads back with its own bytes.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_ra_c_a_released_single_holder_product_node_returns_and_keeps_every_ack() {
+    use super::bench_ack::{OneSyncFallback, object_meta_gate};
+    use super::writer_lease::Renewal;
+    let (a, b) = (id(0x4C), id(0x4D));
+    let bucket = nv_stx_types::id::BucketId::from_bytes([0x14; 16]).unwrap();
+    // the precondition: one holder, so no fallback, whatever the membership record declares
+    assert!(
+        OneSyncFallback::of_holders(true, 1, "the signed catalog", false)
+            .process
+            .is_none()
+    );
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x4C), declared(0x4D)]), 4));
+    let row = RowOf(&map, Mutex::default());
+    let lease = |n: NodeId, inst: u8| {
+        Arc::new(WriterLease::new(true, n, [inst; 16], 20_000, 5_000).require_join())
+    };
+    // A acks one-sync with B declared
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    let a1 = lease(a, 1);
+    ack.set_lease(Arc::clone(&a1));
+    assert_eq!(
+        renew_and_join(&a1, &row, Some(&product_join(&map))),
+        Renewal::Renewed
+    );
+    assert!(a1.held_for_ack());
+    assert!(
+        ack.admit(bucket, b"k1").is_some(),
+        "A acks one-sync with B declared"
+    );
+    // A is killed; B joins and observes A's row unchanged for T, then releases it
+    let b1 = lease(b, 2);
+    let rows_b = Rows::default();
+    let after = DEFAULT_RELEASE_AFTER_MS;
+    for now in [0, 1, after + 1] {
+        map.now_ms.store(now, Ordering::SeqCst);
+        assert_eq!(
+            renew_and_join(&b1, &rows_b, Some(&product_join(&map))),
+            Renewal::Renewed
+        );
+        if now <= 1 {
+            assert_eq!(b1.releases().0, 0, "DENY: not released before T");
+        }
+    }
+    assert_eq!(b1.releases().0, 1, "B released A");
+    let (r, _) = map.record.lock().unwrap().clone().unwrap();
+    let a_entry = r.member(a.as_bytes()).unwrap().clone();
+    assert_eq!(
+        (a_entry.member_state(), a_entry.fenced_at_generation),
+        (MemberState::Fenced, 1)
+    );
+    assert_eq!(
+        renew_and_join(&a1, &row, Some(&product_join(&map))),
+        Renewal::Fenced
+    );
+    assert!(!a1.held_for_ack(), "A's old process never acks again");
+    // A returns: first pass, the rejoin with its counts, the second pass
+    let a2 = lease(a, 3);
+    let ran = super::bench_replay_tests::restart_cluster::released_node_returns(|counts| {
+        a2.allow_rejoin(counts);
+        assert_eq!(a2.acquired(), None, "the second pass waits for the rejoin");
+        assert_eq!(
+            renew_and_join(&a2, &row, Some(&product_join(&map))),
+            Renewal::Renewed
+        );
+        a2.acquired() == Some(true)
+    });
+    assert!(ran, "the rejoin committed and the second pass ran");
+    assert_eq!(
+        *row.1.lock().unwrap(),
+        vec![super::bench_replay::FinalCounts {
+            late_published: 3,
+            ..Default::default()
+        }],
+        "exactly one FINAL, with the first pass's counts"
+    );
+    let (r, _) = map.record.lock().unwrap().clone().unwrap();
+    let a_entry = r.member(a.as_bytes()).unwrap().clone();
+    assert_eq!(
+        (a_entry.member_state(), a_entry.instance_generation),
+        (MemberState::Joining, 2)
+    );
+    assert!(a2.joined());
+}

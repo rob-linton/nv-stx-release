@@ -107,11 +107,14 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
 /// Routes the console serves that SEAM-17 §3.18.5 does not list: the SSH/OS action records of SEAM-23 §3.20.4
 /// (`services/nv-stx-console/src/api/dev.rs` module doc). A disagreement between text and code, reported to the
 /// SEAM-17 owner; the document follows the code.
-const CODE_ONLY: [(&str, &str); 3] = [
+const CODE_ONLY: [(&str, &str); 4] = [
     ("POST", "/os-actions"),
     ("GET", "/os-actions"),
     // WP-D1-04 task 3: the readiness projection (SEAM-17 §3.18.5's session family names "readiness")
     ("GET", "/readiness"),
+    // S2.11 WP-D1-11: the third card read, relaying §3.18.4's `dev.processes.list` (the dev-ops table lists the op as
+    // planned; §3.18.5 has no route for it yet)
+    ("GET", "/cards/{node_id}/processes"),
 ];
 
 fn is_planned(op: &Value) -> bool {
@@ -282,6 +285,24 @@ fn the_card_views_are_the_seam_text_s() {
         schema_of("/cards/{node_id}/state"),
         "#/components/schemas/StateView"
     );
+    // S2.11 (code only, see CODE_ONLY): `/processes` is `{processes: [{instance, state, running_release, up_for_s}]}`,
+    // the release `sha256:<hex>` or `null`, the uptime a u64 decimal string or `null`
+    assert_eq!(
+        schema_of("/cards/{node_id}/processes"),
+        "#/components/schemas/ProcessesView"
+    );
+    assert_eq!(props("ProcessesView"), set(&["processes"]));
+    assert_eq!(
+        props("ProcessView"),
+        set(&["instance", "state", "running_release", "up_for_s"])
+    );
+    let p = &s["ProcessView"]["properties"];
+    assert_eq!(
+        p["running_release"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert_eq!(p["running_release"]["pattern"], "^sha256:[0-9a-f]{64}$");
+    assert_eq!(p["up_for_s"]["type"], serde_json::json!(["string", "null"]));
 }
 
 /// Every `$ref` names a component that exists, and every `{name}` of a path is declared as a path parameter there.

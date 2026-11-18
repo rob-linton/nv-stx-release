@@ -570,6 +570,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::pos("principal_id"), KEY],
         "Disables a local account.",
     ),
+    // WP-D3-14 task 5 (SEAM-22 §3.14 U2): the share only from a descriptor, never an argument (SEAM-17 INV-MGT-37)
+    node(
+        "keys.unseal-share.submit",
+        &["keys", "unseal-share", "submit"],
+        &[R("system.kms.unseal_shares.create")],
+        &[Arg::req("--share-fd", "secret_fd")],
+        "Submits one officer unseal share to the card's sealed KMS; its raw bytes only from an inherited descriptor.",
+    ),
     node(
         "me.show",
         &["me", "show"],
@@ -678,7 +686,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["plugins", "import-dir"],
         UPLOAD_OPS,
         &[Arg::pos("path")],
-        "Stages a profile bundle directory: its pinned .nvx files, then the profile; installs nothing.",
+        "Stages a profile bundle directory: its pinned .nvx files (core, role or plugin releases), then the profile; installs nothing.",
     ),
     node(
         "plugins.uploads.show",
@@ -902,6 +910,14 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::opt("--duration", "stream_seconds"),
         ],
         "A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.",
+    ),
+    // S4.22 task 2 slices 2-3: one namespace's metrics, cluster authority only, as the racks snapshot
+    cluster(
+        "metrics",
+        &["metrics"],
+        &[R("namespaces.observability.metrics.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's metrics (Prometheus text), or `not recorded (recorder cap)`.",
     ),
     node(
         "logout",
@@ -1527,6 +1543,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Uploads a .nvx package into the console's package cache.",
     ),
     console(
+        "console.packages.import-dir",
+        &["console", "packages", "import-dir"],
+        &[
+            C("POST /v1/system/plugin-packages/uploads"),
+            C("PUT /v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}"),
+            C("POST /v1/system/plugin-packages/uploads/{upload_id}/complete"),
+            C("GET /v1/system/plugin-packages/uploads/{upload_id}"),
+        ],
+        &[Arg::pos("path")],
+        "Stages a profile bundle directory into the console's package cache: its pinned .nvx files, then the profile; \
+         installs nothing.",
+    ),
+    console(
         "console.packages.cache",
         &["console", "packages", "cache"],
         &[C("GET /v1/system/package-cache")],
@@ -1800,6 +1829,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A session card's development state snapshot, relayed from the card.",
     ),
     console(
+        "console.dev.sessions.processes",
+        &["console", "dev", "sessions", "processes"],
+        &[D("dev.sessions.cards.processes.get")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's hosted provider processes (providers only in this build), relayed from the card.",
+    ),
+    console(
         "console.dev.sessions.start",
         &["console", "dev", "sessions", "start"],
         &[D("dev.sessions.start")],
@@ -1963,6 +1999,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[D("dev.sessions.core_bootstraps.get")],
         &[DS, SEQ],
         "One core-bootstrap record.",
+    ),
+    console(
+        "console.dev.deployments.create",
+        &["console", "dev", "deployments", "create"],
+        &[D("dev.sessions.deployments.create")],
+        &[DS, Arg::pos("digest"), Arg::req("--target", "node_id"), KEY],
+        "Deploys a core artifact to one of the session's cards (a core_upgrade deployment job).",
+    )
+    .ex(&[&[
+        "console",
+        "dev",
+        "deployments",
+        "create",
+        "ds_00000000000000000000000001",
+        "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        "--target",
+        "nd_00000000000000000000000001",
+    ]]),
+    console(
+        "console.dev.deployments.list",
+        &["console", "dev", "deployments", "list"],
+        &[D("dev.sessions.deployments.list")],
+        &[DS],
+        "A session's deployments.",
+    ),
+    console(
+        "console.dev.deployments.show",
+        &["console", "dev", "deployments", "show"],
+        &[D("dev.sessions.deployments.get")],
+        &[DS, Arg::pos("job_id")],
+        "One deployment of a session.",
     ),
     console(
         "console.dev.builds.request",
@@ -2507,6 +2574,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.accounts.list", "AccountList"),
     ("system.accounts.create", "AccountView"),
     ("system.accounts.disable", "AccountView"),
+    ("system.kms.unseal_shares.create", "UnsealProgressView"),
     ("system.console_bindings.create", "RegisterConsoleAccepted"),
     ("system.console_bindings.get", "ConsoleBindingView"),
     (
@@ -2527,6 +2595,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.service_upgrades.create", "ServiceUpgradeView"),
     ("system.service_upgrades.get", "ServiceUpgradeView"),
     ("system.service_upgrades.start", "ServiceUpgradeView"),
+    ("system.plugin_installations.list", "InstallationList"),
     ("system.plugin_installations.create", "InstallationAccepted"),
     ("system.plugin_installations.update", "InstallationAccepted"),
     ("system.plugin_installations.get", "InstallationView"),
@@ -2564,6 +2633,13 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     (
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
+    ),
+    ("system.membership.get", "MembershipView"),
+    ("system.membership.members.declare", "MembershipDeclared"),
+    ("system.membership.members.drain", "MembershipMemberChanged"),
+    (
+        "system.membership.members.remove",
+        "MembershipMemberChanged",
     ),
 ];
 

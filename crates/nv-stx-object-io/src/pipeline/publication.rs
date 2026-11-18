@@ -318,6 +318,16 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
     fn lineage(&self) -> Option<nv_stx_metadata::records::derived_artifact::DerivedArtifact> {
         None
     }
+
+    /// (S3.5 key-on item 7; SEAM-05 G2, SEAM-14 INV-AUZ-28) The policy guards the output's lineage decision was made
+    /// on, with their SEAM-14 §3.12 digest: when `Some`, every attempt declares SEAM-03 `Guard::PolicyGuards` for them
+    /// beside the writer guard, before its lock request (key-on M2: the guard keys are locked in that request, ahead
+    /// of the outbox partition head), and the store checks them before the commit, so a guard that moved since the
+    /// decision refuses the publication with nothing written. `None` (the default) declares none. Built once by the caller; no
+    /// I/O (SEAM-05 INV-IO-05).
+    fn policy_guards(&self) -> Option<(nv_stx_types::PolicyGuardSet, [u8; 16])> {
+        None
+    }
 }
 
 /// (WP-D2-05 slice D) Why [`admit_grant_row`] refused an attempt.
@@ -1773,6 +1783,8 @@ pub(crate) fn version_rows(
         }),
         head_revision,
         last_commit_id: commit_id.clone(),
+        // SEAM-03 INV-MD-38: S6.23, a head with a current version carries no DELETE order stamp
+        cleared_at_tso: 0,
     };
     let key = f.key;
     Ok(PublicationSet {
@@ -1865,16 +1877,52 @@ pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>
                 && h.record.current_kind == EntryKind::Object as i32
                 && h.record.summary.as_ref().is_some_and(|s| s.etag == *etag)
         }),
-        // BENCH ARM (A): a current version of unknown age is never replaced
+        // BENCH ARM (A): a current version of unknown age is never replaced; S6.23 (XO ruling on Q4): an emptied head
+        // is ordered by its DELETE's stamp when it carries one (a strict `<`, as the head's own time)
         #[cfg(feature = "object-meta")]
-        PutCondition::HeadOlderThan(at) => head.is_none_or(|h| {
-            h.record.current.is_empty()
-                || h.record
+        PutCondition::HeadOlderThan(at) | PutCondition::HeadOrderedBefore { at, .. } => head
+            .is_none_or(|h| {
+                if h.record.current.is_empty() {
+                    return h.record.cleared_at_tso == 0
+                        || tso_order_ns(h.record.cleared_at_tso) < *at;
+                }
+                h.record
                     .summary
                     .as_ref()
                     .is_some_and(|s| s.last_modified_ns < *at)
-        }),
+            }),
     }
+}
+
+/// S6.23 (XO design B): whether `cond` is [`PutCondition::HeadOrderedBefore`] over a head it cannot order against a
+/// DELETE, which that publication refuses rather than publish over the DELETE: an emptied head with no DELETE order
+/// stamp (`cleared_at_tso` 0: an older binary's DELETE, or one written while the md.cleared_at gate was closed), and
+/// (the SEAM-03 owner's gate ruling (c)) an absent head unless the answer is later than `absent_after` (before then a
+/// member may have deleted the never-published key without writing a stamped head).
+pub(crate) fn g3_unordered(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+    #[cfg(feature = "object-meta")]
+    if let PutCondition::HeadOrderedBefore { at, absent_after } = cond {
+        return match head {
+            None => at <= absent_after,
+            Some(h) => h.record.current.is_empty() && h.record.cleared_at_tso == 0,
+        };
+    }
+    let _ = (cond, head);
+    false
+}
+
+/// S6.23: a PD TSO as an order time in ns, the same mapping as storage's commit stamps (`route_put::tso_ns`): its
+/// physical milliseconds (the TSO's high bits, above the 18-bit logical count) × 10⁶ plus its logical count, saturating.
+#[must_use]
+pub fn tso_order_ns(ts: u64) -> i64 {
+    let ms = ts >> 18;
+    let logical = ts & ((1u64 << 18) - 1);
+    i64::try_from(ms)
+        .ok()
+        .and_then(|ms| ms.checked_mul(1_000_000))
+        .zip(i64::try_from(logical).ok())
+        .and_then(|(ns, l)| ns.checked_add(l))
+        .unwrap_or(i64::MAX)
 }
 
 /// (S4.7 folder ACL slice B) Guard G3's `HeadIs(Selection)` arm on the head read for update: whether the head still
@@ -2101,6 +2149,17 @@ async fn attempt<T: GuardedTxn + Send>(
         },
     };
     txn.guard(writer_guard).await?;
+    // SEAM-14 INV-AUZ-28: (S3.5 key-on item 7) the lineage decision's guard set is re-checked inside this transaction,
+    // before the first write and before the commit; a refusal ends the publication with nothing written
+    // SEAM-03 OD-MD-06: (key-on M2, the SEAM-03 co-owner's #2342 M2) declared beside the writer guard, before the lock
+    // request, so its keys join that request ahead of the outbox partition head, which stays last
+    if let Some((set, expected_digest)) = req.job.and_then(|j| j.policy_guards()) {
+        txn.guard(Guard::PolicyGuards {
+            set,
+            expected_digest,
+        })
+        .await?;
+    }
     // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
     let bucket_key = BucketRecordKey {
         bucket: head_key.bucket,
@@ -2186,6 +2245,11 @@ async fn attempt<T: GuardedTxn + Send>(
     check_version_absent(req, existing.as_ref())?;
     // SEAM-05 INV-IO-07: G3 is checked on the locked head inside the transaction, and the head write below commits
     // only at the revision read here, so a concurrent head change conflicts and is re-evaluated
+    // S6.23 (XO design B): a held late publication never lands over a DELETE it cannot order (no stamp): refused,
+    // never 412 and never retried as a guard-key conflict, nothing written (the caller keeps its record)
+    if g3_unordered(&req.put.conditional, current.as_ref()) {
+        return Err(selection_moved());
+    }
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }

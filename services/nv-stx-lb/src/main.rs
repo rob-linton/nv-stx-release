@@ -77,6 +77,17 @@ mod scc;
 #[cfg(feature = "provider-cp-021")]
 mod supervise;
 
+// S6.23 M5a: the routing view of the ClusterMembership record (CP-021 builds; only a bed start reads the record)
+#[cfg(feature = "provider-cp-021")]
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(
+        dead_code,
+        reason = "only a bed start reads the record; a product start routes as before"
+    )
+)]
+mod membership;
+
 /// SEAM-19 L553 exit codes. A clean stop.
 const EXIT_OK: u8 = 0;
 /// Usage error (no `--config`, an extra argument): never restarted.
@@ -408,6 +419,15 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
     // E4b: one set of inputs per storage target (node)
     let mut targets = session::Inputs::load_targets(cfg).map_err(|e| config_refused(&e))?;
+    // SEAM-08 INV-RPC-05: (S4.20) bit 14 is offered only by an lb whose producer appends (`metering.append` with an
+    // admitted producer assignment), on every session it forms
+    #[cfg(feature = "provider-cp-021")]
+    if front.metering_append && front.metering.is_some() {
+        targets = targets
+            .into_iter()
+            .map(session::Inputs::with_meter_checkpoint)
+            .collect();
+    }
     // WP-D3-17 L2b (SEAM-13 INV-ID-10): the feed starts before any HELLO, so every session checks storage's decision
     // against it; a stale feed is an alert, never a refusal; without the table the bed's dev-* domain has the advisory
     let (feed, feed_unconfigured) = session::configure_feed(
@@ -918,7 +938,18 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 stop_one(stop_rx.clone()),
                 own_stop(&mut stoppers),
             );
-            let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
+            // S6.23 M5a: a bed lb routes by the ClusterMembership record (read below); a product start has no view and
+            // routes every configured target as before
+            #[cfg(feature = "bed-file-identity")]
+            let membership = Some(std::sync::Arc::new(membership::MembershipView::default()));
+            #[cfg(not(feature = "bed-file-identity"))]
+            let membership: Option<std::sync::Arc<membership::MembershipView>> = None;
+            let exec_client = |c, e| {
+                pipeline::exec::ExecClient::new(c, e).with_membership(membership.clone())
+            };
+            // S6.23 M5a (lb owner MED-1): each META place's storage node, so META calls follow the membership too
+            let mut meta_nodes = vec![*exec.storage.node_id.as_bytes()];
+            let mut members = vec![(0, exec_client(client.clone(), exec))];
             // D503: each META place with its storage target, so a call lost before any answer is retried on another node
             let mut metas = vec![(0, client)];
             // E4b: each session task's target, so a lost session is re-established on its own node
@@ -929,7 +960,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             for (target, r) in more {
                 let (c, e, t) =
                     session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
-                members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
+                meta_nodes.push(*e.storage.node_id.as_bytes());
+                members.push((target, exec_client(c.clone(), e)));
                 metas.push((target, c));
                 tasks.push(tokio::spawn(t));
                 task_target.push(target);
@@ -939,7 +971,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             // S6.29-AIS-L1 option C: a PutObject prefers the lb's own node only when the config turns it on (default
             // off); either way a node that declines a namespace is cached and passed over
-            let pool = pool.with_put_local_preference(cfg.put_local_preference);
+            let pool = pool
+                .with_put_local_preference(cfg.put_local_preference)
+                .with_membership(membership.clone(), pipeline::exec::membership_node);
             tracing::info!(sessions = pool.len(), targets = pool.targets(), "exec pool serving");
             // META calls are spread over the META-only sessions in turn (over every session when there are none):
             // storage answers them one at a time per session
@@ -947,10 +981,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let shared = meta_only.is_empty();
             if !shared {
                 metas = Vec::with_capacity(meta_only.len());
+                meta_nodes = Vec::with_capacity(meta_only.len());
                 for (target, r) in meta_only {
-                    // a META-only session's exec keys are never used
-                    let (c, _exec, t) =
+                    // a META-only session's exec keys are never used; its storage node routes it (S6.23 M5a)
+                    let (c, exec, t) =
                         session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
+                    meta_nodes.push(*exec.storage.node_id.as_bytes());
                     metas.push((target, c));
                     tasks.push(tokio::spawn(t));
                     task_target.push(target);
@@ -960,9 +996,23 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let Some(meta_client) = meta::MetaClient::over_targets(metas) else {
                 return EXIT_SOFTWARE;
             };
+            let meta_client = meta_client.with_membership(membership.clone(), meta_nodes);
             // the pipeline's pool and META client share their places with these clones, so a lost session is replaced
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
+            // S6.23 M5a: the bed's membership poller, beside the agent poll below (never inside the META client): every
+            // 2 s and on a session loss, through C2 `ReadClusterMembership` on the META sessions
+            #[cfg(feature = "bed-file-identity")]
+            if let (Some(view), Some(generation)) = (
+                membership.clone(),
+                core::num::NonZeroU64::new(cfg.generation),
+            ) {
+                let meta = meta_client.clone();
+                tokio::spawn(membership::poll(view, move || {
+                    let meta = meta.clone();
+                    async move { membership::read_through(&meta, generation).await }
+                }));
+            }
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
             // S4.22 slice 1b: the supervisor channel serves the recorder's namespace snapshot on its own threads; without
             // a launch token (none on main yet, ruling R13) it warns and serves nothing
@@ -1061,13 +1111,20 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         let (own_tx, own_rx) = tokio::sync::oneshot::channel();
                         let (c, e, t) =
                             session::serve_exec(r, stop_one(stop_rx.clone()), drain_on(own_rx));
+                        let node = *e.storage.node_id.as_bytes();
                         // SEAM-13 INV-ID-09: make-before-break: every new dispatch goes to the new session; the one
                         // it replaces takes none from here on
                         if let Some(x) = exec_at {
-                            pool_places.replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
+                            pool_places.replace(
+                                x,
+                                pipeline::exec::ExecClient::new(c.clone(), e)
+                                    .with_membership(membership.clone()),
+                            );
                         }
                         if let Some(m) = meta_at {
                             meta_places.replace(m, c);
+                            // S6.23 M5a: the re-established session's node routes its place
+                            meta_places.set_node(m, node);
                         }
                         // WP-D3-17 L2: the session it replaces, if it still runs (a re-form), drains (L2a review M1,
                         // `streams::serve_draining`): it takes no new request, its open streams run to their own ends
@@ -1110,27 +1167,41 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 )
                 .await
             };
-            let stop_all = async move {
-                stop.await;
-                let _ = stop_tx.send(true);
-            };
+            // S4.20: a producer that appends sends its `final` checkpoints over the storage sessions, so on a stop it
+            // ends lb.s3 and its connections and flushes them before the sessions are stopped (GOAWAY); without one
+            // the order is unchanged (the sessions stop first and lb.s3 closes once supervision has ended)
+            let appends = metering.as_ref().is_some_and(|m| m.appends());
+            tokio::pin!(supervise);
             // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
-            let h = {
-                tokio::pin!(supervise, serving, stop_all, feed_watch);
+            let ended = {
+                tokio::pin!(serving, stop, feed_watch);
                 let mut stopping = false;
                 loop {
                     tokio::select! {
-                        h = &mut supervise => break h,
+                        h = &mut supervise => break Some(h),
                         never = &mut serving => match never {},
                         never = &mut feed_watch => match never {},
-                        () = &mut stop_all, if !stopping => stopping = true,
+                        () = &mut stop, if !stopping => {
+                            if appends {
+                                break None;
+                            }
+                            stopping = true;
+                            let _ = stop_tx.send(true);
+                        }
                     }
                 }
             };
             // the producer's epoch ends gracefully with the process: every connection task ended, then one `final`
             // checkpoint per namespace seen (review HIGH: sealed while connections still ran, a late count was lost)
             let _final = serve::close(&mut connections, metering.as_deref()).await;
-            h
+            match ended {
+                Some(h) => h,
+                // §3.9 rule 3 (SEAM-25, S4.20): the final flush ran on live sessions; now they stop, as before
+                None => {
+                    let _ = stop_tx.send(true);
+                    supervise.await
+                }
+            }
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {
@@ -1312,6 +1383,9 @@ struct FrontInputs {
     /// counter; `None`: no producer, nothing counted (SEAM-25 owner ruling B2).
     #[cfg(feature = "bed-file-identity")]
     metering: Option<(config::MeteringConfig, std::path::PathBuf)>,
+    /// S4.20: `metering.append` (inert without `metering`).
+    #[cfg(feature = "bed-file-identity")]
+    metering_append: bool,
     /// The head-time producer: the bed clock in a bed build, the synchronised kernel clock in a product build (S1.23).
     clock: pipeline::HeadClock,
     config_generation: core::num::NonZeroU64,
@@ -1369,6 +1443,23 @@ impl FrontInputs {
             match pipeline::metering::LbMetering::open(*m, dir, Some(self.clock)) {
                 Ok(lm) => {
                     let lm = std::sync::Arc::new(lm);
+                    // S4.20: with metering.append, before the first cut, the appender over this pipeline's META
+                    // client; off, owner ruling B1 (sealed, inspected, discarded)
+                    if self.metering_append {
+                        match tokio::runtime::Handle::try_current() {
+                            Ok(handle) => {
+                                let sink = pipeline::metering::append::MetaSink {
+                                    meta: meta.clone(),
+                                    endpoints: self.endpoints.clone(),
+                                    config_generation: self.config_generation,
+                                };
+                                lm.attach(std::sync::Arc::new(sink), handle);
+                            }
+                            Err(_) => tracing::error!(
+                                "lb metering: metering.append is on but no runtime is current; checkpoints are discarded"
+                            ),
+                        }
+                    }
                     let period = std::time::Duration::from_millis(
                         u64::try_from(nv_stx_billing::producer::CHECKPOINT_PERIOD_MS).unwrap_or(60_000),
                     );
@@ -1555,6 +1646,8 @@ fn front_end_inputs(
         stage_spool,
         #[cfg(feature = "bed-file-identity")]
         metering,
+        #[cfg(feature = "bed-file-identity")]
+        metering_append: cfg.metering_append,
         clock,
         config_generation,
         cluster,

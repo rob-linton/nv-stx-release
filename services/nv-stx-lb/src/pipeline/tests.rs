@@ -12757,6 +12757,107 @@ fn ct_bil_25_requests_are_counted_once_at_the_terminal_response() {
     );
 }
 
+/// S4.20 slice 1, the lb half of `AppendMeterCheckpoint` end to end (XO Q8; the storage half replays the same golden in
+/// nv-stx-storage `meta_host/tests_meter.rs`): a real signed HeadBucket is counted by the producer on the pipeline,
+/// cut, and flushed by the appender over a real session to the in-process storage double, which negotiated bit 14 with
+/// the lb's HELLO (the lb offers it because its producer appends). The double captures the exact method-7 request body
+/// and answers `Committed`; the test asserts the acknowledge, and that the captured body BYTE-EQUALS the pinned golden
+/// `append-meter-checkpoint-lb-capture`, laid by the independent reference `tools/fixture-ref/md_lb_adapter.py` from
+/// the field values alone. Deterministic: producer 0x4D at index 7, epoch (5 << 32) | 0x1234abcd, seq 1, the pinned
+/// clock (1,800,000,000,000 ms qualified at open, one period later at the cut, 60,000 monotonic ms).
+#[test]
+fn s420_the_lb_appends_a_counted_request_as_the_pinned_golden() {
+    let d = Arc::new(world());
+    let (mut c, storage) = case("p-meter-append");
+    c.inputs = c.inputs.with_meter_checkpoint();
+    let mut sc = script(&storage, &d);
+    sc.meter_checkpoint = true;
+    let t0: i64 = 1_800_000_000_000;
+    let pinned: super::metering::Pinned = Arc::new(std::sync::Mutex::new((t0, 1, 0)));
+    let m = Arc::new(
+        super::metering::LbMetering::open_pinned(
+            crate::config::MeteringConfig {
+                producer_id: nv_stx_types::id::ProducerId::from_bytes([0x4D; 16]).unwrap(),
+                producer_index: 7,
+            },
+            nv_stx_billing::producer::ProducerEpoch {
+                boot_seq: 5,
+                boot_nonce: 0x1234_ABCD,
+            },
+            Arc::clone(&pinned),
+        )
+        .expect("producer"),
+    );
+    let mm = Arc::clone(&m);
+    let pin = Arc::clone(&pinned);
+    let ((status, sealed, flushed), _, report) =
+        with_streams(&c, storage, sc, async move |client| {
+            let mut p = pipeline(directory(NAME), true, client);
+            assert!(mm.attach_manual(
+                Arc::new(super::metering::append::MetaSink {
+                    meta: p.meta.clone(),
+                    endpoints: p.endpoints.clone(),
+                    config_generation: p.config_generation,
+                }),
+                tokio::runtime::Handle::current(),
+            ));
+            p.metering = Some(Arc::clone(&mm));
+            let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            let a = Box::pin(p.answer(
+                &facts(NAME),
+                &signed("HEAD", "/own", &[]),
+                Root::unsampled(mint()),
+                deadline,
+                false,
+                &mut conn,
+            ))
+            .await;
+            // one period later on the pinned clock
+            *pin.lock().unwrap() = (t0 + 60_000, 1, 60_000);
+            let sealed = mm.cut(false, true);
+            let flushed = mm.flush().await;
+            (a.response.status, sealed, flushed)
+        });
+    assert_eq!(status, 200, "the HeadBucket is served and counted");
+    assert_eq!(sealed.len(), 1, "one checkpoint, namespace A's");
+    assert_eq!(
+        (flushed.committed, flushed.kept, flushed.rejected),
+        (1, 0, 0)
+    );
+    let ns_a = NamespaceId::from_bytes(A).unwrap();
+    assert!(
+        m.set().unappended(ns_a).is_empty(),
+        "acknowledged after Committed"
+    );
+    let bodies = d.meter_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "one method-7 request");
+    // the envelope bound the checkpoint's own namespace and declared bit 14 required (the acceptor's own decode)
+    let seen: Vec<_> = report.meta.iter().filter(|s| s.method == 7).collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].namespace, A.to_vec());
+    assert_eq!(
+        seen[0].refused, None,
+        "the acceptor's validate_meta_envelope"
+    );
+    assert!(
+        seen[0]
+            .required
+            .is_some_and(|r| r.contains(nv_stx_rpc::features::Feature::META_METER_CHECKPOINT)),
+        "bit 14 declared required"
+    );
+    let golden = double::md_golden("append-meter-checkpoint-lb-capture");
+    assert_eq!(
+        bodies[0],
+        golden,
+        "the lb's captured body is the pinned golden byte for byte; captured hex: {}",
+        bodies[0]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+}
+
 /// B3 (SEAM-25 §3.22.1 row 2, §3.22.4) through `Pipeline::answer`: with namespace A's counter reserve full, the owner's
 /// HeadBucket is still served 200 (never refused while metering is disabled), and namespace A's existing series keep
 /// counting. B2: the same request on a pipeline with no producer is served alike and nothing exists to count it.
@@ -13419,6 +13520,130 @@ fn s35_a_source_whose_bucket_name_moved_is_denied() {
         signed("HEAD", "/own/k", &[]),
     );
     assert_lineage_denied(&a, "a source whose name moved");
+}
+
+// ---- S3.5 slice 3b-ii: the M1 bound on the lineage guard's policy reads (SEAM-16 INV-EXT-35) ----------------------
+
+/// The owner's HEAD of the derived `/own/k` in `d`: its status and every `ReadPolicyState` the request made (its own
+/// and the guard's).
+fn lineage_head_reads(tag: &str, d: Double) -> (Answer, usize) {
+    let (a, d) = one(tag, d, signed("HEAD", "/own/k", &[]));
+    let n = d.calls(double::READ_POLICY_STATE);
+    (a, n)
+}
+
+/// [`lineage_world`] with `n` more buckets of namespace A the owner owns (`own-l0`, `own-l1`, …) and one readable source
+/// in each.
+fn lineage_bucket_spread(n: usize) -> Double {
+    let names: Vec<Vec<u8>> = (0..n).map(|i| format!("own-l{i}").into_bytes()).collect();
+    let sources = names
+        .iter()
+        .map(|b| lineage_source(b, "src/a.jpg", None))
+        .collect();
+    let mut d = lineage_world(sources);
+    d.buckets.extend(names.into_iter().map(|b| (A, b, OWNER)));
+    d
+}
+
+/// ALLOW, one read per bucket: a derived version with 64 sources in one bucket (one folder) is served after exactly
+/// the one policy read (`ReadPolicyState` #1 and #2) a single source costs, and each further distinct bucket costs one
+/// more read; two sources in one bucket under different folders are two reads (each key's own folder chain is read,
+/// never another key's).
+#[test]
+fn s35_b_sixty_four_sources_in_one_bucket_cost_one_policy_read() {
+    let (a, one_source) = lineage_head_reads(
+        "lin4-one",
+        lineage_world(vec![lineage_source(b"own", "src/a0.jpg", None)]),
+    );
+    assert_head_served(&a, "ALLOW one source");
+    let many = (0..64)
+        .map(|i| lineage_source(b"own", &format!("src/a{i}.jpg"), None))
+        .collect();
+    let (a, sixty_four) = lineage_head_reads("lin4-64", lineage_world(many));
+    assert_head_served(&a, "ALLOW 64 sources in one bucket");
+    assert_eq!(
+        sixty_four, one_source,
+        "64 sources in one bucket: the one bucket's policy read, once"
+    );
+    let (a, two_buckets) = lineage_head_reads("lin4-two", lineage_world(readable_sources()));
+    assert_head_served(&a, "ALLOW two buckets");
+    assert_eq!(
+        two_buckets,
+        one_source + 2,
+        "a second bucket is one more read (#1 and #2)"
+    );
+    let (a, two_folders) = lineage_head_reads(
+        "lin4-folders",
+        lineage_world(vec![
+            lineage_source(b"own", "src/a.jpg", None),
+            lineage_source(b"own", "other/b.jpg", None),
+        ]),
+    );
+    assert_head_served(&a, "ALLOW two folders in one bucket");
+    assert_eq!(
+        two_folders,
+        one_source + 2,
+        "another folder of the same bucket is its own read"
+    );
+}
+
+/// The cap is one named constant: 8 distinct source buckets.
+#[test]
+fn s35_b_the_source_bucket_cap_is_eight() {
+    assert_eq!(
+        nv_stx_metadata::records::derived_artifact::MAX_LINEAGE_SOURCE_BUCKETS,
+        8
+    );
+}
+
+/// ALLOW at the cap: 8 distinct source buckets are each read once and the version served. DENY over it: 9 are refused
+/// 403 `EXT_LINEAGE_DENIED`, naming no source, before any source's policy is read (never a partial evaluation).
+#[test]
+fn s35_b_nine_source_buckets_are_refused_and_eight_are_evaluated() {
+    let (a, one_source) = lineage_head_reads("lin4-cap-1", lineage_bucket_spread(1));
+    assert_head_served(&a, "ALLOW one bucket");
+    let (a, eight) = lineage_head_reads("lin4-cap-8", lineage_bucket_spread(8));
+    assert_head_served(&a, "ALLOW 8 source buckets");
+    assert_eq!(eight, one_source + 2 * 7, "each of the 8 buckets read once");
+    let (a, nine) = lineage_head_reads("lin4-cap-9", lineage_bucket_spread(9));
+    assert_lineage_denied_quietly(&a, "9 source buckets");
+    assert!(a.head_only && a.response.body.is_empty());
+    assert_eq!(
+        nine,
+        one_source - 2,
+        "refused before any source's policy read"
+    );
+}
+
+/// The M1 bound across folders (SEAM-05 owner's ruling, 13 November 2026): ALLOW at 16 distinct (bucket, folder chain)
+/// evaluations, each read once; DENY at 17, refused 403 `EXT_LINEAGE_DENIED` before any source's policy read, however
+/// few buckets they span.
+#[test]
+fn s35_b_seventeen_source_folders_are_refused_and_sixteen_are_evaluated() {
+    assert_eq!(super::lineage::MAX_LINEAGE_POLICY_READS, 16);
+    let folders = |n: usize| {
+        lineage_world(
+            (0..n)
+                .map(|i| lineage_source(b"own", &format!("f{i}/a.jpg"), None))
+                .collect(),
+        )
+    };
+    let (a, one_source) = lineage_head_reads("lin4-fold-1", folders(1));
+    assert_head_served(&a, "ALLOW one folder");
+    let (a, sixteen) = lineage_head_reads("lin4-fold-16", folders(16));
+    assert_head_served(&a, "ALLOW 16 folders in one bucket");
+    assert_eq!(
+        sixteen,
+        one_source + 2 * 15,
+        "each of the 16 folders read once"
+    );
+    let (a, seventeen) = lineage_head_reads("lin4-fold-17", folders(17));
+    assert_lineage_denied_quietly(&a, "17 source folders");
+    assert_eq!(
+        seventeen,
+        one_source - 2,
+        "refused before any source's policy read"
+    );
 }
 
 /// GetObjectTagging reads the version: ALLOW with readable sources (200, its TagSet), DENY with an unreadable one or

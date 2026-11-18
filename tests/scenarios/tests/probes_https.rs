@@ -7,12 +7,15 @@
 //!   readiness route with the bearer and shows the token in neither stdout nor stderr (allow).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code; SEAM-01 §3.11
 
+use nv_stx_net::tls::{NodeCertSource, ServerIdentity, TlsPolicyId, server_config};
 use nv_stx_scenarios::mgmt::{Endpoint, HttpsClient, Secret};
 use nv_stx_scenarios::probes::{AgentReadiness, cli, gate};
 use nv_stx_scenarios::s3load::{http1, tls};
 use nv_stx_testkit::evidence::{HealthProbe, Outcome, ProbeRecord, ProbeResult};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::sign::CertifiedKey;
+use rustls::{AlertDescription, ServerConfig};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -92,10 +95,32 @@ struct Log {
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
-/// A one-request-per-connection HTTPS server answering `answer(method, target)`.
+/// The one node identity of the stand-in agent.
+#[derive(Debug)]
+struct Node(Arc<CertifiedKey>);
+
+impl NodeCertSource for Node {
+    fn current(&self) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// The agent's own `agent.mgmt` server config (`nv_stx_net::tls::server_config(tls.mgmt)`, node identity), so the
+/// loopback server applies the agent's rules: TLS 1.3, and no certificate for a ClientHello without a management ALPN
+/// token (SEAM-12 INV-NET-38; alert `access_denied`).
+fn agent_mgmt_tls(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Arc<ServerConfig> {
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+    let node = Node(Arc::new(CertifiedKey::new(chain, signer)));
+    Arc::new(server_config(TlsPolicyId::Mgmt, ServerIdentity::Node(Arc::new(node))).unwrap())
+}
+
+/// A one-request-per-connection HTTPS server answering `answer(method, target)`, under the agent's `tls.mgmt` rules.
 async fn serve(answer: fn(&str, &str) -> (u16, String)) -> (u16, CertificateDer<'static>, Log) {
     let (ca, chain, key) = pki();
-    let acceptor = TlsAcceptor::from(tls::server(chain, key).unwrap());
+    let acceptor = TlsAcceptor::from(agent_mgmt_tls(chain, key));
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let log = Log::default();
@@ -217,6 +242,27 @@ fn cli_config(dir: &Path, port: u16, ca: &CertificateDer<'static>, mode: u32) ->
     cfg
 }
 
+/// A multi-node `probes run` config (WP-D4-02 task 2) whose one `[[member]]` names the loopback agent through its own
+/// `[member.mgmt]`, with the token file at `mode`. Nothing else is configured.
+fn member_cli_config(dir: &Path, port: u16, ca: &CertificateDer<'static>, mode: u32) -> PathBuf {
+    let ca_path = dir.join("ca.pem");
+    std::fs::write(&ca_path, pem("CERTIFICATE", ca.as_ref())).unwrap();
+    let tok = dir.join("member-token");
+    write_mode(&tok, format!("{TOKEN}\n").as_bytes(), mode);
+    let cfg = dir.join("probes.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[[member]]\nname = \"card-a\"\ntimeout_ms = 10000\n[member.mgmt]\nurl = \"https://127.0.0.1:{port}\"\n\
+             ca = {:?}\ntoken_file = {:?}\n",
+            ca_path.to_str().unwrap(),
+            tok.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    cfg
+}
+
 fn run_cli(cfg: &Path) -> (u8, String, String) {
     let args: Vec<String> = ["run", "--config", cfg.to_str().unwrap()]
         .iter()
@@ -285,6 +331,55 @@ fn a_server_the_ca_did_not_sign_is_unreachable() {
     });
 }
 
+/// The alert a client received when its handshake failed.
+fn received_alert(e: &std::io::Error) -> Option<AlertDescription> {
+    match e.get_ref()?.downcast_ref::<rustls::Error>()? {
+        rustls::Error::AlertReceived(a) => Some(*a),
+        _ => None,
+    }
+}
+
+// ALLOW (17 Nov row 39): the management client, built from the S3 driver's no-ALPN config exactly as `scenario run
+// --mgmt` builds it, offers `http/1.1`, gets the agent's certificate under the agent's own tls.mgmt rules and an
+// answer. DENY: that same config used as is (the client before the fix) is refused with alert `access_denied` before
+// any request reaches the server. PRESERVE: the S3 config itself still offers no ALPN.
+#[test]
+fn the_mgmt_client_offers_http11_and_a_no_alpn_hello_is_refused() {
+    rt().block_on(async {
+        let (port, ca, log) = serve(agent).await;
+        let s3 = tls::client(vec![ca.clone()]).unwrap();
+
+        let r = client(port, ca.clone()).get("/v1/readiness").await.unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(log.seen.lock().unwrap().len(), 1);
+        // the constructor `HttpsClient::from_ca_file` uses (the probes; also proven by the CLI tests below)
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let conn = tokio_rustls::TlsConnector::from(tls::mgmt_client(vec![ca.clone()]).unwrap())
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(conn.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let e = tokio_rustls::TlsConnector::from(s3.clone())
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            received_alert(&e),
+            Some(AlertDescription::AccessDenied),
+            "{e}"
+        );
+        assert_eq!(log.seen.lock().unwrap().len(), 1);
+
+        assert!(s3.alpn_protocols.is_empty());
+    });
+}
+
 // Deny: a token file with group or other access is refused before any connection, and the refusal shows no token.
 #[test]
 fn the_probes_cli_refuses_a_0644_token_file_before_connecting() {
@@ -325,4 +420,73 @@ fn the_probes_cli_reads_a_0600_token_and_never_shows_it() {
         seen[0].authorization.as_deref(),
         Some(format!("Bearer {TOKEN}").as_str())
     );
+}
+
+// Deny (WP-D4-02 task 2): a member's token file with group or other access is refused before any connection, by the
+// CLI and by the `scenario run --probes` hook, and the refusal shows no token.
+#[test]
+fn a_members_0644_token_file_is_refused_before_connecting() {
+    let srv = server_rt();
+    let (port, ca, log) = srv.block_on(serve(agent));
+    let dir = scratch("m644");
+    let cfg = member_cli_config(&dir, port, &ca, 0o644);
+    let (code, out, err) = run_cli(&cfg);
+    assert_eq!(code, 2, "stdout {out:?} stderr {err:?}");
+    assert!(err.contains("card-a") && err.contains("0600"), "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(!out.contains(TOKEN) && !err.contains(TOKEN));
+    let hook = nv_stx_scenarios::probes::host_probes(std::fs::read_to_string(&cfg).unwrap());
+    let Err(e) = hook else {
+        panic!("the hook accepted a 0644 member token");
+    };
+    assert!(e.contains("0600") && !e.contains(TOKEN), "{e}");
+    assert_eq!(log.accepted.load(Ordering::SeqCst), 0, "it connected");
+}
+
+// Allow: the member's token at 0600 is sent as the bearer on its readiness route, the record is
+// `agent-readiness@card-a`, the hook records it too, and the token is in no output.
+#[test]
+fn a_members_0600_token_reaches_its_agent_and_is_never_shown() {
+    let srv = server_rt();
+    let (port, ca, log) = srv.block_on(serve(agent));
+    let dir = scratch("m600");
+    let cfg = member_cli_config(&dir, port, &ca, 0o600);
+    let (code, out, err) = run_cli(&cfg);
+    // the member's thermal and clock probes and every cluster probe are not configured: NoData (exit 1), never a pass
+    assert_eq!(code, 1, "stdout {out:?} stderr {err:?}");
+    assert!(out.contains("agent-readiness@card-a healthy"), "{out}");
+    assert!(
+        out.contains("thermal-guard@card-a unreachable: not configured"),
+        "{out}"
+    );
+    assert!(
+        out.contains("probes: 11 not healthy; the run would be NoData"),
+        "{out}"
+    );
+    assert!(
+        out.contains("topology: single member (card-a): development only"),
+        "{out}"
+    );
+    assert!(!out.contains(TOKEN) && !err.contains(TOKEN), "{out}{err}");
+    let seen = log.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].target.as_str()),
+        ("GET", "/v1/readiness")
+    );
+    assert_eq!(
+        seen[0].authorization.as_deref(),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    // `scenario run --probes`: the member's records join the run's
+    let hook = nv_stx_scenarios::probes::host_probes(std::fs::read_to_string(&cfg).unwrap())
+        .expect("a 0600 member token");
+    let recs = rt().block_on((hook.0)());
+    let ready = recs
+        .iter()
+        .find(|r| r.name == "agent-readiness@card-a")
+        .expect("the member's readiness record");
+    assert_eq!(ready.result, ProbeResult::Healthy {});
+    assert_eq!(gate(&recs), Some(Outcome::NoData));
+    assert_eq!(log.seen.lock().unwrap().len(), 2);
 }

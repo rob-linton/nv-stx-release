@@ -1,0 +1,46 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S6.23 membership slice M2, design rev 2 §3 M2 and M8): the infrastructure
+// ClusterMembership `0x22` row (`schema_id` 0x033B, a pilot allocation in MD's 0x03xx range; `schema_version` 1),
+// tuple none: key `01 10 22`. One row per cluster: its one authoritative member set (SEAM-11 membership), advanced by
+// an optimistic CAS on the record revision (SEAM-11 MembershipRevision). On a bed the first storage process to find no
+// row writes it from the bed source's `holders[]` as DECLARED_SEEDED members; every process then CASes its OWN entry
+// to JOINING with its instance generation and protocol before its first one-sync ack.
+// Write rule (M8, checked by CP-019 inside the CAS transaction; a refusal is MD_SCOPE_VIOLATION, nothing written): a
+// writer changes only its own entry (adds itself; its state among JOINING, ACTIVE, DRAINING, DRAINED; its generation,
+// never lowered; its protocol), never from FENCED or REMOVED, never removing it; it creates the row only with every
+// other member DECLARED_SEEDED; cluster_epoch, protocol_floor and created_on_empty never change through it.
+// Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED (more than 256 members:
+// MD_BOUND_EXCEEDED). The value header's owner is all-zero (infrastructure, INV-MD-05). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x033B, infrastructure family 0x22.
+message ClusterMembership {
+  uint64 cluster_epoch = 1;          // SEAM-11 ClusterEpoch, >= 1 (1 at creation)
+  uint32 protocol_floor = 2;         // the least membership protocol a member must run, >= 1
+  bool created_on_empty = 3;         // created on a cluster with no namespace allocation yet (design M7)
+  repeated Member members = 4;       // each node once, at most 256
+}
+
+message Member {
+  bytes node = 1;                    // the member's NodeId (SEAM-02 0x0010), 16 B, never all-zero
+  MemberState state = 2;             // never MEMBER_STATE_UNSPECIFIED
+  uint64 instance_generation = 3;    // 0 while DECLARED_*; >= 1 for JOINING, ACTIVE, DRAINING, DRAINED
+  uint32 protocol = 4;               // the member binary's membership protocol: 0 while DECLARED_*; >= 1 once written
+  uint64 fenced_at_generation = 5;   // FENCED only (<= instance_generation); 0 for every other state
+}
+
+enum MemberState {
+  MEMBER_STATE_UNSPECIFIED = 0;      // invalid
+  DECLARED_SEEDED = 1;               // from the bed seed (holders[]): may be a process from before the protocol
+  DECLARED_API = 2;                  // declared through the management API after the row existed (later slice)
+  JOINING = 3;
+  ACTIVE = 4;
+  DRAINING = 5;
+  DRAINED = 6;
+  FENCED = 7;                        // never written by the member itself
+  REMOVED = 8;                       // never written by the member itself
+}

@@ -62,8 +62,8 @@ nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config 
 nv-stx-plugin core bootstrap --package <core.nvx> [--deb <file>] --trust-policy <file.json> --host <h> \
 --account <login> --known-hosts <file> --session <ds_…> [--profile <p> | --endpoint <url> --pin <sha256:…> \
 --token-file <f>] [--nv-stxctl <exe>] [--ssh <exe>] [--ssh-keygen <exe>]\n       \
-nv-stx-plugin core update --package <core.nvx> --target <nd_…> [--wait <seconds>] [console flags] \
-[--nv-stxctl <exe>]\n       \
+nv-stx-plugin core update --package <core.nvx> --target <nd_…> [--session <ds_…> [--idempotency-key <k>]] \
+[--wait <seconds>] [console flags] [--nv-stxctl <exe>]\n       \
 nv-stx-plugin core recover --session <ds_…> --card <nd_…> (--inspect | --restart) --ssh-host <host[:port]> \
 --ssh-key-file <0600 path> [--profile <nv-stxctl profile>] [--nv-stxctl <path>] [--json]";
 
