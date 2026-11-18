@@ -24,6 +24,11 @@
 #[path = "../../../../crates/nv-stx-identity/tests/support/cluster_pki.rs"]
 mod pki;
 
+// S4.21 5a: method 7 through the product wiring over the assignment records (the in-memory authority is data-path's)
+#[cfg(feature = "data-path")]
+#[path = "tests_meter.rs"]
+mod meter;
+
 use std::fs;
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
