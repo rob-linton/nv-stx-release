@@ -2863,6 +2863,179 @@ async fn s44r_d_a_full_repair_queue_defers_routing_to_a_later_pass() {
     }
 }
 
+/// S4.4 task 5a: a synthetic copy intent of record `rec` whose lost copy is in allocation `alloc`, its record having
+/// `width` copies (the queue's own logic only: nothing is read or written).
+fn s45a_copy(rec: u8, alloc: u8, width: u32) -> nv_stx_object_io::pipeline::repair::CopyIntent {
+    use nv_stx_format::locator::RecordLocatorV1;
+    let loc = |a: u8| RecordLocatorV1 {
+        span_len: 4096,
+        offset: 4096,
+        segment_generation: 1,
+        pool_id: [a; 16],
+        allocation_id: [a; 16],
+        segment_id: [a; 16],
+        prefix_crc: 0,
+    };
+    let ctx = ctx();
+    nv_stx_object_io::pipeline::repair::CopyIntent {
+        bucket: ctx.bucket().unwrap().bucket,
+        ctx,
+        capability: CAP,
+        key: put_req(1, b"s45a").key,
+        record_id: RecordId::from_bytes(id16(0x90, rec)).unwrap(),
+        security_domain: nv_stx_types::id::SecurityDomainId::from_bytes(id16(0x91, 1)).unwrap(),
+        replaces: loc(alloc),
+        source: loc(0xEE),
+        crc: 0,
+        stored_length: 1,
+        group_width: width,
+    }
+}
+
+/// S4.4 task 5a (WP-D3-04 task 5; SEAM-05 §3.26 MT1, least protected first): the repair queue admits by urgency (more
+/// of the group lost, then fewest good members left).
+/// - DENY: a full queue refuses an intent no more urgent than everything queued; nothing is evicted.
+/// - ALLOW: a second lost copy of a queued record (2 lost) evicts the newest single-loss intent of another record, and
+///   a record with fewer copies left (width 2) evicts the next; each evicted one is handed back (`take_evicted`), with
+///   its lost copy's allocation, for the host to route again.
+/// - The drain takes the most urgent first: the doubly-lost record's two copies, then the width-2 one, then the rest in
+///   arrival order.
+#[test]
+fn s45a_a_full_repair_queue_admits_by_urgency_and_hands_back_what_it_evicts() {
+    use nv_stx_object_io::pipeline::repair::{Admit, REPAIR_QUEUE_CAP, RepairQueue};
+    let rid = |r: u8| RecordId::from_bytes(id16(0x90, r)).unwrap();
+    let q = RepairQueue::new();
+    for r in 1..=u8::try_from(REPAIR_QUEUE_CAP).unwrap() {
+        assert_eq!(q.admit_copy(s45a_copy(r, 0xA0, 3)), Admit::Queued);
+    }
+    // DENY: equal urgency (one lost of three) is refused, and a duplicate is a duplicate
+    assert_eq!(q.admit_copy(s45a_copy(9, 0xA0, 3)), Admit::Refused);
+    assert_eq!(q.admit_copy(s45a_copy(1, 0xA0, 3)), Admit::Duplicate);
+    assert_eq!(q.len(), REPAIR_QUEUE_CAP);
+    assert!(q.take_evicted().is_empty(), "nothing evicted");
+    // ALLOW: record 1's second lost copy (2 lost) evicts the newest single loss of another record (record 8)
+    assert_eq!(q.admit_copy(s45a_copy(1, 0xA1, 3)), Admit::Queued);
+    // ALLOW: a record with 2 copies, one lost (1 good left), beats one lost of three (2 good left): record 7 goes
+    assert_eq!(q.admit_copy(s45a_copy(10, 0xA2, 2)), Admit::Queued);
+    assert_eq!(q.len(), REPAIR_QUEUE_CAP);
+    assert_eq!(
+        q.take_evicted(),
+        vec![([0xA0; 16], rid(8)), ([0xA0; 16], rid(7))],
+        "handed back, newest least urgent first"
+    );
+    let order: Vec<RecordId> = q.take_copies().into_iter().map(|c| c.record_id).collect();
+    assert_eq!(
+        order,
+        vec![
+            rid(1),
+            rid(1),
+            rid(10),
+            rid(2),
+            rid(3),
+            rid(4),
+            rid(5),
+            rid(6)
+        ],
+        "most urgent first, then arrival order"
+    );
+}
+
+/// S4.4 task 5a, the XO's durability condition (17 November 2026): an intent evicted for a more urgent one is routed
+/// again by a later pass and repaired, never left to a scrub that skips held segments. Eight one-record objects stored
+/// as 3 copies: objects 0-6 with copy 0 corrupt (pool 0), object 7 with copies 1 and 2 corrupt (pools 1 and 2).
+/// - Pass 1 routes pool 0's seven, then object 7's copy 1 (the queue is full), then object 7's copy 2: two of its copies
+///   lost, so it evicts one single-loss intent (9 routed, 8 queued).
+/// - Pass 2 takes the evicted one back into its suspects, repairs the 8 queued (object 7's first) and routes the evicted
+///   one again; pass 3 repairs it.
+/// - Oracle: objects 0-6 read with pools 1 and 2 lost (their repaired copy 0), object 7 with pools 0 and 2 lost (copy 1)
+///   and with pools 0 and 1 lost (copy 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s45a_b_an_evicted_intent_is_repaired_on_a_later_pass() {
+    use nv_stx_format::locator::decode_locator;
+
+    let bed = bed("s45a-evict");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let mut objects = Vec::new();
+    for i in 0..8u8 {
+        let body: Vec<u8> = body_of(64 << 10).iter().map(|b| b ^ i).collect();
+        let key = format!("s45a-evict-{i}");
+        let (req, records) = put_copied_into(
+            &bed,
+            &md,
+            key.as_bytes(),
+            &body,
+            4 << 20,
+            0xC0 + i,
+            0x60 + i,
+        )
+        .await;
+        assert_eq!(records.len(), 1, "harness: one record");
+        objects.push((req, records[0], body));
+    }
+    let (reclaim, queue) = s44r_reclaimer();
+    let s = s44r_scrub(&bed, &reclaim);
+    assert_eq!(s.corrupt, 0, "intact: {s:?}");
+    let flip = |record: &RecordId, copy: usize| {
+        let e = md
+            .rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.record_id.as_slice() == record.as_bytes().as_slice())
+            .expect("the record's entry");
+        assert_eq!(e.placements.len(), 3, "harness: three copies");
+        let l = decode_locator(&e.placements[copy].locator).unwrap();
+        let path = bed.roots[copy]
+            .0
+            .join(nv_stx_cp_014_xfs_store::lane::segment_path(
+                &l.allocation_id,
+                &l.segment_id,
+            ));
+        flip_record_byte(&path, record);
+    };
+    for (_, record, _) in &objects[..7] {
+        flip(record, 0);
+    }
+    flip(&objects[7].1, 1);
+    flip(&objects[7].1, 2);
+    let s = s44r_scrub(&bed, &reclaim);
+    assert_eq!(s.corrupt, 9, "the scrub found all nine: {s:?}");
+
+    let first = s44r_pass(&reclaim, &md, &bed).await;
+    assert_eq!(
+        (first.scrub_routed, queue.len()),
+        (9, 8),
+        "one eviction: {first:?}"
+    );
+    let second = s44r_pass(&reclaim, &md, &bed).await;
+    assert_eq!(second.repaired_members, 8, "{second:?}");
+    assert_eq!(
+        (second.scrub_routed, queue.len()),
+        (1, 1),
+        "the evicted one routed again: {second:?}"
+    );
+    let third = s44r_pass(&reclaim, &md, &bed).await;
+    assert_eq!(third.repaired_members, 1, "{third:?}");
+    assert!(queue.is_empty());
+    let snapshot = {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let get = engine(&bed, snapshot);
+    for (req, _, body) in &objects[..7] {
+        let (got, e) = read(&get, req, None, scopes_without(&bed.pools, &[1, 2])).await;
+        assert!(e.is_none() && got == *body, "copy 0 repaired: {e:?}");
+    }
+    let (req, _, body) = &objects[7];
+    for lost in [[0, 2], [0, 1]] {
+        let (got, e) = read(&get, req, None, scopes_without(&bed.pools, &lost)).await;
+        assert!(
+            e.is_none() && got == *body,
+            "object 7 with {lost:?} lost: {e:?}"
+        );
+    }
+}
+
 /// S4.4 slice 3: a corrupt erasure-coded DATA member CP-016's segment scrub finds is routed to its stripe's scrub and
 /// repaired. A 4+2 stripe; data member 1 corrupt on disk, no GET. The pass after the scrub routes it (its stripe
 /// scrubbed, member 1 queued with its rebuilt bytes); the next repairs it on its own pool in another segment. Oracle:
