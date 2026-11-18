@@ -145,7 +145,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 28
+    // the route registry: 34
     allow(
         Registry,
         "system.plugin_packages.staged.delete",
@@ -418,70 +418,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S3.6 task 1's tenant \
          installation reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1's tenant \
-         reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.list",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1's tenant \
-         reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 2's \
-         namespace bucket reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.buckets.list",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 2's \
-         namespace bucket reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.users.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 3's \
-         tenant user reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.users.list",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 3's \
-         tenant user reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "tenants.namespaces.list",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 4's \
-         namespace reads landed after slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.get",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 task 1 slice 4's \
-         namespace reads landed after slice 1)",
     ),
     // /dev/v1: 12
     dev("dev.sessions.checkpoints.create", "slice 7"),
