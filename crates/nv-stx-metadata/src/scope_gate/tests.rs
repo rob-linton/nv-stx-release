@@ -187,6 +187,32 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             deadline(),
         );
     }
+    // (S3.9 slice 5b B2) the mint's scope always carries its pins, as its product constructor builds it from a feed page
+    if purpose == ScopePurpose::JobRequestedMint {
+        let page = MetadataScope::for_grant_test(
+            tenant(),
+            ns(n),
+            ScopePurpose::FeedDelivery,
+            Some(OWN),
+            deadline(),
+        );
+        return MetadataScope::for_job_requested_mint(
+            &page,
+            crate::authority::JobMintPins {
+                event: OutboxEventKey {
+                    partition: 0,
+                    commit_order: 9,
+                    event: OutboxEventId::from_bytes([0xE9; 16]).unwrap(),
+                },
+                job: job_id(),
+                principal: nv_stx_types::id::PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+                session: nv_stx_types::id::CredentialId::from_bytes([0x5E; 16]).unwrap(),
+                grant: nv_stx_types::id::DestinationGrantId::from_bytes([0x44; 16]).unwrap(),
+            },
+            nv_stx_types::id::CommitId::from_bytes([0x78; 16]).unwrap(),
+        )
+        .unwrap();
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -1309,6 +1335,7 @@ every_purpose! {
     IdentityAdmin,
     IngressGroups,
     JobRequestAdmin,
+    JobRequestedMint,
     LbAdapter,
     LimitsAdmin,
     Management,
@@ -1797,6 +1824,10 @@ mod namespace_authz;
 // (S3.9 slice 5) the JobRequestAdmin scope (purpose 43) and the job.requested producer rule
 #[path = "tests_job_request.rs"]
 mod job_request;
+
+// (S3.9 slice 5b B2) the JobRequestedMint scope (purpose 45)
+#[path = "tests_job_mint.rs"]
+mod job_mint;
 
 // (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
 #[path = "tests_role_binding.rs"]

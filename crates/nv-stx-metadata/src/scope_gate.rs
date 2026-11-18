@@ -87,6 +87,16 @@
 //! are `audit.required` or `job.requested` only. Under every other purpose, restricted or not, an OutboxEvent `0x70`
 //! write of class `job.requested` is refused: the job request's scope is the class's only producer.
 //!
+//! (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling of 18 November 2026, purpose 45) [`ScopePurpose::JobRequestedMint`]
+//! reads by exact point get only, every key pinned when the scope was built from the revalidated event: the event's own
+//! OutboxEvent `0x70` row, its Job `0x82` row, the DestinationGrant `0x44` row it names (its key is the grant ID under
+//! the scope's own namespace header), the requester's Principal `0x04` and its tenant's TenantRecord `0x01` (the owner
+//! check's exact keys, the mechanism `LimitsAdmin` uses) and the Session `0x28` row of the requester's credential
+//! (system scope). Its writes are the mint's audit alone: one `audit.required` event inserted in outbox partition 0 with
+//! its head moved by compare-and-set, and the event's dedupe marker (Idempotency `0x0B`, insert-if-absent, the one
+//! exact key derived from the event alone; it records the outcome). Every range read, delete, overwrite, marker, other family, key, class or
+//! partition is refused; its commit is self-marked.
+//!
 //! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
 //! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
 //! `0x29` (system scope, credential kind 1, one SHA-256 digest), Session `0x28` (system scope, one session ID) and
@@ -159,6 +169,8 @@ use crate::admin_audit::{
 };
 // One name per `use`, so that two changes importing a new name touch different lines.
 use crate::authority::BACKUP_KIND_POLICY;
+use crate::authority::ClusterSessionKey;
+use crate::authority::DestinationGrantKey;
 use crate::authority::FAMILY_BACKUP_RECORD;
 use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
@@ -188,6 +200,7 @@ use crate::authority::FAMILY_TENANT_NAME_INDEX;
 use crate::authority::FAMILY_TENANT_RECORD;
 use crate::authority::FAMILY_USAGE_COUNTER_SHARD;
 use crate::authority::FAMILY_USAGE_RECONCILIATION;
+use crate::authority::JobKey;
 use crate::authority::LimitsConfigKey;
 use crate::authority::MarkerPut;
 use crate::authority::MdError;
@@ -205,6 +218,7 @@ use crate::authority::ScopePurpose;
 use crate::authority::StripeScope;
 use crate::authority::TenantRecordKey;
 use crate::authority::Versioned;
+use crate::authority::job_mint_marker_key;
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::outbox::EventClass;
 use crate::records::cluster_session::{
@@ -235,7 +249,10 @@ fn namespace_admin(purpose: ScopePurpose) -> bool {
 /// Whether `purpose` runs the owner check's exact administrative reads: the [`namespace_admin`] purposes and
 /// `LimitsAdmin` (WP-D3-19 task 2). Only the first two may read a namespace's role bindings or put its NsPolicy stripes.
 fn owner_checked(purpose: ScopePurpose) -> bool {
-    namespace_admin(purpose) || purpose == ScopePurpose::LimitsAdmin
+    namespace_admin(purpose)
+        || purpose == ScopePurpose::LimitsAdmin
+        // (S3.9 slice 5b B2, nv-stx5's ruling (1)) the mint reads the same two exact rows by the same mechanism
+        || purpose == ScopePurpose::JobRequestedMint
 }
 
 /// What a typed operation does to a family.
@@ -268,6 +285,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::FeedDelivery
             | ScopePurpose::IngressGroups
             | ScopePurpose::JobRequestAdmin
+            | ScopePurpose::JobRequestedMint
             | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::MeteringReconcile
@@ -289,6 +307,7 @@ fn admin_mutator(purpose: ScopePurpose) -> bool {
         ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::JobRequestAdmin
+            | ScopePurpose::JobRequestedMint
     )
 }
 
@@ -431,6 +450,30 @@ pub fn family_admitted(
                 (family, op),
                 (FAMILY_ROLE_BINDING, Get | Scan) | (FAMILY_PRINCIPAL, Get)
             );
+    }
+    if purpose == ScopePurpose::JobRequestedMint {
+        // SEAM-03 INV-MD-02: (S3.9 slice 5b B2, nv-stx5's ruling of 18 November 2026 (1)-(3)) point gets only, each pinned
+        // to one exact key by `ScopeGate`: the tenant's 0x01, the requester's 0x04 and its credential's 0x28
+        // (administrative), the event's 0x70, its Job 0x82 and the 0x44 it names (namespace); the one write is the
+        // mint's audit: an outbox partition 0 event (insert, `audit.required` only) with its head (compare-and-set) and
+        // the dedupe marker 0x0B (insert-if-absent, one exact key per event). No range read, no delete, nothing else
+        return match domain {
+            DomainClass::Administrative => {
+                matches!(
+                    family,
+                    FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL | FAMILY_SESSION
+                ) && op == Get
+            }
+            DomainClass::Namespace => matches!(
+                (family, op),
+                (
+                    FAMILY_OUTBOX_EVENT | FAMILY_OUTBOX_PARTITION_HEAD,
+                    Get | Put
+                ) | (FAMILY_JOB | FAMILY_DESTINATION_GRANT, Get)
+                    | (FAMILY_IDEMPOTENCY, Get | Put)
+            ),
+            _ => false,
+        };
     }
     if namespace_admin(purpose) && domain == DomainClass::Administrative {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
@@ -623,6 +666,12 @@ pub struct ScopeGate {
     /// `LbAdapter` (S4.21 task 5): the key of the own producer's meter `0x0B` row this transaction inserted, if any:
     /// a delete is admitted only beside that insert (the Committed path of an append).
     meter_inserted: Option<Vec<u8>>,
+    /// `JobRequestedMint` (S3.9 slice 5b B2): the exact keys of its pinned rows besides the owner check's (`0x01`,
+    /// `0x04` and its Session `0x28`), each with its family: the Job `0x82`, DestinationGrant `0x44` and the event's
+    /// dedupe marker `0x0B`.
+    mint_exact: Vec<(u8, Vec<u8>)>,
+    /// `JobRequestedMint`: the event's exact OutboxEvent `0x70` key, the only `0x70` row it may point-get.
+    mint_event: Option<Vec<u8>>,
 }
 
 /// A `0x28` row a revoke read: its value and revision (`None`: absent).
@@ -811,6 +860,33 @@ impl ScopeGate {
                 .encode(scope)?,
             ));
         }
+        let mut mint_exact = Vec::new();
+        let mut mint_event = None;
+        if scope.purpose() == ScopePurpose::JobRequestedMint {
+            // SEAM-03 INV-MD-02: (S3.9 slice 5b B2, nv-stx5's ruling (1)) every key pinned when the scope was built
+            // from the revalidated event; a scope without its pins reaches none
+            let pins = *scope.job_mint().ok_or_else(violation)?;
+            // (nv-stx5's ruling 1 of 19 November 2026) the requester's credential's Session 0x28, keyed only from the
+            // revalidated event's binding, pinned by the owner check's exact-key mechanism beside its 0x01 and 0x04
+            profile_admin.push((
+                FAMILY_SESSION,
+                ClusterSessionKey {
+                    session_id: pins.session,
+                }
+                .encode(scope)?,
+            ));
+            mint_exact.push((FAMILY_JOB, JobKey { job: pins.job }.encode(scope)?));
+            mint_exact.push((
+                FAMILY_DESTINATION_GRANT,
+                DestinationGrantKey { grant: pins.grant }.encode(scope)?,
+            ));
+            // (nv-stx5's ruling 2 of 19 November 2026) one marker per event, keyed by the event alone
+            mint_exact.push((
+                FAMILY_IDEMPOTENCY,
+                job_mint_marker_key(&pins).encode(scope)?,
+            ));
+            mint_event = Some(pins.event.encode(scope)?);
+        }
         if scope.purpose() == ScopePurpose::RoleBindingRead {
             // SEAM-03 INV-MD-02: (S5.8 slice 1, item 4 (c)) the subject's system-home 0x04, built from the verified scope
             let subject = scope.binding_subject().copied().ok_or_else(violation)?;
@@ -842,13 +918,18 @@ impl ScopeGate {
                 .flatten(),
             meter_rows: Vec::new(),
             meter_inserted: None,
+            mint_exact,
+            mint_event,
         })
     }
 
     /// Under `NamespaceProfileAdmin` or `LimitsAdmin`, whether `key` of administrative `family` is exactly one of the
     /// owner check's keys (`None` for any other family: not an administrative read of this purpose).
     fn profile_admin_key(&self, family: u8, key: &[u8]) -> Option<bool> {
-        (owner_checked(self.purpose) && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
+        // (S3.9 slice 5b B2) a mint's Session 0x28 is one more exact key of the same mechanism
+        let session = family == FAMILY_SESSION && self.purpose == ScopePurpose::JobRequestedMint;
+        (owner_checked(self.purpose)
+            && (matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) || session))
             .then(|| {
                 self.profile_admin
                     .iter()
@@ -885,16 +966,24 @@ impl ScopeGate {
             // SEAM-03 INV-MD-02: (S4.7) any of this namespace's role bindings, for the update's grant check; `admit`
             // refuses every write of them; a limits scope never reads them
             FAMILY_NAMESPACE_ROLE_BINDING => namespace_admin(self.purpose),
-            // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records
-            FAMILY_IDEMPOTENCY => self
-                .profile_idem
-                .as_ref()
-                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records; (S3.9 slice 5b B2)
+            // a mint's one dedupe marker, already pinned exactly by `own_key`
+            FAMILY_IDEMPOTENCY => {
+                self.purpose == ScopePurpose::JobRequestedMint
+                    || self
+                        .profile_idem
+                        .as_ref()
+                        .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice()))
+            }
+            // SEAM-03 INV-MD-02: (S3.9 slice 5b B2) the mint's job and grant rows, already pinned exactly by `own_key`;
+            // `family_admitted` keeps them read-only
+            FAMILY_JOB | FAMILY_DESTINATION_GRANT => self.purpose == ScopePurpose::JobRequestedMint,
             // SEAM-03 INV-MD-30: (KMS 2e (ii-a2)) the namespace-level partition 0 only: its head, its events
             FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
             FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
-            // (KMS 2e (ii-a2)) the owner check's two administrative rows, already pinned exactly by `own_key`
-            FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL => {
+            // (KMS 2e (ii-a2)) the owner check's two administrative rows, already pinned exactly by `own_key`; (S3.9
+            // slice 5b B2) and a mint's Session 0x28
+            FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL | FAMILY_SESSION => {
                 self.profile_admin_key(family, key) == Some(true)
             }
             // SEAM-03 INV-MD-02: (S4.19 slice (c)) the usage read's own namespace's bucket records and counters, already
@@ -948,6 +1037,22 @@ impl ScopeGate {
         }
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) the owner check's administrative reads are pinned to their exact keys
         if let Some(exact) = self.profile_admin_key(family, key) {
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
+        // SEAM-03 INV-MD-02: (S3.9 slice 5b B2, nv-stx5's ruling (1)) the mint's job, grant and marker rows are exact
+        // keys pinned at construction (its session is the owner check's, above); its outbox rows go to the namespace
+        // header check below (the event read is pinned exactly in `get`, the audit insert to partition 0 in
+        // `profile_key`)
+        if self.purpose == ScopePurpose::JobRequestedMint
+            && matches!(
+                family,
+                FAMILY_JOB | FAMILY_DESTINATION_GRANT | FAMILY_IDEMPOTENCY
+            )
+        {
+            let exact = self
+                .mint_exact
+                .iter()
+                .any(|(f, k)| *f == family && k.as_slice() == key);
             return if exact { Ok(()) } else { Err(violation()) };
         }
         // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a limits scope's `0x09` keys sit under its tenant's administrative header,
@@ -1084,6 +1189,14 @@ impl ScopeGate {
         {
             return Err(violation());
         }
+        // SEAM-03 INV-MD-02: (S3.9 slice 5b B2, nv-stx5's ruling (1)) the mint reads exactly its event's row, never
+        // another event of the partition
+        if self.purpose == ScopePurpose::JobRequestedMint
+            && R::FAMILY == FAMILY_OUTBOX_EVENT
+            && self.mint_event.as_deref() != Some(key)
+        {
+            return Err(violation());
+        }
         Ok(())
     }
 
@@ -1206,6 +1319,9 @@ impl ScopeGate {
             let requested = is(EventClass::JobRequested);
             let ok = if self.purpose == ScopePurpose::JobRequestAdmin {
                 requested || is(EventClass::AuditRequired)
+            } else if self.purpose == ScopePurpose::JobRequestedMint {
+                // (S3.9 slice 5b B2, nv-stx5's ruling (3)) the mint appends its audit row and nothing else
+                is(EventClass::AuditRequired)
             } else {
                 !requested
             };
@@ -1461,6 +1577,8 @@ impl ScopeGate {
             | ScopePurpose::BackupPolicyAdmin
             // (S3.9 slice 5) a job request's commit is self-marked (its request's CommitId)
             | ScopePurpose::JobRequestAdmin
+            // (S3.9 slice 5b B2) a mint's commit is self-marked (its own CommitId)
+            | ScopePurpose::JobRequestedMint
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
