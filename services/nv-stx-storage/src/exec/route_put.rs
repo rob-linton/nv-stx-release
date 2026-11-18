@@ -248,10 +248,12 @@ pub(crate) struct MdPublisher<'a, Md>(
 );
 
 /// The node's metering switch at start (S6.25 item 1(b); SEAM-25 owner ruling STOP-4, nv-stx3, 9 November 2026): the
-/// bed key `[billing] metering_enabled`. On, one WARN: the evidence is development-only (no `cp023.metering` consumer
-/// reads it and no trimmer removes it, so it accumulates in the outbox; DELETE, multipart and the other transitions
-/// are not metered yet, so levels drift). The key is bed-only (`bed-config-source`), so is this; a product build's host
-/// keeps `Metering::Disabled`.
+/// bed key `[billing] metering_enabled`. On, one WARN: the evidence is development-only. The mandatory
+/// `cp023.metering` consumer is registered at start ([`super::metering_consumer`]) and holds the retention trim at its
+/// first unread evidence, but its reader, CP-023's intake, does not run yet, so the evidence accumulates in the outbox
+/// (and the trim of each partition stops there); DELETE, multipart and the other transitions are not metered yet, so
+/// levels drift. The key is bed-only (`bed-config-source`), so is this; a product build's host keeps
+/// `Metering::Disabled`.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn metering_at_start(enabled: bool) -> Metering {
     if !enabled {
@@ -259,10 +261,11 @@ pub(crate) fn metering_at_start(enabled: bool) -> Metering {
     }
     tracing::warn!(
         key = crate::config::METERING_ENABLED_KEY,
-        consumer = "none",
-        trimmer = "none",
-        "METERING: each PUT publication writes a metering.evidence outbox event; DEVELOPMENT-ONLY evidence (no \
-         cp023.metering consumer, no trimmer, PUT only: levels drift), never billing input"
+        consumer = super::metering_consumer::CONSUMER,
+        reader = "none",
+        "METERING: each PUT publication writes a metering.evidence outbox event; DEVELOPMENT-ONLY evidence (the \
+         cp023.metering consumer is registered but nothing reads it, so it is retained; PUT only: levels drift), \
+         never billing input"
     );
     Metering::Enabled
 }
@@ -1635,6 +1638,13 @@ where
             Early::LockEnabled => {
                 drop(slot);
                 bench.ack.lock_enabled_two_sync();
+            }
+            // S6.24 slice 1: a bucket versioning this build does not answer one-sync, read at this PUT's T (Suspended;
+            // Enabled outside bed builds, XO ruling R0); the slot is dropped (nothing published, its place released),
+            // and the PUT is a key writer on the normal path below, answered only after its publication
+            Early::Versioned => {
+                drop(slot);
+                bench.ack.versioned_two_sync();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),

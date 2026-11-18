@@ -233,6 +233,19 @@ impl EndpointDirectory {
         }
         self.entries.iter().find(|e| e.alias == rest)
     }
+
+    /// (S4.20) The SEAM-08 envelope scope of the first binding of `namespace`, for a C2 call made for the namespace
+    /// itself rather than for a request's endpoint (`AppendMeterCheckpoint`); `None` when no binding names it. Its
+    /// generations are the endpoint record's, advisory (SEAM-08 §3.28, 0.11).
+    pub(crate) fn scope_of_namespace(
+        &self,
+        namespace: NamespaceId,
+    ) -> Option<proto::EnvelopeScope> {
+        self.entries
+            .iter()
+            .find(|e| e.binding.scope.namespace == namespace)
+            .map(|e| e.scope.clone())
+    }
 }
 
 enum Value<'a> {

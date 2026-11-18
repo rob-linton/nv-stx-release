@@ -77,11 +77,14 @@ const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
 ];
 /// LbAdapter (S4.20 slice 1, nv-stx5's ruling Q2): PolicyStripe 0x05 get (stripe 0 only, pinned by `ScopeGate`),
 /// Idempotency 0x0B get and put (own producer, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and
-/// OutboxPartitionHead 0x71 get and put (compare-and-set), partition 0 only. No scan, no delete, nothing else.
+/// OutboxPartitionHead 0x71 get and put (compare-and-set), partition 0 only. No scan, nothing else. (S4.21 task 5)
+/// Idempotency 0x0B delete, narrowed by `ScopeGate::delete` to the retention bound's guarded point delete
+/// (`tests_lb_meter.rs`); no other family's delete.
 const LB_METER_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x05, Get),
     (0x0B, Get),
     (0x0B, Put),
+    (0x0B, Delete),
     (0x70, Put),
     (0x71, Get),
     (0x71, Put),
@@ -1007,10 +1010,20 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
         for family in 0..=u8::MAX {
             for op in OPS {
                 let want = match domain {
-                    // the owner check's TenantRecord 0x01 and Principal 0x04 by point get only
-                    DomainClass::Administrative => {
-                        matches!((family, op), (0x09, Get | Put) | (0x01 | 0x04, Get))
-                    }
+                    // the owner check's TenantRecord 0x01 and Principal 0x04 by point get only; (S4.2-B) and, for a
+                    // tenant target only (the per-key checks below), AdminIdempotency 0x0B get and put, the T2
+                    // append's AuditEvent 0x20 put, AuditHead 0x21 get and put, AuditBatch 0x22 range read, and the
+                    // role check's System RoleBinding 0x06 get and range read
+                    DomainClass::Administrative => matches!(
+                        (family, op),
+                        (0x09, Get | Put)
+                            | (0x01 | 0x04, Get)
+                            | (0x0B, Get | Put)
+                            | (0x20, Put)
+                            | (0x21, Get | Put)
+                            | (0x22, Scan)
+                            | (0x06, Get | Scan)
+                    ),
                     // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
                     // 0x61 by get; DENY: any put or delete of either, a range read of 0x61
                     DomainClass::Namespace => matches!(
@@ -1032,7 +1045,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    assert_eq!(admitted, 12);
+    assert_eq!(admitted, 20);
     let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
@@ -1301,6 +1314,7 @@ every_purpose! {
     ParityScrub,
     PrincipalAdmin,
     Restore,
+    RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
 }
@@ -1767,6 +1781,10 @@ mod cluster_revoke;
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
 
+// (S4.3 PR-C C1) the RetireCensus scope (purpose 37) and its read snapshots
+#[path = "tests_retire_census.rs"]
+mod retire_census;
+
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
@@ -1782,6 +1800,10 @@ mod role_binding;
 // (S5.8 slice 1) the IngressGroups (32) and RoleBindingRead (25) scopes
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
+
+// (S4.2-B) a tenant target's LimitsAdmin scope: its role check, its AdminIdempotency 0x0B and its T2 append
+#[path = "tests_limits_tenant.rs"]
+mod limits_tenant;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

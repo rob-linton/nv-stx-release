@@ -205,9 +205,12 @@ impl SystemPermit {
 pub(crate) enum SystemRefused {
     /// Storage answered `CONCEALED`, every System "no"; the route renders it exactly as its `AUZ_DENIED` 403.
     Concealed,
-    /// A refusal with its code: `AUZ_TOKEN_INVALID` (401) after a second `STALE`, a failed re-resolve's own code,
-    /// `AUZ_DENIED` (a re-resolved session that is no longer a system principal), `AUZ_DEPENDENCY_UNAVAILABLE` /
-    /// `MD_QUORUM_UNAVAILABLE` (503), `ERR_INTERNAL` (an answer for another request).
+    /// A second `STALE`: the principal moved twice. The route renders it: 401 `AUZ_TOKEN_INVALID` on the System rows;
+    /// (S4.2-B, nv-stx7's SEAM-14 ruling F) 409 `AUZ_POLICY_CHANGED` on the tenant limits change.
+    Stale,
+    /// A refusal with its code: a failed re-resolve's own code, `AUZ_DENIED` (a re-resolved session that is no longer
+    /// a system principal), `AUZ_DEPENDENCY_UNAVAILABLE` / `MD_QUORUM_UNAVAILABLE` (503), `ERR_INTERNAL` (an answer for
+    /// another request).
     Code(ErrorCode),
 }
 
@@ -297,7 +300,7 @@ pub(crate) fn authorize_system(
             match once(1, &again)? {
                 SystemAnswer::Stale => {
                     tracing::info!("authz evaluate (system): the principal moved twice; 401");
-                    return Err(SystemRefused::Code(auz::AUZ_TOKEN_INVALID));
+                    return Err(SystemRefused::Stale);
                 }
                 a => (a, again.principal_state_generation.get()),
             }
@@ -318,7 +321,7 @@ pub(crate) fn authorize_system(
                 auz::AUZ_DEPENDENCY_UNAVAILABLE
             },
         )),
-        SystemAnswer::Stale => Err(SystemRefused::Code(auz::AUZ_TOKEN_INVALID)),
+        SystemAnswer::Stale => Err(SystemRefused::Stale),
     }
 }
 

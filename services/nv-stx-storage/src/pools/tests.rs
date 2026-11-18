@@ -1717,3 +1717,52 @@ fn q121_the_data_io_info_line_names_the_read_advice() {
     };
     assert_eq!(logged_advice(&DataIo::default()), want, "absent key");
 }
+
+/// q134 (S6.27 read depth): a pool drive whose `read_ahead_kb` is below the x86_64 product's 4096 is counted in the
+/// gauge (0 on aarch64, which has no target); one at the target is not; a partition reads its parent disk's queue; a
+/// drive whose queue cannot be read is not counted. The oracle is the `read_ahead_kb` file the test wrote under a
+/// stand-in `/sys` for the mount's real device number.
+#[cfg(feature = "provider-cp-014")]
+#[test]
+fn q134_a_pool_drive_below_the_read_ahead_target_is_counted_once() {
+    use std::os::unix::fs::MetadataExt as _;
+    let base = std::env::temp_dir().join(format!("nvstx-pools-ra-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mount = base.join("mnt");
+    std::fs::create_dir_all(&mount).unwrap();
+    let dev = std::fs::metadata(&mount).unwrap().dev();
+    let device = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
+    let mounts = [mount.clone()];
+    let short = u64::from(READ_AHEAD_TARGET_KB.is_some());
+
+    // the device's own queue
+    let sys = base.join("sys-disk");
+    let queue = sys.join("dev/block").join(&device).join("queue");
+    std::fs::create_dir_all(&queue).unwrap();
+    std::fs::write(queue.join("read_ahead_kb"), "128\n").unwrap();
+    assert_eq!(read_ahead_kb(&sys, &mount), Some((device.clone(), 128)));
+    assert_eq!(check_read_ahead(&sys, &mounts), short);
+    std::fs::write(queue.join("read_ahead_kb"), "4096\n").unwrap();
+    assert_eq!(check_read_ahead(&sys, &mounts), 0);
+
+    // a partition: `dev/block/M:m` links to the partition, whose parent disk holds the queue
+    let sys = base.join("sys-part");
+    let disk = sys.join("devices/nvme1n1");
+    std::fs::create_dir_all(disk.join("queue")).unwrap();
+    std::fs::create_dir_all(disk.join("nvme1n1p1")).unwrap();
+    std::fs::write(disk.join("queue/read_ahead_kb"), "128\n").unwrap();
+    std::fs::create_dir_all(sys.join("dev/block")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../devices/nvme1n1/nvme1n1p1",
+        sys.join("dev/block").join(&device),
+    )
+    .unwrap();
+    assert_eq!(read_ahead_kb(&sys, &mount), Some((device.clone(), 128)));
+    assert_eq!(check_read_ahead(&sys, &mounts), short);
+
+    // nothing readable: not counted
+    let sys = base.join("sys-none");
+    assert_eq!(read_ahead_kb(&sys, &mount), None);
+    assert_eq!(check_read_ahead(&sys, &mounts), 0);
+    let _ = std::fs::remove_dir_all(&base);
+}

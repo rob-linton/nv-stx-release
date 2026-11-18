@@ -2047,6 +2047,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2283,6 +2284,7 @@ dependencies = [
  "nv-stx-package",
  "nv-stx-transport",
  "nv-stx-types",
+ "serde",
  "serde_json",
  "tracing",
 ]
@@ -3201,6 +3203,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

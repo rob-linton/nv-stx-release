@@ -269,6 +269,10 @@ pub(crate) struct PackageHost {
     /// service upgrade activates and launches storage through without an agent restart. Unset (not a storage card, or a
     /// test's store): a data-service upgrade is refused `ERR_FAILED_PREREQUISITE` before any write.
     storage: std::sync::OnceLock<Arc<super::storage_launch::StorageLauncher>>,
+    /// S4.22 (the XO's option (b)): the lb card's launcher, which the data-service service upgrade of an lb release
+    /// activates and launches the lb through, as storage's. Unset (not an lb card, or a test's store): an lb
+    /// data-service upgrade is refused `ERR_FAILED_PREREQUISITE` before any write.
+    lb: std::sync::OnceLock<Arc<super::lb_launch::LbLauncher>>,
     /// Where the restart reconciliation of an installation left `activating` reads `installations/<instance>/`
     /// (`super::installations::reconcile`): the card's layout unless [`PackageHost::with_release_layout`] sets a bed's.
     release_layout: ReleaseLayout,
@@ -1050,6 +1054,7 @@ impl PackageHost {
             ),
             providers: std::sync::OnceLock::new(),
             storage: std::sync::OnceLock::new(),
+            lb: std::sync::OnceLock::new(),
             release_layout: ReleaseLayout::card(),
             preset_dropins: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
@@ -2388,6 +2393,38 @@ impl PackageHost {
         self.storage.get()
     }
 
+    /// S4.22: the lb card's launcher the data-service service upgrade of an lb release reaches (set once, at agent
+    /// start, on an lb card only, after the launcher's own start returned).
+    pub(crate) fn set_lb_launcher(&self, l: Arc<super::lb_launch::LbLauncher>) {
+        let _ = self.lb.set(l);
+    }
+
+    /// See [`Self::set_lb_launcher`]; `None` on a node that is not an lb card.
+    pub(crate) fn lb_launcher(&self) -> Option<&Arc<super::lb_launch::LbLauncher>> {
+        self.lb.get()
+    }
+
+    /// The `units[].unit` names of the staged `digest`'s kept manifest ([`staged_manifest::read`]: its bytes re-checked
+    /// against the digest, so they are the bytes the verifier admitted under the trust policy); `None` when the
+    /// manifest is missing, does not hash to the digest, or its `units` (absent: none) do not parse. The role a
+    /// data-service release is activated as (S4.22: storage and the lb share the kind; `service_upgrades::data_role`).
+    pub(crate) fn kept_units(&self, digest: &ArtifactDigest) -> Option<Vec<String>> {
+        /// Only the members this reader needs: the verifier already checked the whole manifest at staging.
+        #[derive(serde::Deserialize)]
+        struct Unit {
+            unit: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Units {
+            #[serde(default)]
+            units: Vec<Unit>,
+        }
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        serde_json::from_slice::<Units>(&bytes)
+            .ok()
+            .map(|u| u.units.into_iter().map(|u| u.unit).collect())
+    }
+
     /// Sets the admitted preset's drop-ins (S1.4 (a)), once, at agent start.
     pub(crate) fn set_preset_dropins(&self, dropins: super::unit_requests::PresetDropins) {
         let _ = self.preset_dropins.set(dropins);
@@ -2398,8 +2435,7 @@ impl PackageHost {
         self.preset_dropins.get().cloned().unwrap_or_default()
     }
 
-    /// See [`Self::set_providers`].
-    #[cfg(test)]
+    /// See [`Self::set_providers`]; `None` before it (a test's store). `dev.processes.list` reads the statuses here.
     pub(crate) fn providers(&self) -> Option<&Arc<super::providers::ProviderSet>> {
         self.providers.get()
     }
