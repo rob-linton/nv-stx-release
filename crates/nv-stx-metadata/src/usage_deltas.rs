@@ -140,8 +140,8 @@ pub async fn locked_page<T: GuardedTxn>(
 }
 
 /// Σ of `bucket`'s `dimension` deltas read LOCKED ([`locked_page`]), for a writer that read the bucket's shards locked
-/// first. With `enough`, the read stops as soon as the sum reaches it (the caller needs no more rows to decide), so a
-/// decrement locks only the rows it needs; at most [`DELTA_READ_PAGES`] pages.
+/// first. With `enough`, the read stops after the page whose rows bring the sum to it (none at all for `Some(0)`), so a
+/// decrement locks no more pages than it needs; at most [`DELTA_READ_PAGES`] pages.
 ///
 /// # Errors
 /// As [`locked_page`]; `MD_VALUE_MALFORMED` for a sum past `u64`.
@@ -242,7 +242,10 @@ pub async fn fold_bucket_in<T: GuardedTxn>(
     dimension: u16,
 ) -> Result<Folded, MdError> {
     let page = txn
-        .scan(&ScopedRange::<UsageDelta>::bucket_deltas(&bucket), FOLD_PAGE)
+        .scan(
+            &ScopedRange::<UsageDelta>::bucket_deltas(&bucket),
+            FOLD_PAGE,
+        )
         .await?;
     let keys: Vec<UsageDeltaKey> = page
         .iter()

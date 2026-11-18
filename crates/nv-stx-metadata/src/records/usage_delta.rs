@@ -50,7 +50,10 @@ impl Body for UsageDelta {
         if self.dimension == 0 || self.dimension > u32::from(u16::MAX) {
             return Err(bad("delta dimension is not in 1..=0xFFFF"));
         }
-        id(&self.commit_id, "delta commit_id is not a 16-byte non-zero id")?;
+        id(
+            &self.commit_id,
+            "delta commit_id is not a 16-byte non-zero id",
+        )?;
         if self.delta <= 0 {
             return Err(bad("usage delta is not above zero"));
         }

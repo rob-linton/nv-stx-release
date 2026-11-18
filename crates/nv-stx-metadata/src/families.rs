@@ -384,10 +384,7 @@ mod tests {
     #[test]
     fn registry_size_and_lookup() {
         assert_eq!(all().len(), 143);
-        assert_eq!(
-            lookup(Domain::Namespace, 0x64).unwrap().name,
-            "UsageDelta"
-        );
+        assert_eq!(lookup(Domain::Namespace, 0x64).unwrap().name, "UsageDelta");
         assert_eq!(
             lookup(Domain::Infrastructure, 0x23).unwrap().name,
             "NodeMdCapabilities"
