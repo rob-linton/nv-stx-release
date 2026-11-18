@@ -2210,6 +2210,31 @@
       }
     },
     {
+      "operation": "system.kms.unseal_shares.create",
+      "method": "POST",
+      "path_template": "/v1/system/kms/unseal-shares",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.kms.unseal_shares.create" },
+      "roles": ["node.kms-officer"],
+      "body": { "kind": "chunk", "max_bytes": 64 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 116,
+      "response_schema": "UnsealProgressView",
+      "openapi": {
+        "summary": "One officer unseal share for this card's sealed nv-stx-kms (SEAM-22 §3.14 U2 officer ceremony, op 0x0121 SubmitUnsealShare; WP-D3-14 task 5, node-authority member-local path). The body is the raw share bytes (application/octet-stream, x ‖ y, at most 64 bytes, the kms-proto MAX_SHARE; a larger Content-Length is 413 before a byte is read, an empty body 400); the agent sends it to its own KMS over the supervisor socket as one unseal request packet and answers the KMS's UnsealProgress as JSON: state sealed or unsealed, held (distinct valid shares the KMS holds now), threshold (k) and the refusal of this share (none when it was held). A share refused by the KMS (malformed, not an officer's, already submitted, the set not matching the commitment, already unsealed, unseal failed) is that refusal inside the 200, never the share. The share is never logged, journalled, audited or echoed (SEAM-22 INV-KMS-13); each submission that reaches the KMS step writes one J1 kms.unseal.share_submitted record (the principal, the outcome, held and threshold, never a share byte or its length) before the answer, and a full audit share is 503 TEL_AUDIT_RESERVE_FULL with nothing sent. Needs an unrestricted node.kms-officer session; interim, node.admin as well while the node is in development mode only (the SEAM-17 owner's ruling of 16 November 2026: node.kms-officer comes from the KMS card's unseal manifest, not built yet); any other role, or node.admin in production, is 403 before the body is read; served only on a KMS card: off one the route is absent (the concealed 404 for a node administrator). No reachable KMS role, or no launch the agent supervises, is 503. Never channel-delegable",
+        "success": { "status": 200, "description": "The KMS's unseal progress after this share (never the share)" },
+        "problems": [400, 401, 403, 404, 413, 500, 503]
+      }
+    },
+    {
       "operation": "search.query",
       "method": "POST",
       "path_template": "/v1/search",
@@ -2512,7 +2537,7 @@
       "request_schema": "LimitsPatch",
       "response_schema": "LimitsWritten",
       "openapi": {
-        "summary": "Change a tenant's configured limits (WP-D3-19; SEAM-21 §3.5). PLANNED: answers 501 ERR_FEATURE_PLANNED in this release, because no transactional tenant audit stream exists yet and no mutation is acknowledged without its audit in the same commit (SEAM-17 INV-MGT-12; XO ruling of 14 November 2026). Super administrator only once served; If-Match and Idempotency-Key are required",
+        "summary": "Change a tenant's configured limits (WP-D3-19; SEAM-21 §3.5; S4.2-B). A system-home super administrator only (mgmt:tenants.limits.update through a System system.super-admin binding; a tenant-home principal, the tenant's root included, is 403): one CP-019 transaction checks the binding it locks, the actor's idempotency record, the LimitsConfig compare-and-set and appends the tenant's T2 administrative audit event (mgt.tenant.limits_updated, SEAM-17 INV-MGT-12). If-Match and Idempotency-Key are required",
         "success": { "status": 200, "description": "The tenant's new configured generation" },
         "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
       }
@@ -2641,6 +2666,31 @@
         "summary": "The namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape): CP-020's baseline for [the caller's home tenant, this namespace], its retained range, its newest closed interval and the cursor to resume after it. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.racks.read on the path's namespace first, and dispatches to CP-020 only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. What CP-020 does not hold is unavailable with a reason, never an empty list. No query parameters or body are read. 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down",
         "success": { "status": 200, "description": "The namespace's racks-snapshot.v1 document" },
         "problems": [401, 403, 404, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.observability.metrics.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/observability/metrics",
+      "authorities": ["cluster"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:namespaces.observability.metrics.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": null,
+      "openapi": {
+        "summary": "One namespace's metrics (S4.22 task 2 slices 2-3; SEAM-18 §3.11 plane P3, scope Namespace, §3.29 Prometheus mapping): the lb's per-namespace S3 request series the agent holds from the lb's supervisor channel, served by the agent itself (builtin, no product handler). Cluster authority only, on agent.mgmt.cluster: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Authorized exactly as the racks snapshot: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.metrics.get on [the caller's home tenant, the path's namespace] and reads the namespace's series only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. After the allow: any query is 422 MGT_FIELD_INVALID; no lb snapshot held (the lb not launched under a token the agent holds, unreachable or refusing) is 503 ERR_DEPENDENCY_UNAVAILABLE; a snapshot with no series of the namespace from a recorder that held its limits is the concealed 404 (absent, never an empty 200 that reads as zero); a render refused is 500 ERR_INTERNAL, never a partial body. The 200 is never a sample of another namespace or of the system scope, and /v1/system/metrics never carries this namespace's samples (INV-TEL-09, INV-TEL-10)",
+        "success": { "status": 200, "description": "The namespace's exposition, content type text/plain; version=0.0.4; charset=utf-8 (not JSON); or, when the lb recorder dropped points at its series cap or left requests unrecorded at its namespace limit and holds no series of this namespace, the one line `not recorded (recorder cap)` with content type text/plain; charset=utf-8 (no counts)" },
+        "problems": [401, 403, 404, 421, 422, 500, 503]
       }
     },
     {

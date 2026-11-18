@@ -1,0 +1,7 @@
+# HOST_RESULT body (S3.2 output methods, WP-D2-02): the OK answer to host-call-begin-output.hex: status "" (absent),
+# value a BeginOutputValue whose output_handle is sixteen 0F bytes (the broker draws it at random; fixed here)
+# message: HostResult
+# expect: ok
+12 12                    # field 2 value (BeginOutputValue), length 18
+0A 10                    #   field 1 output_handle, length 16
+0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F

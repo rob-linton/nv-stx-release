@@ -784,6 +784,55 @@ fn version_counts_forward_the_session_principal_and_render_the_counts() {
     assert_eq!(c.bucket.as_bytes(), &[0x42; 16]);
 }
 
+/// B5-09, the render gap (SEAM-20 OD-ERR-18 interim (b); SEAM-17 §3.8): CP-019's `MD_QUORUM_UNAVAILABLE`, passed through
+/// by the version-count route as the broker answered it, renders on this management route as 503 `code =
+/// dependency_unavailable`, `detail_code = MD_QUORUM_UNAVAILABLE` (that kind's type and title), never `code =
+/// quorum_unavailable`. PRESERVE: CP-019's other unavailable code keeps its own kind (`authority_unavailable`), so the
+/// rule moves only quorum loss, and the member's count is still served.
+#[test]
+fn b509_version_counts_quorum_loss_renders_dependency_unavailable_with_md_quorum_unavailable() {
+    use nv_stx_errors::md;
+    for (n, (answer, code, detail_code)) in [
+        (
+            BrokerAnswer::Refused(md::MD_QUORUM_UNAVAILABLE),
+            "dependency_unavailable",
+            "MD_QUORUM_UNAVAILABLE",
+        ),
+        (
+            BrokerAnswer::Refused(md::MD_AUTHORITY_UNAVAILABLE),
+            "authority_unavailable",
+            "MD_AUTHORITY_UNAVAILABLE",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = tmp("b509-counts");
+        let (h, seen, token) = search_host(&d.0, answer);
+        let bearer = format!("Bearer {token}");
+        let (status, _, body) = ask(&h, &with_auth("GET", &counts_target(), Some(&bearer)));
+        let p = json(&body);
+        assert_eq!(status, 503, "case {n}: {body}");
+        assert_eq!(
+            (p["code"].as_str(), p["detail_code"].as_str()),
+            (Some(code), Some(detail_code)),
+            "case {n}: {body}"
+        );
+        assert_eq!(
+            p["type"].as_str(),
+            Some(format!("urn:nv-stx:problem:{code}").as_str())
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "case {n}: one broker call");
+    }
+    let d = tmp("b509-counts-ok");
+    let (h, _, token) = search_host(&d.0, counts_of(0x42));
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", &counts_target(), Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!(status, 200, "{body}");
+}
+
 #[test]
 fn version_counts_refuse_before_the_broker_and_pass_its_concealed_404_through() {
     let d = tmp("counts-deny");

@@ -1,7 +1,8 @@
 //! The management-API transport of the `probes` (WP-D1-09 task 3) and of the scenario `mgmt` steps: an HTTPS/1.1
 //! request (a `GET`, or any method with an optional JSON body and extra headers) over rustls on aws-lc-rs
 //! (INV-WS-10), verifying the agent against the given CA only (`s3load::tls::client`: no dangerous verifier, no OS
-//! store), one request per connection (the agent serves one per connection, SEAM-17 §3.10), and
+//! store) and offering ALPN `http/1.1` (`s3load::tls::with_mgmt_alpn`; the agent refuses a ClientHello without it),
+//! one request per connection (the agent serves one per connection, SEAM-17 §3.10), and
 //! `Authorization: Bearer <session token>`.
 //!
 //! The session token is a [`Secret`]. It is read only from a file with no group or other access
@@ -219,11 +220,14 @@ impl fmt::Debug for HttpsClient {
 }
 
 impl HttpsClient {
-    /// A client trusting exactly the TLS config's roots.
+    /// A client trusting exactly the TLS config's roots. It connects with a copy of `tls` that offers ALPN
+    /// `http/1.1` ([`tls::with_mgmt_alpn`]): the agent's management listener refuses a ClientHello without a
+    /// management ALPN token (alert `access_denied`, SEAM-12 INV-NET-38). The caller's config, which the S3 steps of a
+    /// scenario share, is not changed.
     pub fn new(endpoint: Endpoint, tls: Arc<ClientConfig>, token: Secret) -> Self {
         HttpsClient {
             endpoint,
-            tls,
+            tls: tls::with_mgmt_alpn(&tls),
             token,
         }
     }
@@ -233,7 +237,7 @@ impl HttpsClient {
     /// # Errors
     /// An unreadable PEM file or one with no certificate.
     pub fn from_ca_file(endpoint: Endpoint, ca: &Path, token: Secret) -> Result<Self, String> {
-        let tls = tls::client(tls::certs_pem(ca)?)?;
+        let tls = tls::mgmt_client(tls::certs_pem(ca)?)?;
         Ok(Self::new(endpoint, tls, token))
     }
 

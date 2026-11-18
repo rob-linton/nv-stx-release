@@ -1646,6 +1646,13 @@ where
                 drop(slot);
                 bench.ack.lock_enabled_two_sync();
             }
+            // S6.24 slice 1: a bucket versioning this build does not answer one-sync, read at this PUT's T (Suspended;
+            // Enabled outside bed builds, XO ruling R0); the slot is dropped (nothing published, its place released),
+            // and the PUT is a key writer on the normal path below, answered only after its publication
+            Early::Versioned => {
+                drop(slot);
+                bench.ack.versioned_two_sync();
+            }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
             // a refusal after the mark became durable: its commit is withdrawn while `slot` still holds the key's
