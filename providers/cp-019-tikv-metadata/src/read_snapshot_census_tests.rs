@@ -7,6 +7,9 @@
 //! - DENY: a row stamped for another namespace fails its page closed; a resume cursor outside its range (another part,
 //!   the staging range, another namespace) is refused before any read; a non-census scope cannot run a census, a grant
 //!   scope of another purpose cannot open a snapshot, and a census snapshot reads no other family.
+//! - (S4.3 C2, R-S43C1-d) The census pin check: DENY for an older lease of the namespace, of its tenant or of the
+//!   deployment, a corrupt row, an unknown scope, kind or state, a non-census scope and a census at or below the
+//!   SafePoint; ALLOW for another namespace's, a Released and a not-older lease.
 
 use super::*;
 use nv_stx_metadata::authority::{CensusPart, ScopePurpose};
@@ -376,4 +379,324 @@ fn s43c1_only_a_retire_census_scope_runs_a_census() {
         code(&block_on(snap.resolve(&current())).unwrap_err()),
         md::MD_SCOPE_VIOLATION
     );
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// (S4.3 C2; nv-stx5's ruling R-S43C1-d) `census_pin_blocks`: the GC coordinator's ProtectedTimestampLease `0x05` read
+// in the census snapshot, each row laid with CP-019's own `dg::encode_record` and read back through `dg::decode_lease`.
+
+use crate::gc_safepoint::{LeaseRowsError, MAX_LEASES, decode_lease_rows, lease_blocks_census};
+use nv_stx_metadata::records::deployment_gc::{
+    self as dg, GcCallOutcome, InstanceRef, LeaseKind, LeaseState, OwnerScopeKind,
+    ProtectedTimestampLease, SafePoint,
+};
+
+/// The timestamp every pin test's census snapshot reads at: rows commit at 1, then empty commits advance the store.
+const CENSUS_TS: u64 = 10;
+/// A tenant other than `T`.
+const T_OTHER: u8 = 9;
+
+/// A lease `id` owned by `owner` (`tenant`, `ns` as its owner stamp), in `state`, protecting `protected_ts`: a broker
+/// instance lease for a Deployment owner, else a snapshot inventory lease.
+fn pin(
+    id: u8,
+    owner: OwnerScopeKind,
+    tenant: Option<u8>,
+    ns: Option<u8>,
+    state: LeaseState,
+    protected_ts: u64,
+) -> ProtectedTimestampLease {
+    let kind = if owner == OwnerScopeKind::Deployment {
+        LeaseKind::BrokerInstance
+    } else {
+        LeaseKind::SnapshotInventory
+    };
+    ProtectedTimestampLease {
+        lease_id: vec![id; 16],
+        owner_scope: owner as i32,
+        owner_tenant: tenant.map(|t| vec![t; 16]).unwrap_or_default(),
+        owner_namespace: ns.map(|n| vec![n; 16]).unwrap_or_default(),
+        kind: kind as i32,
+        protected_ts,
+        registered_ts: protected_ts,
+        expires_at_tso_ms: 1_000,
+        max_until_tso_ms: if kind == LeaseKind::BrokerInstance {
+            0
+        } else {
+            1_000
+        },
+        holder_instance: Some(InstanceRef {
+            instance_id: vec![0x49; 16],
+            generation: 1,
+        }),
+        holder_epoch: 1,
+        state: state as i32,
+        job_id: Vec::new(),
+    }
+}
+
+/// A namespace lease of `(T, ns)`.
+fn ns_pin(id: u8, ns: u8, state: LeaseState, protected_ts: u64) -> ProtectedTimestampLease {
+    pin(
+        id,
+        OwnerScopeKind::Namespace,
+        Some(T),
+        Some(ns),
+        state,
+        protected_ts,
+    )
+}
+
+/// The stored `0x05` row of `l`.
+fn pin_row(l: &ProtectedTimestampLease) -> (Vec<u8>, Vec<u8>) {
+    let k = dg::lease_key(&<[u8; 16]>::try_from(l.lease_id.as_slice()).unwrap()).unwrap();
+    let v = dg::encode_record(&k, l, 1).unwrap();
+    (k, v)
+}
+
+/// A store holding `rows` (committed at 1), advanced to [`CENSUS_TS`], and namespace A's census snapshot over it.
+fn pin_census(rows: Vec<(Vec<u8>, Vec<u8>)>) -> (Source, ScopedSnapshot<Raw>) {
+    let src = Source::default();
+    src.0.commit(rows);
+    while src.0.commit(Vec::new()) < CENSUS_TS {}
+    let snap = block_on(open(&src, &census(NS_A), None)).unwrap();
+    assert_eq!(snap.read_ts().store_version(), CENSUS_TS);
+    (src, snap)
+}
+
+/// The census of namespace A over `pins`: only a bool comes back.
+fn blocks(pins: &[ProtectedTimestampLease]) -> bool {
+    let (_, mut snap) = pin_census(pins.iter().map(pin_row).collect());
+    block_on(snap.census_pin_blocks()).unwrap()
+}
+
+/// DENY: a lease of the census's own namespace protecting a timestamp below the census blocks it, Active, Expired or
+/// Fenced (only Released ends it).
+#[test]
+fn s43c2_pin_namespace_lease_older_than_the_census_blocks() {
+    for state in [LeaseState::Active, LeaseState::Expired, LeaseState::Fenced] {
+        assert!(
+            blocks(&[ns_pin(1, NS_A, state, CENSUS_TS - 1)]),
+            "{state:?}"
+        );
+    }
+    // the owner stamp's namespace decides, whatever tenant it names
+    assert!(blocks(&[pin(
+        1,
+        OwnerScopeKind::Namespace,
+        Some(T_OTHER),
+        Some(NS_A),
+        LeaseState::Active,
+        1,
+    )]));
+}
+
+/// DENY: a Deployment-scope lease covers every namespace: a fenced or expired broker instance lease older than the
+/// census blocks (R-S43C1-e: only a live broker's own lease gets the hold window, `s43c2_pin_broker_lease_*`).
+#[test]
+fn s43c2_pin_deployment_lease_blocks() {
+    for state in [LeaseState::Fenced, LeaseState::Expired] {
+        assert!(
+            blocks(&[pin(
+                2,
+                OwnerScopeKind::Deployment,
+                None,
+                None,
+                state,
+                CENSUS_TS - 1,
+            )]),
+            "{state:?}"
+        );
+    }
+}
+
+/// R-S43C1-e at realistic TSO values (PD milliseconds `<< 18`): a live broker's own lease (Active, not past its
+/// expiry) blocks only when it protects below `census_ts - MAX_SNAPSHOT_HOLD`.
+/// - ALLOW: protecting 1 s or exactly the hold before the census does not block.
+/// - DENY: protecting 1 ms more than the hold before the census blocks.
+/// - DENY: the same lease Fenced, Expired, or Active but past its `expires_at_tso_ms`, blocks at any age.
+/// - DENY: a SnapshotInventory lease of the namespace 1 s old still blocks (the window is the broker's only).
+#[test]
+fn s43c2_pin_broker_lease_blocks_only_past_the_snapshot_hold() {
+    use crate::gc_safepoint::{lease_blocks_census, ts_at_ms};
+    let now_ms: u64 = 1_800_000_000_000;
+    let census_ts = ts_at_ms(now_ms) | 7;
+    let hold_ms = u64::try_from(nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD.as_millis()).unwrap();
+    let (t, n) = ([T; 16], [NS_A; 16]);
+    let at = |l: &ProtectedTimestampLease| lease_blocks_census(l, &t, &n, census_ts);
+    let broker = |state: LeaseState, protected_ms: u64, expires_ms: u64| {
+        let ts = ts_at_ms(protected_ms);
+        let mut l = pin(3, OwnerScopeKind::Deployment, None, None, state, ts);
+        l.expires_at_tso_ms = expires_ms;
+        l
+    };
+    let live = now_ms + 60_000;
+    assert!(!at(&broker(LeaseState::Active, now_ms - 1_000, live)));
+    assert!(!at(&broker(LeaseState::Active, now_ms - hold_ms, live)));
+    assert!(at(&broker(LeaseState::Active, now_ms - hold_ms - 1, live)));
+    for state in [LeaseState::Fenced, LeaseState::Expired] {
+        assert!(at(&broker(state, now_ms - 1_000, live)), "{state:?}");
+    }
+    assert!(at(&broker(LeaseState::Active, now_ms - 1_000, now_ms - 1)));
+    let inventory = ns_pin(4, NS_A, LeaseState::Active, ts_at_ms(now_ms - 1_000));
+    assert!(at(&inventory));
+}
+
+/// DENY: a tenant-scope (Administrative) lease of the namespace's tenant blocks, as does one of the whole
+/// administrative domain (no tenant). PRESERVE: another tenant's does not.
+#[test]
+fn s43c2_pin_tenant_lease_of_the_namespaces_tenant_blocks() {
+    let admin = |tenant| {
+        pin(
+            3,
+            OwnerScopeKind::Administrative,
+            tenant,
+            None,
+            LeaseState::Active,
+            CENSUS_TS - 1,
+        )
+    };
+    assert!(blocks(&[admin(Some(T))]));
+    assert!(blocks(&[admin(None)]));
+    assert!(!blocks(&[admin(Some(T_OTHER))]));
+}
+
+/// DENY: a lease row that fails its strict decode (here a flipped byte the CRC catches) refuses the census with
+/// MD_VALUE_MALFORMED, even beside rows that would not block; it is never skipped. The coordinator's shared decode
+/// refuses the same row, and a lease range past the deployment bound, the same way.
+#[test]
+fn s43c2_pin_corrupt_row_refuses() {
+    let (k, mut v) = pin_row(&ns_pin(4, NS_B, LeaseState::Active, 1));
+    let mid = v.len() / 2;
+    v[mid] ^= 0xFF;
+    let fine = pin_row(&ns_pin(5, NS_A, LeaseState::Released, 1));
+    let (_, mut snap) = pin_census(vec![fine, (k.clone(), v.clone())]);
+    assert_eq!(
+        code(&block_on(snap.census_pin_blocks()).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+    assert!(matches!(
+        decode_lease_rows([(k, v)]),
+        Err(LeaseRowsError::Malformed(e)) if e.code() == md::MD_VALUE_MALFORMED
+    ));
+    let overfull = (0..=MAX_LEASES).map(|_| (Vec::new(), Vec::new()));
+    assert!(matches!(
+        decode_lease_rows(overfull),
+        Err(LeaseRowsError::TooMany)
+    ));
+}
+
+/// DENY: a lease whose owner scope, kind or state is not a listed one blocks, whatever its timestamp, its owner or its
+/// state. (A stored row with such a code fails the strict decode first and refuses the census: see the corrupt-row
+/// test; this is the classification behind it.)
+#[test]
+fn s43c2_pin_unknown_scope_kind_or_state_blocks() {
+    // would not block as listed: another namespace, protecting a timestamp after the census, Released
+    let base = ns_pin(6, NS_B, LeaseState::Released, CENSUS_TS + 5);
+    assert!(!lease_blocks_census(
+        &base,
+        &[T; 16],
+        &[NS_A; 16],
+        CENSUS_TS
+    ));
+    for scope in [0, 5, 99] {
+        let l = ProtectedTimestampLease {
+            owner_scope: scope,
+            ..base.clone()
+        };
+        assert!(
+            lease_blocks_census(&l, &[T; 16], &[NS_A; 16], CENSUS_TS),
+            "scope {scope}"
+        );
+    }
+    for kind in [0, 9, 99] {
+        let l = ProtectedTimestampLease {
+            kind,
+            ..base.clone()
+        };
+        assert!(
+            lease_blocks_census(&l, &[T; 16], &[NS_A; 16], CENSUS_TS),
+            "kind {kind}"
+        );
+    }
+    for state in [0, 5, 99] {
+        let l = ProtectedTimestampLease {
+            state,
+            ..base.clone()
+        };
+        assert!(
+            lease_blocks_census(&l, &[T; 16], &[NS_A; 16], CENSUS_TS),
+            "state {state}"
+        );
+    }
+}
+
+/// ALLOW: another namespace's lease, a Released lease of the namespace, and a lease protecting the census timestamp or
+/// a later one do not block, alone or together, nor does no lease at all; a lease committed after the census snapshot
+/// is not in it. The answer is a bool only (no row, ID or timestamp).
+#[test]
+fn s43c2_pin_other_namespace_released_and_newer_leases_do_not_block() {
+    let other = ns_pin(7, NS_B, LeaseState::Active, 1);
+    let released = ns_pin(8, NS_A, LeaseState::Released, 1);
+    let at = ns_pin(9, NS_A, LeaseState::Active, CENSUS_TS);
+    let after = ns_pin(10, NS_A, LeaseState::Active, CENSUS_TS + 1);
+    for l in [&other, &released, &at, &after] {
+        assert!(!blocks(std::slice::from_ref(l)), "{l:?}");
+    }
+    assert!(!blocks(&[other, released, at, after]));
+    assert!(!blocks(&[]));
+
+    // the census snapshot's own timestamp: a lease committed after it is not seen
+    let (src, mut snap) = pin_census(Vec::new());
+    src.0
+        .commit(vec![pin_row(&ns_pin(11, NS_A, LeaseState::Active, 1))]);
+    assert!(!block_on(snap.census_pin_blocks()).unwrap());
+    let mut later = block_on(open(&src, &census(NS_A), None)).unwrap();
+    assert!(
+        block_on(later.census_pin_blocks()).unwrap(),
+        "a later census sees it"
+    );
+}
+
+/// DENY: a snapshot of any scope other than RetireCensus cannot run the pin check (MD_SCOPE_VIOLATION, no store read).
+/// PRESERVE: the census scope's snapshot over the same store can.
+#[test]
+fn s43c2_pin_check_only_under_a_retire_census_scope() {
+    let (src, _) = pin_census(vec![pin_row(&ns_pin(12, NS_A, LeaseState::Active, 1))]);
+    let mut io = block_on(open(&src, &scope(T, NS_A), None)).unwrap();
+    let reads = src.0.reads.load(Ordering::SeqCst);
+    assert_eq!(
+        code(&block_on(io.census_pin_blocks()).unwrap_err()),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(src.0.reads.load(Ordering::SeqCst), reads, "no store read");
+    let mut snap = block_on(open(&src, &census(NS_A), None)).unwrap();
+    assert!(block_on(snap.census_pin_blocks()).unwrap());
+}
+
+/// DENY: a census snapshot at or below the SafePoint it sees is refused (MD_SNAPSHOT_TOO_OLD), never answered.
+/// PRESERVE: a SafePoint below the census timestamp lets the check run.
+#[test]
+fn s43c2_pin_check_refuses_at_or_below_the_safe_point() {
+    let sp = |ts| {
+        let k = dg::safe_point_key().unwrap();
+        let body = SafePoint {
+            safe_point_ts: ts,
+            coordinator_epoch: 1,
+            advanced_at_ns: 1,
+            last_gc_call_outcome: GcCallOutcome::Ok as i32,
+        };
+        let v = dg::encode_record(&k, &body, 1).unwrap();
+        (k, v)
+    };
+    for ts in [CENSUS_TS, CENSUS_TS + 1] {
+        let (_, mut snap) = pin_census(vec![sp(ts)]);
+        assert_eq!(
+            code(&block_on(snap.census_pin_blocks()).unwrap_err()),
+            md::MD_SNAPSHOT_TOO_OLD,
+            "{ts}"
+        );
+    }
+    let (_, mut snap) = pin_census(vec![sp(CENSUS_TS - 1)]);
+    assert!(!block_on(snap.census_pin_blocks()).unwrap());
 }
