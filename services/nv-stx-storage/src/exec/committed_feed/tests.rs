@@ -400,8 +400,21 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         assert_eq!(v["ext"]["mode"], "async");
         assert_eq!(v["ext"]["outcome"], outcome);
         assert!(v.get("request_id").is_none() && v.get("parent_span_id").is_none());
+        // S3.7 (WP-D2-07 task 4): the job and the lease the attempt ran under
+        let job = v["ext"]["job_id"].as_str().unwrap();
+        assert!(job.parse::<nv_stx_types::id::JobId>().is_ok(), "{job}");
+        assert!(
+            v["ext"]["lease_fence"].is_u64() && v["ext"]["attempt"].is_u64(),
+            "{v}"
+        );
     }
     assert_ne!(lines[0]["span_id"], lines[1]["span_id"]);
+    // one event, one job: the retry is the same job under a later attempt
+    assert_eq!(lines[0]["ext"]["job_id"], lines[1]["ext"]["job_id"]);
+    assert!(
+        lines[1]["ext"]["attempt"].as_u64() > lines[0]["ext"]["attempt"].as_u64(),
+        "{text}"
+    );
     // a port with no provider: the event is delivered, and nothing is written
     emitted(
         &mem,

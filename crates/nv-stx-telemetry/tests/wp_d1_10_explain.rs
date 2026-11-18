@@ -278,6 +278,9 @@ fn a_hook_step_names_its_binding_generation() {
         binding_generation: g,
         mode: "veto".into(),
         outcome: "continue".into(),
+        job_id: None,
+        lease_fence: None,
+        attempt: None,
     };
     let mut h7 = span(SpanService::Storage, "ext.hook", None, "bb", 3);
     h7.hook = Some(hook(Some(7)));
@@ -295,6 +298,11 @@ fn a_hook_step_names_its_binding_generation() {
     assert_eq!(
         hooks,
         [serde_json::json!(7), serde_json::Value::Null],
+        "{j}"
+    );
+    // a synchronous hook runs as no job: its job and lease are null
+    assert!(
+        j.contains("\"job_id\":null,\"lease_fence\":null,\"attempt\":null"),
         "{j}"
     );
 }
@@ -319,6 +327,9 @@ fn a_put_lists_the_committed_deliveries_of_its_version() {
             binding_generation: None,
             mode: "async".into(),
             outcome: outcome.into(),
+            job_id: Some(format!("jb_{}", "0".repeat(25) + "1")),
+            lease_fence: Some(start),
+            attempt: Some(start / 10),
         });
         l.version_generation = Some(g.to_owned());
         l
@@ -366,6 +377,28 @@ fn a_put_lists_the_committed_deliveries_of_its_version() {
     assert_eq!(
         got,
         [want(10, "EXT_PROVIDER_UNAVAILABLE"), want(20, "ack")],
+        "{j}"
+    );
+    // S3.7 task 4: each delivery names its job and the lease the attempt ran under
+    let leases: Vec<_> = v["deliveries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["hook"]["job_id"].clone(),
+                s["hook"]["lease_fence"].clone(),
+                s["hook"]["attempt"].clone(),
+            )
+        })
+        .collect();
+    let job = serde_json::json!(format!("jb_{}", "0".repeat(25) + "1"));
+    assert_eq!(
+        leases,
+        [
+            (job.clone(), serde_json::json!(10), serde_json::json!(1)),
+            (job, serde_json::json!(20), serde_json::json!(2))
+        ],
         "{j}"
     );
     let publish_step = v["steps"]

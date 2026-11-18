@@ -789,6 +789,19 @@ impl CommittedFeed {
         let Some(package) = self.deliver.package() else {
             return self.call_port(ev, job).await;
         };
+        // S3.7 (WP-D2-07 task 4): the lease this attempt runs under, named on its line; the binding generation is the
+        // one the lease was granted under (0: no binding, named as unknown)
+        let lease = job.lease;
+        let delivered = spans::Delivered {
+            version: ev.generation,
+            job: Some(spans::JobSpan {
+                job: lease.job,
+                fence: lease.fence,
+                attempt: lease.attempt,
+            }),
+        };
+        let binding_generation =
+            (lease.binding_generation != 0).then_some(lease.binding_generation);
         let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
         let (delivery, outcome, output) = self.call_port(ev, job).await;
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -804,9 +817,9 @@ impl CommittedFeed {
                     package,
                     mode: "async",
                     outcome,
-                    binding_generation: None,
+                    binding_generation,
                 },
-                Some(ev.generation),
+                Some(&delivered),
             ));
         }
         (delivery, outcome, output)

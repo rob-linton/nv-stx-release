@@ -26,6 +26,7 @@ use nv_stx_telemetry::explain::{
     HookRef, InlineChild, ROOT_PARENT, SPAN_LOSS_OP, SPAN_SCHEMA, SourceRead, SpanLine, SpanLoss,
     SpanService, explain_with_losses,
 };
+use nv_stx_types::id::JobId;
 use serde_json::Value;
 
 use crate::remote::EXIT_USAGE;
@@ -117,8 +118,27 @@ fn hook_of(v: &Value) -> Result<Option<HookRef>, ()> {
             },
             mode: s(x, "mode").ok_or(())?,
             outcome: s(x, "outcome").ok_or(())?,
+            // S3.7 (WP-D2-07 task 4): a delivery's job and lease; absent or null on a synchronous hook or an older
+            // spool, and a job ID that is not a canonical `jb_` ID, or a non-u64 counter, is malformed
+            job_id: match x.get("job_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(j)) if j.parse::<JobId>().is_ok_and(|id| id.to_text() == *j) => {
+                    Some(j.clone())
+                }
+                Some(_) => return Err(()),
+            },
+            lease_fence: opt_count(x, "lease_fence")?,
+            attempt: opt_count(x, "attempt")?,
         }),
     })
+}
+
+/// The u64 at `k`, `None` when absent or null; `Err(())` for any other type.
+fn opt_count(x: &Value, k: &str) -> Result<Option<u64>, ()> {
+    match x.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(n) => n.as_u64().map(Some).ok_or(()),
+    }
 }
 
 /// The `version_generation` a line names (S3.7: 32 lowercase hex digits), if any; `Err(())` when it is malformed.
@@ -406,6 +426,9 @@ mod tests {
         )
     }
 
+    /// A canonical JobId text (`jb_` and 26 Crockford digits).
+    const JOB: &str = "jb_00000000000000000000000001";
+
     /// S3.7 (WP-D2-07 task 4): a storage `ext.hook` line's `binding_generation` is read (a value, or null / absent from
     /// an older spool as unknown); any other type makes the line malformed.
     #[test]
@@ -427,6 +450,23 @@ mod tests {
         assert_eq!(generation(""), Ok(None));
         assert_eq!(generation(",\"binding_generation\":\"7\""), Err(()));
         assert_eq!(generation(",\"binding_generation\":-1"), Err(()));
+        // S3.7 task 4: a delivery's job and lease are read; a non-canonical job ID or a non-u64 counter is malformed
+        let job = |g: &str| {
+            parse_line(&line(g), RQ).map(|l| {
+                let h = l.unwrap().hook.unwrap();
+                (h.job_id, h.lease_fence, h.attempt)
+            })
+        };
+        assert_eq!(
+            job(&format!(
+                ",\"job_id\":\"{JOB}\",\"lease_fence\":4,\"attempt\":2"
+            )),
+            Ok((Some(JOB.to_owned()), Some(4), Some(2)))
+        );
+        assert_eq!(job(""), Ok((None, None, None)));
+        assert_eq!(job(",\"job_id\":\"jb_short\""), Err(()));
+        assert_eq!(job(",\"job_id\":7"), Err(()));
+        assert_eq!(job(",\"attempt\":\"2\""), Err(()));
     }
 
     #[test]
@@ -818,7 +858,8 @@ mod tests {
                  \"op\":\"ext.hook\",\"start_unix_ns\":{start},\"duration_ns\":3,\"calls\":1,\"failed\":0,\
                  \"status\":\"OK\",\"correlation\":\"{c}\",\"version_generation\":\"{version}\",\
                  \"ext\":{{\"hook\":\"object.committed\",\"package_digest\":\"{d}\",\"binding_generation\":null,\
-                 \"mode\":\"async\",\"outcome\":\"{outcome}\"}}}}",
+                 \"mode\":\"async\",\"outcome\":\"{outcome}\",\"job_id\":\"{JOB}\",\"lease_fence\":4,\
+                 \"attempt\":2}}}}",
                 c = "31".repeat(16),
                 d = "d7".repeat(32)
             )
@@ -867,6 +908,15 @@ mod tests {
         assert_eq!(d[0]["hook"]["outcome"], "ack");
         assert_eq!(d[0]["version_generation"], "3c".repeat(16));
         assert_eq!(d[0]["parent_span_id"], ROOT_PARENT);
+        // S3.7 task 4: the job and the lease the delivery ran under
+        assert_eq!(
+            (
+                &d[0]["hook"]["job_id"],
+                &d[0]["hook"]["lease_fence"],
+                &d[0]["hook"]["attempt"]
+            ),
+            (&Value::from(JOB), &Value::from(4), &Value::from(2))
+        );
         assert_eq!(v["publication"], "confirmed", "{v}");
         // a request line with a malformed version is a malformed line
         let bad = storage_child("cp019.publish", 1, 0)

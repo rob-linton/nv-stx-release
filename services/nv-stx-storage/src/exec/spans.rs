@@ -230,6 +230,23 @@ impl HookSpan {
 /// The class of a hook call's line.
 pub(crate) const EXT_HOOK: &str = "ext.hook";
 
+/// The job lease a committed-feed delivery ran under (S3.7, WP-D2-07 task 4: audit provenance names the job and the
+/// lease): the job's ID, the lease's fence and the attempt it was granted for. IDs and counters only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobSpan {
+    pub(crate) job: nv_stx_types::id::JobId,
+    pub(crate) fence: u64,
+    pub(crate) attempt: u32,
+}
+
+/// What a committed-feed delivery's `ext.hook` line names besides its hook (S3.7): the delivered version (the join to
+/// its PUT's publication line, [`SpanAttr::VersionGeneration`]) and, for a delivery run as a job, its lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Delivered {
+    pub(crate) version: [u8; 16],
+    pub(crate) job: Option<JobSpan>,
+}
+
 thread_local! {
     /// The open Dispatch's provider calls on this thread; `None` outside a Dispatch.
     static OPEN: RefCell<Option<Vec<Child>>> = const { RefCell::new(None) };
@@ -806,20 +823,29 @@ pub(crate) fn hook_line(
     duration_ns: u64,
     ok: bool,
     h: &HookSpan,
-    version: Option<[u8; 16]>,
+    delivered: Option<&Delivered>,
 ) -> String {
     // S3.7: the delivered version's InternalGenerationId, the join `development explain` uses to list a PUT's
-    // deliveries (this line names no request or trace)
-    let mut attr = String::new();
-    if let Some(g) = version {
-        SpanAttr::VersionGeneration(g).push_json(&mut attr);
+    // deliveries (this line names no request or trace), and the job lease it ran under, inside `ext`
+    let (mut attr, mut job) = (String::new(), String::new());
+    if let Some(d) = delivered {
+        SpanAttr::VersionGeneration(d.version).push_json(&mut attr);
+        if let Some(j) = d.job {
+            // a JobId's text is `jb_` and Crockford base32, so it needs no JSON escaping
+            job = format!(
+                ",\"job_id\":\"{}\",\"lease_fence\":{},\"attempt\":{}",
+                j.job.to_text(),
+                j.fence,
+                j.attempt
+            );
+        }
     }
     // every value is a catalogue name, a registered code name, a number or hex, so none needs JSON escaping
     format!(
         "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"span_id\":\"{}\",\"op\":\"{EXT_HOOK}\",\
          \"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\"calls\":1,\"failed\":{},\"status\":\"{}\",\
          \"correlation\":\"{correlation:032x}\"{attr},\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\
-         \"binding_generation\":{},\"mode\":\"{}\",\"outcome\":\"{}\"}}}}",
+         \"binding_generation\":{},\"mode\":\"{}\",\"outcome\":\"{}\"{job}}}}}",
         hex(&span_id),
         u8::from(!ok),
         if ok { "OK" } else { "FAILED" },

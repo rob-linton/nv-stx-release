@@ -88,14 +88,17 @@
         "failed": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
         "hook": {
           "type": ["object", "null"],
-          "required": ["hook", "package_digest", "binding_generation", "mode", "outcome"],
+          "required": ["hook", "package_digest", "binding_generation", "mode", "outcome", "job_id", "lease_fence", "attempt"],
           "additionalProperties": false,
           "properties": {
             "hook": { "type": "string" },
             "package_digest": { "type": "string" },
             "binding_generation": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
             "mode": { "type": "string" },
-            "outcome": { "type": "string" }
+            "outcome": { "type": "string" },
+            "job_id": { "oneOf": [{ "type": "string", "pattern": "^jb_[0-9a-hjkmnp-tv-z]{26}$" }, { "type": "null" }] },
+            "lease_fence": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+            "attempt": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] }
           }
         },
         "policy_generation": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },

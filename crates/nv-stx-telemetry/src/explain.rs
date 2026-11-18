@@ -78,6 +78,13 @@ pub struct HookRef {
     pub mode: String,
     /// The outcome's code name.
     pub outcome: String,
+    /// The job an asynchronous delivery ran as (its `jb_` text; S3.7, WP-D2-07 task 4), `None` for a synchronous hook
+    /// or an older spool line.
+    pub job_id: Option<String>,
+    /// The fence of the job lease the attempt ran under.
+    pub lease_fence: Option<u64>,
+    /// The attempt the lease was granted for.
+    pub attempt: Option<u64>,
 }
 
 /// One class folded inside a GET root line (`children`: `[calls, duration_ns]` or `[calls, duration_ns, failed]`).
@@ -621,6 +628,12 @@ fn step_json(o: &mut String, s: &ExplainStep) {
             json_str(o, &h.mode);
             o.push_str(",\"outcome\":");
             json_str(o, &h.outcome);
+            o.push_str(",\"job_id\":");
+            opt_str(o, h.job_id.as_deref());
+            o.push_str(",\"lease_fence\":");
+            opt_u64(o, h.lease_fence);
+            o.push_str(",\"attempt\":");
+            opt_u64(o, h.attempt);
             o.push('}');
         }
     }
