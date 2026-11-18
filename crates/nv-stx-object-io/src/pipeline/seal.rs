@@ -35,6 +35,14 @@ pub trait RecordSealer: Send {
     fn last_key_ref(&self) -> Option<[u8; KEY_REF_LEN]> {
         None
     }
+
+    /// (S4.3 C2, SEAM-03 ruling R-S43C1-c) The `CLOCK_BOOTTIME` local deadline, in nanoseconds, of the pool lease the
+    /// DEK of the record sealed last came from (SEAM-15 §3.11.1). In process only, never written: the session keeps the
+    /// oldest over its records ([`super::put::PutReady::oldest_lease_deadline_ns`]) for the publication guard
+    /// ([`super::publication::LeaseGuard`]). `None` (the default: a sealer without leases) leaves the record unguarded.
+    fn last_lease_deadline_boottime_ns(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The length of a SEAM-15 `KeyRef v1` (SEAM-03's RecordDirectory `key_ref`).
