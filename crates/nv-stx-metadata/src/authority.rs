@@ -2626,7 +2626,26 @@ macro_rules! publication_record {
     };
 }
 
-publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);
+impl Record for ObjectHead {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_HEAD;
+    const SCHEMA_ID: u16 = <ObjectHead as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+    type Key = ObjectHeadKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn required_caps(&self) -> Vec<u16> {
+        // SEAM-03 INV-MD-39: S6.23, md.cleared_at travels with a non-zero field 10, so a reader that predates the stamp
+        // refuses the head naming the capability it lacks; an unstamped head's header is unchanged
+        ObjectHead::required_caps(self)
+    }
+}
 impl Record for ObjectVersion {
     const DOMAIN: DomainClass = DomainClass::Namespace;
     const FAMILY: u8 = FAMILY_OBJECT_VERSION;
@@ -6599,6 +6618,18 @@ pub trait GuardedTxn: Send {
     fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
         let _ = m;
         Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
+    }
+    /// S6.23 (the SEAM-03 owner's condition C1 on the md.cleared_at gate): the record revision of the infrastructure
+    /// ClusterMembership `0x22` row, one plain get in this transaction (at its start timestamp, never locked, so no
+    /// DELETE serialises on the one row). `None`: no record, or an implementor that cannot read it; a DELETE then
+    /// writes no order stamp (fail safe for older readers). Never a body: the revision only.
+    ///
+    /// # Errors
+    /// A stored row that does not decode; the read's.
+    fn cluster_membership_revision(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<u64>, MdError>> + Send {
+        async { Ok(None) }
     }
     /// Adds a guard; its key enters the write set (INV-MD-16).
     fn guard(&mut self, g: Guard) -> impl Future<Output = Result<(), MdError>> + Send;
