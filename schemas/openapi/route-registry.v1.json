@@ -633,6 +633,31 @@
       }
     },
     {
+      "operation": "system.nodes.accelerators.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/accelerators",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.accelerators.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeAccelerators",
+      "openapi": {
+        "summary": "This node's accelerator capability facts (SEAM-17 §3.12 node routes, self only, and §3.20 node /accelerators; S4.13 slice 1, WP-D3-13 task 1; owner rulings R32 and R32a; view v1): the agent asks nv-stx-storage over the supervisor channel (CapabilityQuery) and storage answers from the SEAM-10 §3.12 capability report CP-015 made once at provider activation; nothing is probed at request time and a request never re-runs discovery. state observed: report is the validated report (schema nv-stx.ffi.capability-report/1, claim_class runtime_observed, node_id this node) and engines one row {device, kind, observed, effective} per engine it names. state absent (a definite answer: no CP-015 in the build, or no discovery source): engines and counters are the word absent and report is null, never 0. counters are absent in this slice. Display only: no decision reads it. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; storage not launched or unreachable, no capability-report.v1 offered, no answer in time, or a malformed report is 503 ERR_DEPENDENCY_UNAVAILABLE, never an absent or partial view. No ETag",
+        "success": { "status": 200, "description": "The node's accelerator capability facts" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "system.nodes.storage_discoveries.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}/storage-discoveries",
@@ -1921,6 +1946,31 @@
       }
     },
     {
+      "operation": "system.plugin_installations.list",
+      "method": "GET",
+      "path_template": "/v1/system/plugin-installations",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.list" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "observe",
+      "page_bounds": { "min": 1, "max": 500 },
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "InstallationList",
+      "openapi": {
+        "summary": "The node's plugin installations (SEAM-17 §3.14.3 \"GET lists/reads\" and §3.5): each item is the InstallationView GET /v1/system/plugin-installations/{installation_id} answers, built by the same code (current and superseded_by included). Ordered by target_instance (ascending bytes), then generation descending, then installation_id ascending. Query: page_size 1..=500 (default 100; outside the range, or not a decimal, 422 validation_failed, never clamped) and cursor (the opaque next_cursor; a cursor that does not decode, has the wrong version, is bound to another principal, node or list, or names no installation the caller may read is 400 MGT_INVALID_CURSOR, identically); any other parameter is 422. The cursor is the installation the previous page ended with (the journal position of its first record), and the next page starts after it in the order. A page also stops before its items pass 60 KiB (at least one item), so it fits one console channel response; next_cursor is null when nothing followed at the time of reading. Needs an unrestricted node.admin session (every installation), or the console channel's observe group as the console delegate of a binding: only the installations its own binding created (INV-MGT-09; the same created_by check as the item routes), with superseded_by named only when its own binding created the successor; no query crosses the channel, so a delegate reads the first page at the default size. An unreadable store or installation record is 503, never an empty list. No ETag",
+        "success": { "status": 200, "description": "One page of the installations the caller may read" },
+        "problems": [400, 401, 403, 422, 500, 503]
+      }
+    },
+    {
       "operation": "system.plugin_installations.create",
       "method": "POST",
       "path_template": "/v1/system/plugin-installations",
@@ -2386,6 +2436,37 @@
       }
     },
     {
+      "operation": "namespaces.backup_policies.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backup_policies.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "BackupPolicyView",
+      "openapi": {
+        "summary": "Read one backup policy of a namespace (S4.18 B5; SEAM-24 §3.5, §3.9, §3.18; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A read: no Idempotency-Key and no If-Match are read, nothing is journaled or written, Cache-Control: no-store. CP-005 forwards storage's metadata.backup_policy.get (0x0101), which is owner-checked: a policy of another namespace, or a caller that is not its owner, gets the same 404 as a missing one. The answer carries public fields only: the policy ID, the Destination ID, the repository ID and the destination's kind, bucket and prefix; never a credential, SecretRef, account, endpoint secret, egress grant or key",
+        "success": {
+          "status": 200,
+          "description": "The policy's public fields",
+          "headers": [
+            { "name": "Cache-Control", "description": "no-store: the answer is never cached or stored" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
       "operation": "tenants.limits.get",
       "method": "GET",
       "path_template": "/v1/tenants/{tenant_id}/limits",
@@ -2617,6 +2698,108 @@
         "query": [
           { "name": "frontend", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-z][a-z0-9_-]{0,31}$" } }
         ]
+      }
+    },
+    {
+      "operation": "system.membership.get",
+      "method": "GET",
+      "path_template": "/v1/system/membership",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.membership.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B18",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "MembershipView",
+      "openapi": {
+        "summary": "The cluster's storage membership (S6.23 M9-2; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.get; owner rulings R17-R21 of 16 November 2026). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The target chain is the session's cluster; only a system principal dispatches (a tenant principal is 403 AUZ_DENIED with nothing sent), and CP-019 serves only an Active system principal at its session's principal state generation (interim, R18: the SEAM-14 cluster-admin role ruling is owed). The ClusterMembership record's cluster_epoch, protocol_floor and members; with no record yet, no members and etag \"r0\" (no ETag header). The ETag is \"r<record revision>\"",
+        "success": { "status": 200, "description": "The cluster's membership" },
+        "problems": [401, 403, 404, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "system.membership.members.declare",
+      "method": "PUT",
+      "path_template": "/v1/system/membership/members/{node_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.membership.members.declare" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 64 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B18",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 113,
+      "request_schema": "MembershipDeclareRequest",
+      "response_schema": "MembershipDeclared",
+      "openapi": {
+        "summary": "Declare a storage node a member of the cluster (S6.23 M9-2; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.declare; owner rulings R17-R21 of 16 November 2026, R19 as amended). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt); only a system principal dispatches, and CP-019 checks it is Active at its session's principal state generation in the write's own transaction (interim, R18). The body is {}. Idempotency-Key is required: the same key and body answer the stored outcome, whatever If-Match says; another body is 409 ERR_IDEMPOTENCY_KEY_REUSED. If-Match is required (428): \"r0\" names no record, and the first declare creates it (cluster epoch 1, protocol floor 1); a stale tag is 412 with nothing written. The node is added as declared_api; one already declared_api answers its unchanged revision (no revision bump); a node in any other state is 409 DM_ILLEGAL_TRANSITION. Each committed declare, a no-op included, appends one top.membership.changed record (action 113 membership.declare) to the infrastructure audit stream and writes its idempotency record in the same transaction; at the audit reserve's floor the declare is 503 TEL_AUDIT_RESERVE_FULL and nothing is written. A Removed node is never declared again (409 DM_ILLEGAL_TRANSITION). Removed entries stay as tombstones and count toward the 256 members: at the bound the declare is 400 MD_BOUND_EXCEEDED naming the tombstone count, nothing written. Drain and remove: system.membership.members.drain and .remove",
+        "success": { "status": 200, "description": "The declared node, its state and the record's ETag" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 428, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.membership.members.drain",
+      "method": "POST",
+      "path_template": "/v1/system/membership/members/{node_id}/drain",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.membership.members.drain" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 64 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B18",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 114,
+      "request_schema": "MembershipDrainRequest",
+      "response_schema": "MembershipMemberChanged",
+      "openapi": {
+        "summary": "Drain a storage member (S6.23 M9-2b; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.drain; owner ruling R28 of 16 November 2026). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt); only a system principal dispatches, and CP-019 checks it is Active at its session's principal state generation in the write's own transaction (interim, R18). The body is exactly {} (anything else is 422 MGT_FIELD_INVALID). Idempotency-Key is required: the same key and body answer the stored outcome, whatever If-Match says; another binding (another body, operation or node) is 409 ERR_IDEMPOTENCY_KEY_REUSED. If-Match is required (428); \"r0\" or a stale tag is 412 with nothing written (there is no entry to drain without a record). An Active or Joining member becomes draining and the record's cluster epoch goes up by one; one already draining answers its unchanged revision; a node the record does not name is 404 ERR_CONCEALED_NOT_FOUND; any other state, and the cluster's last Active member, is 409 DM_ILLEGAL_TRANSITION with nothing written. Each committed drain, a no-op included, appends one top.membership.changed record (status DRAINING, action 114 membership.drain) to the infrastructure audit stream and writes its idempotency record in the same transaction; at the audit reserve's floor the drain is 503 TEL_AUDIT_RESERVE_FULL and nothing is written. The node then stops taking new one-sync acks and, once its own pending acks have published, marks itself drained (GET shows it)",
+        "success": { "status": 200, "description": "The drained node, its state (draining) and the record's ETag" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.membership.members.remove",
+      "method": "DELETE",
+      "path_template": "/v1/system/membership/members/{node_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.membership.members.remove" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B18",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 115,
+      "response_schema": "MembershipMemberChanged",
+      "openapi": {
+        "summary": "Remove a storage member (S6.23 M9-2b; SEAM-11 S/membership; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.cluster_membership.remove; owner ruling R28 of 16 November 2026). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt); only a system principal dispatches, and CP-019 checks it is Active at its session's principal state generation in the write's own transaction (interim, R18). No body (one sent is ignored). Idempotency-Key is required (the replay and reuse rules of the drain); If-Match is required (428), \"r0\" or a stale tag is 412 with nothing written. A drained, fenced or declared_api member becomes a removed tombstone (kept in the record, counted toward its 256 members; the cluster epoch is unchanged); one already removed answers its unchanged revision; a node the record does not name is 404 ERR_CONCEALED_NOT_FOUND; an active, joining, draining or seeded member is 409 DM_ILLEGAL_TRANSITION with nothing written. Removed is terminal: the node ID is never declared again. Each committed remove, a no-op included, appends one top.membership.changed record (status REMOVED, action 115 membership.remove) and writes its idempotency record in the same transaction (503 TEL_AUDIT_RESERVE_FULL at the reserve's floor, nothing written). Remove neither fences the node's lease row nor moves pool bytes; a removed node that is still running stops acking one-sync",
+        "success": { "status": 200, "description": "The removed node, its state (removed) and the record's ETag" },
+        "problems": [401, 403, 404, 409, 412, 421, 428, 500, 501, 503]
       }
     },
     {

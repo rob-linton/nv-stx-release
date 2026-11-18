@@ -69,6 +69,11 @@ pub const METHOD_REPOSITORY_GET: u16 = 0x0102;
 /// `POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify` row (S4.18 B3a, the XO and the SEAM-17
 /// owners, 15 November 2026).
 pub const OPERATION_BACKUP_POLICY_VERIFY: &str = "namespaces.backup_policies.verify";
+/// (S4.18 B5, XO-approved 16 November 2026) The route operation of
+/// `GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}`: CP-005 forwards exactly one
+/// [`OPERATION_BACKUP_POLICY_GET`] and answers its public fields. The second dispatch inside which the agent relays
+/// that read; it never lists [`METHOD_REPOSITORY_GET`].
+pub const OPERATION_BACKUP_POLICY_GET_ROUTE: &str = "namespaces.backup_policies.get";
 /// Most [`DispatchRequest::path_params`] entries.
 pub const MAX_PATH_PARAMS: usize = 8;
 /// Longest [`PathParam::name`], in bytes.
@@ -78,8 +83,9 @@ pub const MAX_PATH_PARAM_VALUE_BYTES: usize = 128;
 /// The operation of a [`METHOD_REPOSITORY_GET`] request's `DispatchRequest`.
 pub const OPERATION_REPOSITORY_GET: &str = "backup.repository.get";
 /// (S4.18 B3a; nv-stx's CP-005 verify-ids ruling (A), 15 November 2026) The one [`METHOD_METADATA_DISPATCH`] operation
-/// the agent relays inside an open [`OPERATION_BACKUP_POLICY_VERIFY`] dispatch, and only there: storage's read-only,
-/// owner-checked answer naming the policy's `dest_id`, `repository_id` and public destination profile.
+/// the agent relays inside an open [`OPERATION_BACKUP_POLICY_VERIFY`] or (S4.18 B5) [`OPERATION_BACKUP_POLICY_GET_ROUTE`]
+/// dispatch, and only there: storage's read-only, owner-checked answer naming the policy's `dest_id`, `repository_id`
+/// and public destination profile.
 pub const OPERATION_BACKUP_POLICY_GET: &str = "metadata.backup_policy.get";
 /// The longest repository-relative key a [`METHOD_REPOSITORY_GET`] request may name, in bytes.
 pub const REPOSITORY_GET_MAX_KEY_BYTES: usize = 512;
@@ -411,10 +417,12 @@ pub enum ScopeKind {
     Tenant = 1,
     /// A namespace (`ns_`).
     Namespace = 2,
-    // 3 is `Bucket` (#2394), not declared on this branch: a 3 decodes as unknown and is refused.
+    // 3 is `Bucket` (#2394), not declared on this branch: a 3 decodes as unknown and is refused. None is ever reused.
     /// S5.8, nv-stx3 SEAM-17 ruling (15 November 2026; System = 4 in the ruling change of 16 November, Bucket = 3 in
     /// #2394): the cluster's system scope; its id is the cluster ID.
     System = 4,
+    /// (S6.23 M9-2) The session's cluster (`cl_`): the `S/membership` rows' one-element chain (R17).
+    Cluster = 5,
 }
 
 /// The handler's answer, handler → host (`nvstx.mgmt.dispatch.v1.DispatchResponse`).
@@ -654,7 +662,7 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     let scope_ok = |s: &ScopeRef| {
         matches!(
             ScopeKind::try_from(s.kind),
-            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::System)
+            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::System | ScopeKind::Cluster)
         ) && id_ok(&s.id)
     };
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
@@ -879,6 +887,27 @@ pub fn problem_response_reconciled(
     request_id: &[u8; REQUEST_ID_LEN],
     reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
 ) -> Option<DispatchResponse> {
+    problem_document(code, request_id, reconcile, None)
+}
+
+/// S6.23 M9-2b: [`problem_response`] whose `detail` is `detail` instead of the code's registered message (a handler's
+/// specific reason, for example R28 (e)'s "the last Active member"; never a secret or another scope's name). `None`
+/// as [`problem_response`], and for a detail the document refuses (over 512 characters).
+#[must_use]
+pub fn problem_response_detailed(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+    detail: &str,
+) -> Option<DispatchResponse> {
+    problem_document(code, request_id, None, Some(detail))
+}
+
+fn problem_document(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+    reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
+    detail: Option<&str>,
+) -> Option<DispatchResponse> {
     use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
     let entry = nv_stx_errors::registry::lookup(code)?;
     let rid = nv_stx_types::id::RequestId::from_bytes(*request_id).ok()?;
@@ -891,7 +920,7 @@ pub fn problem_response_reconciled(
         code: kind.to_owned(),
         // SEAM-20 INV-ERR-06: a concealed rejection never names itself
         detail_code: (!CONCEALED_CODES.contains(&entry.name())).then(|| entry.name().to_owned()),
-        detail: entry.message().to_owned(),
+        detail: detail.unwrap_or(entry.message()).to_owned(),
         request_id: rid.to_text(),
         retry: ProblemRetry {
             class: entry.retry(),
@@ -990,6 +1019,48 @@ pub fn check_route_audit(
     if scope.kind != TelScope::Namespace as i32
         || scope.tenant_id.as_slice() != tenant
         || scope.namespace_id.as_slice() != namespace
+    {
+        return Err(AuditRefusal::Scope);
+    }
+    Ok(())
+}
+
+/// (S6.23 M9-2; nv-stx3's R20, 16 November 2026) The INV-MGT-12 check of a system-scope cluster route's committed 2xx
+/// (`S/membership`): the answer carries a SEAM-18 `AuditRef` of tier T2 at a head position (seq at least 1) whose
+/// stream is the infrastructure stream: system scope, partition 0. CP-019 appends that record in the change's own
+/// transaction, so any other answer is `ERR_OUTCOME_UNKNOWN`, never the 2xx. A non-2xx answer is not checked.
+///
+/// # Errors
+/// The first rule broken.
+pub fn check_system_audit(r: &DispatchResponse) -> Result<(), AuditRefusal> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, ScopeKind as TelScope, StreamKind, audit_ref::Position,
+    };
+    if !(200..300).contains(&r.status) {
+        return Ok(());
+    }
+    if r.audit_ref.is_empty() {
+        return Err(AuditRefusal::Missing);
+    }
+    if r.audit_ref.len() > MAX_AUDIT_REF_BYTES {
+        return Err(AuditRefusal::Malformed);
+    }
+    let a = AuditRef::decode(r.audit_ref.as_slice()).map_err(|_| AuditRefusal::Malformed)?;
+    let (Some(stream), true, Some(position)) = (&a.stream, id_ok(&a.event_id), &a.position) else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if stream.stream_kind != StreamKind::T2 as i32
+        || !matches!(position, Position::Head(h) if h.seq >= 1)
+    {
+        return Err(AuditRefusal::Tier);
+    }
+    let Some(scope) = &stream.scope else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if scope.kind != TelScope::System as i32
+        || !scope.tenant_id.is_empty()
+        || !scope.namespace_id.is_empty()
+        || stream.partition.as_slice() != [0, 0]
     {
         return Err(AuditRefusal::Scope);
     }

@@ -4,8 +4,9 @@
 #![allow(clippy::unwrap_used)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_topology::placement::{
-    HaClaim, NodeLifecycle, NodeView, OpaquePoolRef, PlacementReject, PolicyLabel,
-    PoolCapacityView, PoolState, ProtectionPolicyId, TopologySnapshot, ha_claim,
+    HaClaim, NodeLifecycle, NodeView, OpaquePoolRef, POOL_HIGH_WATER_PCT, PlacementReject,
+    PolicyLabel, PoolCapacityView, PoolState, ProtectionPolicyId, TopologySnapshot,
+    cluster_reserve_kept, ha_claim,
 };
 use nv_stx_types::generation::{ClusterEpoch, NodePlacementEpoch, TopologyGeneration};
 use nv_stx_types::id::NodeId;
@@ -103,6 +104,7 @@ fn every_reject_names_its_kernel_check() {
         (R::SlotMismatch, 3),
         (R::NotOneNode, 3),
         (R::OverHighWater, 5),
+        (R::ReserveExhausted, 5),
         (R::NamespaceMismatch, 6),
         (R::PoolNotGranted, 6),
     ];
@@ -112,4 +114,72 @@ fn every_reject_names_its_kernel_check() {
     }
     // check 4 has no input under local-dev, so no reject maps to it
     assert!(cases.iter().all(|(r, _)| r.check() != 4));
+}
+
+const GIB: u64 = 1 << 30;
+
+fn sized(state: PoolState, usable_gib: u64, free_gib: u64) -> PoolCapacityView {
+    PoolCapacityView {
+        pool: OpaquePoolRef::new([1; 16]),
+        node: NodeId::from_bytes([1; 16]).unwrap(),
+        state,
+        usable_bytes: usable_gib * GIB,
+        free_bytes: free_gib * GIB,
+    }
+}
+
+/// WP-D3-05 slice 5 (S11:1160, OD-TOP-11): on one pool the cluster reserve is exactly the pool's high-water line, to
+/// the byte; the same per-pool arithmetic the kernel's check 5 uses for an ordinary write.
+#[test]
+fn s45_5_on_one_pool_the_cluster_reserve_is_its_high_water_line() {
+    for free in [19 * GIB, 20 * GIB, 20 * GIB + 1, 21 * GIB, 50 * GIB] {
+        let p = PoolCapacityView {
+            free_bytes: free,
+            ..sized(PoolState::Active, 100, 0)
+        };
+        for need in [0, 1, GIB, GIB + 1] {
+            let used = p.usable_bytes - free;
+            let below = (u128::from(used) + u128::from(need)) * 100
+                <= u128::from(p.usable_bytes) * u128::from(POOL_HIGH_WATER_PCT);
+            assert_eq!(
+                cluster_reserve_kept([p], need),
+                Some(below),
+                "free {free} need {need}"
+            );
+        }
+    }
+}
+
+/// WP-D3-05 slice 5 (S11:1160): a pool that filled its reserve spends the shared reserve for every pool. A 98 % pool
+/// next to a 70 % one refuses a new protected write that each pool's own high-water line would let onto the second.
+#[test]
+fn s45_5_a_pool_inside_its_reserve_spends_the_shared_reserve() {
+    let full = sized(PoolState::Active, 100, 2);
+    assert_eq!(
+        cluster_reserve_kept([full, sized(PoolState::Active, 100, 30)], GIB),
+        Some(false)
+    );
+    assert_eq!(
+        cluster_reserve_kept([full, sized(PoolState::Active, 100, 50)], GIB),
+        Some(true)
+    );
+    // inactive, unknown (usable 0) or inconsistent (free above usable) pools are never room, and add no reserve
+    for other in [
+        sized(PoolState::Draining, 100, 100),
+        sized(PoolState::Active, 0, 0),
+        sized(PoolState::Active, 100, 101),
+    ] {
+        assert_eq!(
+            cluster_reserve_kept([full, other], GIB),
+            Some(false),
+            "{other:?}"
+        );
+        assert_eq!(cluster_reserve_kept([other], GIB), None, "{other:?}");
+    }
+    assert_eq!(cluster_reserve_kept([], GIB), None);
+    // a need past the free bytes never wraps
+    assert_eq!(
+        cluster_reserve_kept([sized(PoolState::Active, 100, 2)], u64::MAX),
+        Some(false)
+    );
 }

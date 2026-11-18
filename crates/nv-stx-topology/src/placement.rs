@@ -19,6 +19,39 @@ use nv_stx_types::id::NodeId;
 // SEAM-11 INV-TOP-11 OD-TOP-11: the 80% default, before the topology capacity model replaces it
 pub const POOL_HIGH_WATER_PCT: u8 = 80;
 
+/// The cluster repair reserve: the share of a pool's usable bytes above high-water that only a write class which
+/// [`WriteClass::may_use_repair_reserve`] may fill (§3.20 check 5, §3.28 `cluster.repair_reserve_pct`).
+// SEAM-11 INV-TOP-11 OD-TOP-11: the 20% planning reserve, before the topology capacity model replaces it
+pub const CLUSTER_REPAIR_RESERVE_PCT: u8 = 20;
+
+// The reserve is exactly the room above high-water: on one pool the two lines coincide.
+const _: () = assert!(POOL_HIGH_WATER_PCT as u16 + CLUSTER_REPAIR_RESERVE_PCT as u16 == 100);
+
+/// WP-D3-05 slice 5 (§3.20 check 5, OD-TOP-11): whether `need` more bytes of a new protected write keep the free
+/// capacity of the eligible pools at or above the cluster repair reserve, [`CLUSTER_REPAIR_RESERVE_PCT`] of their
+/// usable bytes, summed over every `Active` pool of known, consistent size: a shared reserve counted once. On one pool
+/// it is that pool's high-water line. `None` when no such pool is given: nothing is known, so the caller's per-pool
+/// verdict stays the authority.
+pub fn cluster_reserve_kept(
+    pools: impl IntoIterator<Item = PoolCapacityView>,
+    need: u64,
+) -> Option<bool> {
+    let (mut usable, mut free, mut known) = (0u128, 0u128, false);
+    for p in pools {
+        // SEAM-11 INV-TOP-11 OD-TOP-11: an inactive pool, or one of unknown or inconsistent size, is never room
+        if p.state != PoolState::Active || p.usable_bytes == 0 || p.free_bytes > p.usable_bytes {
+            continue;
+        }
+        usable += u128::from(p.usable_bytes);
+        free += u128::from(p.free_bytes);
+        known = true;
+    }
+    known.then(|| {
+        free.checked_sub(u128::from(need))
+            .is_some_and(|left| left * 100 >= usable * u128::from(CLUSTER_REPAIR_RESERVE_PCT))
+    })
+}
+
 /// An opaque pool handle (§3.20): the pool's registration ID, never a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OpaquePoolRef([u8; 16]);
@@ -120,6 +153,15 @@ pub enum WriteClass {
     Repair,
     /// Migration or rebalance.
     Migration,
+}
+
+impl WriteClass {
+    /// Whether the class may write into the cluster repair reserve ([`CLUSTER_REPAIR_RESERVE_PCT`]): repair, and
+    /// relocation (compaction, migration), which rebuild protection or net space and reuse the repair machinery
+    /// (§3.20, §3.28). Every other class stops at high-water.
+    pub const fn may_use_repair_reserve(self) -> bool {
+        matches!(self, Self::Repair | Self::Migration)
+    }
 }
 
 /// A pool's SEAM-04 state, as the inventory sees it (§3.4 `PoolRef.state`). Only `Active` takes new allocation.
@@ -327,6 +369,7 @@ pub enum PlacementError {
     /// No active pool on the eligible node is in the namespace's grants.
     NoEligiblePool,
     /// The eligible node's active, granted pools all pass high-water after the request (or their size is unknown).
+    /// For a class that [`WriteClass::may_use_repair_reserve`], the limit is the pools' usable bytes instead.
     OverHighWater,
     /// The planner does not relocate.
     RelocationUnsupported,
@@ -440,6 +483,8 @@ pub enum PlacementReject {
     NotOneNode,
     /// Check 5: a pool would pass high-water.
     OverHighWater,
+    /// Check 5: a pool would pass its usable bytes under a class that may use the repair reserve: the reserve is spent.
+    ReserveExhausted,
     /// Check 6: the request is for another namespace than the placement validated against.
     NamespaceMismatch,
     /// Check 6: a slot's pool is not in the namespace's grants.
@@ -460,7 +505,7 @@ impl PlacementReject {
             | Self::UnknownPool
             | Self::PoolNotActive => 2,
             Self::PolicyMismatch | Self::SlotMismatch | Self::NotOneNode => 3,
-            Self::OverHighWater => 5,
+            Self::OverHighWater | Self::ReserveExhausted => 5,
             Self::NamespaceMismatch | Self::PoolNotGranted => 6,
         }
     }
@@ -481,6 +526,7 @@ impl PlacementReject {
             Self::SlotMismatch => "slot-mismatch",
             Self::NotOneNode => "not-one-node",
             Self::OverHighWater => "over-high-water",
+            Self::ReserveExhausted => "reserve-exhausted",
             Self::NamespaceMismatch => "namespace-mismatch",
             Self::PoolNotGranted => "pool-not-granted",
         }

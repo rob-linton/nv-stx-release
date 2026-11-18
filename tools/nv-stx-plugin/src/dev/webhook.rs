@@ -15,11 +15,10 @@
 //! signs with it (SEAM-16 INV-EXT-31). A destination of another namespace exists to show the refusal: the worker's
 //! binding is in the run's namespace, so it is told such a destination does not exist.
 
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use nv_stx_extension::sandbox::local_dev::webhook_files::{self, MAX_ANCHOR_FILE as MAX_FILE};
 use nv_stx_extension::sandbox::local_dev::{
     ConfigGeneration, DEV_NAMESPACE, EgressNet, NamespaceId, WebhookDestination,
     WebhookDestinations,
@@ -27,11 +26,6 @@ use nv_stx_extension::sandbox::local_dev::{
 use serde::Deserialize;
 
 use crate::failure::Failure;
-
-/// The largest destinations file and trust-anchor file read.
-const MAX_FILE: u64 = 64 * 1024;
-/// The largest key file read: one byte past the signer's 64, so a longer key is refused, never truncated.
-const MAX_KEY_READ: u64 = 65;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,45 +53,18 @@ fn under(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// Reads at most `max` bytes of `path`, refusing a larger file.
+/// Reads at most `max` bytes of the regular file `path` (the broker's shared reader), refusing a larger file.
 fn read_bounded(path: &Path, max: u64, what: &str) -> Result<Vec<u8>, Failure> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(max.saturating_add(1)).read_to_end(&mut bytes))
-        .map_err(|e| Failure::invalid(format!("{what} {}: {e}", path.display())))?;
-    if bytes.len() as u64 > max {
-        return Err(Failure::invalid(format!(
-            "{what} {}: over {max} bytes",
-            path.display()
-        )));
-    }
-    Ok(bytes)
+    webhook_files::read_bounded_file(path, max)
+        .map_err(|e| Failure::invalid(format!("{what} {}: {e}", path.display())))
 }
 
-/// A signing key file: a regular file nobody but its owner may read or write (mode 0600 or 0400), holding the raw key.
-/// The bytes move into the destination, which zeroes them when dropped; nothing about them but the length check is
-/// ever reported.
+/// A signing key file (the broker's shared reader: a regular file of mode 0600 or 0400, never through a symlink). The
+/// bytes move into the destination, which zeroes them when dropped; nothing about them but the length check is ever
+/// reported.
 fn read_key(path: &Path) -> Result<Vec<u8>, Failure> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| Failure::invalid(format!("key_file {}: {e}", path.display())))?;
-    if !meta.file_type().is_file() {
-        return Err(Failure::invalid(format!(
-            "key_file {}: not a regular file",
-            path.display()
-        )));
-    }
-    // the key is a secret: group or other access refuses it, as ssh refuses a readable private key
-    if meta.mode() & 0o077 != 0 {
-        return Err(Failure::invalid(format!(
-            "key_file {}: readable or writable by group or others (mode must be 0600 or 0400)",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::with_capacity(MAX_KEY_READ as usize);
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_KEY_READ).read_to_end(&mut bytes))
-        .map_err(|e| Failure::invalid(format!("key_file {}: {e}", path.display())))?;
-    Ok(bytes)
+    webhook_files::read_key_file(path)
+        .map_err(|e| Failure::invalid(format!("key_file {}: {e}", path.display())))
 }
 
 /// The run's destinations and how the broker reaches them, from the TOML file at `path`.

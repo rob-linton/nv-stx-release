@@ -132,8 +132,8 @@ c2c2c2c2c2
 # name: packet-unknown-tag
 # op: packet
 # expect: reject
-# why: only tag 15, unknown to this version: no body
-7a020801
+# why: only tag 16, unknown to this version: no body
+8201020801
 
 # name: packet-truncated
 # op: packet
@@ -454,3 +454,56 @@ d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a02fffe420c6b6d732d61
 303030303030303030303030303030303030303030303112650a216e767374785f73335f726571756573745f64757261
 74696f6e5f7365636f6e647312400a0f0a026f7012094765744f626a6563740a0d0a076f7574636f6d6512026f6b3a1e
 0a130000000100000000000000000200000000000011000000000000d83f5802
+
+# name: capability-query
+# op: packet
+# expect: ok
+# why: CapabilityQuery (empty, written because it is set)
+7a00
+
+# name: capability-report-absent
+# op: packet
+# expect: ok
+# why: CapabilityReport explicit absent: no report, generation 0 (both omitted), reported_at_ms set
+72071880b0e7b9a533
+
+# name: capability-report-observed
+# op: packet
+# expect: ok
+# why: CapabilityReport with 43 report bytes, generation 1
+72360a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
+011880b0e7b9a533
+
+# name: hello-ack-storage-capability
+# op: packet
+# expect: ok
+# why: HelloAck storage offering mgmt-handler.v1:metadata and capability-report.v1
+128201080118022092212a200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f203220d1d1
+d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a05302e312e3042186d676d742d68616e64
+6c65722e76313a6d6574616461746142146361706162696c6974792d7265706f72742e7631
+
+# name: cap-absent-bare
+# op: capability
+# expect: ok
+# why: explicit absent with every field omitted
+7200
+
+# name: cap-observed-gen-7
+# op: capability
+# expect: ok
+# why: a report at generation 7
+72360a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
+071880b0e7b9a533
+
+# name: cap-report-gen-zero
+# op: capability
+# expect: reject
+# why: a report with provider_generation 0
+72340a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d18
+80b0e7b9a533
+
+# name: cap-gen-without-report
+# op: capability
+# expect: reject
+# why: provider_generation 1 with no report
+720910011880b0e7b9a533

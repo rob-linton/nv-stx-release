@@ -22,6 +22,12 @@
 //! parity member is read only by a rebuild, so a parity loss with every data member readable is not found by a GET
 //! (residual: no scrub reads parity yet).
 //!
+//! R1h (XO MAJOR, 17 November 2026): a sealed (encrypted) stripe's parity is raw and computed over the data members'
+//! stored ciphertext, so a lost parity member is re-encoded with no key and checked against its descriptor CRC32C the
+//! same way. Its record is kind 3, and its header is a verified sibling parity record's (kind, raw representation,
+//! staging lease, PROFILE_CONTEXT and the EC_ESCROW bytes as stored), with only EC_FRAGMENT's index its own; it is
+//! offered by a GET's rebuild and by the scrub, and written by the same repair.
+//!
 //! R1c: a record stored as COPIES on several pools (Rob q125) whose copy a GET found unreadable, and which the GET
 //! then read from another copy, is offered as a [`CopyIntent`]: no bytes, only the lost and the verified locators. The
 //! host reads the verified copy whole and rewrites the lost one from its stored bytes and its own header

@@ -736,10 +736,16 @@ struct Window {
 /// then every member, data and parity, on a pool the kernel's READ `scopes` of the context `ctx` (lent for its
 /// namespace only) reach is read whole and checked against its descriptor, and an unreadable one is rebuilt or
 /// re-encoded from the stripe and offered to `queue`, as a GET's rebuild offers it (R1a, R1b). Returns the member
-/// indexes found unreadable; `None` when the stripe does not check out (warned).
+/// indexes found unreadable; `None` when the stripe does not check out (warned). S4.12b R1i: a stripe with fewer than
+/// `k` usable members returns its unreadable members too (counted; nothing offered), and a sealed stripe that lost all
+/// its parity has it offered from a frame derived from its verified data headers ([`sealed_parity_header_from_data`]).
+///
+/// S4.12b part (b) (XO MAJOR): with `open` (the host's opener, per-stripe scrub-open mint and the namespace's budget
+/// for the pass), an unreadable DATA member of a SEALED stripe is verified by one open under the kernel's scrub-open
+/// context and its ciphertext offered (`scrub_open::ScrubOpen`); one left unverifiable this pass is not returned.
 ///
 /// # Errors
-/// `IO_INTEGRITY_FAILURE` for a stripe of another namespace or with fewer than `k` usable members; metadata failures.
+/// `IO_INTEGRITY_FAILURE` for a stripe of another namespace; metadata failures.
 #[cfg(feature = "ec-provisional")]
 #[allow(clippy::too_many_arguments)]
 pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
@@ -754,6 +760,7 @@ pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
     key: &nv_stx_types::name::ObjectKey,
     stripe: nv_stx_types::id::EcGroupId,
     auth: Option<&dyn super::stripe_auth::DescriptorAuth>,
+    open: Option<&super::scrub_open::ScrubOpen<'_>>,
 ) -> Result<Option<Vec<usize>>, NvStxError> {
     let mut txn = md
         .begin(
@@ -776,10 +783,54 @@ pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
     let Some(s) = read.map_err(GetError::into_error)? else {
         return Ok(None);
     };
-    ec::scrub_read(&s, store, ctx, scopes)
+    // S4.12b part (b): a sealed member's SupersedingEnvelope row is read only for a member the scrub is about to open
+    let rows = ec::ScrubSuperseding { md, scope };
+    let open = open.map(|o| (o, &rows as &dyn ec::SupersedingSource));
+    ec::scrub_read(&s, store, ctx, scopes, open)
         .await
         .map(Some)
         .map_err(GetError::into_error)
+}
+
+/// S4.12b R1i: the non-physical header fields of a sealed stripe's parity record, as derived from its data members'
+/// headers ([`sealed_parity_header_from_data`]).
+#[cfg(feature = "ec-provisional")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct DerivedParityHeader {
+    pub kind: nv_stx_format::record::RecordKind,
+    pub representation: nv_stx_encoded_store::store::Representation,
+    pub staging_lease: nv_stx_types::id::StagingLeaseId,
+    /// PROFILE_CONTEXT, EC_FRAGMENT (this member's index), EC_ESCROW, in that order.
+    pub tlvs: Vec<nv_stx_format::record::Tlv>,
+}
+
+// S4.12b R1i (review LOW-2): EC_ESCROW carries the data members' wrapped DEKs, so Debug names each TLV's type and
+// length only, never a value
+#[cfg(feature = "ec-provisional")]
+impl std::fmt::Debug for DerivedParityHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tlvs: Vec<(u16, usize)> = self.tlvs.iter().map(|t| (t.typ, t.value.len())).collect();
+        f.debug_struct("DerivedParityHeader")
+            .field("kind", &self.kind)
+            .field("representation", &self.representation)
+            .field("staging_lease", &self.staging_lease)
+            .field("tlvs_type_len", &tlvs)
+            .finish()
+    }
+}
+
+/// S4.12b R1i (XO MAJOR, 17 November 2026): the header fields parity member `index` of the sealed stripe the decoded
+/// descriptor `descriptor` describes is framed with when its scrub finds NO parity record verified, derived from the
+/// stripe's `k` data headers `data` (member order, as the store returned them; each must name the descriptor's member
+/// at its position, of its tenant, namespace and security domain): the derivation the scrub itself runs, for an oracle
+/// test against the headers a PUT wrote. `None` when anything does not check out (fail closed).
+#[cfg(feature = "ec-provisional")]
+pub fn sealed_parity_header_from_data(
+    data: &[RecordHeaderV1],
+    descriptor: &nv_stx_format::stripe::StripeDescriptorV1,
+    index: u8,
+) -> Option<DerivedParityHeader> {
+    ec::parity_header_from_data(data, descriptor, index)
 }
 
 /// S4.12b R1c: the host's repair queue and the object a GET's records belong to (shared by the GET's windows).
@@ -959,6 +1010,32 @@ async fn fetch_sealed<S: EncodedStore>(
     out
 }
 
+/// The checks a sealed record passes before any opener sees it (SEAM-05 INV-IO-12): `header` names the directory's
+/// record, security domain, length and representation (`expected`), and `payload` is the whole record with the
+/// directory's `payload_crc32c`. Shared by a GET's [`open_sealed`] and (S4.12b part (b)) the scrub's open of a rebuilt
+/// sealed member, which takes no lease.
+fn sealed_facts(
+    header: &RecordHeaderV1,
+    expected: &ExpectedRecord,
+    payload: &[u8],
+) -> Result<(), Integrity> {
+    // SEAM-05 INV-IO-12: the bytes are the whole record the directory names, before it is opened
+    if header_facts(header) != expected.facts
+        || u64::try_from(payload.len()).ok() != Some(expected.facts.stored_length)
+    {
+        return Err(Integrity::WindowMismatch);
+    }
+    let actual = nv_stx_format::crc32c::crc32c(payload);
+    if actual != expected.payload_crc32c {
+        return Err(Integrity::Record(VerifyError::Crc {
+            block: None,
+            expected: expected.payload_crc32c,
+            actual,
+        }));
+    }
+    Ok(())
+}
+
 /// A sealed record's whole stored bytes and header, read (or, S4.12b C1, rebuilt from its stripe and framed with its
 /// escrowed header), checked and opened in place, then the window's part served: the header must name the directory's
 /// record, security domain, length and representation, and the bytes must have the directory's `payload_crc32c`; then
@@ -979,26 +1056,16 @@ fn open_sealed(
             Some(&win.expected.facts.record_id),
         )
     };
-    let stored = win.expected.facts.stored_length;
-    // SEAM-05 INV-IO-12: the bytes are the whole record the directory names, before it is opened
-    if header_facts(header) != win.expected.facts
-        || u64::try_from(payload.len()).ok() != Some(stored)
-    {
-        return Err(report(Integrity::WindowMismatch));
-    }
-    let actual = nv_stx_format::crc32c::crc32c(payload);
-    if actual != win.expected.payload_crc32c {
-        return Err(report(Integrity::Record(VerifyError::Crc {
-            block: None,
-            expected: win.expected.payload_crc32c,
-            actual,
-        })));
-    }
+    sealed_facts(header, &win.expected, payload).map_err(report)?;
     // SEAM-15 INV-KEY-28: plaintext exists only once the tag verified; a refusal leaves zeros, never bytes
     opener
         .open(&win.ctx, header, win.superseding.as_deref(), payload)
         .map_err(|e| match e {
-            OpenError::Authentication => report(Integrity::Sealed),
+            // (S4.12b part (b), nv-stx7's R3) a KMS refusal that is not the envelope's integrity renders exactly as
+            // before it had its own variant: the record does not open here, IO_INTEGRITY_FAILURE, no byte
+            OpenError::Authentication | OpenError::KeyUnavailable { .. } => {
+                report(Integrity::Sealed)
+            }
             OpenError::Key(e) => GetError::Key(e),
         })?;
     let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;

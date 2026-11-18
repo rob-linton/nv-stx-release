@@ -828,6 +828,12 @@ async fn route<S: AsyncRead + Unpin>(
         "system.plugin_installations.get" => {
             super::installations::get_route(&params, &session, host)
         }
+        // the installations, paged (SEAM-17 §3.14.3 "GET lists/reads"), for node.admin only
+        "system.plugin_installations.list" => super::installations::list_route(
+            rq.target.split_once('?').map(|(_, q)| q),
+            &session,
+            host,
+        ),
         // EX-D0-04: one staged artifact's identity and configuration descriptor, for node.admin only
         "system.plugin_packages.staged.get" => {
             package::staged_get::get_route(&params, &session, host)
@@ -852,6 +858,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.reservations.get" => node_reservations(&params, row.roles, &session, host),
         // G2-R1..R3: the startup inventory report (SEAM-11 §3.5), self only, for node.admin only
         "system.nodes.inventory.get" => node_inventory(&params, row.roles, &session, host),
+        // S4.13 slice 1 (R32/R32a): storage's held accelerator capability facts, self only, for node.admin only
+        "system.nodes.accelerators.get" => {
+            node_accelerators(&params, row.roles, &session, host).await
+        }
         // S1.6 task 5: storage's read-only discovery pass over the SCC, self only, for node.admin only
         "system.nodes.storage_discoveries.get" => {
             node_storage_discoveries(&params, row.roles, &session, host).await
@@ -1186,6 +1196,22 @@ fn node_inventory(
         Some(view) => json_200(&view),
         None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/accelerators` (SEAM-17 §3.12, §3.20; S4.13 slice 1; owner rulings R32 and R32a):
+/// the guards first (this node's own ID, else the concealed 404; node.admin, else 403), then one capability query to
+/// storage (`super::accelerators`). Display only. No entity tag.
+async fn node_accelerators(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    super::accelerators::get(host.accelerators.clone(), own).await
 }
 
 /// `GET /v1/system/nodes/{node_id}/storage-discoveries` (SEAM-17 §3.12 node routes, §3.21.1 `StorageDiscoveryReport`;
@@ -1661,7 +1687,8 @@ fn node_topology(
 }
 
 /// The view v1 of node.toml's label and tags: the tag status and source are the mgmt-api's
-/// (`nv_stx_mgmt_api::topology`), so every wire word lives there.
+/// (`nv_stx_mgmt_api::topology`), so every wire word lives there; the rack pool is
+/// `nv_stx_topology::node_rack_pool` of the same site and rack tags.
 fn topology_view(
     node_id: String,
     source: &super::local::NodeTopologySource,
@@ -1678,7 +1705,25 @@ fn topology_view(
             server: t.server.clone(),
             power_domain: t.power_domain.clone(),
         },
+        rack_pool_view(&nv_stx_topology::node_rack_pool(
+            t.site.as_deref(),
+            t.rack.as_deref(),
+        )),
     )
+}
+
+/// The `rack_pool` member of the topology view: a development-only pool with its key, else excluded. `ha_claim` is
+/// null, which is `HaClaim::None`, the only claim `node_rack_pool` builds.
+fn rack_pool_view(pool: &nv_stx_topology::NodeRackPool) -> nv_stx_mgmt_api::topology::RackPoolView {
+    use nv_stx_mgmt_api::topology::RackPoolView;
+    use nv_stx_topology::RackPoolState;
+    match (pool.state, &pool.key) {
+        (RackPoolState::DevelopmentOnly, Some(k)) => {
+            RackPoolView::development_only(k.site.clone(), k.rack.clone())
+        }
+        // SEAM-11 INV-TOP-04: anything else, including a state this build does not know, is shown as excluded
+        _ => RackPoolView::excluded(),
+    }
 }
 
 /// `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-17 §3.12, §3.20; SEAM-26 §3.26 view v1): the node's

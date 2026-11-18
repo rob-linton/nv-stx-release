@@ -1658,6 +1658,71 @@ fn d503_a_suspect_place_is_passed_over_but_preferred_to_an_ended_one() {
     assert!((0..4).all(|_| m.session().same(&b)));
 }
 
+/// S6.23 M5a (lb owner MED-1): META calls (ListObjects, ResolveRead, the membership read) go only to the places whose
+/// node the membership routes, Joining included (C1: an absent record routes all); a re-established place takes its new
+/// node's route; when the record routes no place, every place serves (the membership read is never starved).
+#[test]
+#[cfg(feature = "provider-cp-021")]
+fn s623_m5a_meta_calls_follow_the_membership_and_fall_back_to_all_when_none_is_routed() {
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    let features = nv_stx_rpc::features::FeatureSet::EMPTY.with(Feature::CORE_V1);
+    let (a, _ga) = Client::stalled(features);
+    let (b, _gb) = Client::stalled(features);
+    let view = Arc::new(crate::membership::MembershipView::default());
+    let m = MetaClient::over_targets(vec![(0, a.clone()), (1, b.clone())])
+        .expect("two")
+        .with_membership(Some(Arc::clone(&view)), vec![[1; 16], [2; 16]]);
+    let apply = |members: &[(u8, MemberState)]| {
+        let members = members
+            .iter()
+            .map(|(n, state)| Member {
+                node: vec![*n; 16],
+                state: *state as i32,
+                instance_generation: 1,
+                protocol: 1,
+                fenced_at_generation: u64::from(*state == MemberState::Fenced),
+            })
+            .collect();
+        view.apply(
+            Ok(Some(ClusterMembership {
+                cluster_epoch: 1,
+                protocol_floor: 1,
+                created_on_empty: false,
+                members,
+            })),
+            std::time::Instant::now(),
+        );
+    };
+    let reached = |m: &MetaClient| {
+        let got: Vec<Client> = (0..4).map(|_| m.session()).collect();
+        (
+            got.iter().any(|s| s.same(&a)),
+            got.iter().any(|s| s.same(&b)),
+        )
+    };
+    view.apply(Ok(None), std::time::Instant::now());
+    assert_eq!(reached(&m), (true, true), "C1: an absent record routes all");
+    // DENY: node 2 Fenced, its place takes no META call; Joining node 1 is routed
+    apply(&[(1, MemberState::Joining), (2, MemberState::Fenced)]);
+    assert_eq!(reached(&m), (true, false), "never the fenced node");
+    // place 1 re-established on node 3, which the record names Active: routed again
+    apply(&[
+        (1, MemberState::Joining),
+        (2, MemberState::Fenced),
+        (3, MemberState::Active),
+    ]);
+    assert!(m.set_node(1, [3; 16]));
+    assert!(!m.set_node(2, [3; 16]), "no place 2");
+    assert_eq!(reached(&m), (true, true), "the new node's route");
+    // ALLOW: the record routes no place: every place serves, never a starved membership read
+    apply(&[(9, MemberState::Active)]);
+    assert_eq!(reached(&m), (true, true), "none routed: all");
+    // no membership (every product start): no filter
+    let plain = MetaClient::over_targets(vec![(0, a.clone()), (1, b.clone())]).expect("two");
+    assert!(!plain.set_node(0, [1; 16]));
+    assert_eq!(reached(&plain), (true, true));
+}
+
 /// D503 ALLOW (S5.6 3a: `LookupCredential` and `ReadPolicyState` landing on the down node's session were refused 503
 /// `AUZ_DEPENDENCY_UNAVAILABLE`). The first place in turn is node B's session, whose node is down (every open lost
 /// before any answer, nothing marked); the call is sent once more on node A's live session, at `route_attempt` 2, and
