@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -747,6 +747,9 @@ pub mod audit_details {
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
+        /// 0x00040002 `kms.unseal.share_submitted` (SEAM-22; WP-D3-14 task 5).
+        #[prost(message, tag = "262146")]
+        KmsUnsealShareSubmitted(super::KmsUnsealShareSubmitted),
     }
 }
 
@@ -1040,6 +1043,29 @@ pub struct MgtNamespaceLimitsUpdated {
     pub key_fingerprint: Vec<u8>,
 }
 
+/// `KmsUnsealShareSubmitted` (WP-D3-14 task 5): an officer unseal share submitted at node authority; never a share
+/// byte, its length or anything derived from it (SEAM-22 §3.14).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KmsUnsealShareSubmitted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1 accepted, 2 malformed_share, 3 not_an_officer, 4 already_submitted, 5 commitment_mismatch,
+    /// 6 already_unsealed, 7 unseal_failed (the KMS answered); 8 dependency_unavailable, 9 answer_invalid.
+    #[prost(uint32, tag = "2")]
+    pub outcome: u32,
+    /// Outcome 1-7: the distinct shares the KMS holds (0..=threshold, 0 when unsealed); else 0.
+    #[prost(uint32, tag = "3")]
+    pub held: u32,
+    /// Outcome 1-7: the manifest's threshold k (1-16); else 0.
+    #[prost(uint32, tag = "4")]
+    pub threshold: u32,
+    /// Outcome 1-7: 1 sealed, 2 unsealed; else 0.
+    #[prost(uint32, tag = "5")]
+    pub seal_state: u32,
+    /// The KMS member (16 bytes) when known; else empty.
+    #[prost(bytes = "vec", tag = "6")]
+    pub member_id: Vec<u8>,
 /// `MgtSystemRoleBindingCreated` (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope
 /// RoleBinding `0x06` created for a system-home principal, committed by CP-019 in the binding's own transaction (T2).
 /// The binding is the envelope's target; the actor is the granter.

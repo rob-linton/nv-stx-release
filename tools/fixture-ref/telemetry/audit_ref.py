@@ -668,6 +668,23 @@ def validate_member(name, m):
             need(m.get("removed", 0) >= 1, "details.removed")
         else:
             need(False, "details.action")
+    elif name == "kms_unseal_share_submitted":
+        # WP-D3-14 task 5, from the proto's field comments: a KMS answer (outcome 1-7) carries its counts and seal state
+        # as UnsealProgress bounds them (an unsealed KMS holds no share); no answer (8, 9) carries none
+        common_ok(m.get("common"))
+        o, h, k, st = m.get("outcome", 0), m.get("held", 0), m.get("threshold", 0), m.get("seal_state", 0)
+        if 1 <= o <= 7:
+            need(1 <= k <= 16, "details.threshold")
+            need(h <= k, "details.held")
+            need(st in (1, 2), "details.seal_state")
+            need(st == 1 or h == 0, "details.held")
+        elif o in (8, 9):
+            need(h == 0, "details.held")
+            need(k == 0, "details.threshold")
+            need(st == 0, "details.seal_state")
+        else:
+            need(False, "details.outcome")
+        need(len(m.get("member_id", b"")) in (0, 16), "details.member_id")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -1034,6 +1051,8 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
+# WP-D3-14 task 5: POST /v1/system/kms/unseal-shares's J1 record, action 116 (SEAM-17 MGT audit_code)
+K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 # S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
@@ -1852,6 +1871,23 @@ def goldens():
     ev["details"] = {"mgt_dev_fault": {"common": common("dev.faults.disarm_all.disable", origin=3), "action": 3,
                                        "removed": 2}}
     g["kind-mgt-dev-fault-disarm-all"] = ev
+    # WP-D3-14 task 5: an officer's unseal share at node authority, by the session's principal (with the session), the
+    # node's KMS member as the target (no member ID known): accepted (1 of 2 held), a resubmission the KMS refused
+    # (already_submitted; the KMS answered, so the envelope outcome is succeeded and the verdict is the details'), and
+    # an unreachable KMS (failed ERR_DEPENDENCY_UNAVAILABLE, no counts). Never a share byte or its length
+    for n, name, outcome, held, k, st, oc in (
+            (87, "kind-kms-unseal-share-submitted-accepted", 1, 1, 2, 1, {"succeeded": {}}),
+            (88, "kind-kms-unseal-share-submitted-already-submitted", 4, 1, 2, 1, {"succeeded": {}}),
+            (89, "kind-kms-unseal-share-submitted-unavailable", 8, 0, 0, 0,
+             {"failed": {"error_code": "ERR_DEPENDENCY_UNAVAILABLE"}})):
+        ev = base(n, K_KMS_UNSEAL_SHARE_SUBMITTED)
+        ev.update(source=agent, action=SYSTEM_KMS_UNSEAL_SHARES_CREATE, claim_class=3, outcome=oc,
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "kms_member"})
+        ev["details"] = {"kms_unseal_share_submitted": {
+            "common": common("system.kms.unseal_shares.create", origin=1), "outcome": outcome, "held": held,
+            "threshold": k, "seal_state": st}}
+        g[name] = ev
     # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
     # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
     # details, never its login, password or verifier
@@ -2297,6 +2333,21 @@ def refusals(g):
             ("disarm-all-removed-zero", "kind-mgt-dev-fault-disarm-all", "removed", 0)):
         mutate(f"refuse-mgt-dev-fault-{n}", pair, f"Invalid(details.{field})",
                lambda e, field=field, value=value: e["details"]["mgt_dev_fault"].update({field: value}))
+    # WP-D3-14 task 5: an unseal-share record outside its form (an unknown outcome, more held than the threshold, a
+    # threshold over 16, an unsealed KMS still holding shares, counts without an answer, a short member ID)
+    for n, pair, field, value in (
+            ("outcome-zero", "kind-kms-unseal-share-submitted-accepted", "outcome", 0),
+            ("outcome-ten", "kind-kms-unseal-share-submitted-accepted", "outcome", 10),
+            ("held-over-threshold", "kind-kms-unseal-share-submitted-accepted", "held", 3),
+            ("threshold-over", "kind-kms-unseal-share-submitted-accepted", "threshold", 17),
+            ("seal-state-three", "kind-kms-unseal-share-submitted-accepted", "seal_state", 3),
+            ("unavailable-threshold", "kind-kms-unseal-share-submitted-unavailable", "threshold", 2),
+            ("member-short", "kind-kms-unseal-share-submitted-accepted", "member_id", b"\x01" * 15)):
+        mutate(f"refuse-kms-unseal-share-{n}", pair, f"Invalid(details.{field})",
+               lambda e, field=field, value=value: e["details"]["kms_unseal_share_submitted"].update({field: value}))
+    mutate("refuse-kms-unseal-share-unsealed-holding", "kind-kms-unseal-share-submitted-accepted",
+           "Invalid(details.held)",
+           lambda e: e["details"]["kms_unseal_share_submitted"].update(seal_state=2))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))
