@@ -1029,7 +1029,7 @@ fn s623_m6a_release_after_floor_and_self_fence_bound() {
 #[derive(Default)]
 struct FencedRow {
     no_final: bool,
-    finals: Mutex<Vec<u64>>,
+    finals: Mutex<Vec<crate::exec::bench_replay::FinalCounts>>,
 }
 
 impl LeasePort for FencedRow {
@@ -1055,12 +1055,12 @@ impl LeasePort for FencedRow {
         _: [u8; 16],
         _: u32,
         _: u32,
-        dropped: u64,
+        counts: crate::exec::bench_replay::FinalCounts,
     ) -> Result<LeaseCas, NvStxError> {
         if self.no_final {
             return Err(NvStxError::builder(nv_stx_errors::err::ERR_FAILED_PREREQUISITE).build());
         }
-        self.finals.lock().unwrap().push(dropped);
+        self.finals.lock().unwrap().push(counts);
         Ok(LeaseCas::Written {
             generation: 6,
             revision: 8,
@@ -1071,8 +1071,9 @@ impl LeasePort for FencedRow {
 
 /// S6.23 M6a/M6b-2, the return of a released node (step 5): a start that left a record fenced (a failed withdrawal, no
 /// `allow_rejoin`) stops for good as C1 (DENY: never joined, never acks, its entry stays Fenced, no FINAL asked). With
-/// its pending acks withdrawn (`allow_rejoin(3)`), it re-acquires at a new generation with exactly one FINAL carrying
-/// `dropped` 3 and CASes its own entry Fenced -> Joining at it (M4 then runs as for any joiner). DENY (nv-stx3's
+/// its replay's counts (S6.23 XO design B: `allow_rejoin` of 4 held, 2 superseded, 3 dropped, 1 unresolved), it
+/// re-acquires at a new generation with exactly one FINAL carrying exactly those four counts and CASes its own entry
+/// Fenced -> Joining at it (M4 then runs as for any joiner). DENY (nv-stx3's
 /// ruling): when CP-019 has no PROVISIONAL to finish (`ERR_FAILED_PREREQUISITE`), nothing is written and the process
 /// stops for good, its entry still Fenced.
 #[test]
@@ -1104,8 +1105,14 @@ fn s623_m6b2_a_released_node_rejoins_with_one_final_or_stops() {
         )
     };
     // DENY: no PROVISIONAL to finish: stops for good
+    let counts = crate::exec::bench_replay::FinalCounts {
+        late_published: 4,
+        superseded: 2,
+        dropped: 3,
+        held_unresolved: 1,
+    };
     let lost = lease();
-    lost.allow_rejoin(3);
+    lost.allow_rejoin(counts);
     let refusing = FencedRow {
         no_final: true,
         ..FencedRow::default()
@@ -1113,12 +1120,23 @@ fn s623_m6b2_a_released_node_rejoins_with_one_final_or_stops() {
     assert_eq!(renew_and_join(&lost, &refusing, Some(&j)), Renewal::Fenced);
     assert_eq!(renew_and_join(&lost, &refusing, Some(&j)), Renewal::Lost);
     assert!(!lost.joined() && !lost.held_for_ack());
+    assert_eq!(
+        lost.acquired(),
+        Some(false),
+        "no second pass: kept for the next start"
+    );
     assert_eq!(state_of(&store, X), MemberState::Fenced);
     // ALLOW: one FINAL with the replay's count, then the join
     let lease = lease();
-    lease.allow_rejoin(3);
+    lease.allow_rejoin(counts);
+    assert_eq!(lease.acquired(), None, "not acquired before its rejoin");
     assert_eq!(renew_and_join(&lease, &fenced, Some(&j)), Renewal::Renewed);
-    assert_eq!(*fenced.finals.lock().unwrap(), vec![3], "exactly one FINAL");
+    assert_eq!(
+        *fenced.finals.lock().unwrap(),
+        vec![counts],
+        "exactly one FINAL"
+    );
+    assert_eq!(lease.acquired(), Some(true), "the second pass may run");
     assert!(lease.joined());
     let x = store.get().0.member(&X).unwrap().clone();
     assert_eq!(

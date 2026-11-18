@@ -6,7 +6,8 @@
 //!   `[the principal's home tenant, the path's namespace]`, built from the verified session and the matched path only:
 //!   no query or body byte reaches it. A system principal has no tenant to act in and is refused `AUZ_DENIED` before
 //!   anything is asked (as [`super::cluster_dispatch`] does). `CONCEALED` is the concealed not-found, byte for byte
-//!   the answer of an unknown namespace; `STALE` re-resolves the session once and asks once more.
+//!   the answer of an unknown namespace; `STALE` re-resolves the session once and asks once more. This check is
+//!   [`authorize_namespace`], which the namespace metrics route ([`super::ns_metrics_route`], S4.22) takes as well.
 //! - **Dispatch only on an explicit ALLOW.** Then, and only then, one `DISPATCH` goes to CP-020's management session
 //!   (`provider-mgmt/cp-020/mgmt.sock`, `nv-stx.mgmt-handler.v1`): field 3 the cluster authority, field 4 the
 //!   principal, field 14 the state generation storage's ALLOW answered for, the same target chain, no body, no
@@ -25,7 +26,7 @@ use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
 use nv_stx_mgmt_api::dispatch::{
     self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, ScopeKind, ScopeRef,
 };
-use nv_stx_mgmt_api::route::ActionSelector;
+use nv_stx_mgmt_api::route::{ActionSelector, RouteSpec};
 use nv_stx_types::action::ActionId;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{NamespaceId, RequestId};
@@ -161,86 +162,28 @@ impl RacksDispatch {
         request: &RequestId,
     ) -> Result<(DispatchRequest, nv_stx_types::id::TenantId, NamespaceId), Refused> {
         let row = input.row;
-        // S1.18 rerun 7 triage: every refusal before the evaluate is named (the agent's sink is fixed at INFO, so a
-        // debug line never shows); no token, principal ID or object key, only the reason and the route template
-        let early = |reason: &'static str, code: ErrorCode| {
-            tracing::warn!(
-                f.route = row.path_template,
-                f.reason = reason,
-                f.code = code.name().unwrap_or("unregistered"),
-                "racks route: refused before the evaluate"
-            );
-            Refused::Code(code)
-        };
         // SEAM-17 INV-MGT-34: the snapshot, the stream and the fast-session ticket are the racks rows served; another
         // is planned (501), never a no-op
         if row.operation.0 != OPERATION
             && row.operation.0 != STREAM_OPERATION
             && row.operation.0 != SESSIONS_OPERATION
         {
-            return Err(early("operation_not_served", err::ERR_FEATURE_PLANNED));
+            return Err(refused_early(
+                row,
+                "operation_not_served",
+                err::ERR_FEATURE_PLANNED,
+            ));
         }
-        let Audience::ClusterMgmt(cluster) = session.audience else {
-            return Err(early("audience_not_cluster", auz::AUZ_DENIED));
-        };
-        // the target chain: a system principal has no tenant to act in (never inferred from the target)
-        let PrincipalHome::Tenant(tenant) = session.principal_home else {
-            tracing::info!("racks route: a system principal on a namespace route; refused");
-            return Err(early("system_principal", auz::AUZ_DENIED));
-        };
-        // SEAM-14 INV-AUZ-15: the namespace is the matched path's; nothing of the query or body is read
-        let namespace = match input.params {
-            [("namespace_id", ns)] => NamespaceId::parse_text(ns).map_err(|_| {
-                early(
-                    "namespace_id_unparsable (concealed 404)",
-                    err::ERR_CONCEALED_NOT_FOUND,
-                )
-            })?,
-            _ => return Err(early("path_params_unexpected", err::ERR_FEATURE_PLANNED)),
-        };
+        let NamespaceGrant {
+            cluster,
+            tenant,
+            namespace,
+            permit,
+        } = authorize_namespace(&*self.storage, session, reresolve, input, request)?;
         let ActionSelector::Fixed(action) = row.action;
-        let action: ActionId = action
-            .0
-            .parse()
-            .map_err(|_| early("action_unparsable", err::ERR_INTERNAL))?;
-        let target = PathTarget { tenant, namespace };
-        // S1.18 rerun 7 triage: the evaluate's decision, its inputs (the principal's kind, never its ID) and the answer
-        // it leads to; a concealed 404 here is a deny (or an unknown namespace) concealed, never a missing route
-        let decided = |decision: &'static str, code: Option<ErrorCode>, status: u16| {
-            tracing::warn!(
-                f.route = row.path_template,
-                f.action = action.as_str(),
-                f.decision = decision,
-                f.code = code.and_then(ErrorCode::name).unwrap_or(""),
-                f.status = status,
-                f.caller_kind = ?session.principal_kind,
-                f.home_tenant = %tenant.to_text(),
-                f.namespace_id = %namespace.to_text(),
-                "racks route: evaluate decided"
-            );
-        };
-        // SEAM-14 INV-AUZ-22: only storage's explicit ALLOW, its echo checked, is permission (nv-stx's SEAM-17 ruling,
-        // item 3); every other answer is refused here, before CP-020 is asked anything
-        let permit =
-            match evaluate::authorize(&*self.storage, request, session, reresolve, &action, target)
-            {
-                Ok(p) => p,
-                Err(evaluate::Refused::Concealed) => {
-                    decided(
-                        "concealed (deny or unknown namespace; rendered as the concealed 404)",
-                        Some(err::ERR_CONCEALED_NOT_FOUND),
-                        404,
-                    );
-                    return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
-                }
-                Err(evaluate::Refused::Code(code)) => {
-                    decided("refused", Some(code), 0);
-                    return Err(Refused::Code(code));
-                }
-            };
         tracing::info!(
             f.route = row.path_template,
-            f.action = action.as_str(),
+            f.action = action.0,
             f.decision = "allow",
             f.policy_generation = permit.policy_generation(),
             f.caller_kind = ?session.principal_kind,
@@ -350,6 +293,110 @@ impl RacksDispatch {
                 tracing::warn!(code = ?code.name(), "racks route: CP-020 refused the routed dispatch");
                 Err(Refused::Code(code))
             }
+        }
+    }
+}
+
+/// What [`authorize_namespace`] allowed: the session's cluster, the target chain [home tenant, path namespace] and
+/// storage's permit for it.
+pub(crate) struct NamespaceGrant {
+    pub(crate) cluster: nv_stx_types::id::ClusterId,
+    pub(crate) tenant: nv_stx_types::id::TenantId,
+    pub(crate) namespace: NamespaceId,
+    pub(crate) permit: evaluate::Permit,
+}
+
+/// One named refusal before the evaluate (S1.18 rerun 7 triage: the agent's sink is fixed at INFO, so a debug line
+/// never shows); no token, principal ID or object key, only the reason and the route template.
+fn refused_early(row: &RouteSpec, reason: &'static str, code: ErrorCode) -> Refused {
+    tracing::warn!(
+        f.route = row.path_template,
+        f.reason = reason,
+        f.code = code.name().unwrap_or("unregistered"),
+        "namespace route: refused before the evaluate"
+    );
+    Refused::Code(code)
+}
+
+/// The namespace membership check of every cluster-authority row on `/v1/namespaces/{namespace_id}/observability/…`
+/// (module docs "Authorization first"): the racks rows ([`RacksDispatch::authorize`]) and the namespace metrics row
+/// ([`super::ns_metrics_route`]) take this one function, so a caller is refused by each exactly alike. Storage's
+/// `internal.auz.evaluate` (over `storage`) is asked for the row's fixed action on [the principal's home tenant, the
+/// matched path's namespace], from the verified session and the path only; only its explicit ALLOW is a grant.
+/// Blocking.
+///
+/// # Errors
+/// [`Refused::Code`]: `AUZ_DENIED` (not a cluster session; a system principal), `ERR_CONCEALED_NOT_FOUND` (a path
+/// namespace that does not parse; storage's `CONCEALED`, byte for byte an unknown namespace), `ERR_FEATURE_PLANNED`
+/// (unexpected path parameters), `ERR_INTERNAL` (an action that does not parse), the evaluate's own codes.
+pub(crate) fn authorize_namespace(
+    storage: &dyn StorageScc,
+    session: &VerifiedClusterSession,
+    reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+    input: &RouteInput<'_>,
+    request: &RequestId,
+) -> Result<NamespaceGrant, Refused> {
+    let row = input.row;
+    let early = |reason: &'static str, code: ErrorCode| refused_early(row, reason, code);
+    let Audience::ClusterMgmt(cluster) = session.audience else {
+        return Err(early("audience_not_cluster", auz::AUZ_DENIED));
+    };
+    // the target chain: a system principal has no tenant to act in (never inferred from the target)
+    let PrincipalHome::Tenant(tenant) = session.principal_home else {
+        tracing::info!("namespace route: a system principal on a namespace route; refused");
+        return Err(early("system_principal", auz::AUZ_DENIED));
+    };
+    // SEAM-14 INV-AUZ-15: the namespace is the matched path's; nothing of the query or body is read
+    let namespace = match input.params {
+        [("namespace_id", ns)] => NamespaceId::parse_text(ns).map_err(|_| {
+            early(
+                "namespace_id_unparsable (concealed 404)",
+                err::ERR_CONCEALED_NOT_FOUND,
+            )
+        })?,
+        _ => return Err(early("path_params_unexpected", err::ERR_FEATURE_PLANNED)),
+    };
+    let ActionSelector::Fixed(action) = row.action;
+    let action: ActionId = action
+        .0
+        .parse()
+        .map_err(|_| early("action_unparsable", err::ERR_INTERNAL))?;
+    let target = PathTarget { tenant, namespace };
+    // S1.18 rerun 7 triage: the evaluate's decision, its inputs (the principal's kind, never its ID) and the answer it
+    // leads to; a concealed 404 here is a deny (or an unknown namespace) concealed, never a missing route
+    let decided = |decision: &'static str, code: Option<ErrorCode>, status: u16| {
+        tracing::warn!(
+            f.route = row.path_template,
+            f.action = action.as_str(),
+            f.decision = decision,
+            f.code = code.and_then(ErrorCode::name).unwrap_or(""),
+            f.status = status,
+            f.caller_kind = ?session.principal_kind,
+            f.home_tenant = %tenant.to_text(),
+            f.namespace_id = %namespace.to_text(),
+            "namespace route: evaluate decided"
+        );
+    };
+    // SEAM-14 INV-AUZ-22: only storage's explicit ALLOW, its echo checked, is permission (nv-stx's SEAM-17 ruling, item
+    // 3); every other answer is refused here, before anything of the namespace is read or asked
+    match evaluate::authorize(storage, request, session, reresolve, &action, target) {
+        Ok(permit) => Ok(NamespaceGrant {
+            cluster,
+            tenant,
+            namespace,
+            permit,
+        }),
+        Err(evaluate::Refused::Concealed) => {
+            decided(
+                "concealed (deny or unknown namespace; rendered as the concealed 404)",
+                Some(err::ERR_CONCEALED_NOT_FOUND),
+                404,
+            );
+            Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))
+        }
+        Err(evaluate::Refused::Code(code)) => {
+            decided("refused", Some(code), 0);
+            Err(Refused::Code(code))
         }
     }
 }

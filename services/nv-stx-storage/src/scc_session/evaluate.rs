@@ -26,8 +26,8 @@
 //!   generation; anything else is `CONCEALED`, its reason in the trace only.
 //! - **Logs.** One line per decision naming its outcome, reason code and the asked `[tenant, namespace]` IDs: `warn`
 //!   for every refusal (S1.18 rerun 7 triage: a bed unit takes no `RUST_LOG`, so a debug line never showed), `info`
-//!   for an allow (one per served racks snapshot); never a key, a principal ID or a row. Only the agent's racks route
-//!   asks an evaluate, so the line is off the S3 data path.
+//!   for an allow (one per served racks snapshot or namespace metrics read); never a key, a principal ID or a row.
+//!   Only the agent's racks, namespace metrics and key routes ask an evaluate, so the line is off the S3 data path.
 //! - **KMS assertion** (S4.14 keys-list e2e). A request carrying `kms_op` (field 5, the cluster key routes only) gets,
 //!   after an `ALLOW` and only then, the SEAM-14 `KmsAdminAssertion` storage mints for it ([`kms_assertion`]) in result
 //!   field 4. A mint that fails (no qualified time outside development mode, no KMS authority learned, no signing leaf,

@@ -63,7 +63,11 @@ struct Store {
     rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     begins: AtomicUsize,
     gets: AtomicUsize,
+    /// Every read answers CP-019's metadata quorum loss, `MD_QUORUM_UNAVAILABLE`.
     unreachable: AtomicBool,
+    /// (B5-09) Every read answers CP-019's other unavailable class, `MD_AUTHORITY_UNAVAILABLE` (a failure that is not
+    /// quorum loss).
+    authority_down: AtomicBool,
     /// (S5.8 part J) Serve the session issue's locking reads and its insert-if-absent commit (off: every write refused,
     /// as before).
     writable: AtomicBool,
@@ -92,6 +96,9 @@ impl GuardedTxn for StoreTxn<'_> {
         self.gate.get::<R>(&key)?;
         if self.store.unreachable.load(Ordering::SeqCst) {
             return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
+        }
+        if self.store.authority_down.load(Ordering::SeqCst) {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
         }
         let body = self.store.rows.lock().unwrap().get(&key).cloned();
         body.map(|b| {
@@ -780,14 +787,15 @@ fn tt_a1_a_far_future_deadline_is_clamped_to_five_seconds() {
     assert_eq!(d.counts(), (1, 2, 3), "only the far-deadline lookup read");
 }
 
-/// DENY (fail closed): a store that cannot answer, and a storage instance with no verified cluster, both answer 503
-/// `AUZ_DEPENDENCY_UNAVAILABLE`, never `NOT_FOUND`; no cluster reads nothing. A reading of no qualified time is
-/// `AUZ_TIME_UNTRUSTED`, before the grant.
+/// DENY (fail closed): a store that cannot answer (for a cause other than quorum loss, which is
+/// `b509_quorum_loss_is_md_quorum_unavailable_and_any_other_store_failure_stays_dependency_unavailable`'s), and a
+/// storage instance with no verified cluster, both answer 503 `AUZ_DEPENDENCY_UNAVAILABLE`, never `NOT_FOUND`; no
+/// cluster reads nothing. A reading of no qualified time is `AUZ_TIME_UNTRUSTED`, before the grant.
 #[test]
 fn s118_step4_a_store_failure_or_no_cluster_is_503() {
     let (l, d) = (launch(), Deps::new());
     d.seed(&session(), &index(), &principal(PRINCIPAL_ACTIVE, 3));
-    d.store.unreachable.store(true, Ordering::SeqCst);
+    d.store.authority_down.store(true, Ordering::SeqCst);
     let mut s = opened(&l, &d);
     let r = resolve_as(&mut s, &host(), hash().to_vec());
     assert_eq!(
@@ -811,6 +819,93 @@ fn s118_step4_a_store_failure_or_no_cluster_is_503() {
     let r = resolve_as(&mut s, &host(), hash().to_vec());
     assert_eq!(detail_code(&r), "AUZ_TIME_UNTRUSTED");
     assert_eq!(d.counts(), (0, 0, 0));
+}
+
+/// B5-09 (SEAM-14 §6 "Metadata quorum loss"; SEAM-20 OD-ERR-18, CT-ERR-09). DENY: a store read CP-019 answered with
+/// metadata quorum loss is 503 with `detail_code = MD_QUORUM_UNAVAILABLE` (never an AUZ code), kind
+/// `quorum_unavailable` on this internal wire, retryable, with no session in the answer; a store failure of any other
+/// cause (`MD_AUTHORITY_UNAVAILABLE`) stays 503 `AUZ_DEPENDENCY_UNAVAILABLE`, kind `dependency_unavailable`, also
+/// retryable. The classifier passes only the typed quorum code: every other registered MD code is the dependency
+/// answer. ALLOW: the same seeded chain on a healthy store answers 200 `FOUND`.
+#[test]
+fn b509_quorum_loss_is_md_quorum_unavailable_and_any_other_store_failure_stays_dependency_unavailable()
+ {
+    let problem =
+        |r: &DispatchResponse| -> serde_json::Value { serde_json::from_slice(&r.body).unwrap() };
+    for (flag, code, kind) in [
+        ("quorum", "MD_QUORUM_UNAVAILABLE", "quorum_unavailable"),
+        (
+            "authority",
+            "AUZ_DEPENDENCY_UNAVAILABLE",
+            "dependency_unavailable",
+        ),
+    ] {
+        let (l, d) = (launch(), Deps::new());
+        d.seed(&session(), &index(), &principal(PRINCIPAL_ACTIVE, 3));
+        match flag {
+            "quorum" => d.store.unreachable.store(true, Ordering::SeqCst),
+            _ => d.store.authority_down.store(true, Ordering::SeqCst),
+        }
+        let mut s = opened(&l, &d);
+        let r = resolve_as(&mut s, &host(), hash().to_vec());
+        let p = problem(&r);
+        assert_eq!((r.status, detail_code(&r).as_str()), (503, code), "{flag}");
+        assert_eq!(p["code"], kind, "{flag}: {p}");
+        assert_eq!(p["retry"]["class"], "backoff", "{flag}: {p}");
+        // fail closed: a problem document, never a session resolve answer
+        assert!(wire::decode(&r.body).is_err(), "{flag}");
+    }
+    // the classifier: only the typed quorum code passes; every other MD code (and a non-MD one) is the dependency answer
+    let mut quorum = 0;
+    for e in nv_stx_errors::registry::entries() {
+        let want = if e.name() == "MD_QUORUM_UNAVAILABLE" {
+            quorum += 1;
+            md::MD_QUORUM_UNAVAILABLE
+        } else {
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        };
+        assert_eq!(store_refusal(e.code()), want, "{}", e.name());
+    }
+    assert_eq!(
+        quorum, 1,
+        "harness: the registry holds the quorum code once"
+    );
+    let (l, d) = (launch(), Deps::new());
+    d.seed(&session(), &index(), &principal(PRINCIPAL_ACTIVE, 3));
+    let mut s = opened(&l, &d);
+    let r = resolve_as(&mut s, &host(), hash().to_vec());
+    assert_eq!(r.status, 200);
+    assert!(wire::decode(&r.body).unwrap().found.is_some());
+}
+
+/// B5-09, no oracle (the SEAM-14 owner's requirement 3): under quorum loss, a valid session's hash, a suspended
+/// principal's, an unknown one and a random one, each under the same request ID, answer the same `DispatchResponse`
+/// bytes in full: the answer is decided by the store's failure, before anything token-specific.
+#[test]
+fn b509_quorum_loss_answers_every_token_byte_identically() {
+    let rid = [0x77; 16];
+    let answer_for = |seed: Option<u32>, body: [u8; 32]| {
+        let (l, d) = (launch(), Deps::new());
+        if let Some(state) = seed {
+            d.seed(&session(), &index(), &principal(state, 3));
+        }
+        d.store.unreachable.store(true, Ordering::SeqCst);
+        let mut s = opened(&l, &d);
+        send_request(&mut s, &request(OP_SESSION_RESOLVE, rid, body.to_vec())).encode_to_vec()
+    };
+    let valid = answer_for(Some(PRINCIPAL_ACTIVE), hash());
+    let r = decode_response(&valid).unwrap();
+    assert_eq!(
+        (r.status, detail_code(&r).as_str()),
+        (503, "MD_QUORUM_UNAVAILABLE")
+    );
+    for (what, seed, body) in [
+        ("suspended", Some(PRINCIPAL_SUSPENDED), hash()),
+        ("unknown", None, [0x11; 32]),
+        ("random", Some(PRINCIPAL_ACTIVE), [0xA5; 32]),
+    ] {
+        assert_eq!(answer_for(seed, body), valid, "{what}");
+    }
 }
 
 /// No tracing output, on any path, carries the hash: allow, a miss, a row that fails its checks (CP-019's error

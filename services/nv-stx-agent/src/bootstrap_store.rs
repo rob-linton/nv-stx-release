@@ -606,6 +606,22 @@ impl JournalBootstrapStore {
         Ok(())
     }
 
+    /// Whether the audit share still admits a mutation's record: below `mutation-floor` (SEAM-18 §3.9). A route whose
+    /// side effect lands outside the journal (the KMS's unseal share) asks first, so it is refused rather than performed
+    /// unaudited; a journal that cannot say (a test double) admits.
+    ///
+    /// # Errors
+    /// `Unavailable` for a damaged or read-only handle.
+    pub(crate) fn audit_admits_mutation(&self) -> Result<bool, StoreError> {
+        use nv_stx_telemetry::audit::proto::ReserveTier;
+        self.with(|_, j| {
+            Ok(!matches!(
+                j.audit_tier(),
+                Some(ReserveTier::MutationFloor | ReserveTier::RecoveryFloor)
+            ))
+        })
+    }
+
     /// Appends one audit-only J1 event, its exact SEAM-18 bytes, through [`Journal::append_audit_event`].
     ///
     /// # Errors
