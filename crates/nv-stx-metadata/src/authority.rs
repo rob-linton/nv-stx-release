@@ -572,8 +572,9 @@ pub struct MetadataScope {
     /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
-    /// (S3.9 slice 5b B2) A `JobRequestedMint` scope's pinned keys; `None` for every other scope.
-    job_mint: Option<JobMintPins>,
+    /// (S3.9 slice 5b B2) A `JobRequestedMint` scope's pinned keys; `None` for every other scope. Boxed, so every other
+    /// scope (and every future holding one) stays its size.
+    job_mint: Option<Box<JobMintPins>>,
 }
 
 /// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling, purpose 45) What one `job.requested` mint may read, every key taken
@@ -1501,13 +1502,13 @@ impl MetadataScope {
         s.self_marked = Some(commit);
         // the owner check's exact keys (TenantRecord 0x01, the requester's Principal 0x04) name this principal
         s.profile_actor = Some(pins.principal);
-        s.job_mint = Some(pins);
+        s.job_mint = Some(Box::new(pins));
         Ok(s)
     }
 
     /// (S3.9 slice 5b B2) A `JobRequestedMint` scope's pinned keys; `None` for every other scope.
     pub fn job_mint(&self) -> Option<&JobMintPins> {
-        self.job_mint.as_ref()
+        self.job_mint.as_deref()
     }
 
     /// (S4.21 evaluate; nv-stx5's SEAM-03 ruling of 14 November 2026, item 1) The read-only `NamespaceAuthzRead` scope
