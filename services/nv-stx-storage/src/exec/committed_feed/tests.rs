@@ -2022,6 +2022,12 @@ mod jobs {
                 target_digest: [0x0D; 32],
                 action: "s3:GetObjectVersion".into(),
                 audit_event_id: [0xAE; 16],
+                credential_id: nv_stx_types::id::CredentialId::from_bytes([0xCE; 16]).unwrap(),
+                credential_generation: 1,
+                principal_state_generation: 1,
+                namespace_epoch: 1,
+                null_version: false,
+                grant: nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16]).unwrap(),
             },
         }
         .encode()

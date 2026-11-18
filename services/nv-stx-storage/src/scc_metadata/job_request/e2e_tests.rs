@@ -252,6 +252,9 @@ async fn create(a: &TikvAuthority, port: JobsPort, r: &DispatchRequest, n: u8) -
         covers: move |rows: &CapabilityRows| covers(&port, b, rows, now_ms),
     };
     let drafts = || {
+        let grant = port
+            .grant
+            .ok_or_else(|| nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build())?;
         Ok(JobRequestDrafts {
             audit: event.draft()?,
             audit_event_id: event.event_id,
@@ -260,6 +263,7 @@ async fn create(a: &TikvAuthority, port: JobsPort, r: &DispatchRequest, n: u8) -
                 &view,
                 &event,
                 OutboxEventId::from_bytes([n ^ 0xF0; 16]).unwrap(),
+                grant,
             )?,
         })
     };

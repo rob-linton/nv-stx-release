@@ -330,7 +330,8 @@ impl JobEvent {
 }
 
 /// The `job.requested` draft of `event` (partition 0, the request's own commit): its data is the source as `view`
-/// read it and the decision's binding, naming the audit event `audit_event_id`.
+/// read it and the decision's binding, naming the audit event `audit_event_id` and (B2) the DestinationGrant `grant`
+/// the request's 403 found covering.
 ///
 /// # Errors
 /// `ERR_INTERNAL` for a source the payload cannot hold.
@@ -339,6 +340,7 @@ pub(super) fn requested_draft(
     view: &JobSourceView,
     event: &JobEvent,
     requested_id: OutboxEventId,
+    grant: DestinationGrantId,
 ) -> Result<nv_stx_metadata::authority::OutboxEventDraft, nv_stx_errors::NvStxError> {
     let data = RequestedEvent {
         source: Committed {
@@ -363,6 +365,14 @@ pub(super) fn requested_draft(
             ),
             action: ACTION_GET_OBJECT_VERSION.into(),
             audit_event_id: event.event_id,
+            // SEAM-14 INV-AUZ-30: (B2, nv-stx7's ruling (a)) the POST's credential and the generation it was checked
+            // at, so the mint re-checks the same credential at the same generation (equal, never newer)
+            credential_id: input.principal.credential.id,
+            credential_generation: input.principal.credential.generation.get(),
+            principal_state_generation: input.caller.principal_state_generation,
+            namespace_epoch: view.namespace.namespace_epoch.get(),
+            null_version: input.version == PublicVersionId::Null,
+            grant,
         },
     }
     .encode()
@@ -537,10 +547,14 @@ impl ProductHandler {
             covers: move |rows: &CapabilityRows| covers(&port, bucket, rows, now_ms),
         };
         let drafts = || {
+            // the 403 passed only with a covering grant, so a grant is named here
+            let grant = port
+                .grant
+                .ok_or_else(|| nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build())?;
             Ok(JobRequestDrafts {
                 audit: event.draft()?,
                 audit_event_id: event.event_id,
-                requested: requested_draft(&input, &view, &event, requested_outbox)?,
+                requested: requested_draft(&input, &view, &event, requested_outbox, grant)?,
             })
         };
         let result = self.rt.block_on(write_job_request(

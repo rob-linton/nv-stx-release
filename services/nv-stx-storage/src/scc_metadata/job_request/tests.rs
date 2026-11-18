@@ -296,11 +296,13 @@ fn s39_5_the_drafts_carry_the_audit_row_and_the_decisions_binding() {
         nv_stx_telemetry::audit::kinds::MGT_NAMESPACE_JOB_REQUESTED
     );
     assert_eq!(decoded.event().stream, Some(profile_stream(input.scope)));
+    let grant = nv_stx_types::id::DestinationGrantId::from_bytes([0xD8; 16]).unwrap();
     let r = requested_draft(
         &input,
         &view,
         &e,
         OutboxEventId::from_bytes([0xE2; 16]).unwrap(),
+        grant,
     )
     .unwrap();
     assert_eq!(r.class, nv_stx_metadata::outbox::EventClass::JobRequested);
@@ -317,6 +319,23 @@ fn s39_5_the_drafts_carry_the_audit_row_and_the_decisions_binding() {
         data.binding.target_digest,
         target_digest(&input.scope, bucket(), &input.key, view.generation)
     );
+    // (B2, nv-stx7's ruling (a)) the POST's credential at the generation it carried, the session's verified state
+    // generation, the decision's epoch, the exact (versioned) source and the covering grant
+    assert_eq!(data.binding.credential_id, input.principal.credential.id);
+    assert_eq!(
+        data.binding.credential_generation,
+        input.principal.credential.generation.get()
+    );
+    assert_eq!(
+        data.binding.principal_state_generation,
+        input.caller.principal_state_generation
+    );
+    assert_eq!(
+        data.binding.namespace_epoch,
+        view.namespace.namespace_epoch.get()
+    );
+    assert!(!data.binding.null_version);
+    assert_eq!(data.binding.grant, grant);
 }
 
 pub(super) fn requested_binding(release: [u8; 32]) -> PluginBinding {
