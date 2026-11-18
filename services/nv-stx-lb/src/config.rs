@@ -215,11 +215,16 @@ struct Metering {
     producer_index: Option<u32>,
     /// S4.20 (XO ruling, 16 November 2026; a product key, every build): whether the producer appends its sealed
     /// checkpoints through C2 `AppendMeterCheckpoint` (SEAM-03 §3.16, SEAM-25 §3.9) instead of discarding them (owner
-    /// ruling B1). Default **false**: appending puts a C2 write on the lb's META sessions every checkpoint period, and
-    /// it stays off until a measured hot-path A/B shows its cost (later work). Without a producer assignment it is
-    /// inert (one warning at load), never a refusal.
-    #[serde(default)]
+    /// ruling B1). Default **true** since the S4.20 hot-path A/B (XO ruling of 17 November 2026: no confirmed
+    /// regression and no metering cost on the request path); `append = false` turns it off. Without a producer
+    /// assignment it is inert, never a refusal (one warning at load when a `metering` table is given).
+    #[serde(default = "append_default")]
     append: bool,
+}
+
+/// `metering.append`'s default: on (S4.20).
+fn append_default() -> bool {
+    true
 }
 
 /// The validated `metering` table.
@@ -1345,7 +1350,9 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     };
     #[cfg(feature = "dev-worker")]
     let dev_worker = dev_worker(v.dev_worker)?;
-    let metering_append = v.metering.as_ref().is_some_and(|m| m.append);
+    // S4.20: on unless the table says `append = false`; `given`: a table is present, so the inert warning is for it
+    let metering_given = v.metering.is_some();
+    let metering_append = v.metering.as_ref().is_none_or(|m| m.append);
     #[cfg(feature = "bed-file-identity")]
     let metering = match v.metering.map(|m| (m.producer_id, m.producer_index)) {
         None | Some((None, None)) => None,
@@ -1382,7 +1389,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     // a product build has no producer assignment input (SEAM-25 owner ruling B2)
     #[cfg(not(feature = "bed-file-identity"))]
     let assigned = false;
-    if metering_append && !assigned {
+    if metering_given && metering_append && !assigned {
         // SEAM-25 INV-BIL-30: no producer without an installed assignment, so nothing is counted or appended; a
         // warning, never a refusal (XO ruling, 16 November 2026)
         tracing::warn!(

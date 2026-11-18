@@ -75,7 +75,9 @@
 //! Either target makes the owner check's two exact administrative point gets (XO ruling of 14 November 2026: the
 //! reads are owner-only too). A namespace target also reaches what the namespace profile update does: its own actor's
 //! `0x0B` rows and outbox partition 0 as `emit` writes it, and (S4.19 slice (c)) reads its own BucketRecord `0x03`
-//! rows (point get and range read) and their UsageCounterShard `0x61` rows (point get) for `/usage`. No other scan, no
+//! rows (point get and range read) and their UsageCounterShard `0x61` rows (point get; (S4.19 PR-A) and range read,
+//! every shard of a bucket) for `/usage`, and (S4.19 PR-A, owners[]) point gets of Principal `0x04` rows homed in its
+//! own tenant (prefix `01 20 01 tenant 04` and one ID; never the system home or another tenant). No other scan, no
 //! delete, plain
 //! put, marker, other family or domain; the unchecked operations are refused; its commit is self-marked (the document
 //! records the CommitId).
@@ -168,6 +170,7 @@ use crate::admin_audit::{
 };
 // One name per `use`, so that two changes importing a new name touch different lines.
 use crate::authority::BACKUP_KIND_POLICY;
+use crate::authority::BucketRecordKey;
 use crate::authority::FAMILY_ADMIN_IDEMPOTENCY;
 use crate::authority::FAMILY_BACKUP_RECORD;
 use crate::authority::FAMILY_BUCKET_RECORD;
@@ -195,6 +198,7 @@ use crate::authority::FAMILY_RECORD_DIRECTORY;
 use crate::authority::FAMILY_SESSION;
 use crate::authority::FAMILY_STAGING_LEASE;
 use crate::authority::FAMILY_SUPERSEDING_ENVELOPE;
+use crate::authority::FAMILY_TENANT_INSTALLATION;
 use crate::authority::FAMILY_TENANT_NAME_INDEX;
 use crate::authority::FAMILY_TENANT_RECORD;
 use crate::authority::FAMILY_USAGE_COUNTER_SHARD;
@@ -268,6 +272,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
         ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
             | ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::BindingAdmin
             | ScopePurpose::ClusterAccountLookup
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::ClusterSessionIssue
@@ -275,6 +280,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::FeedDelivery
             | ScopePurpose::IngressGroups
+            | ScopePurpose::InstallationAdmin
             | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::MeteringReconcile
@@ -285,6 +291,19 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::RetireCensus
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
+    )
+}
+
+/// (S1.18 (C); factored for S2.7 task 3 slice 1, nv-stx3's T2 ruling) The T2 append's rights in a mutator's transaction:
+/// the event inserted (narrowed to insert-if-absent by [`ScopeGate::put`]), the head read for update and put, the newest
+/// batch read by range only. `AdminAudit` has these alone; `InstallationAdmin` has them beside its own rows.
+pub fn admin_audit_rights(family: u8, op: FamilyOp) -> bool {
+    use FamilyOp::{Get, Put, Scan};
+    matches!(
+        (family, op),
+        (FAMILY_ADMIN_AUDIT_EVENT, Put)
+            | (FAMILY_ADMIN_AUDIT_HEAD, Get | Put)
+            | (FAMILY_ADMIN_AUDIT_BATCH, Scan)
     )
 }
 
@@ -352,16 +371,35 @@ pub fn family_admitted(
             )
             && op == Get;
     }
+    if namespace_admin(purpose) && domain == DomainClass::Administrative {
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
+        // TenantRecord 0x01 and its own actor's Principal 0x04, each one exact key (`ScopeGate` pins the bytes); no
+        // other administrative family, no range read, no write
+        return matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) && op == Get;
+    }
+    if purpose == ScopePurpose::BindingAdmin && domain == DomainClass::Administrative {
+        // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's item 3) the pin check's one administrative read: a point get (with
+        // its lock) of an installation of the scope's own tenant (`ScopeGate` pins the prefix); no write, no range
+        return family == FAMILY_TENANT_INSTALLATION && op == Get;
+    }
     if purpose == ScopePurpose::AdminAudit {
         // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's yes) the append's three families: the event inserted (narrowed to
         // insert-if-absent by `ScopeGate::put`), the head read for update and put, the newest batch read by range only
+        return domain == DomainClass::Administrative && admin_audit_rights(family, op);
+    }
+    if purpose == ScopePurpose::InstallationAdmin {
+        // SEAM-03 INV-MD-02: (S2.7 task 3 slice 1, nv-stx5's ruling) one installation row and the actor's own
+        // idempotency rows (get, insert-if-absent: `ScopeGate::put`), the owner check's two rows read only (each pinned
+        // to its exact key by `ScopeGate`), and the T2 append's rights; nothing in any namespace
         return domain == DomainClass::Administrative
-            && matches!(
-                (family, op),
-                (FAMILY_ADMIN_AUDIT_EVENT, Put)
-                    | (FAMILY_ADMIN_AUDIT_HEAD, Get | Put)
-                    | (FAMILY_ADMIN_AUDIT_BATCH, Scan)
-            );
+            && (admin_audit_rights(family, op)
+                || matches!(
+                    (family, op),
+                    (
+                        FAMILY_TENANT_INSTALLATION | FAMILY_ADMIN_IDEMPOTENCY,
+                        Get | Put
+                    ) | (FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL, Get)
+                ));
     }
     if purpose == ScopePurpose::AdminAuditSeal {
         // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's yes) the sealer reads events by range and inserts batches; it never
@@ -450,12 +488,6 @@ pub fn family_admitted(
                 (FAMILY_ROLE_BINDING, Get | Scan) | (FAMILY_PRINCIPAL, Get)
             );
     }
-    if namespace_admin(purpose) && domain == DomainClass::Administrative {
-        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
-        // TenantRecord 0x01 and its own actor's Principal 0x04, each one exact key (`ScopeGate` pins the bytes); no
-        // other administrative family, no range read, no write
-        return matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) && op == Get;
-    }
     if purpose == ScopePurpose::LimitsAdmin {
         return match domain {
             // SEAM-03 INV-MD-02: (WP-D3-19 task 2) its tenant's LimitsConfig documents by point get and compare-and-set
@@ -486,7 +518,8 @@ pub fn family_admitted(
                     | (FAMILY_OUTBOX_EVENT, Put)
                     | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
                     | (FAMILY_BUCKET_RECORD, Get | Scan)
-                    | (FAMILY_USAGE_COUNTER_SHARD, Get)
+                    // (S4.19 PR-A) every shard of a bucket by range read (`ScopedRange::bucket_shards`)
+                    | (FAMILY_USAGE_COUNTER_SHARD, Get | Scan)
             ),
             _ => false,
         };
@@ -579,6 +612,17 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 1-4) the bucket's binding rows and head row, its
+        // BucketRecord read only, the mutation's own idempotency record and its outbox emit; `ScopeGate` narrows each
+        // to the scope's bucket, actor and partition 0
+        ScopePurpose::BindingAdmin => matches!(
+            (family, op),
+            (FAMILY_PLUGIN_BINDING, Get | Scan | Put | Delete)
+                | (FAMILY_BUCKET_RECORD, Get)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         _ => true,
     }
 }
@@ -615,6 +659,15 @@ pub struct ScopeGate {
     /// administrative keys the owner check reads, each with its family: the scope's tenant's TenantRecord `0x01` and,
     /// when the scope names an actor, that actor's Principal `0x04` under the same tenant.
     profile_admin: Vec<(u8, Vec<u8>)>,
+    /// `BindingAdmin` (S2.7 task 3): the key prefix of the scope's bucket's PluginBinding `0x80` rows, head row included
+    /// (`header ‖ 0x80 ‖ bucket_id`), and the exact key of its BucketRecord `0x03`; `None` for every other purpose.
+    binding: Option<(Vec<u8>, Vec<u8>)>,
+    /// `BindingAdmin` (nv-stx5's item 3): the scope tenant's TenantInstallation `0x07` key prefix
+    /// (`01 20 01 ‖ tenant ‖ 07`); a key is admitted only as that prefix and one 16-byte `install_id`.
+    installations: Option<Vec<u8>>,
+    /// `BindingAdmin` (nv-stx5's condition 5): the scope's deadline, checked at every gate call; `None` for every other
+    /// purpose (their transactions check the deadline as before).
+    deadline: Option<nv_stx_errors::Deadline>,
     /// `ClusterBootstrap` under a grant that carries the latched tenant (P9 9b-3): that tenant's administrative header
     /// (`01 20 01 ‖ tenant`), the one header its TenantRecord `0x01` and root Principal `0x04` keys may have.
     boot_tenant_header: Option<Vec<u8>>,
@@ -625,6 +678,10 @@ pub struct ScopeGate {
     /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
     /// home. `RoleBindingRead` (S5.8 slice 1): the subject's Principal `0x04` at the system home.
     authz_exact: Vec<(u8, Vec<u8>)>,
+    /// (S4.19 PR-A) A namespace target's `LimitsAdmin`: the key prefix of its own tenant's Principal `0x04` rows
+    /// (`01 20 01 tenant 04`), so `/usage` resolves a bucket owner of that tenant by one exact point get (prefix and
+    /// one 16-byte ID); `None` under every other scope.
+    usage_owner_prefix: Option<Vec<u8>>,
     /// `ClusterSessionRevoke` (S4.21 cluster logout): each Session `0x28` row this transaction point-read, with its value
     /// and revision (`None`: absent or not decodable), the base the revoke's compare-and-set must move from.
     sessions: Vec<(Vec<u8>, SessionSeen)>,
@@ -669,6 +726,11 @@ impl ScopeGate {
     /// part (b)) for a `ParityScrub` scope whose operation is not a scrub's or a scrub operation under another purpose;
     /// the key codec's errors.
     pub fn new(scope: &MetadataScope) -> Result<Self, MdError> {
+        // (S2.7, nv-stx3's L1) an InstallationAdmin scope is always one tenant's: a tenantless one would take the
+        // system audit header, so it is refused outright (only a test can build one)
+        if scope.purpose() == ScopePurpose::InstallationAdmin && scope.tenant_id().is_none() {
+            return Err(violation());
+        }
         // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) the purpose and the scrub operations are paired
         // both ways: ParityScrub opens only for OP_PARITY_SCRUB or OP_SCRUB_OPEN, and neither opens any other purpose
         let scrubbing = scope.purpose() == ScopePurpose::ParityScrub;
@@ -746,8 +808,16 @@ impl ScopeGate {
             _ => None,
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
-            (p, Some(actor)) if namespace_admin(p) && !header.is_empty() => {
+            (p, Some(actor))
+                if (namespace_admin(p)
+                    || matches!(
+                        p,
+                        ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+                    ))
+                    && !header.is_empty() =>
+            {
                 let mut p = header.clone();
+                // the namespace domain's Idempotency and the administrative AdminIdempotency share the tag 0x0B
                 p.push(FAMILY_IDEMPOTENCY);
                 p.extend_from_slice(actor.as_bytes());
                 Some(p)
@@ -783,10 +853,14 @@ impl ScopeGate {
             _ => None,
         };
         let mut profile_admin = Vec::new();
+        // (S2.7 task 3 slice 1) an InstallationAdmin scope of any other shape (only a test builds one) pins no row: its
+        // admin header is empty, so every key it names is refused
+        let installation_shape = scope.purpose() != ScopePurpose::InstallationAdmin
+            || (scope.domain() == DomainClass::Administrative && scope.namespace_id().is_none());
         // (WP-D3-19 task 2) every limits read and write runs the same owner check, for either target (XO ruling of 14
         // November 2026)
-        if let (p, Some(tenant)) = (scope.purpose(), scope.tenant_id())
-            && owner_checked(p)
+        if let (p, Some(tenant), true) = (scope.purpose(), scope.tenant_id(), installation_shape)
+            && (owner_checked(p) || p == ScopePurpose::InstallationAdmin)
         {
             profile_admin.push((
                 FAMILY_TENANT_RECORD,
@@ -816,6 +890,44 @@ impl ScopeGate {
                 profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
         }
+        let binding = match (scope.purpose(), scope.binding_bucket()) {
+            (ScopePurpose::BindingAdmin, Some(bucket)) if !header.is_empty() => {
+                let mut p = header.clone();
+                p.push(FAMILY_PLUGIN_BINDING);
+                p.extend_from_slice(bucket.as_bytes());
+                Some((p, BucketRecordKey { bucket: *bucket }.encode(scope)?))
+            }
+            _ => None,
+        };
+        let installations = match (scope.purpose(), scope.tenant_id()) {
+            (ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin, Some(t)) => Some(
+                crate::key::KeyBuf::administrative(
+                    AdminScope::Tenant(*t.as_bytes()),
+                    FAMILY_TENANT_INSTALLATION,
+                )?
+                .finish()?,
+            ),
+            _ => None,
+        };
+        let deadline = matches!(
+            scope.purpose(),
+            ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+        )
+        .then(|| scope.deadline());
+        // SEAM-03 INV-MD-02: (S4.19 PR-A, /usage owners[]) a namespace target's LimitsAdmin scope may point-get any
+        // Principal 0x04 row homed in its own tenant, never another home; built from the verified scope alone
+        let usage_owner_prefix = match (scope.purpose(), scope.tenant_id(), scope.profile_actor()) {
+            (ScopePurpose::LimitsAdmin, Some(tenant), Some(actor)) if n.is_some() => {
+                let mut k = PrincipalKey {
+                    home: Some(tenant),
+                    principal: *actor,
+                }
+                .encode(scope)?;
+                k.truncate(k.len().saturating_sub(16));
+                Some(k)
+            }
+            _ => None,
+        };
         let mut authz_exact = Vec::new();
         if scope.purpose() == ScopePurpose::NamespaceAuthzRead {
             // SEAM-03 INV-MD-02: (S4.21, nv-stx5's item 3) every exact key is built from the verified scope alone
@@ -867,9 +979,13 @@ impl ScopeGate {
             limits_parent,
             limits_tenant: is_tenant_limits_admin(scope),
             profile_admin,
+            binding,
+            installations,
+            deadline,
             boot_tenant_header,
             bindings: Vec::new(),
             authz_exact,
+            usage_owner_prefix,
             sessions: Vec::new(),
             system_admin: scope.domain() == DomainClass::Administrative
                 && t.is_none()
@@ -885,12 +1001,19 @@ impl ScopeGate {
     /// Under `NamespaceProfileAdmin` or `LimitsAdmin`, whether `key` of administrative `family` is exactly one of the
     /// owner check's keys (`None` for any other family: not an administrative read of this purpose).
     fn profile_admin_key(&self, family: u8, key: &[u8]) -> Option<bool> {
-        (owner_checked(self.purpose) && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
-            .then(|| {
-                self.profile_admin
-                    .iter()
-                    .any(|(f, k)| *f == family && k.as_slice() == key)
-            })
+        ((owner_checked(self.purpose) || self.purpose == ScopePurpose::InstallationAdmin)
+            && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
+        .then(|| {
+            self.profile_admin
+                .iter()
+                .any(|(f, k)| *f == family && k.as_slice() == key)
+                // SEAM-03 INV-MD-02: (S4.19 PR-A) a /usage owner's row: its own tenant's prefix and one ID, no
+                // trailing byte
+                || (family == FAMILY_PRINCIPAL
+                    && self.usage_owner_prefix.as_ref().is_some_and(|p| {
+                        key.len() == p.len().saturating_add(16) && key.starts_with(p)
+                    }))
+        })
     }
 
     /// Under `NamespaceProfileAdmin` or `LimitsAdmin`: `key` (of `family`, already checked to be this scope's) is one
@@ -898,6 +1021,9 @@ impl ScopeGate {
     /// [`Self::own_key`]); a `0x0B` row of its own actor; outbox partition 0's head, or an event in it; (limits only) a
     /// `0x03` bucket record or `0x61` usage counter of its namespace.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose == ScopePurpose::BindingAdmin {
+            return self.binding_key(family, key);
+        }
         if !owner_checked(self.purpose) {
             return Ok(());
         }
@@ -953,6 +1079,49 @@ impl ScopeGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
+    /// Under `BindingAdmin` (S2.7 task 3, nv-stx5's conditions 1-4): `key` (of `family`, already checked to be this
+    /// namespace's) is one the binding scope may name: a `0x80` row under its bucket's prefix (the head row included);
+    /// exactly its bucket's `0x03` row; a `0x0B` row of its own actor; outbox partition 0's head, or an event in it. A
+    /// scope with no bucket names no `0x80` or `0x03` row.
+    fn binding_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            // SEAM-03 INV-MD-02: (condition 1) the grant bucket's binding rows and head row only
+            FAMILY_PLUGIN_BINDING => self
+                .binding
+                .as_ref()
+                .is_some_and(|(p, _)| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-02: (condition 3) a point get of exactly the grant bucket's record
+            FAMILY_BUCKET_RECORD => self
+                .binding
+                .as_ref()
+                .is_some_and(|(_, b)| b.as_slice() == key),
+            // SEAM-03 INV-MD-02: (condition 2) only the scope's own actor's idempotency records
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: (condition 4) the namespace-level partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            // already pinned to one of the scope tenant's installation keys by `own_key`
+            FAMILY_TENANT_INSTALLATION => true,
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `BindingAdmin` (nv-stx5's condition 5): the scope's deadline has not passed. Every other purpose: nothing.
+    fn live(&self) -> Result<(), MdError> {
+        match self.deadline {
+            // SEAM-03 INV-MD-02: (condition 5) a spent BindingAdmin grant reaches nothing, at every gate call
+            Some(d) if d.expired(std::time::Instant::now()) => Err(violation()),
+            _ => Ok(()),
+        }
+    }
+
     /// Under `LbAdapter` (S4.20 slice 1): `key` (of `family`, already checked to be this scope's) is one the meter
     /// append may name: a `0x0B` row of its own producer, outbox partition 0's head or an event in it. NsPolicy stripe 0
     /// is pinned exactly by [`Self::own_key`].
@@ -987,6 +1156,26 @@ impl ScopeGate {
         }
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) the owner check's administrative reads are pinned to their exact keys
         if let Some(exact) = self.profile_admin_key(family, key) {
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
+        if self.purpose == ScopePurpose::InstallationAdmin && family == FAMILY_ADMIN_IDEMPOTENCY {
+            // SEAM-03 INV-MD-02: (S2.7 task 3 slice 1, nv-stx5's ruling) only the scope's own actor's rows, under its own
+            // tenant's header
+            let own = self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice()));
+            return if own { Ok(()) } else { Err(violation()) };
+        }
+        if matches!(
+            self.purpose,
+            ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+        ) && family == FAMILY_TENANT_INSTALLATION
+        {
+            // SEAM-03 INV-MD-02: (nv-stx5's item 3) exactly one installation row of the scope's own tenant
+            let exact = self.installations.as_ref().is_some_and(|p| {
+                key.len() == p.len().saturating_add(16) && key.starts_with(p.as_slice())
+            });
             return if exact { Ok(()) } else { Err(violation()) };
         }
         // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a limits scope's `0x09` keys sit under its tenant's administrative header,
@@ -1116,6 +1305,7 @@ impl ScopeGate {
     }
 
     fn admit(&self, domain: DomainClass, family: u8, op: FamilyOp) -> Result<(), MdError> {
+        self.live()?;
         if family_admitted(self.purpose, domain, family, op) {
             Ok(())
         } else {
@@ -1184,6 +1374,11 @@ impl ScopeGate {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     pub fn scan(&self, family: u8) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read is bounded to its bucket: only `scan_range` sees
+        // the bounds, so every named range read is refused
+        if self.purpose == ScopePurpose::BindingAdmin {
+            return Err(violation());
+        }
         self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
     }
 
@@ -1194,6 +1389,11 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     // SEAM-03 INV-MD-02: a grant scope range-reads only the ruled families, through `scan` as through the named reads
     pub fn scan_of<R: Record>(&self) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read needs its bounds checked (`scan_range`); a
+        // transaction that asks without them is refused, never widened to the namespace
+        if self.purpose == ScopePurpose::BindingAdmin {
+            return Err(violation());
+        }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
@@ -1209,7 +1409,9 @@ impl ScopeGate {
 
     /// (S1.18 (C)) Before a range read of `R` over `range`: the family's range read must be admitted, and under an
     /// Administrative audit purpose both bounds must lie inside ONE partition of `R`'s family under the scope's own
-    /// header, `[P, strinc(P)]` with `P = header ‖ FAMILY ‖ u16(partition)`, and the range must not be empty.
+    /// header, `[P, strinc(P)]` with `P = header ‖ FAMILY ‖ u16(partition)`, and the range must not be empty. (S2.7
+    /// task 3) Under `BindingAdmin` (nv-stx5's condition 1) both bounds lie inside the scope's bucket's `0x80` prefix
+    /// (`start` under it, `end` no later than its end).
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set, or for an unbounded, empty or foreign-prefix range.
@@ -1217,6 +1419,20 @@ impl ScopeGate {
     // SEAM-03 INV-MD-07: (nv-stx5's condition 1) every audit scan is bounded to the scope's own partition prefix
     pub fn scan_range<R: Record>(&self, range: &KeyRange) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        if self.purpose == ScopePurpose::BindingAdmin {
+            // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
+            let Some((prefix, _)) = &self.binding else {
+                return Err(violation());
+            };
+            let end = crate::key::strinc(prefix)?;
+            if R::FAMILY != FAMILY_PLUGIN_BINDING
+                || !range.start.starts_with(prefix.as_slice())
+                || range.end.as_slice() > end.as_slice()
+            {
+                return Err(violation());
+            }
+            return Ok(());
+        }
         // (S4.2-B) a tenant target's LimitsAdmin T2 append reads the newest batch under the same bound
         let t2_append = self.purpose == ScopePurpose::LimitsAdmin
             && R::DOMAIN == DomainClass::Administrative
@@ -1319,7 +1535,13 @@ impl ScopeGate {
         {
             return Err(violation());
         }
-        if admin_mutator(self.purpose) {
+        // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 2 and 4) under BindingAdmin the same for the idempotency
+        // record and the outbox; a binding row or head row is written as the binding protocol needs (R23)
+        let binding_row =
+            self.purpose == ScopePurpose::BindingAdmin && R::FAMILY == FAMILY_PLUGIN_BINDING;
+        if (admin_mutator(self.purpose) || self.purpose == ScopePurpose::BindingAdmin)
+            && !binding_row
+        {
             let cas = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
                 expected.is_some()
             } else {
@@ -1328,6 +1550,17 @@ impl ScopeGate {
             if !cas {
                 return Err(violation());
             }
+        }
+        // SEAM-03 INV-MD-02: (S2.7 task 3 slice 1, nv-stx5's ruling) an installation and an idempotency record are
+        // inserted only if absent, never overwritten
+        if self.purpose == ScopePurpose::InstallationAdmin
+            && matches!(
+                R::FAMILY,
+                FAMILY_TENANT_INSTALLATION | FAMILY_ADMIN_IDEMPOTENCY
+            )
+            && expected != Some(None)
+        {
+            return Err(violation());
         }
         // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's condition 3) an audit event and a sealed batch are inserted only if
         // absent: an existing row is a refusal at commit, never an overwrite; the head (AdminAudit only) is a plain put
@@ -1450,6 +1683,7 @@ impl ScopeGate {
     pub fn delete<R: Record>(&mut self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
         self.own_key(R::FAMILY, key)?;
+        self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-61: (S4.21 task 5, nv-stx's conditions (b), (c)) the meter scope deletes only one own meter
         // 0x0B row, read in this transaction, beside its own append's insert
         if self.purpose == ScopePurpose::LbAdapter && !self.meter_prunes(R::FAMILY, key) {
@@ -1509,6 +1743,7 @@ impl ScopeGate {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::BindingAdmin
             // (S1.18 issuer) the lookup writes nothing; the issue's commit is self-marked (its scope's CommitId), as the
             // bootstrap latch's: a standalone 0x16 needs a namespace header the administrative system scope lacks
             | ScopePurpose::ClusterAccountLookup
@@ -1524,6 +1759,8 @@ impl ScopeGate {
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
+            // (S2.7 task 3 slice 1) self-marked by its CommitId, as BindingAdmin
+            | ScopePurpose::InstallationAdmin
             // (S4.20 slice 1) the meter append is self-marked: its idempotency record names the scope's CommitId
             | ScopePurpose::LbAdapter
             // (S5.8 slice 1) both read scopes write nothing
