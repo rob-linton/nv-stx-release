@@ -329,7 +329,7 @@ async fn stage<T: BucketAdminTxn, F: TransferAudit>(
         .map_err(|_| malformed("the bucket record's owner is not a principal"))?;
     let from = PrincipalId::from_bytes(from)
         .map_err(|_| malformed("the bucket record's owner is not a principal"))?;
-    // SEAM-14 §3.9: the bucket's owner, or a namespace.admin of this namespace; nothing else (module docs step 4)
+    // SEAM-14 INV-AUZ-15: §3.9 the bucket's owner, or a namespace.admin of this namespace; nothing else (module docs step 4)
     let owner = from == idem.actor;
     if !owner {
         let granted = role_grants(

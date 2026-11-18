@@ -58,7 +58,7 @@ pub(super) fn transfer_input(request: &DispatchRequest) -> Result<TransferInput,
     let scope = chain_scope(&request.target_chain).ok_or(malformed)?;
     let caller = caller_of(request).ok_or(malformed)?;
     let if_match = request.if_match.ok_or(err::ERR_PRECONDITION_REQUIRED)?;
-    // SEAM-17 §3.3: revisions start at 1 (CP-023 answers "r0" itself)
+    // SEAM-17 INV-MGT-11: §3.3 revisions start at 1 (CP-023 answers "r0" itself)
     if if_match == 0 {
         return Err(malformed);
     }
@@ -95,8 +95,9 @@ pub(super) fn admit_transfer<T>(
     request: &DispatchRequest,
     then: impl FnOnce(TransferInput) -> T,
 ) -> Result<T, ErrorCode> {
-    // SEAM-25 AttributionTransfer emission owed with the owner-scope slice: a PUT's metering evidence is attributed to
-    // the bucket's owner (`capture_put`), so while metering is on (or unknown) no owner may move (nv-stx8's C2)
+    // SEAM-25 INV-BIL-22: AttributionTransfer emission owed with the owner-scope slice: a PUT's metering evidence is
+    // attributed to the bucket's owner (`capture_put`), so while metering is on (or unknown) no owner may move (nv-stx8's
+    // C2)
     if metering != Some(Metering::Disabled) {
         tracing::warn!(
             metering = ?metering,
