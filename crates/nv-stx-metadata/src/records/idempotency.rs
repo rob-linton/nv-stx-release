@@ -279,8 +279,8 @@ mod tests {
         }
     }
 
-    /// Field 12: ALLOW empty (no resource created) and a 16-byte non-zero id, which round-trips; DENY 15 bytes and 16
-    /// zero bytes.
+    /// Field 12: ALLOW empty (no resource created) and a 16-byte non-zero id, which round-trips; DENY 15 bytes, 17 bytes
+    /// and 16 zero bytes.
     #[test]
     fn resource_id_is_empty_or_one_id() {
         let created = IdempotencyRecord {
@@ -290,7 +290,7 @@ mod tests {
         let bytes = encode_body(&created).unwrap();
         assert_eq!(decode_body::<IdempotencyRecord>(&bytes).unwrap(), created);
         assert!(encode_body(&rec()).is_ok());
-        for bad_id in [vec![0xB1; 15], vec![0; 16]] {
+        for bad_id in [vec![0xB1; 15], vec![0xB1; 17], vec![0; 16]] {
             let r = IdempotencyRecord {
                 resource_id: bad_id,
                 ..rec()

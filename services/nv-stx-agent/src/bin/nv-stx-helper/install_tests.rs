@@ -744,6 +744,140 @@ fn ct_dep_40_an_existing_differing_release_is_never_overwritten() {
     executed(&b, &op(3), run(&b, &op(3), &install(&d)));
 }
 
+// ------------------------------------------------------------- ruling B2: the pinned manifest inside the release tree
+
+/// `releases/<hex>/manifest.json`.
+fn release_manifest(b: &Bed, d: &ArtifactDigest) -> PathBuf {
+    release(b, d).join("manifest.json")
+}
+
+/// ALLOW (nv-stx3's SEAM-19 ruling B2): a provider and a plugin release each carry the exact manifest bytes the agent
+/// verified, root 0444, one link, and those bytes hash to the `<hex>` the tree is named by (the oracle is sha256 of the
+/// bytes built here, never the writer's). A crash just after the manifest is written, or before the rename, leaves no
+/// visible release, and the re-run writes the tree with it.
+#[test]
+fn b2_the_release_tree_carries_its_pinned_manifest_bytes_root_0444() {
+    for (kind, class) in [
+        ("provider", "product-service-provider"),
+        ("plugin", "processing-worker"),
+    ] {
+        let b = bed();
+        let fs = files(CP023.1);
+        let m = manifest(kind, class, CP023.1, &fs);
+        let d = stage_as(&b, &m, &fs);
+        executed(&b, &op(1), run(&b, &op(1), &install(&d)));
+        let mp = release_manifest(&b, &d);
+        let bytes = std::fs::read(&mp).unwrap();
+        assert_eq!(bytes, m, "{kind}: not the verified manifest bytes");
+        assert_eq!(
+            format!("sha256:{}", hex(&sha256(&bytes))),
+            d.to_string(),
+            "{kind}: the bytes do not hash to the tree's name"
+        );
+        let md = std::fs::symlink_metadata(&mp).unwrap();
+        assert!(md.file_type().is_file(), "{kind}");
+        assert_eq!(md.mode() & 0o7777, 0o444, "{kind}");
+        assert_eq!(
+            (md.uid(), md.gid(), md.nlink()),
+            (b.uid, b.gid, 1),
+            "{kind}"
+        );
+    }
+    for fp in [Failpoint::AfterManifest, Failpoint::BeforeRename] {
+        let b = bed();
+        let (d, m) = stage(&b, CP023);
+        crash(&b, &op(1), &install(&d), fp);
+        assert!(!release(&b, &d).exists(), "{fp:?}: a release is visible");
+        executed(&b, &op(1), run(&b, &op(1), &install(&d)));
+        assert_eq!(
+            std::fs::read(release_manifest(&b, &d)).unwrap(),
+            m,
+            "{fp:?}"
+        );
+    }
+}
+
+/// DENY: a manifest whose `files[]` lists `manifest.json` (any bytes) is refused with the typed
+/// `DEP_ARTIFACT_LAYOUT_INVALID` and nothing is installed; PRESERVE: the same release without that entry installs.
+#[test]
+fn b2_a_manifest_listing_manifest_json_is_refused_typed() {
+    let b = bed();
+    let mut fs = files(CP023.1);
+    fs.push(("manifest.json", b"{}".to_vec(), "0444"));
+    let m = manifest("plugin", "processing-worker", CP023.1, &fs);
+    let d = stage_as(&b, &m, &fs);
+    refused(
+        &b,
+        &op(1),
+        run(&b, &op(1), &install(&d)),
+        "DEP_ARTIFACT_LAYOUT_INVALID",
+        "manifest.json",
+    );
+    no_release(&b, &d);
+    let fs = files(CP023.1);
+    let m = manifest("plugin", "processing-worker", CP023.1, &fs);
+    let d = stage_as(&b, &m, &fs);
+    executed(&b, &op(2), run(&b, &op(2), &install(&d)));
+    assert_eq!(std::fs::read(release_manifest(&b, &d)).unwrap(), m);
+}
+
+/// A re-run verifies the tree's manifest.json: the exact bytes are Executed in place; other bytes (same size and mode),
+/// another mode, or a second link are refused and never overwritten; a tree installed before the rule (no
+/// manifest.json) still verifies and stays as it is (nothing is written after the release is visible).
+#[test]
+fn b2_a_rerun_verifies_the_manifest_and_never_rewrites_it() {
+    let b = bed();
+    let (d, m) = stage(&b, CP023);
+    executed(&b, &op(1), run(&b, &op(1), &install(&d)));
+    let mp = release_manifest(&b, &d);
+    let ino = std::fs::metadata(&mp).unwrap().ino();
+    // ALLOW: the idempotent re-run
+    executed(&b, &op(2), run(&b, &op(2), &install(&d)));
+    assert!(
+        result(&b, &op(2))["detail"]
+            .as_str()
+            .unwrap()
+            .contains("already installed")
+    );
+    assert_eq!(std::fs::metadata(&mp).unwrap().ino(), ino);
+    // DENY: one byte changed, size and mode kept
+    let mut tampered = m.clone();
+    let last = tampered.len() - 2;
+    tampered[last] ^= 0x01;
+    mode(&mp, 0o644);
+    std::fs::write(&mp, &tampered).unwrap();
+    mode(&mp, 0o444);
+    refused(
+        &b,
+        &op(3),
+        run(&b, &op(3), &install(&d)),
+        "DEP_HELPER_REFUSED",
+        "never overwritten",
+    );
+    assert_eq!(std::fs::read(&mp).unwrap(), tampered, "it was overwritten");
+    // DENY: the right bytes with a writable mode
+    mode(&mp, 0o644);
+    std::fs::write(&mp, &m).unwrap();
+    refused(
+        &b,
+        &op(4),
+        run(&b, &op(4), &install(&d)),
+        "DEP_HELPER_REFUSED",
+        "never overwritten",
+    );
+    // PRESERVE: the exact bytes and mode back verify again
+    mode(&mp, 0o444);
+    executed(&b, &op(5), run(&b, &op(5), &install(&d)));
+    // a pre-rule tree: no manifest.json is accepted as it is and not written now
+    mode(&mp, 0o644);
+    std::fs::remove_file(&mp).unwrap();
+    executed(&b, &op(6), run(&b, &op(6), &install(&d)));
+    assert!(
+        !mp.exists(),
+        "manifest.json was written into a visible release"
+    );
+}
+
 #[test]
 fn ct_dep_40_core_and_other_kinds_are_refused() {
     let fs = files("nv-stx-agent");

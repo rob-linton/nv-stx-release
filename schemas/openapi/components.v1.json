@@ -826,7 +826,7 @@
         "type": "object",
         "additionalProperties": false,
         "description": "One SEAM-26 §3.12 integrations[] entry of node /capabilities (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationEntry`. The seven facets, the desired and effective states (blocking names the effective rule's failing conjuncts), and the §3.12 lists; every u64 is a decimal string",
-        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons"],
+        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons", "inventory"],
         "properties": {
           "integration": { "type": "string", "pattern": "^[a-z0-9-]{3,48}$" },
           "installation": { "type": ["string", "null"] },
@@ -842,7 +842,33 @@
           "blocking": { "type": "array", "items": { "type": "string", "enum": ["desired", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership"] } },
           "observed_config_generation": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "supported_operations": { "type": "array", "items": { "type": "string" } },
-          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } }
+          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } },
+          "inventory": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/IntegrationInventory" }] }
+        }
+      },
+      "IntegrationInventory": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The read-only inventory summary of an integrations[] entry (S4.28 R2, SEAM-26 §3.16 inventory.read; nvi-11-bmc): nv-stx-mgmt-api `node::IntegrationInventory`, from the adapter's last report, read without any call to the adapter or the BMC. The system's model and power state, firmware names and versions, the managers' firmware, and its age; never a serial number, UUID or MAC address. S4.28 R2b: each list is capped (the first items in the source's order), truncated says whether a cap dropped any, and firmware_total is the firmware count the source reported",
+        "required": ["system_model", "power_state", "firmware", "manager_firmware", "truncated", "firmware_total", "age_ms"],
+        "properties": {
+          "system_model": { "type": ["string", "null"], "maxLength": 64 },
+          "power_state": { "type": ["string", "null"], "maxLength": 64 },
+          "firmware": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/IntegrationFirmware" } },
+          "manager_firmware": { "type": "array", "maxItems": 4, "items": { "$ref": "#/components/schemas/IntegrationFirmware" } },
+          "truncated": { "type": "boolean" },
+          "firmware_total": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "age_ms": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "IntegrationFirmware": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One firmware item of an IntegrationInventory (S4.28 R2): nv-stx-mgmt-api `node::IntegrationFirmware`",
+        "required": ["name", "version"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "version": { "type": ["string", "null"], "maxLength": 64 }
         }
       },
       "NodeCapabilities": {
@@ -876,7 +902,7 @@
           },
           "integrations": {
             "type": "array",
-            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1, R2): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter; nvi-11-bmc, the read-only BMC inventory adapter, whose entry carries its inventory summary), from the agent's own state only (reading never calls the adapter, DTS or the BMC); [] when none is installed, never a fabricated entry",
             "items": { "$ref": "#/components/schemas/IntegrationEntry" }
           }
         }
@@ -2453,6 +2479,69 @@
             }
           },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "PluginBindingCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "required": ["installation_id", "release_digest", "subscriptions"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "subscriptions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 26,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["hook", "mode"],
+              "properties": {
+                "hook": { "type": "string", "pattern": "^[a-z]+(\\.[a-z-]+)+$" },
+                "mode": { "type": "string", "enum": ["sync", "streaming", "async", "job", "best-effort"] },
+                "required": { "type": "boolean" },
+                "deadline_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
+              }
+            }
+          },
+          "settings": { "type": "object" }
+        }
+      },
+      "PluginBindingCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A plugin binding as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "required": ["binding_id", "generation"],
+        "properties": {
+          "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "TenantInstallationCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/plugin-installations (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.7 TenantInstallation): the admitted release to install for the tenant, by digest only (a name is never resolved), and the hooks its bindings may subscribe (1-26 distinct subscribable hook names). The release must be the one staged on the storage node. automatic_bucket_activation, when present, must be false; config is not accepted in slice 1 (the release is configless)",
+        "required": ["release_digest", "allowed_hooks"],
+        "properties": {
+          "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "allowed_hooks": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 26,
+            "items": { "type": "string", "pattern": "^[a-z]+(\\.[a-z-]+)+$" }
+          },
+          "automatic_bucket_activation": { "type": "boolean", "enum": [false] }
+        }
+      },
+      "TenantInstallationCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant installation as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "required": ["installation_id", "generation"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
       "LimitsPatch": {
