@@ -1,7 +1,7 @@
 //! S4.19 task 1 slice 2: storage's namespace bucket reads at their checks and their view. ALLOW: both are on CP-023's
 //! allowlist (never the host's), a well-formed request is admitted for the chain's namespace (and the get's bucket) and
-//! the dispatch's principal at its generation, and the view is exactly six fields with the state's name and the record
-//! revision as the generation and the get's ETag. DENY: every other request shape is malformed before any grant; a
+//! the dispatch's principal at its generation, and the view is exactly five fields (no owner principal, nv-stx7's ruling
+//! (b)) with the state's name and the record revision as the generation and the get's ETag. DENY: every other request shape is malformed before any grant; a
 //! state code outside Active and Deleting, a name that is not UTF-8, a revision of 0, an unparseable ID and a record of
 //! another bucket than its row or than the one asked have no view: the read answers `ERR_INTERNAL` (500), never a
 //! mapped, lossy or skipped value.
@@ -176,13 +176,13 @@ fn s419_t1b_a_bucket_read_of_another_shape_is_malformed() {
     }
 }
 
-/// ALLOW (nv-stx5's C3; nv-stx7's conditions 7 and 8, the coordinator's view of 18 November 2026): the view is exactly
-/// namespace_id, bucket_id, name, state, generation and owner_principal, the IDs in their text forms, the state by its
-/// name and the record revision as a decimal string; no other field of the record (creation time, versioning,
-/// encryption profile, context, generations, folder flag, provider attachment) and nothing that is not the view's. The
-/// get's ETag is that revision; the list is `{"buckets": [...]}` with no ETag.
+/// ALLOW (nv-stx5's C3; nv-stx7's condition 7 and ruling (b) of 18 November 2026): the view is exactly namespace_id,
+/// bucket_id, name, state and generation, the IDs in their text forms, the state by its name and the record revision as
+/// a decimal string; no owner principal (not as a field, not as its ID anywhere in the body), no other field of the
+/// record (creation time, versioning, encryption profile, context, generations, folder flag, provider attachment) and
+/// nothing that is not the view's. The get's ETag is that revision; the list is `{"buckets": [...]}` with no ETag.
 #[test]
-fn s419_t1b_the_bucket_view_has_exactly_six_fields_and_no_other() {
+fn s419_t1b_the_bucket_view_has_exactly_five_fields_and_no_owner() {
     let v = view_of(&stored(), &scope()).unwrap();
     let want = serde_json::json!({
         "namespace_id": NamespaceId::from_bytes(NS).unwrap().to_text(),
@@ -190,21 +190,19 @@ fn s419_t1b_the_bucket_view_has_exactly_six_fields_and_no_other() {
         "name": "photos",
         "state": "active",
         "generation": "4",
-        "owner_principal": PrincipalId::from_bytes(OWNER).unwrap().to_text(),
     });
     assert_eq!(v, want);
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
-        [
-            "bucket_id",
-            "generation",
-            "name",
-            "namespace_id",
-            "owner_principal",
-            "state"
-        ]
+        ["bucket_id", "generation", "name", "namespace_id", "state"]
+    );
+    assert!(!keys.contains(&"owner_principal"), "no owner field");
+    assert!(
+        !v.to_string()
+            .contains(&PrincipalId::from_bytes(OWNER).unwrap().to_text()),
+        "the owner's ID appears nowhere in the view"
     );
     let deleting = NamespaceBucket {
         record: BucketRecord {
@@ -243,7 +241,7 @@ fn s419_t1b_the_bucket_view_has_exactly_six_fields_and_no_other() {
 }
 
 /// DENY: a state code outside Active and Deleting (0, Tombstoned, 4, 99), a name that is not UTF-8, a revision of 0, a
-/// bucket or owner ID that is not one, and a record naming another bucket than its row have no view; the read answers
+/// bucket ID that is not one, and a record naming another bucket than its row have no view; the read answers
 /// `ERR_INTERNAL` (500) for the get and for the whole list, never a mapped, lossy or skipped value. A get answered with
 /// another bucket than the one asked is `ERR_INTERNAL` too.
 #[test]
@@ -262,8 +260,6 @@ fn s419_t1b_an_unknown_state_or_a_non_utf8_name_is_500_never_mapped() {
         with(&|b| b.revision = 0),
         with(&|b| b.record.bucket_id = vec![0; 16]),
         with(&|b| b.record.bucket_id = vec![0x30; 15]),
-        with(&|b| b.record.owner_principal = vec![0; 16]),
-        with(&|b| b.record.owner_principal = vec![0x06; 17]),
         with(&|b| b.record.bucket_id = vec![0x31; 16]),
     ];
     let internal = problem(err::ERR_INTERNAL, &RID);

@@ -641,6 +641,11 @@ pub struct ScopeGate {
     /// The scope's own namespace key header (`key_format, 0x30, tenant, namespace`): under a grant purpose every key
     /// must be `header ‖ R::FAMILY ‖ …`, whatever its `RecordKey` impl claims.
     header: Vec<u8>,
+    /// `LimitsAdmin` of a namespace target (S4.19 T1 slice 2, C5 (a)): `header` is then the scope's own namespace key
+    /// header, under which both bounds of every range read must lie (`header ‖ R::FAMILY`); `false` for a tenant target,
+    /// which range-reads nothing, and for every other purpose. (A flag, not a second copy of the header: the gate lives
+    /// in every transaction future.)
+    limits_namespace: bool,
     /// `FeedDelivery`: the encoded key bytes of the scope's own consumer's cursor rows, up to the partition (2 bytes).
     own_cursor: Option<Vec<u8>>,
     /// `FeedDelivery`: each own cursor row this transaction read, with its `acked_order` and revision (`None`: absent).
@@ -971,9 +976,16 @@ impl ScopeGate {
             };
             authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
         }
+        // SEAM-03 INV-MD-02: (S4.19 T1 slice 2, C5 (a)) a namespace target's LimitsAdmin range reads stay under its own
+        // namespace header, built above from the verified scope; a tenant target has none, so it range-reads nothing
+        let limits_namespace = scope.purpose() == ScopePurpose::LimitsAdmin
+            && t.is_some()
+            && n.is_some()
+            && !header.is_empty();
         Ok(Self {
             purpose: scope.purpose(),
             header,
+            limits_namespace,
             own_cursor,
             cursors: Vec::new(),
             wrote: false,
@@ -1421,7 +1433,9 @@ impl ScopeGate {
     /// Administrative audit purpose both bounds must lie inside ONE partition of `R`'s family under the scope's own
     /// header, `[P, strinc(P)]` with `P = header ‖ FAMILY ‖ u16(partition)`, and the range must not be empty. (S2.7
     /// task 3) Under `BindingAdmin` (nv-stx5's condition 1) both bounds lie inside the scope's bucket's `0x80` prefix
-    /// (`start` under it, `end` no later than its end).
+    /// (`start` under it, `end` no later than its end). (S4.19 T1 slice 2, C5 (a)) Under `LimitsAdmin`, family-generic:
+    /// a namespace target's range lies inside its own `header ‖ R::FAMILY` prefix and is not empty; a tenant target's
+    /// is refused.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` outside the purpose's set, or for an unbounded, empty or foreign-prefix range.
@@ -1467,6 +1481,25 @@ impl ScopeGate {
             && R::FAMILY == FAMILY_ADMIN_AUDIT_BATCH;
         if t2_append && !self.limits_tenant {
             return Err(violation());
+        }
+        if self.purpose == ScopePurpose::LimitsAdmin && !t2_append {
+            // SEAM-03 INV-MD-02: (S4.19 T1 slice 2, nv-stx5's yes, 18 Nov, C5 (a), family-generic arm) both bounds inside
+            // the scope namespace's own `header ‖ R::FAMILY` prefix, the header built by the gate from the verified scope,
+            // and a non-empty range; any family the purpose may range-read (`admit` above), a sub-range included. A
+            // tenant target names no namespace and range-reads nothing
+            if !self.limits_namespace {
+                return Err(violation());
+            }
+            let mut prefix = self.header.clone();
+            prefix.push(R::FAMILY);
+            let end = crate::key::strinc(&prefix)?;
+            if !range.start.starts_with(prefix.as_slice())
+                || range.end.as_slice() > end.as_slice()
+                || range.start >= range.end
+            {
+                return Err(violation());
+            }
+            return Ok(());
         }
         if !is_admin_audit(self.purpose) && !t2_append {
             return Ok(());

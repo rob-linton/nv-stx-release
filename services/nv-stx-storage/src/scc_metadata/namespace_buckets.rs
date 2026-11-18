@@ -15,19 +15,15 @@
 //!   transaction that is rolled back, never committed; keys and range from the scope. Refusals are CP-019's codes as
 //!   they are: `ERR_CONCEALED_NOT_FOUND` for every refused caller and a missing bucket on both routes, and
 //!   `MD_BOUND_EXCEEDED` for a namespace over the list's bound.
-//! - **View (C3; SEAM-14 owner nv-stx7's conditions 7 and 8).** A projection of exactly six fields, never the stored
-//!   body: `namespace_id`, `bucket_id` and `owner_principal` in their text forms (the owner is its opaque principal ID
-//!   only: no login or display name, credential, session or binding), `name` (the stored bytes as UTF-8), `state` as its
-//!   name (`active`, `deleting`) and `generation`, the record's `record_revision` as a decimal string. Nothing else:
-//!   no creation time, versioning, encryption profile, context, policy or pipeline generation, folder flag or provider
-//!   attachment. A name that is not UTF-8, a state code outside those two, a revision of 0, an ID that does not parse
-//!   and a record that names another bucket than its row (or than the one asked) are `ERR_INTERNAL` (500), never mapped,
-//!   made lossy or skipped. The get's ETag is the generation; the list is `{"buckets": [view, ...]}` with no ETag, no
-//!   count and no continuation.
-//! - **Owner's tenant (nv-stx7's condition 9).** Not checked here: the owner principal's home tenant is not in any row
-//!   this scope reads (a `PrincipalId` encodes no tenant, BucketRecord and its context carry none, and the value
-//!   header's owner stamp is the bucket's own), and the `LimitsAdmin` gate pins `0x04` reads to the actor. Reading the
-//!   owner's `0x04` would need a gate change, so nothing is implemented for it (left to the SEAM-14 owner).
+//! - **View (C3; SEAM-14 owner nv-stx7's condition 7 and ruling (b)).** A projection of exactly five fields, never the
+//!   stored body: `namespace_id` and `bucket_id` in their text forms, `name` (the stored bytes as UTF-8), `state` as its
+//!   name (`active`, `deleting`) and `generation`, the record's `record_revision` as a decimal string. Nothing else: no
+//!   owner principal (ruling (b): the owner's home tenant is in no row this scope may read, so it is not shown), creation
+//!   time, versioning, encryption profile, context, policy or pipeline generation, folder flag or provider attachment.
+//!   A name that is not UTF-8, a state code outside those two, a revision of 0, a bucket ID that does not parse and a
+//!   record that names another bucket than its row (or than the one asked) are `ERR_INTERNAL` (500), never mapped, made
+//!   lossy or skipped. The get's ETag is the generation; the list is `{"buckets": [view, ...]}` with no ETag, no count
+//!   and no continuation.
 
 use nv_stx_cp_019_tikv_metadata::namespace_buckets::{
     BucketReader, NamespaceBucket, list_buckets, read_bucket,
@@ -115,8 +111,6 @@ pub(super) fn view_of(b: &NamespaceBucket, scope: &NamespaceScope) -> Option<ser
     if bucket != b.bucket {
         return None;
     }
-    // (nv-stx7's condition 8) the owner is its opaque principal ID only
-    let owner = PrincipalId::from_bytes(id16(&b.record.owner_principal)?).ok()?;
     // a stored name is shown exactly or not at all: never a lossy conversion
     let name = core::str::from_utf8(&b.record.name).ok()?;
     let state = match b.record.state {
@@ -128,7 +122,7 @@ pub(super) fn view_of(b: &NamespaceBucket, scope: &NamespaceScope) -> Option<ser
     if b.revision == 0 {
         return None;
     }
-    // (nv-stx5's C3, nv-stx7's conditions 7 and 8) these six fields and nothing else
+    // (nv-stx5's C3, nv-stx7's condition 7 and ruling (b)) these five fields and nothing else: no owner principal
     Some(serde_json::json!({
         "namespace_id": scope.namespace.to_text(),
         "bucket_id": bucket.to_text(),
@@ -136,7 +130,6 @@ pub(super) fn view_of(b: &NamespaceBucket, scope: &NamespaceScope) -> Option<ser
         "state": state,
         // generations in JSON are decimal strings (SEAM-02)
         "generation": b.revision.to_string(),
-        "owner_principal": owner.to_text(),
     }))
 }
 

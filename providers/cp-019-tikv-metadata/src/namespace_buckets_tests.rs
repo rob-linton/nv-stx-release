@@ -366,14 +366,25 @@ fn s419_t1b_the_list_range_is_the_scope_namespaces_own_prefix_under_the_real_gat
         .encode(&s)
         .unwrap()
     };
+    let gate = nv_stx_metadata::scope_gate::ScopeGate::new(&s).unwrap();
     for k in [foreign(1, NS_OTHER), foreign(9, NS)] {
         assert!(
             !k.starts_with(&b.start),
             "another namespace's key is outside the range"
         );
         assert!(k < b.start || k >= b.end);
+        // (C5 (a)) the gate itself refuses a range that leaves the scope namespace's 0x03 prefix
+        let p = k[..k.len() - 16].to_vec();
+        let foreign_range = nv_stx_metadata::key::KeyRange {
+            end: nv_stx_metadata::key::strinc(&p).unwrap(),
+            start: p,
+        };
+        assert_eq!(
+            code(gate.scan_range::<BucketRecord>(&foreign_range)),
+            md::MD_SCOPE_VIOLATION,
+            "another namespace's range"
+        );
     }
-    let gate = nv_stx_metadata::scope_gate::ScopeGate::new(&s).unwrap();
     gate.scan_range::<BucketRecord>(&b).unwrap();
     assert_eq!(
         code(gate.scan_range::<UsageCounterShard>(&b)),

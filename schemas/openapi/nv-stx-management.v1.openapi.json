@@ -301,16 +301,15 @@
       },
       "BucketView": {
         "additionalProperties": false,
-        "description": "One bucket of a namespace as the Active root of the namespace's tenant reads it (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03): exactly the namespace's ID, the bucket's ID, its name as stored, its state by name, its generation (the record's MD record revision, a JSON decimal string; the get's ETag) and its owner's opaque principal ID. No login or display name, credential, session, binding, creation time, versioning, encryption profile, context, policy or pipeline generation, folder flag or provider attachment",
+        "description": "One bucket of a namespace as the Active root of the namespace's tenant reads it (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03): exactly the namespace's ID, the bucket's ID, its name as stored, its state by name, its generation (the record's MD record revision, a JSON decimal string; the get's ETag). No owner principal (SEAM-14 owner's ruling (b), 18 November 2026), creation time, versioning, encryption profile, context, policy or pipeline generation, folder flag or provider attachment",
         "properties": {
           "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
           "name": { "maxLength": 63, "minLength": 1, "type": "string" },
           "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
-          "owner_principal": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "state": { "enum": ["active", "deleting"], "type": "string" }
         },
-        "required": ["namespace_id", "bucket_id", "name", "state", "generation", "owner_principal"],
+        "required": ["namespace_id", "bucket_id", "name", "state", "generation"],
         "type": "object"
       },
       "ByteRange": {
@@ -4551,7 +4550,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One bucket of a namespace (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_buckets.get in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The Active root of the namespace's tenant only, at its session's principal state generation (the tenant root's implicit mgmt:namespaces.buckets.get, held by no role). {bucket_id} is a bucket ID, never a name. Another tenant's principal, a non-root, a stale session, an unknown or malformed namespace ID, an unknown or malformed bucket ID, a bucket of another namespace and a tombstoned bucket are the same concealed 404. A system principal is authorized by storage's System evaluate first and its path IDs are never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. The view is exactly namespace_id, bucket_id, name, state, generation and owner_principal. No query parameters (any query is 422 MGT_FIELD_INVALID). The ETag is the record's generation (its MD record revision), \"r<generation>\"",
+        "summary": "One bucket of a namespace (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_buckets.get in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The Active root of the namespace's tenant only, at its session's principal state generation (the tenant root's implicit mgmt:namespaces.buckets.get, held by no role). {bucket_id} is a bucket ID, never a name. Another tenant's principal, a non-root, a stale session, an unknown or malformed namespace ID, an unknown or malformed bucket ID, a bucket of another namespace and a tombstoned bucket are the same concealed 404. A system principal is authorized by storage's System evaluate first and its path IDs are never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. The view is exactly namespace_id, bucket_id, name, state and generation (no owner principal). No query parameters (any query is 422 MGT_FIELD_INVALID). The ETag is the record's generation (its MD record revision), \"r<generation>\"",
         "x-nv-stx-action": "mgmt:namespaces.buckets.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,

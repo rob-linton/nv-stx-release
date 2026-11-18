@@ -13,7 +13,8 @@
 //! - **Keys from the scope (C5).** The get's key is the path's bucket ID under the scope's own namespace header
 //!   (`BucketRecordKey::encode` under the transaction's scope), so a bucket of another namespace is simply absent here.
 //!   The list's range is `ScopedRange::<BucketRecord>::family()`, whose bounds the key codec builds from the
-//!   transaction's scope (`ScopedRange::bounds`), never from a request value.
+//!   transaction's scope (`ScopedRange::bounds`), never from a request value; the gate then refuses any range that
+//!   leaves the scope namespace's `0x03` prefix (`ScopeGate::scan_range`'s LimitsAdmin arm, C5 (a)).
 //! - **Read only (C1).** One transaction that writes nothing: the owner check and the reads, all plain (unlocked) reads
 //!   in its one snapshot, then a rollback, never a commit (a failed rollback is logged). Nothing here puts, deletes or
 //!   emits, though the scope's gate would admit an idempotency put and an outbox emit. During an ownership transfer

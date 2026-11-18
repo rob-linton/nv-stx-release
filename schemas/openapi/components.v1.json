@@ -2609,15 +2609,14 @@
       "BucketView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "One bucket of a namespace as the Active root of the namespace's tenant reads it (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03): exactly the namespace's ID, the bucket's ID, its name as stored, its state by name, its generation (the record's MD record revision, a JSON decimal string; the get's ETag) and its owner's opaque principal ID. No login or display name, credential, session, binding, creation time, versioning, encryption profile, context, policy or pipeline generation, folder flag or provider attachment",
-        "required": ["namespace_id", "bucket_id", "name", "state", "generation", "owner_principal"],
+        "description": "One bucket of a namespace as the Active root of the namespace's tenant reads it (S4.19 task 1 slice 2, WP-D3-19; SEAM-03 §3.6.1 BucketRecord 0x03): exactly the namespace's ID, the bucket's ID, its name as stored, its state by name, its generation (the record's MD record revision, a JSON decimal string; the get's ETag). No owner principal (SEAM-14 owner's ruling (b), 18 November 2026), creation time, versioning, encryption profile, context, policy or pipeline generation, folder flag or provider attachment",
+        "required": ["namespace_id", "bucket_id", "name", "state", "generation"],
         "properties": {
           "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
           "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
           "name": { "type": "string", "minLength": 1, "maxLength": 63 },
           "state": { "type": "string", "enum": ["active", "deleting"] },
-          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
-          "owner_principal": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
       "BucketList": {

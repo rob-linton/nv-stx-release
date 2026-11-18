@@ -1869,6 +1869,10 @@ mod installation_admin;
 #[path = "tests_retire_census.rs"]
 mod retire_census;
 
+// (S4.19 T1 slice 2, C5 (a)) the LimitsAdmin family-generic range-read arm
+#[path = "tests_limits_scan.rs"]
+mod limits_scan;
+
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
