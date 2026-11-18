@@ -274,7 +274,9 @@ arch_source    = "MVP §16 L1091 (security audit; one namespace's administrator 
 # audit-only journal door, never from the metadata read path. `action` = the route's MGT audit_code (127 `tenants.get`,
 # 128 `tenants.list`); actor the caller's principal with its session; outcome succeeded. The allowed record is durable
 # before the 200, or the read is refused (fail closed). Details: the granting binding, the get's target tenant, the
-# list's count returned. Tenant-scope callers are not recorded here.
+# list's count returned. Tenant-scope callers are not recorded here. (S4.19 T1 slice 6) Also the namespace reads
+# `tenants.namespaces.list` (129: the tenant and the count) and `namespaces.get` (130: the owner tenant and the
+# namespace, in the optional details field 5); same kind codes.
 [[kind]]
 code           = 0x00010005
 name           = "auz.system_read.allowed"

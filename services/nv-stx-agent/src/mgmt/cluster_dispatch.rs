@@ -381,8 +381,8 @@ impl ClusterDispatch {
         if system::is_system_row(input.row) {
             return self.run_system(session, reresolve, input, request);
         }
-        // (S4.19 T1 slice 5; SEAM-14 §3.22) a system principal's tenant get and list: storage's evaluate, then the
-        // system read, audited ([`system`])
+        // (S4.19 T1 slice 5; SEAM-14 §3.22) a system principal's tenant get and list, and (slice 6) its namespace list
+        // of one tenant and namespace get: storage's evaluate, then the system read, audited ([`system`])
         if system::is_system_tenants_row(input.row)
             && session.principal_home == PrincipalHome::System
         {
@@ -926,6 +926,8 @@ const CONCEALED_TENANT_READS: [&str; 6] = [
 /// system-scope namespace scan exists); a tenant principal's list targets `[its home tenant]` (another tenant's, an
 /// unknown or a malformed tenant ID are the concealed not-found) and its get `[its home tenant, namespace]` (a
 /// namespace of another tenant and an unknown one are refused by storage exactly as a missing one, a malformed ID here).
+/// (S4.19 T1 slices 5 and 6, SEAM-14 §3.22) An allowed system principal's tenant get and list and namespace list and
+/// get are served, audited, by [`ClusterDispatch::system_tenants_read`]; the other rows here keep the planned answer.
 pub(crate) const TENANT_READS: [&str; 8] = [
     "tenants.get",
     "tenants.list",

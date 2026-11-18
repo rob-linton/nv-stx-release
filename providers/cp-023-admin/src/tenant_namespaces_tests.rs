@@ -224,3 +224,125 @@ fn s419_t1d_the_operation_names_are_the_registrys() {
     assert_eq!(INNER_LIST, "metadata.tenant_namespaces.list");
     assert_eq!(INNER_GET, "metadata.namespaces.get");
 }
+
+/// (S4.19 T1 slice 6) The read `op` by a caller homed in `home` (`None`: a system principal) on the
+/// `[System(cluster)]` chain, naming `param` (the list's `tenant_id` or the get's `namespace_id`) as `value`.
+fn system_request(
+    op: &str,
+    home: Option<[u8; 16]>,
+    param: Option<(&str, &str)>,
+) -> DispatchRequest {
+    let mut r = request(op, home, TENANT);
+    r.target_chain = vec![sref(ScopeKind::System, CLUSTER)];
+    r.path_params = param
+        .map(|(name, value)| {
+            vec![dispatch::PathParam {
+                name: name.into(),
+                value: value.into(),
+            }]
+        })
+        .unwrap_or_default();
+    r
+}
+
+/// ALLOW (S4.19 T1 slice 6; SEAM-14 §3.22): a system caller's list (with `tenant_id`) and get (with `namespace_id`) on
+/// the `[System]` chain are forwarded once as the inner system reads (the chain, fields 4 and 14 and the path
+/// parameter as sent, no field 3), and CP-019's answers pass through as they are: the 200, the plain 404 of a missing
+/// namespace (never concealed), the list's `MD_BOUND_EXCEEDED` and the 503 of no catalog.
+#[test]
+fn s419_t1f_a_system_callers_namespace_read_is_forwarded_as_the_system_read() {
+    for (op, inner, param) in [
+        (
+            LIST_OPERATION,
+            INNER_SYSTEM_LIST,
+            (PARAM_TENANT_ID, "tn_any"),
+        ),
+        (
+            GET_OPERATION,
+            INNER_SYSTEM_GET,
+            (PARAM_NAMESPACE_ID, "ns_any"),
+        ),
+    ] {
+        let fwd = ok(r#"{"namespaces":[]}"#);
+        let req = system_request(op, None, Some(param));
+        let r = read(&req, &fwd);
+        assert_eq!((r.status, r.etag_revision), (200, None), "{op}");
+        assert_eq!(r.body, fwd.answer.as_ref().unwrap().body);
+        let sent = fwd.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].operation, inner);
+        assert_eq!(sent[0].target_chain, req.target_chain);
+        assert_eq!(sent[0].principal, req.principal);
+        assert_eq!(sent[0].path_params, req.path_params);
+        assert_eq!(sent[0].principal_state_generation, 7);
+        assert!(sent[0].authority.is_none() && sent[0].if_match.is_none());
+        for code in [
+            auz::AUZ_NOT_FOUND,
+            nv_stx_errors::md::MD_BOUND_EXCEEDED,
+            err::ERR_DEPENDENCY_UNAVAILABLE,
+        ] {
+            let refused = answering(dispatch::problem_response(code, &[0x41; 16]).unwrap());
+            let r = read(&req, &refused);
+            assert_eq!(
+                shown(&r),
+                shown(refused.answer.as_ref().unwrap()),
+                "{op} {code}"
+            );
+        }
+    }
+}
+
+/// DENY (S4.19 T1 slice 6): on the `[System]` chain a tenant principal (the tenant root included) is the system deny;
+/// a list without `tenant_id` or with `namespace_id`, a get without `namespace_id` or with `tenant_id`, two
+/// parameters, a body, an If-Match, field 14 of 0 and a chain naming another cluster than the session's authority are
+/// malformed; a query is 422. Nothing is forwarded. PRESERVE: the tenant path is unchanged (a system principal on a
+/// tenant chain is still the system deny, a tenant caller of another tenant the concealed 404: tested above).
+#[test]
+fn s419_t1f_a_system_namespace_read_of_another_caller_or_shape_forwards_nothing() {
+    let deny = shown(&refuse(auz::AUZ_DENIED, &[0x41; 16]));
+    let list_p = Some((PARAM_TENANT_ID, "tn_x"));
+    let get_p = Some((PARAM_NAMESPACE_ID, "ns_x"));
+    let mut cases: Vec<(DispatchRequest, u32)> = vec![
+        (system_request(LIST_OPERATION, Some(TENANT), list_p), 403),
+        (system_request(GET_OPERATION, Some(TENANT), get_p), 403),
+        (system_request(LIST_OPERATION, None, None), 400),
+        (system_request(GET_OPERATION, None, None), 400),
+        (system_request(LIST_OPERATION, None, get_p), 400),
+        (system_request(GET_OPERATION, None, list_p), 400),
+    ];
+    let mut r = system_request(GET_OPERATION, None, get_p);
+    r.path_params.push(dispatch::PathParam {
+        name: PARAM_TENANT_ID.into(),
+        value: "tn_x".into(),
+    });
+    cases.push((r, 400));
+    let mut r = system_request(LIST_OPERATION, None, list_p);
+    r.body = b"{}".to_vec();
+    cases.push((r, 400));
+    let mut r = system_request(GET_OPERATION, None, get_p);
+    r.if_match = Some(1);
+    cases.push((r, 400));
+    let mut r = system_request(LIST_OPERATION, None, list_p);
+    r.principal_state_generation = 0;
+    cases.push((r, 400));
+    let mut r = system_request(GET_OPERATION, None, get_p);
+    r.target_chain[0].id = vec![0x0d; 16];
+    cases.push((r, 400));
+    let mut r = system_request(LIST_OPERATION, None, list_p);
+    r.query = vec![dispatch::PathParam {
+        name: "page_size".into(),
+        value: "1".into(),
+    }];
+    cases.push((r, 422));
+    for (i, (req, status)) in cases.iter().enumerate() {
+        let fwd = ok(r#"{"namespaces":[]}"#);
+        let r = read(req, &fwd);
+        assert_eq!(r.status, *status, "case {i}");
+        if *status == 403 {
+            assert_eq!(shown(&r), deny, "case {i}");
+        }
+        assert!(fwd.sent.borrow().is_empty(), "case {i}: nothing forwarded");
+    }
+    assert_eq!(INNER_SYSTEM_LIST, "metadata.system_tenant_namespaces.list");
+    assert_eq!(INNER_SYSTEM_GET, "metadata.system_namespaces.get");
+}

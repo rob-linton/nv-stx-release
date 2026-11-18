@@ -458,13 +458,20 @@ fn s58_i_a_provider_origin_is_refused_before_anything_is_read() {
 /// each answer naming its granting binding (echo field 10). DENY (`CONCEALED`, the system deny): no binding (the system
 /// root included: its implicit role holds no tenant read), a Revoked binding, an expired one (its `not_after_ns` and a
 /// `NotAfterMs` condition), a not-yet-active one (`NotBeforeMs`), another principal's, and the other System role
-/// (`system.infrastructure-admin`). STALE: a moved session generation.
+/// (`system.infrastructure-admin`). STALE: a moved session generation. (S4.19 T1 slice 6) The same, case for case, for
+/// `mgmt:tenants.namespaces.list` and `mgmt:namespaces.get`.
 #[test]
 fn s419_t1e_the_tenant_reads_are_decided_by_a_super_admin_or_read_only_binding_alone() {
     use nv_stx_auth::catalogue::{ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN};
     let cond = |c| BindingCondition { condition: Some(c) };
     let ns = |ms: u64| ms * 1_000_000;
-    for action in ["mgmt:tenants.get", "mgmt:tenants.list"] {
+    // (S4.19 T1 slice 6, conditions 5 and 8) and the namespace reads, case for case
+    for action in [
+        "mgmt:tenants.get",
+        "mgmt:tenants.list",
+        "mgmt:tenants.namespaces.list",
+        "mgmt:namespaces.get",
+    ] {
         let r = srq(fresh(), action, GEN);
         for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_SYSTEM_READ_ONLY] {
             let d = system_deps();

@@ -46,8 +46,9 @@ pub const INNER_SYSTEM_LIST: &str = "metadata.system_tenants.list";
 /// The get's one path parameter on the system path.
 pub const PARAM_TENANT_ID: &str = "tenant_id";
 
-/// (S4.19 T1 slice 5) The cluster a `[System(cluster)]` chain names, if that is the chain.
-fn system_chain(chain: &[dispatch::ScopeRef]) -> Option<[u8; 16]> {
+/// (S4.19 T1 slice 5) The cluster a `[System(cluster)]` chain names, if that is the chain. (Slice 6) Also the namespace
+/// reads' System branch ([`crate::tenant_namespaces`]).
+pub(crate) fn system_chain(chain: &[dispatch::ScopeRef]) -> Option<[u8; 16]> {
     let [s] = chain else { return None };
     if s.kind != ScopeKind::System as i32 {
         return None;
@@ -133,6 +134,26 @@ fn read_system(
     get: bool,
     cluster: [u8; 16],
 ) -> DispatchResponse {
+    let (param, inner) = if get {
+        (Some(PARAM_TENANT_ID), INNER_SYSTEM_GET)
+    } else {
+        (None, INNER_SYSTEM_LIST)
+    };
+    forward_system(request, forward, id, cluster, param, inner)
+}
+
+/// (S4.19 T1 slice 5) A system caller's read on the `[System(cluster)]` chain (module docs): the checks, then the inner
+/// `inner` forwarded with the same fields. `param` is the one path parameter the route carries (`None`: none). (Slice 6)
+/// Shared with the namespace reads' System branch ([`crate::tenant_namespaces`]), each with its own parameter and inner
+/// operation.
+pub(crate) fn forward_system(
+    request: &DispatchRequest,
+    forward: &dyn MetadataForward,
+    id: &[u8; 16],
+    cluster: [u8; 16],
+    param: Option<&str>,
+    inner: &str,
+) -> DispatchResponse {
     use nv_stx_types::principal::AuthorityScope;
     let Some(principal) = reader_of(request) else {
         return refuse(err::ERR_MALFORMED_MESSAGE, id);
@@ -141,9 +162,9 @@ fn read_system(
     if !matches!(principal.authority, AuthorityScope::Cluster(c) if *c.as_bytes() == cluster) {
         return refuse(err::ERR_MALFORMED_MESSAGE, id);
     }
-    let params_ok = match request.path_params.as_slice() {
-        [p] => get && p.name == PARAM_TENANT_ID,
-        [] => !get,
+    let params_ok = match (param, request.path_params.as_slice()) {
+        (Some(name), [p]) => p.name == name,
+        (None, []) => true,
         _ => false,
     };
     if request.if_match.is_some() || !request.body.is_empty() || !params_ok {
@@ -151,9 +172,7 @@ fn read_system(
     }
     // SEAM-14 INV-AUZ-17: the System target is a system principal's only; a tenant principal there is the system deny
     if principal.home != PrincipalHome::System {
-        tracing::info!(
-            "cp-023: system tenant read refused: a tenant principal on the System chain"
-        );
+        tracing::info!("cp-023: system read refused: a tenant principal on the System chain");
         return refuse(auz::AUZ_DENIED, id);
     }
     if !request.query.is_empty() {
@@ -161,12 +180,7 @@ fn read_system(
     }
     let inner = DispatchRequest {
         request_id: request.request_id.clone(),
-        operation: if get {
-            INNER_SYSTEM_GET
-        } else {
-            INNER_SYSTEM_LIST
-        }
-        .to_owned(),
+        operation: inner.to_owned(),
         target_chain: request.target_chain.clone(),
         principal: request.principal.clone(),
         deadline_unix_ms: request.deadline_unix_ms,
@@ -178,7 +192,7 @@ fn read_system(
         Forwarded::Answered(r) => r,
         // a read wrote nothing whatever became of it: retry
         Forwarded::NotSent | Forwarded::Unknown => {
-            tracing::warn!("cp-023: system tenant read not answered by CP-019");
+            tracing::warn!("cp-023: system read not answered by CP-019");
             refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id)
         }
     }

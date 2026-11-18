@@ -381,14 +381,21 @@ fn system_binding(role: [u8; 16]) -> HeldBinding {
 /// tenant read), a Revoked binding, an expired one (`not_after_ns` and a `NotAfter` condition), a not-yet-active one
 /// (`NotBefore`), another principal's, one at Tenant scope, and the other System role
 /// (`system.infrastructure-admin`); a tenant-home principal holding the binding (flagged root too: the tenant root) is
-/// `SystemOnly`.
+/// `SystemOnly`. (S4.19 T1 slice 6, conditions 5 and 8) The same, case for case, for the namespace reads
+/// `mgmt:tenants.namespaces.list` and `mgmt:namespaces.get`.
 #[test]
 fn s419_t1e_only_super_admin_and_read_only_bindings_hold_the_tenant_reads() {
     use crate::catalogue::{
-        ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN,
+        ACTION_NAMESPACES_GET, ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST, ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN,
     };
     let now_ms = NOW / 1_000_000;
-    for id in [ACTION_TENANTS_GET, ACTION_TENANTS_LIST] {
+    for id in [
+        ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST,
+        ACTION_TENANT_NAMESPACES_LIST,
+        ACTION_NAMESPACES_GET,
+    ] {
         let a: ActionId = id.parse().unwrap();
         for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_SYSTEM_READ_ONLY] {
             let b = system_binding(role);
@@ -464,21 +471,30 @@ fn s419_t1e_only_super_admin_and_read_only_bindings_hold_the_tenant_reads() {
 
 /// (S4.19 T1 slice 5) The closed sets. DENY: a custom role (a CSPRNG-shaped RoleId naming no built-in role, whatever it
 /// was meant to be a preset of) grants no tenant read, and the namespace role bound at System grants nothing; a
-/// super-admin binding reaches no Tenant-scope action outside `SYSTEM_TENANT_READ_ACTIONS` (the tenant user, namespace
-/// and bucket reads are `UnknownAction` on the System target). `system.read-only` holds reads only: every action it
+/// super-admin binding reaches no Tenant-scope action outside `SYSTEM_TENANT_READ_ACTIONS` (the tenant user and bucket
+/// reads are `UnknownAction` on the System target). `system.read-only` holds reads only: every action it
 /// holds is a `.get` / `.list`, and its binding is refused every catalogue action that is not one of its reads.
+/// (S4.19 T1 slice 6, condition 5: a deliberate change of the closed set, not a weakening) The set is exactly the tenant
+/// reads and the namespace reads `mgmt:tenants.namespaces.list` / `mgmt:namespaces.get`, which a custom role cannot
+/// grant either.
 #[test]
 fn s419_t1e_a_custom_role_cannot_widen_and_read_only_holds_no_write() {
     use crate::catalogue::{
-        ACTION_TENANT_USERS_GET, ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ROLE_SYSTEM_READ_ONLY,
-        ROLE_SYSTEM_SUPER_ADMIN, SYSTEM_TENANT_READ_ACTIONS,
+        ACTION_NAMESPACES_GET, ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANT_USERS_GET,
+        ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ROLE_SYSTEM_READ_ONLY, ROLE_SYSTEM_SUPER_ADMIN,
+        SYSTEM_TENANT_READ_ACTIONS,
     };
     let custom = [
         0x8E, 0x21, 0x4F, 0x07, 0xA9, 0x33, 0x5D, 0xC2, 0x10, 0x9B, 0x66, 0x4E, 0xD1, 0x72, 0x01,
         0x05,
     ];
     assert!(crate::catalogue::builtin_role(&RoleId::from_bytes(custom).unwrap()).is_none());
-    for id in [ACTION_TENANTS_GET, ACTION_TENANTS_LIST] {
+    for id in [
+        ACTION_TENANTS_GET,
+        ACTION_TENANTS_LIST,
+        ACTION_TENANT_NAMESPACES_LIST,
+        ACTION_NAMESPACES_GET,
+    ] {
         let a: ActionId = id.parse().unwrap();
         assert_eq!(
             ask(SYS, false, &a, &[system_binding(custom)]),
@@ -493,14 +509,18 @@ fn s419_t1e_a_custom_role_cannot_widen_and_read_only_holds_no_write() {
     }
     assert_eq!(
         SYSTEM_TENANT_READ_ACTIONS,
-        [ACTION_TENANTS_GET, ACTION_TENANTS_LIST]
+        [
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANT_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET
+        ]
     );
     for id in [
         ACTION_TENANT_USERS_GET,
         crate::catalogue::ACTION_TENANT_USERS_LIST,
         crate::catalogue::ACTION_NAMESPACE_BUCKETS_GET,
-        crate::catalogue::ACTION_TENANT_NAMESPACES_LIST,
-        crate::catalogue::ACTION_NAMESPACES_GET,
+        crate::catalogue::ACTION_NAMESPACE_BUCKETS_LIST,
     ] {
         let a: ActionId = id.parse().unwrap();
         assert_eq!(
@@ -514,7 +534,15 @@ fn s419_t1e_a_custom_role_cannot_widen_and_read_only_holds_no_write() {
     assert_eq!(ro.name, "system.read-only");
     assert_eq!(ro.scope_kind, ScopeKind::System);
     assert!(ro.system_only);
-    assert_eq!(ro.actions, [ACTION_TENANTS_GET, ACTION_TENANTS_LIST]);
+    assert_eq!(
+        ro.actions,
+        [
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANT_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET
+        ]
+    );
     assert!(
         ro.actions
             .iter()

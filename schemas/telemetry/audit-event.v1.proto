@@ -532,12 +532,14 @@ message MgtSystemRoleBindingCreated {
 // auz.system_read.allowed (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026): a system-role caller's tenant
 // read, recorded by the agent on its J1 node stream before the 200. The actor (field 8) is the caller with its session;
 // the action (field 10) the route's MGT audit_code: 127 tenants.get (tenant_id set, returned absent), 128 tenants.list
-// (tenant_id empty, returned present).
+// (tenant_id empty, returned present). (S4.19 T1 slice 6) 129 tenants.namespaces.list (tenant_id set, returned present),
+// 130 namespaces.get (tenant_id the namespace's owner tenant, namespace_id set, returned absent).
 message AuzSystemReadAllowed {
   MgtCommon common = 1;                         // required
   bytes binding_id = 2;                         // 16 B: the System-scope RoleBinding that granted the read, never zero
-  bytes tenant_id = 3;                          // tenants.get: 16 B, the tenant read, never zero; tenants.list: empty
-  optional uint32 returned = 4;                 // tenants.list: the tenants answered (0-256); absent on tenants.get
+  bytes tenant_id = 3;                          // the gets and tenants.namespaces.list: 16 B, never zero; tenants.list: empty
+  optional uint32 returned = 4;                 // the lists: the rows answered (0-256); absent on the gets
+  bytes namespace_id = 5;                       // namespaces.get: 16 B, never zero; empty on every other route
 }
 
 enum AuzSystemReadDenial {

@@ -2323,7 +2323,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: None,
+        audit_code: Some(129),
     },
     crate::route::RouteSpec {
         operation: crate::route::OperationName("namespaces.get"),
@@ -2342,6 +2342,6 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: None,
+        audit_code: Some(130),
     },
 ];

@@ -436,6 +436,7 @@ fn s419_t1e_allow_super_admin_and_read_only_list_every_tenant_and_get_any() {
                     binding,
                     tenant: None,
                     returned: Some(2),
+                    namespace: None,
                 }
             )]
         );
@@ -464,6 +465,7 @@ fn s419_t1e_allow_super_admin_and_read_only_list_every_tenant_and_get_any() {
                         binding,
                         tenant: Some(t),
                         returned: None,
+                        namespace: None,
                     }
                 )]
             );

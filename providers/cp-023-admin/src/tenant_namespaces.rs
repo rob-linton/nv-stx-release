@@ -8,9 +8,9 @@
 //! 1. The target chain is exactly `[tenant]` for the list and `[tenant, namespace]` for the get (the agent fills the
 //!    caller's home tenant and the path's namespace), fields 3 and 4 agree on a cluster authority and field 14 is not 0;
 //!    no body, no `If-Match` and no path parameter (the IDs are the chain): anything else is malformed.
-//! 2. A system principal is the system deny `AUZ_DENIED`, never the concealed not-found (SEAM-14 owner nv-stx7's
-//!    condition 5): the agent answers an authorized one `ERR_FEATURE_PLANNED` after storage's evaluate and sends nothing
-//!    here, so one reaching CP-023 carries no `ALLOW` CP-023 can see.
+//! 2. A system principal on a tenant chain is the system deny `AUZ_DENIED`, never the concealed not-found (SEAM-14 owner
+//!    nv-stx7's condition 5): the agent sends an authorized system caller on a `[System]` chain (below), so one reaching
+//!    CP-023 on a tenant chain carries no `ALLOW` CP-023 can see.
 //! 3. A tenant principal of another tenant than the chain's: the concealed not-found on the list and the get alike,
 //!    the answer a missing tenant or namespace gets (nv-stx7's condition 1; SEAM-03 owner nv-stx5's (a): refused before
 //!    any read).
@@ -18,6 +18,15 @@
 //! 5. The inner request carries the same `request_id`, chain, principal, deadline and field 14. CP-019's answer is passed
 //!    through as it is; a forward that sent nothing or got no answer is `ERR_DEPENDENCY_UNAVAILABLE` (a read wrote
 //!    nothing: retry).
+//!
+//! (S4.19 T1 slice 6; SEAM-14 §3.22, nv-stx7's yes of 18 November 2026) A system caller's read arrives on a
+//! `[System(cluster)]` chain, after the agent's System evaluate allowed it (a `system.super-admin` or `system.read-only`
+//! binding), with the checks of the system tenant read ([`crate::tenants::forward_system`]): the list carries exactly
+//! the path parameter `tenant_id`, the get exactly `namespace_id`; a tenant principal on that chain is the system deny;
+//! any query is `MGT_FIELD_INVALID`. It forwards the inner `metadata.system_tenant_namespaces.list` /
+//! `metadata.system_namespaces.get` with the same fields and the path parameter; CP-019's answer (the plain 404 of a
+//! missing tenant or namespace, the list's `MD_BOUND_EXCEEDED`, the 503 of no catalog) passes through as it is. The
+//! decision is never CP-023's, and the tenant path above is unchanged.
 
 use nv_stx_errors::{auz, err};
 use nv_stx_mgmt_api::dispatch::{DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
@@ -33,6 +42,13 @@ pub const GET_OPERATION: &str = "namespaces.get";
 /// The inner operations CP-019 serves for them (storage's allowlist rows for CP-023).
 pub const INNER_LIST: &str = "metadata.tenant_namespaces.list";
 pub const INNER_GET: &str = "metadata.namespaces.get";
+/// (S4.19 T1 slice 6) The inner operations CP-019 serves for a system caller (storage's allowlist rows for CP-023).
+pub const INNER_SYSTEM_LIST: &str = "metadata.system_tenant_namespaces.list";
+pub const INNER_SYSTEM_GET: &str = "metadata.system_namespaces.get";
+/// (S4.19 T1 slice 6) The list's path parameter on the system path.
+pub const PARAM_TENANT_ID: &str = "tenant_id";
+/// (S4.19 T1 slice 6) The get's path parameter on the system path.
+pub const PARAM_NAMESPACE_ID: &str = "namespace_id";
 
 /// The tenant a `[tenant, namespace]` (`get`) or `[tenant]` chain names, or `None` for any other chain or an all-zero
 /// ID.
@@ -65,6 +81,15 @@ pub fn read(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispatc
         };
     };
     let get = request.operation == GET_OPERATION;
+    // (S4.19 T1 slice 6) a system caller's read on the `[System]` chain (module docs); the tenant path below is untouched
+    if let Some(cluster) = crate::tenants::system_chain(&request.target_chain) {
+        let (param, inner) = if get {
+            (PARAM_NAMESPACE_ID, INNER_SYSTEM_GET)
+        } else {
+            (PARAM_TENANT_ID, INNER_SYSTEM_LIST)
+        };
+        return crate::tenants::forward_system(request, forward, &id, cluster, Some(param), inner);
+    }
     let (Some(tenant), Some(principal)) =
         (tenant_of(&request.target_chain, get), reader_of(request))
     else {

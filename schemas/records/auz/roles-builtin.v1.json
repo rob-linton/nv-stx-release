@@ -50,7 +50,9 @@
         "mgmt:tenants.limits.update",
         "mgmt:system.role_bindings.create",
         "mgmt:tenants.get",
-        "mgmt:tenants.list"
+        "mgmt:tenants.list",
+        "mgmt:tenants.namespaces.list",
+        "mgmt:namespaces.get"
       ],
       "never_combined_with": []
     },
@@ -61,7 +63,9 @@
       "system_only": true,
       "actions": [
         "mgmt:tenants.get",
-        "mgmt:tenants.list"
+        "mgmt:tenants.list",
+        "mgmt:tenants.namespaces.list",
+        "mgmt:namespaces.get"
       ],
       "never_combined_with": []
     }

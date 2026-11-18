@@ -1274,50 +1274,12 @@ fn namespace_paths(tenant: &str, namespace: &str) -> [(String, &'static str); 2]
     ]
 }
 
-/// S4.19 task 1 slice 4, DENY (SEAM-14 owner nv-stx7's condition 5): a system principal that HOLDS the action (storage's
-/// System evaluate answers `ALLOW`, stubbed here: no System role holds it today) gets `ERR_FEATURE_PLANNED` (501) on the
-/// namespace list and get, after exactly one evaluate for the row's own action, and never the concealed not-found: for
-/// a tenant or namespace that names none and for malformed IDs alike, the path's IDs are never read. Nothing is sent to
-/// CP-023.
-#[test]
-fn s419_t1d_an_authorized_system_principal_gets_planned_never_a_404_on_namespace_reads() {
-    let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
-    let unknown_t = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
-    let n = nv_stx_types::id::NamespaceId::from_bytes([0x81; 16])
-        .unwrap()
-        .to_text();
-    let unknown_n = nv_stx_types::id::NamespaceId::from_bytes([0x7E; 16])
-        .unwrap()
-        .to_text();
-    let mut cases = Vec::new();
-    for (tenant, namespace) in [
-        (t.as_str(), n.as_str()),
-        (unknown_t.as_str(), unknown_n.as_str()),
-        (
-            "tn_zzzzzzzzzzzzzzzzzzzzzzzzzz",
-            "ns_zzzzzzzzzzzzzzzzzzzzzzzzzz",
-        ),
-    ] {
-        cases.extend(namespace_paths(tenant, namespace));
-    }
-    for (path, action) in cases {
-        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
-        let i = input(&path, &params, None);
-        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
-        let refused = r.unwrap_err();
-        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
-        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
-        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
-        assert_eq!(s.asks(), 1, "{path}");
-        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
-        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
-        assert!(s.forwards.lock().unwrap().is_empty());
-    }
-}
+// (S4.19 T1 slice 6) An authorized system principal's namespace list and get are served since SEAM-14 §3.22 (no longer
+// `ERR_FEATURE_PLANNED`): `cluster_dispatch_system_namespaces_tests` proves them through the real CP-023 route.
 
 /// S4.19 task 1 slice 4, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers
-/// `CONCEALED`, as it does for every system principal today) gets the system deny, the `AUZ_DENIED` 403 problem, on the
-/// namespace list and get; never a 404. Nothing is sent to CP-023.
+/// `CONCEALED`: no Active `system.super-admin` or `system.read-only` binding, S4.19 T1 slice 6) gets the system deny, the
+/// `AUZ_DENIED` 403 problem, on the namespace list and get; never a 404. Nothing is sent to CP-023.
 #[test]
 fn s419_t1d_an_unauthorized_system_principal_gets_the_system_deny_on_namespace_reads() {
     let t = TenantId::from_bytes([0x61; 16]).unwrap().to_text();

@@ -144,6 +144,10 @@ pub const CODES: &[(u32, &str)] = &[
     // carry the code as the racks read's 102 does
     (127, "tenants.get"),
     (128, "tenants.list"),
+    // S4.19 T1 slice 6 (nv-stx3 as SEAM-18 owner, the audit ledger, 18 November 2026): a system-role caller's namespace
+    // list of one tenant and namespace get, audited as the tenant reads (auz.system_read.*)
+    (129, "tenants.namespaces.list"),
+    (130, "namespaces.get"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

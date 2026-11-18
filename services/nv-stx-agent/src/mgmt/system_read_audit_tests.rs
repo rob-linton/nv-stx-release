@@ -60,6 +60,8 @@ fn read(action: u32, outcome: ReadOutcome) -> SystemRead {
 
 /// ALLOW: the allowed get (binding and tenant), the allowed list (binding and count) and the denied list (the real
 /// reason, the client's code) are each byte-identical to the reference golden built from the same inputs, and decode.
+/// (S4.19 T1 slice 6) So are the allowed namespace list (tenant and count) and namespace get (owner tenant and
+/// namespace); the tenant reads' goldens are unchanged (details field 5 absent).
 #[test]
 fn s419_t1e_system_read_events_match_the_reference_goldens() {
     const T0: i64 = 1_793_000_000_123_456_789;
@@ -72,6 +74,7 @@ fn s419_t1e_system_read_events_match_the_reference_goldens() {
                     binding: eid(189),
                     tenant: Some(id(*b"rq", 0x0d)),
                     returned: None,
+                    namespace: None,
                 },
             ),
             "kind-auz-system-read-allowed-get",
@@ -84,6 +87,7 @@ fn s419_t1e_system_read_events_match_the_reference_goldens() {
                     binding: eid(190),
                     tenant: None,
                     returned: Some(0),
+                    namespace: None,
                 },
             ),
             "kind-auz-system-read-allowed-list",
@@ -92,6 +96,34 @@ fn s419_t1e_system_read_events_match_the_reference_goldens() {
             91,
             read(ACTION_TENANTS_LIST, ReadOutcome::Denied(Denial::NoGrant)),
             "kind-auz-system-read-denied",
+        ),
+        // (S4.19 T1 slice 6) the namespace list (its tenant and its count) and the namespace get (the owner tenant and
+        // the namespace, in details field 5)
+        (
+            92,
+            read(
+                ACTION_TENANTS_NAMESPACES_LIST,
+                ReadOutcome::Allowed {
+                    binding: eid(192),
+                    tenant: Some(id(*b"rq", 0x0d)),
+                    returned: Some(1),
+                    namespace: None,
+                },
+            ),
+            "kind-auz-system-read-allowed-namespaces-list",
+        ),
+        (
+            93,
+            read(
+                ACTION_NAMESPACES_GET,
+                ReadOutcome::Allowed {
+                    binding: eid(193),
+                    tenant: Some(id(*b"rq", 0x0d)),
+                    returned: None,
+                    namespace: Some(id(*b"ns", 3)),
+                },
+            ),
+            "kind-auz-system-read-allowed-namespace-get",
         ),
     ] {
         let ev = event(eid(n), id(*b"nd", 1), T0 + i64::from(n), &r);
@@ -102,7 +134,9 @@ fn s419_t1e_system_read_events_match_the_reference_goldens() {
 }
 
 /// DENY: an allowed record with no binding, a get without its tenant and a list without its count are refused by the
-/// codec (so no such record is ever written, and the read they stand for is refused).
+/// codec (so no such record is ever written, and the read they stand for is refused). (S4.19 T1 slice 6) So are a
+/// namespace get without its namespace or tenant, a namespace list without its count or naming a namespace, a tenant
+/// get naming a namespace and an action of no system read.
 #[test]
 fn s419_t1e_a_system_read_record_outside_its_form_is_refused() {
     for r in [
@@ -112,6 +146,7 @@ fn s419_t1e_a_system_read_record_outside_its_form_is_refused() {
                 binding: [0; 16],
                 tenant: Some(id(*b"tn", 1)),
                 returned: None,
+                namespace: None,
             },
         ),
         read(
@@ -120,6 +155,7 @@ fn s419_t1e_a_system_read_record_outside_its_form_is_refused() {
                 binding: eid(1),
                 tenant: None,
                 returned: None,
+                namespace: None,
             },
         ),
         read(
@@ -128,6 +164,63 @@ fn s419_t1e_a_system_read_record_outside_its_form_is_refused() {
                 binding: eid(1),
                 tenant: None,
                 returned: Some(257),
+                namespace: None,
+            },
+        ),
+        // (S4.19 T1 slice 6) a namespace get without its namespace or its tenant, a namespace list without its count or
+        // naming a namespace, a tenant get naming a namespace, and an action of no system read
+        read(
+            ACTION_NAMESPACES_GET,
+            ReadOutcome::Allowed {
+                binding: eid(1),
+                tenant: Some(id(*b"tn", 1)),
+                returned: None,
+                namespace: None,
+            },
+        ),
+        read(
+            ACTION_NAMESPACES_GET,
+            ReadOutcome::Allowed {
+                binding: eid(1),
+                tenant: None,
+                returned: None,
+                namespace: Some(id(*b"ns", 3)),
+            },
+        ),
+        read(
+            ACTION_TENANTS_NAMESPACES_LIST,
+            ReadOutcome::Allowed {
+                binding: eid(1),
+                tenant: Some(id(*b"tn", 1)),
+                returned: None,
+                namespace: None,
+            },
+        ),
+        read(
+            ACTION_TENANTS_NAMESPACES_LIST,
+            ReadOutcome::Allowed {
+                binding: eid(1),
+                tenant: Some(id(*b"tn", 1)),
+                returned: Some(1),
+                namespace: Some(id(*b"ns", 3)),
+            },
+        ),
+        read(
+            ACTION_TENANTS_GET,
+            ReadOutcome::Allowed {
+                binding: eid(1),
+                tenant: Some(id(*b"tn", 1)),
+                returned: None,
+                namespace: Some(id(*b"ns", 3)),
+            },
+        ),
+        read(
+            131,
+            ReadOutcome::Allowed {
+                binding: eid(1),
+                tenant: Some(id(*b"tn", 1)),
+                returned: None,
+                namespace: None,
             },
         ),
     ] {
@@ -139,12 +232,15 @@ fn s419_t1e_a_system_read_record_outside_its_form_is_refused() {
         Denial::RestrictedSession,
         Denial::OtherAudience,
     ] {
-        let bytes = record(
-            id(*b"nd", 1),
-            1,
-            &read(ACTION_TENANTS_GET, ReadOutcome::Denied(why)),
-        )
-        .unwrap();
-        assert!(decode(&bytes).is_ok(), "{why:?}");
+        // (S4.19 T1 slice 6) each of the four routes' denied record
+        for action in [
+            ACTION_TENANTS_GET,
+            ACTION_TENANTS_LIST,
+            ACTION_TENANTS_NAMESPACES_LIST,
+            ACTION_NAMESPACES_GET,
+        ] {
+            let bytes = record(id(*b"nd", 1), 1, &read(action, ReadOutcome::Denied(why))).unwrap();
+            assert!(decode(&bytes).is_ok(), "{why:?} {action}");
+        }
     }
 }

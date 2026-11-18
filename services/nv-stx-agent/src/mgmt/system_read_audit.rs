@@ -4,9 +4,13 @@
 //! door, [`super::session_audit`]), never from the metadata read path.
 //!
 //! - Stream and target: `Node(<this node>)`, J1. The target is `tenant` (the get's tenant ID; the list names none).
+//!   (S4.19 T1 slice 6) The namespace list's target is its `tenant`; the namespace get's is the `namespace` (its ID on
+//!   an allowed record; a denied one names none, since the path's ID is never read before the decision).
 //! - Actor: the caller's principal with its cluster session; claim class RuntimeObserved.
-//! - `action`: the route's SEAM-17 MGT audit_code, [`ACTION_TENANTS_GET`] 127 or [`ACTION_TENANTS_LIST`] 128.
-//! - Allowed: outcome succeeded; details the granting binding and the get's tenant or the list's count. Written before
+//! - `action`: the route's SEAM-17 MGT audit_code, [`ACTION_TENANTS_GET`] 127 or [`ACTION_TENANTS_LIST`] 128; (slice 6)
+//!   [`ACTION_TENANTS_NAMESPACES_LIST`] 129 or [`ACTION_NAMESPACES_GET`] 130.
+//! - Allowed: outcome succeeded; details the granting binding and the get's tenant or the list's count; (slice 6) the
+//!   namespace list's tenant and count, the namespace get's owner tenant and namespace (details field 5). Written before
 //!   the 200, durable (one `fdatasync`), or the read is refused: [`super::cluster_dispatch::ClusterDispatch`] answers
 //!   503 and serves nothing.
 //! - Denied: outcome denied with the code the client got (`AUZ_DENIED`); details the real reason, which the client never
@@ -33,6 +37,11 @@ use crate::mgmt::listener::OsEntropy;
 pub(crate) const ACTION_TENANTS_GET: u32 = 127;
 /// `action` of `GET /v1/tenants`: SEAM-17's MGT audit_code 128, `tenants.list`.
 pub(crate) const ACTION_TENANTS_LIST: u32 = 128;
+/// (S4.19 T1 slice 6) `action` of `GET /v1/tenants/{tenant_id}/namespaces`: SEAM-17's MGT audit_code 129,
+/// `tenants.namespaces.list`.
+pub(crate) const ACTION_TENANTS_NAMESPACES_LIST: u32 = 129;
+/// (S4.19 T1 slice 6) `action` of `GET /v1/namespaces/{namespace_id}`: SEAM-17's MGT audit_code 130, `namespaces.get`.
+pub(crate) const ACTION_NAMESPACES_GET: u32 = 130;
 /// The source's `service`, the agent's `svc`.
 const SOURCE_SERVICE: &str = "agent";
 
@@ -67,10 +76,13 @@ pub(crate) enum ReadOutcome {
     Allowed {
         /// The granting binding.
         binding: [u8; 16],
-        /// The get's tenant; `None` on the list.
+        /// The get's tenant, (slice 6) the namespace list's tenant and the namespace get's owner tenant; `None` on the
+        /// tenant list.
         tenant: Option<[u8; 16]>,
-        /// The list's count; `None` on the get.
+        /// The lists' count; `None` on the gets.
         returned: Option<u32>,
+        /// (S4.19 T1 slice 6) The namespace get's namespace; `None` on every other read.
+        namespace: Option<[u8; 16]>,
     },
     /// The read is answered the system deny, for this reason.
     Denied(Denial),
@@ -83,7 +95,8 @@ pub(crate) struct SystemRead {
     pub(crate) principal: [u8; 16],
     /// Its cluster session.
     pub(crate) session: [u8; 16],
-    /// [`ACTION_TENANTS_GET`] or [`ACTION_TENANTS_LIST`].
+    /// [`ACTION_TENANTS_GET`], [`ACTION_TENANTS_LIST`], (slice 6) [`ACTION_TENANTS_NAMESPACES_LIST`] or
+    /// [`ACTION_NAMESPACES_GET`].
     pub(crate) action: u32,
     /// The request's ID.
     pub(crate) request_id: [u8; 16],
@@ -100,12 +113,14 @@ pub(crate) fn refusing_sink() -> SystemReadAudit {
     Arc::new(|_| Err(()))
 }
 
-/// The SEAM-17 operation name of `action`.
+/// The SEAM-17 operation name of `action` (an action of no system read names none, and the codec refuses its record).
 const fn operation_of(action: u32) -> &'static str {
-    if action == ACTION_TENANTS_GET {
-        "tenants.get"
-    } else {
-        "tenants.list"
+    match action {
+        ACTION_TENANTS_GET => "tenants.get",
+        ACTION_TENANTS_LIST => "tenants.list",
+        ACTION_TENANTS_NAMESPACES_LIST => "tenants.namespaces.list",
+        ACTION_NAMESPACES_GET => "namespaces.get",
+        _ => "",
     }
 }
 
@@ -127,11 +142,18 @@ pub(crate) fn event(
         route_registry_version: 1,
         accepted_async: false,
     });
+    // (S4.19 T1 slice 6) the namespace get's target is the namespace; every other read's the tenant
+    let resource_kind = if r.action == ACTION_NAMESPACES_GET {
+        "namespace"
+    } else {
+        "tenant"
+    };
     let (kind_code, outcome, details, target_id) = match r.outcome {
         ReadOutcome::Allowed {
             binding,
             tenant,
             returned,
+            namespace,
         } => (
             AUZ_SYSTEM_READ_ALLOWED,
             Outcome::Succeeded(proto::Succeeded {}),
@@ -140,8 +162,9 @@ pub(crate) fn event(
                 binding_id: binding.to_vec(),
                 tenant_id: tenant.map(|t| t.to_vec()).unwrap_or_default(),
                 returned,
+                namespace_id: namespace.map(|n| n.to_vec()).unwrap_or_default(),
             }),
-            tenant.map(|t| t.to_vec()).unwrap_or_default(),
+            namespace.or(tenant).map(|t| t.to_vec()).unwrap_or_default(),
         ),
         ReadOutcome::Denied(why) => (
             AUZ_SYSTEM_READ_DENIED,
@@ -188,7 +211,7 @@ pub(crate) fn event(
         }),
         target: Some(proto::AuditTarget {
             scope: Some(scope),
-            resource_kind: "tenant".into(),
+            resource_kind: resource_kind.into(),
             resource_id: target_id,
         }),
         action: r.action,

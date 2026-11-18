@@ -203,6 +203,19 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             system_tenants::OP_SYSTEM_TENANTS_LIST,
         ),
+        // S4.19 task 1 slice 6: a system caller's namespace list of one tenant and namespace get (read-only, under the
+        // SystemInventoryRead scope, purpose 44 reused; the system-role decision is the agent's evaluate before it
+        // dispatches)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_namespaces::OP_SYSTEM_TENANT_NAMESPACES_LIST,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_namespaces::OP_SYSTEM_NAMESPACES_GET,
+        ),
         // S4.19 task 1 slice 3: the tenant root's own tenant's users, get and list (read-only, owner-checked by CP-019
         // under the read-only TenantInventoryRead scope, purpose 42; nv-stx5's yes of 18 November 2026)
         (
@@ -1749,6 +1762,15 @@ impl MetadataHandler for ProductHandler {
             system_tenants::OP_SYSTEM_TENANTS_GET | system_tenants::OP_SYSTEM_TENANTS_LIST => {
                 system_tenants::answer(self, &id, request, nv_stx_kernel_clock::read())
             }
+            // S4.19 task 1 slice 6: admitted for CP-023 only (`allowed`); the system-role decision is the agent's
+            system_namespaces::OP_SYSTEM_TENANT_NAMESPACES_LIST
+            | system_namespaces::OP_SYSTEM_NAMESPACES_GET => system_namespaces::answer(
+                self,
+                &self.stand_ins,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+            ),
             tenant_users::OP_TENANT_USERS_GET | tenant_users::OP_TENANT_USERS_LIST => {
                 self.tenant_user_read(&id, request)
             }
@@ -1955,6 +1977,8 @@ mod tenants;
 mod tenant_users;
 // S4.19 task 1 slice 5: a system caller's tenant get and list
 mod system_tenants;
+// S4.19 task 1 slice 6: a system caller's namespace list of one tenant and namespace get
+mod system_namespaces;
 // S4.19 task 1 slice 4: the tenant root's own tenant's namespaces, list and get
 mod tenant_namespaces;
 // S4.19 task 1 slice 2: a namespace's buckets, get and list

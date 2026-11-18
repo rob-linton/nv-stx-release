@@ -1184,7 +1184,8 @@ pub struct MgtAccountChanged {
 
 /// `AuzSystemReadAllowed` (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 November 2026): a system-role caller's
 /// tenant read, recorded by the agent on its J1 node stream before the 200. The actor is the caller with its session;
-/// the action the route's MGT audit_code (127 `tenants.get`, 128 `tenants.list`).
+/// the action the route's MGT audit_code (127 `tenants.get`, 128 `tenants.list`; S4.19 T1 slice 6: 129
+/// `tenants.namespaces.list`, 130 `namespaces.get`).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AuzSystemReadAllowed {
     /// Required.
@@ -1193,12 +1194,17 @@ pub struct AuzSystemReadAllowed {
     /// 16 B: the System-scope RoleBinding that granted the read, never all zero.
     #[prost(bytes = "vec", tag = "2")]
     pub binding_id: Vec<u8>,
-    /// `tenants.get`: 16 B, the tenant read, never all zero; `tenants.list`: empty.
+    /// `tenants.get`, `tenants.namespaces.list` and `namespaces.get`: 16 B, the target tenant, never all zero;
+    /// `tenants.list`: empty.
     #[prost(bytes = "vec", tag = "3")]
     pub tenant_id: Vec<u8>,
-    /// `tenants.list`: the tenants answered (0-256); absent on `tenants.get`.
+    /// `tenants.list` and `tenants.namespaces.list`: the rows answered (0-256); absent on the gets.
     #[prost(uint32, optional, tag = "4")]
     pub returned: Option<u32>,
+    /// (S4.19 T1 slice 6) `namespaces.get`: 16 B, the namespace read, never all zero; empty (absent) on every other
+    /// route, so a tenant read's record is byte-identical to slice 5's.
+    #[prost(bytes = "vec", tag = "5")]
+    pub namespace_id: Vec<u8>,
 }
 
 /// `AuzSystemReadDenial`: why a system caller's read was refused (internal only; the client sees `AUZ_DENIED`).

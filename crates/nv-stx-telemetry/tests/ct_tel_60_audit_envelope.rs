@@ -404,6 +404,8 @@ impl Flat {
                     if let Some(n) = x.returned {
                         f.0.push(format!("{p}returned={n}"));
                     }
+                    // (S4.19 T1 slice 6) the namespace get's namespace; empty bytes are not written
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
                 }
                 Some(Details::AuzSystemReadDenied(x)) => {
                     let p = f.m("details.auz_system_read_denied");

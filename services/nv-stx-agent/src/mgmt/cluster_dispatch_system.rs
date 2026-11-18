@@ -48,17 +48,24 @@
 //!   (binding, the get's tenant or the list's count) to this node's J1 stream before the 200, durable, or the read is
 //!   refused 503 `ERR_DEPENDENCY_UNAVAILABLE` and nothing is served; each such deny writes `auz.system_read.denied` with
 //!   its real reason before the 403 (a failed write is logged, the deny still answered). Tenant callers are unchanged.
+//! - **(S4.19 T1 slice 6) The system namespace reads.** `tenants.namespaces.list` and `namespaces.get` for a system
+//!   principal take the same path (SEAM-14 §3.22, nv-stx7's yes of 18 November 2026, conditions 5-10; SEAM-03 owner
+//!   nv-stx5's yes, purpose 44 reused): the decision for the row's own action first, then CP-023 on the
+//!   `[System(cluster)]` chain with the list's canonical `tenant_id` or the get's canonical `namespace_id` (a malformed
+//!   one is the plain 404, nothing sent), forwarded to CP-019's `metadata.system_tenant_namespaces.list` /
+//!   `metadata.system_namespaces.get`. The allowed record names the list's tenant and count (action 129) or the get's
+//!   owner tenant, read from the 200 it answers, and namespace (action 130).
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
 
 use nv_stx_auth::catalogue::{
-    ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_TENANT_LIMITS_UPDATE, ACTION_TENANTS_GET,
-    ACTION_TENANTS_LIST,
+    ACTION_NAMESPACES_GET, ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_TENANT_LIMITS_UPDATE,
+    ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET, ACTION_TENANTS_LIST,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
-use nv_stx_types::id::IngressGroupId;
+use nv_stx_types::id::{IngressGroupId, NamespaceId};
 
 use super::super::cluster_session::evaluate::{self, SystemPermit, SystemRefused};
 use super::super::system_read_audit::{self as read_audit, Denial, ReadOutcome, SystemRead};
@@ -120,9 +127,86 @@ pub(crate) const OP_TENANTS_LIST: &str = "tenants.list";
 /// The get's path parameter (CP-023's `tenants::PARAM_TENANT_ID`).
 pub(crate) const PARAM_TENANT_ID: &str = "tenant_id";
 
-/// Whether `row` is one of the system tenant reads (module docs, "The system tenant reads").
+/// (S4.19 T1 slice 6) `GET /v1/tenants/{tenant_id}/namespaces` and `GET /v1/namespaces/{namespace_id}` (CP-023's
+/// `tenant_namespaces::LIST_OPERATION` / `GET_OPERATION`): a system principal's namespace reads (module docs, "The system
+/// namespace reads").
+pub(crate) const OP_TENANT_NAMESPACES_LIST: &str = "tenants.namespaces.list";
+pub(crate) const OP_NAMESPACES_GET: &str = "namespaces.get";
+/// The namespace get's path parameter (CP-023's `tenant_namespaces::PARAM_NAMESPACE_ID`).
+pub(crate) const PARAM_NAMESPACE_ID: &str = "namespace_id";
+
+/// Whether `row` is one of the system tenant reads (module docs, "The system tenant reads"), or (S4.19 T1 slice 6) one
+/// of the system namespace reads ("The system namespace reads").
 pub(crate) fn is_system_tenants_row(row: &RouteSpec) -> bool {
-    matches!(row.operation.0, OP_TENANTS_GET | OP_TENANTS_LIST)
+    system_read_route(row).is_some()
+}
+
+/// What the path parameter of a system read names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named {
+    Tenant,
+    Namespace,
+}
+
+/// One system read route: the decision's action, the record's action, the path parameter it reads after the decision
+/// (and what it names), and the array its 200 lists (`None`: a get).
+#[derive(Clone, Copy, Debug)]
+struct SystemReadRoute {
+    action: &'static str,
+    audit_action: u32,
+    param: Option<(&'static str, Named)>,
+    listed: Option<&'static str>,
+}
+
+/// The system read `row` is, if it is one (a closed set: SEAM-14 §3.22's `SYSTEM_TENANT_READ_ACTIONS`).
+fn system_read_route(row: &RouteSpec) -> Option<SystemReadRoute> {
+    let (action, audit_action, param, listed) = match row.operation.0 {
+        OP_TENANTS_GET => (
+            ACTION_TENANTS_GET,
+            read_audit::ACTION_TENANTS_GET,
+            Some((PARAM_TENANT_ID, Named::Tenant)),
+            None,
+        ),
+        OP_TENANTS_LIST => (
+            ACTION_TENANTS_LIST,
+            read_audit::ACTION_TENANTS_LIST,
+            None,
+            Some("tenants"),
+        ),
+        OP_TENANT_NAMESPACES_LIST => (
+            ACTION_TENANT_NAMESPACES_LIST,
+            read_audit::ACTION_TENANTS_NAMESPACES_LIST,
+            Some((PARAM_TENANT_ID, Named::Tenant)),
+            Some("namespaces"),
+        ),
+        OP_NAMESPACES_GET => (
+            ACTION_NAMESPACES_GET,
+            read_audit::ACTION_NAMESPACES_GET,
+            Some((PARAM_NAMESPACE_ID, Named::Namespace)),
+            None,
+        ),
+        _ => return None,
+    };
+    Some(SystemReadRoute {
+        action,
+        audit_action,
+        param,
+        listed,
+    })
+}
+
+/// The canonical ID `text` names as `named`, its 16 bytes; `None` for text that does not parse or not canonically.
+fn canonical_id(named: Named, text: &str) -> Option<[u8; 16]> {
+    match named {
+        Named::Tenant => TenantId::parse_text(text)
+            .ok()
+            .filter(|t| t.to_text() == text)
+            .map(|t| *t.as_bytes()),
+        Named::Namespace => NamespaceId::parse_text(text)
+            .ok()
+            .filter(|n| n.to_text() == text)
+            .map(|n| *n.as_bytes()),
+    }
 }
 
 /// What a System request checked before anything is sent.
@@ -382,14 +466,14 @@ impl ClusterDispatch {
 impl ClusterDispatch {
     /// (S4.19 task 1; SEAM-14 owner nv-stx7's condition 5) A system principal's tenant-scope read
     /// ([`super::TENANT_READS`], except `tenants.get` and `.list`, which are [`Self::system_tenants_read`]'s since S4.19
-    /// T1 slice 5): storage's System evaluate for the row's action, then the answer; nothing is ever sent to CP-023.
-    /// (S4.19 task 1 slice 2) For `namespaces.buckets.get` and `.list`: their namespace and bucket IDs are never read. (Slice 3) And for
-    /// `tenants.users.get` and `.list`: their tenant and principal IDs are never read. (Slice 4) And for
-    /// `tenants.namespaces.list` and `namespaces.get`: their tenant and namespace IDs are never read.
+    /// T1 slice 5, and `tenants.namespaces.list` and `namespaces.get`, its since slice 6): storage's System evaluate for
+    /// the row's action, then the answer; nothing is ever sent to CP-023. (S4.19 task 1 slice 2) For
+    /// `namespaces.buckets.get` and `.list`: their namespace and bucket IDs are never read. (Slice 3) And for
+    /// `tenants.users.get` and `.list`: their tenant and principal IDs are never read.
     ///
     /// - Storage's explicit `ALLOW`: `ERR_FEATURE_PLANNED` (501). No System role holds these Tenant-scope actions
-    ///   (`rbac::system_permission`'s closed set holds only the tenant reads), so storage answers every system principal
-    ///   `CONCEALED`.
+    ///   (`rbac::system_permission`'s closed set holds only the tenant and namespace reads), so storage answers every
+    ///   system principal `CONCEALED`.
     /// - `CONCEALED`: the system deny `AUZ_DENIED`, the same 403 a refused System row gets; never the concealed
     ///   not-found. `STALE` and `UNAVAILABLE` as [`Self::run_system`] answers them.
     /// - Several `If-Match` tags (412), a session of another audience and a restricted session (`AUZ_DENIED`) are refused
@@ -412,7 +496,8 @@ impl ClusterDispatch {
         if session.restriction != Restriction::None {
             return Refused::Code(auz::AUZ_DENIED);
         }
-        // (S4.19 T1 slice 5) `tenants.get` and `.list` are [`Self::system_tenants_read`]'s
+        // (S4.19 T1 slice 5) `tenants.get` and `.list` are [`Self::system_tenants_read`]'s, and (slice 6)
+        // `tenants.namespaces.list` and `namespaces.get`
         let action = match input.row.operation.0 {
             // (S4.19 task 1 slice 2) the namespace bucket reads: the path's namespace and bucket IDs are never read
             "namespaces.buckets.get" => nv_stx_auth::catalogue::ACTION_NAMESPACE_BUCKETS_GET,
@@ -420,9 +505,6 @@ impl ClusterDispatch {
             // (S4.19 task 1 slice 3) the tenant user reads: the path's tenant and principal IDs are never read
             "tenants.users.get" => nv_stx_auth::catalogue::ACTION_TENANT_USERS_GET,
             "tenants.users.list" => nv_stx_auth::catalogue::ACTION_TENANT_USERS_LIST,
-            // (S4.19 task 1 slice 4) the namespace reads: the path's tenant and namespace IDs are never read
-            "tenants.namespaces.list" => nv_stx_auth::catalogue::ACTION_TENANT_NAMESPACES_LIST,
-            "namespaces.get" => nv_stx_auth::catalogue::ACTION_NAMESPACES_GET,
             _ => return Refused::Code(err::ERR_INTERNAL),
         };
         let Ok(action) = action.parse::<ActionId>() else {
@@ -473,11 +555,13 @@ impl ClusterDispatch {
 
 impl ClusterDispatch {
     /// (S4.19 T1 slice 5) A system principal's `tenants.get` or `tenants.list` (module docs, "The system tenant
-    /// reads"); `reresolve` verifies the session again after a `STALE`.
+    /// reads"); (slice 6) and its `tenants.namespaces.list` or `namespaces.get` ("The system namespace reads").
+    /// `reresolve` verifies the session again after a `STALE`.
     ///
     /// # Errors
     /// [`Refused`]: 412, the system deny `AUZ_DENIED`, a session refusal's 401, `MGT_FIELD_INVALID` for a query, the
-    /// plain `AUZ_NOT_FOUND` for a malformed tenant ID, 503 (storage, or an allowed read's record not written).
+    /// plain `AUZ_NOT_FOUND` for a malformed tenant or namespace ID, 503 (storage, or an allowed read's record not
+    /// written).
     pub(super) fn system_tenants_read(
         &self,
         session: &VerifiedClusterSession,
@@ -485,12 +569,10 @@ impl ClusterDispatch {
         input: &RouteInput<'_>,
         request: &RequestId,
     ) -> Result<Routed, Refused> {
-        let get = input.row.operation.0 == OP_TENANTS_GET;
-        let (action, audit_action) = if get {
-            (ACTION_TENANTS_GET, read_audit::ACTION_TENANTS_GET)
-        } else {
-            (ACTION_TENANTS_LIST, read_audit::ACTION_TENANTS_LIST)
+        let Some(route) = system_read_route(input.row) else {
+            return Err(Refused::Code(err::ERR_INTERNAL));
         };
+        let (action, audit_action) = (route.action, route.audit_action);
         let record = |outcome: ReadOutcome| SystemRead {
             principal: *session.principal_id.as_bytes(),
             session: *session.session_id.as_bytes(),
@@ -563,20 +645,22 @@ impl ClusterDispatch {
             );
             return Err(Refused::Code(err::ERR_INTERNAL));
         };
-        // the get's tenant ID is read only after the decision; a malformed one is a tenant with no record
-        let tenant = if get {
-            let [(PARAM_TENANT_ID, text)] = input.params else {
-                return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
-            };
-            let Some(t) = TenantId::parse_text(text)
-                .ok()
-                .filter(|t| t.to_text() == *text)
-            else {
-                return Err(Refused::Code(auz::AUZ_NOT_FOUND));
-            };
-            Some(t)
-        } else {
-            None
+        // the path's tenant or namespace ID is read only after the decision; a malformed one is a tenant or namespace
+        // that does not exist: the plain 404, nothing sent (nv-stx7's condition 7)
+        let named = match route.param {
+            Some((name, kind)) => {
+                let [(p, text)] = input.params else {
+                    return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+                };
+                if *p != name {
+                    return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+                }
+                let Some(id) = canonical_id(kind, text) else {
+                    return Err(Refused::Code(auz::AUZ_NOT_FOUND));
+                };
+                Some((name, kind, id, (*text).to_owned()))
+            }
+            None => None,
         };
         let authority = AuthorityScope::Cluster(cluster);
         let generation = CredentialGeneration::new(CLUSTER_SESSION_CREDENTIAL_GENERATION)
@@ -607,11 +691,13 @@ impl ClusterDispatch {
             deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
             development_epoch: self.development_epoch(),
             principal_state_generation: permit.principal_state_generation(),
-            path_params: tenant
-                .map(|t| {
+            path_params: named
+                .as_ref()
+                .map(|(name, _, _, text)| {
                     vec![PathParam {
-                        name: PARAM_TENANT_ID.to_owned(),
-                        value: t.to_text(),
+                        name: (*name).to_owned(),
+                        // the path's own text, canonical (checked above)
+                        value: text.clone(),
                     }]
                 })
                 .unwrap_or_default(),
@@ -619,7 +705,7 @@ impl ClusterDispatch {
         };
         if dispatch::check_request(&outer).is_err() {
             tracing::error!(
-                "cluster dispatch: the system tenant read's dispatch breaks its own schema; refused"
+                "cluster dispatch: the system read's dispatch breaks its own schema; refused"
             );
             return Err(Refused::Code(err::ERR_INTERNAL));
         }
@@ -628,30 +714,67 @@ impl ClusterDispatch {
             // a refusal by CP-023 or CP-019 (the plain 404, the cap's MD_BOUND_EXCEEDED, a 503) answers as it is
             return Ok(routed);
         };
-        let returned = if get {
-            None
-        } else {
-            // the count the 200 answers: the list's own body, never a guess
-            let n = serde_json::from_slice::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| v.get("tenants").and_then(|t| t.as_array()).map(Vec::len))
-                .and_then(|n| u32::try_from(n).ok());
-            let Some(n) = n else {
-                tracing::error!("cluster dispatch: a system tenant list answered no tenants array");
-                return Err(Refused::Code(err::ERR_INTERNAL));
-            };
-            Some(n)
+        let answered = serde_json::from_slice::<serde_json::Value>(body).ok();
+        let returned = match route.listed {
+            None => None,
+            Some(key) => {
+                // the count the 200 answers: the list's own body, never a guess
+                let n = answered
+                    .as_ref()
+                    .and_then(|v| v.get(key).and_then(|t| t.as_array()).map(Vec::len))
+                    .and_then(|n| u32::try_from(n).ok());
+                let Some(n) = n else {
+                    tracing::error!(
+                        action = %action,
+                        "cluster dispatch: a system list answered no array of its rows"
+                    );
+                    return Err(Refused::Code(err::ERR_INTERNAL));
+                };
+                Some(n)
+            }
+        };
+        let (tenant, namespace) = match named {
+            None => (None, None),
+            Some((_, Named::Tenant, t, _)) => (Some(t), None),
+            Some((_, Named::Namespace, n, _)) => {
+                // (S4.19 T1 slice 6, condition 9) the namespace get's record names its owner tenant: the 200's own
+                // view, which must be of the namespace asked, never a guess
+                let view = |field: &str, kind: Named| {
+                    answered
+                        .as_ref()
+                        .and_then(|v| v.get(field))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|t| canonical_id(kind, t))
+                };
+                let (Some(owner), Some(seen)) = (
+                    view("tenant_id", Named::Tenant),
+                    view("namespace_id", Named::Namespace),
+                ) else {
+                    tracing::error!(
+                        "cluster dispatch: a system namespace get answered no view; refused"
+                    );
+                    return Err(Refused::Code(err::ERR_INTERNAL));
+                };
+                if seen != n {
+                    tracing::error!(
+                        "cluster dispatch: a system namespace get answered another namespace; refused"
+                    );
+                    return Err(Refused::Code(err::ERR_INTERNAL));
+                }
+                (Some(owner), Some(n))
+            }
         };
         // (SEAM-18, nv-stx3 as owner) the allowed record is durable before the 200, or nothing is served
         let allowed = record(ReadOutcome::Allowed {
             binding,
-            tenant: tenant.map(|t| *t.as_bytes()),
+            tenant,
             returned,
+            namespace,
         });
         if (self.system_read_audit)(&allowed).is_err() {
             tracing::warn!(
                 action = %action,
-                "cluster dispatch: a system tenant read's allowed record was not written; refused"
+                "cluster dispatch: a system read's allowed record was not written; refused"
             );
             return Err(Refused::Code(err::ERR_DEPENDENCY_UNAVAILABLE));
         }
@@ -677,3 +800,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cluster_dispatch_system_tenants_tests.rs"]
 mod tenants_tests;
+
+#[cfg(test)]
+#[path = "cluster_dispatch_system_namespaces_tests.rs"]
+mod namespaces_tests;

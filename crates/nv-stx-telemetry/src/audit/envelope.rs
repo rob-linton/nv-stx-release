@@ -1196,14 +1196,37 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: (S4.19 T1 slice 5) the granting binding by its 16-byte ID, never a name
             ensure(id16(&m.binding_id), "details.binding_id")?;
-            // a get names its tenant and no count; a list names no tenant and its count (0-256)
+            // a get names its tenant and no count; a list names no tenant and its count (0-256); (S4.19 T1 slice 6) the
+            // namespace list names its tenant and its count, the namespace get its tenant and its namespace: each route's
+            // shape, by the operation the record names (any other operation is refused)
+            let shape = match m.common.as_ref().map(|c| c.operation_name.as_str()) {
+                Some("tenants.get") => Some((true, false, false)),
+                Some("tenants.list") => Some((false, true, false)),
+                Some("tenants.namespaces.list") => Some((true, true, false)),
+                Some("namespaces.get") => Some((true, false, true)),
+                _ => None,
+            };
+            let Some((tenant, counted, namespace)) = shape else {
+                return ensure(false, "details.common.operation_name");
+            };
             ensure(
-                match (m.tenant_id.as_slice(), m.returned) {
-                    ([], Some(n)) => n <= 256,
-                    (t, None) => id16(t),
-                    _ => false,
+                (if tenant {
+                    id16(&m.tenant_id)
+                } else {
+                    m.tenant_id.is_empty()
+                }) && match m.returned {
+                    Some(n) => counted && n <= 256,
+                    None => !counted,
                 },
                 "details.tenant_id",
+            )?;
+            ensure(
+                if namespace {
+                    id16(&m.namespace_id)
+                } else {
+                    m.namespace_id.is_empty()
+                },
+                "details.namespace_id",
             )
         }
         Details::AuzSystemReadDenied(m) => {
