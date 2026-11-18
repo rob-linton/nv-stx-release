@@ -1099,6 +1099,8 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
     let mut body =
         discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development)
             .with_count(installed);
+    // R40: what the agent observes about its wall clock; advisory, `management.ready` is untouched
+    body.management.clock = host.clock.as_ref().and_then(|c| c.readiness());
     // WP-D1-04 task 3 (M3): `data` is the verdict the console channel's HELLO key 20.2 carries, from the agent's one
     // data-stack sample (the role units up); not ready, or never sampled, keeps the empty host's answer
     if host.data_stack.as_ref().and_then(|d| d.last()) == Some(true) {

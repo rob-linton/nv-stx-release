@@ -65,6 +65,8 @@ pub(crate) mod kms_unseal;
 pub(crate) mod launch_copy;
 // XO MAJOR 18 Nov 2026: the agent.mgmt leaf re-minted in-process when it no longer fits the clock
 pub(crate) mod leaf_renew;
+// R40 (SEAM-17, 18 Nov 2026): readiness `management.clock`, the agent's own observations of its wall clock
+pub(crate) mod clock_watch;
 pub(crate) mod listener;
 pub(crate) mod local;
 // S4.22 (the XO's option (b)): the lb card launches nv-stx-lb, an activated role, bound to its RoleActivation records
