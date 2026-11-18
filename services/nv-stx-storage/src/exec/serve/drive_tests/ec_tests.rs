@@ -6993,6 +6993,7 @@ pub(in crate::exec) fn scrub_ctx() -> Arc<nv_stx_types::context::RequestContext>
             namespace_epoch: base.fencing().namespace_epoch,
         }),
         buckets: std::collections::HashMap::new(),
+        versioned: Default::default(),
     };
     mint_scrub_context(
         &live,
