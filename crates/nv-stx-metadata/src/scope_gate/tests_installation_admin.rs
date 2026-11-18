@@ -181,6 +181,62 @@ fn s27_an_installation_admin_scope_never_reaches_another_tenant_or_actor() {
     );
 }
 
+/// (S2.7 task 3 slice 1 merged with S4.2-B; XO MAJOR of 18 November 2026) ONE AdminIdempotency `0x0B` key serves two
+/// principals. ALLOW: the installation create's scope and a tenant target's `LimitsAdmin` scope each build and reach
+/// their own tenant's row, byte for byte the same key. DENY (tenancy): tenant B's scope of either purpose never reaches
+/// tenant A's row, and builds B's key, never A's. DENY (actor): `LimitsAdmin` builds no key for another actor and
+/// reaches no other actor's row.
+#[test]
+fn s27_s42b_one_admin_idempotency_key_admits_each_principal_on_its_own_scope_only() {
+    let key = |actor: [u8; 16]| AdminIdempotencyKey {
+        actor_id: actor,
+        idem_key: "0011223344556677".into(),
+    };
+    let limits = |t: [u8; 16]| {
+        MetadataScope::for_test_limits_admin(
+            tid(t),
+            None,
+            CommitId::from_bytes([0xC7; 16]).unwrap(),
+            deadline(),
+            Some(pid(ACTOR)),
+        )
+    };
+    let (inst_a, inst_b, lim_a, lim_b) = (iscope(TA), iscope(TB), limits(TA), limits(TB));
+    // ALLOW: each principal on its own tenant, the same bytes under tenant A's header
+    let by_inst = key(ACTOR).encode(&inst_a).unwrap();
+    let by_lim = key(ACTOR).encode(&lim_a).unwrap();
+    assert_eq!(by_inst, idem_key(&inst_a, ACTOR));
+    assert_eq!(by_lim, by_inst);
+    ScopeGate::new(&inst_a)
+        .unwrap()
+        .get::<AdminIdempotencyRecord>(&by_inst)
+        .unwrap();
+    ScopeGate::new(&lim_a)
+        .unwrap()
+        .get::<AdminIdempotencyRecord>(&by_lim)
+        .unwrap();
+    // DENY (tenancy): tenant B's scopes refuse tenant A's row and build only B's key, for either principal
+    for b in [&inst_b, &lim_b] {
+        assert!(
+            ScopeGate::new(b)
+                .unwrap()
+                .get::<AdminIdempotencyRecord>(&by_inst)
+                .is_err()
+        );
+        let own_b = key(ACTOR).encode(b).unwrap();
+        assert_ne!(own_b, by_inst);
+        assert_eq!(own_b, idem_key(&inst_b, ACTOR));
+    }
+    // DENY (actor): the tenant target builds no key for another actor and reaches no other actor's row
+    assert!(key(OTHER).encode(&lim_a).is_err());
+    assert!(
+        ScopeGate::new(&lim_a)
+            .unwrap()
+            .get::<AdminIdempotencyRecord>(&idem_key(&lim_a, OTHER))
+            .is_err()
+    );
+}
+
 /// DENY: an installation or idempotency record overwritten (anything but insert-if-absent), a write or delete of the
 /// owner check's rows, a delete of the installation, any namespace-domain family, a marker, and every call once the
 /// deadline has passed.

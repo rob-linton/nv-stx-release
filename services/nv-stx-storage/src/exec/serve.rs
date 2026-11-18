@@ -1250,6 +1250,14 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
+    /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
+    /// after [`Self::with_config_limits`].
+    #[cfg(feature = "dev-worker")]
+    pub(crate) fn inline_max(&self) -> u64 {
+        self.limits.inline_max
+    }
+
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
     /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
@@ -2079,6 +2087,7 @@ impl<S: ExecSource> ExecHost<S> {
                     namespace = %scope.namespace,
                     refused = n.refused,
                     quarantined = n.quarantined,
+                    kept_versioned = n.kept_versioned,
                     segments = scanned.len(),
                     "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, a bucket not \
                      Active, or a writer lock) or quarantined; their segments stay off the replay floor and every \
@@ -2105,6 +2114,7 @@ impl<S: ExecSource> ExecHost<S> {
                 held_unresolved = n.held_unresolved,
                 reconciled_superseded = n.reconciled_superseded,
                 replay_quarantined = n.quarantined,
+                kept_versioned = n.kept_versioned,
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
@@ -7017,6 +7027,12 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.reclaim.live().has_remote()
                 && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
         ) {
+            ack.fell_back();
+            return two_sync();
+        }
+        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // one-sync Complete names no version); decided before anything is written
+        if ack.puts_only(bucket) {
             ack.fell_back();
             return two_sync();
         }

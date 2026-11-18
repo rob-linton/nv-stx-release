@@ -152,7 +152,7 @@ pub const INTERIM_CP023_SOCKET_GROUP: &str = "nvstx-agent";
 /// The helper's `UnitControl` acts on `nv-stx-provider@<instance>.socket` only for an instance with a row in
 /// [`INTERIM_PROVIDER_UNITS`], bound to the instance's `0x8032` record when the journal holds one (S2.2 task 5d-b-1,
 /// `crate::provider_run`), so a `Start` also needs the instance listed here.
-pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 3] = [
+pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 4] = [
     ("cp-023", "nvstx-cp023", "nvstx-cp023"),
     // WP-D3-07 slice 4c: the reference AuthenticationProvider's §3.2 account, no supplementary group (nv-stx4's OK)
     (
@@ -162,16 +162,20 @@ pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 3] = [
     ),
     // CP-020's §3.2 account (§3.4 accounts table: no supplementary group)
     ("cp-020", "nvstx-cp020", "nvstx-cp020"),
+    // S4.22: CP-006's §3.2 account (§3.4 accounts table: no supplementary group), the one the agent's supervisor
+    // expects (`mgmt::providers::CP006`); its release brings it (packaging/providers/cp-006/sysusers.d)
+    ("cp-006", "nvstx-cp006", "nvstx-cp006"),
 ];
 
 /// The supplementary groups each [`INTERIM_PROVIDER_SERVICE_ACCOUNTS`] account may join, as `(instance, groups)`, in
 /// the same order (SEAM-19 §3.4 accounts table: `nvstx-cp023` joins `nvstx-mdadmin` only to reach the CP-019 broker
-/// socket; `nvstx-authnreference` and `nvstx-cp020` join none). The ceiling `nv-stx-helper` holds a release's
-/// `sysusers.d` fragment to (`core_layout::parse_release_sysusers`).
-pub const INTERIM_PROVIDER_ACCOUNT_GROUPS: [(&str, &[&str]); 3] = [
+/// socket; `nvstx-authnreference`, `nvstx-cp020` and `nvstx-cp006` join none). The ceiling `nv-stx-helper` holds a
+/// release's `sysusers.d` fragment to (`core_layout::parse_release_sysusers`).
+pub const INTERIM_PROVIDER_ACCOUNT_GROUPS: [(&str, &[&str]); 4] = [
     ("cp-023", &["nvstx-mdadmin"]),
     (INTERIM_AUTHN_REF_INSTANCE, &[]),
     ("cp-020", &[]),
+    ("cp-006", &[]),
 ];
 
 /// The groups [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] lists for exactly `instance`, or `None`.
@@ -193,6 +197,13 @@ pub const INTERIM_AUTHN_REF_ISSUER: &str = "nv-stx-authn-reference";
 /// The subjects' key file its service drop-in names (`NVSTX_AUTHN_REF_KEYS`; nv-stx4's SEAM-19 conditions: root:root
 /// 0644 under root 0755 directories, set only by this helper-rendered drop-in).
 pub const INTERIM_AUTHN_REF_KEYS: &str = "/etc/nv-stx/providers/authn-reference/keys";
+
+/// CP-006's OTLP collector trust anchors, a PEM file its service drop-in names (`NVSTX_CP006_TRUST_ANCHORS`, which
+/// `nv-stx-cp-006-telemetry-export` reads at start). SEAM-19 co-owner ruling (nv-stx3, 18 November 2026, S4.22): the
+/// fixed path is an interim choice, set only by this helper-rendered drop-in, never from a request; the file must
+/// exist before the provider starts, and the provider's exit 78 on an unreadable file stands (fail closed, as the
+/// authn-reference keys file).
+pub const INTERIM_CP006_TRUST_ANCHORS: &str = "/etc/nv-stx/providers/cp-006/trust-anchors.pem";
 
 /// One provider instance the helper's `UnitControl` may act on (interim, S1.18 slice 2a; WP-D3-07 slice 4c adds the
 /// reference `AuthenticationProvider`). Every value is compiled in: the request names only the socket unit, and an
@@ -281,7 +292,7 @@ impl InterimMgmtSocket {
 }
 
 /// Every provider instance the helper's `UnitControl` may act on.
-pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
+pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 4] = [
     InterimProviderUnit {
         instance: "cp-023",
         socket: "nv-stx-provider@cp-023.socket",
@@ -325,6 +336,20 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
         }),
         helper_account: Some(INTERIM_CP020_ACCOUNT_LINE),
         fast_listener: Some("lb.telemetry.wt"),
+    },
+    // S4.22: CP-006, hosted by nv-stx-agent itself on its nvpv/1 socket, as CP-023 is (SEAM-18 owner ruling Q11; no
+    // management socket); its drop-in names the collectors' trust anchors (SEAM-19 co-owner ruling, nv-stx3, 18 Nov)
+    InterimProviderUnit {
+        instance: "cp-006",
+        socket: "nv-stx-provider@cp-006.socket",
+        service: "nv-stx-provider@cp-006.service",
+        entrypoint: "nv-stx-cp-006-telemetry-export",
+        socket_user: "nvstx-cp006",
+        socket_group: "nvstx-agent",
+        environment: &[("NVSTX_CP006_TRUST_ANCHORS", INTERIM_CP006_TRUST_ANCHORS)],
+        mgmt: None,
+        helper_account: None,
+        fast_listener: None,
     },
 ];
 

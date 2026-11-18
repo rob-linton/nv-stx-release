@@ -9,9 +9,12 @@
 //! Slice 2 piece A delivers it: when the settings name a `destination`, the event is POSTed once through the broker's
 //! egress (host method 0x0011, profile `https-webhook-v1`): the broker resolves the name to the operator's destination
 //! for this namespace, signs the body (Standard Webhooks v1, `webhook-id` = the event id) and follows no redirect. The
-//! worker never sees the URL or the key. A 2xx counts in `events_delivered`, anything else in `events_undelivered`. The
-//! outbox checkpoint with retries and dead-letter is piece B. The worker sees request metadata only, never object bytes
-//! (SEAM-16 INV-EXT-32). `plugin!` generates `main`, which speaks `nvwk/1` to the broker on fd 3.
+//! worker never sees the URL or the key. A 2xx counts in `events_delivered`, anything else in `events_undelivered`.
+//! Piece C retries it: the broker sees every send's outcome, and a delivery whose send got anything but a 2xx (a non-2xx
+//! status, no answer, or the host's refusal) is answered undelivered whatever this observer answers, so storage's
+//! committed feed delivers the event again on its job's `ext.job` backoff, under the same event id (the `webhook-id`
+//! a sink deduplicates on), and dead-letters it after 5 attempts. The worker sees request metadata only, never object
+//! bytes (SEAM-16 INV-EXT-32). `plugin!` generates `main`, which speaks `nvwk/1` to the broker on fd 3.
 #![forbid(unsafe_code)]
 
 use nv_stx_plugin_sdk::prelude::*;
@@ -245,7 +248,8 @@ fn delivered(status: u16) -> bool {
 }
 
 /// Sends `body` to the binding's destination, if it names one, and counts and logs the outcome: the status, or the
-/// host's refusal code. One attempt (S4.23 slice 2 piece A); the outbox and retries are piece B.
+/// host's refusal code. One attempt per delivery: a send that is not a 2xx reaches the host's retry path on its own
+/// (S4.23 piece C, the broker answers the delivery undelivered), so this observer still answers `Ok`.
 fn deliver(ev: &CommittedEvent, destination: &str, id: &str, body: &str) {
     let (ok, outcome) = match ev.webhook(destination, id, body.as_bytes()) {
         Ok(status) => (delivered(status), status.to_string()),
@@ -267,7 +271,8 @@ fn deliver(ev: &CommittedEvent, destination: &str, id: &str, body: &str) {
 /// Builds the event for a committed object the binding's filter passes, counts it, and sends it to the binding's
 /// destination when the settings name one; counts a skipped one. The log lines carry the event id, body length and
 /// delivery outcome only, never the key, bucket or metadata. Telemetry and delivery never fail the observer (SEAM-18
-/// INV-TEL-36; SEAM-16 INV-EXT-24: the PUT was already acknowledged). Settings that do not parse, or an event with no
+/// INV-TEL-36; SEAM-16 INV-EXT-24: the PUT was already acknowledged); an undelivered send is retried by the host (S4.23
+/// piece C), never by a failed answer here. Settings that do not parse, or an event with no
 /// correlation key, are author errors: nothing is built.
 #[hook("object.committed")]
 fn notify_committed(ev: &CommittedEvent) -> Result<(), Reason> {

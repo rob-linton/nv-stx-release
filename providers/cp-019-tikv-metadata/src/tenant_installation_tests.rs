@@ -345,6 +345,44 @@ fn s27_another_tenant_or_a_non_root_is_concealed_and_writes_nothing() {
     assert_eq!(rows_of(&mem, 0x07), 2);
 }
 
+/// DENY (nv-stx5's SEAM-03 condition on the one AdminIdempotency key, 18 November 2026): the install route and a
+/// tenant's `/limits` route share the actor's `0x0B` key space. The same actor's Idempotency-Key already committed by
+/// `tenants.limits.update`, under its own binding digest (SEAM-20's tuple names the operation and the target), is
+/// `ERR_IDEMPOTENCY_KEY_REUSED` on the install route, never a replay of the other route's answer, and nothing is written.
+#[test]
+fn s27_s42b_a_key_committed_on_the_limits_route_is_reused_on_the_install_route() {
+    let mem = store();
+    let s = iscope(TA, ROOT_A);
+    let fp = 7u64.to_be_bytes();
+    let limits_row =
+        AdminIdempotencyRecord(nv_stx_metadata::records::idempotency::IdempotencyRecord {
+            actor_id: actor(ROOT_A).as_bytes().to_vec(),
+            key_fingerprint: fp.to_vec(),
+            binding_digest: vec![0x51; 32],
+            operation: "tenants.limits.update".into(),
+            status: 200,
+            etag_revision: Some(4),
+            commit_id: vec![0xC1; 16],
+            audit_event_id: vec![0xAE; 16],
+            audit_partition: 0,
+            audit_commit_order: 1,
+            committed_unix_ms: 1_800_000_000_000,
+            resource_id: Vec::new(),
+        });
+    let key = AdminIdempotencyKey {
+        actor_id: *actor(ROOT_A).as_bytes(),
+        idem_key: idem_key_of(&fp),
+    }
+    .encode(&s)
+    .unwrap();
+    plant(&mem, key, &limits_row, TA);
+    let before = mem.snapshot();
+    let e = run(&mem, &s, &req(INSTALL), &idem(ROOT_A, 7, 0xD7), true).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::err::ERR_IDEMPOTENCY_KEY_REUSED);
+    assert_eq!(mem.snapshot(), before);
+    assert!(installation(&mem, TA, ROOT_A, INSTALL).is_none());
+}
+
 /// DENY: the same key with another digest is `ERR_IDEMPOTENCY_KEY_REUSED`; a release not staged here is
 /// `EXT_PROVIDER_MISSING`; a T2 head at lag 922 (SEAM-18 §3.9 mutation floor) is `TEL_AUDIT_RESERVE_FULL` and the
 /// installation rolls back with it; a scope of another purpose or another actor is `MD_SCOPE_VIOLATION`. Nothing is

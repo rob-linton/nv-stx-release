@@ -60,6 +60,7 @@ pub use nv_stx_types::context::NamespaceAuthzReadGrant;
 pub use nv_stx_types::context::NamespaceProfileGrant;
 pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
+pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
 pub use nv_stx_types::context::TenantInstallationGrant;
 
@@ -1473,7 +1474,8 @@ pub fn mint_scrub_open_context(
     feature = "backup-policy-mint",
     feature = "backup-read-mint",
     feature = "bucket-binding-mint",
-    feature = "installation-admin-mint"
+    feature = "installation-admin-mint",
+    feature = "retire-census-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
@@ -1905,6 +1907,51 @@ pub fn mint_namespace_authz_read_grant(
         &SEAL,
         scope,
         subject,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// The longest a [`RetireCensusGrant`] lives, whatever deadline its caller passes: the read-snapshot hold bound
+/// (SEAM-03 §3.7b `MAX_SNAPSHOT_HOLD`, 300 s), so one grant serves at most one snapshot's worth of census pages and a
+/// longer census mints again (at the namespace's then-current epoch and policy generation).
+#[cfg(feature = "retire-census-mint")]
+pub const RETIRE_CENSUS_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// S4.3 PR-C slice C1 (SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026; kernel feature
+/// `retire-census-mint`, granted to nv-stx-storage alone): the read-only [`RetireCensusGrant`] a key-retirement census
+/// reads one namespace's RecordDirectory `0x22`, StagingLease `0x24` and SupersedingEnvelope `0x26` rows under
+/// (`MetadataScope::for_retire_census`). Shaped like [`mint_outbox_scan_grant`]: every value comes from the live view,
+/// never from the caller; the caller only names the namespace. The grant names no principal; its actor is this storage
+/// instance.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else (R-S43C1)
+#[cfg(feature = "retire-census-mint")]
+pub fn mint_retire_census_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<RetireCensusGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the caller's deadline, and never more than
+    // RETIRE_CENSUS_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, RETIRE_CENSUS_GRANT_MAX));
+    Ok(RetireCensusGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        ns.policy_generation,
         local.issuer,
         deadline,
     ))
@@ -3181,7 +3228,8 @@ mod tests {
             feature = "backup-policy-mint",
             feature = "bucket-binding-mint",
             feature = "installation-admin-mint",
-            feature = "scrub-open-mint"
+            feature = "scrub-open-mint",
+            feature = "retire-census-mint"
         ))]
         fn storage_live() -> Live {
             let mut l = live();
@@ -4166,6 +4214,57 @@ mod tests {
             assert_eq!(g.minted_by(), local().issuer);
             assert_eq!(g.scope(), ns(2));
             assert_eq!(g.subject(), subject);
+        }
+
+        /// S4.3 PR-C C1 (R-S43C1). DENY: an lb instance (admitted), a storage instance with no live admission, one at
+        /// a stale admission, a namespace the live view does not answer (unknown or not Active) and a spent deadline
+        /// are each refused; a deadline an hour away is cut to RETIRE_CENSUS_GRANT_MAX. ALLOW: an admitted storage
+        /// instance mints a grant for the Active namespace at its live epoch and policy generation, actor itself.
+        #[cfg(feature = "retire-census-mint")]
+        #[test]
+        fn s43c1_a_retire_census_grant_is_minted_only_by_an_admitted_storage_instance() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, n, d, want) in [
+                (
+                    &lb_admitted,
+                    lb(),
+                    2,
+                    deadline(),
+                    DomainError::ScopeMismatch,
+                ),
+                (&live(), local(), 2, deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), 2, deadline(), DomainError::StaleGeneration),
+                (&l, local(), 3, deadline(), DomainError::ScopeMismatch),
+                (&l, local(), 2, spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_retire_census_grant(live, &who, ns(n), d).unwrap_err(),
+                    want
+                );
+            }
+            let far = Deadline::after(Instant::now(), Duration::from_secs(3600));
+            let g = mint_retire_census_grant(&l, &local(), ns(2), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + RETIRE_CENSUS_GRANT_MAX)
+            );
+            // PRESERVE on the same fixtures
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_retire_census_grant(&l, &local(), ns(2), near).unwrap();
+            let live_ns = l.namespaces[&ns(2)];
+            assert_eq!(g.deadline(), near);
+            assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
+            assert_eq!(g.policy_generation(), live_ns.policy_generation);
         }
 
         /// S5.8 slice 1 (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3 (a)). ALLOW: CP-023's forwarded dispatch

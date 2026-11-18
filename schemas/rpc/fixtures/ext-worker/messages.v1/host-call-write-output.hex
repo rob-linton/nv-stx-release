@@ -1,0 +1,12 @@
+# HOST_CALL body (S3.2 output methods, WP-D2-02): method 0x0004 write_output for invocation DE AD BE EF, args a
+# WriteOutputArgs: output_handle sixteen 0F bytes (host-result-begin-output.hex's), data "world" (the second chunk,
+# after the 7 bytes "hello, ")
+# message: HostCall
+# expect: ok
+0A 04 DE AD BE EF        # field 1 invocation_id (4 bytes)
+10 04                    # field 2 method 0x0004 write_output
+1A 19                    # field 3 args (WriteOutputArgs), length 25
+0A 10                    #   field 1 output_handle, length 16
+0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F 0F
+12 05                    #   field 2 data, length 5: "world"
+77 6F 72 6C 64

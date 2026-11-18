@@ -1672,14 +1672,34 @@ fn binary_get_key_over_scc_reads_the_lineage_and_hides_another_namespace() {
     assert_eq!(r.status, STATUS_OK, "{r:?}");
     assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
     let all = GetKeyAnswer::decode_body(&r.body).unwrap();
-    let info = |version, state| KeyVersionInfo { version, state };
+    let info = |version, state| KeyVersionInfo {
+        version,
+        state,
+        decrypt_only_since_ms: 0,
+    };
+    // S4.3 C1 (SEAM-22 owner ruling, 16 Nov 2026): v1's rotation to v2 recorded its stop time, and the revoke kept it;
+    // the Active v2 has none
+    // (the stamp is the entry's qualified time, its upper bound, so it may lead the wall clock by the uncertainty)
+    let v1_since = all.versions.first().map_or(0, |v| v.decrypt_only_since_ms);
+    let now = now_ms();
+    assert!(
+        v1_since > 0 && v1_since.abs_diff(now) <= 600_000,
+        "v1 carries its recorded stop time, from this run: {v1_since} vs now {now}"
+    );
     assert_eq!(
         all,
         GetKeyAnswer {
             key_id: key.as_bytes().to_vec(),
             current_active: 2,
             next_version: 3,
-            versions: vec![info(1, 4), info(2, 1)],
+            versions: vec![
+                KeyVersionInfo {
+                    version: 1,
+                    state: 4,
+                    decrypt_only_since_ms: v1_since,
+                },
+                info(2, 1)
+            ],
             more: false,
         }
     );
