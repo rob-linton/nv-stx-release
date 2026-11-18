@@ -68,7 +68,19 @@ fn bed_sized(tag: &str, target: u64) -> Bed {
 
 /// [`bed_sized`] with `n` pools (S4.12b A2: 7 for a 5+2 layout).
 fn bed_of(tag: &str, n: u8, target: u64) -> Bed {
-    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    bed_from(tag, n, target, 0)
+}
+
+/// The segment-ID range of a bed whose test arms a CP-014 failpoint keyed by its segment: no other bed in this binary
+/// counts from here. Every other bed's IDs count from 0, so every S4.4 scrub test's source segment is the same ID. CP-014's
+/// failpoint registry is process-global, so under `cargo test` (one process) `s44_scrub_counts_..._eio`'s armed
+/// `pf.scrub.read_eio` fired in whichever scrub test read that ID first (the cp-014 race of arm-main-red 1c394f57243e).
+#[cfg(feature = "failpoints-pf")]
+const FAILPOINT_IDS: u64 = 0xF417 << 32;
+
+/// [`bed_of`] whose segment IDs count from `first`.
+fn bed_from(tag: &str, n: u8, target: u64, first: u64) -> Bed {
+    let ids = Arc::new(SegIds(AtomicU64::new(first)));
     let mut roots = Vec::new();
     let mut stores = Vec::new();
     let mut pools = Vec::new();
@@ -2109,9 +2121,18 @@ struct MostlyDead {
 }
 
 async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> MostlyDead {
+    Box::pin(mostly_dead_from(tag, reclaim, 0)).await
+}
+
+/// [`mostly_dead`] over a bed whose segment IDs count from `first`.
+async fn mostly_dead_from(
+    tag: &str,
+    reclaim: &crate::exec::reclaim::Reclaimer,
+    first: u64,
+) -> MostlyDead {
     use crate::exec::audit_sealer::AuditSealer;
     use nv_stx_object_io::pipeline::delete::DeleteRequest;
-    let bed = bed(tag);
+    let bed = bed_from(tag, 6, 1 << 26, first);
     let md = Mem::default();
     seed_unversioned_bucket(&md);
     let bodies: Vec<Vec<u8>> = (0..5u8)
@@ -2533,7 +2554,17 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
 /// and the reclaimer's candidates over one pass under the default policy after. Boxed (clippy `large_futures`: the
 /// bed's future is over 16 KiB).
 fn scrub_after<'a>(tag: &'a str, damage: impl FnOnce(&MostlyDead) + 'a) -> ScrubAfter<'a> {
-    Box::pin(scrub_after_unboxed(tag, damage))
+    Box::pin(scrub_after_unboxed(tag, 0, damage))
+}
+
+/// [`scrub_after`] over a bed whose segment IDs count from `first` (a failpoint test: [`FAILPOINT_IDS`]).
+#[cfg(feature = "failpoints-pf")]
+fn scrub_after_at<'a>(
+    tag: &'a str,
+    first: u64,
+    damage: impl FnOnce(&MostlyDead) + 'a,
+) -> ScrubAfter<'a> {
+    Box::pin(scrub_after_unboxed(tag, first, damage))
 }
 
 /// [`scrub_after`]'s boxed future: (corrupt records, counter, held, candidates).
@@ -2542,6 +2573,7 @@ type ScrubAfter<'a> =
 
 async fn scrub_after_unboxed(
     tag: &str,
+    first: u64,
     damage: impl FnOnce(&MostlyDead),
 ) -> (usize, u64, bool, usize) {
     use super::super::scrub::Scrubber;
@@ -2552,7 +2584,7 @@ async fn scrub_after_unboxed(
         burst_bytes: 0,
         ..CompactionPolicy::default()
     });
-    let m = mostly_dead(tag, &reclaim).await;
+    let m = Box::pin(mostly_dead_from(tag, &reclaim, first)).await;
     for (_, st) in m.bed.set.each() {
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
@@ -2628,7 +2660,8 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    let got = Box::pin(scrub_after("s44-eio", |m| {
+    // its own segment IDs: the armed failpoint is keyed by the segment (FAILPOINT_IDS)
+    let got = Box::pin(scrub_after_at("s44-eio", FAILPOINT_IDS, |m| {
         failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
     }))
     .await;
@@ -2641,23 +2674,65 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
     use nv_stx_cp_014_xfs_store::failpoints;
-    let (corrupt, total, held, _) = Box::pin(scrub_after("s44-m2", |m| {
-        flip_record_byte(&m.source_file, &m.objects[3].1[0]);
-        let path = m.source_file.clone();
-        failpoints::before_scrub_recheck(m.source.segment_id, move || {
-            let mut b = std::fs::read(&path).unwrap();
-            b[200] ^= 0x01;
-            let tmp = path.with_extension("new");
-            std::fs::write(&tmp, b).unwrap();
-            std::fs::rename(&tmp, &path).unwrap();
-        });
-    }))
-    .await;
+    // its own segment IDs: the re-check hook is keyed by the segment (FAILPOINT_IDS)
+    let (corrupt, total, held, _) =
+        Box::pin(scrub_after_at("s44-m2", FAILPOINT_IDS + (1 << 16), |m| {
+            flip_record_byte(&m.source_file, &m.objects[3].1[0]);
+            let path = m.source_file.clone();
+            failpoints::before_scrub_recheck(m.source.segment_id, move || {
+                let mut b = std::fs::read(&path).unwrap();
+                b[200] ^= 0x01;
+                let tmp = path.with_extension("new");
+                std::fs::write(&tmp, b).unwrap();
+                std::fs::rename(&tmp, &path).unwrap();
+            });
+        }))
+        .await;
     assert_eq!(
         (corrupt, total, held),
         (0, 0, false),
         "(corrupt, counter, held)"
     );
+}
+
+/// A failpoint armed for a failpoint test's source segment never fires in another scrub test's pass. Under `cargo test`
+/// (one process) every default bed's source segment is the same ID, so before [`FAILPOINT_IDS`] a pass over a default
+/// bed spent the EIO test's armed hit: (1, 1, true, 0) here, and the EIO test saw nothing.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_a_scrub_failpoint_armed_for_one_tests_segment_never_fires_in_another() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    use std::sync::{Arc, Mutex};
+    // A: a failpoint test's bed (its own slot in FAILPOINT_IDS, apart from the EIO and M2 tests')
+    let seg_a = Arc::new(Mutex::new([0u8; 16]));
+    let s = seg_a.clone();
+    let a = Box::pin(scrub_after_at(
+        "s44-iso-a",
+        FAILPOINT_IDS + (2 << 16),
+        move |m| {
+            *s.lock().unwrap() = m.source.segment_id;
+        },
+    ))
+    .await;
+    let seg_a = *seg_a.lock().unwrap();
+    // B: a default bed, scrubbed while A's EIO is armed
+    let seg_b = Arc::new(Mutex::new([0u8; 16]));
+    let s = seg_b.clone();
+    let b = Box::pin(scrub_after("s44-iso-b", move |m| {
+        *s.lock().unwrap() = m.source.segment_id;
+        failpoints::arm(seg_a, Failpoint::ScrubReadEio, 1);
+    }))
+    .await;
+    let left = failpoints::remaining(seg_a, Failpoint::ScrubReadEio);
+    failpoints::disarm(seg_a);
+    assert_ne!(
+        seg_a,
+        *seg_b.lock().unwrap(),
+        "A's source segment is its own"
+    );
+    assert_eq!((b.0, b.1, b.2), (0, 0, false), "B: nothing counted or held");
+    assert_eq!(b.3, a.3, "B: CP-017 still proposes its segment");
+    assert_eq!(left, 1, "A's armed hit is unspent");
 }
 
 /// S4.4 slice 3 (WP-D3-04 task 1): the reclaimer of a slice-3 test, with the repair queue and parity coder the product
