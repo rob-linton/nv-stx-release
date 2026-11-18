@@ -2229,13 +2229,15 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             reverify,
             body,
             last_event_id,
+            Ok(None),
         )
         .await;
     }
     // S4.14: the key routes: storage's internal.auz.evaluate with kms_op first, CP-023 with the KMS hop only on its
     // ALLOW (never the generic cluster dispatch, which carries no hop)
     if super::keys_dispatch::is_key_operation(row.operation.0) {
-        // the key rows read no body and are never a stream: no Last-Event-ID
+        // the key rows are never a stream (no Last-Event-ID); only the revoke row reads its bounded body, and the rotate
+        // and revoke rows their Idempotency-Key (keys_dispatch judges both before anything is asked)
         return racks_route(
             host,
             row,
@@ -2244,8 +2246,9 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             session,
             request,
             reverify,
-            Vec::new(),
+            rq.body.clone(),
             None,
+            idempotency_key,
         )
         .await;
     }
@@ -2419,6 +2422,8 @@ async fn racks_route(
     body: Vec<u8>,
     // the request's `Last-Event-ID` (the stream row only)
     last_event_id: Option<String>,
+    // (S4.14) the one `Idempotency-Key` (`Err` for several); read by the key rotate and revoke rows only
+    idempotency_key: Result<Option<String>, ()>,
 ) -> Answer {
     use super::cluster_dispatch::{Refused, Routed};
     /// What a racks row answered: a one-shot read, or an opened stream.
@@ -2456,7 +2461,10 @@ async fn racks_route(
                 path: &path,
                 params: &params,
                 if_match: Ok(None),
-                idempotency_key: Ok(None),
+                idempotency_key: idempotency_key
+                    .as_ref()
+                    .map(Option::as_deref)
+                    .map_err(|_| ()),
                 body: &body,
                 query: None,
             };

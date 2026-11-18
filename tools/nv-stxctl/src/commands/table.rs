@@ -2694,6 +2694,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.observability.racks.read", "RacksSnapshot"),
     ("namespaces.keys.list", "KeyList"),
     ("namespaces.keys.get", "KeyDetail"),
+    ("namespaces.keys.rotate", "KeyChanged"),
+    ("namespaces.keys.revoke", "KeyChanged"),
     (
         "namespaces.observability.racks.sessions.create",
         "RacksSessionTicket",

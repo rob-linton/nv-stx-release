@@ -1126,7 +1126,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin), S4.2's three CP-019 broker rows (Metadata, XO ruling A,
     // 17 November 2026; their served answers: cluster::broker), S4.14 keys-list's GET N/keys and its item twin
-    // GET N/keys/{key_id} (namespaces.keys.get; ProductDispatch to CP-023 with the KMS admin hop), S4.18 B5's
+    // GET N/keys/{key_id} (namespaces.keys.get; ProductDispatch to CP-023 with the KMS admin hop) and its POST
+    // rotate and revoke (S4.14 PR B), S4.18 B5's
     // backup-policy get (Backup, CP-005) and S6.23 M9-2/M9-2b's membership read, declare, drain and remove
     // (ProductAdmin). By name, one "METHOD path" per line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
@@ -1151,6 +1152,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
         "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
+        "POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke",
+        "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
