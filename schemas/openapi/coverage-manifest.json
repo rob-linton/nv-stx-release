@@ -270,7 +270,7 @@
         "The configured LimitsConfig 0x09 document only: enforced_generation \"0\", apply_state \"pending\" (SEAM-21 OD-ADM-10).",
         "A namespace PATCH commits the document, its idempotency record and its T1 audit row (0x00070012, code 96) in one transaction, after CP-019's owner check (only the tenant's Active root, SEAM-14 INV-AUZ-62).",
         "The route's revision is the configured generation + 1 (SEAM-17 revisions start at 1).",
-        "The tenant PATCH answers 501 ERR_FEATURE_PLANNED until a transactional tenant audit stream exists (task 3, XO ruling of 14 November 2026).",
+        "S4.2-B: the tenant PATCH is a system-home super administrator's (System 0x06 binding to system.super-admin, decided inside the write's CP-019 transaction on the rows it locks); one transaction commits the document, the actor's 0x0B idempotency record and its T2 administrative audit event (mgt.tenant.limits_updated 0x00070018, code 100).",
         "Planned, not user-callable: the agent's product-dispatch relay and the cluster session verifier are not on main (#2308), and that relay does not yet route GET or {tenant_id} rows;",
         "user and bucket scopes and enforcement follow in later slices.",
         "S4.19 slice (c): GET /v1/namespaces/{namespace_id}/usage (CP-019 metadata.namespace_usage.get, owner-only), logical_total_bytes with coverage complete|partial and uncounted_buckets (SEAM-21 owner ruling (B), 14 November 2026);",

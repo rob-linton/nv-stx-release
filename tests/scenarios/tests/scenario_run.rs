@@ -359,6 +359,8 @@ fn opts() -> Options {
         vars: BTreeMap::new(),
         mgmt: Vec::new(),
         host_probes: None,
+        fault_controller: None,
+        dry_run_faults: false,
     }
 }
 
@@ -1455,6 +1457,10 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     if d.faults.not_implemented {
         return problem(501, "feature_not_installed", None);
     }
+    // SEAM-17 INV-MGT-02: §3.11 liveness (`nv_stx_mgmt_api::health`), for the tier-B example
+    if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/health") {
+        return (200, Some(json!({ "status": "pass" })));
+    }
     let parts: Vec<&str> = q.target.split('/').collect();
     let [
         "",
@@ -1978,6 +1984,560 @@ fn the_cli_reads_the_mgmt_token_from_a_0600_file_and_never_prints_it() {
     assert_eq!(
         stub.log.lock().unwrap().len(),
         sent,
+        "the refused runs sent nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The tier-B driver class (WP-D4-02 task 3; `io/storage-restart-read-back`): fault steps go to an external lab fault
+// controller, here a fake one written at test time (a `sh` script keeping the target's state in a file and logging every
+// argv), never to the product. PRESERVE: a matching precheck fires the fault, the postcheck verifies it and the run
+// passes with `fault_injection`. DENY: a mismatched precheck, a dry run, no controller, a controller whose action does
+// not take effect and one that hangs all fire nothing (or record nothing as fired) and are never `Pass`.
+
+const TIER_B_EXAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/io/storage-restart-read-back/scenario.toml"
+);
+const SERVICE: &str = "nv-stx-storage.service";
+
+/// The fake controller: `status` prints the state file; `stop`/`start` rewrite it unless `lie` exists; `hang` makes
+/// every run sleep; `probe` (the test's own readiness check) exits 0 unlogged.
+const FAKE_CONTROLLER: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = probe ] && exit 0
+printf '%s\n' "$*" >> "$d/log"
+[ -e "$d/hang" ] && exec sleep 30
+case "$1" in
+  status) cat "$d/state" ;;
+  stop) [ -e "$d/lie" ] || echo stopped > "$d/state" ;;
+  start) [ -e "$d/lie" ] || echo running > "$d/state" ;;
+  *) exit 9 ;;
+esac
+"#;
+
+struct Ctl {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Ctl {
+    fn new(tag: &str, state: &str) -> Ctl {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fault-ctl");
+        std::fs::write(&path, FAKE_CONTROLLER).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("state"), format!("{state}\n")).unwrap();
+        // a fork elsewhere in this test process may still hold the new file open for writing (ETXTBSY): wait it out
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("probe").status() {
+                Ok(s) if s.success() => return Ctl { dir, path },
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("HARNESS: the fake controller never ran");
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn state(&self) -> String {
+        std::fs::read_to_string(self.dir.join("state"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn flag(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "").unwrap();
+    }
+}
+
+impl Drop for Ctl {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The shipped tier-B example with its waits cut to 1 ms.
+fn tier_b_example() -> Scenario {
+    let mut sc = Scenario::load(Path::new(TIER_B_EXAMPLE)).unwrap();
+    for s in &mut sc.steps {
+        if s.op == nv_stx_scenarios::scenario::Op::Wait {
+            s.ms = Some(1);
+        }
+    }
+    sc
+}
+
+fn tier_b_opts(binding: &run::MgmtBinding, ctl: Option<&Ctl>, dry_run: bool) -> Options {
+    Options {
+        mgmt: vec![binding.clone()],
+        fault_controller: ctl.map(|c| c.path.clone()),
+        dry_run_faults: dry_run,
+        ..opts()
+    }
+}
+
+fn raw_steps(o: &RunOutput) -> serde_json::Value {
+    serde_json::from_slice(&o.steps_raw).unwrap()
+}
+
+fn line(verb: &str) -> String {
+    format!("{verb} os-service {SERVICE}")
+}
+
+#[test]
+fn a_matching_precheck_fires_the_fault_and_records_it() {
+    let b = bed(Faults::default());
+    let (stub, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("tierb-fire", "running");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), false),
+    ));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert!(
+        o.record.labels.is_empty(),
+        "a real run is not labelled a dry run"
+    );
+    // precheck, action, postcheck for the stop, then for the start
+    assert_eq!(
+        ctl.log(),
+        [
+            line("status"),
+            line("stop"),
+            line("status"),
+            line("status"),
+            line("start"),
+            line("status")
+        ]
+    );
+    assert_eq!(
+        ctl.state(),
+        "running",
+        "the scenario restored what it faulted"
+    );
+    let fi = o.record.fault_injection.clone().unwrap();
+    assert_eq!(
+        fi.fault,
+        format!("os-service stop {SERVICE}; os-service start {SERVICE}")
+    );
+    assert_eq!(fi.positive_precheck, "get-before");
+    // the faults are no assertions: put, get, health, get-after, health-after, delete
+    assert_eq!(o.record.assertions.len(), 6);
+    assert_eq!(stub.log.lock().unwrap().len(), 2, "both health checks");
+    let (_, verdict) = validated(&o, "tierb-fire");
+    assert!(verdict.no_data_reasons.is_empty());
+    let raw = raw_steps(&o);
+    assert_eq!(
+        (&raw["class"], &raw["fault_dry_run"]),
+        (&serde_json::json!("tier-b"), &serde_json::json!(false))
+    );
+    let f = &raw["steps"][3]["fault"];
+    assert_eq!(
+        f["precheck"]["command"],
+        serde_json::json!(["<fault-controller>", "status", "os-service", SERVICE])
+    );
+    assert_eq!(
+        (
+            &f["precheck"]["expected"],
+            &f["precheck"]["observed"],
+            &f["precheck"]["ok"]
+        ),
+        (
+            &serde_json::json!("running"),
+            &serde_json::json!("running"),
+            &serde_json::json!(true)
+        )
+    );
+    assert_eq!(f["action_run"]["command"][1], "stop");
+    assert_eq!(f["action_run"]["exit"], 0);
+    assert!(
+        f["action_run"]["started_utc"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
+    assert_eq!(f["postcheck"]["observed"], "stopped");
+    assert_eq!(
+        (&f["dry_run"], &f["fired"]),
+        (&serde_json::json!(false), &serde_json::json!(true))
+    );
+    let text = String::from_utf8_lossy(&o.steps_raw);
+    assert!(
+        !text.contains(ctl.dir.to_str().unwrap()),
+        "the controller is recorded by role, never by its path"
+    );
+}
+
+#[test]
+fn a_precheck_mismatch_fires_nothing() {
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("tierb-mismatch", "stopped");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), false),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    assert_eq!(ctl.log(), [line("status")], "only the precheck ran");
+    assert_eq!(ctl.state(), "stopped");
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (4, StepResult::PrecheckFailed));
+    assert!(
+        o.record
+            .harness_failure
+            .as_deref()
+            .unwrap()
+            .contains("is `stopped`, expected `running`: nothing was fired"),
+        "{:?}",
+        o.record.harness_failure
+    );
+    assert!(o.record.fault_injection.is_none());
+    assert!(o.steps[4..].iter().all(|s| s.result == StepResult::NotRun));
+    let f = &raw_steps(&o)["steps"][3]["fault"];
+    assert_eq!(
+        (
+            &f["precheck"]["observed"],
+            &f["precheck"]["ok"],
+            &f["action_run"],
+            &f["fired"]
+        ),
+        (
+            &serde_json::json!("stopped"),
+            &serde_json::json!(false),
+            &serde_json::Value::Null,
+            &serde_json::json!(false)
+        )
+    );
+    // the object the run wrote is cleaned up
+    assert!(o.cleanup.iter().all(|c| c.deleted) && o.cleanup.len() == 1);
+    validated(&o, "tierb-mismatch");
+}
+
+#[test]
+fn a_dry_run_fires_nothing_and_is_labelled_never_a_pass() {
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("tierb-dry", "running");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), true),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    // XO 17 Nov (#2902 M2): the record itself says it was a dry run
+    assert_eq!(o.record.labels, [run::FAULT_DRY_RUN_LABEL]);
+    assert!(
+        o.record
+            .harness_failure
+            .as_deref()
+            .unwrap()
+            .starts_with("dry run (--dry-run-faults): 2 fault step(s) prechecked and never fired"),
+        "{:?}",
+        o.record.harness_failure
+    );
+    assert_eq!(
+        ctl.log(),
+        [line("status"), line("status")],
+        "every precheck ran, no action"
+    );
+    assert_eq!(ctl.state(), "running");
+    assert!(o.record.fault_injection.is_none(), "no fault happened");
+    assert_eq!(
+        (o.steps[3].result, o.steps[5].result),
+        (StepResult::DryRun, StepResult::DryRun)
+    );
+    // the S3 and mgmt steps all ran and held; the outcome is still no Pass
+    assert_eq!(o.record.assertions.len(), 6);
+    assert!(o.record.assertions.iter().all(|a| a.passed));
+    assert_eq!(o.deciding_step().unwrap().step, 4);
+    let raw = raw_steps(&o);
+    assert_eq!(raw["fault_dry_run"], true);
+    for (i, ok) in [(3, serde_json::json!(true)), (5, serde_json::Value::Null)] {
+        let f = &raw["steps"][i]["fault"];
+        assert_eq!(
+            (
+                &f["dry_run"],
+                &f["fired"],
+                &f["action_run"],
+                &f["precheck"]["ok"]
+            ),
+            (
+                &serde_json::json!(true),
+                &serde_json::json!(false),
+                &serde_json::Value::Null,
+                &ok
+            ),
+            "step {}",
+            i + 1
+        );
+    }
+    validated(&o, "tierb-dry");
+    // a dry run still judges the precheck: a mismatch is the precheck's HarnessFailure, not the dry run's
+    let ctl = Ctl::new("tierb-dry-mismatch", "stopped");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), true),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    assert_eq!(
+        o.deciding_step().unwrap().result,
+        StepResult::PrecheckFailed
+    );
+    assert_eq!(ctl.log(), [line("status")]);
+}
+
+#[test]
+fn no_controller_or_a_failing_controller_records_no_fault() {
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    // no controller bound: nothing is fired
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, None, false),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    assert_eq!(o.deciding_step().unwrap().result, StepResult::NotSent);
+    assert!(o.record.fault_injection.is_none());
+    validated(&o, "tierb-unbound");
+    // the action exits 0 but the target's state never changes: the postcheck refuses to call it fired
+    let ctl = Ctl::new("tierb-lie", "running");
+    ctl.flag("lie");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), false),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (4, StepResult::ControllerFailed));
+    assert!(
+        d.detail.as_deref().unwrap().starts_with("postcheck:"),
+        "{d:?}"
+    );
+    assert!(o.record.fault_injection.is_none());
+    assert_eq!(ctl.log(), [line("status"), line("stop"), line("status")]);
+    validated(&o, "tierb-lie");
+    // a controller that never exits is killed at the step timeout
+    let ctl = Ctl::new("tierb-hang", "running");
+    ctl.flag("hang");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &Options {
+            step_timeout: Duration::from_secs(2),
+            ..tier_b_opts(&binding, Some(&ctl), false)
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(d.result, StepResult::ControllerFailed);
+    assert!(
+        d.detail.as_deref().unwrap().contains("did not exit within"),
+        "{d:?}"
+    );
+    assert_eq!(
+        ctl.log(),
+        [line("status")],
+        "no action after a failed precheck"
+    );
+}
+
+/// PRESERVE: a scenario without `class` runs and records exactly as before: no `class`, `fault_dry_run` or `fault` in
+/// its raw result and no `fault_injection`.
+#[test]
+fn a_scenario_without_class_is_unchanged() {
+    let b = bed(Faults::default());
+    let sc = shipped();
+    assert_eq!(sc.class, None);
+    let o = b.rt.block_on(run::run(&sc, &b.ep, &opts()));
+    assert_eq!(o.record.outcome, Outcome::Pass);
+    assert!(o.record.fault_injection.is_none());
+    let raw = raw_steps(&o);
+    let mut keys: Vec<&str> = raw
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["cleanup", "endpoint", "kind", "scenario", "steps"]);
+    assert!(
+        raw["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.get("fault").is_none())
+    );
+}
+
+#[test]
+fn the_cli_binds_the_fault_controller_and_dry_runs_the_example() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let b = bed(Faults::default());
+    let (stub, mgmt_ca, _, url) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("cli-tierb-ctl", "running");
+    let dir = scratch("cli-tierb");
+    let sc_dir = dir.join("io").join("storage-restart-read-back");
+    std::fs::create_dir_all(&sc_dir).unwrap();
+    let sc_file = sc_dir.join("scenario.toml");
+    let text = std::fs::read_to_string(TIER_B_EXAMPLE)
+        .unwrap()
+        .replace("ms = 5000", "ms = 1")
+        .replace("ms = 30000", "ms = 1");
+    std::fs::write(&sc_file, text).unwrap();
+    let ca = dir.join("ca.pem");
+    std::fs::write(
+        &ca,
+        pem("CERTIFICATE", &b.ca) + &pem("CERTIFICATE", &mgmt_ca),
+    )
+    .unwrap();
+    let private = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        p
+    };
+    let creds = private(
+        "creds",
+        &format!("access_key_id={ACCESS_KEY}\nsecret_access_key={SECRET}\n"),
+    );
+    let token = private("token", &format!("{MGMT_TOKEN}\n"));
+    let cli = |file: &Path, out: &str, extra: &[String]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"))
+            .args(["scenario", "run"])
+            .arg(file)
+            .arg("--endpoint")
+            .arg(b.ep.addr.to_string())
+            .args(["--host", "localhost", "--ca"])
+            .arg(&ca)
+            .arg("--creds")
+            .arg(&creds)
+            .args([
+                "--bucket",
+                "scen",
+                "--level",
+                "unit",
+                "--source-revision",
+                REVISION,
+            ])
+            .arg("--out")
+            .arg(dir.join(out))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let mgmt = ["--mgmt".to_owned(), format!("{url},{}", token.display())];
+    let with = |more: &[&str]| -> Vec<String> {
+        mgmt.iter()
+            .cloned()
+            .chain(more.iter().map(|s| (*s).to_owned()))
+            .collect()
+    };
+    let ctl_path = ctl.path.to_str().unwrap();
+    // the development dry run over the public interfaces: exit 3, labelled, nothing fired
+    let o = cli(
+        &sc_file,
+        "dry",
+        &with(&["--fault-controller", ctl_path, "--dry-run-faults"]),
+    );
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(3), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("scenario io/storage-restart-read-back: HarnessFailure (step 4 fault"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("DryRun"), "{stdout}");
+    assert_eq!(ctl.log(), [line("status"), line("status")]);
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::STEPS_RAW)).unwrap())
+            .unwrap();
+    assert_eq!(raw["fault_dry_run"], true);
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::RECORD_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(rec["labels"], serde_json::json!(["fault-dry-run"]));
+    assert_eq!(stub.log.lock().unwrap().len(), 2);
+    // DENY (XO 17 Nov, #2902 M2 MAJOR): a misspelt --dry-run-faults is refused before anything runs; the controller
+    // is never called (not even `status`) and nothing reaches the endpoints
+    let before = (ctl.log().len(), stub.log.lock().unwrap().len());
+    for typo in ["--dry-run-fault", "--dryrun-faults", "--dry-run-faults=1"] {
+        let o = cli(
+            &sc_file,
+            "typo",
+            &with(&["--fault-controller", ctl_path, typo]),
+        );
+        assert_eq!(o.status.code(), Some(2), "{typo}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(&format!("unknown flag `{typo}`")),
+            "{typo}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(!dir.join("typo").exists(), "{typo}: no record written");
+    }
+    // a stray value is refused without being echoed (it could be a credential)
+    let o = cli(
+        &sc_file,
+        "typo",
+        &with(&["--fault-controller", ctl_path, "s3cr3t-value"]),
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("s3cr3t-value"));
+    assert_eq!(
+        (ctl.log().len(), stub.log.lock().unwrap().len()),
+        before,
+        "the refused runs called no controller and sent nothing"
+    );
+    // DENY: a fault scenario without --fault-controller, --dry-run-faults without it, and --fault-controller for a
+    // scenario with no fault step are usage errors; nothing runs
+    let before = (ctl.log().len(), stub.log.lock().unwrap().len());
+    let o = cli(&sc_file, "unbound", &with(&["--dry-run-faults"]));
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("bind the lab fault controller"));
+    let o = cli(
+        &sc_file,
+        "not-exec",
+        &with(&["--fault-controller", ca.to_str().unwrap()]),
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not an executable file"));
+    let shipped = Path::new(SHIPPED);
+    let o = cli(
+        shipped,
+        "no-faults",
+        &["--fault-controller".to_owned(), ctl_path.to_owned()],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("the scenario has no fault step"));
+    let o = cli(shipped, "dry-alone", &["--dry-run-faults".to_owned()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--dry-run-faults needs --fault-controller")
+    );
+    assert_eq!(
+        (ctl.log().len(), stub.log.lock().unwrap().len()),
+        before,
         "the refused runs sent nothing"
     );
     let _ = std::fs::remove_dir_all(&dir);
