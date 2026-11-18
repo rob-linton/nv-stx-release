@@ -777,7 +777,13 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
         },
     ));
     let port = WorkerDeliver::new(gate, DEV).unwrap();
-    let f = CommittedFeed::new(Box::new(port), Arc::default(), crate::stamp::tests::ANY)
+    // S3.7 (WP-D2-07 task 4): a spool, so each delivery's `ext.hook` line can be read for its binding generation
+    let mount = std::env::temp_dir().join(format!("nvstx-feed-bound-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mount);
+    let file = crate::pools::spool::spool_dir(&mount).join(spans::SPAN_FILE);
+    let sink = Arc::new(ExecSpans::default());
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
+    let f = CommittedFeed::new(Box::new(port), sink.clone(), crate::stamp::tests::ANY)
         .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     // ALLOW: the binding's settings reach the one launch, under the binding's own key
     bind(1, br#"{"key_prefix":"in/"}"#);
@@ -826,6 +832,26 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
     );
     assert_eq!(launcher.launches.lock().unwrap().len(), 2);
     assert_eq!(acked(&mem, &c), 3);
+    // S3.7 (WP-D2-07 task 4): each delivery's line names the generation of the binding its worker ran under (the
+    // event's, never the lease's, which the feed's jobs never carry): 1, 1, then 2 after the rebind
+    sink.sync();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let generations: Vec<_> = text
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["op"] == "ext.hook")
+        .map(|v| v["ext"]["binding_generation"].clone())
+        .collect();
+    assert_eq!(
+        generations,
+        [
+            serde_json::json!(1),
+            serde_json::json!(1),
+            serde_json::json!(2)
+        ],
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&mount);
 }
 
 /// S4.23 slice 1c (the XO's promoted M2 on #2288): DENY a recorded job whose binding was removed while it waited is

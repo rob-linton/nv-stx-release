@@ -790,7 +790,8 @@ impl CommittedFeed {
             return self.call_port(ev, job).await;
         };
         // S3.7 (WP-D2-07 task 4): the lease this attempt runs under, named on its line; the binding generation is the
-        // one the lease was granted under (0: no binding, named as unknown)
+        // one the worker runs under, the bucket's binding the event carries (`observe`'s `WorkerKey`), null for a bucket
+        // with no binding records. Never the lease's: the feed enqueues its jobs with no binding, so that reads 0.
         let lease = job.lease;
         let delivered = spans::Delivered {
             version: ev.generation,
@@ -800,8 +801,7 @@ impl CommittedFeed {
                 attempt: lease.attempt,
             }),
         };
-        let binding_generation =
-            (lease.binding_generation != 0).then_some(lease.binding_generation);
+        let binding_generation = ev.binding.as_deref().map(|b| b.generation);
         let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
         let (delivery, outcome, output) = self.call_port(ev, job).await;
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
