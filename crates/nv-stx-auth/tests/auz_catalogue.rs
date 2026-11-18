@@ -198,3 +198,108 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
         .collect();
     assert_eq!(holders, ["system.super-admin"]);
 }
+
+/// (S4.19 T3 user grant; nv-stx7's SEAM-14 owner ruling of 18 November 2026) `mgmt:tenants.users.limits.update`: its
+/// row as ruled in both files (scope Tenant, not system-only, no data access); held by the built-in `tenant.admin` (row 7,
+/// `0x0107`) ALONE: `namespace.admin`, `namespace.key-admin` and the system roles never hold it (DENY). Custom roles only
+/// narrow: a delegable `tenant.admin` binding at the tenant lets its holder grant a custom role holding exactly the
+/// action (ALLOW) but never one that adds an action `tenant.admin` lacks (DENY, `ActionsNotCovered`), and a
+/// `namespace.admin` holder can grant no role holding it.
+#[test]
+fn s419_t3_only_tenant_admin_holds_the_user_limits_action_and_custom_roles_only_narrow() {
+    use nv_stx_auth::rbac::{
+        Escalation, PolicySnapshot, ResourceScope, Role, RoleBinding, RoleBindingSpec, Subject,
+        may_grant,
+    };
+    use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+    use nv_stx_types::principal::PrincipalHome;
+
+    const USERS_LIMITS: &str = "mgmt:tenants.users.limits.update";
+    assert_eq!(catalogue::ACTION_TENANT_USERS_LIMITS_UPDATE, USERS_LIMITS);
+    let mut id = [0u8; 16];
+    id[14] = 0x01;
+    id[15] = 0x07;
+    assert_eq!(catalogue::ROLE_TENANT_ADMIN, id);
+    let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
+    assert_eq!(
+        (rust.name, rust.scope_kind.as_str(), rust.system_only),
+        ("tenant.admin", "tenant", false)
+    );
+    assert_eq!(rust.actions, [USERS_LIMITS]);
+    let roles = load("roles-builtin.v1.json");
+    let row = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "tenant.admin")
+        .unwrap();
+    assert_eq!(row["id"], "00000000000000000000000000000107");
+    assert_eq!(row["actions"], serde_json::json!([USERS_LIMITS]));
+    let action = catalogue::action(USERS_LIMITS).unwrap();
+    assert_eq!(action.scope_kind.as_str(), "tenant");
+    assert!(!action.system_only && !action.requires_reason && !action.data_access);
+    // exactly one holder
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(USERS_LIMITS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["tenant.admin"]);
+    let ns_admin =
+        catalogue::builtin_role(&RoleId::from_bytes(catalogue::ROLE_NAMESPACE_ADMIN).unwrap())
+            .unwrap();
+    assert!(
+        !ns_admin.allows(USERS_LIMITS),
+        "namespace.admin must not hold it"
+    );
+
+    // custom roles only narrow (§3.9 delegation rule 6)
+    let t = TenantId::from_bytes([1; 16]).unwrap();
+    let n = NamespaceId::from_bytes([2; 16]).unwrap();
+    let granter = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+    let subject = PrincipalId::from_bytes([0x77; 16]).unwrap();
+    let role_of = |actions: &[&str]| Role {
+        actions: actions.iter().map(|a| a.parse().unwrap()).collect(),
+    };
+    let tenant_admin = RoleId::from_bytes(catalogue::ROLE_TENANT_ADMIN).unwrap();
+    let namespace_admin = RoleId::from_bytes(catalogue::ROLE_NAMESPACE_ADMIN).unwrap();
+    let narrow = RoleId::from_bytes([0xC1; 16]).unwrap();
+    let wider = RoleId::from_bytes([0xC2; 16]).unwrap();
+    let snap = |held: RoleId, at: ResourceScope| {
+        let mut s = PolicySnapshot::default();
+        s.roles.insert(tenant_admin, role_of(rust.actions));
+        s.roles.insert(namespace_admin, role_of(ns_admin.actions));
+        s.roles.insert(narrow, role_of(&[USERS_LIMITS]));
+        s.roles.insert(
+            wider,
+            role_of(&[USERS_LIMITS, catalogue::ACTION_TENANT_LIMITS_UPDATE]),
+        );
+        s.principal_homes.insert(granter, PrincipalHome::Tenant(t));
+        s.principal_homes.insert(subject, PrincipalHome::Tenant(t));
+        s.namespace_tenant.insert(n, t);
+        s.bindings.push(RoleBinding {
+            subject: Subject::Principal(granter),
+            role: held,
+            scope: at,
+            conditions: Vec::new(),
+            delegable: true,
+            active: true,
+        });
+        s
+    };
+    let spec = |role| RoleBindingSpec {
+        subject: Subject::Principal(subject),
+        role,
+        scope: ResourceScope::Tenant(t),
+        conditions: Vec::new(),
+        delegable: false,
+    };
+    let held = snap(tenant_admin, ResourceScope::Tenant(t));
+    assert_eq!(may_grant(granter, &spec(narrow), &held), Ok(()));
+    assert_eq!(
+        may_grant(granter, &spec(wider), &held),
+        Err(Escalation::ActionsNotCovered)
+    );
+    let ns_held = snap(namespace_admin, ResourceScope::Namespace(t, n));
+    assert!(may_grant(granter, &spec(narrow), &ns_held).is_err());
+}
