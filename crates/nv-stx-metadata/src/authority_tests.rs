@@ -3457,4 +3457,11 @@ fn a_snapshot_without_a_range_read_refuses_scan() {
     let e = block_on(snap.scan::<SupersedingEnvelope>(&ScopedRange::of_record(&record), 1))
         .unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+    // (S4.3 PR-C C1) the census reads' defaults refuse too, never an empty page in place of a read (INV-MD-19)
+    for part in [CensusPart::Plain, CensusPart::Grouped] {
+        let e = block_on(snap.scan_directory_census(part, None, 1)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+    }
+    let e = block_on(snap.scan_staging_leases(None, 1)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
 }
