@@ -198,11 +198,16 @@ fn ct_dep_33_providers_hosted_is_a_closed_strict_list() {
         "hosted = [\"authn-reference\", \"authn-reference\"]",
         "hosted = [\"authn_reference\"]",
         "hosted = [\"Authn-Reference\"]",
-        // S4.28 slice 1: nvi-06-dts only under its exact name, once; no other nvi-* adapter is hostable
+        // S4.28 slice 1: nvi-06-dts only under its exact name, once; S4.28 R2: nvi-11-bmc likewise; no other
+        // nvi-* adapter is hostable
         "hosted = [\"nvi-06-dts\", \"nvi-06-dts\"]",
         "hosted = [\"NVI-06-DTS\"]",
         "hosted = [\"nvi-06\"]",
-        "hosted = [\"nvi-11-redfish\"]",
+        "hosted = [\"nvi-11-bmc\", \"nvi-11-bmc\"]",
+        "hosted = [\"NVI-11-BMC\"]",
+        "hosted = [\"nvi-11\"]",
+        "hosted = [\"nvi-11-bmc \"]",
+        "hosted = [\"nvi-07-flow\"]",
     ] {
         assert_eq!(
             invalid(&with("providers", bad)),
@@ -301,6 +306,7 @@ fn ct_dep_33_the_schema_enum_is_the_hostable_list() {
             "cp-006",
             "cp-005",
             "nvi-06-dts",
+            "nvi-11-bmc",
             "authn-reference"
         ]
     );

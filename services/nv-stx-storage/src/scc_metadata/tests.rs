@@ -2364,6 +2364,56 @@ fn s27g_the_config_event_passes_the_audit_codec_with_the_registrys_action() {
     assert!(nv_stx_telemetry::audit::encode(&e.event(&too_many)).is_err());
 }
 
+/// S2.7 3e, the create routes' staging step with no `[dev_gate]` release: an installed plugin tree stages its release
+/// with its admitted descriptor, whose schema digest an installation pins (ALLOW); no store, a release not on this
+/// node, or a tree whose manifest is not the pin is refused (`EXT_PROVIDER_MISSING`, `EXT_PROVIDER_UNAVAILABLE`).
+#[test]
+fn s27_3e_a_create_stages_only_a_release_installed_on_this_node() {
+    use crate::releases::tests::{Plugin, SCOPES_DIGEST, WORKER, me, scratch};
+    let root = scratch("scc-staged");
+    let p = Plugin::new(WORKER);
+    let release = p.install(&root);
+    let store = crate::releases::ReleaseTree::at(&root, me());
+    let d = installed_release(Some(&store), &release).unwrap();
+    assert_eq!(crate::releases::hex(&d.schema_digest()), SCOPES_DIGEST);
+    assert_eq!(
+        installed_release(None, &release).unwrap_err(),
+        nv_stx_errors::ext::EXT_PROVIDER_MISSING
+    );
+    assert_eq!(
+        installed_release(Some(&store), &[0x42; 32]).unwrap_err(),
+        nv_stx_errors::ext::EXT_PROVIDER_MISSING
+    );
+    // a manifest whose config.schema_sha256 is not the descriptor's: refused, never a configless fallback
+    let mut q = Plugin::new(b"\x7fELF other worker");
+    q.manifest["config"]["schema_sha256"] = serde_json::json!("ab".repeat(32));
+    let other = q.install(&root);
+    assert_eq!(
+        installed_release(Some(&store), &other).unwrap_err(),
+        nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S2.7 3e: with no `[dev_gate]` release, a binding create may subscribe only to the hooks the binding resolver runs
+/// (put.admit, object.pre-publish, get.admit); any other (object.committed, put.inspect) is named and refused.
+#[test]
+fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
+    use nv_stx_metadata::records::plugin_binding::{HookMode, Subscription};
+    let sub = |hook: u32| Subscription {
+        hook,
+        mode: HookMode::Sync as i32,
+        required: true,
+        deadline_ms: 1_000,
+    };
+    assert_eq!(
+        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(9)]),
+        None
+    );
+    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(8)]), Some(8));
+    assert_eq!(plugin_binding::unresolved_hook(&[sub(2)]), Some(2));
+}
+
 /// (S1.6 task 5) A fake read-only discovery: the records it was built with, or a failed pass; counts its passes.
 struct FakeDiscover {
     pass: Option<Vec<nv_stx_encoded_store::pool::StorageDiscovery>>,
