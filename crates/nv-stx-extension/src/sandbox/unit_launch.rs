@@ -39,9 +39,53 @@ use super::peer::ExpectedPeer;
 use super::plan::{PlanError, SpawnPlan};
 use super::policy::{DEFAULT_LIMITS, SandboxPolicy};
 use super::spawn::{SpawnError, exec_in_place};
+use crate::broker::egress::Egress;
 use crate::rpc::hello::{BindingConfigOffer, BrokerOffer};
 use crate::rpc::proto;
 use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
+use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
+
+/// The capabilities a unit worker's session implements and so can be granted (S4.23 piece B): `log.emit` (0x000B),
+/// `metric.emit` (0x000A; `EXT_UNSUPPORTED` until a binding's declared metrics reach the host, a recorded follow-up)
+/// and `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`).
+pub const UNIT_PLATFORM_CAPABILITIES: [&str; 3] =
+    ["log.emit", "metric.emit", "egress:https-webhook-v1"];
+
+/// What a unit worker's session serves beyond its settings (S4.23 piece B): the binding's granted capabilities (each
+/// invocation's allowlist is computed from them for its own hook) and its broker egress. Without a grant every host
+/// call is denied, as before.
+pub struct HostGrant {
+    /// The granted capabilities.
+    pub capabilities: CapabilitySet,
+    /// The binding's egress, scoped to its namespace; `None` answers `egress_request` with `EXT_UNSUPPORTED`.
+    pub egress: Option<Box<dyn Egress>>,
+}
+
+impl HostGrant {
+    /// The grant of `requested`, as far as [`UNIT_PLATFORM_CAPABILITIES`] reaches: SEAM-16 INV-EXT-14's intersection,
+    /// so no input adds a capability; a name outside that set, or not a capability name, is never granted.
+    #[must_use]
+    pub fn of(requested: &[String], egress: Option<Box<dyn Egress>>) -> Self {
+        let granted = requested
+            .iter()
+            .filter(|n| UNIT_PLATFORM_CAPABILITIES.contains(&n.as_str()))
+            .filter_map(|n| CapabilityName::new(n).ok());
+        Self {
+            capabilities: CapabilitySet::from_names(granted),
+            egress,
+        }
+    }
+}
+
+// The egress holds keys: `Debug` names only whether there is one.
+impl std::fmt::Debug for HostGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostGrant")
+            .field("capabilities", &self.capabilities)
+            .field("egress", &self.egress.is_some())
+            .finish()
+    }
+}
 
 /// The directory of the per-slot broker sockets (SEAM-16 §12.2 R-21; SEAM-19 §3.9).
 pub const WORKER_SOCKET_DIR: &str = "/run/nv-stx/workers";
@@ -493,18 +537,30 @@ pub fn start_in_unit(
     exe: &PinnedExecutable,
     accept_deadline: Duration,
     config: &BindingConfigOffer,
+    grant: Option<HostGrant>,
 ) -> Result<UnitWorker, UnitStartError> {
-    start_checked(control, target, exe, accept_deadline, config, &|_, uid| uid)
+    start_checked(
+        control,
+        target,
+        exe,
+        accept_deadline,
+        config,
+        grant,
+        &|_, uid| uid,
+    )
 }
 
 /// [`start_in_unit`] with the uid the peer check sees for `(pid, uid)`: the identity in production. A test cannot
 /// connect as another uid, so it presents an impostor's connection to the real check under a different uid.
+// one argument per input of the start (the unit, the bytes, the binding's settings and grant, the peer check)
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_checked(
     control: Arc<dyn UnitControl>,
     target: &UnitTarget,
     exe: &PinnedExecutable,
     accept_deadline: Duration,
     config: &BindingConfigOffer,
+    grant: Option<HostGrant>,
     seen_uid: &dyn Fn(i32, u32) -> u32,
 ) -> Result<UnitWorker, UnitStartError> {
     // S4.23 slice 1b: settings the session would refuse start nothing, not even the unit (fail closed)
@@ -616,8 +672,15 @@ pub(crate) fn start_checked(
         pid,
         uid: target.uid,
     };
-    let session = BrokerSession::start(UnixDatagram::from(conn), &offer, HELLO_DEADLINE, &peer)
+    let mut session = BrokerSession::start(UnixDatagram::from(conn), &offer, HELLO_DEADLINE, &peer)
         .map_err(UnitStartError::Hello)?;
+    // S4.23 piece B: the binding's host policy, before any invocation; without a grant every host call stays denied
+    if let Some(g) = grant {
+        session.set_host_capabilities(g.capabilities);
+        if let Some(e) = g.egress {
+            session.set_egress(e);
+        }
+    }
     guard.armed = false;
     drop(guard);
     Ok(UnitWorker {

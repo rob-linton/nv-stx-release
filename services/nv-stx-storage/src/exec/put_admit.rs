@@ -385,6 +385,7 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
         binding: DEV_WORKER_BINDING,
         generation: 1,
         digest: w.release_digest,
+        namespace: None,
     };
     // WP-D1-07 t2b-2: with a slot, the worker is a systemd unit (SEAM-16 §12.2), otherwise the local-development launch
     if let Some(slot) = w.slot {
@@ -395,6 +396,11 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
             w.exe.clone(),
         )
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        // S4.23 piece B: the binding's host grant, read at start so a bad file stops the start
+        let launcher = match grants(w)? {
+            Some(g) => launcher.with_grants(g),
+            None => launcher,
+        };
         // S3.7: `ext.hook.timeout` and `ext.worker.kill` from the bed fault path (a `dev-failpoints` build only)
         let s = Arc::new(
             super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)),
@@ -411,6 +417,80 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
         gate: s.clone(),
         observe: s,
     })
+}
+
+/// (S4.23 piece B) The worker unit's host grant from `[dev_worker]`: the operator's capabilities, and an egress to the
+/// webhook destinations of the namespace each launch's key names (a key with no namespace gets none). The key files
+/// and trust anchors are read here, once, at start, by the broker's reader: a bad file stops the start, so no worker
+/// ever runs without the grant it was configured with. `None`: no capabilities, so no grant (every host call denied).
+#[cfg(feature = "dev-worker")]
+pub(crate) fn grants(
+    w: &crate::config::DevWorkerConfig,
+) -> std::io::Result<Option<nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver>> {
+    use nv_stx_extension::broker::egress::{
+        Egress, EgressNet, WebhookDestination, WebhookDestinations, WebhookEgress, webhook_files,
+    };
+    use nv_stx_extension::sandbox::unit_launch::HostGrant;
+    use nv_stx_extension::supervisor::WorkerKey;
+    use nv_stx_types::generation::ConfigGeneration;
+    use nv_stx_types::id::{BindingId, NamespaceId};
+    if w.capabilities.is_empty() {
+        return Ok(None);
+    }
+    // the rule broken and the destination's name, never the key or the URL
+    let invalid = |what: &str, why: &dyn std::fmt::Display| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("[dev_worker] {what}: {why}"),
+        )
+    };
+    let reach = match &w.webhooks {
+        None => None,
+        Some(h) => {
+            let mut items = Vec::with_capacity(h.destinations.len());
+            for d in &h.destinations {
+                let what = format!("webhook_destination {:?}", d.name);
+                let key =
+                    webhook_files::read_key_file(&d.key_file).map_err(|e| invalid(&what, &e))?;
+                let ns = NamespaceId::from_bytes(d.namespace)
+                    .map_err(|_| invalid(&what, &"namespace is not an ns_ ID"))?;
+                items.push(
+                    WebhookDestination::new(&d.name, ns, &d.url, key)
+                        .map_err(|e| invalid(&what, &e))?,
+                );
+            }
+            // one configuration generation for the process's lifetime: read once, before any launch
+            let generation = ConfigGeneration::new(1)
+                .ok_or_else(|| invalid("webhook_destination", &"configuration generation 1"))?;
+            let set = WebhookDestinations::new(generation, items)
+                .map_err(|e| invalid("webhook_destination", &e))?;
+            let pem =
+                webhook_files::read_bounded_file(&h.trust_anchors, webhook_files::MAX_ANCHOR_FILE)
+                    .map_err(|e| invalid("webhook_trust_anchors", &e))?;
+            let net = EgressNet::production_from_pem(&pem)
+                .map_err(|e| invalid("webhook_trust_anchors", &e))?;
+            Some((Arc::new(set), net))
+        }
+    };
+    let capabilities = w.capabilities.clone();
+    Ok(Some(Arc::new(move |key: &WorkerKey| {
+        // SEAM-16 INV-EXT-15: the egress is scoped to the namespace the request or event named, never another
+        let egress = match (&reach, key.namespace) {
+            (Some((set, net)), Some(ns)) => NamespaceId::from_bytes(ns)
+                .ok()
+                .zip(BindingId::from_bytes(key.binding).ok())
+                .map(|(ns, binding)| {
+                    Box::new(WebhookEgress::new(
+                        Arc::clone(set),
+                        binding,
+                        ns,
+                        net.clone(),
+                    )) as Box<dyn Egress>
+                }),
+            _ => None,
+        };
+        Some(HostGrant::of(&capabilities, egress))
+    })))
 }
 
 /// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code. With
@@ -643,6 +723,10 @@ pub(crate) fn gate_failure(e: ExtError) -> ErrorCode {
         _ => ext::EXT_PROVIDER_UNAVAILABLE,
     }
 }
+
+// S4.23 piece B: the worker unit's host grant from `[dev_worker]`
+#[cfg(all(test, feature = "dev-worker"))]
+mod grant_tests;
 
 #[cfg(test)]
 mod tests {

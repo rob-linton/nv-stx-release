@@ -36,6 +36,11 @@ pub const DERIVED_ARTIFACT_SCHEMA_ID: u16 = 0x0335;
 pub const DERIVED_ARTIFACT_SCHEMA_VERSION: u16 = 1;
 /// SEAM-16 §3.17: a lineage record names at most 64 sources.
 pub const MAX_SOURCES: usize = 64;
+/// (S3.5 slice 3b-ii, the M1 bound) The most distinct source buckets one derived output may name: nv-stx-storage's
+/// lineage writer refuses an output over it, and nv-stx-lb's lineage guard refuses (403, fail closed) a read of a
+/// version whose plan carries more, before any source is read. One constant for both sides. Not a codec rule: a row
+/// over it still decodes.
+pub const MAX_LINEAGE_SOURCE_BUCKETS: usize = 8;
 /// The most source-key bytes one row carries in all (60 KiB), so the largest row stays one bounded value.
 pub const MAX_SOURCE_KEY_BYTES: usize = 60 * 1024;
 /// SEAM-02 §3.3: an object key is 1..=1,024 bytes.

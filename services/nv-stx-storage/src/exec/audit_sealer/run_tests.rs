@@ -177,6 +177,67 @@ pub(crate) fn bucket() -> BucketId {
     tid(BUCKET)
 }
 
+/// (S4.12b part (b)) A live view of `base`'s storage instance (admitted now), with namespace `scope` Active at `base`'s
+/// values and `buckets` in it: the view the kernel's scrub mints read in these tests.
+fn scrub_live(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    buckets: &[BucketContext],
+) -> (LocalService, crate::exec::bench_replay::RecoveryLive) {
+    let local = LocalService {
+        issuer: base.issuer(),
+        admission: *base.admission(),
+    };
+    let live = crate::exec::bench_replay::RecoveryLive {
+        local,
+        admission: Some(local.admission),
+        scope,
+        namespace: Some(nv_stx_kernel::authority::LiveNamespace {
+            profile: *base.profile(),
+            policy_generation: base.policy_generation(),
+            storage_format: base.storage_format(),
+            namespace_epoch: base.fencing().namespace_epoch,
+        }),
+        buckets: buckets.iter().map(|b| (b.bucket, b.clone())).collect(),
+    };
+    (local, live)
+}
+
+/// (S4.12b part (b)) The kernel's scrub-open context (`mint_scrub_open_context`, operation SCRUB_OPEN) for `bucket` in
+/// namespace `scope`, from [`scrub_live`] over `base`'s storage instance.
+pub(crate) fn scrub_open_ctx_of(
+    base: &RequestContext,
+    scope: NamespaceScope,
+    bucket: &BucketContext,
+) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, scope, core::slice::from_ref(bucket));
+    nv_stx_kernel::authority::mint_scrub_open_context(
+        &live,
+        &local,
+        scope,
+        tid(0x12),
+        bucket.bucket,
+        tid(0x5D),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the scrub-open context")
+}
+
+/// (S4.12b part (b)) The kernel's plain scrub context (`mint_scrub_context`, operation PARITY_SCRUB, no bucket) for
+/// `base`'s namespace.
+pub(crate) fn parity_scrub_ctx_of(base: &RequestContext) -> Arc<RequestContext> {
+    let (local, live) = scrub_live(base, *base.scope(), &[]);
+    nv_stx_kernel::authority::mint_scrub_context(
+        &live,
+        &local,
+        *base.scope(),
+        tid(0x12),
+        tid(0x5C),
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    )
+    .expect("the kernel mints the scrub context")
+}
+
 /// The audit event at `order` of partition `p`, as `emit_all` would have written it.
 fn event(p: u16, order: u64) -> (OutboxEventKey, OutboxEvent) {
     let id = OutboxEventId::from_bytes([u8::try_from(order % 250).unwrap() + 1; 16]).unwrap();
@@ -231,7 +292,13 @@ pub(crate) struct Mem {
     /// the oracle that two seals of one partition overlapped.
     clashes: AtomicUsize,
     next_txn: std::sync::atomic::AtomicU64,
+    /// S6.23 M6b-2: the last committed transaction's write set as CP-019 buffers it: (key, put body or `None` for a
+    /// delete, expected absent), its own marker included (the outbox partition head is not modelled).
+    pub(crate) last_writes: Mutex<Vec<BufferedWrite>>,
 }
+
+/// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
+pub(crate) type BufferedWrite = (Vec<u8>, Option<Vec<u8>>, bool);
 
 /// The double's pacing (concurrency tests only). `yields`: a locking read and a commit are each pending once before
 /// they finish, and a commit once more after it applied (so a dropped future can stop between the store's commit and
@@ -935,6 +1002,20 @@ impl MemTxn<'_> {
                 marker.is_some() || self.scope.self_marked_commit().is_some(),
                 "a sealing commit carries its marker"
             );
+            {
+                let absent = |k: &[u8]| self.reads.iter().any(|(r, rev)| r == k && rev.is_none());
+                let mut set: Vec<_> = self
+                    .writes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone(), absent(k)))
+                    .collect();
+                if let Some(m) = &marker {
+                    let mut body = Vec::new();
+                    m.body().encode_body(&mut body)?;
+                    set.push((m.key().encode(&self.scope)?, Some(body), true));
+                }
+                *self.mem.last_writes.lock().unwrap() = set;
+            }
             self.mem.markers.lock().unwrap().extend(marker);
             self.mem.types.lock().unwrap().extend(self.typed);
             let mut outbox = self.mem.outbox.lock().unwrap();

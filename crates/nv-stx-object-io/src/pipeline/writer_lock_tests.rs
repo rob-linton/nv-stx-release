@@ -417,6 +417,7 @@ fn s625_2b_another_nodes_listing_refuses_the_lock_change_and_writes_nothing() {
     let guard = Some(WindowGuard {
         own: node(1),
         others: &others,
+        fresh: None,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -446,6 +447,7 @@ fn s625_2b_a_listing_row_refuses_even_when_settled_past_the_start_timestamp() {
     let guard = Some(WindowGuard {
         own: node(1),
         others: &others,
+        fresh: None,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -474,6 +476,7 @@ fn s625_2b_a_listing_written_during_the_lock_transaction_conflicts_it() {
     let guard = Some(WindowGuard {
         own: node(1),
         others: &others,
+        fresh: None,
     });
     let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
@@ -502,6 +505,7 @@ fn s625_2b_rows_that_do_not_list_the_bucket_never_refuse_and_none_reads_no_row()
     let guard = Some(WindowGuard {
         own: node(1),
         others: &others,
+        fresh: None,
     });
     let a = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
     assert_eq!(a.record.state, WriterLockState::Active);
@@ -518,6 +522,101 @@ fn s625_2b_rows_that_do_not_list_the_bucket_never_refuse_and_none_reads_no_row()
         WriterLockState::Active
     );
 }
+/// S6.23 M3: a [`FreshWindows`] double over the store's committed rows, counting its calls.
+struct Fresh {
+    md: Mem,
+    scope: MetadataScope,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl core::fmt::Debug for Fresh {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Fresh").finish_non_exhaustive()
+    }
+}
+
+impl FreshWindows for Fresh {
+    fn rows(
+        &self,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Vec<NodeWindow>, NvStxError>> + Send + '_>,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let st = self.md.0.lock().unwrap();
+        // the namespace's 0x1B rows only (the tests' nodes are [n; 16])
+        let rows: Vec<NodeWindow> = (1..=u8::MAX)
+            .filter_map(|n| {
+                let k = NodeWindowKey { node: node(n) }.encode(&self.scope).ok()?;
+                let (b, _) = st.rows.get(&k)?;
+                Some(NodeWindow::decode_body(b, NodeWindow::SCHEMA_VERSION).unwrap())
+            })
+            .collect();
+        Box::pin(async move { Ok(rows) })
+    }
+}
+
+/// S6.23 M3 DENY (joiner): node 9 is in no caller set (`others` names only node 2), yet its committed row lists the
+/// bucket: the fresh scan after the bucket lock refuses `MD_AUTHORITY_UNAVAILABLE`, nothing written. ALLOW: once node 9
+/// lists nothing the acquire commits; this node's own row listing the bucket never refuses. Goes red with the fresh
+/// scan removed (the first acquire commits).
+#[test]
+fn s623_m3_a_joiners_listing_outside_the_callers_set_refuses_the_lock_change() {
+    let (md, ctx) = setup(0);
+    let b = bucket_ctx().bucket;
+    seed_window(&md, &ctx, 9, &[b], 100, 90);
+    seed_window(&md, &ctx, 1, &[b], 100, 90);
+    let fresh = Fresh {
+        md: md.clone(),
+        scope: MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap(),
+        calls: Default::default(),
+    };
+    let others = [node(2)];
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &others,
+        fresh: Some(&fresh),
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    nothing_written(&md, &ctx);
+    seed_window(&md, &ctx, 9, &[], 200, 200);
+    let a = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap();
+    assert_eq!(a.record.state, WriterLockState::Active);
+}
+
+/// S6.23 M3 order: the bucket record is locked before the fresh scan. With the record held by another transaction (a
+/// DeleteBucket, or a listing's `get_for_update`), the lock change's locking read conflicts on every attempt and the
+/// scan never runs; nothing is written. Goes red if the scan is taken before the lock (`calls` > 0).
+#[test]
+fn s623_m3_the_bucket_record_is_locked_before_the_fresh_scan() {
+    let (md, ctx) = setup(0);
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let bk = BucketRecordKey {
+        bucket: bucket_ctx().bucket,
+    }
+    .encode(&scope)
+    .unwrap();
+    md.0.lock().unwrap().held.insert(bk);
+    let fresh = Fresh {
+        md: md.clone(),
+        scope: MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap(),
+        calls: Default::default(),
+    };
+    let guard = Some(WindowGuard {
+        own: node(1),
+        others: &[],
+        fresh: Some(&fresh),
+    });
+    let e = run_guarded(&md, &ctx, 8, &acquire_op(1), guard).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+    assert_eq!(
+        fresh.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no scan before the lock"
+    );
+    nothing_written(&md, &ctx);
+}
+
 // ---- slice 3: use-site orphaning, owner reconcile and administrative break (SEAM-06 §3.7, §3.11) ----
 
 /// The stored lock body and its header revision.

@@ -65,7 +65,8 @@
             "buildDefinition": {
               "type": "object", "required": ["buildType", "externalParameters"],
               "properties": {
-                "buildType": {"const": "https://nv-stx.invalid/build/xtask-dist/v1"},
+                "buildType": {"enum": ["https://nv-stx.invalid/build/xtask-dist/v1", "https://nv-stx.invalid/build/native-cmake/v1"],
+                              "description": "native-cmake/v1 is admitted only for artifact_kind native-dependency (a manifest fact, checked at step 11; SEAM-19 owner ruling R37)"},
                 "externalParameters": {
                   "type": "object", "required": ["source_repository", "source_revision"],
                   "properties": {
