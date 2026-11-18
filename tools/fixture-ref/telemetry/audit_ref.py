@@ -704,8 +704,14 @@ def validate_member(name, m):
     elif name == "adm_budget_grant_issued":
         # S4.19 T3 (nv-stx3's ruling of 18 November 2026): ids only, each a 16-byte SEAM-02 id never all zero, and a
         # generation of at least 1; never a limit value or an amount
-        for f in ("tenant_id", "namespace_id", "grant_id"):
-            need(id16(m.get(f, b"")), f"details.{f}")
+        need(id16(m.get("tenant_id", b"")), "details.tenant_id")
+        # INV-TEL-54 envelope exception (nv-stx3's ruling of 18 November 2026): grant_kind is absent (0, a namespace
+        # grant) or a SEAM-21 kind (0x01, 0x02, 0x03); namespace_id is all zero iff grant_kind = TENANT_ENVELOPE (0x03)
+        kind = m.get("grant_kind", 0)
+        need(kind in (0, 1, 2, 3), "details.grant_kind")
+        ns = m.get("namespace_id", b"")
+        need(ns == bytes(16) if kind == 3 else id16(ns), "details.namespace_id")
+        need(id16(m.get("grant_id", b"")), "details.grant_id")
         need(m.get("grant_generation", 0) >= 1, "details.grant_generation")
         need(id16(m.get("actor", b"")), "details.actor")
     elif name == "top_membership_changed":
@@ -1064,6 +1070,8 @@ K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # non-route sub-step of metadata.namespace_limits.update (K_BUDGET_GRANT_ISSUED is with its kind rules, above)
 BUDGET_GRANT_ISSUE = 122
 BUDGET_GRANT = bytes.fromhex("71670000000000000000000000000020")  # a SEAM-02 GrantId (0x00B1)
+ENVELOPE_GRANT = bytes.fromhex("71670000000000000000000000000021")  # the tenant envelope's GrantId (S4.19)
+GRANT_KIND_TENANT_ENVELOPE = 3  # SEAM-21 §3.8.1 TenantEnvelope
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1385,6 +1393,17 @@ def goldens():
                                                  "grant_id": BUDGET_GRANT,
                                                  "grant_generation": 3, "actor": PRINCIPAL}}
     g["kind-adm-budget-grant-issued"] = ev
+    # S4.19 envelope refresh (INV-TEL-54 envelope exception, nv-stx3's ruling of 18 November 2026): the same kind and
+    # action for the tenant envelope a tenant limits PUT rewrote at generation 2: grant_kind 3, namespace_id all zero
+    ev = _copy(ev)
+    ev.update(event_id=eid(178), occurred_unix_ns=T0 + 178,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "budget_grant",
+                      "resource_id": ENVELOPE_GRANT})
+    ev["details"] = {"adm_budget_grant_issued": {"tenant_id": TENANT, "namespace_id": bytes(16),
+                                                 "grant_id": ENVELOPE_GRANT, "grant_generation": 2,
+                                                 "actor": PRINCIPAL,
+                                                 "grant_kind": GRANT_KIND_TENANT_ENVELOPE}}
+    g["kind-adm-budget-grant-issued-envelope"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -2757,6 +2776,21 @@ def refusals(g):
            lambda e: e["stream"].update(partition=b"\x00\x01"))
     mutate("refuse-budget-grant-on-j1", bg, "Invalid(stream.stream_kind)",
            lambda e: e["stream"].update(stream_kind=4, partition=b""))
+    # INV-TEL-54 envelope exception (nv-stx3's ruling of 18 November 2026): a zero namespace_id only for grant_kind 3;
+    # grant_kind a closed set
+    bge = "kind-adm-budget-grant-issued-envelope"
+    mutate("refuse-budget-grant-namespace-kind-zero-namespace", bg, "Invalid(details.namespace_id)",
+           lambda e: bgd(e).update(namespace_id=bytes(16), grant_kind=1))
+    mutate("refuse-budget-grant-principal-kind-zero-namespace", bg, "Invalid(details.namespace_id)",
+           lambda e: bgd(e).update(namespace_id=bytes(16), grant_kind=2))
+    mutate("refuse-budget-grant-envelope-with-namespace", bge, "Invalid(details.namespace_id)",
+           lambda e: bgd(e).update(namespace_id=NAMESPACE))
+    mutate("refuse-budget-grant-envelope-namespace-short", bge, "Invalid(details.namespace_id)",
+           lambda e: bgd(e).update(namespace_id=bytes(15)))
+    mutate("refuse-budget-grant-kind-unknown", bg, "Invalid(details.grant_kind)",
+           lambda e: bgd(e).update(grant_kind=4))
+    mutate("refuse-budget-grant-envelope-kind-zero", bge, "Invalid(details.namespace_id)",
+           lambda e: bgd(e).pop("grant_kind"))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

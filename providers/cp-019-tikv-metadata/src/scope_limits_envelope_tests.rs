@@ -189,6 +189,7 @@ fn s419_env_a_g_a_raise_rewrites_the_envelope_with_one_record_and_writes_the_doc
     assert_eq!(g.grant_generation, 2);
     assert_eq!(g.tenant_id, T.to_vec());
     assert_eq!(g.namespace_id, vec![0; 16]);
+    assert_eq!(g.grant_kind, u32::from(GRANT_KIND_TENANT_ENVELOPE));
     assert_eq!(g.actor, ACTOR.to_vec());
 }
 

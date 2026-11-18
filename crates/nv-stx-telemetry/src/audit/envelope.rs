@@ -574,6 +574,13 @@ fn id16(b: &[u8]) -> bool {
     b.len() == 16 && b.iter().any(|x| *x != 0)
 }
 
+/// (S4.19) SEAM-21 §3.8.1 `grant_kind` NamespaceGrant, as `adm.budget_grant.issued` field 6 names it.
+const GRANT_KIND_NAMESPACE: u32 = 0x01;
+/// (S4.19) SEAM-21 §3.8.1 `grant_kind` PrincipalNamespaceGrant.
+const GRANT_KIND_PRINCIPAL_NAMESPACE: u32 = 0x02;
+/// (S4.19 envelope refresh) SEAM-21 §3.8.1 `grant_kind` TenantEnvelope: the one kind whose `namespace_id` is all zero.
+const GRANT_KIND_TENANT_ENVELOPE: u32 = 0x03;
+
 /// A recovery key's `key_id` text: `sha256:` and 64 lowercase hex.
 fn key_id_text(k: &str) -> bool {
     k.strip_prefix("sha256:").is_some_and(|h| {
@@ -1395,7 +1402,25 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             // SEAM-18 INV-TEL-54: (S4.19 T3, nv-stx3's ruling of 18 November 2026) ids only, each a 16-byte SEAM-02 id
             // that is never all zero, and a generation of at least 1; never a limit value or an amount
             ensure(id16(&g.tenant_id), "details.tenant_id")?;
-            ensure(id16(&g.namespace_id), "details.namespace_id")?;
+            // SEAM-18 INV-TEL-54: (S4.19 envelope refresh) grant_kind is a closed set: absent (0, a namespace grant) or
+            // a SEAM-21 §3.8.1 kind; any other value is refused
+            ensure(
+                matches!(
+                    g.grant_kind,
+                    0 | GRANT_KIND_NAMESPACE
+                        | GRANT_KIND_PRINCIPAL_NAMESPACE
+                        | GRANT_KIND_TENANT_ENVELOPE
+                ),
+                "details.grant_kind",
+            )?;
+            // SEAM-18 INV-TEL-54: envelope exception (nv-stx3's ruling of 18 November 2026): namespace_id is all zero iff
+            // grant_kind = TENANT_ENVELOPE; every other kind keeps a 16-byte id that is never all zero
+            let namespace_ok = if g.grant_kind == GRANT_KIND_TENANT_ENVELOPE {
+                g.namespace_id.as_slice() == [0u8; 16]
+            } else {
+                id16(&g.namespace_id)
+            };
+            ensure(namespace_ok, "details.namespace_id")?;
             ensure(id16(&g.grant_id), "details.grant_id")?;
             ensure(g.grant_generation >= 1, "details.grant_generation")?;
             ensure(id16(&g.actor), "details.actor")

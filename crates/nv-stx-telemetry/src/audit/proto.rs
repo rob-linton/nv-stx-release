@@ -1728,7 +1728,7 @@ pub struct AdmBudgetGrantIssued {
     /// 16 bytes, the grant's `TenantId`; required.
     #[prost(bytes = "vec", tag = "1")]
     pub tenant_id: Vec<u8>,
-    /// 16 bytes, the grant's `NamespaceId`; required.
+    /// 16 bytes, the grant's `NamespaceId`; all zero iff `grant_kind` is 0x03 (the tenant envelope).
     #[prost(bytes = "vec", tag = "2")]
     pub namespace_id: Vec<u8>,
     /// 16 bytes, the `GrantId`; required.
@@ -1740,6 +1740,9 @@ pub struct AdmBudgetGrantIssued {
     /// 16 bytes, the PUT's `PrincipalId`; required.
     #[prost(bytes = "vec", tag = "5")]
     pub actor: Vec<u8>,
+    /// The SEAM-21 §3.8.1 `grant_kind`: 0 (absent) a namespace grant, 0x01, 0x02, or 0x03 the tenant envelope.
+    #[prost(uint32, tag = "6")]
+    pub grant_kind: u32,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

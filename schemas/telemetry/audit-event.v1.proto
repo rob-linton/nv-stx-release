@@ -481,12 +481,17 @@ message MgtNamespaceLimitsUpdated {
 // under pilot): the infrastructure authority issued a namespace's BudgetGrant at its next grant generation, written by
 // CP-019 in the issuing infrastructure transaction of a namespace limits PUT. Envelope: infrastructure T2 (system-scope
 // stream, partition 0), so the tenant and namespace appear only here. Ids only: never a limit value or an amount.
+// INV-TEL-54 envelope exception (nv-stx3's ruling of 18 November 2026): namespace_id is all zero iff grant_kind =
+// TENANT_ENVELOPE (0x03), the tenant envelope a tenant limits PUT rewrites in its own infrastructure transaction.
 message AdmBudgetGrantIssued {
   bytes tenant_id = 1;                          // 16 B, the SEAM-02 TenantId; required, never all zero
-  bytes namespace_id = 2;                       // 16 B, the SEAM-02 NamespaceId; required, never all zero
+  bytes namespace_id = 2;                       // 16 B, the SEAM-02 NamespaceId; never all zero, except exactly 16
+                                                // zero bytes iff grant_kind = 0x03 (TENANT_ENVELOPE)
   bytes grant_id = 3;                           // 16 B, the SEAM-02 GrantId (0x00B1); required, never all zero
   uint64 grant_generation = 4;                  // the issued grant's generation; >= 1
   bytes actor = 5;                              // 16 B, the PUT's PrincipalId; required, never all zero
+  uint32 grant_kind = 6;                        // the SEAM-21 §3.8.1 grant_kind: 0 (absent) = a namespace grant,
+                                                // 0x01, 0x02 or 0x03 (TENANT_ENVELOPE); any other value is refused
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage

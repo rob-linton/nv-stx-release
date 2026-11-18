@@ -10,7 +10,9 @@
 //!   the dispatch carries one, its actor key digest. The infrastructure stream names no tenant or namespace outside
 //!   `details` (SEAM-18 0.16), so the envelope's stream and target scopes are both system.
 //! - **The envelope** (S4.19 envelope refresh): a tenant limits change that rewrites the tenant envelope appends the same
-//!   record for the envelope grant (no new kind or code), its namespace the envelope's own 16 zero bytes.
+//!   record for the envelope grant (no new kind or code), its namespace the envelope's own 16 zero bytes and its
+//!   `grant_kind` (field 6) 0x03, the SEAM-18 INV-TEL-54 envelope exception (nv-stx3's ruling of 18 November 2026). A
+//!   namespace grant's record leaves `grant_kind` absent, so its bytes are as before.
 //! - **The details**: ids only: the tenant, the namespace, the grant, its generation and the actor. Never a limit value
 //!   or an amount.
 //! - **Fail closed**: a codec refusal (a wiring fault, such as generation 0) answers `ERR_INTERNAL`, so the caller's
@@ -19,6 +21,7 @@
 
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::records::budget_grant::GRANT_KIND_TENANT_ENVELOPE;
 use nv_stx_metadata::records::infra_audit::INFRA_AUDIT_PARTITION;
 use nv_stx_telemetry::audit::encode;
 use nv_stx_telemetry::audit::kinds::ADM_BUDGET_GRANT_ISSUED;
@@ -126,6 +129,13 @@ pub fn budget_grant_issued_event_unencoded(f: &BudgetGrantIssuedFacts) -> AuditE
                 grant_id: f.grant.as_bytes().to_vec(),
                 grant_generation: f.grant_generation,
                 actor: f.actor.as_bytes().to_vec(),
+                // SEAM-18 INV-TEL-54: envelope exception (nv-stx3's ruling of 18 November 2026): namespace_id is all zero
+                // iff grant_kind = TENANT_ENVELOPE; a namespace grant leaves the field absent (its records unchanged)
+                grant_kind: if f.namespace.is_none() {
+                    u32::from(GRANT_KIND_TENANT_ENVELOPE)
+                } else {
+                    0
+                },
             })),
         }),
         ..Default::default()
@@ -245,6 +255,60 @@ mod tests {
             panic!("not adm.budget_grant.issued");
         };
         assert_eq!(g.namespace_id, vec![0; 16]);
+        assert_eq!(g.grant_kind, 0x03);
+    }
+
+    /// SEAM-18 INV-TEL-54 envelope exception (nv-stx3's ruling of 18 November 2026), through the SEAM-18 codec the
+    /// record is encoded with. ALLOW: the envelope's record (grant_kind 0x03, zero namespace); a namespace grant's record
+    /// leaves grant_kind absent (encoded bytes carry no field 6). DENY: a namespace grant (kind absent, 0x01 or 0x02)
+    /// with a zero namespace; an envelope with a non-zero namespace; an unknown grant_kind (0x04, 0xFF).
+    #[test]
+    fn the_envelope_exception_admits_a_zero_namespace_for_the_envelope_only() {
+        let envelope = budget_grant_issued_event_unencoded(&BudgetGrantIssuedFacts {
+            namespace: None,
+            ..facts()
+        });
+        encode(&envelope).unwrap();
+        let namespace = budget_grant_issued_event_unencoded(&facts());
+        let bytes = encode(&namespace).unwrap();
+        let Some(Details::AdmBudgetGrantIssued(g)) = decode(&bytes)
+            .unwrap()
+            .event()
+            .details
+            .clone()
+            .and_then(|d| d.details)
+        else {
+            panic!("not adm.budget_grant.issued");
+        };
+        assert_eq!(
+            g.grant_kind, 0,
+            "a namespace grant's record leaves field 6 absent"
+        );
+        let with = |ev: &AuditEvent, f: &dyn Fn(&mut proto::AdmBudgetGrantIssued)| {
+            let mut ev = ev.clone();
+            if let Some(AuditDetails {
+                details: Some(Details::AdmBudgetGrantIssued(g)),
+            }) = ev.details.as_mut()
+            {
+                f(g);
+            }
+            ev
+        };
+        for kind in [0, 0x01, 0x02] {
+            let bad = with(&namespace, &|g| {
+                g.namespace_id = vec![0; 16];
+                g.grant_kind = kind;
+            });
+            assert!(encode(&bad).is_err(), "kind {kind} with a zero namespace");
+        }
+        let bad = with(&envelope, &|g| g.namespace_id = vec![0x22; 16]);
+        assert!(encode(&bad).is_err(), "an envelope with a namespace");
+        for kind in [0x04, 0xFF] {
+            let bad = with(&namespace, &|g| g.grant_kind = kind);
+            assert!(encode(&bad).is_err(), "unknown kind {kind}");
+        }
+        // PRESERVE: a namespace grant naming its kind explicitly still encodes
+        encode(&with(&namespace, &|g| g.grant_kind = 0x01)).unwrap();
     }
 
     /// DENY: a wiring fault (grant generation 0, occurred time 0) is refused by SEAM-18's codec and answers

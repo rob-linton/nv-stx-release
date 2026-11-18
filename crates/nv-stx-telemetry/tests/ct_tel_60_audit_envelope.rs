@@ -803,6 +803,7 @@ impl Flat {
                     f.b(&format!("{p}grant_id"), &x.grant_id);
                     f.u(&format!("{p}grant_generation"), x.grant_generation);
                     f.b(&format!("{p}actor"), &x.actor);
+                    f.u(&format!("{p}grant_kind"), u64::from(x.grant_kind));
                 }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");
