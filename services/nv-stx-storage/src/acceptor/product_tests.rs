@@ -2188,6 +2188,28 @@ fn l2b_no_feed_refuses_a_production_identity_and_advises_a_dev_one() {
         super::feed_status(&prod.feed_state())
     );
     assert!(AdvisoryCode::from_status(&line).is_empty());
+    // SEAM-18 §3.7 "Failure": an S1 spool that did not open joins the same one `advisories:` part, in ALL order, and
+    // reads back in the agent; without it the part is the feed's alone
+    assert_eq!(
+        super::advisory_status(&dev.feed_state(), true),
+        "; advisories: revocation_feed_unconfigured, audit_spool_unavailable"
+    );
+    assert_eq!(
+        super::advisory_status(&prod.feed_state(), true),
+        "; advisories: audit_spool_unavailable"
+    );
+    assert_eq!(super::advisory_status(&prod.feed_state(), false), "");
+    let line = format!(
+        "serving; t2 ok{}; data=ready",
+        super::advisory_status(&dev.feed_state(), true)
+    );
+    assert_eq!(
+        AdvisoryCode::from_status(&line),
+        vec![
+            AdvisoryCode::RevocationFeedUnconfigured,
+            AdvisoryCode::AuditSpoolUnavailable
+        ]
+    );
     let _ = fs::remove_dir_all(&w.dir);
 }
 

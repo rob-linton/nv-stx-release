@@ -615,6 +615,15 @@ impl ProductReady {
         false
     }
 
+    /// SEAM-18 §3.7 "Failure": the exec server's S1 audit spool did not open (it has no boot epoch); `false` without an
+    /// exec server.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn audit_spool_unavailable(&self) -> bool {
+        self.exec
+            .as_ref()
+            .is_some_and(|e| e.host.s1_boot().is_none())
+    }
+
     /// The pool opening's host inputs (P3b-2 S5): the shared authority the GET engine reads and the exec server as its
     /// data sink; `None` without an exec server.
     #[cfg(feature = "data-path")]
@@ -1745,6 +1754,18 @@ async fn start_and_serve(
     // P3b-2 S5: the product exec server is the pool opening's data sink (the GET engine over the shared authority)
     #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
     let product_sink = product.as_ref().and_then(ProductReady::data_sink);
+    // SEAM-18 §3.7 "Failure": an exec server whose S1 audit spool did not open (no boot epoch) refuses audited work,
+    // and storage's readiness reports it as the advisory `audit_spool_unavailable` in its STATUS line (the agent reads
+    // it back into `GET /v1/readiness` `data.advisories`). The spool is opened once, so this holds for the process's
+    // life; a process with no exec server has no spool to report.
+    #[cfg(feature = "bed-config-source")]
+    let audit_spool_unavailable = exec_host.as_ref().is_some_and(|e| e.s1_boot().is_none());
+    #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
+    let audit_spool_unavailable = product
+        .as_ref()
+        .is_some_and(ProductReady::audit_spool_unavailable);
+    #[cfg(all(not(feature = "bed-config-source"), not(feature = "data-path")))]
+    let audit_spool_unavailable = false;
     // a READY storage that serves nothing must say so (plan §9.1 M9)
     #[cfg(not(feature = "bed-file-identity"))]
     let base = match &product {
@@ -1972,7 +1993,7 @@ async fn start_and_serve(
     // the STATUS line is sent on each readiness change, and again on the next beat after the time part or (WP-D3-17
     // L2b) the revocation feed's advisories change
     let last_ready = std::sync::Mutex::new(None::<DataReady>);
-    let feed_part = || crate::acceptor::feed_status(&feed);
+    let feed_part = || crate::acceptor::advisory_status(&feed, audit_spool_unavailable);
     let last_feed = std::sync::Mutex::new(feed_part());
     let feed_changed = || {
         let now = feed_part();

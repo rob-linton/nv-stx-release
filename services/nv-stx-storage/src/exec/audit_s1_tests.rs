@@ -243,3 +243,30 @@ fn the_spool_directory_is_refused_when_open_to_others_or_a_symlink() {
     std::os::unix::fs::symlink(&elsewhere, d.mount().join("nv-stx-spool")).unwrap();
     assert!(d.open().is_err(), "a symlinked component is refused");
 }
+
+/// SEAM-18 §3.7 "Failure" (nv-stx2's MINOR, XO ruling of 18 November 2026): what storage readiness reports comes from
+/// `start`'s boot. DENY: a pool whose spool was written for ANOTHER node does not open (the header is not this node's),
+/// so `start` returns no boot and `serve.rs` raises the advisory `audit_spool_unavailable`; no pool is the same. ALLOW:
+/// this node's own spool opens and has a boot, so no advisory.
+#[test]
+fn another_nodes_spool_gives_no_boot_and_raises_the_advisory_and_its_own_does_not() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    const OTHER: [u8; 16] = [0x6f; 16];
+    let d = Dirs::new("foreign");
+    drop(open_spool(&d.mount(), &d.producers(), OTHER, BUDGET).unwrap());
+    let why = d.open().unwrap_err();
+    assert!(why.contains("node"), "{why}");
+    let (_w, boot) = crate::exec::audit_s1::start(Some(&d.mount()), &d.producers(), NODE);
+    assert_eq!(boot, None, "another node's spool: no boot epoch");
+    let (_w, boot) = crate::exec::audit_s1::start(None, &d.producers(), NODE);
+    assert_eq!(boot, None, "no pool: no boot epoch");
+    let advisory = AdvisoryCode::status_part(&[AdvisoryCode::AuditSpoolUnavailable]);
+    assert_eq!(advisory, "advisories: audit_spool_unavailable");
+    // ALLOW
+    let own = Dirs::new("own");
+    let (_w, boot) = crate::exec::audit_s1::start(Some(&own.mount()), &own.producers(), NODE);
+    assert!(
+        boot.is_some_and(|b| b >= 1),
+        "this node's spool: a boot epoch"
+    );
+}
