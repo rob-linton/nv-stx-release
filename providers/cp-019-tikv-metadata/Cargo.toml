@@ -182,6 +182,13 @@ name = "bed-audit-read"
 path = "examples/bed-audit-read/main.rs"
 required-features = ["bed-config-source"]
 
+# S4.20 slice 1: the bed's metering.evidence outbox read (the lb checkpoints AppendMeterCheckpoint wrote, decoded with
+# nv_stx_billing::evidence), test tooling never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-evidence-read"
+path = "examples/bed-evidence-read/main.rs"
+required-features = ["bed-config-source"]
+
 [[test]]
 name = "bed_seed_bucket"
 path = "tests/bed_seed_bucket.rs"

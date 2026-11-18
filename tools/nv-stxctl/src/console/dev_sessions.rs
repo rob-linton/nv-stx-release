@@ -26,6 +26,9 @@
 //!   the caller's active session and prints the card's answer: its development ops, debug levels and fault points, or
 //!   its generations, mode, development epoch, journal sequence and loaded core. Reads only; a card refusal passes
 //!   through with the card's code, and a card that does not answer in time is `CON_REQUEST_EXPIRED`.
+//! - `console dev sessions processes <ds> <nd>`: `GET /dev/v1/sessions/{ds}/cards/{nd}/processes`, the same read for
+//!   `dev.processes.list`: the card's hosted provider processes, each with its state, the admitted release of the
+//!   session up now and its uptime in seconds. Providers only in this build: plugin workers are not listed.
 //! - `console dev sessions reset <ds>` and `reseed <ds>`: `POST /dev/v1/sessions/{ds}/reset` (or `/reseed`) `{}`. The
 //!   console records the session's next workspace generation; the card side stays `pending` until the card frame
 //!   exists. Each call is a new generation; a created or active session only.
@@ -64,10 +67,12 @@ const RESET_SUFFIX: &str = "/reset";
 const RESEED_SUFFIX: &str = "/reseed";
 /// The `D/readiness` suffix.
 const READINESS_SUFFIX: &str = "/readiness";
-/// The segment before a card, and the card-read suffixes (`D/cards/{node_id}/capabilities` and `…/state`).
+/// The segment before a card, and the card-read suffixes (`D/cards/{node_id}/capabilities`, `…/state` and
+/// `…/processes`).
 const CARDS_SEGMENT: &str = "/cards/";
 const CAPABILITIES_SUFFIX: &str = "/capabilities";
 const STATE_SUFFIX: &str = "/state";
+const PROCESSES_SUFFIX: &str = "/processes";
 /// The console's bounds (`nv-stx-console` `api/dev.rs` `create`).
 const MAX_CARDS: usize = 16;
 const MAX_OPERATIONS: usize = 64;
@@ -94,8 +99,8 @@ pub(super) const USAGE: &str = "console dev sessions serves `create --card nd_�
                      <a,b,…> [--endpoint-allow <e>]… [--ttl <s>] [--ssh-recovery-host-key SHA256:… \
                      --ssh-recovery-account <acct> --ssh-recovery-actions inspect[,restart] \
                      [--ssh-recovery-card nd_…]]`, `list`, `show <ds>`, `readiness <ds>`, \
-                     `capabilities <ds> <nd>`, `state <ds> <nd>`, `start <ds>`, `stop <ds>`, `reset <ds>` and \
-                     `reseed <ds>`";
+                     `capabilities <ds> <nd>`, `state <ds> <nd>`, `processes <ds> <nd>` (providers only in this \
+                     build), `start <ds>`, `stop <ds>`, `reset <ds>` and `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +125,8 @@ pub(crate) enum DevSessionsCommand {
     Capabilities(String, String),
     /// `state <ds> <nd>`: the session, then the card.
     State(String, String),
+    /// `processes <ds> <nd>`: the session, then the card.
+    Processes(String, String),
 }
 
 /// A checked `create` request.
@@ -356,6 +363,7 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
         ["readiness", ds] => DevSessionsCommand::Readiness(session_id(ds)?),
         ["capabilities", ds, nd] => DevSessionsCommand::Capabilities(session_id(ds)?, card_id(nd)?),
         ["state", ds, nd] => DevSessionsCommand::State(session_id(ds)?, card_id(nd)?),
+        ["processes", ds, nd] => DevSessionsCommand::Processes(session_id(ds)?, card_id(nd)?),
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -384,6 +392,11 @@ pub(crate) fn run(
         ),
         DevSessionsCommand::State(ds, nd) => (
             format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{STATE_SUFFIX}"),
+            None,
+            None,
+        ),
+        DevSessionsCommand::Processes(ds, nd) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{PROCESSES_SUFFIX}"),
             None,
             None,
         ),
