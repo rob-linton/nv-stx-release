@@ -181,7 +181,7 @@ pub struct ObservedObject<'a> {
 
 /// A running worker process with its checked session.
 pub trait LiveWorker: Send {
-    /// The SHA-256 of the bytes the process was executed from.
+    /// The release the process's executed bytes were matched to (a bare development executable: their SHA-256).
     fn digest(&self) -> [u8; 32];
     /// The process id (diagnostics only).
     fn pid(&self) -> i32;
@@ -437,6 +437,24 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             deadline,
             |w, d| w.pre_publish(hook, input, d),
         )
+    }
+
+    /// As [`Self::pre_publish`], on the worker for `key` launched with the binding's settings `config` (S2.7 3e: the
+    /// same worker, and the same settings, as the binding's `put.admit`; INV-EXT-29).
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
+    pub fn pre_publish_configured(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
+            w.pre_publish(hook, input, d)
+        })
     }
 
     /// Runs `call` with `deadline` on the worker for `key` with the settings `config`, starting or replacing it first
