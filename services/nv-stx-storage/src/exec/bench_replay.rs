@@ -1909,11 +1909,58 @@ pub(crate) fn withdraw_reconciling<Md: nv_stx_metadata::authority::MetadataAutho
     super::serve::withdraw_commit_as(meta, rt, sealer, &req, actor).map(|_| ())
 }
 
+/// What [`MdReplay`] reads beyond [`super::route_put::BackgroundAuthority`]: CP-019's two replay-only reads, each run
+/// to its end on `rt`. The product's is the node's one `TikvAuthority` ([`crate::meta_serve::SharedAuthority`]); q150
+/// P1: the crash-replay tests run the same port over the storage tests' in-memory double.
+pub(crate) trait ReplayAuthority: super::route_put::BackgroundAuthority {
+    /// One lock sweep of `scope` up to `upto` (CP-019 `sweep_locks`): the locks found before it and the locks it left.
+    ///
+    /// # Errors
+    /// The sweep's.
+    fn sweep_lock_counts(
+        &self,
+        rt: &tokio::runtime::Handle,
+        scope: &NamespaceScope,
+        upto: u64,
+    ) -> Result<(usize, usize), NvStxError>;
+    /// The current generation of each head of `keys`, at one snapshot timestamp (CP-019 `head_generations`).
+    ///
+    /// # Errors
+    /// The read's, for the whole call.
+    fn head_generations(
+        &self,
+        rt: &tokio::runtime::Handle,
+        scope: &NamespaceScope,
+        keys: &[(BucketId, ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, NvStxError>;
+}
+
+impl ReplayAuthority for crate::meta_serve::SharedAuthority {
+    fn sweep_lock_counts(
+        &self,
+        rt: &tokio::runtime::Handle,
+        scope: &NamespaceScope,
+        upto: u64,
+    ) -> Result<(usize, usize), NvStxError> {
+        rt.block_on(self.authority().sweep_locks(scope, Some(upto)))
+            .map(|s| (s.before.len(), s.left.len()))
+    }
+
+    fn head_generations(
+        &self,
+        rt: &tokio::runtime::Handle,
+        scope: &NamespaceScope,
+        keys: &[(BucketId, ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
+        rt.block_on(self.authority().head_generations(scope, keys))
+    }
+}
+
 /// [`ReplayPort`] over the bed metadata: the head through `MetadataAuthority::resolve`, the publication and its marker
 /// through the background arm's own port (`MdBackground`), each run to its end on `rt`.
-pub(crate) struct MdReplay<'a> {
-    pub(crate) meta: crate::meta_serve::SharedAuthority,
-    pub(crate) publisher: super::route_put::MdBackground,
+pub(crate) struct MdReplay<'a, A = crate::meta_serve::SharedAuthority> {
+    pub(crate) meta: A,
+    pub(crate) publisher: super::route_put::MdBackground<A>,
     pub(crate) rt: tokio::runtime::Handle,
     /// The lock sweeps' bound, taken before anything is served (`None`: no settle).
     pub(crate) upto: Option<u64>,
@@ -1944,7 +1991,7 @@ pub(crate) type LinkRead = (DurabilityReceipt, Vec<u8>, Option<Vec<u8>>);
 pub(crate) type EarlierReader<'a> = dyn Fn(&[MetaEarlierRecord], &DurabilityReceipt) -> Result<Vec<DurabilityReceipt>, NvStxError>
     + 'a;
 
-impl ReplayPort for MdReplay<'_> {
+impl<A: ReplayAuthority> ReplayPort for MdReplay<'_, A> {
     fn given_up(
         &self,
         bucket: BucketId,
@@ -1972,11 +2019,7 @@ impl ReplayPort for MdReplay<'_> {
             return Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build());
         };
         settle_until_clear(
-            &mut || {
-                self.rt
-                    .block_on(self.meta.authority().sweep_locks(scope, Some(upto)))
-                    .map(|s| (s.before.len(), s.left.len()))
-            },
+            &mut || self.meta.sweep_lock_counts(&self.rt, scope, upto),
             &mut std::thread::sleep,
         )
     }
@@ -2132,8 +2175,7 @@ impl ReplayPort for MdReplay<'_> {
         scope: &NamespaceScope,
         keys: &[(BucketId, ObjectKey)],
     ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
-        self.rt
-            .block_on(self.meta.authority().head_generations(scope, keys))
+        self.meta.head_generations(&self.rt, scope, keys)
     }
 
     fn audit_quarantine(

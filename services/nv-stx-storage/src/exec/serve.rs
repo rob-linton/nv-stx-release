@@ -1381,10 +1381,7 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// q87 MP2b: the payload of every Complete carrier (an OBJECT_META v4 record, whose payload is the Complete's pinned
-    /// ASSEMBLY root page, at most 32 KiB) among `metas`, read whole under the replay's READ scope, by record ID. A record
-    /// the store does not return is left out and logged: the replay then refuses that Complete as its own record's fault
-    /// (never published from bytes it could not read and check).
+    /// q87 MP2b: [`read_carriers`] on this host's runtime.
     fn read_carriers(
         &self,
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
@@ -1394,39 +1391,7 @@ impl<S: ExecSource> ExecHost<S> {
             nv_stx_encoded_store::receipt::DurabilityReceipt,
         )],
     ) -> std::collections::HashMap<[u8; 16], Vec<u8>> {
-        use nv_stx_encoded_store::store::{EncodedStore, ReadRequest};
-        /// SEAM-04 INV-PF-33: a manifest page is at most 32 KiB, so no carrier is longer
-        const MAX_CARRIER: u64 = 32 * 1024;
-        let mut out = std::collections::HashMap::new();
-        for (_, r) in metas.iter().filter(|(m, _)| m.complete.is_some()) {
-            let Some(len) = Some(r.stored_length)
-                .filter(|l| *l <= MAX_CARRIER)
-                .and_then(|l| usize::try_from(l).ok())
-            else {
-                tracing::error!(
-                    stored_length = r.stored_length,
-                    "BENCH REPLAY: a Complete carrier longer than one manifest page; not read"
-                );
-                continue;
-            };
-            let mut buf = vec![0u8; len];
-            let req = ReadRequest {
-                record_id: r.record_id,
-                security_domain: r.security_domain,
-                locator: r.locator,
-                range: None,
-            };
-            match self.rt.block_on(store.read_record(read, req, &mut buf)) {
-                Ok(rec) => {
-                    out.insert(*r.record_id.as_bytes(), rec.payload.to_vec());
-                }
-                Err(e) => tracing::error!(
-                    error = ?e,
-                    "BENCH REPLAY: a Complete carrier's payload could not be read"
-                ),
-            }
-        }
-        out
+        read_carriers(&self.rt, store, read, metas)
     }
 
     /// E4c (multi-node bed): a node with no pool row of its own has nothing to replay, so on its own thread it marks the
@@ -3029,6 +2994,55 @@ pub(super) fn note_torn_tails(
             offset: t.offset,
         });
     }
+}
+
+/// q87 MP2b: the payload of every Complete carrier (an OBJECT_META v4 record, whose payload is the Complete's pinned
+/// ASSEMBLY root page, at most 32 KiB) among `metas`, read whole under the replay's READ scope, by record ID, on `rt`.
+/// A record the store does not return is left out and logged: the replay then refuses that Complete as its own record's
+/// fault (never published from bytes it could not read and check). A free function (q150 P1), so the crash-replay
+/// tests read carriers exactly as the start does ([`ExecHost::read_carriers`]).
+pub(super) fn read_carriers(
+    rt: &tokio::runtime::Handle,
+    store: &nv_stx_cp_014_xfs_store::store::XfsStore,
+    read: &StoreScope,
+    metas: &[(
+        nv_stx_format::object_meta::ObjectMetaV1,
+        nv_stx_encoded_store::receipt::DurabilityReceipt,
+    )],
+) -> std::collections::HashMap<[u8; 16], Vec<u8>> {
+    use nv_stx_encoded_store::store::{EncodedStore, ReadRequest};
+    /// SEAM-04 INV-PF-33: a manifest page is at most 32 KiB, so no carrier is longer
+    const MAX_CARRIER: u64 = 32 * 1024;
+    let mut out = std::collections::HashMap::new();
+    for (_, r) in metas.iter().filter(|(m, _)| m.complete.is_some()) {
+        let Some(len) = Some(r.stored_length)
+            .filter(|l| *l <= MAX_CARRIER)
+            .and_then(|l| usize::try_from(l).ok())
+        else {
+            tracing::error!(
+                stored_length = r.stored_length,
+                "BENCH REPLAY: a Complete carrier longer than one manifest page; not read"
+            );
+            continue;
+        };
+        let mut buf = vec![0u8; len];
+        let req = ReadRequest {
+            record_id: r.record_id,
+            security_domain: r.security_domain,
+            locator: r.locator,
+            range: None,
+        };
+        match rt.block_on(store.read_record(read, req, &mut buf)) {
+            Ok(rec) => {
+                out.insert(*r.record_id.as_bytes(), rec.payload.to_vec());
+            }
+            Err(e) => tracing::error!(
+                error = ?e,
+                "BENCH REPLAY: a Complete carrier's payload could not be read"
+            ),
+        }
+    }
+    out
 }
 
 /// Option (A), S6.20 E5: the start's crash-replay scan of one allocation, bounded by its replay floor, with the
