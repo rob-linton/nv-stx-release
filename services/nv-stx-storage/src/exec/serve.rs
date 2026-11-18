@@ -1238,6 +1238,11 @@ impl<S: ExecSource> ExecHost<S> {
         if let Some(sink) = sink {
             feed = feed.with_sink(sink);
         }
+        // S3.7 (WP-D2-07 task 3): a bed `dev-failpoints` build arms `ext.outbox.duplicate` from NVSTX_BED_FAILPOINTS
+        #[cfg(all(feature = "dev-failpoints", feature = "bed-config-source"))]
+        {
+            feed = feed.with_duplicates(super::failpoint::outbox_duplicates_from_env());
+        }
         let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
