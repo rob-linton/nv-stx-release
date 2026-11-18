@@ -339,6 +339,12 @@ pub enum ScopePurpose {
     /// `BucketPolicy(bucket)`, and the `NsPolicy` guard bump ([`MetadataScope::for_folder_security_admin`]).
     FolderSecurityAdmin = 16,
     GcPlanning = 8,
+    /// (S6.23 MAJOR-B, H2 ruled (A); the SEAM-03 owner nv-stx5's yes of 18 November 2026, item 2) A returning storage
+    /// node's HeldKeyMarker write before its rejoin ([`MetadataScope::for_held_key_marker`]): the narrow exemption of
+    /// its membership fence. It admits ONLY puts of its own namespace's HeldKeyMarker `0x1D` rows: no read, range read,
+    /// delete, marker or other family ([`crate::scope_gate`]). Its commit is self-marked (an upsert, re-run after a
+    /// crash). CP-019's writer refuses a marker naming another node or another process instance.
+    HeldKeyMarker = 39,
     /// (S4.7, WP-D3-07 task 2) CP-019's namespace SID-realm administration: the IdentityMapping `0x07` reads and
     /// writes and the `NsPolicy` guard bump ([`MetadataScope::for_identity_admin`]).
     IdentityAdmin = 15,
@@ -710,6 +716,47 @@ impl MetadataScope {
             ScopePurpose::GcPlanning
         };
         Self::build(parts, purpose, Some(ctx.operation()))
+    }
+
+    /// (S6.23 MAJOR-B, H2 ruled (A); nv-stx5's yes of 18 November 2026, item 2) The `HeldKeyMarker` scope of a
+    /// returning node's marker write before its rejoin: every field from the kernel-minted context of one of its held
+    /// carriers in that namespace (as [`MetadataScope::for_maintenance`] takes them, so it never widens the namespace),
+    /// self-marked with `commit` (storage-minted per transaction: a marker write is an upsert, re-run after a crash, so
+    /// an undetermined commit is settled by writing again). The store admits under it ONLY puts of the namespace's own
+    /// HeldKeyMarker `0x1D` rows ([`crate::scope_gate`]); CP-019's writer refuses a marker naming another node or
+    /// process instance.
+    // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; the purpose narrows it, never widens it
+    pub fn for_held_key_marker(ctx: &RequestContext, commit: CommitId) -> Self {
+        Self {
+            self_marked: Some(commit),
+            ..Self::build(
+                Self::parts_of(ctx),
+                ScopePurpose::HeldKeyMarker,
+                Some(ctx.operation()),
+            )
+        }
+    }
+
+    /// (S6.23 MAJOR-B) A test `HeldKeyMarker` scope that no kernel minted, every field from `p`, self-marked with
+    /// `commit`, as [`MetadataScope::for_held_key_marker`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(feature = "test-doubles")]
+    pub fn for_test_held_key_marker(p: TestScopeParts, commit: CommitId) -> Self {
+        Self {
+            self_marked: Some(commit),
+            ..Self::build(
+                ScopeParts {
+                    tenant: p.tenant,
+                    namespace: p.namespace,
+                    principal: Some(p.principal),
+                    policy_generation: p.policy_generation,
+                    namespace_epoch: p.namespace_epoch,
+                    deadline: p.deadline,
+                },
+                ScopePurpose::HeldKeyMarker,
+                None,
+            )
+        }
     }
 
     /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,
@@ -4606,6 +4653,91 @@ impl crate::records::node_window::NodeWindow {
     /// # Errors
     /// `MD_VALUE_MALFORMED` for a node that is not a 16-byte non-zero id.
     pub fn key(&self) -> Result<NodeWindowKey, MdError> {
+        self.own_key()
+    }
+}
+
+/// The HeldKeyMarker family tag (S6.23 MAJOR-B, H2 ruled (A); the §3.4.4 row follows in the daily docs PR).
+pub const FAMILY_HELD_KEY_MARKER: u8 = 0x1D;
+
+/// HeldKeyMarker `0x1D` key: `(bucket_id, key)` in exactly the ObjectHead `0x10` key tail encoding, one row per key a
+/// returning node holds unpublished ([`crate::records::held_key_marker`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldKeyMarkerKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+}
+
+impl ReadSetKey for HeldKeyMarkerKey {
+    const FAMILY: u8 = FAMILY_HELD_KEY_MARKER;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-06: the ObjectHead key tail, byte for byte (nv-stx5's yes, item 1)
+        k.id(self.bucket.as_bytes())?.esc(self.key.as_bytes());
+        Ok(())
+    }
+}
+
+read_set_key!(HeldKeyMarkerKey);
+
+impl ScanKey for HeldKeyMarkerKey {
+    const FAMILY: u8 = FAMILY_HELD_KEY_MARKER;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        let key = ObjectKey::from_wire_bytes(&r.esc()?)
+            .map_err(|_| MdCodecError::KeyMalformed("object key is not an ObjectKey"))?;
+        Ok(Self { bucket, key })
+    }
+}
+
+impl Record for crate::records::held_key_marker::HeldKeyMarker {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_HELD_KEY_MARKER;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::held_key_marker::HELD_KEY_MARKER_SCHEMA_VERSION;
+    type Key = HeldKeyMarkerKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::held_key_marker::HELD_KEY_MARKER_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<HeldKeyMarkerKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket and key it is stored under, so one key's marker never holds
+        // another key's reads
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::held_key_marker::HeldKeyMarker {
+    fn own_key(&self) -> Result<HeldKeyMarkerKey, MdError> {
+        let bucket: [u8; 16] = self
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("bucket is not 16 bytes"))?;
+        Ok(HeldKeyMarkerKey {
+            bucket: BucketId::from_bytes(bucket)
+                .map_err(|_| MdCodecError::ValueMalformed("bucket is not a BucketId"))?,
+            key: ObjectKey::from_wire_bytes(&self.key)
+                .map_err(|_| MdCodecError::ValueMalformed("key is not an ObjectKey"))?,
+        })
+    }
+
+    /// The row's key: the bucket and key it names.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a bucket or key that is not valid.
+    pub fn row_key(&self) -> Result<HeldKeyMarkerKey, MdError> {
         self.own_key()
     }
 }

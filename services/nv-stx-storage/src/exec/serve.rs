@@ -1610,6 +1610,10 @@ impl<S: ExecSource> ExecHost<S> {
             return;
         };
         let lease = WriterLease::new(required, node, instance, ttl_ms, renew_ms).require_join();
+        // S6.23 MAJOR-B (H2 ruled (A)): a returning node writes a HeldKeyMarker for each key it still holds BEFORE its
+        // rejoin, so no reader on any node answers such a key 404 once it is back; markers it cannot write keep it from
+        // rejoining (fail closed: while it stays released, a 404 elsewhere is the release design's)
+        let rejoin = rejoin.filter(|_| self.held_markers_written(bench, node, instance));
         if let Some(counts) = rejoin {
             lease.allow_rejoin(counts);
         }
@@ -1640,6 +1644,66 @@ impl<S: ExecSource> ExecHost<S> {
                 "S6.23 C1: the writer lease has no renewal thread; this process's one-sync PUTs take two-sync"
             );
         }
+    }
+
+    /// S6.23 MAJOR-B (H2 ruled (A); nv-stx5's yes of 18 November 2026, item 2): before this start's rejoin, binds this
+    /// process's `instance` to CP-019's membership fence and writes one HeldKeyMarker `0x1D` per key `bench` holds
+    /// ([`super::held_keys::write_markers`]: batches of at most 256, upserts, through the fence's narrow exemption), on
+    /// its own thread (this caller may be inside the runtime). `true` when nothing is held, or every marker is written;
+    /// `false` (one ERROR line) when the fence refuses the instance or a write fails after its retries.
+    fn held_markers_written(
+        &self,
+        bench: &super::bench_ack::BenchAck,
+        node: nv_stx_types::id::NodeId,
+        instance: [u8; 16],
+    ) -> bool {
+        if bench.held.is_empty() {
+            return true;
+        }
+        if !self.meta.authority().bind_member_instance(instance) {
+            tracing::error!(
+                "S6.23 MAJOR-B: this process's instance cannot be bound to its membership fence; its held keys get no \
+                 HeldKeyMarker, so it does not rejoin"
+            );
+            return false;
+        }
+        let write = || {
+            self.rt.block_on(async {
+                let generation = self
+                    .meta
+                    .authority()
+                    .member_leases(&[node])
+                    .await?
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .map_or(1, |r| r.generation);
+                let holder = super::held_keys::Holder {
+                    node: *node.as_bytes(),
+                    instance,
+                    generation,
+                };
+                super::held_keys::write_markers(self.meta.authority(), &bench.held, holder).await
+            })
+        };
+        let mut last = None;
+        for attempt in 0..HELD_MARKER_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200 << attempt.min(4)));
+            }
+            match std::thread::scope(|s| s.spawn(write).join()) {
+                Ok(Ok(_)) => return true,
+                Ok(Err(e)) => last = Some(e.code()),
+                Err(_) => last = None,
+            }
+        }
+        tracing::error!(
+            code = ?last,
+            held = bench.held.count(),
+            "S6.23 MAJOR-B: this returning node could not write the HeldKeyMarker rows of its held keys; it does not \
+             rejoin (fail closed), its held records kept for the next start"
+        );
+        false
     }
 
     /// S6.23 (XO design B, reconcile on return): this start's [`super::bench_replay::Reconcile`] from this node's last
@@ -3067,6 +3131,10 @@ pub(crate) const FLOOR_TICK: std::time::Duration = std::time::Duration::from_sec
 /// second pass (`ExecHost::second_pass`; three renewals when longer). Past it the held answered PUTs are kept for the
 /// next start, never dropped.
 pub(crate) const REJOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// S6.23 MAJOR-B: how many times a start tries to write its held keys' HeldKeyMarker rows before it gives up its rejoin
+/// (fail closed).
+const HELD_MARKER_ATTEMPTS: u32 = 5;
 
 /// What one namespace replay held ([`super::bench_replay::HeldRecords::take`]): carriers, segments, chained.
 type HeldTaken = (
@@ -6899,9 +6967,31 @@ pub(crate) fn withdraw_commit_as<Md: nv_stx_metadata::authority::MetadataAuthori
     req: &WithdrawRequest<'_>,
     actor: WithdrawActor,
 ) -> Result<nv_stx_object_io::pipeline::delete::Withdrawn, NvStxError> {
+    withdraw_commit_resolving(meta, rt, sealer, req, actor, false)
+}
+
+/// [`withdraw_commit_as`]; `resolving` (S6.23 MAJOR-B, a rejoined node's reconcile only): object-io's
+/// `withdraw_reconciled_resolving`, whose batches also delete the key's HeldKeyMarker `0x1D` in the same transaction.
+///
+/// # Errors
+/// As [`withdraw_commit`].
+pub(crate) fn withdraw_commit_resolving<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    sealer: &AuditSealer,
+    req: &WithdrawRequest<'_>,
+    actor: WithdrawActor,
+    resolving: bool,
+) -> Result<nv_stx_object_io::pipeline::delete::Withdrawn, NvStxError> {
     let run = || async {
         match actor {
             WithdrawActor::Delete => withdraw_given_up_only(meta, req).await,
+            WithdrawActor::Reconcile { service, action } if resolving => {
+                nv_stx_object_io::pipeline::delete::withdraw_reconciled_resolving(
+                    meta, req, service, action,
+                )
+                .await
+            }
             WithdrawActor::Reconcile { service, action } => {
                 withdraw_reconciled(meta, req, service, action).await
             }

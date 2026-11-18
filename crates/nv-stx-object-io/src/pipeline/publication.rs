@@ -204,6 +204,10 @@ pub struct PublishRequest<'a> {
     /// S3.3 (WP-D2-03): the kernel's release decision on a gated publication, written into the version release row
     /// ([`ReleaseRecord`]); `None` (every ungated publication) writes `Released`, no receipts and generation 0.
     pub release: Option<&'a ReleaseRecord>,
+    /// S6.23 MAJOR-B (H2 ruled (A); nv-stx5's yes of 18 November 2026, item 3): the version transaction also deletes the
+    /// key's HeldKeyMarker `0x1D` row (absent: a no-op delete), so the key a returning node held stops answering 503 in
+    /// the same commit that resolves it. Set by a restart replay's publication only; `false` for every client PUT.
+    pub held_marker: bool,
 }
 
 #[cfg(test)]
@@ -246,6 +250,7 @@ impl<'a> PublishRequest<'a> {
             ec: None,
             copies: None,
             release: None,
+            held_marker: false,
         }
     }
 }
@@ -2398,6 +2403,16 @@ async fn attempt<T: GuardedTxn + Send>(
             )
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
+    }
+    // S6.23 MAJOR-B (nv-stx5's yes, item 3): a replayed publication resolves its key: the key's HeldKeyMarker goes in
+    // this same transaction, so no reader answers the published key 503 and no marker outlives its key's resolution
+    if req.held_marker {
+        txn.delete::<nv_stx_metadata::records::held_key_marker::HeldKeyMarker>(
+            &nv_stx_metadata::authority::HeldKeyMarkerKey {
+                bucket: head_key.bucket,
+                key: head_key.key.clone(),
+            },
+        )?;
     }
     let emitted = u32::try_from(events.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let mut at = txn.emit_all(events).await?;

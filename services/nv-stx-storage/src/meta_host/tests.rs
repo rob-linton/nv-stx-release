@@ -971,7 +971,8 @@ mod bench {
         let (mut other, receipt) =
             crate::exec::bench_replay_tests::meta(0x43, b"no/such/key", 1, 100);
         other.commit_id = [0xC7; 16];
-        ack.held.note([0xA7; 16], &other, &receipt);
+        let ctx = crate::exec::bench_replay_tests::job_of((other.clone(), receipt.clone())).ctx;
+        ack.held.note(&ctx, [0xA7; 16], &other, &receipt);
         assert_eq!(
             code_of(resolve()),
             nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND
@@ -980,7 +981,7 @@ mod bench {
             crate::exec::bench_replay_tests::meta(0x42, b"no/such/key", 2, 100);
         held.bucket = [0x42; 16];
         held.commit_id = [0xC8; 16];
-        ack.held.note([0xA7; 16], &held, &receipt);
+        ack.held.note(&ctx, [0xA7; 16], &held, &receipt);
         assert_eq!(
             code_of(resolve()),
             md::MD_AUTHORITY_UNAVAILABLE,

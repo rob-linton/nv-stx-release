@@ -200,9 +200,9 @@ impl ReplayPort for Proc<'_> {
         self.held.note(m, receipt);
     }
 
-    fn held_key(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
+    fn held_key(&self, ctx: &Arc<RequestContext>, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
         if let Some(k) = &self.keys {
-            k.note(HELD_ALLOCATION, m, receipt);
+            k.note(ctx, HELD_ALLOCATION, m, receipt);
         }
     }
 
@@ -227,7 +227,14 @@ impl ReplayPort for Proc<'_> {
             None,
             crate::stamp::tests::ANY,
         );
-        crate::exec::bench_replay::withdraw_reconciling(self.mem, rt.handle(), &sealer, job)
+        // as `MdReplay`: resolving (the key's HeldKeyMarker deleted with it) once the FINAL is written
+        crate::exec::bench_replay::withdraw_reconciling(
+            self.mem,
+            rt.handle(),
+            &sealer,
+            job,
+            !self.rc.pending_final,
+        )
     }
 
     // as `MdReplay` notes them (the replay's quarantine and context-refusal branches, then its writer-lock refusal)

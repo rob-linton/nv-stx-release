@@ -2742,7 +2742,8 @@ pub(crate) fn publish_replayed(
     rt: &tokio::runtime::Handle,
     job: &Job,
 ) -> Result<Published, NvStxError> {
-    match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)? {
+    // S6.23 MAJOR-B: a replayed publication resolves its key, so it deletes the key's HeldKeyMarker in its commit
+    match settle_held(publisher, rt, job, SETTLE_BUDGET, settle_pause, true)? {
         Settled::Committed => Ok(Published::Committed),
         Settled::Superseded => Ok(Published::Superseded),
         Settled::Unordered => Ok(Published::Unordered),
@@ -2807,6 +2808,19 @@ fn settle_with(
     budget: Duration,
     pause: impl Fn(u32) -> Duration,
 ) -> Result<Settled, NvStxError> {
+    settle_held(publisher, rt, job, budget, pause, false)
+}
+
+/// [`settle_with`]; `held_marker`: the publication also deletes the key's HeldKeyMarker `0x1D` (S6.23 MAJOR-B, a
+/// restart replay's publication: `PublishRequest::held_marker`).
+fn settle_held(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    budget: Duration,
+    pause: impl Fn(u32) -> Duration,
+    held_marker: bool,
+) -> Result<Settled, NvStxError> {
     use nv_stx_object_io::pipeline::engine::PutCondition;
     use nv_stx_object_io::pipeline::reconcile::MarkerState;
     // last writer wins (small-put-parity-replay.md §3): evaluated as G3 on the head the publication locks, so an older
@@ -2850,7 +2864,10 @@ fn settle_with(
         // the PUT's own deadline is spent once a stall outlasts it (it has answered): each attempt gets a fresh one (a
         // replayed publication's bound), or the store would refuse every transaction after the outage (MD_DEADLINE)
         let deadline = super::bench_replay::deadline();
-        let req = publish_request(job, &guarded);
+        let req = PublishRequest {
+            held_marker,
+            ..publish_request(job, &guarded)
+        };
         // q87 MP2b: a Complete publishes by order over its pinned root; whatever its fate, its marker committed
         if let Some(c) = &job.complete {
             match complete_job(publisher, rt, job, c) {
@@ -3291,6 +3308,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // Rob q125: a copied PUT is never answered early (`PutExec::early_eligible`); its copies go with it regardless
         copies: job.ready.copies(),
         release: None,
+        // S6.23 MAJOR-B: set by a restart replay's publication only (`publish_replayed`)
+        held_marker: false,
     }
 }
 

@@ -16,7 +16,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use nv_stx_metadata::records::held_key_marker::{HeldKeyMarker, MAX_MARKERS_PER_TXN};
+use nv_stx_types::context::RequestContext;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::NvStxError;
@@ -27,6 +30,8 @@ use nv_stx_types::NamespaceScope;
 /// One held carrier: where it was read and the key it answers.
 #[derive(Clone, Debug)]
 struct Held {
+    /// The carrier's kernel-minted context (its namespace scopes the key's HeldKeyMarker write).
+    ctx: Arc<RequestContext>,
     allocation: [u8; 16],
     bucket: [u8; 16],
     key: Vec<u8>,
@@ -58,7 +63,13 @@ impl HeldKeys {
     }
 
     /// Notes `m` (carried by `receipt`, read from allocation `allocation`) held. Noting a carrier again changes nothing.
-    pub(crate) fn note(&self, allocation: [u8; 16], m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
+    pub(crate) fn note(
+        &self,
+        ctx: &Arc<RequestContext>,
+        allocation: [u8; 16],
+        m: &ObjectMetaV1,
+        receipt: &DurabilityReceipt,
+    ) {
         let mut h = self.inner();
         if h.carriers.contains_key(&m.commit_id) {
             return;
@@ -66,6 +77,7 @@ impl HeldKeys {
         h.carriers.insert(
             m.commit_id,
             Held {
+                ctx: Arc::clone(ctx),
                 allocation,
                 bucket: m.bucket,
                 key: m.key.clone(),
@@ -129,6 +141,41 @@ impl HeldKeys {
             .collect()
     }
 
+    /// The HeldKeyMarker write batches of the held keys (nv-stx5's yes, item 2): per namespace, each held key once
+    /// (its first carrier's commit as the marker's opaque carrier), at most [`MAX_MARKERS_PER_TXN`] keys a batch, with
+    /// the context of one of the batch's carriers (its namespace scopes the write).
+    pub(crate) fn marker_batches(&self) -> Vec<MarkerBatch> {
+        let h = self.inner();
+        let mut by_ns: BTreeMap<NamespaceScope, (Arc<RequestContext>, Vec<HeldKey>)> =
+            BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (commit, c) in &h.carriers {
+            let ns = *c.ctx.scope();
+            if !seen.insert((ns, c.bucket, c.key.clone())) {
+                continue;
+            }
+            by_ns
+                .entry(ns)
+                .or_insert_with(|| (Arc::clone(&c.ctx), Vec::new()))
+                .1
+                .push(HeldKey {
+                    bucket: c.bucket,
+                    key: c.key.clone(),
+                    carrier: *commit,
+                });
+        }
+        let mut out = Vec::new();
+        for (_, (ctx, keys)) in by_ns {
+            for chunk in keys.chunks(MAX_MARKERS_PER_TXN) {
+                out.push(MarkerBatch {
+                    ctx: Arc::clone(&ctx),
+                    keys: chunk.to_vec(),
+                });
+            }
+        }
+        out
+    }
+
     /// `(writes refused, reads answered retryable)` so far.
     pub(crate) fn counters(&self) -> (u64, u64) {
         (
@@ -136,6 +183,99 @@ impl HeldKeys {
             self.reads_held.load(Ordering::Relaxed),
         )
     }
+}
+
+/// One held key a HeldKeyMarker names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldKey {
+    pub(crate) bucket: [u8; 16],
+    pub(crate) key: Vec<u8>,
+    /// The commit of its first held carrier (the marker's opaque `carrier`).
+    pub(crate) carrier: [u8; 16],
+}
+
+/// One HeldKeyMarker write transaction: at most [`MAX_MARKERS_PER_TXN`] keys of one namespace.
+#[derive(Clone, Debug)]
+pub(crate) struct MarkerBatch {
+    /// A carrier's kernel-minted context in that namespace (the `HeldKeyMarker` scope's source).
+    pub(crate) ctx: Arc<RequestContext>,
+    pub(crate) keys: Vec<HeldKey>,
+}
+
+/// Who writes the markers: this node, this process's instance and its lease row's generation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Holder {
+    pub(crate) node: [u8; 16],
+    pub(crate) instance: [u8; 16],
+    pub(crate) generation: u64,
+}
+
+/// S6.23 MAJOR-B (H2 ruled (A); nv-stx5's yes of 18 November 2026, item 2): writes one HeldKeyMarker `0x1D` per held
+/// key of `keys`, BEFORE the rejoin, in separate transactions of at most [`MAX_MARKERS_PER_TXN`] (each an upsert under
+/// the `HeldKeyMarker` scope, `ScopePurpose` 39, self-marked with a fresh CommitId; CP-019 admits exactly such a write
+/// set through the membership fence and refuses a marker naming another node or instance). A crash re-runs it: a
+/// re-held key upserts its same single row. Answers the number of markers written.
+///
+/// # Errors
+/// The first transaction's error (the caller then does not rejoin: fail closed); `ERR_INTERNAL` on an entropy failure
+/// or an invalid held key.
+pub(crate) async fn write_markers<M: nv_stx_metadata::authority::MetadataAuthority>(
+    md: &M,
+    keys: &HeldKeys,
+    holder: Holder,
+) -> Result<usize, NvStxError> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_metadata::authority::{GuardedTxn, HeldKeyMarkerKey, MetadataScope, TxnOptions};
+    use nv_stx_types::id::{BucketId, CommitKind};
+    use nv_stx_types::name::ObjectKey;
+    let internal = || NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build();
+    let mut written = 0usize;
+    for batch in keys.marker_batches() {
+        let commit = ids::mint::<Storage, CommitKind>(&mut super::entropy::OsEntropy::new())
+            .map_err(|_| internal())?;
+        // SEAM-03 INV-MD-02: the scope comes from a held carrier's kernel-minted context; the purpose only narrows it
+        let scope = MetadataScope::for_held_key_marker(&batch.ctx, commit);
+        let mut t = md
+            .begin(
+                &scope,
+                TxnOptions::publication(super::bench_replay::deadline()),
+            )
+            .await?;
+        let at_tso = t.start_ts().max(1);
+        let mut put = || -> Result<(), NvStxError> {
+            for k in &batch.keys {
+                let key = HeldKeyMarkerKey {
+                    bucket: BucketId::from_bytes(k.bucket).map_err(|_| internal())?,
+                    key: ObjectKey::from_wire_bytes(&k.key).map_err(|_| internal())?,
+                };
+                let body = HeldKeyMarker {
+                    bucket: k.bucket.to_vec(),
+                    key: k.key.clone(),
+                    node: holder.node.to_vec(),
+                    instance: holder.instance.to_vec(),
+                    generation: holder.generation.max(1),
+                    carrier: k.carrier.to_vec(),
+                    at_tso,
+                };
+                // an upsert: a re-held key (a restart) rewrites its one row
+                t.put::<HeldKeyMarker>(&key, &body)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = put() {
+            let _ = t.rollback().await;
+            return Err(e);
+        }
+        t.commit(None).await?;
+        written = written.saturating_add(batch.keys.len());
+    }
+    if written > 0 {
+        tracing::info!(
+            markers = written,
+            "S6.23 MAJOR-B: this returning node wrote a HeldKeyMarker for each key it still holds, before its rejoin"
+        );
+    }
+    Ok(written)
 }
 
 /// The retryable refusal of a held key (S3 503).

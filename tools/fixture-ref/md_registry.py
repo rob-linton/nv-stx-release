@@ -59,7 +59,12 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # capabilities its binary supports at its lease generation; tag cleared against main and every open PR
            # branch (18 Nov 2026); the §3.4.5 row follows in the daily docs PR
            dict(domain="infrastructure", tag=0x23, name="NodeMdCapabilities",
-                tuple=["node_id:id128"], alt=[], shape="plain", optional=False)]
+                tuple=["node_id:id128"], alt=[], shape="plain", optional=False),
+           # S6.23 MAJOR-B (H2 ruled (A), the SEAM-03 owner nv-stx5's yes of 18 Nov 2026): one key a returning node
+           # still holds unpublished, the ObjectHead key tail under its own tag; the §3.4.4 row follows in the daily
+           # docs PR
+           dict(domain="namespace", tag=0x1D, name="HeldKeyMarker",
+                tuple=["bucket_id:id128", "key:esc"], alt=[], shape="plain", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -151,10 +156,11 @@ def rows(exact=True):
     # JobIdempotencyIndex 0x86 (WP-D2-04, #1655; document row since the 10 Nov 2026 docs PR); 138 with the pending
     # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1); 140 with the
     # pending infrastructure MemberLease 0x21 (S6.23 C1); 141 with the pending infrastructure ClusterMembership 0x22
-    # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate).
+    # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 143 with the
+    # pending namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B).
     # --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 142, f"expected 142 families, found {len(out)}"
+        assert len(out) == 143, f"expected 143 families, found {len(out)}"
     return out
 
 

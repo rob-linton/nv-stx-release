@@ -1123,7 +1123,7 @@ fn a_late_older_publication_never_replaces_a_newer_version() {
 }
 
 /// The [`Job`] replay would build for `m` (one key's head, as the publication sees it).
-fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
+pub(crate) fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
     job_within(m, Duration::from_secs(5))
 }
 

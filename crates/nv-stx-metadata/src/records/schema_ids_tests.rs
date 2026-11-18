@@ -46,6 +46,7 @@ const BODIES: &[(&str, u16)] = bodies![
     destination_grant::DestinationGrant,
     folder_security::FolderSecurity,
     folder_security::SecurityDescriptorBody,
+    held_key_marker::HeldKeyMarker,
     idempotency::IdempotencyRecord,
     identity_mapping::IdentityMapping,
     identity_mapping::SidLookup,
@@ -193,4 +194,6 @@ fn every_schema_id_is_unique() {
     // S6.23 (the SEAM-03 owner's md.cleared_at gate; 0x0341-0x0345 claimed by open branches): 0x0346 is the
     // infrastructure NodeMdCapabilities 0x23 body
     assert_eq!(by_id.get(&0x0346), Some(&vec!["NodeMdCapabilities"]));
+    // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, H2 ruled (A)): 0x034A is the namespace HeldKeyMarker 0x1D body
+    assert_eq!(by_id.get(&0x034A), Some(&vec!["HeldKeyMarker"]));
 }

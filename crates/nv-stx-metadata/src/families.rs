@@ -135,7 +135,7 @@ mod table;
 /// `0x1A`; 136 with D37 K2's RecordOwner `0x2B`; 137 with WP-D2-04's JobIdempotencyIndex `0x86`; 138 with q90's
 /// NodeWindow `0x1B`; 139 with P9's administrative ClusterBootstrap `0x2B`; 140 with S6.23 C1's infrastructure
 /// MemberLease `0x21`; 141 with S6.23 M2's infrastructure ClusterMembership `0x22`; 142 with S6.23's infrastructure
-/// NodeMdCapabilities `0x23`).
+/// NodeMdCapabilities `0x23`; 143 with S6.23 MAJOR-B's HeldKeyMarker `0x1D`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -383,7 +383,11 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 142);
+        assert_eq!(all().len(), 143);
+        assert_eq!(
+            lookup(Domain::Namespace, 0x1D).unwrap().name,
+            "HeldKeyMarker"
+        );
         assert_eq!(
             lookup(Domain::Infrastructure, 0x23).unwrap().name,
             "NodeMdCapabilities"

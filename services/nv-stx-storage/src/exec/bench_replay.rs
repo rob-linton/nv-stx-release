@@ -187,7 +187,14 @@ pub(crate) trait ReplayPort {
     /// S6.23 MAJOR-B: `m` (carried by `receipt`) is a HELD answered PUT whose key a read must not call absent and no
     /// local write may race (the membership fence refused it: `held`; or it could not be ordered: `held_unresolved`),
     /// never a superseded withdrawal ([`super::held_keys::HeldKeys`]). A port without it keeps nothing.
-    fn held_key(&self, _m: &ObjectMetaV1, _receipt: &DurabilityReceipt) {}
+    /// `ctx` is the carrier's kernel-minted context (its namespace scopes the key's HeldKeyMarker write).
+    fn held_key(
+        &self,
+        _ctx: &std::sync::Arc<RequestContext>,
+        _m: &ObjectMetaV1,
+        _receipt: &DurabilityReceipt,
+    ) {
+    }
     /// S6.23 MAJOR-B: the carrier of `commit` is resolved by this pass (published, withdrawn, found current, settled or
     /// superseded): its key's held gate opens once no other held carrier names it. A port without it does nothing.
     fn resolved(&self, _commit: &[u8; 16]) {}
@@ -1913,7 +1920,7 @@ fn replay_one(
                             );
                             out.held_unresolved = out.held_unresolved.saturating_add(1);
                             port.held(&kept.0, &kept.1);
-                            port.held_key(&kept.0, &kept.1);
+                            port.held_key(&job.ctx, &kept.0, &kept.1);
                             return Ok(());
                         }
                         // SEAM-05 INV-IO-21: S6.23, a writer lock refused it over an absent marker: nothing was
@@ -1933,7 +1940,7 @@ fn replay_one(
                             );
                             out.held = out.held.saturating_add(1);
                             port.held(&kept.0, &kept.1);
-                            port.held_key(&kept.0, &kept.1);
+                            port.held_key(&job.ctx, &kept.0, &kept.1);
                             return Ok(());
                         }
                         Err(e) if super::bench_ack::writer_lock_refusal(&e) => {
@@ -2082,6 +2089,7 @@ pub(crate) fn withdraw_reconciling<Md: nv_stx_metadata::authority::MetadataAutho
     rt: &tokio::runtime::Handle,
     sealer: &super::audit_sealer::AuditSealer,
     job: &Job,
+    resolving: bool,
 ) -> Result<(), NvStxError> {
     use nv_stx_cp_019_tikv_metadata::membership_audit::{
         ACTION_MEMBERSHIP_RECONCILE, RECONCILE_ACTOR,
@@ -2131,7 +2139,7 @@ pub(crate) fn withdraw_reconciling<Md: nv_stx_metadata::authority::MetadataAutho
         service: RECONCILE_ACTOR,
         action: ACTION_MEMBERSHIP_RECONCILE,
     };
-    super::serve::withdraw_commit_as(meta, rt, sealer, &req, actor).map(|_| ())
+    super::serve::withdraw_commit_resolving(meta, rt, sealer, &req, actor, resolving).map(|_| ())
 }
 
 /// [`ReplayPort`] over the bed metadata: the head through `MetadataAuthority::resolve`, the publication and its marker
@@ -2241,7 +2249,15 @@ impl ReplayPort for MdReplay<'_> {
         self.left.note_fenced();
     }
     fn withdraw_superseded(&self, job: &Job) -> Result<(), NvStxError> {
-        withdraw_reconciling(self.meta.authority(), &self.rt, &self.publisher.sealer, job)
+        // S6.23 MAJOR-B: once the FINAL is written (the rejoin committed, so no fence refuses a delete), the
+        // withdrawal resolves the key and deletes its HeldKeyMarker; under the fence it stays withdraw-only
+        withdraw_reconciling(
+            self.meta.authority(),
+            &self.rt,
+            &self.publisher.sealer,
+            job,
+            !self.reconcile.pending_final,
+        )
     }
     fn reconcile(&self) -> Reconcile {
         self.reconcile
@@ -2249,9 +2265,14 @@ impl ReplayPort for MdReplay<'_> {
     fn held(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
         self.held.note(m, receipt);
     }
-    fn held_key(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
+    fn held_key(
+        &self,
+        ctx: &std::sync::Arc<RequestContext>,
+        m: &ObjectMetaV1,
+        receipt: &DurabilityReceipt,
+    ) {
         if let Some((keys, allocation)) = &self.keys {
-            keys.note(*allocation, m, receipt);
+            keys.note(ctx, *allocation, m, receipt);
         }
     }
     fn resolved(&self, commit: &[u8; 16]) {
