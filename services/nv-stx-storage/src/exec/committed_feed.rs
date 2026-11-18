@@ -81,8 +81,8 @@ use nv_stx_kernel::authority::OutboxScanGrant;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     BucketRecordKey, DestinationGrantKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut,
-    MetadataAuthority, MetadataScope, ObjectVersionKey, OutboxConsumerKey, TxnOptions,
-    commit_placed,
+    MetadataAuthority, MetadataScope, ObjectVersionKey, OutboxConsumerKey, OutboxEventKey,
+    TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::DestinationGrant;
@@ -648,6 +648,36 @@ pub(crate) struct CommittedFeed {
     /// (S3.9 slice 5b) Dead-letter jobs whose replay was refused for a trimmed request event: not looked at again by
     /// this process (each was logged once).
     unreplayable: Mutex<std::collections::HashSet<nv_stx_types::id::JobId>>,
+    /// (S3.9 slice 5b B2) How a `job.requested` job's source context is minted before it is delivered:
+    /// [`RequestedMint::Off`] (the default) delivers none.
+    requested_mint: RequestedMint,
+}
+
+/// (S3.9 slice 5b B2) How the `job.requested` feed mints each owed job's source context (`requested_mint`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RequestedMint {
+    /// No mint: a requested job is never delivered (fail closed; logged, tried again).
+    #[default]
+    Off,
+    /// The kernel's mint in its own purpose-45 transaction, as this process names it.
+    #[cfg(feature = "dev-gate")]
+    Host(requested_mint::MintIdentity),
+    /// A test of another rule: the page's own source context stands in for the minted one (harness only).
+    #[cfg(test)]
+    Pass,
+}
+
+/// (S3.9 slice 5b B2) One owed requested job's mint step.
+enum MintStep {
+    /// The job's minted source context.
+    Context(Arc<RequestContext>),
+    /// (tests only) The page's own source context.
+    #[cfg(test)]
+    PageSource,
+    /// Refused: the job ends refused with this code.
+    Refused(&'static str),
+    /// Not now.
+    Retry,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -677,6 +707,7 @@ impl CommittedFeed {
             grant_ttl_ms: AtomicU64::new(GRANT_TTL.as_secs().saturating_mul(1_000)),
             kind: FeedKind::COMMITTED,
             unreplayable: Mutex::new(std::collections::HashSet::new()),
+            requested_mint: RequestedMint::Off,
         }
     }
 
@@ -709,6 +740,61 @@ impl CommittedFeed {
     pub(crate) fn with_grant_live(mut self, port: Box<dyn GrantLive>) -> Self {
         self.grant_live = Some(port);
         self
+    }
+
+    /// (S3.9 slice 5b B2) This `job.requested` feed minting each owed job's source context as `mint` says.
+    pub(crate) fn with_requested_mint(mut self, mint: RequestedMint) -> Self {
+        self.requested_mint = mint;
+        self
+    }
+
+    /// (S3.9 slice 5b B2) The source context the owed `job` of `request` (its event at `event`) runs under, minted under
+    /// `scope`'s page by the kernel (`requested_mint`), or why not. Only the `job.requested` feed calls it.
+    #[cfg_attr(not(feature = "dev-gate"), allow(unused_variables))]
+    async fn mint_owed<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        job: nv_stx_types::id::JobId,
+        request: Option<&(OutboxEventKey, super::requested_event::RequestedEvent)>,
+    ) -> MintStep {
+        // nv-stx7's condition 2: a requested job is never run without its event's binding
+        let Some((event, request)) = request else {
+            return MintStep::Refused(code_name(nv_stx_errors::ext::EXT_CAPABILITY_DENIED));
+        };
+        match self.requested_mint {
+            RequestedMint::Off => {
+                tracing::warn!(job = %job.to_text(), "job.requested feed: no source mint on this process; not delivered");
+                MintStep::Retry
+            }
+            #[cfg(feature = "dev-gate")]
+            RequestedMint::Host(id) => {
+                let Some(port) = self.grant_live.as_deref() else {
+                    return MintStep::Retry;
+                };
+                match requested_mint::mint(
+                    md,
+                    scope,
+                    port,
+                    id,
+                    *event,
+                    job,
+                    request,
+                    self.deliver.package(),
+                )
+                .await
+                {
+                    requested_mint::Minted::Context(c) => MintStep::Context(c),
+                    requested_mint::Minted::Refused(code) => MintStep::Refused(code),
+                    requested_mint::Minted::Retry => MintStep::Retry,
+                }
+            }
+            #[cfg(test)]
+            RequestedMint::Pass => {
+                let _ = (event, request);
+                MintStep::PageSource
+            }
+        }
     }
 
     /// (S6.25 (F)) After the start replay: `scopes` (the replay's namespaces) are granted and probed on the next pass;
@@ -1479,19 +1565,61 @@ impl CommittedFeed {
                     )
                     .await
                 }
-                Owed::Event(plan, ev) => {
+                Owed::Event(plan, ev, request) => {
                     let bucket = bucket.unwrap_or(ev.bucket_id);
-                    self.deliver_job(
-                        md,
-                        source,
-                        &scope,
-                        bucket,
-                        ns,
-                        partition,
-                        order,
-                        (plan, &*ev),
-                    )
-                    .await
+                    // S3.9 slice 5b B2: a requested job runs only under the source context the kernel mints for it
+                    let minted = if self.kind.class == EventClass::JobRequested {
+                        Some(self.mint_owed(md, &scope, job, request.as_deref()).await)
+                    } else {
+                        None
+                    };
+                    match minted {
+                        Some(MintStep::Refused(code)) => {
+                            self.refuse_owed(md, &scope, Some(bucket), job, code).await
+                        }
+                        Some(MintStep::Retry) => Settled::Retry,
+                        Some(MintStep::Context(c)) => {
+                            self.deliver_job(
+                                md,
+                                Some(&*c),
+                                &scope,
+                                bucket,
+                                ns,
+                                partition,
+                                order,
+                                (plan, &*ev),
+                            )
+                            .await
+                        }
+                        #[cfg(test)]
+                        Some(MintStep::PageSource) | None => {
+                            self.deliver_job(
+                                md,
+                                source,
+                                &scope,
+                                bucket,
+                                ns,
+                                partition,
+                                order,
+                                (plan, &*ev),
+                            )
+                            .await
+                        }
+                        #[cfg(not(test))]
+                        None => {
+                            self.deliver_job(
+                                md,
+                                source,
+                                &scope,
+                                bucket,
+                                ns,
+                                partition,
+                                order,
+                                (plan, &*ev),
+                            )
+                            .await
+                        }
+                    }
                 }
             };
             match settled {
@@ -2402,8 +2530,13 @@ enum Owed {
     Trimmed,
     /// The job row and the event at its position do not name each other.
     Mismatch,
-    /// The event to deliver the job with, and its bucket's binding plan.
-    Event(Plan, Box<CommittedEvent>),
+    /// The event to deliver the job with, and its bucket's binding plan; (S3.9 slice 5b B2) for a `job.requested` job
+    /// also the event's outbox key and its decoded request (source and binding), the mint's pins.
+    Event(
+        Plan,
+        Box<CommittedEvent>,
+        Option<Box<(OutboxEventKey, super::requested_event::RequestedEvent)>>,
+    ),
 }
 
 /// (S3.9 slice 5b) The owed `job` of a feed of `kind` and the request event at `order` of `partition` it names, read
@@ -2431,7 +2564,7 @@ async fn owed_read<T: GuardedTxn + Send>(
     {
         return Ok(Owed::Ended(s));
     }
-    let Some((_, ev)) = t
+    let Some((key, ev)) = t
         .outbox_from(partition, order.max(1), 1)
         .await?
         .into_iter()
@@ -2459,7 +2592,14 @@ async fn owed_read<T: GuardedTxn + Send>(
         &mut PageReads::default(),
     )
     .await?;
-    Ok(got.map_or(Owed::Mismatch, |(plan, e)| Owed::Event(plan, Box::new(e))))
+    // S3.9 slice 5b B2: the request's own key and binding, the mint's pins (a requested event without them names none)
+    let request = (kind.class == EventClass::JobRequested)
+        .then(|| super::requested_event::RequestedEvent::decode(&ev.data))
+        .flatten()
+        .map(|r| Box::new((key, r)));
+    Ok(got.map_or(Owed::Mismatch, |(plan, e)| {
+        Owed::Event(plan, Box::new(e), request)
+    }))
 }
 
 /// (S3.9 slice 5b) Replays the dead-letter `job` (row `j`) of a feed of `kind`, at `partition`: its request event is
@@ -3269,6 +3409,12 @@ impl Deliver for WorkerDeliver {
         self.observe(ev, Some(lease))
     }
 }
+
+// S3.9 slice 5b B2: the requested job's source mint, the one call site of the kernel's mint and of purpose 45
+#[cfg(feature = "dev-gate")]
+pub(crate) mod requested_mint;
+#[cfg(feature = "dev-gate")]
+pub(crate) use requested_mint::MintIdentity;
 
 // the run loop over an in-memory metadata double: deliver, stop and resume, advance the cursor
 #[cfg(test)]

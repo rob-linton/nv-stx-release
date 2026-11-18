@@ -2060,6 +2060,7 @@ mod jobs {
         let (f, s) = feed();
         let f = f
             .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
             .with_jobs(Jobs::with_holder([0xA8; 16], now));
         f.committed(&c, bucket(), P);
         let run = block_on(f.run_once(&mem));
@@ -2089,6 +2090,7 @@ mod jobs {
         let (fr, sr) = feed();
         let fr = fr
             .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
             .with_jobs(Jobs::with_holder(B, now));
         fc.committed(&c, bucket(), P);
         fr.committed(&c, bucket(), P);
@@ -2160,6 +2162,7 @@ mod jobs {
         let (fr, sr) = feed();
         let fr = fr
             .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
             .with_jobs(Jobs::with_holder(B, now));
         fc.committed(&c, bucket(), P);
         fr.committed(&c, bucket(), P);
@@ -2193,6 +2196,7 @@ mod jobs {
         let (fr, sr) = feed();
         let fr = fr
             .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
             .with_jobs(Jobs::with_holder(B, now));
         fc.committed(&c, bucket(), P);
         fr.committed(&c, bucket(), P);
@@ -2243,9 +2247,41 @@ mod jobs {
         let (f, s) = feed();
         (
             f.with_kind(FeedKind::REQUESTED)
+                .with_requested_mint(RequestedMint::Pass)
                 .with_jobs(Jobs::with_holder(holder, now)),
             s,
         )
+    }
+
+    /// (S3.9 slice 5b B2) DENY: a `job.requested` feed with no source mint (`RequestedMint::Off`, the default) enqueues
+    /// and acknowledges the request but never delivers its job: no hook call, the job stays queued and owed. ALLOW (the
+    /// harness mint): the same store and feed delivers it.
+    #[test]
+    fn s39b2_a_requested_job_is_never_delivered_without_its_source_mint() {
+        static NOW: AtomicU64 = AtomicU64::new(181_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x52);
+        let (f, s) = feed();
+        let f = f
+            .with_kind(FeedKind::REQUESTED)
+            .with_jobs(Jobs::with_holder(A, now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.enqueued, run.delivered), (1, 0));
+        assert!(keys(&s).is_empty(), "no hook call");
+        assert_eq!(
+            job(&mem, &c, request_job(0x52)).job_state(),
+            Some(JobState::Queued)
+        );
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), Some(request_job(0x52)));
+        let f = f.with_requested_mint(RequestedMint::Pass);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.delivered, 1);
+        assert_eq!(keys(&s), vec![b"k1".to_vec()]);
     }
 
     /// (S3.9 slice 5b; SEAM-03 nv-stx5's condition 2, nv-stx's ruling: the job ID is the request's CommitId) The
@@ -2754,6 +2790,7 @@ mod derived_output {
         let (f, s) = feed();
         let f = f
             .with_kind(FeedKind::REQUESTED)
+            .with_requested_mint(RequestedMint::Pass)
             .with_jobs(Jobs::with_holder([0xA7; 16], now))
             .with_sink(sink.clone());
         s.outputs.lock().unwrap().push_back(output());

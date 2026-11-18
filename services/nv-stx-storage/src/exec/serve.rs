@@ -1263,11 +1263,31 @@ impl<S: ExecSource> ExecHost<S> {
         sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
         source: Option<Arc<dyn super::committed_feed::SourceRead>>,
     ) -> Self {
-        let feed = self.feed(
+        // (S3.9 slice 5b B2) each owed job's source context is minted by the kernel, under this process's admitted
+        // cluster and audit boot; without either (or without dev-gate) it mints none, and no requested job is delivered
+        #[cfg(not(feature = "dev-gate"))]
+        let mint = super::committed_feed::RequestedMint::Off;
+        #[cfg(feature = "dev-gate")]
+        let mint = match (self.cluster, self.s1_boot.filter(|b| *b >= 1)) {
+            (Some(cluster), Some(boot_epoch)) => {
+                super::committed_feed::RequestedMint::Host(super::committed_feed::MintIdentity {
+                    cluster,
+                    boot_epoch,
+                })
+            }
+            _ => {
+                tracing::warn!(
+                    "exec: no admitted cluster or audit boot; the job.requested feed mints no source context"
+                );
+                super::committed_feed::RequestedMint::Off
+            }
+        };
+        let feed = self.feed_with(
             deliver,
             sink,
             source,
             super::committed_feed::FeedKind::REQUESTED,
+            mint,
         );
         self.requested = Some(feed);
         // (S3.9 slice 5b, SEAM-03 nv-stx5's condition 1) built only with `[jobs] requested_events` on: its consumer now
@@ -1285,6 +1305,25 @@ impl<S: ExecSource> ExecHost<S> {
         source: Option<Arc<dyn super::committed_feed::SourceRead>>,
         kind: super::committed_feed::FeedKind,
     ) -> Arc<CommittedFeed> {
+        self.feed_with(
+            deliver,
+            sink,
+            source,
+            kind,
+            super::committed_feed::RequestedMint::Off,
+        )
+    }
+
+    /// [`Self::feed`], with the `job.requested` feed's source mint `mint`.
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    fn feed_with(
+        &self,
+        deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
+        source: Option<Arc<dyn super::committed_feed::SourceRead>>,
+        kind: super::committed_feed::FeedKind,
+        mint: super::committed_feed::RequestedMint,
+    ) -> Arc<CommittedFeed> {
         // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
         let grants = HostGrantLive {
             reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
@@ -1294,7 +1333,8 @@ impl<S: ExecSource> ExecHost<S> {
         let mut feed = CommittedFeed::new(deliver, self.spans.clone(), self.stamp)
             .with_kind(kind)
             .with_grant_live(Box::new(grants))
-            .with_buckets(self.gate_buckets.clone());
+            .with_buckets(self.gate_buckets.clone())
+            .with_requested_mint(mint);
         if let Some(sink) = sink {
             feed = feed.with_sink(sink);
         }
@@ -2841,6 +2881,20 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::outbox_scan::Grant
         Box::pin(async move {
             self.reads
                 .recovery_live(self.local, &*self.admitted, scope, &[])
+                .await
+                .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
+        })
+    }
+
+    fn live_bucket(
+        &self,
+        scope: NamespaceScope,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> super::outbox_scan::LiveFuture<'_> {
+        Box::pin(async move {
+            self.reads
+                .recovery_live(self.local, &*self.admitted, scope, &[bucket])
                 .await
                 .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())

@@ -20,7 +20,9 @@
 //! here (reviewer note).
 use nv_stx_object_io::pipeline::committed_event::{Committed, PAYLOAD_VERSION};
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{BucketId, CredentialId, DestinationGrantId, InternalGenerationId, PrincipalId};
+use nv_stx_types::id::{
+    BucketId, CredentialId, DestinationGrantId, InternalGenerationId, PrincipalId,
+};
 use nv_stx_types::name::ObjectKey;
 
 /// The binding trailer's version byte.
@@ -235,7 +237,10 @@ mod tests {
         for v in [0x01, 0x03] {
             let mut other = bytes.clone();
             other[plain.len()] = v;
-            assert!(RequestedEvent::decode(&other).is_none(), "binding version {v}");
+            assert!(
+                RequestedEvent::decode(&other).is_none(),
+                "binding version {v}"
+            );
         }
         let mut flag = bytes.clone();
         let at = flag.len() - 17;
