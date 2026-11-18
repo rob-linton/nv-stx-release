@@ -2284,6 +2284,7 @@ dependencies = [
  "nv-stx-package",
  "nv-stx-transport",
  "nv-stx-types",
+ "serde",
  "serde_json",
  "tracing",
 ]
