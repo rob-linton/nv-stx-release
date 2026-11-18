@@ -2242,6 +2242,48 @@ fn a_build_without_the_bed_source_refuses_the_membership_keys() {
     assert!(parse_t(&file(values("lease-nobed-ok"), ROLE)).is_ok());
 }
 
+/// S6.23 L1 (the XO's ruling Q2, 18 November 2026): a product build (`data-path`, no bed source) takes
+/// `[membership] release_after_ms` with the bed's refusals against the writer lease's default TTL (20 s), and defaults
+/// it to 10 min, so a product node needs no config. ALLOW: absent is 600 000; 60 000 and an hour load. DENY (refused
+/// naming the key, exit 78, never clamped): 59 999 and 0. DENY: the lease keys stay bed-only (unknown key, exit 78),
+/// beside a valid `release_after_ms` too.
+#[cfg(all(feature = "data-path", not(feature = "bed-config-source")))]
+#[test]
+fn s623_l1_a_product_build_takes_release_after_with_its_refusals_and_a_default() {
+    let absent = parse_t(&file(values("release-product-absent"), ROLE)).expect("valid");
+    assert_eq!(absent.membership_release_after_ms, 600_000);
+    for release in [60_000u64, 3_600_000] {
+        let mut v = values("release-product-ok");
+        v["membership"] = json!({ "release_after_ms": release });
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .membership_release_after_ms,
+            release
+        );
+    }
+    for release in [59_999u64, 0] {
+        let mut v = values("release-product-bad");
+        v["membership"] = json!({ "release_after_ms": release });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_RELEASE_AFTER_KEY
+            ),
+            "{release}"
+        );
+    }
+    for lease in [
+        json!({ "lease_ttl_ms": 20_000 }),
+        json!({ "lease_renew_ms": 5_000 }),
+        json!({ "lease_ttl_ms": 20_000, "release_after_ms": 600_000 }),
+    ] {
+        let mut v = values("release-product-lease");
+        v["membership"] = lease.clone();
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{lease}");
+    }
+}
+
 /// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
 /// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
 #[cfg(not(feature = "bed-config-source"))]
@@ -2744,7 +2786,22 @@ fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
         output_grant: grant.map(str::to_owned),
         lineage: false,
         owner_principal: None,
+        descriptor: None,
     };
+    // (S2.7 task 3 slice 2) the descriptor path: absent is configless, absolute is kept, relative is refused
+    assert_eq!(
+        super::dev_gate_descriptor(Some(&gate(None))).ok(),
+        Some(None)
+    );
+    let at = |p: &str| DevGateValues {
+        descriptor: Some(p.to_owned()),
+        ..gate(None)
+    };
+    assert_eq!(
+        super::dev_gate_descriptor(Some(&at("/srv/descriptor.json"))).ok(),
+        Some(Some(std::path::PathBuf::from("/srv/descriptor.json")))
+    );
+    assert!(super::dev_gate_descriptor(Some(&at("descriptor.json"))).is_err());
     let id = "000000000000000000000000000000d8";
     let g = super::output_grant(Some(&gate(Some(id))))
         .expect("valid")

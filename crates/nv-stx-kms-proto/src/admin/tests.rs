@@ -300,6 +300,7 @@ fn a_retire_request_decodes_and_only_a_present_empty_census_is_complete() {
             snapshot_commit_ts: 7,
             census_at_ms: 1_793_577_600_000,
             oldest_open_staging_ms: 0,
+            census_until_ms: 1_793_577_600_000,
         })
     };
     let good = RetireKeyBody {
@@ -370,6 +371,7 @@ fn a_retire_request_decodes_and_only_a_present_empty_census_is_complete() {
                     snapshot_commit_ts: 0,
                     census_at_ms: 1_793_577_600_000,
                     oldest_open_staging_ms: 0,
+                    census_until_ms: 1_793_577_600_000,
                 }),
                 ..good.clone()
             },
@@ -382,6 +384,7 @@ fn a_retire_request_decodes_and_only_a_present_empty_census_is_complete() {
                     snapshot_commit_ts: 7,
                     census_at_ms: 0,
                     oldest_open_staging_ms: 0,
+                    census_until_ms: 1_793_577_600_000,
                 }),
                 ..good.clone()
             },
