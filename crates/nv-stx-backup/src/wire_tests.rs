@@ -216,8 +216,9 @@ fn ct_bak_46_the_family_table_against_seam_03s_key_layout() {
         .copied()
         .filter(|f| !families::TABLE.iter().any(|(t, _)| t == f))
         .collect();
-    // not in §3.7.4 today: excluded until the seam names them (reported for the docs PR)
-    assert_eq!(unnamed, [0x86, 0xE7, 0x2B, 0x1B]);
+    // not in §3.7.4 today: excluded until the seam names them (reported for the docs PR); 0x1C UnstampedDeleteMark
+    // is main's (#2977)
+    assert_eq!(unnamed, [0x86, 0xE7, 0x2B, 0x1B, 0x1C]);
     for f in &unnamed {
         assert_eq!(families::coverage(*f), Coverage::Excluded);
     }
