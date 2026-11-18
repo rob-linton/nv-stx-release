@@ -12,7 +12,11 @@
 //!   and receive here is bounded by [`SCC_TIMEOUT`] on the monotonic clock). The 200 body is decoded with
 //!   `cluster_session::wire`: `NOT_FOUND` is a miss, answered `AUZ_TOKEN_INVALID` 401 exactly like an unknown token;
 //!   a body that does not decode, any other status (storage's 503 other than `AUZ_TIME_UNTRUSTED` included), no launch
-//!   token or a failed session is a store failure, `AUZ_DEPENDENCY_UNAVAILABLE` 503, never a 401.
+//!   token or a failed session is a store failure, `AUZ_DEPENDENCY_UNAVAILABLE` 503, never a 401. The one exception
+//!   is storage's own 503 whose typed `detail_code` is `MD_QUORUM_UNAVAILABLE` ([`storage_quorum_lost`]): metadata
+//!   quorum loss stays that code (SEAM-14 §6, never an `AUZ_*` code), rendered on this management listener as
+//!   `code = dependency_unavailable` (SEAM-20 OD-ERR-18 (b), `super::local::problem_body`). A timeout, a broken
+//!   channel or anything unparsed is never classified as quorum loss.
 //! - **Time** (SEAM-14 OD-AUZ-05; XO ruling TT-A1: storage's qualified time, SEAM-06 T2, over the SCC). The agent never
 //!   reads a wall clock. Both answers carry storage's reading `[lower_ms, upper_ms]` and its quality; [`judge`] accepts
 //!   it only at quality `Qualified` and an interval at most 2 x 5 s wide (R-A's error bound), and the session is judged
@@ -42,13 +46,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use nv_stx_auth::AuthError;
 use nv_stx_auth::cluster_session::issue_wire::Revoked;
-use nv_stx_auth::cluster_session::{self, ResolveAnswer, VerifiedClusterSession, wire};
-use nv_stx_auth::local::StoreError;
+use nv_stx_auth::cluster_session::{
+    self, ClusterRefusal, ResolveAnswer, ResolveFailure, VerifiedClusterSession, wire,
+};
 use nv_stx_auth::token::{self, TokenHash, TokenKind};
 use nv_stx_config::instance_token::InstanceToken;
-use nv_stx_errors::{ErrorCode, auz};
+use nv_stx_errors::{ErrorCode, auz, md};
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::scc::{
     HandlerRole, ProductDispatchError, ProviderOrigin, Role, SccSession, SccTransport,
@@ -553,6 +557,23 @@ pub(crate) fn storage_untrusted(answer: &DispatchResponse) -> bool {
             .is_some_and(|d| auz::AUZ_TIME_UNTRUSTED.name() == Some(d.as_str()))
 }
 
+/// Whether `answer` is storage's own 503 for metadata quorum loss: its problem's typed `detail_code` is SEAM-03's
+/// `MD_QUORUM_UNAVAILABLE` (CP-019's classification, which storage's resolve passes through). Classified by that cause
+/// alone, never by a count or a timing: another status, another code or a body that does not parse is not quorum loss.
+// SEAM-20 OD-ERR-18: SEAM-14 §6 "Metadata quorum loss", CT-ERR-09: no quorum stays distinguishable from a dependency
+// outage
+pub(crate) fn storage_quorum_lost(answer: &DispatchResponse) -> bool {
+    #[derive(serde::Deserialize)]
+    struct P {
+        detail_code: Option<String>,
+    }
+    answer.status == 503
+        && serde_json::from_slice::<P>(&answer.body)
+            .ok()
+            .and_then(|p| p.detail_code)
+            .is_some_and(|d| md::MD_QUORUM_UNAVAILABLE.name() == Some(d.as_str()))
+}
+
 /// The cluster bearer check: the storage role it asks and the monotonic clock it times the asking on.
 pub(crate) struct ClusterVerifier {
     scc: Arc<dyn StorageScc>,
@@ -635,7 +656,7 @@ impl ClusterVerifier {
     }
 
     /// One lookup by `hash` under dispatch ID `id`, and the trusted time its answer brings.
-    fn resolve(&self, hash: &TokenHash, id: [u8; 16]) -> Result<ResolveAnswer, StoreError> {
+    fn resolve(&self, hash: &TokenHash, id: [u8; 16]) -> Result<ResolveAnswer, ResolveFailure> {
         let rq = DispatchRequest {
             request_id: id.to_vec(),
             operation: OP_SESSION_RESOLVE.to_owned(),
@@ -650,8 +671,9 @@ impl ClusterVerifier {
         // answer's arrival, so it can only overstate
         let sent = self.mono.now_ns();
         let answer = self.scc.dispatch(HandlerRole::Authorization, &rq).map_err(|e| {
+            // a timeout, a full queue or a broken channel is never quorum loss: only storage's typed answer is
             tracing::warn!(error = %e, "cluster session: storage's resolve is unavailable over the SCC");
-            StoreError::Unavailable
+            ResolveFailure::Unavailable
         })?;
         let elapsed = Duration::from_nanos(self.mono.now_ns().saturating_sub(sent));
         // SEAM-14 OD-AUZ-05: storage without qualified time refuses before any read; the agent answers it 503
@@ -666,15 +688,23 @@ impl ClusterVerifier {
         // SEAM-14 INV-AUZ-41: only storage's NOT_FOUND is a miss; every other answer it gives is a store failure,
         // 503 and never a 401 that would send the client to log in again
         if answer.status != 200 {
+            // SEAM-20 OD-ERR-18: SEAM-14 §6, storage's typed quorum-loss answer stays MD_QUORUM_UNAVAILABLE; every other
+            // refusal is AUZ_DEPENDENCY_UNAVAILABLE. The cause class and the status only, nothing token-derived
+            let (failure, cause) = if storage_quorum_lost(&answer) {
+                (ResolveFailure::QuorumUnavailable, "quorum_unavailable")
+            } else {
+                (ResolveFailure::Unavailable, "dependency_unavailable")
+            };
             tracing::warn!(
                 status = answer.status,
+                cause,
                 "cluster session: storage refused the resolve"
             );
-            return Err(StoreError::Unavailable);
+            return Err(failure);
         }
         let decoded = wire::decode(&answer.body).map_err(|e| {
             tracing::warn!(error = %e, "cluster session: storage's resolve answer is malformed");
-            StoreError::Unavailable
+            ResolveFailure::Unavailable
         })?;
         let now_ms = match judge(decoded.time, elapsed) {
             Ok(now) => {
@@ -694,20 +724,25 @@ impl ClusterVerifier {
 }
 
 /// The code a cluster session refusal renders (module docs).
-fn refusal(e: AuthError) -> ErrorCode {
+// Exhaustive, no catch-all arm: a new refusal does not compile until it is given its code here
+fn refusal(e: ClusterRefusal) -> ErrorCode {
     match e {
-        AuthError::TimeUntrusted => auz::AUZ_TIME_UNTRUSTED,
-        AuthError::DependencyUnavailable => auz::AUZ_DEPENDENCY_UNAVAILABLE,
-        AuthError::TokenExpired => auz::AUZ_TOKEN_EXPIRED,
-        AuthError::SessionRevoked => auz::AUZ_SESSION_REVOKED,
-        // SEAM-14 INV-AUZ-41: everything else, a principal's state included, is the unknown token's answer
-        _ => auz::AUZ_TOKEN_INVALID,
+        ClusterRefusal::TimeUntrusted => auz::AUZ_TIME_UNTRUSTED,
+        ClusterRefusal::DependencyUnavailable => auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        // SEAM-20 OD-ERR-18: SEAM-14 §6 "Metadata quorum loss", never an AUZ code; the management render is (b)'s
+        ClusterRefusal::QuorumUnavailable => md::MD_QUORUM_UNAVAILABLE,
+        ClusterRefusal::TokenExpired => auz::AUZ_TOKEN_EXPIRED,
+        ClusterRefusal::SessionRevoked => auz::AUZ_SESSION_REVOKED,
+        // SEAM-14 INV-AUZ-41: every other refusal, a principal's state included, is the unknown token's answer
+        ClusterRefusal::TokenInvalid => auz::AUZ_TOKEN_INVALID,
     }
 }
 
 /// Whether `code` is one of the 503s of [`ClusterVerifier::verify`], rendered as a problem rather than the §3.8 401.
 pub(crate) fn is_unavailable(code: ErrorCode) -> bool {
-    code == auz::AUZ_TIME_UNTRUSTED || code == auz::AUZ_DEPENDENCY_UNAVAILABLE
+    code == auz::AUZ_TIME_UNTRUSTED
+        || code == auz::AUZ_DEPENDENCY_UNAVAILABLE
+        || code == md::MD_QUORUM_UNAVAILABLE
 }
 
 // S4.21: the `internal.auz.evaluate` client (its product caller: the racks route, `super::racks_dispatch`)

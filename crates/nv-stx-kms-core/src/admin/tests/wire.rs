@@ -800,7 +800,10 @@ fn a_get_key_request_verifies_to_its_op_and_reads_and_an_assertion_for_another_o
         panic!("not a key view");
     };
     assert_eq!(
-        view.versions,
+        view.versions
+            .iter()
+            .map(|(n, s, _)| (*n, *s))
+            .collect::<Vec<_>>(),
         vec![
             (v(2), KeyVersionState::Revoked),
             (v(3), KeyVersionState::Active)

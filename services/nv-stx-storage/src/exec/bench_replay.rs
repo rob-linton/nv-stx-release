@@ -100,6 +100,9 @@ pub(crate) struct RecoveryLive {
     pub(crate) scope: NamespaceScope,
     pub(crate) namespace: Option<LiveNamespace>,
     pub(crate) buckets: HashMap<BucketId, BucketContext>,
+    /// S6.24 slice 1: the buckets of [`Self::buckets`] whose stored versioning is not Unversioned, read in the same
+    /// snapshots. Their carriers take the versioned replay rule ([`replay_one`]): the marker first, never Superseded.
+    pub(crate) versioned: std::collections::HashSet<BucketId>,
 }
 
 impl LiveAuthority for RecoveryLive {
@@ -168,11 +171,22 @@ pub(crate) trait ReplayPort {
         bucket: BucketId,
         key: &ObjectKey,
     ) -> Result<Option<Head>, NvStxError>;
-    /// Publishes `job` until its own commit settles, never withdrawing it ([`super::bench_ack::publish_settled`]).
+    /// Publishes `job` until its own commit settles, never withdrawing it ([`super::bench_ack::publish_settled`]), and
+    /// answers how it settled (S6.23 XO design B: a superseded job is never counted published).
     ///
     /// # Errors
     /// The publication's while its marker stays absent (the next start replays it again).
-    fn publish(&self, job: &Job) -> Result<(), NvStxError>;
+    fn publish(&self, job: &Job) -> Result<super::bench_ack::Published, NvStxError>;
+    /// S6.23 (XO design B, reconcile on return): this start's [`Reconcile`] (a port with no membership answers none).
+    fn reconcile(&self) -> Reconcile {
+        Reconcile::default()
+    }
+    /// S6.23 (XO design B): `m` (carried by `receipt`) is held by this replay, its record kept for a later publication
+    /// (the membership fence refused it, it could not be ordered, or its superseded withdrawal must be counted again by
+    /// a start that crashes before its FINAL): its own segments stay off the replay floor and are kept from the sweep,
+    /// and nothing else of the namespace is (per-record, never the whole namespace's floor). A port without it keeps
+    /// nothing.
+    fn held(&self, _m: &ObjectMetaV1, _receipt: &DurabilityReceipt) {}
     /// `job`'s marker, read only (an absent marker is never withdrawn).
     ///
     /// # Errors
@@ -283,18 +297,20 @@ pub(crate) trait ReplayPort {
     /// refused, a writer lock refused its publication, or it was quarantined), so this node's window rows keep the
     /// bucket listed until a start publishes it ([`LeftUnpublished`]). A port without a window keeps nothing.
     fn left_unpublished(&self, _bucket: BucketId) {}
-    /// S6.23 M6a (review HIGH-2): the membership fence refused an answered PUT's replayed publication (this node was
-    /// released): kept for M6b, its bucket not listed, and the start does not rejoin ([`LeftUnpublished::note_fenced`]).
+    /// S6.23 M6a (review HIGH-2): a record of this released node is kept and the start must not rejoin
+    /// ([`LeftUnpublished::note_fenced`]). S6.23 (XO design B): only a failed superseded withdrawal sets it now (fail
+    /// closed); a held write never does.
     fn left_fenced(&self) {}
-    /// S6.23 M6b-2 (option R-a): withdraws `job`, an answered PUT CP-019's membership fence refused at this start's
-    /// replay (this node was released): its `Abandoned` marker and its `io.object.withdrawn` record (the node's system
-    /// actor, action 112 `membership.reconcile`) in one transaction the fence admits, counted dropped in the FINAL record
-    /// ([`LeftUnpublished::note_dropped`]). A port without it answers an error: the record is kept as M6a keeps it
-    /// ([`Self::left_fenced`]: no rejoin, retried at the next start).
+    /// S6.23 (XO design B, reconcile on return; was M6b-2's `withdraw_fenced`): withdraws `job`, a released node's
+    /// answered PUT that a newer version or a later DELETE's order stamp superseded (decided at this start: the head
+    /// read, or G3 in the publication): its `Abandoned` marker and its `io.object.withdrawn` record (the node's system
+    /// actor, action 112 `membership.reconcile`) in one transaction, which a fenced node's commit admits through CP-019's
+    /// withdraw-only exemption; counted `superseded` in the FINAL record. A port without it answers an error: the record
+    /// is kept ([`Self::left_fenced`]: no rejoin, retried at the next start).
     ///
     /// # Errors
     /// The withdrawal's (fail closed: the start keeps the record and does not rejoin).
-    fn withdraw_fenced(&self, _job: &Job) -> Result<(), NvStxError> {
+    fn withdraw_superseded(&self, _job: &Job) -> Result<(), NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
     /// S6.23 (review M4): `job`, an answered PUT a writer lock refused at this start's replay (left for a later start),
@@ -587,10 +603,130 @@ pub(crate) struct Replayed {
     /// Answered PUTs whose record was refused permanently on consecutive start attempts: never published, bytes kept,
     /// reported (XO follow-up to review M3).
     pub(crate) quarantined: u64,
+    /// S6.24 slice 1 (d): carriers of a versioned bucket under a newer head whose marker is absent: kept unpublished
+    /// for a later start (slice 2 publishes them noncurrent), never dropped; each with an ERROR alarm.
+    pub(crate) kept_versioned: u64,
     /// E3: published v1 metas (written before E3, no audit IDs), whose T1 event got a fresh ID.
     pub(crate) v1_audit_ids_reminted: u64,
-    /// S6.23 M6b-2: answered PUTs the membership fence refused (this node was released) that this start withdrew.
-    pub(crate) reconciled_dropped: u64,
+    /// S6.23 (XO design B): answered PUTs the membership fence refused (this node was released), HELD: never withdrawn,
+    /// their records kept and their own segments off the floor, for the second pass after the rejoin (the FINAL's
+    /// `late_published`).
+    pub(crate) held: u64,
+    /// S6.23 (XO design B): release-era answered PUTs a newer version or a later DELETE's order stamp superseded, which
+    /// this reconciling start withdrew (or found withdrawn as superseded): the FINAL's `superseded`.
+    pub(crate) reconciled_superseded: u64,
+    /// S6.23 (XO design B): release-era answered PUTs held because their key's head was emptied by a DELETE with no
+    /// order stamp (never published over it, never dropped): the FINAL's `held_unresolved`.
+    pub(crate) held_unresolved: u64,
+}
+
+/// S6.23 (XO design B, reconcile on return): what this start knows of its node's last release, read once per start
+/// attempt from the infrastructure stream (CP-019 `last_release_of`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reconcile {
+    /// The release transaction's TSO as an order time in ns (`route_put::tso_ns`); 0: never released. A carrier whose
+    /// `committed_at_ns` is below it is release-era (answered before the release): published only under
+    /// `PutCondition::HeadOrderedBefore`, at this start and every later one, so an emptied head with no DELETE stamp
+    /// never lets it publish (M1 of the SEAM-03 owner's yes).
+    pub(crate) release_ns: i64,
+    /// A release-era carrier that is superseded is withdrawn (`ReplayPort::withdraw_superseded`): the fenced first pass
+    /// of a release whose FINAL is not written yet, and the second pass after the rejoin.
+    pub(crate) withdraw: bool,
+    /// The release's FINAL is not written yet: this start's counts go into it, so a withdrawn superseded carrier stays
+    /// off the floor (a crash before the FINAL reads it again and counts it again).
+    pub(crate) pending_final: bool,
+    /// S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): the order time above which an ABSENT head lets a
+    /// release-era carrier publish (`PutCondition::HeadOrderedBefore`'s `absent_after`): `all_capable_since` plus the
+    /// gate's cache bound ([`absent_after_ns`]); `i64::MAX` while the gate is closed or unread (every such carrier on an
+    /// absent head is held, counted `held_unresolved`). S6.23 (b2): over the members that always count (the (a)
+    /// bound); the members added under the S6.23 floor are in `late`.
+    pub(crate) absent_after_ns: i64,
+    /// S6.23 (b2), the SEAM-03 owner's X bound: the members added under the S6.23 floor, each left out of the bound for
+    /// an answer older than its add ([`Self::absent_after_at`]).
+    pub(crate) late: std::sync::Arc<[LateBound]>,
+    /// S6.23 (b2): the UnstampedDeleteMark window in order ns (this node's renewal interval): over a head with no current
+    /// version a release-era carrier is also held while its bucket's mark is within it of the answer.
+    pub(crate) mark_window_ns: i64,
+}
+
+/// S6.23 (b2): one member added under the S6.23 floor, as a release-era carrier's bound counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LateBound {
+    /// Its add's order time (`added_tso`): left out for an answer before it.
+    pub(crate) added_ns: i64,
+    /// Its `capable_since` plus the renewal interval, as an order time; `i64::MAX` when it is not capable.
+    pub(crate) after_ns: i64,
+}
+
+impl Default for Reconcile {
+    /// Never released; the gate unread (closed).
+    fn default() -> Self {
+        Self {
+            release_ns: 0,
+            withdraw: false,
+            pending_final: false,
+            absent_after_ns: i64::MAX,
+            late: std::sync::Arc::from(Vec::new()),
+            // fail safe: every mark holds
+            mark_window_ns: i64::MAX,
+        }
+    }
+}
+
+impl Reconcile {
+    /// Whether a carrier answered at `committed_at_ns` predates the release.
+    pub(crate) fn release_era(&self, committed_at_ns: i64) -> bool {
+        self.release_ns > 0 && committed_at_ns < self.release_ns
+    }
+
+    /// S6.23 (b2): the absent-head bound of a carrier answered at `at`: the (a) bound, raised by every member added under
+    /// the floor at or before `at` (a member added after the answer is left out: it was not a member when the answer
+    /// was given, and every DELETE it made with no order stamp marked its bucket).
+    pub(crate) fn absent_after_at(&self, at: i64) -> i64 {
+        self.late
+            .iter()
+            // SEAM-03 INV-MD-38: members present at `at` stay in the (a) bound
+            .filter(|m| m.added_ns <= at)
+            .fold(self.absent_after_ns, |b, m| b.max(m.after_ns))
+    }
+}
+
+/// S6.23 (b2): the [`Reconcile`] bound fields of a released node's start over the SEAM-03 owner's X bound `bound`
+/// (CP-019 `md_absent_bound`, own node left out) and this node's renewal interval `renew_ms`: the (a) bound
+/// ([`absent_after_ns`] over `bound.base`) and one [`LateBound`] per member added under the floor.
+pub(crate) fn bound_of(
+    bound: &nv_stx_metadata::records::node_md_capabilities::AbsentBound,
+    renew_ms: u32,
+) -> (i64, std::sync::Arc<[LateBound]>) {
+    use nv_stx_object_io::pipeline::publication::tso_order_ns;
+    let renew_ns = i64::from(renew_ms).saturating_mul(1_000_000);
+    let late: Vec<LateBound> = bound
+        .late
+        .iter()
+        .map(|m| LateBound {
+            added_ns: tso_order_ns(m.added_tso),
+            after_ns: m
+                .capable_since
+                .map_or(i64::MAX, |c| tso_order_ns(c).saturating_add(renew_ns)),
+        })
+        .collect();
+    (absent_after_ns(&bound.base, renew_ms), late.into())
+}
+
+/// S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): the order time above which an absent head is trusted
+/// as "no DELETE ran": `all_capable_since` (the gate's latest `written_tso`, as an order time,
+/// `nv_stx_object_io::pipeline::publication::tso_order_ns`) plus `renew_ms` in the same terms (ms × 10⁶: how stale a
+/// member's cached gate may be, so from then on every member stamps an absent-key DELETE). A closed gate is `i64::MAX`
+/// (nothing is trusted). Saturating.
+pub(crate) fn absent_after_ns(
+    gate: &nv_stx_metadata::records::node_md_capabilities::CapabilityGate,
+    renew_ms: u32,
+) -> i64 {
+    if !gate.all_capable {
+        return i64::MAX;
+    }
+    nv_stx_object_io::pipeline::publication::tso_order_ns(gate.since_tso)
+        .saturating_add(i64::from(renew_ms).saturating_mul(1_000_000))
 }
 
 /// S6.27: the segments a start replay holds for carriers it did not publish: each carrier's own segment and the segment
@@ -623,10 +759,25 @@ pub(crate) fn carrier_segments(
 /// reads them again and publishes it once its stand-in or bucket is live: it is never settled behind the client's
 /// back. A meta refused for good (another namespace's bucket) only costs that namespace's scan at each start.
 ///
-/// S6.23 M6b-2: nor after this start withdrew a released node's acks: the next start reads them again as withdrawn
-/// (`Replayed::withdrawn`), so a crash between the withdrawals and the FINAL record still counts them there.
+/// S6.23 (XO design B): a HELD record (`Replayed::held`, `held_unresolved`, a superseded withdrawal awaiting its
+/// FINAL) does not stop the floor: only its own segments stay off it ([`ReplayPort::held`], [`floor_segments`]).
 pub(crate) fn floor_may_advance(n: &Replayed) -> bool {
-    n.refused == 0 && n.quarantined == 0 && n.reconciled_dropped == 0
+    // S6.24 slice 1 (d): a kept versioned carrier is read again by every later start, as a refused one is
+    n.refused == 0 && n.quarantined == 0 && n.kept_versioned == 0
+}
+
+/// S6.23 (XO design B, per-record holds): the segments of `scanned` a start settles onto the replay floor when its
+/// replay held some records: every one but the held carriers' own (`held`), so a held record never pins the
+/// namespace's floor and every later segment still settles and is reclaimed as usual.
+pub(crate) fn floor_segments(
+    scanned: &[[u8; 16]],
+    held: &std::collections::HashSet<[u8; 16]>,
+) -> Vec<[u8; 16]> {
+    scanned
+        .iter()
+        .filter(|s| !held.contains(*s))
+        .copied()
+        .collect()
 }
 
 /// A 16-byte ID in lower-case hex, for the log.
@@ -648,16 +799,19 @@ pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 /// the hold would protect nothing and only undo the release (another node's reads and DELETEs proceed, as the release
 /// allowed); but the process does not rejoin, as a rejoin unfences the lease row and a later start would publish it.
 ///
-/// S6.23 M6b-2: the third field counts what the start withdrew instead (option R-a): the acks the membership fence
-/// refused that its replay withdrew, and the answered PUTs whose marker it found `Abandoned` already (a crash between
-/// a withdrawal and its FINAL record leaves those; an older DELETE's withdrawal still above the floor counts too, each
-/// with its own `io.object.withdrawn` record): the FINAL record's `dropped`.
+/// S6.23 (XO design B, reconcile on return; replaces M6b-2's option R-a): the third field sums the FINAL record's
+/// counts over the start's namespaces ([`Self::note_counts`]): the held acks (`late_published`, published by the second
+/// pass after the rejoin), the superseded ones withdrawn, the answered PUTs whose marker it found `Abandoned` already
+/// (`dropped`, true loss only) and the ones it could not order (`held_unresolved`).
 #[derive(Default)]
 pub(crate) struct LeftUnpublished(
     std::sync::Mutex<std::collections::BTreeSet<BucketId>>,
     std::sync::atomic::AtomicBool,
-    std::sync::atomic::AtomicU64,
+    std::sync::Mutex<FinalCounts>,
 );
+
+/// S6.23 (XO design B): the FINAL record's four counts (CP-019's, whose doc says how each ack is counted once).
+pub(crate) use nv_stx_cp_019_tikv_metadata::membership_audit::FinalCounts;
 
 impl LeftUnpublished {
     fn set(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<BucketId>> {
@@ -681,21 +835,31 @@ impl LeftUnpublished {
         self.1.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// S6.23 M6b-2: counts `n` acks this start dropped (withdrawn by it, or found withdrawn).
-    pub(crate) fn note_dropped(&self, n: u64) {
-        self.2.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+    fn counts_mut(&self) -> std::sync::MutexGuard<'_, FinalCounts> {
+        self.2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// S6.23 M6b-2: the acks this start dropped (its FINAL record's `dropped`).
-    pub(crate) fn dropped(&self) -> u64 {
-        self.2.load(std::sync::atomic::Ordering::Acquire)
+    /// S6.23 (XO design B): adds one namespace's replay counts `n` to the FINAL's.
+    pub(crate) fn note_counts(&self, n: &Replayed) {
+        let mut c = self.counts_mut();
+        c.late_published = c.late_published.saturating_add(n.held);
+        c.superseded = c.superseded.saturating_add(n.reconciled_superseded);
+        c.dropped = c.dropped.saturating_add(n.withdrawn);
+        c.held_unresolved = c.held_unresolved.saturating_add(n.held_unresolved);
     }
 
-    /// Forgets every bucket, the fence mark and the dropped count (a new start attempt).
+    /// S6.23 (XO design B): the FINAL record's counts of this start.
+    pub(crate) fn counts(&self) -> FinalCounts {
+        *self.counts_mut()
+    }
+
+    /// Forgets every bucket, the fence mark and the counts (a new start attempt).
     pub(crate) fn clear(&self) {
         self.set().clear();
         self.1.store(false, std::sync::atomic::Ordering::Release);
-        self.2.store(0, std::sync::atomic::Ordering::Release);
+        *self.counts_mut() = FinalCounts::default();
     }
 
     /// The buckets noted, leaving none.
@@ -1519,27 +1683,58 @@ fn replay_one(
             checksum: (!p.checksum.is_empty()).then(|| p.checksum.clone()),
         }),
     };
+    // S6.23 (XO ruling on Q4): whether the key has no current version (absent, or emptied by a DELETE)
+    let mut no_current = false;
     let decision = if part.is_some() || m.complete.is_some() {
         Decision::Publish
     } else {
-        decide(
-            m.generation,
-            m.committed_at_ns,
-            port.head(&ctx, n.bucket, &n.key)
-                .map_err(|e| step_failed("head", e))?,
-        )
+        let head = port
+            .head(&ctx, n.bucket, &n.key)
+            .map_err(|e| step_failed("head", e))?;
+        no_current = head.is_none();
+        decide(m.generation, m.committed_at_ns, head)
+    };
+    // S6.23 (XO design B, reconcile on return): a release-era carrier (answered before this node's release) of a
+    // version (never a part or a Complete) is published only under the strict guard, at this start and every later one
+    let reconcile = port.reconcile();
+    let release_era =
+        reconcile.release_era(m.committed_at_ns) && part.is_none() && m.complete.is_none();
+    // a release-era carrier the head read calls superseded, in a reconciling pass, takes the publication step: its
+    // marker decides whether it was settled, and G3 in the publication (before CP-019's fence) answers Superseded, so
+    // it is withdrawn there, not left
+    let superseded_by_head = decision == Decision::Superseded;
+    let decision = if superseded_by_head && reconcile.withdraw && release_era {
+        Decision::Publish
+    } else {
+        decision
+    };
+    // SEAM-05 INV-IO-44: S6.24 slice 1 (d), a carrier of a versioned bucket is never called Superseded: under S3
+    // versioning a newer head does not end an acked version. Its marker is read first (the Publish arm): Committed is
+    // settled (never resurrected, a DELETE of that version included), Absent under a newer head is kept with an alarm
+    // (fail closed; slice 2 publishes it noncurrent), Absent under an older or no head is published as before.
+    // Unversioned carriers are unchanged
+    let newer_head = decision == Decision::Superseded
+        && part.is_none()
+        && m.complete.is_none()
+        && live.versioned.contains(&n.bucket);
+    let decision = if newer_head {
+        Decision::Publish
+    } else {
+        decision
     };
     match decision {
         Decision::Current => out.current = out.current.saturating_add(1),
         Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
         Decision::Publish => {
+            // S6.23 (XO design B): what a held record keeps (its own segments, its record ID for the WARN)
+            let kept = (m.clone(), receipt.clone());
             // q79 slice 4: a v5 carrier (the body's last record) is replayed with the earlier records it lists, each
             // read back and checked against its entry before the replay (`ReplayPort::earlier`); a 2-sync meta never
             // q79 C5: a v6 carrier (a chained body's final record; its final chunk may be the carrier alone, with no
             // earlier record) is replayed with its whole chain, walked only once its marker reads Absent
             let v6 = !m.carrier_is_object && m.chain.is_some();
             let v5 = !m.carrier_is_object && !m.earlier.is_empty() && !v6;
-            if !m.carrier_is_object && !v5 && !v6 {
+            if !m.carrier_is_object && !v5 && !v6 && !newer_head {
                 tracing::error!(
                     namespace = %live.scope.namespace,
                     "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
@@ -1617,7 +1812,17 @@ fn replay_one(
                     bucket: n.bucket,
                     key: n.key,
                     len: m.logical_length,
-                    conditional: PutCondition::None,
+                    // S6.23 (XO design B, M1): a release-era carrier asks the strict guard (`settle_with` keeps it)
+                    conditional: if release_era {
+                        PutCondition::HeadOrderedBefore {
+                            at: m.committed_at_ns,
+                            // S6.23 (b2): this carrier's own bound (members added under the floor after it left out)
+                            absent_after: reconcile.absent_after_at(m.committed_at_ns),
+                            mark_window: reconcile.mark_window_ns,
+                        }
+                    } else {
+                        PutCondition::None
+                    },
                     generation: n.generation,
                     metadata: PutMetadata {
                         content_type: m.content_type,
@@ -1648,11 +1853,25 @@ fn replay_one(
                 staged_event_id: None,
                 part,
                 complete,
+                // S6.24 slice 1: a carrier holds no disposition (slice 3); the replay decides by its bucket's state
+                disposition: None,
             };
             // R3: the marker under this CommitId, read only, before any write
             match port.marker(&job).map_err(|e| step_failed("marker", e))? {
                 // published, then removed since (a DELETE waited for it): settled, never published twice
                 MarkerState::Committed => out.settled = out.settled.saturating_add(1),
+                // S6.23 (XO design B): a release-era carrier a newer version supersedes, withdrawn by an earlier pass
+                // of this reconcile (a crash before its FINAL): counted superseded again, never dropped, and kept off
+                // the floor until the FINAL is written. (XO ruling on Q4) Likewise one a later DELETE's order stamp
+                // superseded (its key has no current version: the head read cannot see the stamp, its withdrawal did)
+                MarkerState::Abandoned
+                    if (superseded_by_head || no_current) && reconcile.withdraw && release_era =>
+                {
+                    out.reconciled_superseded = out.reconciled_superseded.saturating_add(1);
+                    if reconcile.pending_final {
+                        port.held(&kept.0, &kept.1);
+                    }
+                }
                 MarkerState::Abandoned => {
                     tracing::error!(
                         namespace = %live.scope.namespace,
@@ -1667,6 +1886,25 @@ fn replay_one(
                          never be published: a named loss unless that DELETE's WARN names its commit"
                     );
                     out.withdrawn = out.withdrawn.saturating_add(1);
+                }
+                // S6.24 slice 1 (d): absent under a newer head in a versioned bucket: kept, never dropped and never
+                // published over the newer version (slice 2's noncurrent publication), its segments off the replay
+                // floor and its bucket held, so every later start reads it again
+                MarkerState::Absent if newer_head => {
+                    tracing::error!(
+                        code = %io::IO_INTEGRITY_FAILURE,
+                        namespace = %live.scope.namespace,
+                        bucket = ?n.bucket,
+                        key = %super::bench_ack::redacted_key(job.put.key.as_bytes()),
+                        generation = ?n.generation,
+                        commit_id = %hex16(n.commit_id.as_bytes()),
+                        committed_at_ns = m.committed_at_ns,
+                        "S6.24 INTEGRITY ALARM: an answered PUT of a versioned bucket is unpublished under a newer \
+                         version (marker absent); kept for a later start, never dropped, its segments off the replay \
+                         floor"
+                    );
+                    out.kept_versioned = out.kept_versioned.saturating_add(1);
+                    port.left_unpublished(n.bucket);
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
@@ -1723,45 +1961,50 @@ fn replay_one(
                         ..job
                     };
                     match port.publish(&job) {
-                        Ok(()) => {}
+                        Ok(super::bench_ack::Published::Committed) => {}
+                        // S6.23 (XO design B): G3 found a newer version, or a later DELETE's order stamp, current: a
+                        // release-era carrier of a reconciling pass is withdrawn (its marker decides it for good and
+                        // an answered chained body's chunks retire), counted superseded in the FINAL; a failed
+                        // withdrawal keeps M6a's stop (record kept, no rejoin: fail closed). Any other start writes
+                        // nothing, as for the head read's Superseded (and never counts it published)
+                        Ok(super::bench_ack::Published::Superseded) => {
+                            if reconcile.withdraw && release_era {
+                                withdraw_superseded(port, live, &job, &kept, &reconcile, out);
+                            } else {
+                                out.superseded = out.superseded.saturating_add(1);
+                            }
+                            return Ok(());
+                        }
+                        // S6.23 (XO design B): an emptied head with no DELETE order stamp (an older binary's DELETE):
+                        // never published over it, never dropped; its record kept, its own segments off the floor
+                        Ok(super::bench_ack::Published::Unordered) => {
+                            tracing::warn!(
+                                namespace = %live.scope.namespace,
+                                record_id = %hex16(kept.1.record_id.as_bytes()),
+                                "BENCH REPLAY: a released node's answered PUT meets its key emptied by a DELETE with \
+                                 no order stamp; held unpublished (record kept, never dropped), counted held_unresolved"
+                            );
+                            out.held_unresolved = out.held_unresolved.saturating_add(1);
+                            port.held(&kept.0, &kept.1);
+                            return Ok(());
+                        }
                         // SEAM-05 INV-IO-21: S6.23, a writer lock refused it over an absent marker: nothing was
                         // written and the marker stays absent, so it is left for a later start (counted refused: its
                         // segments stay off the replay floor and held from the sweep), never counted as published
-                        // S6.23 M6a (review HIGH-2): CP-019's membership fence refused it (this node was released):
-                        // nothing written, its record kept (counted refused: its segments stay off the replay floor),
-                        // its bucket NOT held (the fence keeps it unpublished; the release let the others go on), and
-                        // this start does not rejoin (M6b reconciles it)
-                        // S6.23 M6b-2 (option R-a): withdrawn instead (never published late), counted dropped in the
-                        // node's FINAL record; a failed withdrawal keeps M6a's stop (fail closed, retried next start)
+                        // S6.23 (XO design B, replacing M6b-2's option R-a): CP-019's membership fence refused it (this
+                        // node was released): HELD, never withdrawn. Nothing was written, its record is kept with only
+                        // its own segments off the floor, its bucket NOT listed (the fence keeps it unpublished, and
+                        // the release let the others go on), and the start may rejoin: the second pass after the rejoin
+                        // publishes it (or the next start, after a crash), counted `late_published` in the FINAL
                         Err(e) if super::bench_ack::member_fenced(&e) => {
-                            match port.withdraw_fenced(&job) {
-                                Ok(()) => {
-                                    tracing::warn!(
-                                        namespace = %live.scope.namespace,
-                                        bucket = ?job.put.bucket,
-                                        commit_id = %hex16(job.commit_id.as_bytes()),
-                                        "BENCH REPLAY: this node was released; an answered PUT it still held is \
-                                         withdrawn (Abandoned marker, io.object.withdrawn by membership.reconcile): \
-                                         a named loss, counted dropped in its FINAL record"
-                                    );
-                                    out.reconciled_dropped =
-                                        out.reconciled_dropped.saturating_add(1);
-                                }
-                                Err(w) => {
-                                    tracing::error!(
-                                        namespace = %live.scope.namespace,
-                                        bucket = ?job.put.bucket,
-                                        commit_id = %hex16(job.commit_id.as_bytes()),
-                                        code = %e.code(),
-                                        withdraw_code = %w.code(),
-                                        "BENCH REPLAY: this node was released; an answered PUT's replayed \
-                                         publication is refused and its withdrawal failed (marker absent, record \
-                                         kept off the replay floor, no rejoin; the next start retries)"
-                                    );
-                                    out.refused = out.refused.saturating_add(1);
-                                    port.left_fenced();
-                                }
-                            }
+                            tracing::info!(
+                                namespace = %live.scope.namespace,
+                                record_id = %hex16(kept.1.record_id.as_bytes()),
+                                "BENCH REPLAY: this node was released; an answered PUT it still holds is held for its \
+                                 publication after the rejoin (record kept)"
+                            );
+                            out.held = out.held.saturating_add(1);
+                            port.held(&kept.0, &kept.1);
                             return Ok(());
                         }
                         Err(e) if super::bench_ack::writer_lock_refusal(&e) => {
@@ -1805,6 +2048,56 @@ fn replay_one(
     Ok(())
 }
 
+/// S6.23 (XO design B, reconcile on return): `job`, a release-era answered PUT a newer version or a later DELETE's order
+/// stamp superseded in a reconciling pass, is withdrawn ([`ReplayPort::withdraw_superseded`]) and counted
+/// `reconciled_superseded`. In the fenced first pass (its FINAL not written yet) its own segments stay off the floor
+/// ([`ReplayPort::held`]), so a crash before the FINAL reads it again and counts it again as superseded, never as
+/// dropped. In the second pass, after the rejoin, it is the in-window race: the FINAL already counted it
+/// `late_published` (an OVER-count by this race, never an under-count), and a WARN names its record. A failed
+/// withdrawal keeps M6a's stop: the record kept, counted refused, and the start does not rejoin (fail closed).
+fn withdraw_superseded(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    job: &Job,
+    kept: &(ObjectMetaV1, DurabilityReceipt),
+    reconcile: &Reconcile,
+    out: &mut Replayed,
+) {
+    let record_id = hex16(kept.1.record_id.as_bytes());
+    match port.withdraw_superseded(job) {
+        Ok(()) => {
+            out.reconciled_superseded = out.reconciled_superseded.saturating_add(1);
+            if reconcile.pending_final {
+                tracing::info!(
+                    namespace = %live.scope.namespace,
+                    record_id = %record_id,
+                    "BENCH REPLAY: this node was released; an answered PUT it held was superseded (a newer version or a \
+                     later DELETE) and is withdrawn (io.object.withdrawn by membership.reconcile), counted superseded"
+                );
+                port.held(&kept.0, &kept.1);
+            } else {
+                tracing::warn!(
+                    namespace = %live.scope.namespace,
+                    record_id = %record_id,
+                    "BENCH REPLAY: a held answered PUT was superseded between the rejoin and its second-pass \
+                     publication; withdrawn (its FINAL counted it late_published: an over-count by this race)"
+                );
+            }
+        }
+        Err(w) => {
+            tracing::error!(
+                namespace = %live.scope.namespace,
+                record_id = %record_id,
+                withdraw_code = %w.code(),
+                "BENCH REPLAY: a released node's superseded answered PUT could not be withdrawn (marker absent, record \
+                 kept off the replay floor, no rejoin; the next start retries)"
+            );
+            out.refused = out.refused.saturating_add(1);
+            port.left_fenced();
+        }
+    }
+}
+
 /// The conflict classes a replay step waits out: the metadata store's (`MD_CONFLICT`) and the publication's own after
 /// its bounded retries (`IO_PUBLISH_CONFLICT`).
 pub(crate) fn is_conflict(e: &NvStxError) -> bool {
@@ -1843,7 +2136,8 @@ pub(crate) fn deadline() -> Deadline {
     )
 }
 
-/// S6.23 M6b-2 (option R-a): the withdrawal of `job` ([`ReplayPort::withdraw_fenced`]) over `meta`: object-io's
+/// S6.23 (XO design B; M6b-2's withdrawal, now of superseded writes only): the withdrawal of `job`
+/// ([`ReplayPort::withdraw_superseded`]) over `meta`: object-io's
 /// `withdraw_reconciled` (no head, version or versioning read) with the node's own system actor and action 112
 /// `membership.reconcile` (never a DELETE's), its IDs kernel-minted here, an answered chained body's chunks handed to
 /// CP-017 in the same transaction (a chained part's as its one manifest), a given-up Complete's upload woken; then the
@@ -1930,6 +2224,57 @@ pub(crate) struct MdReplay<'a> {
     pub(crate) given_up: std::sync::Arc<GivenUp>,
     /// S6.23 restart replay: where an answered PUT left unpublished notes its bucket for the window rows.
     pub(crate) left: std::sync::Arc<LeftUnpublished>,
+    /// S6.23 (XO design B): this start's reconcile ([`ReplayPort::reconcile`]).
+    pub(crate) reconcile: Reconcile,
+    /// S6.23 (XO design B): the records this namespace's replay held ([`ReplayPort::held`]).
+    pub(crate) held: HeldRecords,
+}
+
+/// S6.23 (XO design B, per-record holds): the records one namespace's replay held ([`ReplayPort::held`]): their
+/// carriers' own segments (kept off the replay floor, [`floor_segments`]) and every segment their records name (kept
+/// from the sweep), and whether one is chained (its namespace's row-less records are then held, as C0b holds them).
+#[derive(Debug, Default)]
+pub(crate) struct HeldRecords(std::sync::Mutex<HeldInner>);
+
+#[derive(Debug, Default)]
+struct HeldInner {
+    carriers: std::collections::HashSet<[u8; 16]>,
+    segments: std::collections::HashSet<[u8; 16]>,
+    chained: bool,
+}
+
+impl HeldRecords {
+    fn inner(&self) -> std::sync::MutexGuard<'_, HeldInner> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Notes `m`, carried by `receipt`.
+    pub(crate) fn note(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
+        let mut h = self.inner();
+        h.carriers.insert(receipt.locator.segment_id);
+        h.segments
+            .extend(carrier_segments(&[(m.clone(), receipt.clone())]));
+        h.chained |= m.chain.is_some();
+    }
+
+    /// Whether nothing was held.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner().carriers.is_empty()
+    }
+
+    /// The held carriers' own segments, every segment their records name, and whether one is chained.
+    pub(crate) fn take(
+        &self,
+    ) -> (
+        std::collections::HashSet<[u8; 16]>,
+        std::collections::HashSet<[u8; 16]>,
+        bool,
+    ) {
+        let h = std::mem::take(&mut *self.inner());
+        (h.carriers, h.segments, h.chained)
+    }
 }
 
 /// [`MdReplay::link`]: one link record (its entry, and the carrier's receipt for its namespace) to its receipt, payload
@@ -1961,8 +2306,14 @@ impl ReplayPort for MdReplay<'_> {
     fn left_fenced(&self) {
         self.left.note_fenced();
     }
-    fn withdraw_fenced(&self, job: &Job) -> Result<(), NvStxError> {
+    fn withdraw_superseded(&self, job: &Job) -> Result<(), NvStxError> {
         withdraw_reconciling(self.meta.authority(), &self.rt, &self.publisher.sealer, job)
+    }
+    fn reconcile(&self) -> Reconcile {
+        self.reconcile.clone()
+    }
+    fn held(&self, m: &ObjectMetaV1, receipt: &DurabilityReceipt) {
+        self.held.note(m, receipt);
     }
     fn kept(&self, job: &Job) {
         self.given_up.note_kept(job);
@@ -2009,7 +2360,7 @@ impl ReplayPort for MdReplay<'_> {
         }
     }
 
-    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+    fn publish(&self, job: &Job) -> Result<super::bench_ack::Published, NvStxError> {
         // S6.23: a writer lock's refusal answers its code, so the replay never counts it as published
         super::bench_ack::publish_replayed(&self.publisher, &self.rt, job)
     }

@@ -1595,7 +1595,8 @@ impl XfsStore {
     ///
     /// # Errors
     /// `PF_OWNERSHIP_MISMATCH` for a scope without READ, an allocation that does not match its `ALLOC.desc`, or a
-    /// segment of another owner; the header codec's errors; `PF_IO`.
+    /// missing segment or one of another owner; `PF_IO` for a failed open. A media or format finding inside the
+    /// segment is a `corrupt` entry, never an error.
     #[cfg(feature = "object-meta")]
     pub fn verify_segment_blocking(
         &self,

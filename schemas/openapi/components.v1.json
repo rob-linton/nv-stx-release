@@ -314,6 +314,29 @@
           "session": { "$ref": "#/components/schemas/SessionView" }
         }
       },
+      "UnsealProgressView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The KMS's unseal progress after one submitted officer share (SEAM-22 §3.14 UnsealProgress; nv_stx_mgmt_api::kms::UnsealProgressView). Never carries a share byte.",
+        "required": ["state", "held", "threshold", "refusal"],
+        "properties": {
+          "state": { "type": "string", "enum": ["sealed", "unsealed"] },
+          "held": { "type": "integer", "minimum": 0, "maximum": 16, "description": "distinct valid shares the KMS holds now (0 once unsealed, after an abort, an expiry or a refused set)" },
+          "threshold": { "type": "integer", "minimum": 1, "maximum": 16, "description": "the manifest's threshold k" },
+          "refusal": { "type": "string", "enum": ["none", "malformed_share", "not_an_officer", "already_submitted", "commitment_mismatch", "already_unsealed", "unseal_failed"], "description": "why this share was refused; none when it was held" }
+        }
+      },
+      "KmsStatusView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "This card's nv-stx-kms unseal progress (SEAM-22 §3.14 UnsealProgress of GetMemberStatus, the progress subset; nv_stx_mgmt_api::kms::KmsStatusView): counts and the seal state only, never a share byte, a holder or officer identity, or which shares arrived.",
+        "required": ["state", "held", "threshold"],
+        "properties": {
+          "state": { "type": "string", "enum": ["sealed", "unsealed"] },
+          "held": { "type": "integer", "minimum": 0, "maximum": 16, "description": "distinct valid shares the KMS holds now (0 when unsealed or when no ceremony is under way)" },
+          "threshold": { "type": "integer", "minimum": 1, "maximum": 16, "description": "the manifest's threshold k" }
+        }
+      },
       "HealthView": {
         "type": "object",
         "additionalProperties": false,
