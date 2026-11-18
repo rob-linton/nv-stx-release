@@ -21,10 +21,12 @@
 //!    0700);
 //! 7. the runtime drop-in naming the account (`User=`, `Group=`), `daemon-reload`, `systemctl start
 //!    nvstx-dev-dump@<capture>.service`, bounded; the request file and the drop-in are removed whatever it did;
-//! 8. sealed: the capture directory becomes root `nvstx-agent` 0750 before anything in it is touched, the core root
-//!    0400 (never the agent's) and the label root `nvstx-agent` 0440 (so `dev.dumps.list` can read it), each first
-//!    checked to be a regular file of the account's with one link; then the label read back and the core hashed by
-//!    the helper itself, as `DumpReport`'s detail.
+//! 8. sealed: the capture directory becomes root `nvstx-agent` 0750 before anything in it is touched, the core and
+//!    the label root `nvstx-agent` 0440 (so `dev.dumps.list` and `dev.dumps.fetch` can read them; XO, 18 November
+//!    2026: the agent is the channel's endpoint for the dump either way), each first checked to be a regular file of
+//!    the account's with one link; then the label read back and checked against the request (capture, instance,
+//!    installation, session, epoch, release), and the core hashed by the helper itself, at most
+//!    [`MAX_CORE_FILE`] bytes, as `DumpReport`'s detail.
 //!
 //! **The writer** (`nvstx-dev-dump@<capture>.service`: the target's account, `nvstx-dev.slice`, the only holder of
 //! `CAP_SYS_PTRACE`, ambient; it refuses to run as root) reads only its request file, checks its unit name again, then opens the target's `/proc/<pid>/cgroup` (the first
@@ -277,7 +279,7 @@ pub(crate) fn serve_target(
     started?;
     // 8. sealed: the account loses the directory and the files (root's, read-only), then read back by the helper
     let dir = seal(h, &dumps, t.capture_id, &account, agent_gid)?;
-    report(h, &dir, t.capture_id)
+    report(h, &dir, &file)
 }
 
 /// The runtime drop-in naming the writer's account (`/run/systemd/system/nvstx-dev-dump@<cp>.service.d/`).
@@ -344,8 +346,7 @@ fn capture_dir(dumps: &OwnedFd, capture: CaptureId, a: &Account) -> Result<(), R
 }
 
 /// After the writer: `dumps/<capture>` must still be the account's directory; it becomes root `nvstx-agent` 0750 first
-/// (the account can add, swap or link nothing more), then the core becomes root 0400 and the label root
-/// `nvstx-agent` 0440, each a regular file of the account's with one link (a planted hard link is refused, never
+/// (the account can add, swap or link nothing more), then the core and the label become root `nvstx-agent` 0440, each a regular file of the account's with one link (a planted hard link is refused, never
 /// re-owned). Returns the sealed directory.
 fn seal(
     h: &Host,
@@ -366,7 +367,7 @@ fn seal(
     rustix::fs::fchown(&dir, root, Some(Gid::from_raw(agent_gid))).map_err(|e| errno(&name, e))?;
     rustix::fs::fchmod(&dir, Mode::from_raw_mode(0o750)).map_err(|e| errno(&name, e))?;
     for (file, gid, perm) in [
-        (dd::core_name(capture), h.root_gid, 0o400),
+        (dd::core_name(capture), agent_gid, 0o440),
         (dd::label_name(capture), agent_gid, 0o440),
     ] {
         let fd = fsview::open_file(&dir, &file).map_err(|e| errno(&file, e))?;
@@ -465,8 +466,15 @@ fn root_file(h: &Host, dir: &OwnedFd, name: &str, perm: u32) -> Result<OwnedFd, 
     Ok(fd)
 }
 
-/// Step 8, after [`seal`]: the label (root 0440, checked) and the core's (root 0400) size and SHA-256.
-fn report(h: &Host, dir: &OwnedFd, capture: CaptureId) -> Result<String, Refusal> {
+/// The largest core the writer can write: its headers for [`MAX_SEGMENTS`] mappings and the note, page-aligned, then
+/// [`MAX_CORE_BYTES`] of memory. A longer file grew after the writer (a handle the account still held): refused.
+pub(crate) const MAX_CORE_FILE: u64 =
+    (EHDR + PHDR * (MAX_SEGMENTS as u64 + 1) + NOTE).div_ceil(PAGE) * PAGE + MAX_CORE_BYTES;
+
+/// Step 8, after [`seal`]: the label (root 0440, checked, naming exactly the request's capture, instance,
+/// installation, session, epoch and release) and the core's (root 0440) size and SHA-256, at most [`MAX_CORE_FILE`].
+fn report(h: &Host, dir: &OwnedFd, want: &DevDumpRequest) -> Result<String, Refusal> {
+    let capture = want.capture_id;
     let label_name = dd::label_name(capture);
     let fd = root_file(h, dir, &label_name, 0o440)?;
     let bytes = fsview::read_bounded(
@@ -477,13 +485,19 @@ fn report(h: &Host, dir: &OwnedFd, capture: CaptureId) -> Result<String, Refusal
     .map_err(|e| errno(&label_name, e))?;
     let label = CaptureLabel::parse(&bytes)
         .map_err(|e| Refusal::refused(format!("dev_dump: {label_name}: {e}")))?;
-    if label.capture_id != capture {
+    if label.capture_id != capture
+        || label.instance != want.instance
+        || label.installation_id != want.installation_id
+        || label.session != want.session
+        || label.development_epoch != want.development_epoch
+        || label.release != want.release
+    {
         return Err(Refusal::refused(format!(
-            "dev_dump: {label_name} names another capture"
+            "dev_dump: {label_name} does not name the requested capture, instance, installation, session, epoch and release"
         )));
     }
     let core_name = dd::core_name(capture);
-    let mut core = File::from(root_file(h, dir, &core_name, 0o400)?);
+    let mut core = File::from(root_file(h, dir, &core_name, 0o440)?);
     let mut hasher = Hasher::new();
     let mut size: u64 = 0;
     let mut buf = vec![0u8; 1 << 20];
@@ -496,6 +510,11 @@ fn report(h: &Host, dir: &OwnedFd, capture: CaptureId) -> Result<String, Refusal
         }
         hasher.update(buf.get(..n).unwrap_or_default());
         size = size.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if size > MAX_CORE_FILE {
+            return Err(Refusal::refused(format!(
+                "dev_dump: {core_name} is longer than the writer can write ({MAX_CORE_FILE} bytes)"
+            )));
+        }
     }
     let r = DumpReport {
         capture_id: capture,

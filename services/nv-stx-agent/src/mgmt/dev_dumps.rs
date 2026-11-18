@@ -238,6 +238,17 @@ pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<De
     let owned: Vec<InstallationId> =
         p.install_txn(|t| Ok(installations::created_ids(t.journal.frames(), owner).collect()))?;
     let mut found: Vec<DevDump> = Vec::new();
+    let owner_uid = match std::fs::metadata(dir) {
+        Ok(m) => std::os::unix::fs::MetadataExt::uid(&m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DevDumps {
+                dumps: Vec::new(),
+                omitted: 0,
+                critical_keys: Vec::new(),
+            });
+        }
+        Err(_) => return Err(err::ERR_DEPENDENCY_UNAVAILABLE),
+    };
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -257,7 +268,7 @@ pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<De
         else {
             continue;
         };
-        let Some(label) = read_label(&e.path().join(dd::label_name(capture))) else {
+        let Some(label) = read_label(&e.path().join(dd::label_name(capture)), owner_uid) else {
             continue;
         };
         if label.capture_id != capture || !owned.contains(&label.installation_id) {
@@ -267,7 +278,7 @@ pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<De
             capture_id: capture,
             installation_id: label.installation_id,
             instance: label.instance.as_str().to_owned(),
-            // the core is root 0400; its size is in the sealed directory's listing (root `nvstx-agent` 0750)
+            // the core's size from the sealed directory's listing (root `nvstx-agent` 0750)
             size: std::fs::symlink_metadata(e.path().join(dd::core_name(capture)))
                 .map_or(0, |m| m.len()),
             truncated_bytes: label.truncated_bytes,
@@ -286,10 +297,28 @@ pub(crate) fn list(p: &PackageHost, owner: PrincipalId, dir: &Path) -> Result<De
     })
 }
 
-/// One label, bounded and parsed; `None` when it does not read.
-fn read_label(path: &Path) -> Option<CaptureLabel> {
+/// A sealed file of the capture (its label or core) opened for reading, `None` unless it is a regular file of the
+/// dumps directory's owner (`owner_uid`; root on a card) with one link. Opened `O_NOFOLLOW | O_NONBLOCK`, so a link
+/// or a FIFO the provider planted before the seal is never followed nor waited on (review M3).
+pub(crate) fn open_sealed(path: &Path, owner_uid: u32) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)
+        .ok()?;
+    let m = f.metadata().ok()?;
+    (m.file_type().is_file() && m.uid() == owner_uid && m.nlink() == 1).then_some(f)
+}
+
+/// One label, bounded and parsed; `None` when it does not read or is not sealed ([`open_sealed`]).
+fn read_label(path: &Path, owner_uid: u32) -> Option<CaptureLabel> {
     use std::io::Read;
-    let f = std::fs::File::open(path).ok()?;
+    let f = open_sealed(path, owner_uid)?;
     let mut b = Vec::new();
     f.take(MAX_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut b)

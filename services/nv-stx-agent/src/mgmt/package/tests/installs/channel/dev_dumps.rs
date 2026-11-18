@@ -138,7 +138,7 @@ fn label(capture: CaptureId, installation_id: InstallationId) -> CaptureLabel {
 }
 
 /// ALLOW and DENY of the list: the owner's capture is listed with its core's size; another installation's, a label
-/// naming another capture and an unreadable one are left out; another binding lists none.
+/// naming another capture, an unreadable one and a FIFO are left out; another binding lists none.
 #[test]
 fn s211_the_dump_list_shows_only_the_owners_captures() {
     let d = tmp("dd-list");
@@ -161,6 +161,17 @@ fn s211_the_dump_list_shows_only_the_owners_captures() {
     put(cp(0x22), Some(label(cp(0x22), other)), 10);
     put(cp(0x23), Some(label(cp(0x21), id)), 10);
     put(cp(0x24), None, 10);
+    // review M3: a FIFO planted as a label is never opened for a blocking read: the list answers, without it
+    let fifo = dumps.join(cp(0x25).to_string());
+    fs::create_dir_all(&fifo).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        fifo.join(dd::label_name(cp(0x25))),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
     let l = dev_dumps::list(&p, principal(BINDING), &dumps).unwrap();
     assert_eq!(l.omitted, 0);
     assert_eq!(l.dumps.len(), 1, "{:?}", l.dumps);

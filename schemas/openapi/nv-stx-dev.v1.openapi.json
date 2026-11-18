@@ -1017,7 +1017,7 @@
       },
       "post": {
         "operationId": "dev.sessions.cards.dumps.create",
-        "summary": "Capture a controlled core dump of one hosted provider process of an installation the card's binding created (S2.11 slice 2): relayed under the same checks as /capabilities to the card's dev.dumps.capture (a mutation with a fresh operation key, TTL 300 s), and the card decides and writes the core file while the process keeps running. Each request is a new capture; the console stores no record of it. A malformed body is 400 ERR_MALFORMED_MESSAGE with nothing sent; a card refusal is answered with the card's code unchanged; no answer within the TTL is CON_REQUEST_EXPIRED",
+        "summary": "Capture a controlled core dump of one hosted provider process of an installation the card's binding created (S2.11 slice 2): relayed under the same checks as /capabilities to the card's dev.dumps.capture (a mutation with a fresh operation key, TTL 8.5 s), and the card decides and writes the core file while the process keeps running. Each request is a new capture; the console stores no record of it. A malformed body is 400 ERR_MALFORMED_MESSAGE with nothing sent; a card refusal is answered with the card's code unchanged; no answer within the TTL is CON_REQUEST_EXPIRED",
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpCaptureRequest"}}}},
         "responses": {
           "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpCapturedView"}}}, "description": "The capture the card wrote"},

@@ -94,9 +94,9 @@
 //!   their capture labels).
 //! - `POST /dev/v1/sessions/{ds}/cards/{node_id}/dumps` ([`capture_dump`], S2.11 slice 2, WP-D1-11):
 //!   `{"installation_id": "in_…"}`, relayed under the same checks as the card reads to the card's `dev.dumps.capture`
-//!   (a mutation, with a fresh operation key and a 300 s TTL); the card writes the core file and decides, and its
-//!   refusal passes through with its code. The console stores no record of a capture; its console audit record is
-//!   owed until an audit code is assigned.
+//!   (a mutation, with a fresh operation key and an 8.5 s TTL); the card writes the core file and decides, and its
+//!   refusal passes through with its code. The console stores no record of a capture; the card records it
+//!   (`tel.capture.created`, J1) before it answers.
 //! - Epoch fencing ([`fence`], SEAM-23 §3.20.1): on every accepted HELLO, every `active` session pinning that card at
 //!   another epoch, or whose card's HELLO is out of `Development`, becomes `invalidated`, with one
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
