@@ -3484,77 +3484,6 @@ impl Record for crate::records::tenant_installation::TenantInstallation {
     }
 }
 
-/// (S2.7 task 3 slice 1) The administrative AdminIdempotency family tag (§3.4.6 row `0x0B`, tuple
-/// `actor_id ‖ idem_key`, tenant scope).
-pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
-
-/// (S2.7 task 3 slice 1; nv-stx5's SEAM-03 ruling of 14 November 2026) AdminIdempotency `0x0B` key:
-/// `01 20 01 ‖ tenant ‖ 0B ‖ actor_id ‖ idem_key`. The tenant is the verified `InstallationAdmin` scope's own; every
-/// other purpose is refused. `idem_key` is the lowercase hex of the SEAM-20 key fingerprint, as in the namespace
-/// domain's [`IdempotencyRecordKey`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdminIdempotencyKey {
-    pub actor_id: [u8; 16],
-    pub idem_key: String,
-}
-
-impl RecordKey for AdminIdempotencyKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: the tenant comes from the verified scope only, and only the installation create builds it
-        let Some(tenant) = scope
-            .tenant
-            .filter(|_| scope.purpose == ScopePurpose::InstallationAdmin)
-        else {
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        };
-        if !(16..=128).contains(&self.idem_key.len())
-            || !self
-                .idem_key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
-        {
-            return Err(
-                MdCodecError::KeyMalformed("admin idempotency idem_key is malformed").into(),
-            );
-        }
-        let mut k = KeyBuf::administrative(
-            crate::key::AdminScope::Tenant(*tenant.as_bytes()),
-            FAMILY_ADMIN_IDEMPOTENCY,
-        )?;
-        k.id(&self.actor_id)?.esc(self.idem_key.as_bytes());
-        Ok(k.finish()?)
-    }
-}
-
-/// (S2.7 task 3 slice 1) An administrative idempotency record: the namespace domain's
-/// [`crate::records::idempotency::IdempotencyRecord`] body, stored under an [`AdminIdempotencyKey`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdminIdempotencyRecord(pub crate::records::idempotency::IdempotencyRecord);
-
-impl Record for AdminIdempotencyRecord {
-    const DOMAIN: DomainClass = DomainClass::Administrative;
-    const FAMILY: u8 = FAMILY_ADMIN_IDEMPOTENCY;
-    const SCHEMA_ID: u16 = <crate::records::idempotency::IdempotencyRecord as Body>::SCHEMA_ID;
-    const SCHEMA_VERSION: u16 = crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION;
-    type Key = AdminIdempotencyKey;
-    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
-        out.extend_from_slice(&bodies::encode_body(&self.0)?);
-        Ok(())
-    }
-    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
-        check_schema_version(
-            schema_version,
-            crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION,
-        )?;
-        Ok(Self(bodies::decode_body(body)?))
-    }
-    fn self_key(&self) -> Result<Option<AdminIdempotencyKey>, MdError> {
-        // SEAM-03 INV-MD-38: the body's actor and fingerprint are its key's
-        let (actor_id, idem_key) = self.0.key_fields()?;
-        Ok(Some(AdminIdempotencyKey { actor_id, idem_key }))
-    }
-}
-
 impl Record for crate::records::tenant_name_index::TenantNameIndex {
     const DOMAIN: DomainClass = DomainClass::Administrative;
     const FAMILY: u8 = FAMILY_TENANT_NAME_INDEX;
@@ -4370,7 +4299,8 @@ pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
 /// (S4.2-B, WP-D3-02 task 5) AdminIdempotency `0x0B` key (§3.4.6): `(actor_id:id128, idem_key:esc)` under a tenant's
 /// administrative header `01 20 01 ‖ tenant`, the same tuple and `idem_key` text as the namespace family's
 /// [`IdempotencyRecordKey`]. Only a tenant target's `LimitsAdmin` scope builds it, for its own actor only, under its own
-/// tenant: any other scope, actor or header answers `MD_SCOPE_VIOLATION`.
+/// tenant; (S2.7 task 3 slice 1, nv-stx5's SEAM-03 ruling of 14 November 2026) and the verified `InstallationAdmin`
+/// scope under its own tenant. Any other scope, actor or header answers `MD_SCOPE_VIOLATION`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminIdempotencyKey {
     pub actor_id: [u8; 16],
@@ -4379,14 +4309,18 @@ pub struct AdminIdempotencyKey {
 
 impl RecordKey for AdminIdempotencyKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (S4.2-B) the tenant target's own actor under its own tenant, one exact key
+        // SEAM-03 INV-MD-02: the tenant comes from the verified scope only: the installation create's own tenant, or
+        // (S4.2-B) the tenant target's own actor under its own tenant, one exact key
         let tenant = match scope.tenant {
-            Some(t) if crate::admin_audit::is_tenant_limits_admin(scope) => t,
+            Some(t) if scope.purpose == ScopePurpose::InstallationAdmin => t,
+            Some(t) if crate::admin_audit::is_tenant_limits_admin(scope) => {
+                if scope.profile_actor.map(|a| *a.as_bytes()) != Some(self.actor_id) {
+                    return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+                }
+                t
+            }
             _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
         };
-        if scope.profile_actor.map(|a| *a.as_bytes()) != Some(self.actor_id) {
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        }
         let mut k = KeyBuf::administrative(
             crate::key::AdminScope::Tenant(*tenant.as_bytes()),
             FAMILY_ADMIN_IDEMPOTENCY,
