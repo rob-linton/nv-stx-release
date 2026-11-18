@@ -229,7 +229,10 @@ fn grounds(
     not_after: Option<u64>,
     now: Option<ServedTime>,
 ) -> Result<SystemGrantGrounds, ErrorCode> {
-    let rq = SystemEvaluateRequest {
+    grounds_for(ROLE_SYSTEM_SUPER_ADMIN, f, root, subject, not_after, now)
+}
+fn create_rq() -> SystemEvaluateRequest {
+    SystemEvaluateRequest {
         request_id: RID,
         principal: PrincipalId::from_bytes(ME).unwrap(),
         principal_state_generation: nv_stx_types::generation::PrincipalStateGeneration::new(3)
@@ -238,7 +241,18 @@ fn grounds(
             .parse()
             .unwrap(),
         cluster: cluster(),
-    };
+    }
+}
+/// [`grounds`] for a grant of `role`.
+fn grounds_for(
+    role: [u8; 16],
+    f: &SystemAuthzFacts,
+    root: bool,
+    subject: [u8; 16],
+    not_after: Option<u64>,
+    now: Option<ServedTime>,
+) -> Result<SystemGrantGrounds, ErrorCode> {
+    let rq = create_rq();
     let root = root.then(|| PrincipalId::from_bytes(ME).unwrap());
     grant_grounds(
         &rq,
@@ -246,6 +260,7 @@ fn grounds(
         now.as_ref(),
         root,
         PrincipalId::from_bytes(subject).unwrap(),
+        RoleId::from_bytes(role).unwrap(),
         not_after,
     )
 }
@@ -462,48 +477,68 @@ fn s42c_operation_and_action_are_the_registrys() {
     assert_eq!(row.audit_code.map(u32::from), Some(ACTION));
 }
 
-/// S5.8 slice 3. ALLOW: a request naming `system.infrastructure-admin` passes `grant_input`; a super administrator's
-/// delegable binding is the ground for it (`SuperAdmin`); the T2 event records the role granted; and the binding as
-/// CP-019 writes it (the request's role, System scope) is USED: its holder's System evaluate allows the role's action
-/// (`mgmt:system.ingress_groups.read`) and still not the create action nor the limits change. DENY: a holder of only
-/// infrastructure-admin has no ground to grant, and the root's first-grant ground is not extended to it.
+/// S5.8 slice 3, through the real decision (`decide_timed` then `may_grant` rule 6 over the granter's bindings). DENY: a
+/// delegable super-admin alone, which holds none of the infrastructure-admin actions, is `AUZ_ESCALATION_REJECTED`
+/// (`ActionsNotCovered`); so is a super-admin whose infrastructure-admin binding is NOT delegable (`NonDelegableSource`);
+/// a holder of only infrastructure-admin has no create action (`AUZ_DENIED`). ALLOW: a super-admin that also holds a
+/// delegable infrastructure-admin binding grants it to another principal, a super-admin grant is as before, the T2
+/// event names the role, and the bound principal's ingress_groups.read evaluate allows (and nothing else of the
+/// super-admin set). Nothing is written on a refusal: the decision closure's `Err` rolls CP-019's transaction back
+/// (CP-019's own s58 tests).
 #[test]
-fn s58_a_super_admin_binds_infrastructure_admin_and_the_binding_is_used() {
+fn s58_a_grant_of_infrastructure_admin_needs_a_delegable_infrastructure_admin_source() {
     use nv_stx_auth::authz_evaluate::SystemAnswer;
     use nv_stx_errors::auz;
     use nv_stx_telemetry::audit::proto::audit_details::Details;
+    const INFRA: [u8; 16] = ROLE_SYSTEM_INFRASTRUCTURE_ADMIN;
+    const SA: [u8; 16] = ROLE_SYSTEM_SUPER_ADMIN;
     let mut r = request();
-    r.body = body(|b| b.role_id = ROLE_SYSTEM_INFRASTRUCTURE_ADMIN.to_vec());
+    r.body = body(|b| b.role_id = INFRA.to_vec());
     let input = grant_input(&r, Some(cluster())).unwrap();
+    assert_eq!(input.spec.role.as_bytes(), &INFRA);
+    let g = |rows: &[Row]| grounds_for(INFRA, &facts(true, 3, rows), false, SUBJECT, None, None);
+    // DENY: the super-admin alone
+    let sa = ([0xb1; 16], ME, SA, true, None);
+    assert_eq!(g(&[sa]), Err(auz::AUZ_ESCALATION_REJECTED));
+    // DENY: a non-delegable infrastructure-admin source, named by the rule
+    let infra_nd = ([0xb2; 16], ME, INFRA, false, None);
+    assert_eq!(g(&[sa, infra_nd]), Err(auz::AUZ_ESCALATION_REJECTED));
+    let snap_rows = [sa, infra_nd];
+    let f = facts(true, 3, &snap_rows);
     assert_eq!(
-        input.spec.role.as_bytes(),
-        &ROLE_SYSTEM_INFRASTRUCTURE_ADMIN
-    );
-    // the ground: ME holds a delegable super-admin binding and grants SUBJECT, with or without an expiry
-    let sa = [([0xb1; 16], ME, ROLE_SYSTEM_SUPER_ADMIN, true, None)];
-    assert_eq!(
-        grounds(&facts(true, 3, &sa), false, SUBJECT, None, None),
-        Ok(SystemGrantGrounds::SuperAdmin)
-    );
-    // DENY: only infrastructure-admin held, or a non-delegable super-admin source
-    let infra = [([0xb1; 16], ME, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, true, None)];
-    assert_eq!(
-        grounds(&facts(true, 3, &infra), false, SUBJECT, None, None),
-        Err(auz::AUZ_DENIED)
-    );
-    assert_eq!(
-        grounds(
-            &facts(
-                true,
-                3,
-                &[([0xb1; 16], ME, ROLE_SYSTEM_SUPER_ADMIN, false, None)]
-            ),
-            false,
-            SUBJECT,
+        may_grant(
+            &create_rq(),
+            &f,
             None,
+            PrincipalId::from_bytes(SUBJECT).unwrap(),
+            input.spec.role,
             None
         ),
-        Err(auz::AUZ_ESCALATION_REJECTED)
+        Err(rbac::Escalation::NonDelegableSource)
+    );
+    assert_eq!(
+        may_grant(
+            &create_rq(),
+            &facts(true, 3, &[sa]),
+            None,
+            PrincipalId::from_bytes(SUBJECT).unwrap(),
+            input.spec.role,
+            None
+        ),
+        Err(rbac::Escalation::ActionsNotCovered)
+    );
+    // DENY: infrastructure-admin alone holds no create action
+    assert_eq!(
+        g(&[([0xb2; 16], ME, INFRA, true, None)]),
+        Err(auz::AUZ_DENIED)
+    );
+    // ALLOW: super-admin plus a delegable infrastructure-admin source
+    let infra = ([0xb2; 16], ME, INFRA, true, None);
+    assert_eq!(g(&[sa, infra]), Ok(SystemGrantGrounds::SuperAdmin));
+    // PRESERVE: a super-admin grant of super-admin is as #2942 had it, whatever else is held
+    assert_eq!(
+        grounds(&facts(true, 3, &[sa]), false, SUBJECT, None, None),
+        Ok(SystemGrantGrounds::SuperAdmin)
     );
     // the audit event names the role granted
     let mut a = audit_of(false, None);
@@ -514,7 +549,7 @@ fn s58_a_super_admin_binds_infrastructure_admin_and_the_binding_is_used() {
     else {
         panic!("details");
     };
-    assert_eq!(d.role_id, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN.to_vec());
+    assert_eq!(d.role_id, INFRA.to_vec());
     // the binding is used: the bound principal (ME here) evaluates against the row CP-019 writes for this request
     let bound = [(
         [0xb9; 16],
@@ -525,12 +560,8 @@ fn s58_a_super_admin_binds_infrastructure_admin_and_the_binding_is_used() {
     )];
     let evaluate = |action: &str| {
         let rq = SystemEvaluateRequest {
-            request_id: RID,
-            principal: PrincipalId::from_bytes(ME).unwrap(),
-            principal_state_generation: nv_stx_types::generation::PrincipalStateGeneration::new(3)
-                .unwrap(),
             action: action.parse().unwrap(),
-            cluster: cluster(),
+            ..create_rq()
         };
         crate::scc_session::evaluate_system::decide_timed(&rq, &facts(true, 3, &bound), None, None)
             .ok()
@@ -539,16 +570,13 @@ fn s58_a_super_admin_binds_infrastructure_admin_and_the_binding_is_used() {
         evaluate(nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_READ),
         Some(SystemAnswer::Allow { .. })
     ));
-    for held_by_super_admin_only in [
+    for super_admin_only in [
         nv_stx_auth::catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
         nv_stx_auth::catalogue::ACTION_TENANT_LIMITS_UPDATE,
     ] {
         assert!(
-            !matches!(
-                evaluate(held_by_super_admin_only),
-                Some(SystemAnswer::Allow { .. })
-            ),
-            "{held_by_super_admin_only}"
+            !matches!(evaluate(super_admin_only), Some(SystemAnswer::Allow { .. })),
+            "{super_admin_only}"
         );
     }
 }

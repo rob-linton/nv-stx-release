@@ -139,17 +139,19 @@ fn valid_now(h: &rbac::HeldBinding, now: Option<&ServedTime>) -> bool {
         })
 }
 
-/// SEAM-14 `may_grant` for a super administrator's grant to `subject` until `not_after_ns`. The grant is checked as one of
-/// `system.super-admin` whichever role it names (S5.8 slice 3): `system.infrastructure-admin`'s actions are not a subset
-/// of the super-admin role's, so only a delegable System `system.super-admin` binding of the granter covers it, and
-/// CP-019 has already refused every role outside its two grantable ones. The
-/// granter's own `Active` System bindings valid now (time-limited ones only on trusted time) are the sources; an expiry
-/// travels as a `NotAfter` condition on both sides, so a time-bounded granter grants only to its own expiry.
+/// SEAM-14 `may_grant` for a super administrator's grant of `role` to `subject` until `not_after_ns`, the real rule 6
+/// over the granter's bindings: every action of `role` must be covered by one DELEGABLE System binding of the granter
+/// (S5.8 slice 3). A `system.super-admin` grant is as #2942 had it; a `system.infrastructure-admin` grant needs the
+/// granter to hold a delegable infrastructure-admin binding too, since super-admin holds none of its actions (else
+/// `ActionsNotCovered`). The granter's own `Active` System bindings valid now (time-limited ones only on trusted time)
+/// are the sources; an expiry travels as a `NotAfter` condition on both sides, so a time-bounded granter grants only to
+/// its own expiry.
 fn may_grant(
     rq: &SystemEvaluateRequest,
     facts: &SystemAuthzFacts,
     now: Option<&ServedTime>,
     subject: PrincipalId,
+    role: RoleId,
     not_after_ns: Option<u64>,
 ) -> Result<(), rbac::Escalation> {
     let with_expiry = |mut cs: Vec<Condition>, na: Option<u64>| {
@@ -192,8 +194,7 @@ fn may_grant(
     };
     let new = rbac::RoleBindingSpec {
         subject: rbac::Subject::Principal(subject),
-        role: RoleId::from_bytes(nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN)
-            .map_err(|_| rbac::Escalation::UnknownRole)?,
+        role,
         scope: ResourceScope::System,
         conditions: with_expiry(Vec::new(), not_after_ns),
         delegable: true,
@@ -209,18 +210,21 @@ pub(crate) fn grant_grounds(
     now: Option<&ServedTime>,
     root: Option<PrincipalId>,
     subject: PrincipalId,
+    role: RoleId,
     not_after_ns: Option<u64>,
 ) -> Result<SystemGrantGrounds, ErrorCode> {
     let answer = crate::scc_session::evaluate_system::decide_timed(rq, facts, now, root);
     match answer {
         // SEAM-14 INV-AUZ-17: (ruling item 4) a super administrator grants within its delegable authority only
-        Ok(SystemAnswer::Allow { .. }) => match may_grant(rq, facts, now, subject, not_after_ns) {
-            Ok(()) => Ok(SystemGrantGrounds::SuperAdmin),
-            Err(e) => {
-                tracing::info!(escalation = ?e, "SCC system role binding: may_grant refused");
-                Err(auz::AUZ_ESCALATION_REJECTED)
+        Ok(SystemAnswer::Allow { .. }) => {
+            match may_grant(rq, facts, now, subject, role, not_after_ns) {
+                Ok(()) => Ok(SystemGrantGrounds::SuperAdmin),
+                Err(e) => {
+                    tracing::info!(escalation = ?e, "SCC system role binding: may_grant refused");
+                    Err(auz::AUZ_ESCALATION_REJECTED)
+                }
             }
-        },
+        }
         // SEAM-14 INV-AUZ-17: (ruling item 2) the system root, as a record names it, system-home and Active at its
         // session's generation, holds no binding of the action: its one first grant (CP-019 checks the marker)
         Ok(SystemAnswer::Concealed)
@@ -539,9 +543,10 @@ impl ProductHandler {
             .time()
             .filter(|t| t.quality == nv_stx_auth::cluster_session::wire::QUALITY_QUALIFIED);
         let root = self.system_root();
-        let (subject, not_after_ns) = (input.subject, input.spec.not_after_ns);
+        let (subject, role, not_after_ns) =
+            (input.subject, input.spec.role, input.spec.not_after_ns);
         let decide = move |facts: &SystemAuthzFacts| {
-            grant_grounds(&rq, facts, now.as_ref(), root, subject, not_after_ns)
+            grant_grounds(&rq, facts, now.as_ref(), root, subject, role, not_after_ns)
         };
         let result = self.rt.block_on(create_system_role_binding(
             self.authority.authority(),
