@@ -176,7 +176,8 @@ allowed-literals = [
 # challenge_id of POST /v1/auth/challenges, issued by the node realm's login broker the agent hosts (SEAM-14 §3.5; SEAM-02
 # §3.2 issuer "Broker"; SEAM-17 §3.10.1)
 # WP-D0-07 S1.7 PR-2 (nv-stx ruling of 10 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds InstallationId 0x0042: minted once per accepted `POST /v1/system/plugin-installations`, from the OS CSPRNG through the kind's generate path, inside the batch that journals its 0x8032 record; a replay returns the stored ID (SEAM-17 §3.14.3; SEAM-16)
-"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E", "0x00A3", "0x00D0", "0x00D5"]
+# S2.11 slice 2 (WP-D1-11; XO rulings of 17 November 2026, code first; the SEAM-01 row follows in the docs PR) adds CaptureId 0x00A8: minted once per `dev.dumps.capture` the card accepts, from the OS CSPRNG, before the helper `dev_dump` request that carries it (SEAM-17 §3.18.4; SEAM-18 capture label)
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E", "0x00A3", "0x00A8", "0x00D0", "0x00D5"]
 
 [mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
                           # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"

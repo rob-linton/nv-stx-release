@@ -2483,6 +2483,13 @@ pub trait Record: Sized + Send + Sync {
     fn required_caps(&self) -> Vec<u16> {
         Vec::new()
     }
+    /// The `schema_version` the store writes in this body's value header (§3.5): [`Record::SCHEMA_VERSION`] by
+    /// default. (S4.19 PR-A) A body whose newer version only adds fields may name the older version when it sets none
+    /// of them, so a node that reads only the older version still reads it during a rolling upgrade: UsageCounterShard
+    /// writes v1 unless a v2 field is needed. [`Record::decode_body`] must read every version this answers.
+    fn schema_version(&self) -> u16 {
+        Self::SCHEMA_VERSION
+    }
 }
 
 pub(crate) fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
@@ -3391,6 +3398,14 @@ impl RecordKey for PrincipalKey {
         let system_subject = self.home.is_none()
             && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
             && scope.binding_subject() == Some(&self.principal);
+        // SEAM-03 INV-MD-02: (S4.19 PR-A, /usage owners[]; SEAM-17 co-owner nv-stx3's condition) a namespace target's
+        // LimitsAdmin scope names a bucket owner's row homed in its own tenant only (never the system home or another
+        // tenant's), so an owner of another tenant is never resolved, only concealed
+        let usage_owner = scope.purpose == ScopePurpose::LimitsAdmin
+            && scope.domain == DomainClass::Namespace
+            && scope.namespace.is_some()
+            && self.home.is_some()
+            && self.home == scope.tenant;
         // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's LimitsAdmin scope names its own actor's row at the system home,
         // the role check's one System 0x04 read (SEAM-21 INV-ADM-19): one exact key, never another principal
         let limits_actor_system = self.home.is_none()
@@ -3403,6 +3418,7 @@ impl RecordKey for PrincipalKey {
             && !account_lookup_scope(scope)
             && !authz_subject
             && !system_subject
+            && !usage_owner
             && !limits_actor_system
         {
             cluster_session_scope(scope)?;
@@ -4371,6 +4387,28 @@ impl ScanKey for QuotaReservationKey {
     }
 }
 
+/// (S4.19 PR-A) a scanned UsageCounterShard `0x61` key read back, so a reader sums every shard present under one
+/// bucket ([`ScopedRange::bucket_shards`]) instead of assuming a shard count; any other scope kind is
+/// `MD_KEY_MALFORMED`, never read as a bucket.
+impl ScanKey for UsageCounterShardKey {
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        if r.byte()? != QUOTA_SCOPE_BUCKET {
+            return Err(MdCodecError::KeyMalformed(
+                "usage counter of a scope this release does not key",
+            )
+            .into());
+        }
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        Ok(Self {
+            bucket,
+            dimension: r.u16()?,
+            shard: r.u16()?,
+        })
+    }
+}
+
 /// The bucket a bucket-scope quota body names: its scope kind must be Bucket and its scope ID a `BucketId`.
 fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
     if kind != u32::from(QUOTA_SCOPE_BUCKET) {
@@ -4444,11 +4482,21 @@ impl Record for crate::records::quota::UsageCounterShard {
         Ok(())
     }
     fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
-        check_schema_version(
+        // (S4.19 PR-A) v2 is written; v1 is still read, under its own rules
+        if schema_version != crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_V1 {
+            check_schema_version(
+                schema_version,
+                crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
+            )?;
+        }
+        Ok(crate::records::quota::decode_usage_counter_shard(
+            body,
             schema_version,
-            crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
-        )?;
-        Ok(bodies::decode_body(body)?)
+        )?)
+    }
+    fn schema_version(&self) -> u16 {
+        // (S4.19 PR-A, MED-3) v1 whenever no v2 field is needed, byte-identical to the v1 writer's value
+        self.write_schema_version()
     }
     fn self_key(&self) -> Result<Option<UsageCounterShardKey>, MdError> {
         // SEAM-03 INV-MD-38: the body names its scope, dimension and shard
@@ -4770,6 +4818,65 @@ impl crate::records::node_window::NodeWindow {
     /// `MD_VALUE_MALFORMED` for a node that is not a 16-byte non-zero id.
     pub fn key(&self) -> Result<NodeWindowKey, MdError> {
         self.own_key()
+    }
+}
+
+/// UnstampedDeleteMark `0x1C` key (S6.23 (b2); the §3.4.4 row follows in the daily docs PR): `(bucket_id)`, one row
+/// per bucket in the scope's namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnstampedDeleteMarkKey {
+    pub bucket: BucketId,
+}
+
+impl ReadSetKey for UnstampedDeleteMarkKey {
+    const FAMILY: u8 = crate::records::delete_mark::FAMILY_UNSTAMPED_DELETE_MARK;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(UnstampedDeleteMarkKey);
+
+impl Record for crate::records::delete_mark::UnstampedDeleteMark {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = crate::records::delete_mark::FAMILY_UNSTAMPED_DELETE_MARK;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::delete_mark::UNSTAMPED_DELETE_MARK_SCHEMA_VERSION;
+    type Key = UnstampedDeleteMarkKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::delete_mark::UNSTAMPED_DELETE_MARK_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<UnstampedDeleteMarkKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket it is stored under, so one bucket's mark never holds or frees
+        // another's late publications
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::delete_mark::UnstampedDeleteMark {
+    fn own_key(&self) -> Result<UnstampedDeleteMarkKey, MdError> {
+        let id: [u8; 16] = self
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("bucket is not 16 bytes"))?;
+        Ok(UnstampedDeleteMarkKey {
+            bucket: BucketId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("bucket is not a BucketId"))?,
+        })
     }
 }
 
@@ -5848,8 +5955,24 @@ pub struct ScopedRange<R: Record> {
     /// (S4.7) A one-byte lead after the family header: IdentityMapping `0x07`'s `subject_kind`, so a listing reads
     /// one kind's subject rows and never the `0xFF` SID rows of the same family.
     lead_byte: Option<u8>,
+    /// (S4.19 PR-A) A 16-byte ID after [`Self::lead_byte`]: the UsageCounterShard `0x61` rows of one bucket
+    /// (`0x04 ‖ bucket_id`).
+    byte_lead_id: Option<[u8; 16]>,
     after: Option<R::Key>,
     _record: core::marker::PhantomData<fn() -> R>,
+}
+
+impl ScopedRange<crate::records::quota::UsageCounterShard> {
+    /// (S4.19 PR-A) Every UsageCounterShard `0x61` row of `bucket` in the scope (every dimension and shard present),
+    /// so a reader sums the shards that exist instead of assuming a shard count.
+    #[must_use]
+    pub fn bucket_shards(bucket: &BucketId) -> Self {
+        Self {
+            lead_byte: Some(QUOTA_SCOPE_BUCKET),
+            byte_lead_id: Some(*bucket.as_bytes()),
+            ..Self::family()
+        }
+    }
 }
 
 impl<R: Record> ScopedRange<R> {
@@ -5859,6 +5982,7 @@ impl<R: Record> ScopedRange<R> {
         Self {
             lead: None,
             lead_byte: None,
+            byte_lead_id: None,
             after: None,
             _record: core::marker::PhantomData,
         }
@@ -5923,6 +6047,9 @@ impl<R: Record> ScopedRange<R> {
         }
         if let Some(b) = self.lead_byte {
             p.u8(b);
+            if let Some(id) = &self.byte_lead_id {
+                p.id(id)?;
+            }
         }
         let prefix = p.as_bytes().to_vec();
         let end = crate::key::strinc(&prefix)?;
@@ -7767,6 +7894,23 @@ pub trait ReadSnapshot: Send {
         limit: u32,
     ) -> impl Future<Output = Result<StagingLeasePage, MdError>> + Send {
         let _ = (after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+
+    /// (S4.3 C2; nv-stx5's ruling R-S43C1-d) Whether an MVCC pin of this snapshot's namespace blocks a retirement census
+    /// taken at [`ReadSnapshot::read_ts`] (the census timestamp), under a `RetireCensus` scope only. The implementor
+    /// reads its pins in this same snapshot, never below the GC safe point, and answers only the bool: no pin row, ID or
+    /// timestamp leaves it. `true` when any pin that is not released, covers the namespace and protects a timestamp
+    /// below the census timestamp exists, or when a pin's kind, state or owner scope is not one it knows. A pin row that
+    /// fails its strict decode is an error, never `false` (INV-MD-19). The default refuses with `ERR_FEATURE_DISABLED`:
+    /// a snapshot that cannot read its pins never answers "no pin".
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_DEADLINE` past the snapshot's hold bound and `MD_SCOPE_VIOLATION` for a
+    /// purpose other than `RetireCensus`, both before any read; `MD_SNAPSHOT_TOO_OLD` for a snapshot at or below the GC
+    /// safe point; `MD_VALUE_MALFORMED` (or the value codec's code) for a pin row that fails decode;
+    /// `ERR_LIMIT_EXCEEDED` for more pin rows than the deployment bound; the store's failure class.
+    fn census_pin_blocks(&mut self) -> impl Future<Output = Result<bool, MdError>> + Send {
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
 
