@@ -3502,7 +3502,7 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s27_async_commit",
-            s27_async_commit(auth, &|| scope(1, 2), bucket, p).await,
+            Box::pin(s27_async_commit(auth, &|| scope(1, 2), bucket, p)).await,
         ));
     }
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)
