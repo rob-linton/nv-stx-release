@@ -28,6 +28,10 @@ const CP020: (&str, &str) = (
     "nv-stx-cp-020-rack-telemetry",
 );
 const AUTHN: (&str, &str) = ("nv-stx-authn-reference", "nv-stx-authn-reference");
+const CP006: (&str, &str) = (
+    "nv-stx-cp-006-telemetry-export",
+    "nv-stx-cp-006-telemetry-export",
+);
 
 pub(crate) fn tree(p: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p)
@@ -358,9 +362,9 @@ fn the_fixture_policy_copy_keeps_every_rule_of_the_real_policy() {
 
 // ------------------------------------------------------------------------------------------------ ALLOW
 
-/// ALLOW: the produced and signed cp-023 and cp-020 releases are admitted in production under the fixture copy, with
-/// the signature and the provenance verified, V8-V12 passing at step 8 under node authority and the interim node
-/// ceilings. PRESERVE pairing: the same artifact under the real pre-release policy is refused at step 10 (the
+/// ALLOW: the produced and signed cp-023, cp-020, authn-reference and cp-006 releases are admitted in production under
+/// the fixture copy, with the signature and the provenance verified, V8-V12 passing at step 8 under node authority and
+/// the interim node ceilings. PRESERVE pairing: the same artifact under the real pre-release policy is refused at step 10 (the
 /// in-memory key is not the policy's), so the admission rests on the signature, not on a skipped check.
 #[test]
 fn the_produced_and_signed_provider_is_admitted() {
@@ -370,6 +374,7 @@ fn the_produced_and_signed_provider_is_admitted() {
         ("cp-023", CP023),
         ("cp-020", CP020),
         ("authn-reference", AUTHN),
+        ("cp-006", CP006),
     ] {
         let inst = instance(inst).unwrap();
         let (unsigned, req, name) = produce(inst, &dist(pb), inst.name);
@@ -532,6 +537,7 @@ fn the_manifest_has_the_approved_shape() {
     for (name, pb, kind) in [
         ("cp-023", CP023, "management-handler"),
         ("cp-020", CP020, "general"),
+        ("cp-006", CP006, "general"),
     ] {
         let inst = instance(name).unwrap();
         let (nvx, req, file) = produce(inst, &dist(pb), &format!("shape-{name}"));
@@ -605,8 +611,8 @@ fn the_manifest_has_the_approved_shape() {
     }
 }
 
-/// F1 (EX-D0-04 generic host, SEAM-19 §3.4): cp-023's and authn-reference's releases each pack their account's
-/// `sysusers.d` fragment, the bytes of `packaging/providers/<instance>/sysusers.d/nv-stx-provider.conf` read from the
+/// F1 (EX-D0-04 generic host, SEAM-19 §3.4): cp-023's, authn-reference's and cp-006's releases each pack their
+/// account's `sysusers.d` fragment, the bytes of `packaging/providers/<instance>/sysusers.d/nv-stx-provider.conf` read from the
 /// tree here (not the `include_bytes!` the producer uses), listed 0444 in `files[]` at the path `nv-stx-helper` reads:
 /// `nv_stx_config::core_layout::RELEASE_SYSUSERS`, read from that crate's source because xtask may not link it.
 /// cp-020's release packs none, so an installed older helper (which refuses a cp-020 fragment) still installs it; the
@@ -625,6 +631,7 @@ fn the_release_packs_its_sysusers_fragment() {
         ("cp-023", CP023, true),
         ("authn-reference", AUTHN, true),
         ("cp-020", CP020, false),
+        ("cp-006", CP006, true),
     ] {
         let inst = instance(name).unwrap();
         let (nvx, req, _) = produce(inst, &dist(pb), &format!("sysusers-{name}"));
@@ -723,6 +730,11 @@ fn the_instances_resolve_to_their_provider_crates() {
         resolve(&ws, instance("cp-020").unwrap()).unwrap(),
         (CP020.0.to_owned(), CP020.1.to_owned())
     );
+    // S4.22: cp-006 by its `cp` key
+    assert_eq!(
+        resolve(&ws, instance("cp-006").unwrap()).unwrap(),
+        (CP006.0.to_owned(), CP006.1.to_owned())
+    );
     // S4.7: authn-reference has no `cp` key and is selected by its package name; its kind is nv-stx6's ruling 3
     assert_eq!(
         resolve(&ws, instance("authn-reference").unwrap()).unwrap(),
@@ -743,6 +755,11 @@ fn the_instances_resolve_to_their_provider_crates() {
             "cp-020",
             "providers/cp-020-rack-telemetry/src/provider.rs",
             "nv-stx.telemetry.v1",
+        ),
+        (
+            "cp-006",
+            "providers/cp-006-telemetry-export/src/provider.rs",
+            "nv-stx.telemetry-export.v1",
         ),
     ] {
         let text = std::fs::read_to_string(tree(src)).unwrap();

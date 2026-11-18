@@ -72,11 +72,20 @@ pub(crate) fn at_activation(
     };
     let root = std::path::Path::new(nv_stx_mgmt_api::service_upgrade::NATIVE_DEPS_ROOT)
         .join(nv_stx_config::admitted_native::SHIM_NAME);
+    let ids = nv_stx_net::proc_ids::current();
+    // R-S413-2b condition 6 (exact owner, nv-stx6 follow-up): the nvstx-agent account's uid, read once from
+    // /etc/passwd with the broker's fail-closed rule; unreadable, absent or this process's own uid gives None (root only)
+    let agent_uid = ids.as_ref().ok().and_then(|ids| {
+        std::fs::read_to_string("/etc/passwd")
+            .ok()
+            .and_then(|text| agent_account_uid(&text, ids.euid))
+    });
     match source(
         selected,
         cfg.generation,
         cfg.admitted_native.as_deref(),
-        nv_stx_net::proc_ids::current(),
+        ids,
+        agent_uid,
         mode,
         &root,
     ) {
@@ -91,6 +100,17 @@ pub(crate) fn at_activation(
             );
             Arc::new(Held::Unavailable)
         }
+    }
+}
+
+/// The `nvstx-agent` account's uid from `etc_passwd` (no NSS), when it is not this process's own (`euid`): `None` on a
+/// host with one account for both, when no such account exists and, failing closed, when the file is malformed, names
+/// the account twice or gives uid 0 (`proc_ids::account_uid`; the same rule as the bed broker's peer check).
+#[cfg(feature = "provider-cp-015")]
+pub(crate) fn agent_account_uid(etc_passwd: &str, euid: u32) -> Option<u32> {
+    match nv_stx_net::proc_ids::account_uid(etc_passwd, nv_stx_config::core_layout::AGENT_ACCOUNT) {
+        Ok(uid) if uid != euid => Some(uid),
+        _ => None,
     }
 }
 
@@ -111,7 +131,8 @@ fn cp015_mode(
 /// Whether storage may trust the admitted-native document whose open descriptor has permission bits `mode` and owner
 /// `owner`, under this process's `ids` (R-S413-2b condition 6): the agent (or root) writes it and storage cannot, so
 /// the owner is neither this process's uid nor the overflow uid (an unmapped owner proves nothing, and neither does
-/// any owner while this process's own uid is unmapped), and no group or other write bit is set.
+/// any owner while this process's own uid is unmapped), no group or other write bit is set, and the owner is exactly
+/// root or `agent_uid`, the `nvstx-agent` account's uid (`None` where there is no split agent account: root only).
 ///
 /// # Errors
 /// The reason, for the warn.
@@ -120,6 +141,7 @@ pub(crate) fn document_trusted(
     mode: u32,
     owner: u32,
     ids: nv_stx_net::proc_ids::ProcessIds,
+    agent_uid: Option<u32>,
 ) -> Result<(), &'static str> {
     if ids.euid == ids.overflow {
         return Err("document_owner_unprovable_unmapped_process");
@@ -132,6 +154,11 @@ pub(crate) fn document_trusted(
     }
     if mode & 0o022 != 0 {
         return Err("document_group_or_world_writable");
+    }
+    // R-S413-2b condition 6: the owner is exactly the agent or root; any third account (a provider, a plugin worker,
+    // another role) is refused even when the directory would have let it write
+    if owner != 0 && Some(owner) != agent_uid {
+        return Err("document_owner_not_agent_or_root");
     }
     Ok(())
 }
@@ -148,6 +175,7 @@ pub(crate) fn source(
     generation: u64,
     doc: Option<&std::path::Path>,
     ids: Result<nv_stx_net::proc_ids::ProcessIds, nv_stx_net::proc_ids::ProcIdsError>,
+    agent_uid: Option<u32>,
     mode: nv_stx_cp_015_nvidia_transport::discovery::NodeMode,
     shim_root: &std::path::Path,
 ) -> Result<nv_stx_cp_015_nvidia_transport::discovery::ShimSource, &'static str> {
@@ -180,7 +208,7 @@ pub(crate) fn source(
         return Err("document_not_a_regular_file");
     }
     let ids = ids.map_err(|_| "process_ids_unreadable")?;
-    document_trusted(meta.permissions().mode(), meta.uid(), ids)?;
+    document_trusted(meta.permissions().mode(), meta.uid(), ids, agent_uid)?;
     let mut bytes = Vec::new();
     let limit = u64::try_from(an::MAX_BYTES)
         .unwrap_or(u64::MAX)
