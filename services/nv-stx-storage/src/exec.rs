@@ -98,11 +98,15 @@ pub(crate) mod complete_sync;
 #[cfg(feature = "data-path")]
 #[cfg(test)]
 mod complete_sync_tests;
-// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
-// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
-// the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)
-#[cfg(feature = "bed-config-source")]
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync, over
+// CP-019's `bed_*_node_window` calls. S6.29-P4a: in a product build too: a product start on a multi-holder catalog keeps
+// its window (reads wait on the other nodes' rows), while its writes keep the S6.19 two-sync fallback until
+// `bench_ack::product_cluster_one_sync_ready`; a single-holder product start keeps none
+#[cfg(feature = "data-path")]
 pub(crate) mod node_window;
+// S6.29-P4a: the product window's start, holders floor and fail-closed barrier
+#[cfg(all(test, feature = "data-path"))]
+mod node_window_product_tests;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map

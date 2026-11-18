@@ -341,7 +341,8 @@ fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
 /// root-signed catalog: one `holders[]` row and no membership record keeps today's one-sync (no process fallback, no
 /// lease, an early place); one row with a declared, joined lease keeps one-sync and the lease is held; two rows send the
 /// process to two-sync with or without a lease. In every case the process keeps no
-/// cross-node window (`BenchAck::window_kept` is `false`: the window is compiled out of product builds).
+/// cross-node window here (`BenchAck::window_kept` is `false`: this harness runs no exec start; S6.29-P4a's multi-holder
+/// start keeps one and its writes stay two-sync, `exec::node_window_product_tests`).
 #[cfg(all(feature = "data-path", not(feature = "bed-config-source")))]
 #[test]
 fn s623_m9_1_product_window_stays_shut_and_multi_holder_writes_stay_two_sync() {

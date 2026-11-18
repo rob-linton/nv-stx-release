@@ -57,6 +57,14 @@ pub(crate) trait ExecSource: Clone + Send + Sync + 'static {
     fn window_source(&self) -> Option<(usize, Vec<NamespaceScope>)> {
         None
     }
+
+    /// S6.29-P4a: a product source's holder nodes (the signed catalog's `holders[]`) and the namespaces whose NodeWindow
+    /// rows a product start settles (`Catalog::namespaces`, the superset, as the one-sync fallback reads), `None` for a
+    /// bed source (whose window is [`Self::window_source`]'s) and for a product start with no catalog (no exec server).
+    /// The exec start decides from the holder count whether a window is kept (`node_window::starts_product_window`).
+    fn product_window(&self) -> Option<(Vec<NodeId>, Vec<NamespaceScope>)> {
+        None
+    }
 }
 
 /// Every pool row of `rows` that names `node`, in order.
@@ -148,6 +156,13 @@ impl ExecSource for ProductSource {
 
     fn token_root(&self) -> &dyn TokenRootRing {
         &self.rings.token_root
+    }
+
+    fn product_window(&self) -> Option<(Vec<NodeId>, Vec<NamespaceScope>)> {
+        match &self.stand_ins {
+            ProductStandIns::Catalog(c) => Some((c.holder_nodes(), c.namespaces())),
+            ProductStandIns::None => None,
+        }
     }
 }
 

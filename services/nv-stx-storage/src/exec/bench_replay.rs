@@ -698,6 +698,12 @@ impl LeftUnpublished {
         self.2.store(0, std::sync::atomic::Ordering::Release);
     }
 
+    /// S6.29-P4a: the buckets noted, leaving them (a product start's lease decides its rejoin from them; its window,
+    /// started after it, takes them).
+    pub(crate) fn noted(&self) -> std::collections::BTreeSet<BucketId> {
+        self.set().clone()
+    }
+
     /// The buckets noted, leaving none.
     pub(crate) fn take(&self) -> std::collections::BTreeSet<BucketId> {
         std::mem::take(&mut *self.set())

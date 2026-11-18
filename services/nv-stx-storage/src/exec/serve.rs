@@ -1491,10 +1491,11 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// S6.23 M9-1: a declared product node's writer lease and join (required: no one-sync ack until held and joined),
     /// rejoining over a release only when the replay left nothing unpublished, as [`Self::start_window`] decides it. No
-    /// namespaces and no window: a release by this node settles no window rows.
+    /// namespaces and no window: a release by this node settles no window rows. S6.29-P4a: the buckets the replay left
+    /// unpublished stay noted for [`Self::start_product_window`], which runs after this.
     fn start_product_lease(&self, bench: &Arc<super::bench_ack::BenchAck>) {
         let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
-        let left = self.left_unpublished.take();
+        let left = self.left_unpublished.noted();
         let fenced = self.left_unpublished.fenced();
         self.start_lease(
             bench,
@@ -1637,6 +1638,69 @@ impl<S: ExecSource> ExecHost<S> {
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
                 "S6.23 C1: the writer lease has no renewal thread; this process's one-sync PUTs take two-sync"
+            );
+        }
+    }
+
+    /// S6.29-P4a: a product start's NodeWindow rows, on a multi-holder catalog only (`holders`: the catalog's
+    /// `holders[]` nodes; `namespaces`: the catalog's), after [`Self::start_product_lease`] (when membership is on) and
+    /// before the META reads open. As a bed's start: the buckets the replay left unpublished are held, the rows are set
+    /// on `bench` and rewritten by their own thread, and a clean stop leaves; unlike it, the rows are written only once
+    /// the lease's join committed (`node_window::spawn_ticks_after_join`), they advertise no CP-017 barrier (none is
+    /// installed), and a cross-node read is served only while the namespace's rows cover the holders
+    /// (`node_window::HolderFloor`). Its writes stay two-sync (`bench_ack::product_cluster_one_sync_ready`). With one
+    /// holder (membership off) nothing is started and no NodeWindow call is made.
+    fn start_product_window(
+        &self,
+        bench: &Arc<super::bench_ack::BenchAck>,
+        holders: Vec<nv_stx_types::id::NodeId>,
+        namespaces: Vec<NamespaceScope>,
+    ) {
+        use super::node_window::{
+            HolderFloor, MdWindow, NodeWindows, PendingPlaces, product_holders,
+            spawn_ticks_after_join, starts_product_window,
+        };
+        let lease = bench.lease();
+        let count = product_holders(holders.len(), lease.as_deref());
+        if !starts_product_window(count) {
+            return;
+        }
+        let Ok(node) = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+        else {
+            tracing::error!(
+                "S6.29-P4a: no node identity for the window rows; this multi-holder product node keeps no window"
+            );
+            return;
+        };
+        let port = Arc::new(MdWindow {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+        });
+        let windows = Arc::new(NodeWindows::new(node, port).advertising(0));
+        // S6.23 M4: while this node is Joining, its cross-node barrier waits on the membership's UNKNOWN members
+        if let Some(l) = &lease {
+            windows.gate_on(Arc::clone(l));
+        }
+        windows.require_holders(HolderFloor {
+            catalog: holders,
+            lease: lease.clone(),
+        });
+        // S6.23 restart replay: before any rewrite, the buckets the replay left unpublished stay held
+        windows.hold_replayed(self.left_unpublished.take());
+        windows.ready();
+        bench.set_window(Arc::clone(&windows));
+        let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
+        super::node_window::leave_on_stop(&windows, &pending);
+        tracing::info!(
+            holders = count,
+            namespaces = namespaces.len(),
+            membership = lease.is_some(),
+            "S6.29-P4a: this multi-holder product node keeps its window rows; its reads wait on the other nodes' rows \
+             and its writes take two-sync"
+        );
+        if spawn_ticks_after_join(windows, pending, namespaces, lease).is_err() {
+            tracing::error!(
+                "S6.29-P4a: this node's window rows have no rewrite thread; their buckets keep waiting on other nodes"
             );
         }
     }
@@ -2187,12 +2251,19 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             {
                 self.start_window(b, namespaces);
             }
-            // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
-            // window (multi-node product writes stay two-sync, `bench_ack::catalog_fallback`)
+            // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
                 self.start_product_lease(b);
+            }
+            // S6.29-P4a: then, on a multi-holder catalog only, its window (rows written once the join committed); a
+            // single-holder product start keeps none. Multi-node product writes stay two-sync
+            // (`bench_ack::product_cluster_one_sync_ready`)
+            if let Some(b) = self.bench.as_ref()
+                && let Some((holders, namespaces)) = self.source.product_window()
+            {
+                self.start_product_window(b, holders, namespaces);
             }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {

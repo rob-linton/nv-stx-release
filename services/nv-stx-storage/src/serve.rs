@@ -1978,8 +1978,9 @@ async fn start_and_serve(
     drop(acceptors);
     // S6.23 planned leave (S6.22 design §5.2): the listeners are closed, so this node's pending one-sync publications
     // get a bounded time to land and its window rows stop holding buckets on the other nodes (before the broker stops:
-    // the rows are written through it). A process that keeps no rows does nothing
-    #[cfg(feature = "bed-config-source")]
+    // the rows are written through it). A process that keeps no rows does nothing (S6.29-P4a: a multi-holder product
+    // start keeps them too; a single-holder one keeps none)
+    #[cfg(feature = "data-path")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
     #[cfg(feature = "provider-cp-019")]
     if let Some(b) = broker {
