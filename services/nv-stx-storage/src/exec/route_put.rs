@@ -270,6 +270,13 @@ pub(crate) fn metering_at_start(enabled: bool) -> Metering {
     Metering::Enabled
 }
 
+/// (S4.19 PR-A) Whether the node's metering switch `m` is on: the `metered` flag storage hands a DELETE, a multipart
+/// Complete and a CreateBucket (an unlimited bucket's usage is counted, and a new bucket's coverage recorded, only
+/// then; XO ruling Q1). Kept here so `serve.rs` names no `Metering` constant (its host-wiring guard).
+pub(crate) fn metered(m: Metering) -> bool {
+    m == Metering::Enabled
+}
+
 impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
     /// [`Publish::publish`], within `deadline` when given, else within `req.ctx`'s.
     async fn publish_within(
