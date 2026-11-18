@@ -453,8 +453,8 @@ fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins()
 #[test]
 fn ct_dep_40_stop_of_another_unit_is_refused() {
     for unit in [
-        // cp-006 is hostable but has no compiled unit row
-        "nv-stx-provider@cp-006.socket",
+        // cp-005 is hostable but has no compiled unit row (S4.22 gave cp-006 one)
+        "nv-stx-provider@cp-005.socket",
         "nv-stx-provider-mgmt@cp-020.socket",
         "nv-stx-provider@cp-023.service",
         "nv-stx-agent.service",
@@ -524,10 +524,10 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
     // even with an account named as %i would format it
     accounts(
         &b.dir,
-        "nvstx-cp006:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
-        "nvstx-cp006:x:988:\n",
+        "nvstx-cp005:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
+        "nvstx-cp005:x:988:\n",
     );
-    for instance in ["cp-006", "cp-0230", "CP-023", "cp-023 ", ""] {
+    for instance in ["cp-005", "cp-0230", "CP-023", "cp-023 ", ""] {
         let e = service_account(&b.host.root, uid, instance).unwrap_err();
         assert!(
             e.detail
@@ -540,8 +540,13 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
         nv_stx_config::bootstrap::interim_provider_service_account("cp-023"),
         Some(("nvstx-cp023", "nvstx-cp023"))
     );
+    // S4.22: cp-006's row has its §3.2 account; cp-005, hostable with no row, has none
     assert_eq!(
         nv_stx_config::bootstrap::interim_provider_service_account("cp-006"),
+        Some(("nvstx-cp006", "nvstx-cp006"))
+    );
+    assert_eq!(
+        nv_stx_config::bootstrap::interim_provider_service_account("cp-005"),
         None
     );
 }
@@ -549,8 +554,8 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
 #[test]
 fn ct_dep_40_another_unit_or_op_is_refused() {
     for unit in [
-        // S2a: cp-006 is hosted but has no unit row, so the helper never controls its socket
-        "nv-stx-provider@cp-006.socket",
+        // cp-005 is hostable but has no unit row, so the helper never controls its socket (S4.22 gave cp-006 one)
+        "nv-stx-provider@cp-005.socket",
         // cp-020's management socket is started only with its row's nvpv/1 socket, never named by a request
         "nv-stx-provider-mgmt@cp-020.socket",
         "nv-stx-agent.service",
@@ -1170,6 +1175,211 @@ fn ct_dep_40_each_instance_needs_its_own_hosted_entry_and_account() {
         "service account nvstx-authnreference:nvstx-authnreference",
     );
     assert!(!dropin(&b, AUTHN.service).exists());
+}
+
+/// S4.28 R2b: the BMC inventory adapter's account (§3.2 rule: `nvstx-nvi11bmc`, no supplementary group).
+const NVI11_PW: &str =
+    "nvstx-nvi11bmc:x:985:985:nv-stx provider nvi-11-bmc:/nonexistent:/usr/sbin/nologin";
+const NVI11_GR: &str = "nvstx-nvi11bmc:x:985:";
+
+/// The BMC inventory adapter's row of the compiled table, found by its socket.
+fn nvi11() -> &'static InterimProviderUnit {
+    interim_provider_unit("nv-stx-provider@nvi-11-bmc.socket").unwrap()
+}
+
+const BMC_URL: &str = "https://192.0.2.10";
+const BMC_PIN: &str =
+    "spki-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A bed hosting nvi-11-bmc with its account and admitted release, its node.toml ending in `bmc` (a `[bmc]` table's
+/// text, or nothing).
+fn bmc_bed(bmc: &str) -> Bed {
+    let b = bed_with(Some("[\"nvi-11-bmc\"]"));
+    let node = b.dir.join("etc/nv-stx/node.toml");
+    let text = std::fs::read_to_string(&node).unwrap();
+    std::fs::write(&node, format!("{text}{bmc}")).unwrap();
+    mode(&node, 0o644);
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\n{NVI11_PW}\n"),
+        &format!("{CP023_GR}\n{NVI11_GR}\n"),
+    );
+    let exe = b
+        .state
+        .join(format!("releases/{D}/bin/{}", nvi11().entrypoint));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let inst = b.state.join("installations/nvi-11-bmc");
+    std::fs::create_dir_all(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), inst.join("active")).unwrap();
+    b
+}
+
+/// S4.22: CP-006's service account (§3.2 account rule and §3.4 accounts table: `nvstx-cp006`, no supplementary group).
+const CP006_PW: &str = "nvstx-cp006:x:987:987:nv-stx cp-006:/nonexistent:/usr/sbin/nologin";
+const CP006_GR: &str = "nvstx-cp006:x:987:";
+
+/// CP-006's row of the compiled table, found by its socket (the unit a request names).
+fn cp006() -> &'static InterimProviderUnit {
+    nv_stx_config::bootstrap::interim_provider_unit("nv-stx-provider@cp-006.socket").unwrap()
+}
+
+/// A bed hosting `hosted`, with CP-023's and CP-006's accounts and CP-006's release beside CP-023's: its entrypoint
+/// in `releases/<D>/bin/` and `installations/cp-006/active -> ../../releases/<D>`.
+fn cp006_bed(hosted: &str) -> Bed {
+    let b = bed_with(Some(hosted));
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\n{CP006_PW}\n"),
+        &format!("{CP023_GR}\n{CP006_GR}\n"),
+    );
+    let exe = b
+        .state
+        .join(format!("releases/{D}/bin/{}", cp006().entrypoint));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let inst = b.state.join("installations/cp-006");
+    std::fs::create_dir_all(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), inst.join("active")).unwrap();
+    b
+}
+
+/// S4.28 R2b, ALLOW: nvi-11-bmc's Start writes its service drop-in with the BMC address and pin node.toml's `[bmc]`
+/// sets, as `NVSTX_NVI11BMC_BASE_URL` and `NVSTX_NVI11BMC_TLS_PIN` after the fixed lines, and nothing else from
+/// node.toml: no credential, no credential path (the adapter reads its default 0600 file by reference). Its socket
+/// drop-in carries its account and `nvstx-agent`.
+#[test]
+fn ct_dep_40_s428_bmc_adapter_start_writes_its_node_settings_and_no_credential() {
+    let row = nvi11();
+    let b = bmc_bed(&format!(
+        "[bmc]\nbase_url = \"{BMC_URL}\"\ntls_pin = \"{BMC_PIN}\"\n"
+    ));
+    put(&b, &request(row.socket, "start", &admitted(), 3));
+    let mut r = Rec {
+        service_dropin: dropin(&b, row.service),
+        ..rec(&b)
+    };
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(row)]);
+    let uid = b.host.agent.clone().unwrap().uid;
+    let want = format!(
+        "[Service]\nExecStart=/var/lib/nv-stx/releases/{D}/bin/nv-stx-nvi-11-bmc\n\
+         User=nvstx-nvi11bmc\nGroup=nvstx-nvi11bmc\n\
+         Environment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n\
+         Environment=NVSTX_NVI11BMC_BASE_URL={BMC_URL}\n\
+         Environment=NVSTX_NVI11BMC_TLS_PIN={BMC_PIN}\n"
+    );
+    assert_eq!(r.service_dropin_at_start, [Some(want.clone())]);
+    assert!(!want.contains("CREDENTIAL"), "{want}");
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, row.socket)).unwrap(),
+        "[Socket]\nSocketUser=nvstx-nvi11bmc\nSocketGroup=nvstx-agent\n"
+    );
+}
+
+/// S4.28 R2b, DENY: nvi-11-bmc's Start is refused, with no systemctl call and no drop-in, when node.toml sets no
+/// `[bmc]` or only one of its values, and when a value breaks its rule (a non-https URL, another port, a userinfo
+/// credential in the URL, a malformed pin): node.toml itself is then refused.
+#[test]
+fn ct_dep_40_s428_bmc_adapter_start_needs_valid_node_settings() {
+    let row = nvi11();
+    let refused_start = |bmc: &str, cause: &str| {
+        let b = bmc_bed(bmc);
+        put(&b, &request(row.socket, "start", &admitted(), 3));
+        denied(&b, cause);
+        assert!(!dropin(&b, row.service).exists(), "{bmc}");
+        assert!(!dropin(&b, row.socket).exists(), "{bmc}");
+    };
+    refused_start("", "node.toml does not set `bmc.base_url`");
+    refused_start(
+        &format!("[bmc]\nbase_url = \"{BMC_URL}\"\n"),
+        "node.toml does not set `bmc.tls_pin`",
+    );
+    for url in [
+        "http://192.0.2.10",
+        "https://192.0.2.10:8443",
+        "https://user:pw@192.0.2.10",
+        "https://bmc.example",
+    ] {
+        refused_start(
+            &format!("[bmc]\nbase_url = \"{url}\"\ntls_pin = \"{BMC_PIN}\"\n"),
+            "/etc/nv-stx/node.toml: node.toml: `bmc.base_url`",
+        );
+    }
+    let upper = BMC_PIN.to_uppercase();
+    for pin in ["spki-sha256:0123", "sha256:00", upper.as_str()] {
+        refused_start(
+            &format!("[bmc]\nbase_url = \"{BMC_URL}\"\ntls_pin = \"{pin}\"\n"),
+            "/etc/nv-stx/node.toml: node.toml: `bmc.tls_pin`",
+        );
+    }
+}
+
+/// ALLOW (S4.22): cp-006 hosted, with its admitted release and account, gives exactly
+/// `[daemon-reload, start nv-stx-provider@cp-006.socket]`. Its service drop-in carries its account, the release, the
+/// host uid and the compiled trust-anchor path `NVSTX_CP006_TRUST_ANCHORS` (SEAM-19 co-owner ruling, nv-stx3, 18
+/// November 2026: fixed, set only here); its socket drop-in its account and `nvstx-agent`, its host's group (the agent
+/// hosts its `nvpv/1` socket). CP-023's drop-ins are not touched.
+#[test]
+fn ct_dep_40_cp006_start_writes_its_drop_ins_with_the_trust_anchors_and_starts_its_socket() {
+    let row = cp006();
+    assert_eq!(row.instance, "cp-006");
+    let b = cp006_bed("[\"cp-006\"]");
+    put(&b, &request(row.socket, "start", &admitted(), 3));
+    let mut r = Rec {
+        service_dropin: dropin(&b, row.service),
+        ..rec(&b)
+    };
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(row)]);
+    assert_eq!(
+        Call::StartSocket(row).argv(),
+        [
+            "/usr/bin/systemctl",
+            "start",
+            "nv-stx-provider@cp-006.socket"
+        ]
+    );
+    let uid = b.host.agent.clone().unwrap().uid;
+    let want = format!(
+        "[Service]\nExecStart=/var/lib/nv-stx/releases/{D}/bin/nv-stx-cp-006-telemetry-export\n\
+         User=nvstx-cp006\nGroup=nvstx-cp006\n\
+         Environment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={uid}\n\
+         Environment=NVSTX_CP006_TRUST_ANCHORS=/etc/nv-stx/providers/cp-006/trust-anchors.pem\n"
+    );
+    assert_eq!(r.service_dropin_at_start, [Some(want)]);
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, row.socket)).unwrap(),
+        "[Socket]\nSocketUser=nvstx-cp006\nSocketGroup=nvstx-agent\n"
+    );
+    assert!(!dropin(&b, CP023_SERVICE).exists());
+    assert!(!dropin(&b, "nv-stx-provider@cp-023.socket").exists());
+    assert_eq!(result(&b)["outcome"], "executed");
+}
+
+/// DENY (S4.22): cp-006's Start with only CP-023 hosted, and with cp-006 hosted but without its account, are each
+/// refused with no systemctl call and no drop-in; the socket of a hostable instance with no row (cp-005) on the same
+/// bed is still refused by the unit rule.
+#[test]
+fn ct_dep_40_cp006_start_needs_its_hosted_entry_and_account() {
+    let row = cp006();
+    let b = cp006_bed("[\"cp-023\"]");
+    put(&b, &request(row.socket, "start", &admitted(), 3));
+    denied(&b, "cp-006 is not in [providers] hosted");
+    assert!(!dropin(&b, row.service).exists());
+    let b = cp006_bed("[\"cp-006\"]");
+    accounts(&b.dir, &format!("{CP023_PW}\n"), &format!("{CP023_GR}\n"));
+    put(&b, &request(row.socket, "start", &admitted(), 3));
+    denied(&b, "service account nvstx-cp006:nvstx-cp006");
+    assert!(!dropin(&b, row.service).exists());
+    let b = cp006_bed("[\"cp-006\", \"cp-005\"]");
+    put(
+        &b,
+        &request("nv-stx-provider@cp-005.socket", "start", &admitted(), 3),
+    );
+    denied(&b, "is not a provider socket the helper may control");
 }
 
 /// The compiled table's CP-023 row keys the admitted-release rule exactly as the agent's supervisor does
@@ -2009,7 +2219,7 @@ fn cp020_rendered_drop_in_composes_with_the_template() {
         include_str!("../../../../../packaging/core/systemd/nv-stx-provider@.service");
     let fast: std::net::SocketAddr = "10.9.1.2:7446".parse().unwrap();
     let text =
-        CP020.rendered_service_dropin(D, 4242, 4243, "nvstx-cp020", "nvstx-cp020", Some(fast));
+        CP020.rendered_service_dropin(D, 4242, 4243, "nvstx-cp020", "nvstx-cp020", "", Some(fast));
     let pairs: Vec<(String, String)> = text
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with('['))

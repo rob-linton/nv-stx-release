@@ -20,10 +20,14 @@ use nv_stx_config::core_layout::{FragmentRule, parse_release_sysusers, parse_sys
 const FRAGMENT: &str = "data/sysusers.d/nv-stx-provider.conf";
 
 /// SEAM-19 §3.4's accounts table, written out: each provider account and its supplementary groups.
-const SEAM_ACCOUNTS: [(&str, &[&str]); 3] = [
+const SEAM_ACCOUNTS: [(&str, &[&str]); 6] = [
     ("nvstx-cp023", &["nvstx-mdadmin"]),
     ("nvstx-authnreference", &[]),
     ("nvstx-cp020", &[]),
+    ("nvstx-cp006", &[]),
+    // S4.28 R2b: the NVIDIA integration adapters' accounts, no supplementary group (owed: SEAM-19 §3.4 table rows)
+    ("nvstx-nvi06dts", &[]),
+    ("nvstx-nvi11bmc", &[]),
 ];
 
 /// A card's account files before any provider release: the core's agent and groups (prepare's output).
@@ -50,9 +54,12 @@ fn stage_with(b: &Bed, instance: &str, fragment: Option<&[u8]>) -> ArtifactDiges
     stage_as(b, &m, &fs)
 }
 
-/// Records the calls; on `Sysusers` it applies the installed file's `u` and `m` lines, as `systemd-sysusers` would.
+/// Records the calls; on `Sysusers` it applies the installed file's `u` and `m` lines, as `systemd-sysusers` would,
+/// and writes the result to the bed's `/etc/passwd` and `/etc/group` (root 0644), where the helper reads them. A new
+/// account gets this process's uid and gid (the only owner an unprivileged test may `fchown` a directory to).
 struct Sysusers {
     dir: PathBuf,
+    ids: (u32, u32),
     calls: Vec<Call>,
     passwd: String,
     group: String,
@@ -60,11 +67,23 @@ struct Sysusers {
 
 impl Sysusers {
     fn new(b: &Bed) -> Self {
-        Self {
+        std::fs::create_dir_all(b.dir.join("etc")).unwrap();
+        mode(&b.dir.join("etc"), 0o755);
+        let s = Self {
             dir: b.dir.clone(),
+            ids: (b.uid, b.gid),
             calls: Vec::new(),
             passwd: BASE_PASSWD.to_owned(),
             group: BASE_GROUP.to_owned(),
+        };
+        s.write();
+        s
+    }
+
+    fn write(&self) {
+        for (f, text) in [("etc/passwd", &self.passwd), ("etc/group", &self.group)] {
+            std::fs::write(self.dir.join(f), text).unwrap();
+            mode(&self.dir.join(f), 0o644);
         }
     }
 
@@ -91,10 +110,16 @@ impl Systemctl for Sysusers {
         {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f[0] {
+                // like systemd-sysusers, an account that exists already is left as it is
+                "u" if self
+                    .passwd
+                    .lines()
+                    .any(|l| l.starts_with(&format!("{}:", f[1]))) => {}
                 "u" => {
+                    let (uid, gid) = self.ids;
                     self.passwd
-                        .push_str(&format!("{}:x:989:989::/:/usr/sbin/nologin\n", f[1]));
-                    self.group.push_str(&format!("{}:x:989:\n", f[1]));
+                        .push_str(&format!("{}:x:{uid}:{gid}::/:/usr/sbin/nologin\n", f[1]));
+                    self.group.push_str(&format!("{}:x:{gid}:\n", f[1]));
                 }
                 "m" => {
                     let mut out = String::new();
@@ -111,6 +136,7 @@ impl Systemctl for Sysusers {
                 other => panic!("the stand-in applies u and m lines only, not {other}"),
             }
         }
+        self.write();
         Ok(ChildStatus::Exited(0))
     }
 }
@@ -199,6 +225,39 @@ fn ct_dep_40_every_account_the_helper_requires_comes_with_its_releases_shipped_f
     }
 }
 
+/// S4.28 R2b, ALLOW: the two NVIDIA integration adapters' accounts are missing on a fresh card and created by
+/// InstallRelease of their releases carrying the shipped fragments (`systemd-sysusers` on the installed file), each
+/// then passing UnitControl's account check. DENY: the BMC adapter's release carrying the DTS adapter's fragment
+/// (another instance's account) is refused and `systemd-sysusers` never runs.
+#[test]
+fn ct_dep_40_s428_the_integration_adapters_accounts_come_with_their_releases() {
+    for (instance, user) in [
+        ("nvi-06-dts", "nvstx-nvi06dts"),
+        ("nvi-11-bmc", "nvstx-nvi11bmc"),
+    ] {
+        assert_eq!(
+            interim_provider_service_account(instance),
+            Some((user, user))
+        );
+        let b = bed();
+        let mut s = Sysusers::new(&b);
+        assert_eq!(
+            account_check(&s, user, user),
+            Err("service_user_missing".to_owned())
+        );
+        let d = stage_with(&b, instance, Some(&shipped(instance)));
+        executed(&b, &op(1), run_sys(&b, &op(1), &install(&d), &mut s));
+        assert_eq!(s.calls, [Call::Sysusers(d)], "{instance}");
+        assert_eq!(account_check(&s, user, user), Ok(()), "{instance}");
+    }
+    let b = bed();
+    let mut s = Sysusers::new(&b);
+    let d = stage_with(&b, "nvi-11-bmc", Some(&shipped("nvi-06-dts")));
+    let r = run_sys(&b, &op(2), &install(&d), &mut s);
+    refused(&b, &op(2), r, "DEP_HELPER_REFUSED", "unknown_account");
+    assert!(s.calls.is_empty());
+}
+
 /// DENY (ii): a fragment declaring another user, a pinned id, a group outside the account's ceiling, another
 /// instance's account, a `g` line or a home is refused and `systemd-sysusers` never runs; PRESERVE: the shipped
 /// fragment on the same bed runs it once.
@@ -229,10 +288,35 @@ fn ct_dep_40_a_release_fragment_beyond_its_own_account_is_refused() {
     let r = run_sys(&b, &op(20), &install(&d), &mut s);
     refused(&b, &op(20), r, "DEP_HELPER_REFUSED", "unknown_account");
     assert!(s.calls.is_empty());
+    // S4.22: the cp-006 release may create only nvstx-cp006, in no supplementary group: not another instance's
+    // account, not nvstx-cp006 joining a group outside its ceiling (not even the one nvstx-cp023 may join), and not a
+    // pinned id
+    for (n, (text, rule)) in (30u32..).zip([
+        ("u nvstx-cp023 - - - -\n", "unknown_account"),
+        ("u nvstx-cp020 - - - -\n", "unknown_account"),
+        (
+            "u nvstx-cp006 - - - -\nm nvstx-cp006 nvstx-mdadmin\n",
+            "unknown_account",
+        ),
+        (
+            "u nvstx-cp006 - - - -\nm nvstx-cp006 nvstx-agent\n",
+            "unknown_account",
+        ),
+        ("u nvstx-cp006 987 - - -\n", "id_pinned"),
+    ]) {
+        let d = stage_with(&b, "cp-006", Some(text.as_bytes()));
+        let r = run_sys(&b, &op(n), &install(&d), &mut s);
+        refused(&b, &op(n), r, "DEP_HELPER_REFUSED", rule);
+        assert!(s.calls.is_empty(), "{text:?}: systemd-sysusers ran");
+    }
     // PRESERVE
     let d = stage_with(&b, "cp-023", Some(&shipped("cp-023")));
     executed(&b, &op(21), run_sys(&b, &op(21), &install(&d), &mut s));
     assert_eq!(s.calls, [Call::Sysusers(d)]);
+    // PRESERVE (S4.22): cp-006's shipped fragment on the same bed runs it once more
+    let d6 = stage_with(&b, "cp-006", Some(&shipped("cp-006")));
+    executed(&b, &op(22), run_sys(&b, &op(22), &install(&d6), &mut s));
+    assert_eq!(s.calls, [Call::Sysusers(d), Call::Sysusers(d6)]);
 }
 
 /// cp-020's account (§3.4 accounts table: `nvstx-cp020`, no supplementary group) has one source, the helper at
@@ -289,14 +373,146 @@ fn ct_dep_40_cp020s_release_creates_only_nvstx_cp020_in_no_group() {
     assert!(a.groups.is_empty(), "{:?}", a.groups);
 }
 
-/// DENY (ii), manifest half: a fragment in a release whose instance has no account the helper starts (cp-006), or in a
-/// plugin release, is refused before anything is written; PRESERVE: the same release without the fragment installs
-/// and runs nothing.
+/// The BMC adapter's credential directory beneath the bed, spelled out (the parent of the adapter's default
+/// credential reference `/etc/nv-stx/providers/nvi-11-bmc/bmc-credential`), not read from the compiled row.
+const BMC_DIR: &str = "etc/nv-stx/providers/nvi-11-bmc";
+
+/// `p`'s type, permission bits, uid and gid, without following a symlink.
+fn lstat(p: &Path) -> (bool, u32, u32, u32) {
+    let m = std::fs::symlink_metadata(p).unwrap();
+    (m.is_dir(), m.mode() & 0o7777, m.uid(), m.gid())
+}
+
+/// S4.28 R2b (XO q134: no operator step), ALLOW: on a fresh card (no `/etc/nv-stx/providers`), InstallRelease of the
+/// BMC adapter's release with its shipped fragment applies the account and then creates `/etc/nv-stx/providers/
+/// nvi-11-bmc/` as a directory 0700 owned by that account's uid and gid as the bed's `/etc/passwd` and `/etc/group`
+/// now hold them, its parents root 0755, with nothing inside. Idempotent: the same request again leaves it as it is
+/// and never touches a credential file placed in it (bytes and mode); a wrong mode is corrected back to 0700.
+#[test]
+fn ct_dep_40_s428_install_creates_the_bmc_credential_directory_for_its_account() {
+    let b = bed();
+    let mut s = Sysusers::new(&b);
+    let dir = b.dir.join(BMC_DIR);
+    assert!(!b.dir.join("etc/nv-stx").exists(), "a fresh card");
+    let d = stage_with(&b, "nvi-11-bmc", Some(&shipped("nvi-11-bmc")));
+    executed(&b, &op(1), run_sys(&b, &op(1), &install(&d), &mut s));
+    assert_eq!(s.calls, [Call::Sysusers(d)]);
+    let account = parse_passwd(&std::fs::read_to_string(b.dir.join("etc/passwd")).unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == "nvstx-nvi11bmc")
+        .unwrap();
+    let gid = parse_group(&std::fs::read_to_string(b.dir.join("etc/group")).unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|g| g.name == "nvstx-nvi11bmc")
+        .unwrap()
+        .gid;
+    assert_eq!(lstat(&dir), (true, 0o700, account.uid, gid));
+    for p in ["etc/nv-stx", "etc/nv-stx/providers"] {
+        assert_eq!(lstat(&b.dir.join(p)), (true, 0o755, b.uid, b.gid), "{p}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // re-run: the operator's credential file inside is never opened, rewritten or re-moded
+    let cred = dir.join("bmc-credential");
+    std::fs::write(&cred, b"not-a-real-secret").unwrap();
+    mode(&cred, 0o600);
+    executed(&b, &op(2), run_sys(&b, &op(2), &install(&d), &mut s));
+    assert_eq!(lstat(&dir), (true, 0o700, account.uid, gid));
+    assert_eq!(std::fs::read(&cred).unwrap(), b"not-a-real-secret");
+    assert_eq!(perm(&cred), 0o600);
+    // a wrong mode is corrected, still without touching the file
+    mode(&dir, 0o755);
+    executed(&b, &op(3), run_sys(&b, &op(3), &install(&d), &mut s));
+    assert_eq!(lstat(&dir), (true, 0o700, account.uid, gid));
+    assert_eq!(std::fs::read(&cred).unwrap(), b"not-a-real-secret");
+    assert_eq!(perm(&cred), 0o600);
+}
+
+/// S4.28 R2b, DENY: a symlink (to a directory elsewhere) or a regular file planted at `/etc/nv-stx/providers/
+/// nvi-11-bmc` refuses InstallRelease; the link is never followed (its target's mode is unchanged) and neither it nor
+/// the file is removed. PRESERVE: with the planted entry gone, the same request creates the directory.
+#[test]
+fn ct_dep_40_s428_a_symlink_or_file_at_the_credential_directory_refuses() {
+    let b = bed();
+    let mut s = Sysusers::new(&b);
+    let providers = b.dir.join("etc/nv-stx/providers");
+    std::fs::create_dir_all(&providers).unwrap();
+    for p in ["etc/nv-stx", "etc/nv-stx/providers"] {
+        mode(&b.dir.join(p), 0o755);
+    }
+    let elsewhere = b.dir.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    mode(&elsewhere, 0o755);
+    let dir = b.dir.join(BMC_DIR);
+    symlink(&elsewhere, &dir).unwrap();
+    let d = stage_with(&b, "nvi-11-bmc", Some(&shipped("nvi-11-bmc")));
+    let r = run_sys(&b, &op(1), &install(&d), &mut s);
+    refused(
+        &b,
+        &op(1),
+        r,
+        "DEP_HELPER_REFUSED",
+        "is not a directory reached without a symlink",
+    );
+    assert!(
+        std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        perm(&elsewhere),
+        0o755,
+        "the link's target was never re-moded"
+    );
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::write(&dir, b"planted").unwrap();
+    mode(&dir, 0o644);
+    let r = run_sys(&b, &op(2), &install(&d), &mut s);
+    refused(
+        &b,
+        &op(2),
+        r,
+        "DEP_HELPER_REFUSED",
+        "is not a directory reached without a symlink",
+    );
+    assert_eq!(std::fs::read(&dir).unwrap(), b"planted");
+    assert_eq!(perm(&dir), 0o644);
+    // PRESERVE
+    std::fs::remove_file(&dir).unwrap();
+    executed(&b, &op(3), run_sys(&b, &op(3), &install(&d), &mut s));
+    assert_eq!(lstat(&dir), (true, 0o700, b.uid, b.gid));
+}
+
+/// S4.28 R2b, DENY: the DTS adapter reads no credential, so InstallRelease of its release applies its account and
+/// creates no credential directory (nothing under `/etc/nv-stx`); PRESERVE: the BMC adapter's release on the same bed
+/// creates only its own.
+#[test]
+fn ct_dep_40_s428_the_dts_release_gets_no_credential_directory() {
+    let b = bed();
+    let mut s = Sysusers::new(&b);
+    let d = stage_with(&b, "nvi-06-dts", Some(&shipped("nvi-06-dts")));
+    executed(&b, &op(1), run_sys(&b, &op(1), &install(&d), &mut s));
+    assert_eq!(s.calls, [Call::Sysusers(d)]);
+    assert!(!b.dir.join("etc/nv-stx").exists());
+    let d = stage_with(&b, "nvi-11-bmc", Some(&shipped("nvi-11-bmc")));
+    executed(&b, &op(2), run_sys(&b, &op(2), &install(&d), &mut s));
+    let names: Vec<String> = std::fs::read_dir(b.dir.join("etc/nv-stx/providers"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["nvi-11-bmc"]);
+}
+
+/// DENY (ii), manifest half: a fragment in a release whose instance has no account the helper starts (cp-005; S4.22
+/// gave cp-006 one), or in a plugin release, is refused before anything is written; PRESERVE: the same release without
+/// the fragment installs and runs nothing.
 #[test]
 fn ct_dep_40_a_fragment_outside_a_provider_with_an_account_writes_nothing() {
     let b = bed();
     let mut s = Sysusers::new(&b);
-    let d = stage_with(&b, "cp-006", Some(&shipped("cp-023")));
+    let d = stage_with(&b, "cp-005", Some(&shipped("cp-023")));
     let r = run_sys(&b, &op(1), &install(&d), &mut s);
     refused(&b, &op(1), r, "DEP_HELPER_REFUSED", "no service account");
     no_release(&b, &d);
@@ -310,7 +526,7 @@ fn ct_dep_40_a_fragment_outside_a_provider_with_an_account_writes_nothing() {
     no_release(&b, &d);
     assert!(s.calls.is_empty());
     // PRESERVE: no fragment, no account step
-    let d = stage_with(&b, "cp-006", None);
+    let d = stage_with(&b, "cp-005", None);
     executed(&b, &op(3), run_sys(&b, &op(3), &install(&d), &mut s));
     assert!(s.calls.is_empty());
 }

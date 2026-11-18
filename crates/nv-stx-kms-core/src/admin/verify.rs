@@ -263,13 +263,13 @@ pub fn verify_admin_request(
                 key: KeyVersionTarget { key_id, version },
                 // S4.3: storage's census, bound by the storage-signed assertion's op_digest (absent: not complete)
                 census: body.campaign_complete().then(|| {
-                    let c = body
-                        .census
-                        .as_ref()
-                        .map_or((0, 0), |c| (c.census_at_ms, c.oldest_open_staging_ms));
+                    let c = body.census.as_ref().map_or((0, 0, 0), |c| {
+                        (c.census_at_ms, c.oldest_open_staging_ms, c.census_until_ms)
+                    });
                     CompleteCensus {
                         census_at_ms: c.0,
                         oldest_open_staging_ms: (c.1 != 0).then_some(c.1),
+                        census_until_ms: c.2,
                     }
                 }),
             }

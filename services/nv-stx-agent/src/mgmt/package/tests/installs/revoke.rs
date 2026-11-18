@@ -997,7 +997,7 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
         Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
     );
     set.reconcile(&p.journal);
-    let [s23, _, _, _, _] = set.statuses();
+    let [s23, _, _, _, _, _] = set.statuses();
     assert_eq!(
         s23.get(),
         crate::mgmt::providers::ProviderState::NotInstalled

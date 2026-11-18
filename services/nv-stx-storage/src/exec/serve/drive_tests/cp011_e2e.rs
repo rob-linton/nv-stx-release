@@ -507,6 +507,10 @@ impl RecordSealer for TamperingSealer {
         }
         Ok(())
     }
+
+    fn last_lease_deadline_boottime_ns(&self) -> Option<u64> {
+        self.inner.last_lease_deadline_boottime_ns()
+    }
 }
 
 /// Flips one byte of the only place `window` occurs in the pool's segment files, in place (no CRC rewritten).
@@ -570,6 +574,20 @@ async fn put_publish(
         s.write(w, &mut rids).await.unwrap();
     }
     let ready = s.finish().unwrap();
+    // S4.3 C2 (R-S43C1-c): every caller seals with CP-011's sealer (wrapped or not), which reports its pool lease's
+    // local deadline: a CLOCK_BOOTTIME reading within one lease TTL ceiling of now
+    let d = ready
+        .oldest_lease_deadline_ns()
+        .expect("CP-011's sealer reports its lease deadline");
+    {
+        use nv_stx_locks::time::MonotonicClock;
+        let now = crate::exec::put::LeaseClock.boottime_ns();
+        let ceiling = u64::from(nv_stx_kms_client::retire::LEASE_TTL_CEILING_MS) * 1_000_000;
+        assert!(
+            d <= now + ceiling && d + ceiling >= now,
+            "deadline {d} against now {now}"
+        );
+    }
     let sha = *ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes([0x61 + n; 16]).unwrap();
     let verdict = ready
@@ -578,6 +596,8 @@ async fn put_publish(
     publish(
         md,
         &PublishRequest {
+            // S4.3 C2: the product's guard (its G, D and boot clock), inside G here, so the PUT publishes
+            lease_guard: crate::exec::put::lease_guard(ready.oldest_lease_deadline_ns()),
             retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
                 None,
             ),
