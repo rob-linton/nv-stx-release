@@ -3391,6 +3391,11 @@ impl RecordKey for PrincipalKey {
         let system_subject = self.home.is_none()
             && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
             && scope.binding_subject() == Some(&self.principal);
+        // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's LimitsAdmin scope names its own actor's row at the system home,
+        // the role check's one System 0x04 read (SEAM-21 INV-ADM-19): one exact key, never another principal
+        let limits_actor_system = self.home.is_none()
+            && crate::admin_audit::is_tenant_limits_admin(scope)
+            && scope.profile_actor() == Some(&self.principal);
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
         // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
         if !own_actor
@@ -3398,6 +3403,7 @@ impl RecordKey for PrincipalKey {
             && !account_lookup_scope(scope)
             && !authz_subject
             && !system_subject
+            && !limits_actor_system
         {
             cluster_session_scope(scope)?;
         }
@@ -4063,6 +4069,75 @@ impl Record for crate::records::idempotency::IdempotencyRecord {
         // key is refused, never replayed for this one
         let (actor_id, idem_key) = self.key_fields()?;
         Ok(Some(IdempotencyRecordKey { actor_id, idem_key }))
+    }
+}
+
+/// The administrative AdminIdempotency family tag (§3.4.6 `0x0B`, tenant or system scope; ADMIN §3 L100).
+pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
+
+/// (S4.2-B, WP-D3-02 task 5) AdminIdempotency `0x0B` key (§3.4.6): `(actor_id:id128, idem_key:esc)` under a tenant's
+/// administrative header `01 20 01 ‖ tenant`, the same tuple and `idem_key` text as the namespace family's
+/// [`IdempotencyRecordKey`]. Only a tenant target's `LimitsAdmin` scope builds it, for its own actor only, under its own
+/// tenant: any other scope, actor or header answers `MD_SCOPE_VIOLATION`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminIdempotencyKey {
+    pub actor_id: [u8; 16],
+    pub idem_key: String,
+}
+
+impl RecordKey for AdminIdempotencyKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (S4.2-B) the tenant target's own actor under its own tenant, one exact key
+        let tenant = match scope.tenant {
+            Some(t) if crate::admin_audit::is_tenant_limits_admin(scope) => t,
+            _ => return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
+        };
+        if scope.profile_actor.map(|a| *a.as_bytes()) != Some(self.actor_id) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut k = KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*tenant.as_bytes()),
+            FAMILY_ADMIN_IDEMPOTENCY,
+        )?;
+        // the namespace family's tail rules: 16-128 bytes of [A-Za-z0-9._~-]
+        IdempotencyRecordKey {
+            actor_id: self.actor_id,
+            idem_key: self.idem_key.clone(),
+        }
+        .tail(&mut k)?;
+        Ok(k.finish()?)
+    }
+}
+
+/// (S4.2-B) An AdminIdempotency `0x0B` record: the namespace family's [`IdempotencyRecord`] body, schema and rules
+/// unchanged (the SEAM-03 1.0 D3-b ruling: "the existing 0x0B codec and replay and fingerprint rules"), stored under a
+/// tenant's administrative header.
+///
+/// [`IdempotencyRecord`]: crate::records::idempotency::IdempotencyRecord
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminIdempotencyRecord(pub crate::records::idempotency::IdempotencyRecord);
+
+impl Record for AdminIdempotencyRecord {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_ADMIN_IDEMPOTENCY;
+    const SCHEMA_ID: u16 = <crate::records::idempotency::IdempotencyRecord as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION;
+    type Key = AdminIdempotencyKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(&self.0)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION,
+        )?;
+        Ok(Self(bodies::decode_body(body)?))
+    }
+    fn self_key(&self) -> Result<Option<AdminIdempotencyKey>, MdError> {
+        // SEAM-03 INV-MD-38: as the namespace family's, a record stored under another actor or key is refused
+        let (actor_id, idem_key) = self.0.key_fields()?;
+        Ok(Some(AdminIdempotencyKey { actor_id, idem_key }))
     }
 }
 
@@ -5827,9 +5902,11 @@ impl<R: Record> ScopedRange<R> {
         // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named); (S5.8 slice 1,
         // nv-stx5's ruling of 15 November 2026, item 4 (b)) the one administrative range: a RoleBindingRead scope's
         // System RoleBinding 0x06 rows, never a tenant's, with no lead
+        // (S4.2-B) and a tenant target's LimitsAdmin scope's, its role check's one bounded range of the System rows
         let system_bindings = R::DOMAIN == DomainClass::Administrative
             && R::FAMILY == crate::records::role_binding::FAMILY_ROLE_BINDING
-            && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
+            && (cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
+                || crate::admin_audit::is_tenant_limits_admin(scope))
             && self.lead.is_none()
             && self.lead_byte.is_none();
         if R::DOMAIN != DomainClass::Namespace && !system_bindings {

@@ -1038,6 +1038,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A request's causal explanation, read from the local span spools (no route).",
     ),
+    offline(
+        "development.traces",
+        &["development", "traces"],
+        &[
+            Arg::req("--mount", "path"),
+            Arg::opt("--request", "request_id"),
+            Arg::opt("--limit", "count"),
+            Arg::opt("--after", "count"),
+        ],
+        "One bounded page (at most 10,000) of the local span spools' lines, optionally of one request (no route).",
+    ),
     local(
         AdminLocal,
         "core.update",

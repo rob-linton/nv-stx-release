@@ -100,6 +100,9 @@ pub(crate) struct RecoveryLive {
     pub(crate) scope: NamespaceScope,
     pub(crate) namespace: Option<LiveNamespace>,
     pub(crate) buckets: HashMap<BucketId, BucketContext>,
+    /// S6.24 slice 1: the buckets of [`Self::buckets`] whose stored versioning is not Unversioned, read in the same
+    /// snapshots. Their carriers take the versioned replay rule ([`replay_one`]): the marker first, never Superseded.
+    pub(crate) versioned: std::collections::HashSet<BucketId>,
 }
 
 impl LiveAuthority for RecoveryLive {
@@ -600,6 +603,9 @@ pub(crate) struct Replayed {
     /// Answered PUTs whose record was refused permanently on consecutive start attempts: never published, bytes kept,
     /// reported (XO follow-up to review M3).
     pub(crate) quarantined: u64,
+    /// S6.24 slice 1 (d): carriers of a versioned bucket under a newer head whose marker is absent: kept unpublished
+    /// for a later start (slice 2 publishes them noncurrent), never dropped; each with an ERROR alarm.
+    pub(crate) kept_versioned: u64,
     /// E3: published v1 metas (written before E3, no audit IDs), whose T1 event got a fresh ID.
     pub(crate) v1_audit_ids_reminted: u64,
     /// S6.23 (XO design B): answered PUTs the membership fence refused (this node was released), HELD: never withdrawn,
@@ -704,7 +710,8 @@ pub(crate) fn carrier_segments(
 /// S6.23 (XO design B): a HELD record (`Replayed::held`, `held_unresolved`, a superseded withdrawal awaiting its
 /// FINAL) does not stop the floor: only its own segments stay off it ([`ReplayPort::held`], [`floor_segments`]).
 pub(crate) fn floor_may_advance(n: &Replayed) -> bool {
-    n.refused == 0 && n.quarantined == 0
+    // S6.24 slice 1 (d): a kept versioned carrier is read again by every later start, as a refused one is
+    n.refused == 0 && n.quarantined == 0 && n.kept_versioned == 0
 }
 
 /// S6.23 (XO design B, per-record holds): the segments of `scanned` a start settles onto the replay floor when its
@@ -1657,6 +1664,20 @@ fn replay_one(
     } else {
         decision
     };
+    // SEAM-05 INV-IO-44: S6.24 slice 1 (d), a carrier of a versioned bucket is never called Superseded: under S3
+    // versioning a newer head does not end an acked version. Its marker is read first (the Publish arm): Committed is
+    // settled (never resurrected, a DELETE of that version included), Absent under a newer head is kept with an alarm
+    // (fail closed; slice 2 publishes it noncurrent), Absent under an older or no head is published as before.
+    // Unversioned carriers are unchanged
+    let newer_head = decision == Decision::Superseded
+        && part.is_none()
+        && m.complete.is_none()
+        && live.versioned.contains(&n.bucket);
+    let decision = if newer_head {
+        Decision::Publish
+    } else {
+        decision
+    };
     match decision {
         Decision::Current => out.current = out.current.saturating_add(1),
         Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
@@ -1669,7 +1690,7 @@ fn replay_one(
             // earlier record) is replayed with its whole chain, walked only once its marker reads Absent
             let v6 = !m.carrier_is_object && m.chain.is_some();
             let v5 = !m.carrier_is_object && !m.earlier.is_empty() && !v6;
-            if !m.carrier_is_object && !v5 && !v6 {
+            if !m.carrier_is_object && !v5 && !v6 && !newer_head {
                 tracing::error!(
                     namespace = %live.scope.namespace,
                     "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
@@ -1786,6 +1807,8 @@ fn replay_one(
                 staged_event_id: None,
                 part,
                 complete,
+                // S6.24 slice 1: a carrier holds no disposition (slice 3); the replay decides by its bucket's state
+                disposition: None,
             };
             // R3: the marker under this CommitId, read only, before any write
             match port.marker(&job).map_err(|e| step_failed("marker", e))? {
@@ -1817,6 +1840,25 @@ fn replay_one(
                          never be published: a named loss unless that DELETE's WARN names its commit"
                     );
                     out.withdrawn = out.withdrawn.saturating_add(1);
+                }
+                // S6.24 slice 1 (d): absent under a newer head in a versioned bucket: kept, never dropped and never
+                // published over the newer version (slice 2's noncurrent publication), its segments off the replay
+                // floor and its bucket held, so every later start reads it again
+                MarkerState::Absent if newer_head => {
+                    tracing::error!(
+                        code = %io::IO_INTEGRITY_FAILURE,
+                        namespace = %live.scope.namespace,
+                        bucket = ?n.bucket,
+                        key = %super::bench_ack::redacted_key(job.put.key.as_bytes()),
+                        generation = ?n.generation,
+                        commit_id = %hex16(n.commit_id.as_bytes()),
+                        committed_at_ns = m.committed_at_ns,
+                        "S6.24 INTEGRITY ALARM: an answered PUT of a versioned bucket is unpublished under a newer \
+                         version (marker absent); kept for a later start, never dropped, its segments off the replay \
+                         floor"
+                    );
+                    out.kept_versioned = out.kept_versioned.saturating_add(1);
+                    port.left_unpublished(n.bucket);
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
