@@ -638,6 +638,26 @@ fn an_increase_reissues_at_generation_two_and_a_decrease_is_refused() {
     assert_eq!(doc_generation(&mem, 2), 2);
 }
 
+/// #3002 review M1 (MAJOR, XO 18 Nov): two PUTs at the same `If-Match` race. B passes its PRE check (transaction 6);
+/// A (6000) then commits every step and its document before B's issue (transaction 7); B (8192) issues, and its
+/// document write is refused `ERR_REVISION_CONFLICT`. DENY: what the namespace ENFORCES (its GrantInstance `0x62` and
+/// shard `0x61`) stays the winner's configured document. A PUT refused for a revision conflict never leaves
+/// enforcement above the document (SEAM-21 §3.8.3 enforced-first).
+#[test]
+fn deny_a_put_that_loses_the_document_race_leaves_enforcement_at_the_winners_document() {
+    let mem = owned();
+    put(&mem, 2, 0, 4096, 31).unwrap();
+    mem.on_begin(7, |m| {
+        let a = put(m, 2, 1, 6000, 32).unwrap();
+        assert_eq!((a.generation, a.replayed), (2, false));
+    });
+    assert_eq!(code(put(&mem, 2, 1, 8192, 33)), err::ERR_REVISION_CONFLICT);
+    assert_eq!(doc_generation(&mem, 2), 2);
+    let i = instance(&mem, 2, grant_id_of(2)).unwrap();
+    assert_eq!(i.amounts, max(6000));
+    assert_eq!(shard(&mem, 2).unwrap().allowance, 6000);
+}
+
 /// Envelope (SEAM-21 INV-ADM-04): with the tenant's ceiling at 10000, namespace 2's grant of 6000 fits and writes the
 /// envelope from the tenant's document; DENY namespace 3's 6000 (Σ 12000 over the envelope, each within the tenant
 /// ceiling alone) with `ADM_PARENT_LIMIT` and nothing written; ALLOW namespace 3's 4000, which leaves the envelope's
