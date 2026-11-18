@@ -395,6 +395,8 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         assert_eq!(v["op"], "ext.hook");
         assert_eq!(v["status"], status);
         assert_eq!(v["correlation"], "31".repeat(16));
+        // S3.7: the delivered version (commit 0x31's generation, 0x41), the join to its PUT's publication line
+        assert_eq!(v["version_generation"], "41".repeat(16));
         assert_eq!(v["ext"]["hook"], "object.committed");
         assert_eq!(v["ext"]["package_digest"], "d7".repeat(32));
         assert!(v["ext"]["binding_generation"].is_null());
@@ -424,6 +426,65 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     sink.sync();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     let _ = std::fs::remove_dir_all(&mount);
+}
+
+/// S3.7 (WP-D2-07 task 3; SEAM-20 §3.28 `ext.outbox.duplicate`, CT-ERR-30 functional half): an armed event is
+/// delivered a second time after the events behind it, and the job feed applies it once: the duplicate finds the
+/// event's job ended and calls no provider. PRESERVE: an unarmed key is delivered once, and an unarmed feed delivers no
+/// duplicate; the cursor moves past both events either way.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn an_armed_outbox_duplicate_is_delivered_again_and_applied_once() {
+    let run = |armed: bool| {
+        let (mem, c) = (Mem::default(), ctx());
+        for (order, k) in [(1, &b"dup/a"[..]), (2, &b"k2"[..])] {
+            emitted(
+                &mem,
+                P,
+                order,
+                EventClass::ObjectCommitted,
+                committed(k, 0x50 + u8::try_from(order).unwrap(), 1)
+                    .encode()
+                    .unwrap(),
+            );
+        }
+        let (f, s) = feed();
+        let f = if armed {
+            f.with_duplicates(crate::exec::failpoint::outbox_duplicates(
+                "io.w7.after_ack=x/, ext.outbox.duplicate=dup/",
+            ))
+        } else {
+            f
+        };
+        s.answers.lock().unwrap().extend([TAKEN, TAKEN, TAKEN]);
+        f.committed(&c, bucket(), P);
+        let r = block_on(f.run_once(&mem));
+        (r, keys(&s), acked(&mem, &c))
+    };
+    let (r, seen, acked_to) = run(true);
+    assert_eq!((r.delivered, r.duplicated), (2, 1), "{r:?}");
+    // applied once: the provider saw each event once, in commit order
+    assert_eq!(seen, [b"dup/a".to_vec(), b"k2".to_vec()]);
+    assert_eq!(acked_to, 2);
+    let (r, seen, acked_to) = run(false);
+    assert_eq!((r.delivered, r.duplicated), (2, 0), "{r:?}");
+    assert_eq!(seen, [b"dup/a".to_vec(), b"k2".to_vec()]);
+    assert_eq!(acked_to, 2);
+}
+
+/// S3.7 (WP-D2-07 task 3): `ext.outbox.duplicate=<prefix>` items arm the feed, an empty prefix arms nothing, and the
+/// W6/W7 parser leaves the feed's item alone (so it is never logged as an unknown point there).
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn the_outbox_duplicate_failpoint_parses_its_own_items_only() {
+    use crate::exec::failpoint::{Failpoints, outbox_duplicates};
+    assert_eq!(
+        outbox_duplicates("ext.outbox.duplicate=a/, io.w6.before_commit=x, ext.outbox.duplicate=b"),
+        [b"a/".to_vec(), b"b".to_vec()]
+    );
+    assert!(outbox_duplicates("ext.outbox.duplicate=, ext.outbox.duplicate").is_empty());
+    assert!(outbox_duplicates("io.w6.before_commit=x").is_empty());
+    assert!(!Failpoints::parse("ext.outbox.duplicate=a/").armed());
 }
 
 fn hex_str(b: &[u8]) -> String {
