@@ -103,7 +103,7 @@ async fn locked_level<T: BucketAdminTxn>(
     bucket: BucketId,
 ) -> Result<(MovedLevel, bool), MdError> {
     let dimension = DimensionCode::LOGICAL_TOTAL_BYTES.0;
-    // SEAM-21 nv-stx8 condition (2): every shard present under the bucket's prefix, never an assumed count
+    // SEAM-21 INV-ADM-03: (nv-stx8 condition (2)) every shard present under the bucket's prefix, never an assumed count
     let present = txn
         .scan(
             &ScopedRange::<UsageCounterShard>::bucket_shards(&bucket),

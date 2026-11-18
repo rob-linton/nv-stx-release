@@ -554,7 +554,7 @@ fn s419_t3_a_request_outside_its_scope_is_refused_before_any_read() {
 }
 
 // ---- S4.19 PR-B: the owner level moves with the bucket; capacity; AttributionTransfer evidence ----
-// SEAM-21 INV-ADM-15 CT-ADM-14 (unit halves): deny and allow pairs below. SEAM-25 INV-BIL-22: one evidence row per
+// SEAM-21 INV-ADM-15: CT-ADM-14 unit halves, deny and allow pairs below. SEAM-25 INV-BIL-22: one evidence row per
 // committed metered transfer, none when metering is off or the transfer is replayed or refused.
 
 /// [`ROOT`]'s second bucket (counted, 100 bytes), so its sum never reaches zero by the transfer alone.
