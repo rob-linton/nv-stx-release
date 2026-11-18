@@ -1040,6 +1040,10 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
+        (
+            "job reprocess",
+            client.job_create_head(&namespace_text(), key, 2).unwrap(),
+        ),
         ("index list", get(index_list_command())),
         (
             "bucket versions",
@@ -6144,8 +6148,8 @@ fn s39_5_the_job_reprocess_verb_parses_and_sends_its_target() {
     };
     assert_eq!(parse(&base), Ok(command(None)));
     assert_eq!(
-        parse(&[&base[..], &["--idempotency-key", "k-1"]].concat()),
-        Ok(command(Some("k-1")))
+        parse(&[&base[..], &["--idempotency-key", "job-reprocess-key-0001"]].concat()),
+        Ok(command(Some("job-reprocess-key-0001")))
     );
     assert!(USAGE.contains("job reprocess --namespace <namespace_id> --bucket-id <bucket_id>"));
     let long = "k".repeat(1025);
@@ -6177,7 +6181,7 @@ fn s39_5_the_job_reprocess_verb_parses_and_sends_its_target() {
         r#"{{"job_id":"jb_00000000000000000000000001","state":"queued","hook":"job.requested","bucket_id":"{bk}","version_id":"null"}}"#
     );
     let (code, _, lines) = run_seq(
-        command(Some("k-1")),
+        command(Some("job-reprocess-key-0001")),
         Output::Json,
         vec![(201, view)],
         "job-reprocess",
@@ -6190,7 +6194,7 @@ fn s39_5_the_job_reprocess_verb_parses_and_sends_its_target() {
     // DENY: storage's concealed refusal is a 404 problem
     let problem = r#"{"type":"about:blank","title":"Not Found","status":404,"code":"not_found","detail_code":"ERR_CONCEALED_NOT_FOUND"}"#;
     let (code, _, _) = run_seq(
-        command(Some("k-1")),
+        command(Some("job-reprocess-key-0001")),
         Output::Json,
         vec![(404, problem.to_owned())],
         "job-reprocess-404",
