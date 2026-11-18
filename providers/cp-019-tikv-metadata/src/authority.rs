@@ -1616,6 +1616,10 @@ impl crate::read_snapshot::SnapshotSource for TikvAuthority {
     async fn raw_snapshot(&self, at: Option<u64>) -> Result<(u64, TikvPolicySnapshot), MdError> {
         self.snapshot_at(at).await
     }
+
+    fn gc_lease(&self) -> Option<std::sync::Arc<crate::gc_safepoint::BrokerLease>> {
+        self.gc.clone()
+    }
 }
 
 impl TikvAuthority {
@@ -4816,6 +4820,8 @@ impl TikvTxn<'_> {
                     Op::Put {
                         header: ValueHeader {
                             required_caps: v.required_caps(),
+                            // (S4.19 PR-A) the body's own version: an older one when it needs no newer field
+                            schema_version: v.schema_version(),
                             ..header_of::<R>(&self.scope)?
                         },
                         body,

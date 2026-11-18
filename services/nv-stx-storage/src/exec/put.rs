@@ -42,7 +42,9 @@ use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz,
 use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
+use nv_stx_locks::time::MonotonicClock;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::lease_guard::{LeaseGuard, PublicationTiming};
 use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
@@ -564,6 +566,36 @@ fn abandoned(reason: AbandonReason) -> PutRefused {
         ),
         AbandonReason::Order | AbandonReason::Fenced => out_of_order(),
     }
+}
+
+/// S4.3 C2 (SEAM-03 ruling R-S43C1-c): the G and D storage hands the publication guard, the KMS's own numbers (one
+/// definition, `nv_stx_kms_proto::retire`, read by the KMS's RetireKey gate too).
+pub(crate) const PUBLICATION_TIMING: PublicationTiming = PublicationTiming {
+    grace_ms: nv_stx_kms_client::retire::PUBLISH_GRACE_MS,
+    commit_max_ms: nv_stx_kms_client::retire::PUBLICATION_COMMIT_MAX_MS,
+};
+
+/// `CLOCK_BOOTTIME`, the clock a pool lease's `local_deadline` is kept on (SEAM-15 §3.11.1, SEAM-06 `MonotonicClock`),
+/// which the publication guard reads; never a wall clock or trusted time.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LeaseClock;
+
+impl MonotonicClock for LeaseClock {
+    fn boottime_ns(&self) -> u64 {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        let s = u64::try_from(t.tv_sec).unwrap_or(0);
+        let ns = u64::try_from(t.tv_nsec).unwrap_or(0);
+        s.saturating_mul(1_000_000_000).saturating_add(ns)
+    }
+}
+
+/// S4.3 C2: the publication guard of a body whose sealed records' oldest DEK lease deadline is `oldest` (a
+/// `PutReady::oldest_lease_deadline_ns`), under [`PUBLICATION_TIMING`] and [`LeaseClock`]; `None` (unguarded) for a
+/// body with none. Only a publication before its answer takes one: an answered one-sync publication passes `None` and
+/// is marked `answered` (`bench_ack::publish_request`), which object-io never refuses for a lease.
+pub(crate) fn lease_guard(oldest: Option<u64>) -> Option<LeaseGuard<'static>> {
+    static CLOCK: LeaseClock = LeaseClock;
+    oldest.map(|d| LeaseGuard::new(d, PUBLICATION_TIMING, &CLOCK))
 }
 
 /// The status of an engine or publication error, by its SEAM-20 effect and kind.
@@ -2198,6 +2230,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 return PutAnswer::Refused(self.abandon(r));
             }
             let staged = PublishRequest {
+                // S4.3 C2 (R-S43C1-c): the part is committed before its answer, so its sealed records' leases guard it
+                lease_guard: lease_guard(ready.oldest_lease_deadline_ns()),
                 ctx: &self.ctx,
                 put: &self.req,
                 verdict: &prepared.verdict,
@@ -2329,6 +2363,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         #[cfg(not(feature = "data-path"))]
         let publish_gate: Option<&dyn PublishGate> = gate.as_ref().map(|g| g as &dyn PublishGate);
         let req = PublishRequest {
+            // S4.3 C2 (R-S43C1-c): a two-sync PUT (a CopyObject destination too) publishes before its answer, so its
+            // sealed records' leases guard it
+            lease_guard: lease_guard(ready.oldest_lease_deadline_ns()),
             ctx: &self.ctx,
             put: &self.req,
             verdict: &prepared.verdict,

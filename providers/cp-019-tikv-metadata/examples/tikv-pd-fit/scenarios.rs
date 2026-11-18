@@ -3411,7 +3411,10 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
-    out.push(("s21_abandon_race", s21_abandon_race(auth, &a, bucket).await));
+    out.push((
+        "s21_abandon_race",
+        Box::pin(s21_abandon_race(auth, &a, bucket)).await,
+    ));
     out.push((
         "s22_writer_lock_ahead",
         s22_writer_lock_ahead(auth, raw, &a, bucket).await,
@@ -4378,6 +4381,7 @@ async fn s42_listing_vs_delete_bucket(
                 created_at_ns: 1_700_000_000_000_000_000,
                 commit_id: ids(CommitId::from_bytes(run_bytes(0xC1)?), "commit")?,
                 object_lock: None,
+                metered: false,
             },
         ))
         .await,
@@ -5848,6 +5852,7 @@ async fn s43_listing_after_delete_bucket_lock(
                 created_at_ns: 1_700_000_000_000_000_000,
                 commit_id: ids(CommitId::from_bytes(run_bytes(0xC3)?), "commit")?,
                 object_lock: None,
+                metered: false,
             },
         ))
         .await,

@@ -1649,6 +1649,7 @@ fn x_deletes(
                     withdraw_chunks: &[],
                     versioning: None,
                     marker_generation: None,
+                    metered: false,
                 },
             )
             .expect("the key DELETE commits");
@@ -1988,6 +1989,7 @@ fn x_deletes_k1_and_k2(
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            metered: false,
         },
         stamp,
     )
