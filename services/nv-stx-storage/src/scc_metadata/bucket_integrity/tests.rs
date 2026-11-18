@@ -188,7 +188,7 @@ fn event() -> IntegrityEvent {
 }
 
 /// The T1 row CP-019 commits: an `audit.required` draft in partition 0 carrying a `mgt.bucket.integrity_updated` event
-/// the SEAM-18 codec accepts, action 118, in this namespace's T1 stream, target the bucket, with the generations, the
+/// the SEAM-18 codec accepts, action 125, in this namespace's T1 stream, target the bucket, with the generations, the
 /// asked setting and the key's fingerprint; a no-op's equal generations are accepted, a skipped one is refused.
 #[test]
 fn q143_the_audit_draft_carries_this_namespaces_t1_integrity_event() {
@@ -203,7 +203,7 @@ fn q143_the_audit_draft_carries_this_namespaces_t1_integrity_event() {
     let d = nv_stx_telemetry::audit::decode(&draft.data).unwrap();
     assert_eq!(d.kind().to_string(), "mgt.bucket.integrity_updated");
     let ev = d.event();
-    assert_eq!(ev.action, 118);
+    assert_eq!(ev.action, 125);
     let target = ev.target.as_ref().unwrap();
     assert_eq!(
         (target.resource_kind.as_str(), target.resource_id.as_slice()),

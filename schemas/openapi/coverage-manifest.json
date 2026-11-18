@@ -431,7 +431,7 @@
         "never CRC-32C, refused rather than downgraded), so storage computes and stores the whole-body SHA-256 also for UNSIGNED-PAYLOAD clients;",
         "storage does not enforce the flag.",
         "A change advances the bucket policy generation and its stripes;",
-        "the change, its idempotency record and its T1 mgt.bucket.integrity_updated row (0x00070017, audit_code 118) commit in one transaction;",
+        "the change, its idempotency record and its T1 mgt.bucket.integrity_updated row (0x00070017, audit_code 125) commit in one transaction;",
         "asking for the current state advances nothing.",
         "Clearing rewrites no object.",
         "An older release cannot read a bucket with this flag set;",

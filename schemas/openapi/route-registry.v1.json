@@ -2660,7 +2660,7 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": 118,
+      "audit_code": 125,
       "request_schema": "BucketIntegrityUpdate",
       "response_schema": "BucketIntegrityView",
       "openapi": {

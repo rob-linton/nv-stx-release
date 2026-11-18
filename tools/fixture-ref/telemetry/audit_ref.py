@@ -1035,9 +1035,9 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
-# q143 PR 3: PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity's T1 record, action 118 (SEAM-17 MGT
+# q143 PR 3: PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity's T1 record, action 125 (SEAM-17 MGT
 # audit_code)
-K_BUCKET_INTEGRITY_UPDATED, BUCKET_INTEGRITY_UPDATE = 0x00070017, 118
+K_BUCKET_INTEGRITY_UPDATED, BUCKET_INTEGRITY_UPDATE = 0x00070017, 125
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)

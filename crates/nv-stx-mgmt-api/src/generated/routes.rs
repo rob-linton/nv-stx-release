@@ -1905,7 +1905,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: Some(118),
+        audit_code: Some(125),
     },
     crate::route::RouteSpec {
         operation: crate::route::OperationName("namespaces.observability.racks.read"),

@@ -42,7 +42,7 @@ pub(crate) const OP_BUCKET_INTEGRITY_UPDATE: &str = "metadata.bucket_integrity.u
 /// The route's registry operation (SEAM-17), recorded in the idempotency record and the audit details.
 const INTEGRITY_OPERATION: &str = "namespaces.buckets.integrity.update";
 /// The route's registry `audit_code` (SEAM-17; the event's `action`).
-pub(super) const INTEGRITY_ACTION: u32 = 118;
+pub(super) const INTEGRITY_ACTION: u32 = 125;
 
 fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id)

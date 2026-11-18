@@ -760,7 +760,7 @@ owner_seam     = "SEAM-17"
 arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.18.6"
 
 # q143 PR 3 (the SEAM-03 and SEAM-17 owners' conditions, 17 November 2026): a bucket's "requires whole SHA-256"
-# setting (BucketRecord field 12) was set or cleared through PUT .../buckets/{bucket_id}/integrity (MGT audit_code 118).
+# setting (BucketRecord field 12) was set or cleared through PUT .../buckets/{bucket_id}/integrity (MGT audit_code 125).
 # Written by CP-019 as the `audit.required` outbox event of the write's own transaction (T1, outbox partition 0), as
 # the limits kind above. Never sampled. Actor the dispatch's principal, target the bucket. Details: the bucket policy
 # generation before and after (equal when the bucket was already in the asked state, else + 1; INV-TEL-43), the asked

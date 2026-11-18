@@ -1542,7 +1542,7 @@ fn q143_the_bucket_integrity_rows_carry_the_bucket_as_field_6() {
     );
     let (put_row, p) = nv_stx_mgmt_api::route::resolve("PUT", path).unwrap();
     assert_eq!(put_row.operation.0, "namespaces.buckets.integrity.update");
-    assert_eq!(put_row.audit_code, Some(118));
+    assert_eq!(put_row.audit_code, Some(125));
     let body = br#"{"require_whole_sha256":true}"#;
     let put = |if_match, key| RouteInput {
         row: put_row,
