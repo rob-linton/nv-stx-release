@@ -85,6 +85,7 @@ use nv_stx_kms_core::admin::{
     AdminOutcome, AdminRefusal, DestroyOutcome, DestroyStandIns, ReplayCache, VerifyEnv,
     handle_admin_with, open_admin_replay, verify_admin_request,
 };
+use nv_stx_kms_core::destroy::ClearanceRefusal;
 use nv_stx_kms_core::state::VersionCreate;
 use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord, NamespaceKeyDomainRecord};
 use nv_stx_kms_core::state::store::NamespaceRoots;
@@ -772,8 +773,8 @@ fn run(svc: &Service, request: &[u8]) -> Result<(AdminOutcome, u64), &'static st
     let index = applied.checked_add(1).ok_or("ERR_INTERNAL")?;
     let facts = DestroyStandIns {
         entry: auth.entry(index, now),
-        // guard 2: never fabricated (module docs)
-        clearance: None,
+        // guard 2: never fabricated (module docs); no issuer is wired yet
+        clearance: Err(ClearanceRefusal::NotIssued),
         backup_key_dependencies: 0,
         retained_kms_backups: 0,
         leader_change_lease_floor: None,

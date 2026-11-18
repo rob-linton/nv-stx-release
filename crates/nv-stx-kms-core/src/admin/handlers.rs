@@ -39,7 +39,7 @@ use crate::admin::approvals::{
     same_request,
 };
 use crate::destroy::{
-    DestroyFacts, DestroyPhase, DestroyReason, DestroyRefusal, KeyRetentionClearanceView, evaluate,
+    ClearanceAnswer, DestroyFacts, DestroyPhase, DestroyReason, DestroyRefusal, evaluate,
     evaluate_except_approvals,
 };
 use crate::policy::{KeyVersionState, LEASE_TTL_CEILING_MS, RevocationSeq};
@@ -114,7 +114,7 @@ pub struct AdminContext {
     pub(crate) entry: EntryContext,
     /// Guard 2: the kernel's `KeyRetentionClearance` computed for this evaluation (SEAM-06 §3.18), `None` when it
     /// issued none.
-    pub(crate) clearance: Option<KeyRetentionClearanceView>,
+    pub(crate) clearance: ClearanceAnswer,
     /// Guard 3: the number of SEAM-24 `BackupKeyDependency` entries naming the version. Stand-in: the KMS store has no
     /// such index, so the caller supplies the count.
     pub(crate) backup_key_dependencies: u32,

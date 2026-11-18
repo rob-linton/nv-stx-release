@@ -1416,7 +1416,18 @@ impl Reclaimer {
                     ctx,
                     Deadline::after(Instant::now(), STEP_DEADLINE),
                 );
-                match trim_outbox(md, &scope, p, &MANDATORY_CONSUMERS, bucket, now_ns, mint).await {
+                match trim_outbox(
+                    md,
+                    &scope,
+                    p,
+                    &MANDATORY_CONSUMERS,
+                    &super::metering_consumer::HELD,
+                    bucket,
+                    now_ns,
+                    mint,
+                )
+                .await
+                {
                     Ok(t) => {
                         trimmed += t.trimmed;
                         if let Some(c) = t.held_by {

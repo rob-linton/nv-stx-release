@@ -77,11 +77,14 @@ const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
 ];
 /// LbAdapter (S4.20 slice 1, nv-stx5's ruling Q2): PolicyStripe 0x05 get (stripe 0 only, pinned by `ScopeGate`),
 /// Idempotency 0x0B get and put (own producer, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and
-/// OutboxPartitionHead 0x71 get and put (compare-and-set), partition 0 only. No scan, no delete, nothing else.
+/// OutboxPartitionHead 0x71 get and put (compare-and-set), partition 0 only. No scan, nothing else. (S4.21 task 5)
+/// Idempotency 0x0B delete, narrowed by `ScopeGate::delete` to the retention bound's guarded point delete
+/// (`tests_lb_meter.rs`); no other family's delete.
 const LB_METER_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x05, Get),
     (0x0B, Get),
     (0x0B, Put),
+    (0x0B, Delete),
     (0x70, Put),
     (0x71, Get),
     (0x71, Put),

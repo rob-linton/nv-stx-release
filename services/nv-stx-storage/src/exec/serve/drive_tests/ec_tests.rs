@@ -2524,6 +2524,126 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
     assert_eq!(on.corrupt_total(), 1);
 }
 
+/// S4.4 slice 3: the S4.3 bed's mostly dead segment, sealed; CONTROL (taken before `damage`): the reclaimer proposes
+/// it. Then `damage` and one ON scrub pass. Returns the run's corrupt records, the counter, whether the segment is held,
+/// and the reclaimer's candidates over one pass under the default policy after.
+async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64, bool, usize) {
+    use super::super::scrub::Scrubber;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.set_compaction(CompactionPolicy {
+        burst_bytes: 0,
+        ..CompactionPolicy::default()
+    });
+    let m = mostly_dead(tag, &reclaim).await;
+    for (_, st) in m.bed.set.each() {
+        st.seal_lanes_blocking(Duration::ZERO).unwrap();
+    }
+    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    assert!(control.compact_candidates >= 1, "CONTROL: {control:?}");
+    damage(&m);
+    let on = Scrubber::new(1 << 30, CAP);
+    let pools = m
+        .bed
+        .set
+        .each()
+        .map(|(_, s)| s)
+        .zip(m.bed.pools.iter().map(|p| p.allocations.as_slice()));
+    let run =
+        tokio::task::block_in_place(|| on.run_once(pools, &reclaim, std::time::Instant::now()));
+    let held = reclaim.is_held(&m.source.segment_id);
+    reclaim.set_compaction(CompactionPolicy::default());
+    let after = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    (
+        run.corrupt,
+        on.corrupt_total(),
+        held,
+        after.compact_candidates,
+    )
+}
+
+/// S4.4 slice 3 (M1, a): one flipped segment-header byte counts as one corrupt record through the real scrub pass and
+/// holds the segment, so CP-017 (which proposed it in the CONTROL) proposes 0 candidates after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
+    let got = scrub_after("s44-hdr", |m| {
+        let mut b = std::fs::read(&m.source_file).unwrap();
+        b[200] ^= 0x01;
+        std::fs::write(&m.source_file, b).unwrap();
+    })
+    .await;
+    assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
+}
+
+/// S4.4 slice 3 (XO, q134): two segment files a crash cut short before their header became durable sit beside the
+/// source segment when a fresh scrubber (a restart) runs: one shorter than the header block, one an all-zero header
+/// followed by zeros. Nothing is counted or held, and CP-017 still proposes the source segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durable() {
+    let (corrupt, total, held, candidates) = scrub_after("s44-undurable", |m| {
+        for (last, len) in [(0xa1u8, 100usize), (0xa2, 4096 + 8192)] {
+            let mut id = m.source.segment_id;
+            id[15] = last;
+            let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            let fill = if len < 4096 { 0x11 } else { 0 };
+            std::fs::write(
+                m.source_file.with_file_name(format!("{name}.seg")),
+                vec![fill; len],
+            )
+            .unwrap();
+        }
+    })
+    .await;
+    assert_eq!(
+        (corrupt, total, held),
+        (0, 0, false),
+        "(corrupt, counter, held)"
+    );
+    assert!(
+        candidates >= 1,
+        "CP-017 still proposes the source segment: {candidates}"
+    );
+}
+
+/// S4.4 slice 3 (M1, b): CP-014's `pf.scrub.read_eio` fails the scrub's first payload read of the segment (EIO): one
+/// corrupt record counted, the segment held, CP-017 proposes 0 candidates after.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    let got = scrub_after("s44-eio", |m| {
+        failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
+    })
+    .await;
+    assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
+}
+
+/// S4.4 slice 3 (M2): a surviving record's byte is flipped, and the segment file is replaced (a new inode, one header
+/// byte different) after the scrub's walk and before its re-check: no count and no hold.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
+    use nv_stx_cp_014_xfs_store::failpoints;
+    let (corrupt, total, held, _) = scrub_after("s44-m2", |m| {
+        flip_record_byte(&m.source_file, &m.objects[3].1[0]);
+        let path = m.source_file.clone();
+        failpoints::before_scrub_recheck(m.source.segment_id, move || {
+            let mut b = std::fs::read(&path).unwrap();
+            b[200] ^= 0x01;
+            let tmp = path.with_extension("new");
+            std::fs::write(&tmp, b).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        });
+    })
+    .await;
+    assert_eq!(
+        (corrupt, total, held),
+        (0, 0, false),
+        "(corrupt, counter, held)"
+    );
+}
+
 /// S4.4 slice 3 (WP-D3-04 task 1): the reclaimer of a slice-3 test, with the repair queue and parity coder the product
 /// wires, noted for the test context.
 fn s44r_reclaimer() -> (
@@ -6868,7 +6988,7 @@ async fn s412b_m3_a_scrub_context_deletes_nothing_whatever_the_reclaimer_flag() 
         .await
         .unwrap_err();
     assert_eq!(e.code(), violation, "retire (handoffs)");
-    let e = trim_outbox(&md, &scope, 0, &[], bucket, i64::MAX, &mut mint)
+    let e = trim_outbox(&md, &scope, 0, &[], &[], bucket, i64::MAX, &mut mint)
         .await
         .unwrap_err();
     assert_eq!(e.code(), violation, "outbox trim");

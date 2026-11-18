@@ -319,7 +319,7 @@ fn restore_carries_security_domain_defaults_so_another_suite_is_still_a_conflict
             roles: [AdminRole::KeyDomainRegistrar].into_iter().collect(),
             scope,
             entry: e,
-            clearance: None,
+            clearance: Err(crate::destroy::ClearanceRefusal::NotIssued),
             backup_key_dependencies: 0,
             retained_kms_backups: 0,
             leader_change_lease_floor: None,

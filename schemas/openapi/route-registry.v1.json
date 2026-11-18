@@ -1946,6 +1946,31 @@
       }
     },
     {
+      "operation": "system.plugin_installations.list",
+      "method": "GET",
+      "path_template": "/v1/system/plugin-installations",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.list" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "observe",
+      "page_bounds": { "min": 1, "max": 500 },
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "InstallationList",
+      "openapi": {
+        "summary": "The node's plugin installations (SEAM-17 §3.14.3 \"GET lists/reads\" and §3.5): each item is the InstallationView GET /v1/system/plugin-installations/{installation_id} answers, built by the same code (current and superseded_by included). Ordered by target_instance (ascending bytes), then generation descending, then installation_id ascending. Query: page_size 1..=500 (default 100; outside the range, or not a decimal, 422 validation_failed, never clamped) and cursor (the opaque next_cursor; a cursor that does not decode, has the wrong version, is bound to another principal, node or list, or names no installation the caller may read is 400 MGT_INVALID_CURSOR, identically); any other parameter is 422. The cursor is the installation the previous page ended with (the journal position of its first record), and the next page starts after it in the order. A page also stops before its items pass 60 KiB (at least one item), so it fits one console channel response; next_cursor is null when nothing followed at the time of reading. Needs an unrestricted node.admin session (every installation), or the console channel's observe group as the console delegate of a binding: only the installations its own binding created (INV-MGT-09; the same created_by check as the item routes), with superseded_by named only when its own binding created the successor; no query crosses the channel, so a delegate reads the first page at the default size. An unreadable store or installation record is 503, never an empty list. No ETag",
+        "success": { "status": 200, "description": "One page of the installations the caller may read" },
+        "problems": [400, 401, 403, 422, 500, 503]
+      }
+    },
+    {
       "operation": "system.plugin_installations.create",
       "method": "POST",
       "path_template": "/v1/system/plugin-installations",
@@ -2181,6 +2206,31 @@
       "openapi": {
         "summary": "The KMS-card relay hop of a cluster key route (SEAM-17 §3.21.3 path 2, OD-MGT-08; SEAM-22 §3.19): the body is a SEAM-22 KmsAdminRequest (protobuf, at most 16384 bytes), relayed unchanged to this card's nv-stx-kms over the supervisor channel as KmsAdmin; the answer is its KmsAdminResult unchanged, a KMS refusal (KMS_NOT_LEADER included) inside it. Served only on a KMS card, and only to CP-023's provider process by its svc leaf plugin-worker/q/cp-023 over mutual TLS (SEAM-13 §3.13.1); any other caller, a session included, is 403 ID_ROLE_MISMATCH before the body is read. The agent adds no authority: nv-stx-kms verifies the request's KmsAdminAssertion. No reachable KMS role is 503. Off a KMS card the route is absent",
         "success": { "status": 200, "description": "The KmsAdminResult (application/octet-stream), unchanged" },
+        "problems": [400, 401, 403, 404, 413, 500, 503]
+      }
+    },
+    {
+      "operation": "system.kms.unseal_shares.create",
+      "method": "POST",
+      "path_template": "/v1/system/kms/unseal-shares",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.kms.unseal_shares.create" },
+      "roles": ["node.kms-officer"],
+      "body": { "kind": "chunk", "max_bytes": 64 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 116,
+      "response_schema": "UnsealProgressView",
+      "openapi": {
+        "summary": "One officer unseal share for this card's sealed nv-stx-kms (SEAM-22 §3.14 U2 officer ceremony, op 0x0121 SubmitUnsealShare; WP-D3-14 task 5, node-authority member-local path). The body is the raw share bytes (application/octet-stream, x ‖ y, at most 64 bytes, the kms-proto MAX_SHARE; a larger Content-Length is 413 before a byte is read, an empty body 400); the agent sends it to its own KMS over the supervisor socket as one unseal request packet and answers the KMS's UnsealProgress as JSON: state sealed or unsealed, held (distinct valid shares the KMS holds now), threshold (k) and the refusal of this share (none when it was held). A share refused by the KMS (malformed, not an officer's, already submitted, the set not matching the commitment, already unsealed, unseal failed) is that refusal inside the 200, never the share. The share is never logged, journalled, audited or echoed (SEAM-22 INV-KMS-13); each submission that reaches the KMS step writes one J1 kms.unseal.share_submitted record (the principal, the outcome, held and threshold, never a share byte or its length) before the answer, and a full audit share is 503 TEL_AUDIT_RESERVE_FULL with nothing sent. Needs an unrestricted node.kms-officer session; interim, node.admin as well while the node is in development mode only (the SEAM-17 owner's ruling of 16 November 2026: node.kms-officer comes from the KMS card's unseal manifest, not built yet); any other role, or node.admin in production, is 403 before the body is read; served only on a KMS card: off one the route is absent (the concealed 404 for a node administrator). No reachable KMS role, or no launch the agent supervises, is 503. Never channel-delegable",
+        "success": { "status": 200, "description": "The KMS's unseal progress after this share (never the share)" },
         "problems": [400, 401, 403, 404, 413, 500, 503]
       }
     },
@@ -2616,6 +2666,31 @@
         "summary": "The namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape): CP-020's baseline for [the caller's home tenant, this namespace], its retained range, its newest closed interval and the cursor to resume after it. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.racks.read on the path's namespace first, and dispatches to CP-020 only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. What CP-020 does not hold is unavailable with a reason, never an empty list. No query parameters or body are read. 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down",
         "success": { "status": 200, "description": "The namespace's racks-snapshot.v1 document" },
         "problems": [401, 403, 404, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.observability.metrics.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/observability/metrics",
+      "authorities": ["cluster"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:namespaces.observability.metrics.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": null,
+      "openapi": {
+        "summary": "One namespace's metrics (S4.22 task 2 slices 2-3; SEAM-18 §3.11 plane P3, scope Namespace, §3.29 Prometheus mapping): the lb's per-namespace S3 request series the agent holds from the lb's supervisor channel, served by the agent itself (builtin, no product handler). Cluster authority only, on agent.mgmt.cluster: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Authorized exactly as the racks snapshot: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.metrics.get on [the caller's home tenant, the path's namespace] and reads the namespace's series only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. After the allow: any query is 422 MGT_FIELD_INVALID; no lb snapshot held (the lb not launched under a token the agent holds, unreachable or refusing) is 503 ERR_DEPENDENCY_UNAVAILABLE; a snapshot with no series of the namespace from a recorder that held its limits is the concealed 404 (absent, never an empty 200 that reads as zero); a render refused is 500 ERR_INTERNAL, never a partial body. The 200 is never a sample of another namespace or of the system scope, and /v1/system/metrics never carries this namespace's samples (INV-TEL-09, INV-TEL-10)",
+        "success": { "status": 200, "description": "The namespace's exposition, content type text/plain; version=0.0.4; charset=utf-8 (not JSON); or, when the lb recorder dropped points at its series cap or left requests unrecorded at its namespace limit and holds no series of this namespace, the one line `not recorded (recorder cap)` with content type text/plain; charset=utf-8 (no counts)" },
+        "problems": [401, 403, 404, 421, 422, 500, 503]
       }
     },
     {
