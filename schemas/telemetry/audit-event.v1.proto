@@ -985,6 +985,8 @@ enum ExtJobMintRefusal {
   EXT_JOB_MINT_REFUSAL_EVENT_TRIMMED = 4;       // the request's event is gone (trimmed): never minted unbound
   EXT_JOB_MINT_REFUSAL_BINDING_MISMATCH = 5;    // the event, its binding and the job row do not name one request
   EXT_JOB_MINT_REFUSAL_CAPABILITY_GONE = 6;     // no job.requested binding with a covering grant any more
+  EXT_JOB_MINT_REFUSAL_CREDENTIAL_GONE = 7;     // the POST's credential is revoked or deleted (B2, nv-stx7's ruling (a))
+  EXT_JOB_MINT_REFUSAL_CREDENTIAL_CHANGED = 8;  // the POST's credential generation moved (equal, never newer)
 }
 
 // ext.installation.activating, ext.installation.activated and ext.installation.failed (SEAM-16; SEAM-19 §3.17

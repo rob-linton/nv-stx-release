@@ -1074,7 +1074,8 @@ K_NS_JOB_REQUESTED, NAMESPACE_JOBS_CREATE = 0x0007001C, 124
 # request the job came from. ExtJobMintOutcome and ExtJobMintRefusal (closed, 0 refused).
 K_JOB_MINTED = 0x00080013
 MINT_MINTED, MINT_REFUSED = 1, 2
-MINT_REFUSALS = (1, 2, 3, 4, 5, 6)
+# (B2, nv-stx7's SEAM-14 ruling (a)) 7 = credential gone, 8 = credential changed
+MINT_REFUSALS = (1, 2, 3, 4, 5, 6, 7, 8)
 MINT_REFUSAL_EVENT_TRIMMED = 4
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
@@ -2339,7 +2340,7 @@ def refusals(g):
     mutate("refuse-job-mint-refused-without-a-reason", jr, "Invalid(details.refusal)",
            lambda e: e["details"][jmm].update(refusal=0))
     mutate("refuse-job-mint-refused-reason-outside-the-set", jr, "Invalid(details.refusal)",
-           lambda e: e["details"][jmm].update(refusal=7))
+           lambda e: e["details"][jmm].update(refusal=9))
     mutate("refuse-job-mint-outcome-unspecified", jm, "Invalid(details.outcome)",
            lambda e: e["details"][jmm].update(outcome=0))
     mutate("refuse-job-mint-request-audit-id-short", jm, "Invalid(details.request_audit_event_id)",

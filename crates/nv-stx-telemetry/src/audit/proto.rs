@@ -1889,6 +1889,10 @@ pub enum ExtJobMintRefusal {
     BindingMismatch = 5,
     /// No job.requested binding with a covering grant any more.
     CapabilityGone = 6,
+    /// (B2, nv-stx7's SEAM-14 ruling (a)) The POST's credential is revoked or deleted: the requester re-POSTs.
+    CredentialGone = 7,
+    /// (B2) The POST's credential generation moved since the POST (equal, never newer): the requester re-POSTs.
+    CredentialChanged = 8,
 }
 
 /// `ExtDesiredState` (S2.2 task 5b): the desired state an installation PATCH recorded; closed and append-only.
