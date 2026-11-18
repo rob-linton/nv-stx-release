@@ -94,8 +94,8 @@
     },
     "labels": {
       "type": "array",
-      "description": "Optional (absent = empty). `throttled`: a throttle signal was observed (operator decision D25); the run is excluded from fit, footprint and performance statistics (M0 F90).",
-      "items": { "enum": ["throttled"] }
+      "description": "Optional (absent = empty). `throttled`: a throttle signal was observed (operator decision D25); the run is excluded from fit, footprint and performance statistics (M0 F90). `fault-dry-run`: a tier-B `scenario run --dry-run-faults` record; its fault steps were prechecked and never fired, so it shows nothing about fault behaviour whatever its outcome (WP-D4-02 task 3).",
+      "items": { "enum": ["throttled", "fault-dry-run"] }
     },
     "topology": {
       "type": "array",
