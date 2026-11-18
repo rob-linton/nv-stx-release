@@ -130,6 +130,9 @@ pub const CODES: &[(u32, &str)] = &[
     (115, "membership.remove"),
     // 116-117 are on open PR branches; S4.18 T2-1d takes 118 (its plan, 17 November 2026)
     (118, "namespaces.backups.create"),
+    // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
+    // (16 November 2026)
+    (116, "system.kms.unseal_shares.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
