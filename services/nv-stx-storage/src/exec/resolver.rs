@@ -149,13 +149,20 @@ impl Resolver {
     /// The worker of the binding `b` (module rules): its entry, or a new one on a free or evicted slot.
     ///
     /// # Errors
-    /// `ProviderMissing` when the release is not on this node; `ProviderUnavailable` when its tree fails a rule, the
-    /// slot has no launcher, the binding's previous worker is still serving, or every slot is busy.
+    /// `ProviderMissing` when the release is not on this node; `ProviderUnavailable` when the binding names no
+    /// namespace, its tree fails a rule, the slot has no launcher, the binding's previous worker is still serving, or
+    /// every slot is busy.
     pub(crate) fn bound(&self, b: &Bound) -> Result<BoundWorker, ExtError> {
+        // SEAM-16 INV-EXT-15: a worker's egress is scoped to the verified request's namespace; without one nothing is
+        // looked up or launched (never a default, never a worker keyed to another namespace)
+        let Some(namespace) = b.namespace else {
+            return Err(ExtError::ProviderUnavailable);
+        };
         let key = WorkerKey {
             binding: b.binding,
             generation: b.generation,
             digest: b.release,
+            namespace: Some(namespace),
         };
         let config = b
             .settings
