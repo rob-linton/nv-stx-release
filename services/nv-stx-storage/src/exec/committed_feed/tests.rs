@@ -2227,6 +2227,257 @@ mod jobs {
         assert!(!keys.contains(&committed_job.idempotency_key));
         assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 4);
     }
+
+    /// The request's own CommitId as the JobId the POST answered (`shaped(.., commit)`).
+    fn request_job(commit: u8) -> nv_stx_types::id::JobId {
+        nv_stx_types::id::JobId::from_bytes([commit; 16]).unwrap()
+    }
+
+    fn requested_feed(holder: [u8; 16], now: fn() -> u64) -> (CommittedFeed, Arc<Script>) {
+        let (f, s) = feed();
+        (
+            f.with_kind(FeedKind::REQUESTED)
+                .with_jobs(Jobs::with_holder(holder, now)),
+            s,
+        )
+    }
+
+    /// (S3.9 slice 5b; SEAM-03 nv-stx5's condition 2, nv-stx's ruling: the job ID is the request's CommitId) The
+    /// `job.requested` feed acknowledges a request once its job row is committed, NOT when the job ends: a delivery that
+    /// fails leaves the cursor past the event (acked) and the job `retryable`. ALLOW: the job, whose ID is the request's
+    /// CommitId, is delivered from its row on a later pass once its backoff passed, and succeeds; no second job.
+    #[test]
+    fn s39_5b_a_request_is_acked_at_enqueue_and_its_job_delivered_from_its_row() {
+        static NOW: AtomicU64 = AtomicU64::new(180_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x51);
+        let (f, s) = requested_feed(A, now);
+        s.answers.lock().unwrap().push_back(RETRY);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(
+            (run.enqueued, run.delivered, run.retried),
+            (1, 0, 1),
+            "enqueued and acknowledged; the delivery failed"
+        );
+        assert_eq!(
+            acked_by(&mem, &c, "dev-gate/job.requested"),
+            1,
+            "acked at enqueue, not at the job's end"
+        );
+        assert_eq!(enqueued(&f), vec![request_job(0x51)]);
+        let j = job(&mem, &c, request_job(0x51));
+        assert_eq!(j.job_state(), Some(JobState::Retryable));
+        assert_eq!(
+            (j.input_order, j.input_commit_id.as_slice(), j.hook.as_str()),
+            (1, &[0x51; 16][..], "job.requested")
+        );
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), Some(request_job(0x51)));
+        // the backoff passes: delivered from its row (the page reads nothing new)
+        NOW.store(j.next_due_ms, Ordering::SeqCst);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.enqueued, run.delivered, run.retried), (0, 1, 0));
+        assert_eq!(keys(&s), vec![b"k1".to_vec(); 2]);
+        assert_eq!(
+            job(&mem, &c, request_job(0x51)).job_state(),
+            Some(JobState::Succeeded)
+        );
+        assert_eq!(enqueued(&f).len(), 1, "no second job");
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), None, "settled, forgotten");
+        only_feed_records(&mem);
+    }
+
+    /// (S3.9 slice 5b; SEAM-03 nv-stx5's condition 2 trim test) DENY: while the feed runs, an unacknowledged request
+    /// event past the retention window is not trimmed: its consumer holds the trim of its class. ALLOW: once its job row
+    /// is committed and the event acked (the job itself still failing), the trim passes it.
+    #[test]
+    fn s39_5b_an_unacked_request_survives_the_trim_and_after_its_enqueue_the_trim_passes_it() {
+        use nv_stx_object_io::pipeline::reclaim::{OUTBOX_RETENTION_NS, trim_outbox};
+        static NOW: AtomicU64 = AtomicU64::new(190_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x52);
+        // every mandatory consumer (here one standing in for them) has passed the event
+        set_cursor(&mem, &c, 1);
+        let held = [crate::exec::reclaim::REQUESTED_HELD];
+        let trim = |mem: &Mem| {
+            block_on(trim_outbox(
+                mem,
+                &scope(&c),
+                P,
+                &[CONSUMER],
+                &held,
+                bucket(),
+                OUTBOX_RETENTION_NS * 4,
+                || {
+                    mint_bytes::<CommitKind>()
+                        .and_then(|b| CommitId::from_bytes(b).map_err(|_| internal("mint")))
+                },
+            ))
+            .unwrap()
+        };
+        let t = trim(&mem);
+        assert_eq!(t.trimmed, 0, "unacked: held");
+        assert_eq!(t.held_by.as_deref(), Some("dev-gate/job.requested"));
+        let (f, s) = requested_feed(A, now);
+        s.answers.lock().unwrap().push_back(RETRY);
+        f.committed(&c, bucket(), P);
+        assert_eq!(block_on(f.run_once(&mem)).enqueued, 1);
+        assert_eq!(
+            job(&mem, &c, request_job(0x52)).job_state(),
+            Some(JobState::Retryable)
+        );
+        let t = trim(&mem);
+        assert_eq!(
+            (t.trimmed, t.held_by),
+            (1, None),
+            "acked at enqueue: trimmed"
+        );
+    }
+
+    /// (S3.9 slice 5b; SEAM-14 nv-stx7's condition 5, SEAM-03 nv-stx5's condition 3) DENY: a job whose request event
+    /// was trimmed after its enqueue is never run without it: its next delivery refuses it for good (dead-letter
+    /// `MD_FEED_GAP`, not exhausted, so never replayed automatically), and the observer is not called again.
+    #[test]
+    fn s39_5b_a_job_whose_request_event_was_trimmed_is_refused_never_run() {
+        static NOW: AtomicU64 = AtomicU64::new(200_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x53);
+        let (f, s) = requested_feed(A, now);
+        s.answers.lock().unwrap().push_back(RETRY);
+        f.committed(&c, bucket(), P);
+        assert_eq!(block_on(f.run_once(&mem)).retried, 1);
+        // the retention trim removes the acked event while the job waits out its backoff
+        mem.outbox.lock().unwrap().remove(&(P, 1));
+        NOW.store(
+            job(&mem, &c, request_job(0x53)).next_due_ms,
+            Ordering::SeqCst,
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (0, 0, 1));
+        assert_eq!(keys(&s).len(), 1, "never called again");
+        let j = job(&mem, &c, request_job(0x53));
+        assert_eq!(
+            (j.job_state(), j.outcome.as_str(), j.exhausted),
+            (Some(JobState::DeadLetter), "MD_FEED_GAP", false)
+        );
+        assert_eq!(f.pending_job(ns_of(&c), P, 1), None);
+    }
+
+    /// (S3.9 slice 5b; SEAM-14 nv-stx7's condition 3: one event backs at most one job) DENY: a job row of another ID
+    /// that names a request event's position (here a fresh-ID job a restarted coordinator resumes) is refused for good
+    /// (`EXT_CAPABILITY_DENIED`) and never delivered: the event's job is only the one whose ID is its request CommitId.
+    #[test]
+    fn s39_5b_a_second_job_row_reaching_a_used_event_is_refused() {
+        static NOW: AtomicU64 = AtomicU64::new(210_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x54);
+        let jobs = Jobs::with_holder(B, now);
+        let forged = block_on(jobs.enqueue(
+            &mem,
+            &scope(&c),
+            bucket(),
+            JobInput {
+                binding: None,
+                hook: "job.requested",
+                partition: P,
+                order: 1,
+                commit_id: Some([0x54; 16]),
+                idempotency: [0x77; 32],
+            },
+        ))
+        .unwrap();
+        assert_ne!(forged, request_job(0x54));
+        let (f, s) = requested_feed(A, now);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.recorded, 1, "the forged row is refused");
+        let j = job(&mem, &c, forged);
+        assert_eq!(
+            (j.job_state(), j.outcome.as_str()),
+            (Some(JobState::DeadLetter), "EXT_CAPABILITY_DENIED")
+        );
+        assert!(keys(&s).is_empty(), "never delivered under the forged row");
+    }
+
+    /// (S3.9 slice 5b; SEAM-03 nv-stx5's condition 3) The replay of a dead-lettered request job. DENY: once its request
+    /// event was trimmed, the replay fails explicitly (`MD_FEED_GAP`, counted, one WARN naming the job): the job stays
+    /// dead-letter, nothing is rebuilt and the observer is not called; a later look does not try it again. ALLOW: a
+    /// replay whose event is still retained queues the job again (no cursor moves back: it was acked at enqueue) and it
+    /// is delivered once.
+    #[test]
+    fn s39_5b_a_requested_replay_after_its_event_was_trimmed_fails_explicitly() {
+        static NOW: AtomicU64 = AtomicU64::new(220_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let dead_letter = |mem: &Mem, c: &RequestContext, f: &CommittedFeed, j| {
+            for _ in 1..=5u32 {
+                let r = block_on(f.run_once(mem));
+                assert_eq!(r.retried + r.recorded, 1);
+                NOW.store(job(mem, c, j).next_due_ms, Ordering::SeqCst);
+            }
+            let row = job(mem, c, j);
+            assert_eq!(
+                (row.job_state(), row.exhausted),
+                (Some(JobState::DeadLetter), true)
+            );
+            row.next_due_ms
+        };
+        // ALLOW first: the event is retained
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x55);
+        let (f, s) = requested_feed(A, now);
+        s.answers.lock().unwrap().extend([RETRY; 5]);
+        f.committed(&c, bucket(), P);
+        let dead_at = dead_letter(&mem, &c, &f, request_job(0x55));
+        NOW.store(
+            dead_at + crate::exec::jobs::REVIVE_BASE_MS,
+            Ordering::SeqCst,
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.revived, run.replay_refused), (1, 0));
+        assert_eq!(acked_by(&mem, &c, "dev-gate/job.requested"), 1, "no rewind");
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.delivered, 1);
+        assert_eq!(keys(&s).len(), 6);
+        // DENY: the same, its event trimmed before the replay
+        let (mem, c) = (Mem::default(), ctx());
+        shaped(&mem, 1, EventClass::JobRequested, b"k1", 0x31, 0x56);
+        let (f, s) = requested_feed(B, now);
+        s.answers.lock().unwrap().extend([RETRY; 5]);
+        f.committed(&c, bucket(), P);
+        let dead_at = dead_letter(&mem, &c, &f, request_job(0x56));
+        mem.outbox.lock().unwrap().remove(&(P, 1));
+        NOW.store(
+            dead_at + crate::exec::jobs::REVIVE_BASE_MS,
+            Ordering::SeqCst,
+        );
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.revived, run.replay_refused), (0, 1));
+        let row = job(&mem, &c, request_job(0x56));
+        assert_eq!(
+            (row.job_state(), row.replays),
+            (Some(JobState::DeadLetter), 0),
+            "never replayed"
+        );
+        NOW.fetch_add(crate::exec::jobs::REVIVE_BASE_MS * 4, Ordering::SeqCst);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.revived, run.replay_refused), (0, 0), "not tried again");
+        assert_eq!(keys(&s).len(), 5);
+    }
 }
 
 /// WP-D2-05 slice 1: the feed's half of a derived output (SEAM-16 §3.15), over a stub sink; the publication itself is

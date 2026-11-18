@@ -1711,12 +1711,21 @@ async fn start_and_serve(
                             crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
                         });
                         // (S3.9 slice 5a) the same worker also takes job.requested jobs, through a second feed
-                        // with its own cursor and the same grant, sink and source reader
-                        let requested = crate::exec::committed_feed::WorkerDeliver::new(
-                            s.observe.clone(),
-                            w.release_digest,
-                        )
-                        .and_then(|d| d.for_kind(crate::exec::committed_feed::FeedKind::REQUESTED));
+                        // with its own cursor and the same grant, sink and source reader; (S3.9 slice 5b, review M2
+                        // of #3006) only with `[jobs] requested_events` on: off, no feed, no idle re-read loop and no
+                        // trim holder
+                        let requested = cfg
+                            .requested_events
+                            .then(|| {
+                                crate::exec::committed_feed::WorkerDeliver::new(
+                                    s.observe.clone(),
+                                    w.release_digest,
+                                )
+                            })
+                            .flatten()
+                            .and_then(|d| {
+                                d.for_kind(crate::exec::committed_feed::FeedKind::REQUESTED)
+                            });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
                             w.release_digest,

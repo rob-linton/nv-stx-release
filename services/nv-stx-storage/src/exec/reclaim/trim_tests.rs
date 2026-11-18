@@ -383,3 +383,54 @@ fn the_metering_consumer_never_holds_another_class() {
     assert_eq!(trim(&mem, &r, NOW), 1);
     assert!(retained(&mem).is_empty());
 }
+
+/// (S3.9 slice 5b; SEAM-03 owner nv-stx5's condition 1) The `job.requested` feed's consumer holds the trim only while the
+/// feed runs. Switch off (no feed, [`Reclaimer::hold_requested`] never called): the consumer is neither registered nor
+/// counted, so an old request event every mandatory consumer passed is trimmed. Switch on: the same event waits for the
+/// consumer (no row: cursor 0), the trim is held and counted, and once the consumer acks it the trim passes it. A
+/// partition with no request event trims as before with the switch on (the consumer holds only its class).
+#[test]
+fn s39_5b_the_requested_consumer_holds_the_trim_only_while_its_feed_runs() {
+    let requested = crate::exec::committed_feed::FeedKind::REQUESTED.consumer;
+    // off
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    assert!(!r.held_consumers().contains(&REQUESTED_HELD));
+    event_of(&mem, 1, OLD, EventClass::JobRequested);
+    cursor(&mem, SEALER, 1);
+    cursor(&mem, RECLAIM_CONSUMER, 1);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(r.trim_held(), 0);
+    // on
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    r.hold_requested();
+    assert!(r.held_consumers().contains(&REQUESTED_HELD));
+    assert!(r.held_consumers().contains(&HELD[0]), "metering still held");
+    event_of(&mem, 1, OLD, EventClass::AuditRequired);
+    event_of(&mem, 2, OLD, EventClass::JobRequested);
+    event_of(&mem, 3, OLD, EventClass::AuditRequired);
+    cursor(&mem, SEALER, 3);
+    cursor(&mem, RECLAIM_CONSUMER, 3);
+    assert_eq!(trim(&mem, &r, NOW), 1, "up to the unacked request only");
+    assert_eq!(retained(&mem), vec![2, 3]);
+    assert_eq!(r.trim_held(), 1);
+    cursor(&mem, requested, 2);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert!(retained(&mem).is_empty());
+    // on, no request event: trims as before
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    r.hold_requested();
+    event_of(&mem, 1, OLD, EventClass::ObjectCommitted);
+    cursor(&mem, SEALER, 1);
+    cursor(&mem, RECLAIM_CONSUMER, 1);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(r.trim_held(), 0);
+}

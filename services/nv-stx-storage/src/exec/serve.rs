@@ -1252,7 +1252,10 @@ impl<S: ExecSource> ExecHost<S> {
     /// (S3.9 slice 5a) The `job.requested` consumer: a second feed over the same machinery, reading only class
     /// `job.requested` under its own cursor and delivering its events through `deliver` (a port for hook 0x0016) as
     /// jobs, published through `sink` and reading their pinned version through `source`, as
-    /// [`Self::with_committed`]'s are. A PUT never wakes it: its namespaces are found by its own idle scan.
+    /// [`Self::with_committed`]'s are. A PUT never wakes it: its namespaces are found by its own idle scan, each adopted
+    /// under an outbox grant even with no new event, so its owed jobs resume. (S3.9 slice 5b) It acknowledges a request
+    /// once its job is enqueued and delivers the job from its row. The caller builds it only with `[jobs]
+    /// requested_events` on.
     #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
     pub(crate) fn with_requested(
         mut self,
@@ -1267,6 +1270,9 @@ impl<S: ExecSource> ExecHost<S> {
             super::committed_feed::FeedKind::REQUESTED,
         );
         self.requested = Some(feed);
+        // (S3.9 slice 5b, SEAM-03 nv-stx5's condition 1) built only with `[jobs] requested_events` on: its consumer now
+        // holds the retention trim of its class until each request's job is enqueued
+        self.reclaim.hold_requested();
         self
     }
 

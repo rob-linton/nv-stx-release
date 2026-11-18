@@ -198,6 +198,31 @@ impl Jobs {
     ) -> Result<JobId, NvStxError> {
         let job = ids::mint::<Storage, JobKind>(&mut OsEntropy::new())
             .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+        self.enqueue_with(md, scope, bucket, input, job).await
+    }
+
+    /// (S3.9 slice 5b) As [`Self::enqueue`], the new job taking the ID `job` instead of a fresh one: a `job.requested`
+    /// job is the request's own CommitId as a JobId (the ID the POST answered), so one request event backs one job.
+    /// A row of that ID already present without the key refuses the write (expected absent).
+    pub(crate) async fn enqueue_as<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        input: JobInput,
+        job: JobId,
+    ) -> Result<JobId, NvStxError> {
+        self.enqueue_with(md, scope, bucket, input, job).await
+    }
+
+    async fn enqueue_with<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        input: JobInput,
+        job: JobId,
+    ) -> Result<JobId, NvStxError> {
         let now = self.now()?;
         let body = Job {
             job_id: job.as_bytes().to_vec(),
