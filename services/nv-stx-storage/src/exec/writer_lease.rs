@@ -533,7 +533,7 @@ impl WriterLease {
         self.node
     }
 
-    /// S6.23 MAJOR-B: this process's instance ID (its lease row's `instance`; the NodeMdCapabilities field 8 writer).
+    /// S6.23 MAJOR-B: this process's instance ID (its lease row's `instance`; the HeldKeyMarker writer).
     pub(crate) fn instance(&self) -> [u8; 16] {
         self.instance
     }
@@ -830,8 +830,6 @@ pub(crate) fn renew_and_join(
 pub(crate) struct MdLease {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) rt: tokio::runtime::Handle,
-    /// S6.23 MAJOR-B: this process's held carriers: an acquire writes their count (NodeMdCapabilities field 8).
-    pub(crate) held: Option<std::sync::Arc<super::held_keys::HeldKeys>>,
 }
 
 fn cas_of(c: nv_stx_cp_019_tikv_metadata::authority::MemberLeaseCas) -> LeaseCas {
@@ -860,13 +858,11 @@ impl LeasePort for MdLease {
         renew_ms: u32,
     ) -> Result<LeaseCas, NvStxError> {
         self.rt
-            .block_on(self.meta.authority().acquire_member_lease(
-                node,
-                instance,
-                ttl_ms,
-                renew_ms,
-                self.held.as_ref().map_or(0, |h| h.count()),
-            ))
+            .block_on(
+                self.meta
+                    .authority()
+                    .acquire_member_lease(node, instance, ttl_ms, renew_ms),
+            )
             .map(cas_of)
     }
 

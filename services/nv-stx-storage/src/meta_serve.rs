@@ -207,9 +207,9 @@ async fn bench_barrier(
 
 /// S6.23 MAJOR-B (`crate::exec::held_keys`): a `ResolveRead` that answers not found (`ERR_CONCEALED_NOT_FOUND`) answers
 /// the retryable `MD_AUTHORITY_UNAVAILABLE` (S3 503, the same refusal as the read barrier's) when the key is held by
-/// this node or a member placed on its namespace holds work or has an unknown held state. Every other answer passes.
+/// this node (its own held set, `crate::exec::held_keys::not_found_held`). Every other answer passes.
 #[cfg(feature = "data-path")]
-pub(crate) async fn held_not_found(
+pub(crate) fn held_not_found(
     bench: Option<&crate::exec::bench_ack::BenchAck>,
     method: u16,
     body: &[u8],
@@ -229,16 +229,7 @@ pub(crate) async fn held_not_found(
     ) else {
         return served;
     };
-    if crate::exec::held_keys::not_found_held(
-        &b.held,
-        b.held_reads(),
-        &r.ctx.scope,
-        r.bucket.as_bytes(),
-        &r.key,
-    )
-    .await
-    .is_some()
-    {
+    if crate::exec::held_keys::not_found_held(&b.held, &r.ctx.scope, r.bucket.as_bytes(), &r.key) {
         return Err(ServeMetaError::Failed(
             NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
         ));
@@ -426,7 +417,7 @@ where
                 let served = self.serve_c2(peer, method, body).await;
                 // S6.23 MAJOR-B: a not-found read of a key a member may still hold answers retryable instead
                 #[cfg(feature = "data-path")]
-                let served = held_not_found(self.bench(), method, body, served).await;
+                let served = held_not_found(self.bench(), method, body, served);
                 served
             })
             .await
@@ -468,7 +459,7 @@ where
                 let served = self.serve_c2(&peer, method, &body).await;
                 // S6.23 MAJOR-B: a not-found read of a key a member may still hold answers retryable instead
                 #[cfg(feature = "data-path")]
-                let served = held_not_found(self.bench(), method, &body, served).await;
+                let served = held_not_found(self.bench(), method, &body, served);
                 served
             })
             .await;

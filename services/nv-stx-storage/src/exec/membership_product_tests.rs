@@ -366,12 +366,12 @@ fn s623_m9_1_the_product_arms_fence_then_lease_and_never_start_the_window() {
     let second = at("letmutheld_pass=None;\
          ifreconcile.pending_final&&self.left_unpublished.counts().late_published>0{\
          held_pass=Some(self.second_pass(&drives,&pools,upto,reconcile));}\
-         ifmember&&letSome(b)=self.bench.as_ref(){b.set_held_reads(self.held_reads());}\
          ifletSome(b)=self.bench.as_ref(){b.mark_replayed();}\
          self.replayed.store(true,std::sync::atomic::Ordering::Release);");
     assert!(lease < second, "the second pass after the lease start");
-    let background =
-        at("Some(SecondPass::Background)=>{self.spawn_held(&drives,&pools,upto,reconcile,true)}");
+    let background = at(
+        "ifheld_pass==Some(SecondPass::Background){self.spawn_held(&drives,&pools,upto,reconcile);}",
+    );
     assert!(
         second < background,
         "the background pass only after the gate opened"

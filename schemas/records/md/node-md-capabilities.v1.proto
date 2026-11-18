@@ -5,8 +5,7 @@
 // `0x23` row (`schema_id` 0x0346, a pilot allocation in MD's 0x03xx range; `schema_version` 1), tuple `node_id:id128`:
 // key `01 10 23 <node_id>`. One row per storage node: the SEAM-02 §3.12 metadata capabilities (`compact_code`s) its
 // binary supports, written in the SAME transaction as that node's MemberLease `0x21` acquire or rejoin, at the
-// (instance, generation) that transaction writes into the lease row; field 8 alone is also rewritten by the node's own
-// CP-019 set_node_held (S6.23 MAJOR-B). A renewal never writes it. The row counts only
+// (instance, generation) that transaction writes into the lease row. A renewal never writes it. The row counts only
 // while its (instance, generation) equal the node's CURRENT MemberLease row's: a downgraded binary's acquire bumps the
 // generation and leaves the row stale, so that node reads as not capable. A binary from before this record never reads
 // it. Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. The value header's owner is all-zero
@@ -29,12 +28,4 @@ message NodeMdCapabilities {
                                      // md.cleared_at, and writes its own written_tso otherwise; non-zero,
                                      // <= written_tso. The md.cleared_at gate's all_capable_since is the max over the
                                      // counted rows (a released node's own row left out for its own carriers)
-  // field 7 is reserved for the (b2) sibling PR (added_tso)
-  uint32 held_count = 8;             // S6.23 MAJOR-B: answered one-sync PUTs this node holds unpublished at this
-                                     // (instance, generation) (late_published + held_unresolved); 0 none (and every
-                                     // row from before field 8). Written only by the node itself: its acquire, its
-                                     // rejoin (the FINAL's counts) and CP-019 set_node_held (fields 1-7 copied as
-                                     // stored), never by a renewal or a peer. Meaningful only on a row listing
-                                     // md.held-count (SEAM-02 §3.12 0x0008): a current row without it is held
-                                     // unknown (a reader answers a retryable 503); an absent or stale row is 0
 }

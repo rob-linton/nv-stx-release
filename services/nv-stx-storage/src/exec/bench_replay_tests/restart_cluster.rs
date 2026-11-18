@@ -1877,7 +1877,7 @@ fn gate_over(
         members: vec![member(X, 1), member(Y, y.0)],
     };
     let x_lease = lease_of(X, 1);
-    let x_row = row_for(&x_lease, &[CLEARED_AT_CAP], x_since, None, None, 0).unwrap();
+    let x_row = row_for(&x_lease, &[CLEARED_AT_CAP], x_since, None, None).unwrap();
     let rows = vec![(Some(x_lease), Some(x_row)), (Some(lease_of(Y, y.0)), y.1)];
     capability_gate_of(Some((&record, revision)), &rows, CLEARED_AT_CAP, own)
 }
@@ -1899,7 +1899,7 @@ fn lease_of(n: [u8; 16], generation: u64) -> nv_stx_metadata::records::member_le
 fn y_row(since: u64) -> Option<nv_stx_metadata::records::node_md_capabilities::NodeMdCapabilities> {
     use nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP;
     use nv_stx_metadata::records::node_md_capabilities::row_for;
-    Some(row_for(&lease_of(Y, 1), &[CLEARED_AT_CAP], since, None, None, 0).unwrap())
+    Some(row_for(&lease_of(Y, 1), &[CLEARED_AT_CAP], since, None, None).unwrap())
 }
 
 /// The stamp a DELETE on X decides over `gate` ([`crate::exec::cleared_at_gate::StampGate::order_stamp`], the one
@@ -2525,7 +2525,7 @@ fn s623_field6_a_restart_of_another_member_while_x_is_away_keeps_its_new_key_pub
     for downgraded in [false, true] {
         // a downgraded binary's acquire wrote no row: the stored one stays at generation 0, stale for lease 1
         let stored = if downgraded {
-            row_for(&lease_of(Y, 3), &[CLEARED_AT_CAP], 1 << 18, None, None, 0).unwrap()
+            row_for(&lease_of(Y, 3), &[CLEARED_AT_CAP], 1 << 18, None, None).unwrap()
         } else {
             y1_row.clone()
         };
@@ -2535,7 +2535,6 @@ fn s623_field6_a_restart_of_another_member_while_x_is_away_keeps_its_new_key_pub
             restart_tso,
             Some(&y1),
             Some(&stored),
-            0,
         )
         .unwrap();
         assert_eq!(
@@ -2571,98 +2570,13 @@ fn s623_field6_a_restart_of_another_member_while_x_is_away_keeps_its_new_key_pub
     }
 }
 
-/// S6.23 MAJOR-B: one process's held keys and the readers' view of them (X's own, Y's through X's NodeMdCapabilities
-/// row), over the real pieces: [`crate::exec::held_keys`], CP-019's field 8 rows and `held_members_of`.
+/// S6.23 MAJOR-B: one process's held keys, its own-key read check and its per-key write gate, over the real pieces
+/// ([`crate::exec::held_keys`]).
 mod majb {
     use super::*;
-    pub(super) use crate::exec::held_keys::{HeldKeys, HeldReads, publish_held as publish};
+    pub(super) use crate::exec::held_keys::HeldKeys;
     use crate::exec::held_keys::{held_write_gate, not_found_held};
-    use nv_stx_metadata::records::binding_settings::{CLEARED_AT_CAP, HELD_COUNT_CAP};
-    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
-    pub(super) use nv_stx_metadata::records::node_md_capabilities::HeldMembers;
-    use nv_stx_metadata::records::node_md_capabilities::{
-        NodeMdCapabilities, held_members_of, held_row, row_for,
-    };
     use nv_stx_rpc::proto::exec as px;
-    use std::sync::Mutex;
-
-    /// The cluster's NodeMdCapabilities rows as CP-019 stores them, for X (generation 2: its rejoin) and Y.
-    pub(super) struct Rows {
-        pub(super) x: Mutex<Option<NodeMdCapabilities>>,
-        pub(super) x_lease: nv_stx_metadata::records::member_lease::MemberLease,
-    }
-
-    impl Rows {
-        /// X's rejoin row: md.cleared_at and md.held-count listed, `held` its FINAL's held carriers.
-        pub(super) fn rejoined(held: u32) -> Self {
-            let x_lease = lease_of(X, 2);
-            let row = row_for(
-                &x_lease,
-                &[CLEARED_AT_CAP, HELD_COUNT_CAP],
-                1 << 20,
-                None,
-                None,
-                held,
-            )
-            .unwrap();
-            Self {
-                x: Mutex::new(Some(row)),
-                x_lease,
-            }
-        }
-
-        /// What CP-019 `md_held_members` answers Y (its own row left out).
-        pub(super) fn view_of_y(&self) -> HeldMembers {
-            let record = ClusterMembership {
-                cluster_epoch: 2,
-                protocol_floor: 1,
-                created_on_empty: false,
-                members: vec![member_at(X, 2), member_at(Y, 1)],
-            };
-            let rows = vec![
-                (Some(self.x_lease.clone()), self.x.lock().unwrap().clone()),
-                (Some(lease_of(Y, 1)), y_row(1 << 18)),
-            ];
-            held_members_of(Some((&record, 6)), &rows, Some(&Y))
-        }
-
-        /// X's own `set_node_held` (CP-019 `held_row_apply`'s rule): only field 8, only at its current lease.
-        pub(super) fn set_held(&self, held: u32) -> Result<bool, NvStxError> {
-            let mut x = self.x.lock().unwrap();
-            let Some(stored) = x.as_ref() else {
-                return Ok(false);
-            };
-            match held_row(stored, &self.x_lease, &[2; 16], 2, held) {
-                Some(w) => {
-                    *x = Some(w);
-                    Ok(true)
-                }
-                None => Ok(false),
-            }
-        }
-    }
-
-    fn member_at(n: [u8; 16], generation: u64) -> Member {
-        Member {
-            node: n.to_vec(),
-            state: MemberState::Joining as i32,
-            instance_generation: generation,
-            protocol: 1,
-            fenced_at_generation: 0,
-        }
-    }
-
-    /// Y's reads: a fresh read of `rows` (C1) at each decision; X placed on `placed` only.
-    pub(super) fn y_reads(rows: Arc<Rows>, placed: NamespaceScope) -> HeldReads {
-        HeldReads {
-            read: Arc::new(move || {
-                let v = rows.view_of_y();
-                Box::pin(async move { Ok(v) })
-            }),
-            placed: Arc::new(move |n, scope| *n == X && *scope == placed),
-            bound: Duration::from_secs(1),
-        }
-    }
 
     /// The bucket ID bytes every `meta(BUCKET, ..)` names.
     pub(super) fn bucket_bytes() -> [u8; 16] {
@@ -2671,26 +2585,12 @@ mod majb {
         b
     }
 
-    pub(super) fn rt() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap()
-    }
-
-    /// A ResolveRead's not-found check of `key` on a node with `keys` and `reads`: the S3 status it answers.
-    pub(super) fn reads(
-        rt: &tokio::runtime::Runtime,
-        keys: &HeldKeys,
-        reads: Option<&HeldReads>,
-        scope: &NamespaceScope,
-        key: &[u8],
-    ) -> u16 {
-        match rt.block_on(not_found_held(keys, reads, scope, &bucket_bytes(), key)) {
-            Some(_) => {
-                s3_of(&NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()).1
-            }
-            None => 404,
+    /// A ResolveRead's own-key not-found check of `key` on a node with `keys`: the S3 status it answers.
+    pub(super) fn reads(keys: &HeldKeys, scope: &NamespaceScope, key: &[u8]) -> u16 {
+        if not_found_held(keys, scope, &bucket_bytes(), key) {
+            s3_of(&NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()).1
+        } else {
+            404
         }
     }
 
@@ -2728,16 +2628,13 @@ mod majb {
 }
 
 /// S6.23 MAJOR-B (a): X answered k1 and k2 one-sync, was killed and released, and returns. Its fenced first pass holds
-/// both (field 8 = 2 in its rejoin row). The rejoin does not commit within the cap (`wait_rejoin` bound runs out): the
-/// write gate opens, and meanwhile a ResolveRead of k1 answers 503 on X (its own held set) and on Y (X's row, X placed
-/// on the namespace), never 404; DENY: a namespace X is not placed on answers 404 as before. The rejoin then commits:
-/// the background pass replays ONLY the held carriers in memory (`Reconcile::background`), both publish, each key's gate
-/// opens, X writes field 8 = 0, and k1 reads 200 with X's bytes on X and on Y.
+/// both. The rejoin does not commit within the cap (`wait_rejoin` bound runs out): the write gate opens, and meanwhile
+/// a ResolveRead of k1 answers 503 on X (its own held set), never 404. The rejoin then commits: the background pass
+/// replays ONLY the held carriers in memory (`Reconcile::background`), both publish, each key's gate opens, and k1 reads
+/// 200 with X's bytes. (Y's half: the HeldKeyMarker read, H2 ruled (A).)
 #[test]
-fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_and_y_then_200_once_resolved_in_the_background()
- {
+fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_then_200_once_resolved_in_the_background() {
     use majb::*;
-    let rt = rt();
     let mem = Mem::default();
     let reader = job_of(meta(BUCKET, b"k1", 1, 100));
     let carriers = || vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 110)];
@@ -2751,10 +2648,6 @@ fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_and_y_then_200_once_resol
     let counts = final_of(&first, &r);
     assert_eq!((r.held, counts.late_published), (2, 2));
     assert_eq!(keys.count(), 2, "both held keys noted");
-    // the rejoin row carries the FINAL's held carriers (CP-019 `held_of_final`)
-    let rows = Arc::new(Rows::rejoined(
-        nv_stx_cp_019_tikv_metadata::authority::held_of_final(&counts),
-    ));
     // the cap: the rejoin has not committed (a new process's lease, not yet acquired)
     let lease = crate::exec::writer_lease::WriterLease::new(
         true,
@@ -2769,16 +2662,10 @@ fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_and_y_then_200_once_resol
         "the cap passes with the rejoin pending"
     );
     let scope = live().scope;
-    // Y's own held set is empty: its 503s come from X's row only (and are counted on Y)
-    let y_keys = HeldKeys::default();
-    let y = y_reads(Arc::clone(&rows), scope);
     for key in [&b"k1"[..], b"k2"] {
-        assert_eq!(reads(&rt, &keys, None, &scope, key), 503, "on X");
-        assert_eq!(reads(&rt, &y_keys, Some(&y), &scope, key), 503, "on Y");
+        assert_eq!(reads(&keys, &scope, key), 503, "on X");
     }
-    // DENY (narrow scope): a namespace X is not placed on reads 404 on Y
-    let other = y_reads(Arc::clone(&rows), super::ns(0x77));
-    assert_eq!(reads(&rt, &y_keys, Some(&other), &scope, b"k1"), 404);
+    assert_eq!(reads(&keys, &scope, b"k3"), 404, "a key X does not hold");
     assert_eq!(
         object_of(&mem, &reader, b"k1"),
         None,
@@ -2802,49 +2689,24 @@ fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_and_y_then_200_once_resol
     let r = replay(&bg, &live(), metas, 20);
     assert_eq!((r.published, r.held), (2, 0));
     assert!(keys.is_empty(), "each key's gate opened as it published");
-    assert_eq!(
-        publish(&keys, 3, |c| rows.set_held(c), &|_| {}),
-        Some(0),
-        "X writes field 8 = 0"
-    );
-    assert_eq!(
-        rows.view_of_y(),
-        HeldMembers {
-            membership_revision: 6,
-            ..HeldMembers::default()
-        }
-    );
     for (g, key) in [(1u8, &b"k1"[..]), (2, b"k2")] {
         assert_eq!(
             object_of(&mem, &reader, key),
             acked(g),
             "{g}: 200 with its bytes"
         );
-        assert_eq!(
-            reads(&rt, &keys, None, &scope, key),
-            404,
-            "X: no longer held"
-        );
-        assert_eq!(
-            reads(&rt, &y_keys, Some(&y), &scope, key),
-            404,
-            "Y: no member holds work"
-        );
+        assert_eq!(reads(&keys, &scope, key), 404, "X: no longer held");
     }
-    assert_eq!(
-        (keys.counters().1, y_keys.counters().1),
-        (2, 2),
-        "every 503 counted, on X and on Y"
-    );
+    assert_eq!(keys.counters().1, 2, "every 503 counted");
 }
 
 /// S6.23 MAJOR-B (b), the fail-safe MAJOR-A case: X leaves, Y is added with no capabilities row (the md.cleared_at gate
 /// closed), X returns: its brand-new key k (absent head) cannot be ordered, so it is held_unresolved in the first pass
-/// AND in the second; it reads 503 (never 404) on X and on Y, counted (WARN), and stays held (the gate never opens it).
+/// AND in the second; it reads 503 (never 404) on X, counted (WARN), and stays held (the gate never opens it). (Y's
+/// half: the HeldKeyMarker read, H2 ruled (A).)
 #[test]
 fn s623_majb_b_a_held_unresolved_new_key_reads_503_not_404() {
     use majb::*;
-    let rt = rt();
     let mem = Mem::default();
     let reader = job_of(meta(BUCKET, b"k", 1, 100));
     unversioned_bucket(&mem, &reader.ctx);
@@ -2863,9 +2725,6 @@ fn s623_majb_b_a_held_unresolved_new_key_reads_503_not_404() {
     let r1 = replay(&first, &live(), carriers(), 10);
     let counts = final_of(&first, &r1);
     assert_eq!(counts.held_unresolved, 1);
-    let rows = Arc::new(Rows::rejoined(
-        nv_stx_cp_019_tikv_metadata::authority::held_of_final(&counts),
-    ));
     mem.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
     let second = Proc {
         keys: Some(Arc::clone(&keys)),
@@ -2881,26 +2740,11 @@ fn s623_majb_b_a_held_unresolved_new_key_reads_503_not_404() {
     let r2 = replay(&second, &live(), keys.metas_of(&HELD_ALLOCATION), 20);
     assert_eq!((r2.held_unresolved, r2.published), (1, 0));
     assert_eq!(keys.count(), 1, "still held");
-    assert_eq!(publish(&keys, 1, |c| rows.set_held(c), &|_| {}), Some(1));
     let scope = live().scope;
-    let y_keys = HeldKeys::default();
-    let y = y_reads(Arc::clone(&rows), scope);
     assert_eq!(object_of(&mem, &reader, b"k"), None, "absent");
-    assert_eq!(
-        reads(&rt, &keys, None, &scope, b"k"),
-        503,
-        "on X, never 404"
-    );
-    assert_eq!(
-        reads(&rt, &y_keys, Some(&y), &scope, b"k"),
-        503,
-        "on Y, never 404"
-    );
-    assert_eq!(
-        (keys.counters().1, y_keys.counters().1),
-        (1, 1),
-        "counted on X and on Y"
-    );
+    assert_eq!(reads(&keys, &scope, b"k"), 503, "on X, never 404");
+    assert_eq!(reads(&keys, &scope, b"k2"), 404, "its neighbour");
+    assert_eq!(keys.counters().1, 1, "counted");
 }
 
 /// S6.23 MAJOR-B (c): after the cap, X's own PUT, DELETE and Complete of a held key answer 503 (retryable) until it
@@ -2929,100 +2773,4 @@ fn s623_majb_c_a_local_write_of_a_held_key_is_refused_503_other_keys_unaffected(
     for kind in [put(b"k1"), delete(b"k1")] {
         assert_eq!(writes(&keys, &kind), 200);
     }
-}
-
-/// S6.23 MAJOR-B (d), the storage half (the CP-019 half: `s623_held_count_is_written_on_fill_and_only_field_8_changes_on_drain`;
-/// the record half: `s623_held_members_count_only_current_rows_and_unknown_without_the_cap`): field 8 is filled by the
-/// rejoin and drained by `set_node_held`; a stale row (X's lease moved on) or no row reads 404, never a 503; a current
-/// row WITHOUT md.held-count is unknown: 503 (C4); a read that fails or runs out of its bound is unknown: 503 with a
-/// WARN (C5).
-#[test]
-fn s623_majb_d_held_flag_filled_and_drained_stale_or_absent_rows_never_503_unknown_is_503() {
-    use majb::*;
-    let rt = rt();
-    let scope = live().scope;
-    let none = HeldKeys::default();
-    let rows = Arc::new(Rows::rejoined(3));
-    let y = y_reads(Arc::clone(&rows), scope);
-    assert_eq!(rows.view_of_y().held, vec![X], "filled");
-    assert_eq!(reads(&rt, &none, Some(&y), &scope, b"k"), 503);
-    assert!(rows.set_held(0).unwrap(), "drained");
-    assert_eq!(reads(&rt, &none, Some(&y), &scope, b"k"), 404);
-    assert!(
-        !rows.set_held(0).unwrap(),
-        "an unchanged count writes nothing"
-    );
-    // stale: X's lease moved on (a binary that writes no row): 404
-    let stale = Arc::new(Rows::rejoined(3));
-    let mut moved = Rows::rejoined(3);
-    moved.x_lease = lease_of(X, 3);
-    *moved.x.lock().unwrap() = stale.x.lock().unwrap().clone();
-    let moved = Arc::new(moved);
-    assert_eq!(
-        reads(
-            &rt,
-            &none,
-            Some(&y_reads(Arc::clone(&moved), scope)),
-            &scope,
-            b"k"
-        ),
-        404,
-        "a stale row never 503s"
-    );
-    assert!(!moved.set_held(0).unwrap(), "nor is it written");
-    // absent: a pre-S6.23 core: 404
-    let absent = Arc::new(Rows::rejoined(3));
-    *absent.x.lock().unwrap() = None;
-    assert_eq!(
-        reads(&rt, &none, Some(&y_reads(absent, scope)), &scope, b"k"),
-        404,
-        "an absent row never 503s"
-    );
-    // C4: a current row without md.held-count: unknown, 503
-    let old_core = Arc::new(Rows::rejoined(0));
-    old_core.x.lock().unwrap().as_mut().unwrap().caps = vec![u32::from(
-        nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
-    )];
-    assert_eq!(old_core.view_of_y().unknown, vec![X]);
-    assert_eq!(
-        reads(&rt, &none, Some(&y_reads(old_core, scope)), &scope, b"k"),
-        503
-    );
-    // C5: a failed read and a read that runs out of its bound are unknown: 503
-    let failed = HeldReads {
-        read: Arc::new(|| {
-            Box::pin(async {
-                Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build())
-            })
-        }),
-        ..y.clone()
-    };
-    assert_eq!(reads(&rt, &none, Some(&failed), &scope, b"k"), 503);
-    let slow = HeldReads {
-        read: Arc::new(|| {
-            Box::pin(async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                Ok(HeldMembers::default())
-            })
-        }),
-        bound: Duration::from_millis(20),
-        ..y.clone()
-    };
-    assert_eq!(reads(&rt, &none, Some(&slow), &scope, b"k"), 503);
-    assert_eq!(none.counters().1, 4, "every 503 counted");
-    // a failing write retries, bounded, and gives up (readers keep the last value: an over-count only)
-    let tries = std::sync::atomic::AtomicU32::new(0);
-    assert_eq!(
-        publish(
-            &none,
-            3,
-            |_| {
-                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build())
-            },
-            &|_| {}
-        ),
-        None
-    );
-    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

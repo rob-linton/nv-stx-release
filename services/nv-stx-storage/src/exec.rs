@@ -120,7 +120,7 @@ mod writer_lease_tests;
 // S6.23 (the SEAM-03 owner's md.cleared_at gate): the one stamp-or-not decision of this process's DELETEs
 #[cfg(feature = "data-path")]
 pub(crate) mod cleared_at_gate;
-// S6.23 MAJOR-B: a returning node's held keys (per-key write gate, not-found reads answered retryable, field 8)
+// S6.23 MAJOR-B: a returning node's held keys (per-key write gate, own not-found reads answered retryable)
 #[cfg(feature = "data-path")]
 pub(crate) mod held_keys;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product

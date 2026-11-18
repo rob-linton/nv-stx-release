@@ -307,11 +307,9 @@ pub(crate) struct BenchAck {
     /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
     /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
     lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
-    /// S6.23 MAJOR-B: this process's held carriers after a release (`super::held_keys`): the per-key write gate, the
-    /// own half of the not-found check and the node's NodeMdCapabilities field 8.
+    /// S6.23 MAJOR-B: this process's held carriers after a release (`super::held_keys`): the per-key write gate and
+    /// the own-key not-found check.
     pub(crate) held: Arc<super::held_keys::HeldKeys>,
-    /// S6.23 MAJOR-B: the other members' held state for the not-found check (set once at start; unset: own keys only).
-    held_reads: std::sync::OnceLock<super::held_keys::HeldReads>,
     /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
     no_lease_two_sync: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
@@ -1116,16 +1114,6 @@ impl BenchAck {
     /// is served, on a bed naming more than one storage node or (S6.23 M9-1) a declared product node.
     pub(crate) fn set_lease(&self, lease: Arc<super::writer_lease::WriterLease>) {
         let _ = self.lease.set(lease);
-    }
-
-    /// S6.23 MAJOR-B: sets the other members' held-state read (once, at start).
-    pub(crate) fn set_held_reads(&self, reads: super::held_keys::HeldReads) {
-        let _ = self.held_reads.set(reads);
-    }
-
-    /// S6.23 MAJOR-B: the other members' held-state read, once set.
-    pub(crate) fn held_reads(&self) -> Option<&super::held_keys::HeldReads> {
-        self.held_reads.get()
     }
 
     /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it). Every build: the
