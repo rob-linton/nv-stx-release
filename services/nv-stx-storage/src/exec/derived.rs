@@ -1340,6 +1340,7 @@ impl DerivedSink {
             }
         };
         let req = PublishRequest {
+            lease_guard: None,
             ctx: &ctx,
             put: &put,
             // S4.6 OL2 2d, the publication's G11: a derived output is judged in its transaction like a PUT, with no
@@ -1400,6 +1401,7 @@ impl DerivedSink {
         if let Some(hook) = &self.between {
             hook().await;
         }
+        // boxed: the scope this publish holds grew past clippy's large_futures bound with the binding and limits scope fields
         // boxed: CP-019's commit future grew with the metadata-value selection read (S4.15 MV-c; clippy large_futures)
         match Box::pin(publisher.publish(&req)).await {
             Ok(out) if out.generation == generation => Ok(PublishedVersion {

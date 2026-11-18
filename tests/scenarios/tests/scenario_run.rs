@@ -359,6 +359,10 @@ fn opts() -> Options {
         vars: BTreeMap::new(),
         mgmt: Vec::new(),
         host_probes: None,
+        fault_controller: None,
+        dry_run_faults: false,
+        nvstxctl: None,
+        nvstxctl_args: Vec::new(),
     }
 }
 
@@ -1310,6 +1314,29 @@ fn the_cli_binds_actors_and_refuses_mixed_flags() {
 // placeholder or a missing binding sends nothing and is `HarnessFailure`.
 
 const MGMT_TOKEN: &str = "nvx1a_throwaway-scenario-mgmt-token-0000"; // a fixture token, never used outside this test
+
+/// The one node identity of the stand-in agent.
+#[derive(Debug)]
+struct Node(Arc<rustls::sign::CertifiedKey>);
+
+impl nv_stx_net::tls::NodeCertSource for Node {
+    fn current(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// The agent's own `agent.mgmt` server config (`nv_stx_net::tls::server_config(tls.mgmt)`, node identity): the stub
+/// refuses a ClientHello without a management ALPN token (SEAM-12 INV-NET-38, alert `access_denied`) as the agent
+/// does, so a management client that offers none fails here as it did on the card (17 Nov row 39).
+fn agent_mgmt_tls(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Arc<rustls::ServerConfig> {
+    use nv_stx_net::tls::{ServerIdentity, TlsPolicyId, server_config};
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+    let node = Node(Arc::new(rustls::sign::CertifiedKey::new(chain, signer)));
+    Arc::new(server_config(TlsPolicyId::Mgmt, ServerIdentity::Node(Arc::new(node))).unwrap())
+}
 const PLUGIN: &str = "compress-zstd";
 const MGMT_OBJECT: &str = "scenarios/mgt/plugin-installation/object-1";
 
@@ -1432,6 +1459,10 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
     if d.faults.not_implemented {
         return problem(501, "feature_not_installed", None);
     }
+    // SEAM-17 INV-MGT-02: §3.11 liveness (`nv_stx_mgmt_api::health`), for the tier-B example
+    if (q.method.as_str(), q.target.as_str()) == ("GET", "/v1/health") {
+        return (200, Some(json!({ "status": "pass" })));
+    }
     let parts: Vec<&str> = q.target.split('/').collect();
     let [
         "",
@@ -1551,7 +1582,7 @@ fn mgmt_stub(
 ) {
     let (ca, chain, key) = pki();
     let stub = Arc::new(MgmtStub {
-        tls: tls::server(chain, key).unwrap(),
+        tls: agent_mgmt_tls(chain, key),
         faults,
         log: Mutex::new(Vec::new()),
         installs: Mutex::new(BTreeMap::new()),
@@ -1958,4 +1989,946 @@ fn the_cli_reads_the_mgmt_token_from_a_0600_file_and_never_prints_it() {
         "the refused runs sent nothing"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The tier-B driver class (WP-D4-02 task 3; `io/storage-restart-read-back`): fault steps go to an external lab fault
+// controller, here a fake one written at test time (a `sh` script keeping the target's state in a file and logging every
+// argv), never to the product. PRESERVE: a matching precheck fires the fault, the postcheck verifies it and the run
+// passes with `fault_injection`. DENY: a mismatched precheck, a dry run, no controller, a controller whose action does
+// not take effect and one that hangs all fire nothing (or record nothing as fired) and are never `Pass`.
+
+const TIER_B_EXAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/io/storage-restart-read-back/scenario.toml"
+);
+const SERVICE: &str = "nv-stx-storage.service";
+
+/// The fake controller: `status` prints the state file; `stop`/`start` rewrite it unless `lie` exists; `hang` makes
+/// every run sleep; `probe` (the test's own readiness check) exits 0 unlogged.
+const FAKE_CONTROLLER: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = probe ] && exit 0
+printf '%s\n' "$*" >> "$d/log"
+[ -e "$d/hang" ] && exec sleep 30
+case "$1" in
+  status) cat "$d/state" ;;
+  stop) [ -e "$d/lie" ] || echo stopped > "$d/state" ;;
+  start) [ -e "$d/lie" ] || echo running > "$d/state" ;;
+  *) exit 9 ;;
+esac
+"#;
+
+struct Ctl {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Ctl {
+    fn new(tag: &str, state: &str) -> Ctl {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fault-ctl");
+        std::fs::write(&path, FAKE_CONTROLLER).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("state"), format!("{state}\n")).unwrap();
+        // a fork elsewhere in this test process may still hold the new file open for writing (ETXTBSY): wait it out
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("probe").status() {
+                Ok(s) if s.success() => return Ctl { dir, path },
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("HARNESS: the fake controller never ran");
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn state(&self) -> String {
+        std::fs::read_to_string(self.dir.join("state"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn flag(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "").unwrap();
+    }
+}
+
+impl Drop for Ctl {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The bound nv-stxctl profile name the tests pass with `--nvstxctl-arg` (never recorded).
+const NV_PROFILE: &str = "lab-profile-x7";
+
+/// The fake nv-stxctl: logs its argv; `hang` makes it sleep; `exit-<w1>-<w2>` (else `exit`) holds the code it exits
+/// with, else 0; `probe` (the test's own readiness check) exits 0 unlogged.
+const FAKE_NVSTXCTL: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+[ "$1" = probe ] && exit 0
+printf '%s\n' "$*" >> "$d/log"
+[ -e "$d/hang" ] && exec sleep 30
+[ -e "$d/exit-$1-$2" ] && exit "$(cat "$d/exit-$1-$2")"
+[ -e "$d/exit" ] && exit "$(cat "$d/exit")"
+exit 0
+"#;
+
+struct Nvstxctl {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Nvstxctl {
+    fn new(tag: &str) -> Nvstxctl {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nv-stxctl");
+        std::fs::write(&path, FAKE_NVSTXCTL).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // ETXTBSY from a fork elsewhere in this process: wait it out, as for the fake controller
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("probe").status() {
+                Ok(s) if s.success() => return Nvstxctl { dir, path },
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("HARNESS: the fake nv-stxctl never ran");
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn set(&self, name: &str, text: &str) {
+        std::fs::write(self.dir.join(name), text).unwrap();
+    }
+
+    fn clear(&self) {
+        for f in ["log", "hang", "exit"] {
+            let _ = std::fs::remove_file(self.dir.join(f));
+        }
+    }
+}
+
+impl Drop for Nvstxctl {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The shipped tier-B example with its waits cut to 1 ms.
+fn tier_b_example() -> Scenario {
+    let mut sc = Scenario::load(Path::new(TIER_B_EXAMPLE)).unwrap();
+    for s in &mut sc.steps {
+        if s.op == nv_stx_scenarios::scenario::Op::Wait {
+            s.ms = Some(1);
+        }
+    }
+    sc
+}
+
+/// The tier-B example's binding: its management endpoint, its fault controller and the fake nv-stxctl its ctl step
+/// (`readiness show`) runs.
+fn tier_b_opts(
+    binding: &run::MgmtBinding,
+    ctl: Option<&Ctl>,
+    nv: &Nvstxctl,
+    dry_run: bool,
+) -> Options {
+    Options {
+        mgmt: vec![binding.clone()],
+        fault_controller: ctl.map(|c| c.path.clone()),
+        dry_run_faults: dry_run,
+        nvstxctl: Some(nv.path.clone()),
+        nvstxctl_args: vec!["--profile".to_owned(), NV_PROFILE.to_owned()],
+        ..opts()
+    }
+}
+
+fn raw_steps(o: &RunOutput) -> serde_json::Value {
+    serde_json::from_slice(&o.steps_raw).unwrap()
+}
+
+fn line(verb: &str) -> String {
+    format!("{verb} os-service {SERVICE}")
+}
+
+#[test]
+fn a_matching_precheck_fires_the_fault_and_records_it() {
+    let b = bed(Faults::default());
+    let (stub, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("tierb-fire", "running");
+    let nv = Nvstxctl::new("tierb-fire-nv");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), &nv, false),
+    ));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert!(
+        o.record.labels.is_empty(),
+        "a real run is not labelled a dry run"
+    );
+    // precheck, action, postcheck for the stop, then for the start
+    assert_eq!(
+        ctl.log(),
+        [
+            line("status"),
+            line("stop"),
+            line("status"),
+            line("status"),
+            line("start"),
+            line("status")
+        ]
+    );
+    assert_eq!(
+        ctl.state(),
+        "running",
+        "the scenario restored what it faulted"
+    );
+    let fi = o.record.fault_injection.clone().unwrap();
+    assert_eq!(
+        fi.fault,
+        format!("os-service stop {SERVICE}; os-service start {SERVICE}")
+    );
+    assert_eq!(fi.positive_precheck, "get-before");
+    // the faults are no assertions: put, get, health, get-after, health-after, readiness-after (ctl), delete
+    assert_eq!(o.record.assertions.len(), 7);
+    // the ctl step ran the bound nv-stxctl once, its words first, then the bound arguments
+    assert_eq!(nv.log(), [format!("readiness show --profile {NV_PROFILE}")]);
+    assert_eq!(stub.log.lock().unwrap().len(), 2, "both health checks");
+    let (_, verdict) = validated(&o, "tierb-fire");
+    assert!(verdict.no_data_reasons.is_empty());
+    let raw = raw_steps(&o);
+    assert_eq!(
+        (&raw["class"], &raw["fault_dry_run"]),
+        (&serde_json::json!("tier-b"), &serde_json::json!(false))
+    );
+    let f = &raw["steps"][3]["fault"];
+    assert_eq!(
+        f["precheck"]["command"],
+        serde_json::json!(["<fault-controller>", "status", "os-service", SERVICE])
+    );
+    assert_eq!(
+        (
+            &f["precheck"]["expected"],
+            &f["precheck"]["observed"],
+            &f["precheck"]["ok"]
+        ),
+        (
+            &serde_json::json!("running"),
+            &serde_json::json!("running"),
+            &serde_json::json!(true)
+        )
+    );
+    assert_eq!(f["action_run"]["command"][1], "stop");
+    assert_eq!(f["action_run"]["exit"], 0);
+    assert!(
+        f["action_run"]["started_utc"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
+    assert_eq!(f["postcheck"]["observed"], "stopped");
+    assert_eq!(
+        (&f["dry_run"], &f["fired"]),
+        (&serde_json::json!(false), &serde_json::json!(true))
+    );
+    let text = String::from_utf8_lossy(&o.steps_raw);
+    assert!(
+        !text.contains(ctl.dir.to_str().unwrap()),
+        "the controller is recorded by role, never by its path"
+    );
+}
+
+#[test]
+fn a_precheck_mismatch_fires_nothing() {
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("tierb-mismatch", "stopped");
+    let nv = Nvstxctl::new("tierb-mismatch-nv");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), &nv, false),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    assert_eq!(ctl.log(), [line("status")], "only the precheck ran");
+    assert_eq!(ctl.state(), "stopped");
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (4, StepResult::PrecheckFailed));
+    assert!(
+        o.record
+            .harness_failure
+            .as_deref()
+            .unwrap()
+            .contains("is `stopped`, expected `running`: nothing was fired"),
+        "{:?}",
+        o.record.harness_failure
+    );
+    assert!(o.record.fault_injection.is_none());
+    assert!(o.steps[4..].iter().all(|s| s.result == StepResult::NotRun));
+    let f = &raw_steps(&o)["steps"][3]["fault"];
+    assert_eq!(
+        (
+            &f["precheck"]["observed"],
+            &f["precheck"]["ok"],
+            &f["action_run"],
+            &f["fired"]
+        ),
+        (
+            &serde_json::json!("stopped"),
+            &serde_json::json!(false),
+            &serde_json::Value::Null,
+            &serde_json::json!(false)
+        )
+    );
+    // the object the run wrote is cleaned up
+    assert!(o.cleanup.iter().all(|c| c.deleted) && o.cleanup.len() == 1);
+    validated(&o, "tierb-mismatch");
+}
+
+#[test]
+fn a_dry_run_fires_nothing_and_is_labelled_never_a_pass() {
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("tierb-dry", "running");
+    let nv = Nvstxctl::new("tierb-dry-nv");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), &nv, true),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    // XO 17 Nov (#2902 M2): the record itself says it was a dry run
+    assert_eq!(o.record.labels, [run::FAULT_DRY_RUN_LABEL]);
+    assert!(
+        o.record
+            .harness_failure
+            .as_deref()
+            .unwrap()
+            .starts_with("dry run (--dry-run-faults): 2 fault step(s) prechecked and never fired"),
+        "{:?}",
+        o.record.harness_failure
+    );
+    assert_eq!(
+        ctl.log(),
+        [line("status"), line("status")],
+        "every precheck ran, no action"
+    );
+    assert_eq!(ctl.state(), "running");
+    assert!(o.record.fault_injection.is_none(), "no fault happened");
+    assert_eq!(
+        (o.steps[3].result, o.steps[5].result),
+        (StepResult::DryRun, StepResult::DryRun)
+    );
+    // the S3, mgmt and ctl steps all ran and held; the outcome is still no Pass
+    assert_eq!(o.record.assertions.len(), 7);
+    assert!(o.record.assertions.iter().all(|a| a.passed));
+    assert_eq!(o.deciding_step().unwrap().step, 4);
+    let raw = raw_steps(&o);
+    assert_eq!(raw["fault_dry_run"], true);
+    for (i, ok) in [(3, serde_json::json!(true)), (5, serde_json::Value::Null)] {
+        let f = &raw["steps"][i]["fault"];
+        assert_eq!(
+            (
+                &f["dry_run"],
+                &f["fired"],
+                &f["action_run"],
+                &f["precheck"]["ok"]
+            ),
+            (
+                &serde_json::json!(true),
+                &serde_json::json!(false),
+                &serde_json::Value::Null,
+                &ok
+            ),
+            "step {}",
+            i + 1
+        );
+    }
+    validated(&o, "tierb-dry");
+    // a dry run still judges the precheck: a mismatch is the precheck's HarnessFailure, not the dry run's
+    let ctl = Ctl::new("tierb-dry-mismatch", "stopped");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), &nv, true),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    assert_eq!(
+        o.deciding_step().unwrap().result,
+        StepResult::PrecheckFailed
+    );
+    assert_eq!(ctl.log(), [line("status")]);
+}
+
+#[test]
+fn no_controller_or_a_failing_controller_records_no_fault() {
+    let b = bed(Faults::default());
+    let (_, _, binding, _) = mgmt_stub(&b, MgmtFaults::default());
+    let nv = Nvstxctl::new("tierb-unbound-nv");
+    // no controller bound: nothing is fired
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, None, &nv, false),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    assert_eq!(o.deciding_step().unwrap().result, StepResult::NotSent);
+    assert!(o.record.fault_injection.is_none());
+    validated(&o, "tierb-unbound");
+    // the action exits 0 but the target's state never changes: the postcheck refuses to call it fired
+    let ctl = Ctl::new("tierb-lie", "running");
+    ctl.flag("lie");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &tier_b_opts(&binding, Some(&ctl), &nv, false),
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (4, StepResult::ControllerFailed));
+    assert!(
+        d.detail.as_deref().unwrap().starts_with("postcheck:"),
+        "{d:?}"
+    );
+    assert!(o.record.fault_injection.is_none());
+    assert_eq!(ctl.log(), [line("status"), line("stop"), line("status")]);
+    validated(&o, "tierb-lie");
+    // a controller that never exits is killed at the step timeout
+    let ctl = Ctl::new("tierb-hang", "running");
+    ctl.flag("hang");
+    let o = b.rt.block_on(run::run(
+        &tier_b_example(),
+        &b.ep,
+        &Options {
+            step_timeout: Duration::from_secs(2),
+            ..tier_b_opts(&binding, Some(&ctl), &nv, false)
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(d.result, StepResult::ControllerFailed);
+    assert!(
+        d.detail.as_deref().unwrap().contains("did not exit within"),
+        "{d:?}"
+    );
+    assert_eq!(
+        ctl.log(),
+        [line("status")],
+        "no action after a failed precheck"
+    );
+}
+
+/// PRESERVE: a scenario without `class` runs and records exactly as before: no `class`, `fault_dry_run` or `fault` in
+/// its raw result and no `fault_injection`.
+#[test]
+fn a_scenario_without_class_is_unchanged() {
+    let b = bed(Faults::default());
+    let sc = shipped();
+    assert_eq!(sc.class, None);
+    let o = b.rt.block_on(run::run(&sc, &b.ep, &opts()));
+    assert_eq!(o.record.outcome, Outcome::Pass);
+    assert!(o.record.fault_injection.is_none());
+    let raw = raw_steps(&o);
+    let mut keys: Vec<&str> = raw
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["cleanup", "endpoint", "kind", "scenario", "steps"]);
+    assert!(
+        raw["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.get("fault").is_none())
+    );
+}
+
+#[test]
+fn the_cli_binds_the_fault_controller_and_dry_runs_the_example() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let b = bed(Faults::default());
+    let (stub, mgmt_ca, _, url) = mgmt_stub(&b, MgmtFaults::default());
+    let ctl = Ctl::new("cli-tierb-ctl", "running");
+    let nv = Nvstxctl::new("cli-tierb-nv");
+    let dir = scratch("cli-tierb");
+    let sc_dir = dir.join("io").join("storage-restart-read-back");
+    std::fs::create_dir_all(&sc_dir).unwrap();
+    let sc_file = sc_dir.join("scenario.toml");
+    let text = std::fs::read_to_string(TIER_B_EXAMPLE)
+        .unwrap()
+        .replace("ms = 5000", "ms = 1")
+        .replace("ms = 30000", "ms = 1");
+    std::fs::write(&sc_file, text).unwrap();
+    let ca = dir.join("ca.pem");
+    std::fs::write(
+        &ca,
+        pem("CERTIFICATE", &b.ca) + &pem("CERTIFICATE", &mgmt_ca),
+    )
+    .unwrap();
+    let private = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        p
+    };
+    let creds = private(
+        "creds",
+        &format!("access_key_id={ACCESS_KEY}\nsecret_access_key={SECRET}\n"),
+    );
+    let token = private("token", &format!("{MGMT_TOKEN}\n"));
+    let cli = |file: &Path, out: &str, extra: &[String]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"))
+            .args(["scenario", "run"])
+            .arg(file)
+            .arg("--endpoint")
+            .arg(b.ep.addr.to_string())
+            .args(["--host", "localhost", "--ca"])
+            .arg(&ca)
+            .arg("--creds")
+            .arg(&creds)
+            .args([
+                "--bucket",
+                "scen",
+                "--level",
+                "unit",
+                "--source-revision",
+                REVISION,
+            ])
+            .arg("--out")
+            .arg(dir.join(out))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    // the bound nv-stxctl arguments include `--ca` and `--endpoint`, this command's own flag names: they are taken
+    // out before its flags are read, so they reach nv-stxctl only
+    let nv_bound = [
+        "--profile",
+        NV_PROFILE,
+        "--endpoint",
+        "nv-endpoint-x7",
+        "--ca",
+        "nv-ca-x7",
+    ];
+    let mut mgmt = vec![
+        "--mgmt".to_owned(),
+        format!("{url},{}", token.display()),
+        "--nvstxctl".to_owned(),
+        nv.path.to_str().unwrap().to_owned(),
+    ];
+    for a in nv_bound {
+        mgmt.extend(["--nvstxctl-arg".to_owned(), a.to_owned()]);
+    }
+    let with = |more: &[&str]| -> Vec<String> {
+        mgmt.iter()
+            .cloned()
+            .chain(more.iter().map(|s| (*s).to_owned()))
+            .collect()
+    };
+    let ctl_path = ctl.path.to_str().unwrap();
+    // the development dry run over the public interfaces: exit 3, labelled, nothing fired
+    let o = cli(
+        &sc_file,
+        "dry",
+        &with(&["--fault-controller", ctl_path, "--dry-run-faults"]),
+    );
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(3), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("scenario io/storage-restart-read-back: HarnessFailure (step 4 fault"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("DryRun"), "{stdout}");
+    assert_eq!(ctl.log(), [line("status"), line("status")]);
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::STEPS_RAW)).unwrap())
+            .unwrap();
+    assert_eq!(raw["fault_dry_run"], true);
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("dry").join(run::RECORD_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(rec["labels"], serde_json::json!(["fault-dry-run"]));
+    assert_eq!(stub.log.lock().unwrap().len(), 2);
+    assert_eq!(
+        nv.log(),
+        [format!("readiness show {}", nv_bound.join(" "))],
+        "the ctl step ran with the bound arguments after its words"
+    );
+    for f in [run::RECORD_FILE, run::STEPS_RAW] {
+        let text = std::fs::read_to_string(dir.join("dry").join(f)).unwrap();
+        for v in [
+            NV_PROFILE,
+            "nv-endpoint-x7",
+            "nv-ca-x7",
+            nv.dir.to_str().unwrap(),
+        ] {
+            assert!(!text.contains(v), "{f} holds a bound nv-stxctl value");
+        }
+    }
+    // DENY (XO 17 Nov, #2902 M2 MAJOR): a misspelt --dry-run-faults is refused before anything runs; the controller
+    // is never called (not even `status`) and nothing reaches the endpoints
+    let before = (ctl.log().len(), stub.log.lock().unwrap().len());
+    for typo in ["--dry-run-fault", "--dryrun-faults", "--dry-run-faults=1"] {
+        let o = cli(
+            &sc_file,
+            "typo",
+            &with(&["--fault-controller", ctl_path, typo]),
+        );
+        assert_eq!(o.status.code(), Some(2), "{typo}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(&format!("unknown flag `{typo}`")),
+            "{typo}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(!dir.join("typo").exists(), "{typo}: no record written");
+    }
+    // a stray value is refused without being echoed (it could be a credential)
+    let o = cli(
+        &sc_file,
+        "typo",
+        &with(&["--fault-controller", ctl_path, "s3cr3t-value"]),
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("s3cr3t-value"));
+    assert_eq!(
+        (ctl.log().len(), stub.log.lock().unwrap().len()),
+        before,
+        "the refused runs called no controller and sent nothing"
+    );
+    // DENY: a fault scenario without --fault-controller, --dry-run-faults without it, and --fault-controller for a
+    // scenario with no fault step are usage errors; nothing runs
+    let before = (ctl.log().len(), stub.log.lock().unwrap().len());
+    let o = cli(&sc_file, "unbound", &with(&["--dry-run-faults"]));
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("bind the lab fault controller"));
+    let o = cli(
+        &sc_file,
+        "not-exec",
+        &with(&["--fault-controller", ca.to_str().unwrap()]),
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not an executable file"));
+    let shipped = Path::new(SHIPPED);
+    let o = cli(
+        shipped,
+        "no-faults",
+        &["--fault-controller".to_owned(), ctl_path.to_owned()],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("the scenario has no fault step"));
+    let o = cli(shipped, "dry-alone", &["--dry-run-faults".to_owned()]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--dry-run-faults needs --fault-controller")
+    );
+    // DENY: a ctl scenario without --nvstxctl, --nvstxctl for a scenario with no ctl step, --nvstxctl-arg without
+    // --nvstxctl and a non-executable --nvstxctl are usage errors; nothing runs
+    let fault_bound = [
+        "--mgmt".to_owned(),
+        format!("{url},{}", token.display()),
+        "--fault-controller".to_owned(),
+        ctl_path.to_owned(),
+        "--dry-run-faults".to_owned(),
+    ];
+    let o = cli(&sc_file, "nv-unbound", &fault_bound);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("bind nv-stxctl with --nvstxctl"));
+    let nv_path = nv.path.to_str().unwrap().to_owned();
+    let o = cli(
+        shipped,
+        "nv-no-ctl",
+        &["--nvstxctl".to_owned(), nv_path.clone()],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("the scenario has no ctl step"));
+    let o = cli(
+        shipped,
+        "nv-arg-alone",
+        &["--nvstxctl-arg".to_owned(), "--profile".to_owned()],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--nvstxctl-arg needs --nvstxctl"));
+    let mut not_exec = fault_bound.to_vec();
+    not_exec.extend(["--nvstxctl".to_owned(), ca.to_str().unwrap().to_owned()]);
+    let o = cli(&sc_file, "nv-not-exec", &not_exec);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--nvstxctl: not an executable file"));
+    assert_eq!(
+        (
+            ctl.log().len(),
+            stub.log.lock().unwrap().len(),
+            nv.log().len()
+        ),
+        (before.0, before.1, 1),
+        "the refused runs sent nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The tier-B `ctl` step (WP-D4-02 task 3; XO ruling, 17 November 2026): an allowlisted nv-stxctl command runs through
+// the bound program, here a fake one written at test time, and is judged on its exit code; nothing else of it reaches
+// the evidence.
+
+const CTL_SCENARIO: &str = r#"
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "mgt"
+name    = "ctl"
+seed    = 1
+purpose = "p"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+id  = "ready"
+op  = "ctl"
+ctl = ["readiness", "show"]
+
+[[step]]
+op  = "ctl"
+ctl = ["node", "show", "{node}"]
+
+[[step]]
+op     = "ctl"
+ctl    = ["backup", "status"]
+expect = { exit = 9 }
+"#;
+
+/// A node ID value the scenario fills from `--var`: an argument value, never recorded.
+const NODE_VALUE: &str = "nd_value_q9z";
+
+fn ctl_opts(nv: Option<&Nvstxctl>, node: &str) -> Options {
+    Options {
+        nvstxctl: nv.map(|n| n.path.clone()),
+        nvstxctl_args: vec!["--profile".to_owned(), NV_PROFILE.to_owned()],
+        vars: [("node".to_owned(), node.to_owned())].into_iter().collect(),
+        ..opts()
+    }
+}
+
+/// ALLOW: each allowlisted command runs as `<words> <bound args> <step args>`, with its placeholder filled, and an
+/// expected non-zero exit (9) holds; the run passes with one positive assertion per ctl step. The record and
+/// `steps.json.raw` keep the words, counts, exits and times, never an argument value, a bound argument or the path.
+#[test]
+fn an_allowlisted_ctl_command_runs_and_its_exit_is_judged() {
+    let b = bed(Faults::default());
+    let nv = Nvstxctl::new("ctl-allow");
+    nv.set("exit-backup-status", "9");
+    let sc = Scenario::parse(CTL_SCENARIO).unwrap();
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &ctl_opts(Some(&nv), NODE_VALUE)));
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(
+        nv.log(),
+        [
+            format!("readiness show --profile {NV_PROFILE}"),
+            format!("node show --profile {NV_PROFILE} {NODE_VALUE}"),
+            format!("backup status --profile {NV_PROFILE}"),
+        ]
+    );
+    let ids: Vec<_> = o.record.assertions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["ready", "step-2-ctl", "step-3-ctl"]);
+    assert!(o.record.assertions.iter().all(|a| a.passed));
+    let (record, _) = validated(&o, "ctl-allow");
+    let raw = raw_steps(&o);
+    let s2 = &raw["steps"][1];
+    assert_eq!(
+        (&s2["op"], &s2["key"]),
+        (&serde_json::json!("ctl"), &serde_json::json!("node show"))
+    );
+    let c = &s2["ctl"];
+    assert_eq!(
+        (
+            &c["program"],
+            &c["words"],
+            &c["args"],
+            &c["bound_args"],
+            &c["expected_exit"],
+            &c["exit"]
+        ),
+        (
+            &serde_json::json!("<nvstxctl>"),
+            &serde_json::json!(["node", "show"]),
+            &serde_json::json!(1),
+            &serde_json::json!(2),
+            &serde_json::json!(0),
+            &serde_json::json!(0)
+        )
+    );
+    assert!(c["started_utc"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(raw["steps"][2]["ctl"]["exit"], 9);
+    let text = String::from_utf8_lossy(&o.steps_raw).into_owned() + &record.to_string();
+    for v in [
+        NODE_VALUE,
+        NV_PROFILE,
+        "--profile",
+        nv.dir.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(v), "the evidence holds `{v}`");
+    }
+}
+
+/// The exit judgement on a real run: an unexpected exit is ProductFailure (4), Unsupported (9) or HarnessFailure
+/// (2, a usage error; 13, transport; a hang killed at the step timeout; a program that does not start), and the run
+/// stops at that step.
+#[test]
+fn ctl_exits_map_to_outcomes() {
+    let b = bed(Faults::default());
+    let nv = Nvstxctl::new("ctl-exits");
+    let sc = Scenario::parse(CTL_SCENARIO).unwrap();
+    for (code, outcome, result) in [
+        ("4", Outcome::ProductFailure, StepResult::Mismatch),
+        ("1", Outcome::ProductFailure, StepResult::Mismatch),
+        ("9", Outcome::Unsupported, StepResult::Unsupported),
+        ("2", Outcome::HarnessFailure, StepResult::CtlFailed),
+        ("13", Outcome::HarnessFailure, StepResult::NotReached),
+    ] {
+        nv.clear();
+        nv.set("exit", code);
+        let o =
+            b.rt.block_on(run::run(&sc, &b.ep, &ctl_opts(Some(&nv), NODE_VALUE)));
+        assert_eq!(o.record.outcome, outcome, "exit {code}: {:?}", o.steps);
+        let d = o.deciding_step().unwrap();
+        assert_eq!((d.step, d.result), (1, result), "exit {code}");
+        assert_eq!(nv.log().len(), 1, "exit {code}: the run stops at the step");
+        assert!(o.steps[1..].iter().all(|s| s.result == StepResult::NotRun));
+        validated(&o, &format!("ctl-exit-{code}"));
+    }
+    nv.clear();
+    nv.set("hang", "");
+    let o = b.rt.block_on(run::run(
+        &sc,
+        &b.ep,
+        &Options {
+            step_timeout: Duration::from_secs(2),
+            ..ctl_opts(Some(&nv), NODE_VALUE)
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(d.result, StepResult::CtlFailed);
+    assert!(
+        d.detail.as_deref().unwrap().contains("did not exit within"),
+        "{d:?}"
+    );
+    assert!(
+        o.record
+            .harness_failure
+            .as_deref()
+            .unwrap()
+            .starts_with("step 1 (ctl readiness show): nv-stxctl:"),
+        "{:?}",
+        o.record.harness_failure
+    );
+    // a program that does not exist: nothing ran, a harness failure, its path in no record
+    let missing = nv.dir.join("no-such-nv-stxctl");
+    let o = b.rt.block_on(run::run(
+        &sc,
+        &b.ep,
+        &Options {
+            nvstxctl: Some(missing),
+            ..ctl_opts(Some(&nv), NODE_VALUE)
+        },
+    ));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(d.result, StepResult::CtlFailed);
+    assert!(
+        d.detail.as_deref().unwrap().contains("did not start"),
+        "{d:?}"
+    );
+    let (record, _) = validated(&o, "ctl-missing");
+    assert!(!record.to_string().contains(nv.dir.to_str().unwrap()));
+}
+
+/// DENY: with no nv-stxctl bound, or a placeholder that fills a target flag, a `/dev/v1` route or a failpoint, or has
+/// no value, nothing is run and the run is HarnessFailure (`NotSent`); the detail never holds the filled value.
+#[test]
+fn no_nvstxctl_or_a_refused_filled_argument_runs_nothing() {
+    let b = bed(Faults::default());
+    let nv = Nvstxctl::new("ctl-deny");
+    let sc = Scenario::parse(CTL_SCENARIO).unwrap();
+    let o =
+        b.rt.block_on(run::run(&sc, &b.ep, &ctl_opts(None, NODE_VALUE)));
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (1, StepResult::NotSent));
+    assert!(
+        d.detail
+            .as_deref()
+            .unwrap()
+            .contains("no --nvstxctl is bound")
+    );
+    assert!(o.record.assertions.is_empty());
+    validated(&o, "ctl-unbound");
+    for value in [
+        "--endpoint",
+        "--profile=other",
+        "/dev/v1/sessions",
+        "io.w6.before_commit",
+        "--secret",
+    ] {
+        let o =
+            b.rt.block_on(run::run(&sc, &b.ep, &ctl_opts(Some(&nv), value)));
+        assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{value}");
+        let d = o.deciding_step().unwrap();
+        assert_eq!((d.step, d.result), (2, StepResult::NotSent), "{value}");
+        let detail = d.detail.as_deref().unwrap();
+        assert!(
+            detail.starts_with("ctl argument 1 as filled is refused"),
+            "{detail}"
+        );
+        assert!(!detail.contains(value), "{detail}");
+        assert!(
+            !o.steps_raw
+                .windows(value.len())
+                .any(|w| w == value.as_bytes())
+        );
+    }
+    let o = b.rt.block_on(run::run(
+        &sc,
+        &b.ep,
+        &Options {
+            vars: BTreeMap::new(),
+            ..ctl_opts(Some(&nv), NODE_VALUE)
+        },
+    ));
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (2, StepResult::NotSent));
+    assert_eq!(
+        d.detail.as_deref(),
+        Some("ctl argument 1: placeholder `{node}` has no value")
+    );
+    // only the first step's readiness show ran, once per run that reached it
+    assert!(nv.log().iter().all(|l| l.starts_with("readiness show")));
 }

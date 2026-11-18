@@ -3351,6 +3351,475 @@ fn dev_state_reaches_the_pinned_card_and_renders_u64s_as_decimal_strings() {
     });
 }
 
+/// S2.11 WP-D1-11, `GET D/cards/{node_id}/processes`. ALLOW: the owner's active session, for the card it pinned: the
+/// console sends `dev.processes.list` (group `dev`, no operation key, key 14 at the pinned epoch) and renders each
+/// entry in the card's order, the release as `sha256:<hex>` and the uptime as a decimal string (exact at `u64::MAX`),
+/// both `null` without a session. DENY: a card answer that does not decode (entries out of order) is a 500, never
+/// relayed; a card the session did not pin is the concealed 404, nothing sent.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_processes_reach_the_pinned_card_and_render_releases_and_uptimes() {
+    use nv_stx_console_proto::envelope::{DEV_PROCESSES_LIST_OP, DevProcess, DevProcesses};
+    use nv_stx_dcbor::DValue;
+    use nv_stx_types::ArtifactDigest;
+    rt().block_on(async {
+        let b = bed("chan-dev-processes").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x52, g);
+        let other = Card::new(&b.console, 0x53, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let read = |n: String| {
+            let (http, addr, token, ds) = (b.http.clone(), b.addr, b.token.clone(), ds.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{n}/processes HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let inline = |req: &ChannelRequest, body: Vec<u8>| ChannelResponse {
+            request_id: req.request_id,
+            http_status: 200,
+            error: None,
+            headers: Vec::new(),
+            operation_id: None,
+            body: BodyDescriptor::Inline(body),
+            critical_keys: Vec::new(),
+        };
+        let answer = DevProcesses {
+            processes: vec![
+                DevProcess {
+                    instance: "cp-005".to_owned(),
+                    state: "not_installed".to_owned(),
+                    running_release: None,
+                    up_for_s: None,
+                },
+                DevProcess {
+                    instance: "cp-023".to_owned(),
+                    state: "running".to_owned(),
+                    running_release: Some(ArtifactDigest([0xab; 32])),
+                    up_for_s: Some(u64::MAX),
+                },
+            ],
+            critical_keys: Vec::new(),
+        };
+        let p = read(node.clone());
+        let (stream, req) = s.dev_request_of(DEV_PROCESSES_LIST_OP).await;
+        let d = req.dev.clone().expect("key 14");
+        assert_eq!(
+            (
+                req.action_group,
+                req.operation_key.is_none(),
+                d.node_id,
+                d.development_epoch.get()
+            ),
+            (ActionGroup::Dev, true, card.node, 5)
+        );
+        s.respond(stream, &inline(&req, answer.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "processes": [
+                    {"instance": "cp-005", "state": "not_installed", "running_release": null, "up_for_s": null},
+                    {
+                        "instance": "cp-023",
+                        "state": "running",
+                        "running_release": format!("sha256:{}", "ab".repeat(32)),
+                        "up_for_s": "18446744073709551615",
+                    },
+                ]
+            })
+        );
+        // DENY: entries out of order do not decode, so nothing of the card's answer is relayed
+        let entry = |i: &str| {
+            DValue::Map(vec![
+                (DValue::Uint(1), DValue::Text(i.to_owned())),
+                (DValue::Uint(2), DValue::Text("not_installed".to_owned())),
+                (DValue::Uint(3), DValue::Null),
+                (DValue::Uint(4), DValue::Null),
+            ])
+        };
+        let unordered = nv_stx_dcbor::encode(&DValue::Map(vec![(
+            DValue::Uint(1),
+            DValue::Array(vec![entry("cp-023"), entry("cp-005")]),
+        )]))
+        .unwrap();
+        let p = read(node.clone());
+        let (stream, req) = s.dev_request_of(DEV_PROCESSES_LIST_OP).await;
+        s.respond(stream, &inline(&req, unordered));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 500, "{body}");
+        assert!(!body.contains("cp-023"), "{body}");
+        // DENY: a card the session did not pin
+        let (st, body) = read(other.node.to_text()).await.unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
+    });
+}
+
+/// The card's 200 RESPONSE to `req` carrying `body` inline.
+fn inline_ok(req: &ChannelRequest, body: Vec<u8>) -> ChannelResponse {
+    ChannelResponse {
+        request_id: req.request_id,
+        http_status: 200,
+        error: None,
+        headers: Vec::new(),
+        operation_id: None,
+        body: BodyDescriptor::Inline(body),
+        critical_keys: Vec::new(),
+    }
+}
+
+/// S2.11 slice 2, `GET D/cards/{node_id}/dumps`. ALLOW: the owner's active session, for the card it pinned: the console
+/// sends `dev.dumps.list` (group `dev`, no operation key, key 14 at the pinned epoch, the read TTL) and renders each
+/// entry in the card's order, the IDs in their text forms and every u64 a decimal string (exact at `u64::MAX`), with
+/// `omitted`. DENY: a card answer that does not decode (entries out of order) is a 500, never relayed; a card the
+/// session did not pin is the concealed 404, nothing sent.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_dumps_list_reaches_the_pinned_card_and_renders_ids_and_u64s() {
+    use nv_stx_console_proto::envelope::{DEV_DUMPS_LIST_OP, DevDump, DevDumps};
+    use nv_stx_dcbor::DValue;
+    use nv_stx_types::id::{CaptureId, InstallationId};
+    rt().block_on(async {
+        let b = bed("chan-dev-dumps").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x54, g);
+        let other = Card::new(&b.console, 0x55, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let read = |n: String| {
+            let (http, addr, token, ds) = (b.http.clone(), b.addr, b.token.clone(), ds.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{n}/dumps HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let (cp1, cp2) = (
+            CaptureId::from_bytes([0x0c; 16]).unwrap(),
+            CaptureId::from_bytes([0x0d; 16]).unwrap(),
+        );
+        let inst = InstallationId::from_bytes([0x1a; 16]).unwrap();
+        let answer = DevDumps {
+            dumps: vec![
+                DevDump {
+                    capture_id: cp1,
+                    installation_id: inst,
+                    instance: "cp-023".to_owned(),
+                    size: 4096,
+                    truncated_bytes: 0,
+                    unreadable_segments: 2,
+                    development_epoch: NonZeroU64::new(5).unwrap(),
+                },
+                DevDump {
+                    capture_id: cp2,
+                    installation_id: inst,
+                    instance: "cp-023".to_owned(),
+                    size: u64::MAX,
+                    truncated_bytes: u64::MAX,
+                    unreadable_segments: u64::MAX,
+                    development_epoch: NonZeroU64::new(u64::MAX).unwrap(),
+                },
+            ],
+            omitted: 7,
+            critical_keys: Vec::new(),
+        };
+        let p = read(node.clone());
+        let (stream, req) = s.dev_request_of(DEV_DUMPS_LIST_OP).await;
+        let d = req.dev.clone().expect("key 14");
+        assert_eq!(
+            (
+                req.action_group,
+                req.operation_key.is_none(),
+                req.ttl_ms,
+                d.node_id,
+                d.development_epoch.get()
+            ),
+            (ActionGroup::Dev, true, 5_000, card.node, 5)
+        );
+        s.respond(stream, &inline_ok(&req, answer.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let max = "18446744073709551615";
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "dumps": [
+                    {
+                        "capture_id": cp1.to_text(),
+                        "installation_id": inst.to_text(),
+                        "instance": "cp-023",
+                        "size": "4096",
+                        "truncated_bytes": "0",
+                        "unreadable_segments": "2",
+                        "development_epoch": "5",
+                    },
+                    {
+                        "capture_id": cp2.to_text(),
+                        "installation_id": inst.to_text(),
+                        "instance": "cp-023",
+                        "size": max,
+                        "truncated_bytes": max,
+                        "unreadable_segments": max,
+                        "development_epoch": max,
+                    },
+                ],
+                "omitted": "7",
+            })
+        );
+        assert!(cp1.to_text().starts_with("cp_") && inst.to_text().starts_with("in_"));
+        // DENY: entries out of order do not decode, so nothing of the card's answer is relayed
+        let entry = |id: u8| {
+            DValue::Map(vec![
+                (DValue::Uint(1), DValue::Bytes(vec![id; 16])),
+                (DValue::Uint(2), DValue::Bytes(vec![0x1a; 16])),
+                (DValue::Uint(3), DValue::Text("cp-077".to_owned())),
+                (DValue::Uint(4), DValue::Uint(1)),
+                (DValue::Uint(5), DValue::Uint(0)),
+                (DValue::Uint(6), DValue::Uint(0)),
+                (DValue::Uint(7), DValue::Uint(5)),
+            ])
+        };
+        let unordered = nv_stx_dcbor::encode(&DValue::Map(vec![
+            (
+                DValue::Uint(1),
+                DValue::Array(vec![entry(0x0d), entry(0x0c)]),
+            ),
+            (DValue::Uint(2), DValue::Uint(0)),
+        ]))
+        .unwrap();
+        let p = read(node.clone());
+        let (stream, req) = s.dev_request_of(DEV_DUMPS_LIST_OP).await;
+        s.respond(stream, &inline_ok(&req, unordered));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 500, "{body}");
+        assert!(!body.contains("cp-077"), "{body}");
+        // DENY: a card the session did not pin
+        let (st, body) = read(other.node.to_text()).await.unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
+    });
+}
+
+/// S2.11 slice 2, `POST D/cards/{node_id}/dumps`. ALLOW: the owner's active session, for the card it pinned: the console
+/// sends `dev.dumps.capture` (group `dev`, key 14 at the pinned epoch, a `con-dev-dump-{ds}-…` operation key that is
+/// fresh per request, TTL 300 s in keys 12 and 14.7, the body `{1: installation_id}`) and renders the card's answer as
+/// `{capture_id, size, sha256, truncated_bytes}` (the ID's text form, the digest as 64 lowercase hex digits, the u64s as
+/// decimal strings); no C1 record is written. The card's refusal passes through with its code. DENY, each with nothing
+/// sent to the card: a malformed body (`ERR_MALFORMED_MESSAGE`: not an object, an unknown member, no ID, an ID that
+/// does not parse or of another kind); another administrator's session and a card the session did not pin (the
+/// concealed 404).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_dumps_capture_relays_to_the_pinned_card_and_renders_its_answer() {
+    use crate::store::{DevSession, Rec};
+    use nv_stx_console_proto::envelope::{DEV_DUMPS_CAPTURE_OP, DevDumpCapture, DevDumpCaptured};
+    use nv_stx_types::id::{CaptureId, DevSessionId, InstallationId, PrincipalId};
+    rt().block_on(async {
+        let b = bed("chan-dev-dump-capture").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x56, g);
+        let other = Card::new(&b.console, 0x57, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let inst = InstallationId::from_bytes([0x1a; 16]).unwrap();
+        let good = serde_json::json!({"installation_id": inst.to_text()}).to_string();
+        let capture = |d: &str, n: &str, body: &str| {
+            let (http, addr, token) = (b.http.clone(), b.addr, b.token.clone());
+            let req = admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{d}/cards/{n}/dumps"),
+                &token,
+                body,
+            );
+            tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+        };
+        let c1_before = b
+            .console
+            .store()
+            .read(crate::store::tests::c1_view)
+            .unwrap()
+            .len();
+
+        // ALLOW
+        let cp = CaptureId::from_bytes([0x0c; 16]).unwrap();
+        let mut keys = Vec::new();
+        for (size, sha, truncated) in [(4096_u64, 0xe3_u8, 0_u64), (u64::MAX, 0x0f, u64::MAX)] {
+            let p = capture(&ds, &node, &good);
+            let (stream, req) = s.dev_request_of(DEV_DUMPS_CAPTURE_OP).await;
+            let d = req.dev.clone().expect("key 14");
+            assert_eq!(
+                (
+                    req.action_group,
+                    req.ttl_ms,
+                    d.node_id,
+                    d.dev_session_id.to_text(),
+                    d.development_epoch.get(),
+                    d.ttl_ms,
+                ),
+                // the XO's 8.5 s capture TTL (the card waits on its helper at most that long)
+                (ActionGroup::Dev, 8_500, card.node, ds.clone(), 5, 8_500)
+            );
+            let key = req.operation_key.clone().expect("a mutation carries key 9");
+            let token = key
+                .strip_prefix(&format!("con-dev-dump-{ds}-"))
+                .expect("the dump key form");
+            assert!(
+                token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()),
+                "{key}"
+            );
+            keys.push(key);
+            let BodyDescriptor::Inline(sent) = &req.body else {
+                panic!("inline body")
+            };
+            assert_eq!(
+                DevDumpCapture::decode(sent).unwrap(),
+                DevDumpCapture {
+                    installation_id: inst,
+                    critical_keys: Vec::new(),
+                }
+            );
+            let answer = DevDumpCaptured {
+                capture_id: cp,
+                size,
+                sha256: [sha; 32],
+                truncated_bytes: truncated,
+                critical_keys: Vec::new(),
+            };
+            s.respond(stream, &inline_ok(&req, answer.encode().unwrap()));
+            let (st, body) = p.await.unwrap();
+            assert_eq!(st, 200, "{body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["capture_id"], cp.to_text(), "{body}");
+            assert!(cp.to_text().starts_with("cp_"));
+            assert_eq!(v["size"], size.to_string(), "{body}");
+            assert_eq!(v["sha256"], format!("{sha:02x}").repeat(32), "{body}");
+            assert_eq!(v["truncated_bytes"], truncated.to_string(), "{body}");
+            assert_eq!(v.as_object().unwrap().len(), 4, "no other member: {body}");
+        }
+        assert_ne!(keys[0], keys[1], "each capture is a new operation");
+        // the console stores no record of a capture
+        assert_eq!(
+            b.console
+                .store()
+                .read(crate::store::tests::c1_view)
+                .unwrap()
+                .len(),
+            c1_before
+        );
+
+        // the card's refusal passes through with its code
+        let p = capture(&ds, &node, &good);
+        let (stream, req) = s.dev_request_of(DEV_DUMPS_CAPTURE_OP).await;
+        s.refuse(stream, &req, 409, con::CON_MODE_EPOCH_STALE);
+        let (st, body) = p.await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_MODE_EPOCH_STALE"),
+            "{body}"
+        );
+
+        // DENY: a malformed body, nothing sent
+        let other_kind = serde_json::json!({"installation_id": cp.to_text()}).to_string();
+        let extra = serde_json::json!({"installation_id": inst.to_text(), "pid": 1}).to_string();
+        for bad in [
+            "",
+            "[]",
+            "{}",
+            r#"{"installation_id": "in_x"}"#,
+            r#"{"installation_id": 7}"#,
+            other_kind.as_str(),
+            extra.as_str(),
+        ] {
+            let (st, body) = capture(&ds, &node, bad).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (400, "ERR_MALFORMED_MESSAGE"),
+                "{bad}: {body}"
+            );
+        }
+        s.still_up().await;
+
+        // DENY: another administrator's session over the same card, a card the session did not pin; nothing sent
+        let theirs = DevSessionId::from_bytes([0x5d; 16]).unwrap().to_text();
+        let x = b
+            .console
+            .store()
+            .read(|e| e.session(&ds).cloned())
+            .unwrap()
+            .unwrap();
+        b.console
+            .store()
+            .transact(|_| {
+                Ok::<_, ()>((
+                    vec![Rec::Session(DevSession {
+                        id: theirs.clone(),
+                        created_by: PrincipalId::from_bytes([0x5a; 16]).unwrap().to_text(),
+                        ..x
+                    })],
+                    (),
+                ))
+            })
+            .unwrap();
+        for (d, n) in [
+            (theirs.as_str(), node.as_str()),
+            (ds.as_str(), other.node.to_text().as_str()),
+        ] {
+            let (st, body) = capture(d, n, &good).await.unwrap();
+            assert_eq!((st, detail_code(&body)), (404, String::new()), "{d} {n}");
+        }
+        s.still_up().await;
+    });
+}
+
 /// nv-stx3's ruling (3), 10 November 2026: `GET D/cards/{node_id}/capabilities` and `…/state` are `dev.session` read
 /// rows of the action gate, through the real route. ALLOW: the session's owner, demoted to console.read-only, reads
 /// both (200, the card's answer). DENY: as console.read-only, `D/start` and `D/stop` stay console.admin (403

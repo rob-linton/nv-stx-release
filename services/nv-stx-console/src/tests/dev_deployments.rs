@@ -326,18 +326,23 @@ const PLUGIN_ONLY: [&str; 5] = [
 ];
 /// The `DeploymentView` members only a `core_upgrade` deployment carries.
 const CORE_ONLY: [&str; 2] = ["drain", "offline_safety"];
-/// The hosted instance the plugin tests install into.
+/// The hosted instance a provider installs into.
 const INSTANCE: &str = "cp-023";
 
-/// A plugin `install` deployment of `digest` (as `kind`) to `target`, the card's v1 `InstallationCreate` for it.
+/// An `install` deployment of `digest` (as `kind`) to `target`, with the card's v1 `InstallationCreate` in the form for
+/// `kind` (S2.7 3e B1): a provider names its hosted instance, a plugin names none.
 fn install(digest: &str, kind: &str, target: &str) -> Value {
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "artifact_digest": digest, "artifact_kind": kind, "target": target, "action": "install",
         "create": {
-            "release": {"artifact_digest": digest}, "target_instance": INSTANCE,
+            "release": {"artifact_digest": digest},
             "expected_generation": "0", "desired_state": "active",
         },
-    })
+    });
+    if kind == "provider" {
+        v["create"]["target_instance"] = INSTANCE.into();
+    }
+    v
 }
 
 /// The members `DeploymentView` documents.
@@ -530,7 +535,7 @@ fn a_plugin_deployment_is_an_ordinary_install_job_linked_to_its_session() {
                 v["action"].as_str(),
                 v["artifact"].as_str(),
                 v["artifact_kind"].as_str(),
-                v["target_instance"].as_str(),
+                v.get("target_instance"),
                 v["expected_generation"].as_u64(),
             ),
             (
@@ -538,7 +543,7 @@ fn a_plugin_deployment_is_an_ordinary_install_job_linked_to_its_session() {
                 Some("install"),
                 Some(plugin.as_str()),
                 Some("plugin"),
-                Some(INSTANCE),
+                None,
                 Some(0),
             ),
             "{out}"

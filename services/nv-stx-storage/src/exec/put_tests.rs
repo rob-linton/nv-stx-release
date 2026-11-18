@@ -3652,7 +3652,16 @@ mod bed_rerun {
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
             ) -> Result<px::Completed, PutFailure> {
                 serve_bench_keyed(
-                    script, publisher, bench, rt, limits, policy, edit, None, wire,
+                    script,
+                    publisher,
+                    bench,
+                    rt,
+                    limits,
+                    policy,
+                    edit,
+                    None,
+                    wire,
+                    (0xC1, GEN),
                 )
             }
 
@@ -3679,6 +3688,7 @@ mod bed_rerun {
                 edit: impl FnOnce(&mut px::PutTarget),
                 keyed: Option<Keyed<'_>>,
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+                (seq, generation): (u8, u8),
             ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(policy, &stand_ins);
@@ -3699,7 +3709,13 @@ mod bed_rerun {
                 }
                 let mut fx = Fx::from(sp);
                 let g = reserve_write(&mut fx, A, 1);
-                let mut env = put_with(A, &claim, v("token-put-stage-a"), GEN, Some(3), g);
+                // S6.24: the PUT's generation (the capability binds it) and the session's ID entropy
+                let token = if generation == GEN {
+                    v("token-put-stage-a")
+                } else {
+                    put_token_for(generation)
+                };
+                let mut env = put_with(A, &claim, token, generation, Some(3), g);
                 if let Some(k) = &keyed {
                     env.scope
                         .as_mut()
@@ -3748,8 +3764,32 @@ mod bed_rerun {
                         put_zero_copy: false,
                     },
                     script,
-                    Seq(0xC1),
+                    // S6.24: the session's ID entropy (its first draw is the PUT's CommitId)
+                    Seq(seq),
                 )
+            }
+
+            /// S6.24: `token-put-stage-a` for generation `raw(generation)` instead of `GEN`, tagged as the published
+            /// vector's reference tags it (`tools/fixture-ref/d91_dispatch_admission_ref.py` `token()`: HMAC-SHA256 under
+            /// the published test key `[0x5A; 32]` over `NXCAP1 || header || body`); the binding's generation follows
+            /// the object key `k` (u16 length 1, `0x6b`).
+            fn put_token_for(generation: u8) -> Vec<u8> {
+                let mut t = v("token-put-stage-a");
+                let mut at_gen = [0u8; 19];
+                at_gen[..3].copy_from_slice(&[0x00, 0x01, 0x6b]);
+                at_gen[3..].copy_from_slice(&raw(GEN));
+                let body = t.len() - 32;
+                let i = t[..body]
+                    .windows(at_gen.len())
+                    .position(|w| w == at_gen)
+                    .expect("harness: the vector binds k at GEN");
+                t[i + 18] = generation;
+                let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &[0x5A; 32]);
+                let mut msg = b"NXCAP1".to_vec();
+                msg.extend_from_slice(&t[..body]);
+                let tag = aws_lc_rs::hmac::sign(&key, &msg);
+                t[body..].copy_from_slice(tag.as_ref());
+                t
             }
 
             /// The hard gate's behaviour half, ALLOW: under an active bench start an eligible PUT is answered with its
@@ -4384,6 +4424,7 @@ mod bed_rerun {
                         namespace_epoch: ctx.fencing().namespace_epoch,
                     }),
                     buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                    versioned: Default::default(),
                 };
                 drop(ctx);
                 let md = Outbox::default();
@@ -4637,6 +4678,7 @@ mod bed_rerun {
                         namespace_epoch: ctx.fencing().namespace_epoch,
                     }),
                     buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                    versioned: Default::default(),
                 };
                 TaggedCrash {
                     answered,
@@ -6346,6 +6388,358 @@ mod bed_rerun {
                 assert_eq!((held_n, published, seen), (0, true, 1));
             }
 
+            /// S6.24 slice 1, XO ruling R0 (ALLOW/DENY; run plain AND with `bed-config-source`). The permit view at the
+            /// PUT's `T` reads its bucket's versioning (real CP-019 reads of the BucketRecord):
+            /// - ALLOW, bed build: an Enabled bucket's PUT is answered one-sync (before its publication, published in the
+            ///   background) and its answer names its own version ID (the generation's token);
+            /// - DENY, product/default/generic build: the same PUT takes two-sync (published before its answer, counted);
+            /// - DENY, both builds: a Suspended bucket's PUT takes two-sync;
+            /// - PRESERVE, both builds: an Unversioned bucket's PUT is one-sync and names no version, as before.
+            #[test]
+            fn s624_r0_an_enabled_buckets_put_is_one_sync_on_a_bed_build_only() {
+                use crate::exec::tests::bed_view;
+                use nv_stx_metadata::records::policy_state::Versioning;
+                let bed = cfg!(feature = "bed-config-source");
+                for (v, one_sync) in [
+                    (Versioning::Unversioned, true),
+                    (Versioning::Enabled, bed),
+                    (Versioning::Suspended, false),
+                ] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_policy(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &MemStore::default(),
+                        bed_view::store_versioned(BucketState::Active, v as i32),
+                        |_| {},
+                    )
+                    .unwrap_or_else(|f| panic!("{v:?}: {:?} {}", f.status, f.error.code()));
+                    let o = committed_put(&c).clone();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    if one_sync {
+                        assert_eq!(
+                            (held.seen().len(), sync.count()),
+                            (1, 0),
+                            "{v:?} (bed {bed}): answered early, published in the background"
+                        );
+                        assert_eq!(ack.versioned_two_sync_count(), 0, "{v:?}");
+                        let want = if v == Versioning::Unversioned {
+                            Vec::new()
+                        } else {
+                            crate::exec::put::public_version_text(
+                                InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
+                                true,
+                            )
+                        };
+                        assert_eq!(o.public_version_id, want, "{v:?}: the answer's version");
+                    } else {
+                        assert_eq!(
+                            (held.seen().len(), sync.count()),
+                            (0, 1),
+                            "{v:?} (bed {bed}): two-sync, published before its answer"
+                        );
+                        assert_eq!(ack.versioned_two_sync_count(), 1, "{v:?}: counted");
+                    }
+                }
+            }
+
+            /// S6.24 slice 1 (bed build), over the REAL publication ([`Outbox`]: object-io's `publication::publish` over
+            /// the in-memory metadata store, the bucket's record Enabled there and in the permit view, the reference
+            /// version-lifecycle provider installed). SEAM-05 owner condition on (b): the version ID answered at the ack is
+            /// EXACTLY the version its publication commits, never re-minted.
+            /// - Two PUTs of key k, A then B: both answers carry their own, distinct version ID (each its generation's
+            ///   token); they publish in stamp order; the version rows hold both, B latest (the head) and A noncurrent;
+            ///   A's version ID resolves (token -> generation, read under the exact key, as a GET by versionId does) to
+            ///   A's own version.
+            /// - (i) each background publication committed the version its answer named (the row's ID is the answer's).
+            /// - (ii) a third PUT C answers V, then crashes before its publication (held, never published); the start's
+            ///   replay of the carriers publishes exactly V (the row's ID equals V, GET by V finds it), settles A by its
+            ///   Committed marker under the newer head (never Superseded, never published twice) and finds B current.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn s624_versioned_one_sync_puts_answer_the_version_their_publication_and_replay_commit()
+            {
+                use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    ObjectHeadKey, ObjectVersionKey, PolicyStripeKey, ScopePurpose, StripeScope,
+                    TxnOptions, commit_placed,
+                };
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::{
+                    MarkerOutcome, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker,
+                };
+                use nv_stx_types::context::AdmissionRef;
+                use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+                use nv_stx_types::version::PublicVersionId;
+
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::bench_replay::{RecoveryLive, replay_namespace};
+                use crate::exec::put::public_version_text;
+                use crate::exec::tests::bed_view;
+
+                // harness oracle: the retag reproduces the published vector exactly at GEN
+                assert_eq!(put_token_for(GEN), v("token-put-stage-a"));
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bucket: BucketId = tid(BUCKET);
+                let enabled = Versioning::Enabled as i32;
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let generation = |g: u8| InternalGenerationId::from_bytes(raw(g)).unwrap();
+                let id = |g: u8| public_version_text(generation(g), true);
+                // harness: the namespace's NsPolicy stripe 0 and its bucket's record, Active and Enabled, in the
+                // publication's store (the permit view's store holds the same record, `store_versioned`)
+                let md = Arc::new(Outbox::default());
+                {
+                    let record = nv_stx_metadata::records::policy_state::BucketRecord {
+                        versioning: enabled,
+                        ..bed_view::bucket_record(BucketState::Active)
+                    };
+                    let sc = MetadataScope::from_verified(&ctx(), ScopePurpose::ObjectIo).unwrap();
+                    let mut t = rt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let stripe0 = PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    };
+                    t.put(&stripe0, &bed_view::stripe0(4)).unwrap();
+                    t.put(&BucketRecordKey { bucket }, &record).unwrap();
+                    rt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: raw(0x67).to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: bucket.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                let store = MemStore::default();
+                // one one-sync PUT of "abc" to k under `bench`, with CommitId [seq; 16] and generation `g`
+                let put = |bench: BenchPut, seq: u8, g: u8| -> px::CommittedOutcome {
+                    let mut p = permit(3, pv("sha256-abc"), pv("md5-abc"), Vec::new());
+                    if let Some(px::permit_target::Kind::Put(t)) =
+                        p.target.as_mut().and_then(|t| t.kind.as_mut())
+                    {
+                        t.commit_id = vec![seq; 16];
+                    }
+                    sign_permit(&mut p, &permit_key()).unwrap();
+                    let mut s = Script::default();
+                    s.inbox.extend([
+                        window(b"abc", crc32c(b"abc")),
+                        ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                        ev(Event::FinalValidationPermit(p)),
+                    ]);
+                    let c = serve_bench_keyed(
+                        &mut s,
+                        &*md,
+                        Some(bench),
+                        &rt,
+                        RECORD_PATH,
+                        bed_view::store_versioned(BucketState::Active, enabled),
+                        |_| {},
+                        None,
+                        |_| Wiring {
+                            store: &store,
+                            scope: store_scope(),
+                            stripe: None,
+                            ec: None,
+                        },
+                        (seq, g),
+                    )
+                    .unwrap_or_else(|f| panic!("PUT {g:#x}: {:?} {}", f.status, f.error.code()));
+                    committed_put(&c).clone()
+                };
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let live_bench = || BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let (ga, gb, gc) = (0x6A, 0x6B, 0x6C);
+                let a = put(live_bench(), 0x10, ga);
+                let b = put(live_bench(), 0x40, gb);
+                assert!(ack.wait_bucket(bucket, READ_BARRIER));
+                assert_eq!(ack.counts(), (2, 0), "both answered early and published");
+                // both answers carry their own version ID: the generation's token, distinct
+                assert_eq!(a.public_version_id, id(ga), "A's answer");
+                assert_eq!(b.public_version_id, id(gb), "B's answer");
+                assert_ne!(a.public_version_id, b.public_version_id);
+                // published in stamp order, each the version its answer named
+                let outs = md.outcomes.lock().unwrap().clone();
+                assert_eq!(
+                    outs.iter().map(|o| o.generation).collect::<Vec<_>>(),
+                    vec![generation(ga), generation(gb)],
+                    "A then B"
+                );
+                assert!(outs[0].version_seq < outs[1].version_seq, "stamp order");
+                assert!(outs.iter().all(|o| o.versioned && !o.unversioned));
+                let pctx = md.requests.lock().unwrap()[0].0.clone();
+                let sc = MetadataScope::from_verified(&pctx, ScopePurpose::ObjectIo).unwrap();
+                let by_id = |v: &[u8]| -> ObjectVersion {
+                    let Ok(PublicVersionId::Versioned(t)) =
+                        core::str::from_utf8(v).unwrap().parse::<PublicVersionId>()
+                    else {
+                        panic!("a version ID of its own");
+                    };
+                    md.mem
+                        .get::<ObjectVersion>(
+                            &sc,
+                            &ObjectVersionKey {
+                                bucket,
+                                key: key.clone(),
+                                generation: t.generation(),
+                            },
+                        )
+                        .expect("the version its ID names")
+                };
+                let row_id = |row: &ObjectVersion| {
+                    public_version_text(
+                        InternalGenerationId::from_bytes(
+                            <[u8; 16]>::try_from(row.generation.as_slice()).unwrap(),
+                        )
+                        .unwrap(),
+                        row.public_version == PublicVersionKind::Versioned as i32,
+                    )
+                };
+                // the version rows: both kept, B latest (the head), A noncurrent
+                assert_eq!(md.mem.rows_of::<ObjectVersion>().len(), 2, "two versions");
+                let head = md
+                    .mem
+                    .get::<ObjectHead>(
+                        &sc,
+                        &ObjectHeadKey {
+                            bucket,
+                            key: key.clone(),
+                        },
+                    )
+                    .expect("a head");
+                assert_eq!(head.current, raw(gb).to_vec(), "B is latest");
+                // GET by A's version ID: A's own version (noncurrent)
+                for (o, g) in [(&a, ga), (&b, gb)] {
+                    let row = by_id(&o.public_version_id);
+                    assert_eq!(row.generation, raw(g).to_vec());
+                    assert_eq!(row.commit_id, o.commit_id, "{g:#x}: its own commit");
+                    assert_eq!(row.etag, o.etag);
+                    assert_eq!(row.public_version, PublicVersionKind::Versioned as i32);
+                    // (i) the committed version's ID is the answered one
+                    assert_eq!(row_id(&row), o.public_version_id, "{g:#x}: (i)");
+                }
+
+                // (ii) C answers V and the process crashes before its publication (held, never released until the end)
+                let held = Arc::new(Held::default());
+                let crashed = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let c = put(bench(&crashed, &held, None, &rt), 0x70, gc);
+                assert_eq!(c.public_version_id, id(gc), "C's answer V");
+                assert!(held.seen().is_empty(), "C never published");
+                assert_eq!(md.outcomes.lock().unwrap().len(), 2);
+                // the restart: the carriers the store made durable, the live view of the namespace and its versioned
+                // bucket
+                let metas: Vec<_> = store
+                    .metas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .zip(store.meta_receipts.lock().unwrap().iter())
+                    .map(|((_, v), r)| {
+                        (
+                            nv_stx_format::object_meta::ObjectMetaV1::decode(v).unwrap(),
+                            r.clone(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(metas.len(), 3, "three carriers");
+                let issuer = ServiceInstanceRef {
+                    node: pctx.issuer().node,
+                    role: ServiceRole::Storage,
+                };
+                let local = LocalService {
+                    issuer,
+                    admission: AdmissionRef {
+                        service: issuer,
+                        ..*pctx.admission()
+                    },
+                };
+                let bc = pctx.bucket().cloned().unwrap();
+                let live = RecoveryLive {
+                    local,
+                    admission: Some(local.admission),
+                    scope: *pctx.scope(),
+                    namespace: Some(LiveNamespace {
+                        profile: *pctx.profile(),
+                        policy_generation: pctx.policy_generation(),
+                        storage_format: pctx.storage_format(),
+                        namespace_epoch: pctx.fencing().namespace_epoch,
+                    }),
+                    buckets: std::collections::HashMap::from([(bc.bucket, bc)]),
+                    versioned: std::collections::HashSet::from([bucket]),
+                };
+                let mut n = 0u8;
+                let r = replay_namespace(
+                    &*md,
+                    &live,
+                    metas,
+                    &crate::exec::bench_replay::deadline,
+                    &mut || {
+                        n += 1;
+                        Ok((
+                            AuditEventId::from_bytes([0xE0 + n; 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xF0 + n; 16]).unwrap(),
+                            nv_stx_types::id::OutboxEventId::from_bytes([0xD0 + n; 16]).unwrap(),
+                        ))
+                    },
+                    &mut |_| false,
+                )
+                .unwrap();
+                assert_eq!(
+                    (
+                        r.published,
+                        r.current,
+                        r.settled,
+                        r.superseded,
+                        r.kept_versioned
+                    ),
+                    (1, 1, 1, 0, 0),
+                    "C published, B current, A settled by its marker"
+                );
+                let outs = md.outcomes.lock().unwrap().clone();
+                assert_eq!(outs.len(), 3, "one more publication: C's");
+                assert_eq!(
+                    outs[2].generation,
+                    generation(gc),
+                    "the generation decided at T"
+                );
+                let row = by_id(&c.public_version_id);
+                assert_eq!(row.commit_id, c.commit_id, "C's own commit");
+                assert_eq!(
+                    row_id(&row),
+                    c.public_version_id,
+                    "(ii) the replayed version is V"
+                );
+                assert_eq!(md.mem.rows_of::<ObjectVersion>().len(), 3);
+                held.release();
+            }
+
             /// The replay's metadata port for E3: the REAL publication ([`crate::exec::route_put::MdPublisher`], so
             /// object-io's `publication::publish` and its E11 row from `published_audit::draft`) over the storage tests'
             /// in-memory `MetadataAuthority` ([`crate::exec::audit_sealer::run_tests::Mem`]), which keeps every
@@ -7213,6 +7607,7 @@ mod bed_rerun {
                             release: None,
                             versioning: None,
                             retention_time: None,
+                            metered: false,
                         },
                     ))
                     .expect("the Complete over the paged part commits");
@@ -7341,6 +7736,7 @@ mod bed_rerun {
                     |t| t.declared_len = Some(len as u64),
                     keyed,
                     wire,
+                    (0xC1, GEN),
                 );
                 if r.is_ok() {
                     // a PUT answered before its publication is published by now (none under the EC layout)
@@ -8297,6 +8693,7 @@ mod bed_rerun {
                         release: None,
                         versioning: None,
                         retention_time: None,
+                        metered: false,
                     },
                 ));
                 assert_eq!(
@@ -8402,6 +8799,7 @@ mod bed_rerun {
                     release: None,
                     versioning: None,
                     retention_time: None,
+                    metered: false,
                 };
                 let initiated = |mem: &crate::exec::audit_sealer::run_tests::Mem| {
                     mem.rows_of::<MultipartUpload>()
@@ -8871,6 +9269,7 @@ mod bed_rerun {
                         hold: None,
                         part: None,
                         complete: None,
+                        disposition: None,
                     }
                 }
 
@@ -8913,6 +9312,7 @@ mod bed_rerun {
                         hold: None,
                         part: None,
                         complete: None,
+                        disposition: None,
                     }
                 }
             }
@@ -9457,6 +9857,122 @@ mod bed_rerun {
                 );
             }
 
+            /// S6.24 slice 1 (c), live path, over the REAL publication. An answered PUT whose publication meets a newer
+            /// head (a newer version of the key committed first, without the fence; G3 refuses it):
+            /// - DENY of a drop: answered under a versioned disposition, it is kept (never dropped): `Ok` on its thread,
+            ///   nothing published (its marker absent, never withdrawn), counted kept and not superseded, its namespace's
+            ///   segments held off the replay floor so the next start reads it again, and one ERROR alarm naming its
+            ///   bucket, its key (redacted: no key bytes in a system log, SEAM-18 INV-TEL-10) and its generation;
+            /// - PRESERVE: the same job answered unversioned takes the old superseded path, unchanged (its alarm and
+            ///   count, no floor hold, no S6.24 alarm).
+            #[test]
+            fn s624_c_a_versioned_answered_put_meeting_a_newer_head_is_kept_never_dropped() {
+                use crate::exec::bench_ack::{Job, publish_answered, publish_job};
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                use nv_stx_object_io::pipeline::versioning::{
+                    PublicVersion, PublishDisposition, Supersede,
+                };
+                /// A background port that records the request and answers what G3 answers over a newer head.
+                #[derive(Default)]
+                struct Superseding(Mutex<Vec<Entered>>);
+                impl Publish for Superseding {
+                    async fn publish(
+                        &self,
+                        req: &PublishRequest<'_>,
+                    ) -> Result<PublishOutcome, NvStxError> {
+                        self.0.lock().unwrap().push(Entered::of(req));
+                        Err(NvStxError::builder(io::IO_PRECONDITION_FAILED).build())
+                    }
+                    async fn reconcile(
+                        &self,
+                        _: &RequestContext,
+                        _: &PutRequest,
+                        _: CommitId,
+                    ) -> Result<Reconciled, NvStxError> {
+                        panic!("the settling arm never reconciles");
+                    }
+                }
+                let rt = runtime();
+                let port = Arc::new(Superseding::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&port) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).expect("answered early");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let a = port.0.lock().unwrap()[0].clone();
+                let superseded = ack.answered_publications_superseded();
+                let mrt = timed_runtime();
+                let md = Outbox::default();
+                let newer = crate::exec::route_put::COMMIT_CLOCK.issue(a.committed_at_ns);
+                publish_job(&md, mrt.handle(), &a.writer_job(0x62, newer))
+                    .expect("C commits first");
+                let scope = *a.ctx.scope();
+                let (tenant, namespace) = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+                assert!(
+                    !ack.floor_holds(&tenant, &namespace),
+                    "harness: nothing held yet"
+                );
+                // DENY of a drop: a versioned job is kept
+                let versioned = Job {
+                    disposition: Some(PublishDisposition {
+                        version: PublicVersion::Versioned,
+                        supersede: Supersede::Nothing,
+                    }),
+                    ..a.own_job()
+                };
+                assert!(versioned.versioned());
+                let (out, log) = crate::exec::tests::captured(|| {
+                    publish_answered(&md, mrt.handle(), &versioned, &ack)
+                });
+                out.expect("Ok: the client already has its answer");
+                assert_eq!(ack.answered_versioned_kept(), 1, "kept, counted");
+                assert_eq!(
+                    ack.answered_publications_superseded(),
+                    superseded,
+                    "never the superseded drop"
+                );
+                assert!(
+                    ack.floor_holds(&tenant, &namespace),
+                    "its segments stay off the replay floor: the next start reads it again"
+                );
+                assert_eq!(
+                    md.marker_on(mrt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Absent,
+                    "nothing published, nothing withdrawn"
+                );
+                assert!(
+                    log.contains("ERROR")
+                        && log.contains("S6.24 INTEGRITY ALARM")
+                        && log.contains("bucket=")
+                        && log.contains("key=<redacted len=1>")
+                        && log.contains("generation="),
+                    "the alarm names bucket, key and generation: {log}"
+                );
+                // PRESERVE: the same job answered unversioned takes the old superseded path
+                let ack2 = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let unversioned = a.own_job();
+                assert!(!unversioned.versioned());
+                let (out, log) = crate::exec::tests::captured(|| {
+                    publish_answered(&md, mrt.handle(), &unversioned, &ack2)
+                });
+                out.unwrap();
+                assert_eq!(ack2.answered_publications_superseded(), 1);
+                assert_eq!(ack2.answered_versioned_kept(), 0);
+                assert!(!ack2.floor_holds(&tenant, &namespace));
+                assert!(!log.contains("S6.24"), "{log}");
+                assert!(log.contains("INTEGRITY ALARM"), "the old alarm: {log}");
+            }
+
             /// E3b-2 HIGH fix, the Complete race pinned (SEAM-05 owner: "pin with a test at least the Complete race"):
             /// the exec Complete arm's key writer step (`serve::complete_commit_time`, the fence and commit time
             /// `SessionExec::complete` takes just before `complete_upload`; the arm itself is concrete over the TiKV
@@ -9803,6 +10319,7 @@ mod bed_rerun {
                             versioning: None,
                             marker_generation: None,
                             bypass_governance: false,
+                            metered: false,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -9927,6 +10444,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect("the DELETE commits");
@@ -10125,6 +10643,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect("the DELETE commits");
@@ -10362,6 +10881,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect_err("the DELETE's reconcile fails");
@@ -11130,6 +11650,7 @@ mod bed_rerun {
                         namespace_epoch: ctx.fencing().namespace_epoch,
                     }),
                     buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                    versioned: Default::default(),
                 }
             }
 
@@ -13542,6 +14063,7 @@ mod bed_rerun {
                         namespace_epoch: ctx.fencing().namespace_epoch,
                     }),
                     buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                    versioned: Default::default(),
                 };
                 let md = Outbox::default();
                 let mut n = 0u8;
@@ -15526,6 +16048,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: false,
+            output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
         let gate = PrePublishGate {
@@ -15600,6 +16123,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: true,
+            output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
         // as `with_pre_publish` and `with_get_admit` install the one supervised gate: required, no receipts on GET
@@ -16498,4 +17022,32 @@ fn background_tick_skips_without_a_synced_stamp() {
             "the noted namespace's sweep visits"
         );
     }
+}
+
+/// S4.3 C2 (SEAM-03 ruling R-S43C1-c): the G and D storage hands object-io's publication guard are the KMS's own
+/// retirement numbers (`nv_stx_kms_client::retire`, which the KMS's RetireKey gate reads), and, as a second oracle,
+/// the ruling's literal values (G = 3 600 s, D = 30 s); a body with no lease deadline gets no guard.
+#[test]
+fn s43c2_storage_passes_the_retire_g_and_d_to_the_publication_guard() {
+    use nv_stx_kms_client::retire;
+    use nv_stx_object_io::pipeline::lease_guard::PublicationTiming;
+    let g = super::super::put::lease_guard(Some(7)).expect("a deadline is guarded");
+    assert_eq!(
+        g.timing(),
+        PublicationTiming {
+            grace_ms: retire::PUBLISH_GRACE_MS,
+            commit_max_ms: retire::PUBLICATION_COMMIT_MAX_MS,
+        }
+    );
+    assert_eq!(
+        (g.timing().grace_ms, g.timing().commit_max_ms),
+        (3_600_000, 30_000)
+    );
+    assert_eq!(g.oldest_deadline_ns(), 7);
+    assert!(super::super::put::lease_guard(None).is_none());
+    // the guard's clock is CLOCK_BOOTTIME: it never runs backwards and is past boot
+    use nv_stx_locks::time::MonotonicClock;
+    let c = super::super::put::LeaseClock;
+    let (a, b) = (c.boottime_ns(), c.boottime_ns());
+    assert!(a > 0 && b >= a);
 }

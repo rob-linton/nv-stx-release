@@ -4,8 +4,11 @@
 //! - ALLOW: a principal of the target's tenant reads either view and changes a namespace's limits. Each answer's
 //!   revision is the generation + 1, in its ETag and body. A change's inner request carries fields 4, 9 and 14 and
 //!   the body unchanged, no field 3 and no role, and its 200 passes only with this namespace's T1 `AuditRef`.
-//! - DENY (authz, each with nothing forwarded): a principal of another tenant, a system principal, a tenant's PATCH
-//!   (planned, 501), and a change with no `If-Match`, `If-Match: "r0"`, no field 9 or no field 14.
+//! - DENY (authz, each with nothing forwarded): a principal of another tenant, a system principal (on the namespace
+//!   routes and the tenant read), and a change with no `If-Match`, `If-Match: "r0"`, no field 9 or no field 14.
+//! - (S4.2-B) The tenant PATCH is a system principal's (a super administrator, decided by CP-019): forwarded with its
+//!   fields; a tenant-home principal (the tenant root included) is `AUZ_DENIED` with nothing forwarded; its 200 needs
+//!   this tenant's T2 head `AuditRef`.
 //! - Outcome: a 200 with no T1 row (or another namespace's) and CP-019's ambiguous commit are `ERR_OUTCOME_UNKNOWN`,
 //!   reconciled by the key fingerprint. A forward that was never sent is `ERR_DEPENDENCY_UNAVAILABLE`. CP-019's
 //!   refusals (`ADM_PARENT_LIMIT`, `ERR_REVISION_CONFLICT`) pass through unchanged.
@@ -218,16 +221,117 @@ fn deny_a_principal_of_another_tenant_or_the_system_before_anything_is_sent() {
     }
 }
 
-/// XO ruling R(2): a tenant's PATCH is planned (501), forwarded nowhere; the tenant's GET answers.
+/// An encoded SEAM-18 T2 head `AuditRef` in `tenant`'s administrative stream.
+fn t2(tenant: [u8; 16]) -> Vec<u8> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, AuditStreamRef, HeadPosition, ScopeKind as Tel, StreamKind, TelemetryScope,
+        audit_ref::Position,
+    };
+    prost::Message::encode_to_vec(&AuditRef {
+        stream: Some(AuditStreamRef {
+            scope: Some(TelemetryScope {
+                kind: Tel::Tenant as i32,
+                node_id: Vec::new(),
+                tenant_id: tenant.to_vec(),
+                namespace_id: Vec::new(),
+            }),
+            stream_kind: StreamKind::T2 as i32,
+            partition: vec![0, 0],
+        }),
+        event_id: vec![0xae; 16],
+        position: Some(Position::Head(HeadPosition { seq: 4 })),
+    })
+}
+
+/// A tenant change from a system-home principal (the super administrator's request).
+fn tenant_update_request(if_match: Option<u64>) -> DispatchRequest {
+    let mut r = request(OP_TENANT_UPDATE, false, if_match);
+    r.principal = Some(principal(&[]));
+    r
+}
+
+/// (S4.2-B; this replaces the slice (b) test that pinned the planned 501, the intended behaviour change) ALLOW: a
+/// system-home principal's tenant PATCH is FORWARDED to CP-019 as `metadata.tenant_limits.update` with fields 4, 9 and
+/// 14, the body and If-Match - 1 unchanged and no role; its 200 passes with this tenant's T2 head AuditRef, the ETag
+/// `"r<g + 1>"`. DENY, nothing forwarded: a tenant-home principal (the tenant root of this tenant, and another
+/// tenant's), no If-Match, `"r0"`, no field 9, no field 14, a `[tenant, namespace]` chain. Outcome: a 200 with no T2
+/// AuditRef, a T1 one, or another tenant's is `ERR_OUTCOME_UNKNOWN`; CP-019's `AUZ_DENIED` passes through.
 #[test]
-fn deny_a_tenant_change_as_planned_and_allow_the_tenant_read() {
-    let fwd = Fwd::answering(Forwarded::NotSent);
-    let r = route(&request(OP_TENANT_UPDATE, false, Some(1)), &fwd);
-    assert_eq!(
-        (r.status, detail_code(&r)),
-        (501, "ERR_FEATURE_PLANNED".into())
-    );
-    assert_eq!(fwd.sent(), 0);
+fn s42b_a_tenant_change_is_forwarded_for_a_system_principal_only() {
+    let fwd = Fwd::answering(Forwarded::Answered(ok(1, t2(TENANT))));
+    let r = route(&tenant_update_request(Some(1)), &fwd);
+    assert_eq!((r.status, r.etag_revision), (200, Some(2)));
+    assert_eq!(problem(&r)["etag"], "\"r2\"");
+    {
+        let seen = fwd.seen.borrow();
+        assert_eq!(seen.len(), 1);
+        let inner = &seen[0];
+        assert_eq!(inner.operation, "metadata.tenant_limits.update");
+        assert_eq!(inner.if_match, Some(0));
+        assert_eq!(inner.target_chain, vec![sref(ScopeKind::Tenant, TENANT)]);
+        assert_eq!(inner.principal, Some(principal(&[])));
+        assert_eq!(inner.principal_state_generation, PSG);
+        assert_eq!(inner.body, PATCH.as_bytes());
+        assert!(inner.authority.is_none());
+        assert!(inner.idempotency.is_some());
+    }
+    // DENY: a tenant-home principal (this tenant's root, another tenant's) never reaches CP-019
+    for home in [&TENANT[..], &[0x62; 16][..]] {
+        let fwd = Fwd::answering(Forwarded::NotSent);
+        let mut req = tenant_update_request(Some(1));
+        req.principal = Some(principal(home));
+        let r = route(&req, &fwd);
+        assert_eq!(detail_code(&r), "AUZ_DENIED", "{home:?}");
+        assert_eq!(fwd.sent(), 0);
+    }
+    type Mutation = fn(&mut DispatchRequest);
+    let refused: [(&str, Mutation, &str); 5] = [
+        (
+            "no If-Match",
+            |r| r.if_match = None,
+            "ERR_PRECONDITION_REQUIRED",
+        ),
+        ("r0", |r| r.if_match = Some(0), "ERR_REVISION_CONFLICT"),
+        (
+            "no field 9",
+            |r| r.idempotency = None,
+            "ERR_MALFORMED_MESSAGE",
+        ),
+        (
+            "no field 14",
+            |r| r.principal_state_generation = 0,
+            "ERR_MALFORMED_MESSAGE",
+        ),
+        (
+            "namespace chain",
+            |r| r.target_chain.push(sref(ScopeKind::Namespace, NS)),
+            "ERR_MALFORMED_MESSAGE",
+        ),
+    ];
+    for (why, f, want) in refused {
+        let fwd = Fwd::answering(Forwarded::NotSent);
+        let mut req = tenant_update_request(Some(1));
+        f(&mut req);
+        assert_eq!(detail_code(&route(&req, &fwd)), want, "{why}");
+        assert_eq!(fwd.sent(), 0, "{why}");
+    }
+    // Outcome: CP-019's 200 must carry this tenant's T2 event
+    for audit in [Vec::new(), t1(TENANT, NS), t2([0x62; 16])] {
+        let fwd = Fwd::answering(Forwarded::Answered(ok(1, audit)));
+        assert_eq!(
+            detail_code(&route(&tenant_update_request(Some(1)), &fwd)),
+            "ERR_OUTCOME_UNKNOWN"
+        );
+    }
+    // CP-019's refusal (a principal that is no super administrator) passes through
+    let denied = dispatch::problem_response(auz::AUZ_DENIED, &RID).unwrap();
+    let fwd = Fwd::answering(Forwarded::Answered(denied.clone()));
+    assert_eq!(route(&tenant_update_request(Some(1)), &fwd), denied);
+}
+
+/// The tenant's GET answers (a tenant principal's read; the PATCH is the system principal's).
+#[test]
+fn allow_the_tenant_read() {
     let fwd = Fwd::answering(Forwarded::Answered(ok(0, Vec::new())));
     let r = route(&request(OP_TENANT_GET, false, None), &fwd);
     assert_eq!((r.status, r.etag_revision), (200, Some(1)));

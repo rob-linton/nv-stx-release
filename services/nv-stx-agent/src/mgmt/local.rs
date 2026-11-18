@@ -56,7 +56,7 @@ use nv_stx_errors::map::problem::{
     CONCEALED_CODES, FieldError, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry,
     http_status_for,
 };
-use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
+use nv_stx_errors::{ErrorCode, ErrorKind, auz, err, md, mgt, registry};
 use nv_stx_mgmt_api::auth::{
     ClaimInfoResponse, ClaimRequest, ClaimResponse, LOCAL_CLAIM_INFO_PATH, LOCAL_CLAIM_PATH,
     LoginResponse, PrincipalRef, Secret, SessionView, WARNING_LOGIN_REQUIRED, WarningView,
@@ -196,6 +196,12 @@ pub(crate) struct ClaimHost {
     /// The DTS adapter's last report and session start, left by its supervisor and read only by node `/capabilities`
     /// (SEAM-26 §3.12: reading status never calls the adapter or DTS).
     pub(crate) nvi06_ctx: Arc<super::providers::IntegrationContext>,
+    /// The read-only BMC inventory adapter's `nvpv/1` session state (S4.28 R2), behind node `/capabilities`
+    /// `integrations[]` only: `not_installed` until a supervisor is attached.
+    pub(crate) nvi11: super::providers::ProviderStatus,
+    /// The BMC adapter's last report (with its inventory summary) and session start, left by its supervisor and
+    /// read only by node `/capabilities` (reading never calls the adapter or the BMC).
+    pub(crate) nvi11_ctx: Arc<super::providers::IntegrationContext>,
     /// S4.22 S4: the host's R2 audit delivery, whose per-sink cursors `GET /v1/system/observability/config` reports;
     /// `None` until attached (no `r2` member is shown then).
     pub(crate) audit_export: Option<Arc<super::audit_export::AuditExportHost>>,
@@ -389,6 +395,8 @@ impl ClaimHost {
                 cp006_export: super::observability_store::ExportStatus::default(),
                 nvi06: super::providers::ProviderStatus::not_installed(),
                 nvi06_ctx: Arc::default(),
+                nvi11: super::providers::ProviderStatus::not_installed(),
+                nvi11_ctx: Arc::default(),
                 audit_export: None,
                 devmode: None,
                 console: None,
@@ -597,6 +605,17 @@ impl ClaimHost {
     ) -> Self {
         self.nvi06 = status;
         self.nvi06_ctx = ctx;
+        self
+    }
+
+    /// The host reporting the BMC adapter's supervisor state and the report context its session fills (S4.28 R2).
+    pub(crate) fn with_nvi11(
+        mut self,
+        status: super::providers::ProviderStatus,
+        ctx: Arc<super::providers::IntegrationContext>,
+    ) -> Self {
+        self.nvi11 = status;
+        self.nvi11_ctx = ctx;
         self
     }
 
@@ -1986,6 +2005,21 @@ fn problem(
     ))
 }
 
+/// The kind a management problem renders as its `code` (and `type`, `title`): the detail code's own kind (SEAM-20
+/// §3.21), with one documented exception. Every problem this module renders answers a management route (SEAM-17:
+/// `agent.mgmt`, `agent.mgmt.cluster`, the local sockets), never S3 or an internal wire.
+// SEAM-20 OD-ERR-18: interim (b) (SEAM-17 §3.8): on management routes metadata quorum loss is `code =
+// dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, which still tells it from a dependency outage
+// (CT-ERR-09); S3 and internal wires keep kind `quorum_unavailable` (they render elsewhere). Only the code and title
+// change: status 503, retry class and effect stay MD_QUORUM_UNAVAILABLE's
+pub(crate) fn management_kind(entry: &registry::CodeEntry) -> ErrorKind {
+    if entry.code() == md::MD_QUORUM_UNAVAILABLE {
+        ErrorKind::DependencyUnavailable
+    } else {
+        entry.kind()
+    }
+}
+
 /// The status and SEAM-20 §3.21 problem document of `code`; `after_ms` fills `retry.after_ms`.
 pub(crate) fn problem_body(
     code: ErrorCode,
@@ -2021,11 +2055,12 @@ pub(crate) fn problem_body_reconciled(
     reconcile: Option<ProblemReconcile>,
 ) -> Option<(u16, Vec<u8>)> {
     let entry = registry::lookup(code)?;
-    let kind = entry.kind().public_code();
+    let shown = management_kind(entry);
+    let kind = shown.public_code();
     let status = status.unwrap_or_else(|| http_status_for(entry));
     let p = Problem {
         type_uri: format!("urn:nv-stx:problem:{kind}"),
-        title: entry.kind().title().to_owned(),
+        title: shown.title().to_owned(),
         status,
         code: kind.to_owned(),
         // SEAM-20 INV-ERR-06: a concealed rejection never names itself

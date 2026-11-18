@@ -369,12 +369,15 @@ num-bigint    = ["nv-stx-cp-023-admin", "nv-stx-mgmt-api"]
 # behind its own safe checks (LISTEN_PID, one fd named by LISTEN_FDNAMES, a listening AF_UNIX SOCK_STREAM)
 listenfd      = ["nv-stx-provider-sdk"]
 # P3a: nv-stx-storage's and nv-stx-lb's dev edges, for the product-identity tests (a cluster PKI signing the §3.4 bundle)
-rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-006-telemetry-export", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios", "nv-stx-storage", "nv-stx-lb"] }
+rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-006-telemetry-export", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios", "nv-stx-storage", "nv-stx-lb", "nv-stx-nvi-11-redfish"] }
 # The services' stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber: nv-stx-lb
 # in every build since S1.23 (the XO ruling of 10 November 2026), nv-stx-storage in every build since the XO's S1.23
 # e2e finding (11 November 2026); libraries never do (SEAM-18 §3.3). loom still brings it transitively, under cfg(loom), as a
-# dev-dependency of nv-stx-nvidia.
-tracing-subscriber = ["nv-stx-lb", "nv-stx-storage"]
+# dev-dependency of nv-stx-nvidia. One provider binary since the XO's ruling of 17 November 2026 (S4.28, option (i)):
+# nv-stx-nvi-11-redfish's `nv-stx-nvi-11-bmc` main installs a plain stderr fmt subscriber (RUST_LOG, else `info`), because a
+# provider with no subscriber silently drops its own warn lines, and card row 37r's allowlist proof reads its GET lines
+# from the journal. No other crate gains a subscriber and no new layer.
+tracing-subscriber = ["nv-stx-lb", "nv-stx-storage", "nv-stx-nvi-11-redfish"]
 # S1.9 C1b (nv-stx's SEAM-01 ruling (a), 7 November 2026; SEAM-23 §3.8 OD-CON-02): the outbound channel's h2, one
 # full-duplex POST, at the version already in Cargo.lock with default features off. Only the channel's two ends name
 # it: nv-stx-console (the server, C1b-1) and nv-stx-agent (the client, C1b-2). CP-019's transitive tonic/hyper path

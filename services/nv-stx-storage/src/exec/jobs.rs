@@ -816,7 +816,9 @@ fn internal(why: &'static str) -> NvStxError {
 }
 
 /// (Slice 5) The outcomes an automatic replay revives: the delivery could not reach the provider (SEAM-16 §6.1
-/// availability codes, `put_admit::gate_failure`'s). A refusal or any other code is never replayed automatically.
+/// availability codes, `put_admit::gate_failure`'s). A refusal or any other code is never replayed automatically, and
+/// that includes (S4.23 piece C) an undelivered webhook's `committed_feed::EGRESS_UNDELIVERED`: a dead-lettered webhook
+/// event is never sent again. Keep that code out of this list.
 pub(crate) const REPLAYABLE: [&str; 4] = [
     "EXT_PROVIDER_UNAVAILABLE",
     "EXT_PROVIDER_MISSING",

@@ -124,6 +124,9 @@ pub const MGT_NAMESPACE_LIMITS_UPDATED: u32 = 0x0007_0015;
 /// `mgt.dev.fault` (owner SEAM-17).
 pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
 
+/// `mgt.tenant.limits_updated` (owner SEAM-17).
+pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -156,6 +159,12 @@ pub const EXT_INSTALLATION_REMOVED: u32 = 0x0008_000A;
 
 /// `ext.installation.revoked` (owner SEAM-16).
 pub const EXT_INSTALLATION_REVOKED: u32 = 0x0008_000B;
+
+/// `ext.binding.created` (owner SEAM-16).
+pub const EXT_BINDING_CREATED: u32 = 0x0008_000C;
+
+/// `ext.tenant_installation.created` (owner SEAM-16).
+pub const EXT_TENANT_INSTALLATION_CREATED: u32 = 0x0008_000D;
 
 /// `ext.installation.installed` (owner SEAM-16).
 pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
@@ -686,6 +695,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: MGT_TENANT_LIMITS_UPDATED,
+        name: "mgt.tenant.limits_updated",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
         code: EXT_PACKAGE_VERIFIED,
         name: "ext.package.verified",
         streams: &[Stream::Node],
@@ -781,6 +799,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtInstallationRevoked",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_BINDING_CREATED,
+        name: "ext.binding.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_TENANT_INSTALLATION_CREATED,
+        name: "ext.tenant_installation.created",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtTenantInstallationCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },

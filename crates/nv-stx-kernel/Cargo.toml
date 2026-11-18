@@ -50,6 +50,16 @@ outbox-scan-mint = []
 # SEAM-01 `[kernel-features]`, enabled only by its `provider-cp-019` feature; check-layers refuses every other enabler
 # (INV-WS-09)
 namespace-profile-mint = []
+# S2.7 task 3 (SEAM-02 owner nv-stx's ruling of 14 November 2026): `authority::mint_bucket_binding_grant`, the sealed
+# grant one forwarded `metadata.plugin_bindings.*` dispatch writes its bucket's PluginBinding `0x80` rows under. Granted
+# to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled only by its `provider-cp-019` feature; check-layers
+# refuses every other enabler (INV-WS-09)
+bucket-binding-mint = []
+# S2.7 task 3 slice 1 (SEAM-03 owner nv-stx5's ruling of 14 November 2026): `authority::mint_tenant_installation_grant`,
+# the sealed grant one forwarded `metadata.tenant_plugin_installations.create` dispatch writes its tenant's
+# TenantInstallation `0x07` row under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled only by
+# its `provider-cp-019` feature; check-layers refuses every other enabler (INV-WS-09)
+installation-admin-mint = []
 # S1.18 cluster session verifier, step 3 (SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4):
 # `authority::mint_cluster_session_read_grant`, the sealed read-only grant one `internal.auz.session_resolve` dispatch
 # reads its CredentialHashIndex 0x29, Session 0x28 and Principal 0x04 rows under. Granted to nv-stx-storage alone in
@@ -69,6 +79,11 @@ backup-policy-mint = []
 # `[kernel-features]`, enabled only by its `dev-gate` feature; check-layers refuses any other enabler and any other call
 # site (INV-WS-40)
 backup-read-mint = ["dep:nv-stx-auth"]
+# S4.3 PR-C slice C1 (SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026): `authority::mint_retire_census_grant`,
+# the sealed read-only grant a key-retirement census reads one namespace's RecordDirectory 0x22, StagingLease 0x24 and
+# SupersedingEnvelope 0x26 rows under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; its enabler
+# (storage's census, S4.3 PR-C) arrives with that slice, and check-layers refuses every other enabler (INV-WS-09)
+retire-census-mint = []
 # P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026): the first-tenant bootstrap funnel [`bootstrap`], the
 # only place a TenantId 0x0001 and a NamespaceId 0x0002 are drawn (the storage marker admits the pair only under this
 # feature). Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`; check-layers refuses any other enabler and

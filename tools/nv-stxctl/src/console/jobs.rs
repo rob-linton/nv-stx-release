@@ -18,11 +18,14 @@
 //! - WP-D1-14 (S2.14): the console's plugin-installation actions, each on exactly one card; the console freezes them in
 //!   the job and the card's own `/v1/system/plugin-installations` routes decide (a cached `plugin` or `provider`
 //!   artifact only; a `core` is refused):
-//!   - `--action install --instance <name>`: `create` =
+//!   - `--action install [--instance <name>]`: `create` =
 //!     `{release: {artifact_digest: <artifact>}, target_instance, expected_generation: "0", desired_state: "active"}`,
-//!     the card's v1 `InstallationCreate`.
+//!     the card's v1 `InstallationCreate`. A provider names its hosted instance; a plugin names none (the card's
+//!     plugin form, S2.7 3e B1; S2.6), and `create` then carries no `target_instance`. The console decides by the
+//!     cached kind: a plugin with `--instance`, or a provider without, is `MGT_FIELD_INVALID`, nothing recorded.
 //!   - `--action update --instance <name> --expected-generation <n>`: the same `create` with `n` (at least 1, a
-//!     canonical decimal, sent as a decimal string), the instance's generation the caller expects current.
+//!     canonical decimal, sent as a decimal string), the instance's generation the caller expects current. A provider
+//!     only: the console refuses a plugin update `ERR_UNSUPPORTED` (the card serves plugins at generation 0 only).
 //!   - `--action set_state --installation <in_…> --desired enabled|disabled --if-match <rev>`: `installation_id`,
 //!     `desired_state` and `expected_revision`, the card's `If-Match` ETag `"r<rev>"` (`<rev>` given as `3`, `r3` or
 //!     `"r3"`); no `create`, and the artifact is the installation's release, recorded only (nothing is delivered).
@@ -85,7 +88,8 @@ pub(crate) enum DeployAction {
     /// A native-dependency service upgrade (S1.10 slice 2).
     ServiceUpgrade,
     Install {
-        instance: String,
+        /// A provider's hosted instance; `None` for a plugin (the card's plugin form).
+        instance: Option<String>,
     },
     Update {
         instance: String,
@@ -118,7 +122,9 @@ impl DeployAction {
     fn replay_flags(&self) -> String {
         match self {
             Self::Stage | Self::CoreUpgrade | Self::ServiceUpgrade => String::new(),
-            Self::Install { instance } => format!(" --instance {instance}"),
+            Self::Install { instance } => instance
+                .as_ref()
+                .map_or_else(String::new, |i| format!(" --instance {i}")),
             Self::Update {
                 instance,
                 expected_generation,
@@ -226,7 +232,16 @@ fn deploy_action(f: &DeployFlags<'_>) -> Result<DeployAction, String> {
     if let Some((flag, _)) = given.iter().find(|(n, g)| *g && !own.contains(n)) {
         return Err(format!("{flag} does not apply to --action {action}"));
     }
-    if let Some((flag, _)) = given.iter().find(|(n, g)| !*g && own.contains(n)) {
+    // an install's --instance is optional: a provider names its instance, a plugin none (the card's plugin form)
+    let optional: &[&str] = if action == "install" {
+        &["--instance"]
+    } else {
+        &[]
+    };
+    if let Some((flag, _)) = given
+        .iter()
+        .find(|(n, g)| !*g && own.contains(n) && !optional.contains(n))
+    {
         return Err(format!(
             "--action {action} needs {flag} (it takes {})",
             own.join(", ")
@@ -237,7 +252,7 @@ fn deploy_action(f: &DeployFlags<'_>) -> Result<DeployAction, String> {
         "core_upgrade" => DeployAction::CoreUpgrade,
         "service_upgrade" => DeployAction::ServiceUpgrade,
         "install" => DeployAction::Install {
-            instance: instance(f.instance.unwrap_or_default())?,
+            instance: f.instance.map(instance).transpose()?,
         },
         "update" => DeployAction::Update {
             instance: instance(f.instance.unwrap_or_default())?,
@@ -343,19 +358,24 @@ pub(crate) fn deploy_body(artifact: &str, node_id: &str, action: &DeployAction) 
     let mut v = serde_json::json!({
         "artifact": artifact, "targets": { "devices": [node_id] }, "action": action.name(),
     });
-    let create = |instance: &str, expected: u64| {
-        serde_json::json!({
-            "release": { "artifact_digest": artifact }, "target_instance": instance,
+    // a plugin's create names no instance (the card's plugin form): the member is left out, never sent empty
+    let create = |instance: Option<&str>, expected: u64| {
+        let mut c = serde_json::json!({
+            "release": { "artifact_digest": artifact },
             "expected_generation": expected.to_string(), "desired_state": "active",
-        })
+        });
+        if let Some(i) = instance {
+            c["target_instance"] = i.into();
+        }
+        c
     };
     match action {
         DeployAction::Stage | DeployAction::CoreUpgrade | DeployAction::ServiceUpgrade => {}
-        DeployAction::Install { instance } => v["create"] = create(instance, 0),
+        DeployAction::Install { instance } => v["create"] = create(instance.as_deref(), 0),
         DeployAction::Update {
             instance,
             expected_generation,
-        } => v["create"] = create(instance, *expected_generation),
+        } => v["create"] = create(Some(instance), *expected_generation),
         DeployAction::SetState {
             installation,
             desired,
