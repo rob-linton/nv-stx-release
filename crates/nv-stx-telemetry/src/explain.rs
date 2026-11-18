@@ -701,8 +701,33 @@ pub struct JobExplanation {
     pub origin: Option<(String, String)>,
     /// The job's attempts, by start.
     pub attempts: Vec<ExplainStep>,
+    /// The steps the job took under its leases, by start (S3.7, WP-D2-07 task 1; [`Self::with_lease_steps`]).
+    pub lease_steps: Vec<LeaseStep>,
     /// What was read of the storage spool.
     pub source: SourceRead,
+}
+
+/// One step a job took under a lease (S3.7, WP-D2-07 task 1), as the storage spool's `ext.job.<step>` line names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseStep {
+    /// The job (its `jb_` text).
+    pub job_id: String,
+    /// The step: `lease`, `heartbeat`, `checkpoint`, `output` or `finish`.
+    pub step: String,
+    /// Who asked for it: the committed feed (`feed`) or the job's worker (`worker`).
+    pub by: String,
+    /// Start (unix ns).
+    pub start_unix_ns: u64,
+    /// Duration (ns).
+    pub duration_ns: u64,
+    /// `OK` or `FAILED`.
+    pub status: String,
+    /// The registered code a refused step names.
+    pub code: Option<String>,
+    /// The lease's fence.
+    pub lease_fence: u64,
+    /// The attempt the lease was granted for.
+    pub attempt: u64,
 }
 
 impl JobExplanation {
@@ -738,8 +763,23 @@ impl JobExplanation {
             version_generation,
             origin,
             attempts: mine.into_iter().map(|l| step_of(l, 0)).collect(),
+            lease_steps: Vec::new(),
             source,
         }
+    }
+
+    /// The explanation with `steps` (the spool's lease step lines; another job's are ignored) as its lease steps, by
+    /// start.
+    #[must_use]
+    pub fn with_lease_steps(mut self, steps: &[LeaseStep]) -> Self {
+        let mut mine: Vec<LeaseStep> = steps
+            .iter()
+            .filter(|s| s.job_id == self.job_id)
+            .cloned()
+            .collect();
+        mine.sort_by_key(|s| s.start_unix_ns);
+        self.lease_steps = mine;
+        self
     }
 
     /// The `nv-stx.job-explanation.v1` JSON (one object, no newline): the last attempt's outcome is the job's latest.
@@ -778,6 +818,29 @@ impl JobExplanation {
                 o.push(',');
             }
             step_json(&mut o, s);
+        }
+        o.push_str("],\"lease_steps\":[");
+        for (i, s) in self.lease_steps.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str("{\"step\":");
+            json_str(&mut o, &s.step);
+            o.push_str(",\"by\":");
+            json_str(&mut o, &s.by);
+            let _ = write!(
+                o,
+                ",\"start_unix_ns\":{},\"duration_ns\":{},\"status\":",
+                s.start_unix_ns, s.duration_ns
+            );
+            json_str(&mut o, &s.status);
+            o.push_str(",\"code\":");
+            opt_str(&mut o, s.code.as_deref());
+            let _ = write!(
+                o,
+                ",\"lease_fence\":{},\"attempt\":{}}}",
+                s.lease_fence, s.attempt
+            );
         }
         let _ = write!(
             o,

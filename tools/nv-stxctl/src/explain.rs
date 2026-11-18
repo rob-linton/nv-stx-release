@@ -29,8 +29,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use nv_stx_telemetry::explain::{
-    HookRef, InlineChild, JobExplanation, ROOT_PARENT, SPAN_LOSS_OP, SPAN_SCHEMA, SourceRead,
-    SpanLine, SpanLoss, SpanService, explain_with_losses,
+    HookRef, InlineChild, JobExplanation, LeaseStep, ROOT_PARENT, SPAN_LOSS_OP, SPAN_SCHEMA,
+    SourceRead, SpanLine, SpanLoss, SpanService, explain_with_losses,
 };
 use nv_stx_types::id::JobId;
 use serde_json::Value;
@@ -403,6 +403,59 @@ fn parse_publication(line: &str) -> Option<(String, SpanLine)> {
     .then_some((rq, l))
 }
 
+/// The lease step `line` is, if it is one of job `job`'s (S3.7, WP-D2-07 task 1): a storage `ext.job.<step>` line the
+/// committed feed wrote under no request, naming that job. Any other line, or a malformed one, is `None`.
+pub(crate) fn parse_lease_step(line: &str, job: &str) -> Option<LeaseStep> {
+    // cheap test first: a spool holds thousands of span lines and few name this job
+    if !line.contains("\"ext.job.") || !line.contains(job) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let step = v.get("op")?.as_str()?.strip_prefix("ext.job.")?;
+    if v.get("schema").and_then(Value::as_str) != Some(SPAN_SCHEMA)
+        || v.get("svc").and_then(Value::as_str) != Some(SpanService::Storage.name())
+        || v.get("request_id").is_some()
+        || !matches!(
+            step,
+            "lease" | "heartbeat" | "checkpoint" | "output" | "finish"
+        )
+    {
+        return None;
+    }
+    let j = v.get("job")?;
+    if j.get("job_id").and_then(Value::as_str) != Some(job) {
+        return None;
+    }
+    let by = s(j, "by")?;
+    let status = s(&v, "status")?;
+    if !matches!(by.as_str(), "feed" | "worker") || !matches!(status.as_str(), "OK" | "FAILED") {
+        return None;
+    }
+    Some(LeaseStep {
+        job_id: job.to_owned(),
+        step: step.to_owned(),
+        by,
+        start_unix_ns: n(&v, "start_unix_ns")?,
+        duration_ns: n(&v, "duration_ns")?,
+        status,
+        code: match v.get("code") {
+            None | Some(Value::Null) => None,
+            // a registered code name's shape (SEAM-20: `[A-Z][A-Z0-9_]{0,63}`), nothing else
+            Some(Value::String(c))
+                if c.len() <= 64
+                    && c.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                    && c.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+            {
+                Some(c.clone())
+            }
+            Some(_) => return None,
+        },
+        lease_fence: n(j, "lease_fence")?,
+        attempt: n(j, "attempt")?,
+    })
+}
+
 /// `development explain --job`: job `job`'s attempts in the storage spool under `mount`, and its origin request.
 fn run_job(job: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let base = mount
@@ -410,6 +463,7 @@ fn run_job(job: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) 
         .join(SpanService::Storage.name())
         .join(SPAN_FILE);
     let (mut deliveries, mut publications, mut found) = (Vec::new(), Vec::new(), false);
+    let mut lease_steps = Vec::new();
     let mut source = SourceRead::Missing;
     for p in [base.with_extension("jsonl.1"), base] {
         let f = match File::open(&p) {
@@ -433,7 +487,11 @@ fn run_job(job: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) 
                     deliveries.push(d);
                 }
                 Some(_) => {}
-                None => publications.extend(parse_publication(&line)),
+                None => match parse_lease_step(&line, job) {
+                    // S3.7 (WP-D2-07 task 1): the steps this job took under its leases
+                    Some(s) => lease_steps.push(s),
+                    None => publications.extend(parse_publication(&line)),
+                },
             }
         }
     }
@@ -446,7 +504,8 @@ fn run_job(job: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) 
         );
         return EXIT_NOT_FOUND;
     }
-    let x = JobExplanation::new(job, &deliveries, &publications, source);
+    let x =
+        JobExplanation::new(job, &deliveries, &publications, source).with_lease_steps(&lease_steps);
     let _ = writeln!(out, "{}", x.to_json());
     0
 }
@@ -1176,18 +1235,41 @@ mod tests {
         SpanAttr::VersionGeneration([0x3c; 16]).push_json(&mut publish);
         publish.push('}');
         let other = "jb_00000000000000000000000002";
+        // S3.7 (WP-D2-07 task 1): a lease step line (`code` "" for none)
+        let step = |start: u64, job: &str, step: &str, by: &str, n: u32, code: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"span_id\":\"dddddddddddddddd\",\
+                 \"op\":\"ext.job.{step}\",\"start_unix_ns\":{start},\"duration_ns\":2,\"calls\":1,\"failed\":0,\
+                 \"status\":\"{s}\"{code},\"correlation\":\"{c}\",\"version_generation\":\"{v}\",\
+                 \"job\":{{\"job_id\":\"{job}\",\"lease_fence\":{n},\"attempt\":{n},\"by\":\"{by}\"}}}}",
+                s = if code.is_empty() { "OK" } else { "FAILED" },
+                code = if code.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"code\":\"{code}\"")
+                },
+                c = "31".repeat(16),
+                v = "3c".repeat(16)
+            )
+        };
         let m = mount("job");
         write(
             &m,
             "storage",
             "span.v1.jsonl",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 storage_dispatch(),
                 publish,
+                step(951, JOB, "finish", "feed", 2, ""),
                 attempt(950, JOB, 2, "ack"),
+                step(901, JOB, "lease", "feed", 1, ""),
+                step(910, JOB, "checkpoint", "worker", 1, "EXT_LEASE_FENCED"),
                 attempt(900, JOB, 1, "EXT_PROVIDER_UNAVAILABLE"),
                 attempt(920, other, 1, "ack"),
+                // PRESERVE: another job's step is not this job's; DENY: a step naming no known asker is skipped
+                step(921, other, "lease", "feed", 1, ""),
+                step(930, JOB, "lease", "nobody", 1, ""),
             ),
         );
         let run_job = |job: &str| {
@@ -1237,6 +1319,36 @@ mod tests {
             ]
         );
         assert_eq!(v["instrumentation"]["sources"][0]["state"], "read");
+        // S3.7 (WP-D2-07 task 1): this job's lease steps by start, each naming its lease, asker and refusal code
+        let steps: Vec<_> = v["lease_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["step"].as_str().unwrap().to_owned(),
+                    s["by"].as_str().unwrap().to_owned(),
+                    s["status"].as_str().unwrap().to_owned(),
+                    s["code"].clone(),
+                    s["attempt"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("lease".into(), "feed".into(), "OK".into(), Value::Null, 1),
+                (
+                    "checkpoint".into(),
+                    "worker".into(),
+                    "FAILED".into(),
+                    Value::from("EXT_LEASE_FENCED"),
+                    1
+                ),
+                ("finish".into(), "feed".into(), "OK".into(), Value::Null, 2),
+            ],
+            "{out}"
+        );
         // DENY: a job with no attempt in the spool is NO DATA, never an empty success
         let (rc, out, err) = run_job("jb_00000000000000000000000009");
         assert_eq!((rc, out.as_str()), (EXIT_NOT_FOUND, ""));
