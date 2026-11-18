@@ -528,6 +528,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 6] = [
         entrypoint: "nv-stx-cp-006-telemetry-export",
         socket_user: "nvstx-cp006",
         socket_group: "nvstx-agent",
+        node_environment: &[],
         environment: &[("NVSTX_CP006_TRUST_ANCHORS", INTERIM_CP006_TRUST_ANCHORS)],
         mgmt: None,
         helper_account: None,
