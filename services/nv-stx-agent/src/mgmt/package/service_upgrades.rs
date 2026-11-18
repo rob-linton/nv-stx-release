@@ -49,7 +49,15 @@
 //!   dependency's staged manifest.
 //!
 //! **data-service: the storage role's first admission without an agent restart** (storage admission PR2; the XO's
-//! q134, no operator step). The same plan, start and view, with these differences:
+//! q134, no operator step), **and since S4.22 the lb role's** (the XO's option (b); the SEAM-19 co-owner's condition
+//! (d), 17 November 2026). The same plan, start and view, with these differences:
+//! - **The role.** Storage and the lb share the kind `data-service`, so a data-service never means storage: the role
+//!   is read from the staged artifact's kept manifest ([`data_role`], the bytes the verifier admitted, re-hashed
+//!   against the digest), whose `units[]` must list exactly one of `nv-stx-storage.service` and `nv-stx-lb.service`.
+//!   Neither or both is refused before any write (the plan `MGT_FIELD_INVALID` on `staged_artifact_digest`, the start
+//!   `ERR_FAILED_PREREQUISITE`). Every rule below then applies to that role's launcher only: a storage release is
+//!   activated by the storage launcher, an lb release by the lb launcher (`mgmt::lb_launch`), never the other; the
+//!   helper's `ActivateGeneration` checks the role's unit in the manifest again.
 //! - **Who may.** Only a storage card: `lifecycle::serve` attaches the storage launcher to the store
 //!   (`PackageHost::set_storage_launcher`) once the launcher's own start has returned (`StorageLauncher::run_at_start`),
 //!   so no admission's launch lands inside that start's. Only the first admission: nv-stx-storage.service must be reported not
@@ -246,24 +254,76 @@ fn kind_refusal(kind: ArtifactKind) -> Option<Refusal> {
     }
 }
 
-/// Whether a data-service upgrade may be planned or started now (module doc, "data-service"): a storage launcher is
-/// attached and its unit is reported not active. Read before the store's hold (it asks systemd), applied under it after
-/// the replay check. The text names why not.
-fn storage_gate(p: &PackageHost) -> Result<(), String> {
-    let Some(l) = p.storage_launcher() else {
-        return Err(
-            "no storage launcher is attached (not a storage card, or the agent's start of storage has not returned \
-             yet), so no data-service is admitted now"
-                .to_owned(),
-        );
+/// The storage role's unit, which a storage release's manifest lists (the helper's `ROLE_UNITS` row).
+const STORAGE_UNIT: &str = crate::mgmt::storage_launch::STORAGE_UNIT;
+/// The lb role's unit, which an lb release's manifest lists.
+const LB_UNIT: &str = crate::mgmt::lb_launch::LB_UNIT;
+
+/// The role a data-service release is activated as (module doc, "data-service: the role"): storage and the lb share
+/// the kind (S4.22), so the role is read from the staged artifact's kept manifest (`PackageHost::kept_units`: the bytes
+/// the verifier admitted, re-hashed against the digest), whose `units[]` must name exactly one of the two role units.
+/// The helper's `ActivateGeneration` checks the same list again before it acts.
+///
+/// # Errors
+/// The manifest is unreadable, or names neither role's unit or both (the text names why): refused, never guessed.
+pub(crate) fn data_role(p: &PackageHost, digest: &ArtifactDigest) -> Result<ServiceRole, String> {
+    let Some(units) = p.kept_units(digest) else {
+        return Err("the release's kept manifest is missing or does not hash to its digest".into());
     };
-    l.first_admission()
+    let storage = units.iter().any(|u| u == STORAGE_UNIT);
+    let lb = units.iter().any(|u| u == LB_UNIT);
+    match (storage, lb) {
+        (true, false) => Ok(ServiceRole::Storage),
+        (false, true) => Ok(ServiceRole::Lb),
+        (true, true) => Err(format!(
+            "the release lists both {STORAGE_UNIT} and {LB_UNIT}: its role is ambiguous"
+        )),
+        (false, false) => Err(format!(
+            "the release lists neither {STORAGE_UNIT} nor {LB_UNIT}: it is no data-service role's release"
+        )),
+    }
 }
 
-/// The refusal of a data-service plan or start the gate closed ([`storage_gate`]), logged with why.
-fn gate_refusal(why: &str, digest: &ArtifactDigest) -> Refusal {
-    tracing::warn!(f.artifact = %digest, reason = %why,
-        "service upgrade: data-service refused before any write (the storage role's first admission only)");
+/// Whether a data-service upgrade of `role` may be planned or started now (module doc, "data-service"): the role's
+/// launcher is attached and its unit is reported not active. Read before the store's hold for a plan (it asks
+/// systemd), applied under it after the replay check. The text names why not.
+fn role_gate(p: &PackageHost, role: ServiceRole) -> Result<(), String> {
+    match role {
+        ServiceRole::Storage => p.storage_launcher().map_or_else(
+            || {
+                Err("no storage launcher is attached (not a storage card, or the agent's start of storage has not \
+                     returned yet), so no storage release is admitted now"
+                    .to_owned())
+            },
+            |l| l.first_admission(),
+        ),
+        ServiceRole::Lb => p.lb_launcher().map_or_else(
+            || {
+                Err("no lb launcher is attached (not an lb card, or the agent's start of the lb has not returned \
+                     yet), so no lb release is admitted now"
+                    .to_owned())
+            },
+            |l| l.first_admission(),
+        ),
+        other => Err(format!("{other:?} is not a data-service role")),
+    }
+}
+
+/// The gate of a data-service release `digest` ([`data_role`], then [`role_gate`]): `Err` carries the refusal.
+fn data_gate(p: &PackageHost, digest: &ArtifactDigest) -> Result<ServiceRole, Refusal> {
+    let role = data_role(p, digest).map_err(|why| {
+        tracing::warn!(f.artifact = %digest, reason = %why,
+            "service upgrade: data-service refused before any write (no single role)");
+        Refusal::field("staged_artifact_digest")
+    })?;
+    role_gate(p, role).map_err(|why| gate_refusal(&why, digest, role))?;
+    Ok(role)
+}
+
+/// The refusal of a data-service plan or start the gate closed ([`role_gate`]), logged with why.
+fn gate_refusal(why: &str, digest: &ArtifactDigest, role: ServiceRole) -> Refusal {
+    tracing::warn!(f.artifact = %digest, role = ?role, reason = %why,
+        "service upgrade: data-service refused before any write (the role's first admission only)");
     Refusal::problem(err::ERR_FAILED_PREREQUISITE)
 }
 
@@ -594,6 +654,9 @@ struct Job {
     seq: u64,
     /// The staged artifact's kind: a data-service is activated after its install (module doc, "data-service").
     kind: ArtifactKind,
+    /// A data-service's role ([`data_role`]): the launcher that activates it; `None` for another kind, or a resumed
+    /// data-service whose role cannot be read now (its activation is then refused).
+    role: Option<ServiceRole>,
     /// The seq of the operation's first `running` record: a data-service activation's `RoleActivation` records come
     /// after it ([`resume_activations`]).
     since: u64,
@@ -705,8 +768,9 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
         Ok(r) => r,
         Err(r) => return Answer::Refused(r),
     };
-    // read before the store's hold: it asks systemd (module doc, "data-service")
-    let gate = (req.artifact_kind == ArtifactKind::DataService).then(|| storage_gate(p));
+    // read before the store's hold: it reads the kept manifest and asks systemd (module doc, "data-service")
+    let gate = (req.artifact_kind == ArtifactKind::DataService)
+        .then(|| data_gate(p, &req.staged_artifact_digest));
     let decided = decide(p, |mut t| {
         let code = Refusal::problem;
         // S6-R18b: an unreadable store is never appended to
@@ -740,10 +804,10 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
         if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
             return Err(code(dep::DEP_DEV_ONLY_ARTIFACT));
         }
-        // SEAM-19 INV-DEP-21: a data-service is planned only for the storage role's first admission, on a storage card
-        // whose storage is not running; refused before any write
-        if let Some(Err(why)) = &gate {
-            return Err(gate_refusal(why, &req.staged_artifact_digest));
+        // SEAM-19 INV-DEP-21: a data-service is planned only for its one role's first admission (storage or lb), on a
+        // card of that role whose unit is not running; refused before any write
+        if let Some(Err(r)) = gate {
+            return Err(r);
         }
         // nv-stx ruling (a): the ID comes only from the agent's entropy
         let upgrade_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
@@ -795,8 +859,10 @@ fn start(
     if !empty {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID));
     }
-    // read before the store's hold (it asks systemd), applied to a data-service only (module doc, "data-service")
-    let gate = storage_gate(p);
+    // read before the store's hold (each asks systemd), applied to a data-service only, the gate of its one role
+    // (module doc, "data-service")
+    let storage_gate = role_gate(p, ServiceRole::Storage);
+    let lb_gate = role_gate(p, ServiceRole::Lb);
     let decided = decide(p, |mut t| {
         let code = Refusal::problem;
         if t.ops.unreadable() {
@@ -850,13 +916,25 @@ fn start(
         if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
             return Err(code(dep::DEP_DEV_ONLY_ARTIFACT));
         }
-        // SEAM-19 INV-DEP-21: a data-service starts only as the storage role's first admission, on a storage card
-        // whose storage is not running (nothing journalled, nothing queued, a running storage never stopped)
-        if rec.kind == ArtifactKind::DataService
-            && let Err(why) = &gate
-        {
-            return Err(gate_refusal(why, &digest));
-        }
+        // SEAM-19 INV-DEP-21: a data-service starts only as its one role's first admission (storage or lb), on a card
+        // of that role whose unit is not running (nothing journalled, nothing queued, a running role never stopped)
+        let role = if rec.kind == ArtifactKind::DataService {
+            let role = data_role(p, &digest).map_err(|why| {
+                tracing::warn!(f.artifact = %digest, reason = %why,
+                    "service upgrade: data-service start refused before any write (no single role)");
+                code(err::ERR_FAILED_PREREQUISITE)
+            })?;
+            let gate = match role {
+                ServiceRole::Storage => &storage_gate,
+                _ => &lb_gate,
+            };
+            if let Err(why) = gate {
+                return Err(gate_refusal(why, &digest, role));
+            }
+            Some(role)
+        } else {
+            None
+        };
         let op = ops::next(&prev, OperationState::Running, None, t.now_unix_ms);
         let (view_body, tag) = rendered(
             &op,
@@ -875,6 +953,7 @@ fn start(
             epoch: t.mode.epoch,
             seq,
             kind: rec.kind,
+            role,
             since: seq,
             resumed: false,
         };
@@ -988,41 +1067,52 @@ fn run_job(p: &PackageHost, job: &Job) -> Step {
     }
 }
 
-/// The storage role's admission of the installed data-service release of `job` (module doc, "data-service"):
-/// `succeeded` (the view's `activated`) only once `active` is journalled (SEAM-19 INV-DEP-21).
+/// The admission of the installed data-service release of `job` by its role's launcher (module doc, "data-service"):
+/// storage's for a storage release, the lb's for an lb release, never the other; `succeeded` (the view's `activated`)
+/// only once `active` is journalled (SEAM-19 INV-DEP-21).
 fn admit(p: &PackageHost, job: &Job) -> Step {
     let id = job.upgrade_id.to_text();
-    let Some(l) = p.storage_launcher() else {
-        tracing::warn!(f.upgrade_id = %id, "service upgrade: no storage launcher; the data-service is installed, not activated");
+    let role = job.role;
+    let outcome = match role {
+        Some(ServiceRole::Storage) => p.storage_launcher().map(|l| l.admit(job.artifact)),
+        Some(ServiceRole::Lb) => p.lb_launcher().map(|l| l.admit(job.artifact)),
+        _ => None,
+    };
+    let Some(outcome) = outcome else {
+        tracing::warn!(f.upgrade_id = %id, role = ?role,
+            "service upgrade: no launcher of the release's role; the data-service is installed, not activated");
         return Step::Refused(name(err::ERR_FAILED_PREREQUISITE));
     };
-    match l.admit(job.artifact) {
+    match outcome {
         Activated::Active(launched) => {
-            tracing::info!(f.upgrade_id = %id, f.artifact = %job.artifact, launched = ?launched,
-                "service upgrade: the storage role is activated (active journalled) and launched");
+            tracing::info!(f.upgrade_id = %id, f.artifact = %job.artifact, role = ?role, launched = ?launched,
+                "service upgrade: the role is activated (active journalled) and launched");
             Step::Executed
         }
         Activated::Refused(why) => {
-            tracing::warn!(f.upgrade_id = %id, reason = %why, "service upgrade: the storage admission was refused; nothing journalled");
+            tracing::warn!(f.upgrade_id = %id, role = ?role, reason = %why,
+                "service upgrade: the role's admission was refused; nothing journalled");
             Step::Refused(name(err::ERR_FAILED_PREREQUISITE))
         }
         Activated::Failed(detail, relaunched) => {
-            tracing::warn!(f.upgrade_id = %id, detail = %detail, relaunched = ?relaunched,
-                "service upgrade: the helper refused the storage activation; failed journalled");
+            tracing::warn!(f.upgrade_id = %id, role = ?role, detail = %detail, relaunched = ?relaunched,
+                "service upgrade: the helper refused the role's activation; failed journalled");
             Step::Refused(name(dep::DEP_HELPER_REFUSED))
         }
         Activated::Unknown(why) => {
-            tracing::error!(f.upgrade_id = %id, reason = %why,
-                "service upgrade: the storage activation's outcome is unknown; reconciled at the next agent start");
+            tracing::error!(f.upgrade_id = %id, role = ?role, reason = %why,
+                "service upgrade: the role's activation outcome is unknown; reconciled at the next agent start");
             Step::Unknown
         }
     }
 }
 
-/// The outcome of a resumed data-service `job` from the storage role's `RoleActivation` records journalled after its
+/// The outcome of a resumed data-service `job` from its role's `RoleActivation` records journalled after its
 /// first `running` rev (module doc, "Restart"): `None` when there are none (the activation never began, so the job
 /// runs again).
 fn settled_activation(p: &PackageHost, job: &Job) -> Option<Step> {
+    // a release whose role cannot be read settles from no record: it runs again and its admission is refused
+    let role = job.role?;
     let latest = p
         .install_txn(|t| {
             let mut latest: Option<(ArtifactDigest, ActivationState)> = None;
@@ -1033,7 +1123,7 @@ fn settled_activation(p: &PackageHost, job: &Job) -> Option<Step> {
                 // an undecodable record: the storage launcher's start failed closed on the same fold
                 let r = role_activation::decode(&f.payload, f.payload_version)
                     .map_err(|_| err::ERR_INTERNAL)?;
-                if r.role == ServiceRole::Storage {
+                if r.role == role {
                     latest = Some((r.artifact, r.state));
                 }
             }
@@ -1049,7 +1139,7 @@ fn settled_activation(p: &PackageHost, job: &Job) -> Option<Step> {
         (a, ActivationState::Activating) if a == job.artifact => Step::Unknown,
         (a, state) => {
             tracing::warn!(f.upgrade_id = %id, f.artifact = %job.artifact, f.role_release = %a, f.role_state = state.name(),
-                "service upgrade: another storage activation followed this one; it is not settled as activated");
+                role = ?role, "service upgrade: another activation of the role followed this one; it is not settled as activated");
             Step::Refused(name(err::ERR_FAILED_PREREQUISITE))
         }
     };
@@ -1164,18 +1254,23 @@ fn finish(p: &PackageHost, job: &Job, step: &Step) {
 /// `InstallRelease` again (module doc, "Restart"), bound to its latest record's seq and its plan's epoch, on one worker
 /// thread. A data-service one is [`resume_activations`]'s.
 pub(crate) fn resume(p: &Arc<PackageHost>) {
-    resume_where(p, |k| k != ArtifactKind::DataService);
+    resume_where(p, |k, _| k != ArtifactKind::DataService);
 }
 
-/// At agent start, once the storage launcher's start has reconciled an interrupted storage activation (or at once on a
-/// node with no storage launcher): every data-service service upgrade left `running` or `awaiting_reconciliation`
-/// settles from the journal, or runs again when its activation never began (module doc, "data-service", "Restart").
-pub(crate) fn resume_activations(p: &Arc<PackageHost>) {
-    resume_where(p, |k| k == ArtifactKind::DataService);
+/// At agent start, once `role`'s launcher's start has reconciled an interrupted activation of the role (or at once on
+/// a node with no launcher of the role): every data-service service upgrade of a `role` release ([`data_role`]) left
+/// `running` or `awaiting_reconciliation` settles from the journal, or runs again when its activation never began
+/// (module doc, "data-service", "Restart"). One whose role cannot be read now is the storage resume's, as every
+/// data-service upgrade was before the lb shared the kind (S4.22); its admission is then refused.
+pub(crate) fn resume_activations(p: &Arc<PackageHost>, role: ServiceRole) {
+    resume_where(p, |k, r| {
+        k == ArtifactKind::DataService && r.unwrap_or(ServiceRole::Storage) == role
+    });
 }
 
-/// The unsettled service upgrades whose staged artifact's kind `take` accepts, asked again on one worker thread.
-fn resume_where(p: &Arc<PackageHost>, take: impl Fn(ArtifactKind) -> bool) {
+/// The unsettled service upgrades whose staged artifact's kind and data-service role `take` accepts, asked again on
+/// one worker thread.
+fn resume_where(p: &Arc<PackageHost>, take: impl Fn(ArtifactKind, Option<ServiceRole>) -> bool) {
     let jobs = p.install_txn(|t| {
         let (_, node) = node_of(&t)?;
         let frames = t.journal.frames();
@@ -1196,7 +1291,10 @@ fn resume_where(p: &Arc<PackageHost>, take: impl Fn(ArtifactKind) -> bool) {
                 continue;
             };
             let kind = kind_of(t.staged.get(&artifact.0), frames, &artifact);
-            if !take(kind) {
+            let role = (kind == ArtifactKind::DataService)
+                .then(|| data_role(p, &artifact).ok())
+                .flatten();
+            if !take(kind, role) {
                 continue;
             }
             let since = revs
@@ -1210,6 +1308,7 @@ fn resume_where(p: &Arc<PackageHost>, take: impl Fn(ArtifactKind) -> bool) {
                 epoch: r.development_epoch,
                 seq: *seq,
                 kind,
+                role,
                 since,
                 resumed: true,
             });
