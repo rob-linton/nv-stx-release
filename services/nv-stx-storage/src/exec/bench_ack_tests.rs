@@ -1416,6 +1416,55 @@ fn e3b2_a_writer_behind_a_place_that_never_settles_is_refused_retryable_and_its_
     );
 }
 
+/// S6.23 (the SEAM-03 owner's condition 1 on the own-row exclusion of the md.cleared_at gate; SEAM-05 INV-IO-45): node
+/// X's DELETE of a key whose one-sync ack is unsettled never commits before that ack settles. DENY: with an answered
+/// PUT of `k` unsettled, the DELETE's key writer fence (the first step of both exec DELETE arms, the key DELETE and the
+/// blind DELETE) waits and is refused retryable, nothing written; PRESERVE: the fence is granted once the ack settled.
+/// Pin: in `serve.rs` both arms take `fence_key_writer` before their commit (`delete_commit_ordered`) and their order
+/// stamp (`stamp_cleared`), so no DELETE of X writes before its own unsettled acks of the key.
+#[test]
+fn s623_a_delete_of_a_key_with_an_unsettled_ack_waits_for_it_and_is_refused() {
+    use super::bench_ack::fence_key_writer;
+    let ack = Arc::new(BenchAck::default());
+    let unsettled = ack
+        .admit(bucket(1), b"k")
+        .expect("X's answered one-sync PUT of k, unsettled");
+    let t0 = Instant::now();
+    let e = fence_key_writer(
+        Some(&ack),
+        bucket(1),
+        b"k",
+        deadline_in(Duration::from_millis(120)),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::None, "nothing written");
+    assert!(t0.elapsed() >= Duration::from_millis(110), "it waited");
+    ack.finish(&unsettled);
+    assert!(
+        fence_key_writer(
+            Some(&ack),
+            bucket(1),
+            b"k",
+            deadline_in(Duration::from_secs(1))
+        )
+        .unwrap()
+        .is_some(),
+        "granted once the ack settled"
+    );
+    // the pin: each DELETE arm fences the key before it writes
+    let src = include_str!("serve.rs");
+    for (arm, writes) in [
+        ("fn delete(", "delete_commit_ordered("),
+        ("fn withdraw_only(", "stamp_cleared(a, bucket, &key)"),
+    ] {
+        let body = &src[src.find(arm).unwrap_or_else(|| panic!("{arm} not found"))..];
+        let fence = body.find("fence_key_writer(").expect("fenced");
+        let write = body.find(writes).expect("writes");
+        assert!(fence < write, "{arm} fences the key before {writes}");
+    }
+}
+
 /// E3b-2 HIGH-2 fix, the order the fence gives (SEAM-05 INV-IO-45; SEAM-05 owner ruling (b): raw TSO stamps): a
 /// one-sync PUT takes its place before its view and its commit time after it (`admit`, then `issue`). A key's
 /// publications run in commit-time order, never place order; a key writer's time, issued through its fence after the

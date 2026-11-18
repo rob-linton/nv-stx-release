@@ -13,14 +13,18 @@
 //! (pools not open on this node), before any byte of the GET. (A record read in S6.9 pieces may have released earlier
 //! pieces, each verified against its own table CRCs, before a later piece's read fails, as for a plain record.)
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, Representation, StoreScope};
 use nv_stx_format::crc32c::crc32c;
-use nv_stx_format::ec_fragment::{EcFragment, EscrowEntry, TLV_EC_ESCROW, decode_escrow};
+use nv_stx_format::ec_fragment::{
+    EcFragment, EscrowEntry, TLV_EC_ESCROW, decode_escrow, encode_escrow,
+};
 use nv_stx_format::locator::decode_locator;
 use nv_stx_format::record::{
-    RecordHeaderV1, RecordKind, TLV_EC_FRAGMENT, TLV_SEGMENT_BINDING, Tlv,
+    RecordHeaderV1, RecordKind, TLV_CRITICAL, TLV_EC_FRAGMENT, TLV_PROFILE_CONTEXT,
+    TLV_SEGMENT_BINDING, Tlv,
 };
 use nv_stx_types::id::{BucketId, StagingLeaseId};
 use nv_stx_types::name::ObjectKey;
@@ -29,16 +33,19 @@ use super::super::repair::{RepairIntent, RepairQueue};
 use nv_stx_format::stripe::{StripeDescriptorV1, decode_stripe_descriptor_authenticated};
 use nv_stx_kernel::resources::buffers::HostPool;
 use nv_stx_metadata::authority::{
-    GuardedTxn, MdError, ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey, Versioned,
+    GuardedTxn, MdError, MetadataAuthority, MetadataScope, OP_SCRUB_OPEN, ReadSnapshot,
+    RecordDirectoryKey, ScopedRange, StripeDescriptorKey, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::record_directory::{
-    RecordDirectoryEntry, StripeDescriptorBody, StripeRef,
+    RecordDirectoryEntry, StripeDescriptorBody, StripeRef, SupersedingEnvelope,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{EcGroupId, InternalGenerationId, RecordId, SecurityDomainId};
 
 use super::super::ec::{CoderBufs, ParityCoder};
 use super::super::engine::GetRequest;
+use super::super::scrub_open::ScrubOpen;
+use super::super::seal::OpenError;
 use super::super::stripe_auth::{DescriptorAuth, DescriptorRefusal, check_descriptor};
 use super::{
     CheckRange, GetError, Integrity, MAX_READ_WINDOW, PlannedRead, RecordCheck, Served,
@@ -55,6 +62,9 @@ struct Member {
     crc: u32,
     allocation: [u8; 16],
     pool: [u8; 16],
+    /// (S4.12b part (b)) What the member's record must be, from its directory entry (the scrub's open of a rebuilt
+    /// sealed member checks its escrow-framed header and bytes against it, as a GET's window does).
+    expected: super::ExpectedRecord,
 }
 
 /// A stripe a GET reads, as its snapshot names it: its descriptor's shape and members, the coder, the members' READ
@@ -70,6 +80,9 @@ pub(super) struct EcStripe {
     coder: Arc<dyn ParityCoder>,
     /// S4.12b C1: the data members are sealed and the parity is kind 3 with their escrow (StorageFormatVersion 2).
     sealed: bool,
+    /// S4.12b R1i: the stripe's EC_FRAGMENT as its authenticated descriptor states it (index `k`; [`stripe_fragment`]),
+    /// the frame of a sealed stripe's parity derived from its data members when no parity record checked out.
+    fragment: EcFragment,
     scopes: OnceLock<Vec<Option<Arc<StoreScope>>>>,
     rebuilt: Mutex<Option<Arc<Rebuilt>>>,
     /// S4.12b R1a: the object the stripe belongs to, and the host's repair queue (none: nothing is offered).
@@ -101,13 +114,18 @@ struct Sibling {
 /// stripe and its data members). The PUT wrote every parity record of a stripe with the same kind, representation
 /// (raw), staging lease and TLVs (PROFILE_CONTEXT, EC_FRAGMENT, EC_ESCROW), only EC_FRAGMENT's `fragment_index`
 /// differing (`put_ec`, `ParityEscrow::tlvs`), so the TLVs are kept with that index set to `k` and SEGMENT_BINDING (a
-/// physical field) left out ([`parity_tlvs`]).
+/// physical field) left out ([`parity_tlvs`]). S4.12b R1i (XO MAJOR, 17 November 2026): when NO parity record checked
+/// out and all `k` data members did, the same fields are derived from the data members' verified headers and the
+/// authenticated descriptor ([`parity_from_data`]), which is what the PUT wrote them from.
 enum ParityTemplate {
     /// No sealed parity record has checked out yet.
     Unseen,
     Kept(Sibling),
     /// Two verified parity records disagree beyond their index: no lost parity member is framed from either.
     Conflict,
+    /// S4.12b R1i: no parity record checked out and the stripe's `k` verified data headers do not yield one frame
+    /// ([`parity_from_data`]; logged once): no lost parity member is framed.
+    Refused,
 }
 
 /// A stripe's `k` data fragments as stored (unpadded; a sealed stripe's are ciphertext) and, for a sealed stripe, the
@@ -253,6 +271,47 @@ impl<T: GuardedTxn> StripeRows for TxnRows<'_, T> {
     ) -> impl Future<Output = Result<Vec<Option<Versioned<RecordDirectoryEntry>>>, MdError>> + Send
     {
         self.0.get_many::<RecordDirectoryEntry>(ks, false)
+    }
+}
+
+/// What [`SupersedingSource::newest`] answers.
+pub(super) type SupersedingRead<'s> =
+    Pin<Box<dyn Future<Output = Result<Option<Arc<super::Superseding>>, MdError>> + Send + 's>>;
+
+/// S4.12b part (b) (LOW-1 of the review of df9c9d8a9): where the scrub reads one sealed data member's newest
+/// SupersedingEnvelope `0x26` row (SEAM-15 §3.7: its open uses the envelope a GET of it would), only for a member it is
+/// about to open; never for a healthy member, a parity member or a scrub with no opener.
+pub(super) trait SupersedingSource: Send + Sync {
+    /// The newest SupersedingEnvelope row of `record`, `None` when it was never rewrapped.
+    fn newest<'s>(&'s self, record: &'s RecordId) -> SupersedingRead<'s>;
+}
+
+/// S4.12b part (b): the scrub's [`SupersedingSource`]: one read-only transaction under the scrub's own maintenance
+/// `scope` per lookup (nothing locked or written; rolled back).
+pub(super) struct ScrubSuperseding<'a, A> {
+    pub(super) md: &'a A,
+    pub(super) scope: &'a MetadataScope,
+}
+
+impl<A: MetadataAuthority> SupersedingSource for ScrubSuperseding<'_, A> {
+    fn newest<'s>(&'s self, record: &'s RecordId) -> SupersedingRead<'s> {
+        Box::pin(async move {
+            let mut txn = self
+                .md
+                .begin(self.scope, TxnOptions::publication(self.scope.deadline()))
+                .await?;
+            let range = ScopedRange::<SupersedingEnvelope>::of_record(record);
+            // the record's range sorts by key ID, then newest version first: its first row is its newest rewrap
+            let rows = txn.scan::<SupersedingEnvelope>(&range, 1).await;
+            // read-only: nothing was locked or written
+            let _ = GuardedTxn::rollback(txn).await;
+            Ok(rows?.into_iter().next().map(|(_, row)| {
+                Arc::new(super::Superseding {
+                    key_context: row.record.key_context,
+                    wrapped_dek_value: row.record.wrapped_dek_value,
+                })
+            }))
+        })
     }
 }
 
@@ -430,6 +489,7 @@ async fn read_stripe<Sn: StripeRows>(
             crc: f.fragment_crc32c,
             allocation,
             pool,
+            expected,
         });
     }
     Ok(Some(Arc::new(EcStripe {
@@ -442,6 +502,7 @@ async fn read_stripe<Sn: StripeRows>(
         members,
         coder: Arc::clone(coder),
         sealed,
+        fragment: stripe_fragment(&d, d.k),
         scopes: OnceLock::new(),
         rebuilt: Mutex::new(None),
         bucket,
@@ -613,14 +674,23 @@ pub(super) async fn scrub_stripe_of<R: StripeRows>(
 /// S4.12b R1e-2 (XO MAJOR, 16 November 2026): the scrub read parity only, so a lost DATA member of a record no GET
 /// reads stayed one member short until a second fault (MVP §11 L812: scrub and repair before redundancy is exhausted).
 ///
+/// S4.12b R1i (XO MAJOR, 17 November 2026): a sealed stripe that lost ALL its parity, every data member reading, has
+/// its parity frame derived from the data members' verified headers ([`parity_from_data`]), so its parity members are
+/// offered too; a stripe with fewer than `k` usable members returns its unreadable members (counted, nothing offered).
+///
+/// S4.12b part (b) (XO MAJOR): with `open`, a sealed stripe's unreadable DATA member is verified by one open under the
+/// kernel's scrub-open context and its ciphertext offered ([`scrub_open_sealed`]); a member that open leaves
+/// unverifiable this pass (budget, hold, a KMS refusal) is not returned. Without `open` such a member is returned and
+/// not offered, as before. `open`'s [`SupersedingSource`] is read only for a member about to be opened.
+///
 /// # Errors
-/// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace than `ctx`'s, or one with
-/// fewer than `k` usable members.
+/// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace than `ctx`'s.
 pub(super) async fn scrub_read<S: EncodedStore>(
     stripe: &Arc<EcStripe>,
     store: &S,
     ctx: &Arc<RequestContext>,
     scopes: &[Arc<StoreScope>],
+    open: Option<(&ScrubOpen<'_>, &dyn SupersedingSource)>,
 ) -> Result<Vec<usize>, GetError> {
     // SEAM-04 INV-PF-06: a stripe is one namespace's; another's is an isolation alarm, never read
     let own = ctx.scope();
@@ -662,9 +732,224 @@ pub(super) async fn scrub_read<S: EncodedStore>(
         "io.scrub: a member of an erasure-coded stripe is unreadable; the stripe's data is read (rebuilt without it) to repair it"
     );
     let live = std::sync::atomic::AtomicBool::new(true);
-    let data = stripe.data(store, first, None, &live).await?;
+    let data = match stripe.data(store, first, None, &live).await {
+        Ok(d) => d,
+        // S4.12b R1i (XO, approved 17 November 2026): a stripe that cannot be rebuilt (fewer than k usable members,
+        // logged by `data`) still reports its unreadable members, so the scrub counts it; nothing is offered
+        Err(GetError::Integrity(Integrity::Stripe)) => return Ok(bad),
+        Err(e) => return Err(e),
+    };
     stripe.offer_unreadable(&data.frags, &bad);
+    // S4.12b part (b): a sealed stripe's unreadable data members, each through its own verified open (offer_unreadable
+    // never offers one); SEAM-05 INV-IO-10 (nv-stx's (a)): a plain stripe never reaches the opener
+    if let Some((open, rows)) = open
+        && stripe.sealed
+    {
+        let k = usize::from(stripe.k);
+        let mut kept = Vec::with_capacity(bad.len());
+        for i in bad {
+            if i >= k {
+                kept.push(i);
+                continue;
+            }
+            match scrub_open_sealed(stripe, &data, i, open, rows).await {
+                SealedScrub::Offered | SealedScrub::Integrity => kept.push(i),
+                // nv-stx's (e), nv-stx7's condition 5: unverifiable this pass is never scrub_bad
+                SealedScrub::Unverifiable => {}
+            }
+        }
+        return Ok(kept);
+    }
     Ok(bad)
+}
+
+/// What one sealed member's scrub open came to.
+enum SealedScrub {
+    /// Verified and its ciphertext offered for repair.
+    Offered,
+    /// An integrity finding: the open failed under a granted key, the facts or CRC did not check, or the context guard
+    /// refused (nv-stx's (f)); nothing offered.
+    Integrity,
+    /// Unverifiable this pass: the budget, the hold, the mint, a KMS refusal or a moved revocation sequence; nothing
+    /// offered, the next pass retries (nv-stx7's condition 5, nv-stx's (e)).
+    Unverifiable,
+}
+
+/// S4.12b part (b) (XO MAJOR, durability; nv-stx's conditions a-f, nv-stx7's conditions 1-8 with R1'-R4): the scrub's
+/// repair of sealed data member `index` of `stripe`, whose own read failed and whose ciphertext `data` rebuilt (checked
+/// against the descriptor CRC32C). The same R1g open a GET's window runs: the member's escrowed header (from a parity
+/// record that checked out), the directory's facts and `payload_crc32c`, then one open under the kernel's scrub-open
+/// context minted for this stripe, into a private buffer zeroized on every exit, off the async executor. Only after the
+/// AEAD verify, with the KMS session's revocation sequence unchanged since the unwrap and no private buffer alive, is
+/// the CIPHERTEXT offered through `offer_repair` (R1g), whose repair rechecks at apply. Nothing of the key or the
+/// plaintext reaches EC or repair. The member's newest SupersedingEnvelope row is read from `rows` only here, for the
+/// member about to be opened; a failed read leaves this member unverifiable this pass, never its stripe.
+async fn scrub_open_sealed(
+    stripe: &EcStripe,
+    data: &Rebuilt,
+    index: usize,
+    open: &ScrubOpen<'_>,
+    rows: &dyn SupersedingSource,
+) -> SealedScrub {
+    let budget = open.budget;
+    // nv-stx's (f): one warn per failure, with the stripe, the member and the code; never key material or plaintext
+    let finding = |code: nv_stx_errors::ErrorCode, why: &'static str| {
+        tracing::warn!(
+            stripe = ?stripe.stripe_id,
+            member = index,
+            code = %code,
+            why,
+            "io.scrub: a sealed stripe member failed its verify; it is not offered for repair"
+        );
+        budget.note_integrity();
+        SealedScrub::Integrity
+    };
+    let unverifiable = |why: &'static str| {
+        tracing::warn!(
+            stripe = ?stripe.stripe_id,
+            member = index,
+            why,
+            "io.scrub: a sealed stripe member is unverifiable this pass; it stays under-protected and is retried next pass"
+        );
+        budget.note_unverifiable();
+        SealedScrub::Unverifiable
+    };
+    let integrity = nv_stx_errors::io::IO_INTEGRITY_FAILURE;
+    let (Some(member), Some(bytes)) = (stripe.members.get(index), data.frags.get(index)) else {
+        return finding(integrity, "no rebuilt bytes for the member");
+    };
+    // SEAM-15 INV-KEY-28: the member's own escrowed header, from a parity record that checked out, never a sibling's
+    let Some(escrow) = data
+        .escrow
+        .as_ref()
+        .and_then(|e| e.get(index))
+        .filter(|e| e.record_id == *member.req.record_id.as_bytes())
+    else {
+        return finding(integrity, "no escrow entry names the member");
+    };
+    // SEAM-05 INV-IO-10: (nv-stx's (a)) the opener runs only for a member whose escrowed header says it is encrypted
+    if escrow.encryption_code == nv_stx_format::record::ENCRYPTION_NONE {
+        return finding(
+            integrity,
+            "the escrowed header of a sealed member says encryption none",
+        );
+    }
+    // nv-stx7's condition 6, nv-stx's (e): bounded per pass, one in flight; a refusal here is never scrub_bad
+    let Some(_slot) = budget.take() else {
+        return unverifiable("the namespace's scrub opens are spent, held or stopped this pass");
+    };
+    // SEAM-14 INV-AUZ-13: (nv-stx's (b), nv-stx7's condition 2) the kernel mints the open's context for this stripe now;
+    // never the noted request context
+    let Some(ctx) = open.mint.mint(stripe.bucket).await else {
+        return unverifiable("no scrub-open context this pass");
+    };
+    // SEAM-14 INV-AUZ-13: (nv-stx7's condition 2) before any key call: a scrub-open context, of the stripe's bucket and
+    // namespace; anything else (a noted request context, another bucket or namespace) is refused and opens nothing
+    let own = ctx.scope();
+    if ctx.operation() != OP_SCRUB_OPEN
+        || ctx.bucket().map(|b| b.bucket) != Some(stripe.bucket)
+        || *own.tenant.as_bytes() != stripe.tenant
+        || *own.namespace.as_bytes() != stripe.namespace
+    {
+        return finding(
+            nv_stx_errors::err::ERR_CONCEALED_DENIED,
+            "the open's context is not the kernel's scrub-open context of the stripe's bucket",
+        );
+    }
+    // the header the member's seal bound (the R1g frame), then the directory's facts and CRC (SEAM-05 INV-IO-12)
+    let Ok(len) = u64::try_from(bytes.len()) else {
+        return finding(integrity, "the member's length");
+    };
+    let mut header = super::super::put::data_header(
+        stripe.tenant,
+        stripe.namespace,
+        member.expected.facts().security_domain,
+        escrow.record_id,
+        len,
+        escrow.tlvs.clone(),
+    );
+    header.encryption_code = escrow.encryption_code;
+    header.encryption_version = escrow.encryption_version;
+    if super::sealed_facts(&header, &member.expected, bytes).is_err() {
+        return finding(
+            integrity,
+            "the escrow-framed member disagrees with its directory entry",
+        );
+    }
+    // S4.12b part (b) (SEAM-15 §3.7): the member's newest rewrap, so that its open uses the envelope a GET of it would;
+    // read only now, for a member about to be opened, and a failed read is this member's alone (unverifiable, no hold)
+    let Ok(superseding) = rows.newest(&member.req.record_id).await else {
+        return unverifiable("its SupersedingEnvelope row could not be read this pass");
+    };
+    // SEAM-15 INV-KEY-12: (nv-stx7's condition 4, R1') the DEK is unwrapped for and used by this one open, inside the
+    // blocking task, and dropped there with the plaintext buffer (zeroized by its drop on every exit, an unwind
+    // included) before anything else happens; nothing of either is returned, logged or kept
+    let mut plain = budget.private_copy(bytes);
+    let (opener, octx) = (Arc::clone(&open.opener), Arc::clone(&ctx));
+    budget.note_open();
+    let opened = tokio::task::spawn_blocking(move || {
+        let r = opener.open_for_scrub(&octx, &header, superseding.as_deref(), plain.as_mut());
+        drop(plain);
+        r
+    })
+    .await;
+    let used = match opened {
+        Ok(Ok(used)) => used,
+        // nv-stx's (f): an AEAD failure under a granted key is an integrity finding
+        Ok(Err(OpenError::Authentication)) => {
+            return finding(
+                integrity,
+                "the open's AEAD verify failed under a granted key",
+            );
+        }
+        // nv-stx7's condition 5 and R2: a KMS refusal is unverifiable, never a finding; a busy one stops the
+        // namespace's opens for the pass, with no retry loop
+        Ok(Err(OpenError::KeyUnavailable { busy })) => {
+            if busy {
+                budget.stop_busy();
+            }
+            return unverifiable("the KMS refused the member's key this pass");
+        }
+        // MED-1 of the review of df9c9d8a9: only an unreachable or busy key authority holds the namespace (R2)
+        Ok(Err(OpenError::Key(e))) => {
+            let code = e.code();
+            // nv-stx's (f): the opener's own context guard refusing the scrub-open context is a guard trip, an
+            // integrity finding (scrub_bad), never a hold
+            if code == nv_stx_errors::err::ERR_CONCEALED_DENIED {
+                return finding(
+                    code,
+                    "the opener's context guard refused the scrub-open context",
+                );
+            }
+            // nv-stx7's R2: the key authority unreachable or refusing the session is an UNAVAILABLE answer
+            if code == nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE {
+                budget.stop_busy();
+                return unverifiable("the key authority is unavailable this pass");
+            }
+            // any other key-path refusal (no such feature, an unsupported suite, an internal refusal) is this member's
+            // alone: unverifiable this pass, no hold; the namespace's other members are still opened
+            return unverifiable("the member's key path refused it this pass");
+        }
+        Err(_) => return unverifiable("the open's blocking task did not finish"),
+    };
+    // SEAM-15 INV-KEY-12: (R1' test (b)) no DEK or plaintext buffer of this namespace's scrub is alive at the offer
+    if budget.live_plaintexts() != 0 {
+        tracing::error!(
+            stripe = ?stripe.stripe_id,
+            member = index,
+            "io.scrub: a private plaintext buffer is alive at the offer; nothing is offered"
+        );
+        return unverifiable("a private plaintext buffer is alive");
+    }
+    // SEAM-15 INV-KEY-28: GET-equal guard (AEAD verify) + revocation-seq check; deadline/KeyUseEpoch when kms-client consumes revocation notices
+    if !open.opener.key_use_current(&ctx, used) {
+        return unverifiable("the KMS session's revocation sequence moved since the unwrap");
+    }
+    // nv-stx's (d): the existing R1g sealed-repair path, the verified ciphertext with its escrowed header
+    if stripe.offer_repair(index, bytes, Some(escrow)) {
+        budget.note_offered();
+    }
+    SealedScrub::Offered
 }
 
 /// S4.12b C1: the read of a sealed stripe's data record. Healthy, it is read and opened as any sealed record. When that
@@ -751,14 +1036,18 @@ impl EcStripe {
     /// 2026): a sealed stripe's parity member (raw, computed over the data members' ciphertext, so re-encoded with no
     /// key) is offered with the header of a verified sibling parity record ([`ParityTemplate`]): its kind 3, raw
     /// representation, staging lease and TLVs, EC_ESCROW byte for byte, EC_FRAGMENT with this member's index; never a
-    /// data member's header, and nothing without such a record or when two disagree (logged).
-    fn offer_repair(&self, index: usize, bytes: &[u8], escrow: Option<&EscrowEntry>) {
+    /// data member's header, and nothing without such a record or when two disagree (logged). S4.12b R1i: with NO parity
+    /// record verified, the frame derived from all `k` verified data headers ([`EcStripe::derive_parity`]), never one
+    /// of those headers itself; nothing when that derivation refused. S4.12b part (b): a sealed data member is also
+    /// offered by the scrub, after its own verified open ([`scrub_open_sealed`]). Returns whether the member was queued
+    /// by this call.
+    fn offer_repair(&self, index: usize, bytes: &[u8], escrow: Option<&EscrowEntry>) -> bool {
         let Some(queue) = &self.repair else {
-            return;
+            return false;
         };
         let (Some(member), Ok(member_index)) = (self.members.get(index), u32::try_from(index))
         else {
-            return;
+            return false;
         };
         // SEAM-04 INV-PF-20: S4.12b R1h, a sealed stripe's parity is rewritten under its own record ID with the
         // non-physical header fields the PUT wrote it with, taken from a parity record of the same stripe that checked
@@ -766,7 +1055,7 @@ impl EcStripe {
         let parity = self.sealed && index >= usize::from(self.k);
         let parity_frame = if parity {
             let Some(frame) = self.parity_frame(index) else {
-                return;
+                return false;
             };
             Some(frame)
         } else {
@@ -780,7 +1069,7 @@ impl EcStripe {
                     member = index,
                     "io.get: a sealed stripe's lost data member has no escrow entry naming it; it is not offered for repair"
                 );
-                return;
+                return false;
             };
             Some(e)
         } else {
@@ -795,7 +1084,7 @@ impl EcStripe {
                 .and_then(|s| s.as_ref())
                 .map(|s| *s.capability.as_bytes()),
         ) else {
-            return;
+            return false;
         };
         let Some(s) = parity_frame.or_else(|| self.sibling.lock().ok().and_then(|s| s.clone()))
         else {
@@ -804,7 +1093,7 @@ impl EcStripe {
                 member = index,
                 "io.get: a rebuilt stripe member has no verified sibling header; it is not offered for repair"
             );
-            return;
+            return false;
         };
         let (representation, tlvs) = match sealed {
             Some(e) => {
@@ -841,6 +1130,7 @@ impl EcStripe {
                 "io.get: a lost erasure-coded stripe member is queued for repair"
             );
         }
+        offered
     }
 
     /// S4.12b R1a: keeps the first verified data member's header fields (index `i` < k).
@@ -895,7 +1185,60 @@ impl EcStripe {
                 );
                 *t = ParityTemplate::Conflict;
             }
-            ParityTemplate::Kept(_) | ParityTemplate::Conflict => {}
+            ParityTemplate::Kept(_) | ParityTemplate::Conflict | ParityTemplate::Refused => {}
+        }
+    }
+
+    /// S4.12b R1i (XO MAJOR, 17 November 2026; SEAM-04 owner's ruling, option (c)): with NO parity record of this
+    /// sealed stripe verified (the template still `Unseen`; a verified one keeps R1h's copy, [`Self::keep_parity`]),
+    /// the template is derived from the stripe's `k` data headers `heads` (member order; each one [`read_member`]
+    /// verified), each checked first against its descriptor member (record ID at its position, the stripe's tenant and
+    /// namespace, the member's security domain), then [`parity_from_data`]. Any refusal leaves the template `Refused`
+    /// with one warn (stripe and member IDs only), so no lost parity member is framed or queued.
+    fn derive_parity(&self, heads: &[Option<RecordHeaderV1>]) {
+        if !self.sealed {
+            return;
+        }
+        let Ok(mut t) = self.parity_template.lock() else {
+            return;
+        };
+        if !matches!(*t, ParityTemplate::Unseen) {
+            return;
+        }
+        let k = usize::from(self.k);
+        let mut checked = Vec::with_capacity(k);
+        let mut refused = None;
+        for i in 0..k {
+            let (Some(Some(h)), Some(m)) = (heads.get(i), self.members.get(i)) else {
+                refused = Some((Some(i), "a data header did not verify"));
+                break;
+            };
+            // SEAM-04 INV-PF-09: an escrow entry is the descriptor's member at its position, of this stripe's owner
+            if h.record_id != *m.req.record_id.as_bytes()
+                || h.tenant != self.tenant
+                || h.namespace != self.namespace
+                || h.security_domain != *m.req.security_domain.as_bytes()
+            {
+                refused = Some((Some(i), "a data header is not its descriptor member's"));
+                break;
+            }
+            checked.push(h);
+        }
+        let derived = match refused {
+            Some(r) => Err(r),
+            None => parity_from_data(&checked, &self.fragment),
+        };
+        match derived {
+            Ok(s) => *t = ParityTemplate::Kept(s),
+            Err((member, why)) => {
+                tracing::warn!(
+                    stripe = ?self.stripe_id,
+                    member = ?member.and_then(|i| self.members.get(i)).map(|m| m.req.record_id),
+                    why,
+                    "io.scrub: integrity finding: a sealed stripe with no verified parity record has data headers no parity frame derives from; no lost parity member is repaired"
+                );
+                *t = ParityTemplate::Refused;
+            }
         }
     }
 
@@ -904,6 +1247,8 @@ impl EcStripe {
     fn parity_frame(&self, index: usize) -> Option<Sibling> {
         let kept = match self.parity_template.lock().ok().as_deref() {
             Some(ParityTemplate::Kept(s)) => Some(s.clone()),
+            // S4.12b R1i: the refusal was logged once where it was found
+            Some(ParityTemplate::Refused) => return None,
             _ => None,
         };
         let frame = kept.and_then(|s| {
@@ -953,6 +1298,157 @@ fn parity_tlvs(tlvs: &[Tlv], index: u8) -> Option<Vec<Tlv>> {
     (fragments == 1).then_some(out)
 }
 
+/// S4.12b R1i: the EC_FRAGMENT of member `index` of the stripe descriptor `d` states, every field but the index as the
+/// PUT wrote both from one plan (`put_ec`: coding scheme and matrix, k, m, data length, fragment length = record size,
+/// stripe and topology generations).
+fn stripe_fragment(d: &StripeDescriptorV1, index: u8) -> EcFragment {
+    EcFragment {
+        stripe_id: d.stripe_id,
+        coding_scheme: d.coding_scheme,
+        coding_matrix_version: d.coding_matrix_version,
+        k: d.k,
+        m: d.m,
+        fragment_index: index,
+        stripe_data_length: d.stripe_data_length,
+        fragment_length: d.fragment_length,
+        stripe_generation: d.stripe_generation,
+        topology_generation: d.topology_generation,
+    }
+}
+
+/// S4.12b R1i (XO MAJOR, 17 November 2026; SEAM-04 owner's ruling, option (c)): a sealed stripe's parity header fields
+/// derived from its `k` data headers `heads` (member order, each one a [`read_member`] verified: identity, kind, span,
+/// descriptor CRC32C, then checked against the descriptor's member by the caller) and its EC_FRAGMENT `fragment` (the
+/// authenticated descriptor's, [`stripe_fragment`]). The PUT wrote every parity record from exactly these inputs
+/// (`put_ec`: kind 3, raw, the session's staging lease, then PROFILE_CONTEXT, EC_FRAGMENT and EC_ESCROW, where each
+/// escrow entry is a data member's record ID, suite and header TLVs as sealed); CP-014 adds only SEGMENT_BINDING to a
+/// stored header (physical, left out here). Fail closed: `Err` with the member at fault (`None`: the stripe) and why,
+/// when the headers are not `k` sealed kind-1 records of one tenant, namespace, security domain, staging lease, suite and
+/// PROFILE_CONTEXT, or the escrow does not encode and decode back to the same entries; nothing is then derived.
+fn parity_from_data(
+    heads: &[&RecordHeaderV1],
+    fragment: &EcFragment,
+) -> Result<Sibling, (Option<usize>, &'static str)> {
+    let raw = super::super::put::RAW;
+    let Some(first) = heads.first() else {
+        return Err((None, "no data header"));
+    };
+    if heads.len() != usize::from(fragment.k) {
+        return Err((None, "not the stripe's k data headers"));
+    }
+    // the PUT seals each data member under [PROFILE_CONTEXT] then the sealer's TLVs (`put::seal_record_with`)
+    let profile = |h: &RecordHeaderV1| -> Option<Tlv> {
+        let p = h.tlvs.first().filter(|t| t.typ == TLV_PROFILE_CONTEXT)?;
+        (h.tlvs
+            .iter()
+            .filter(|t| t.typ == TLV_PROFILE_CONTEXT)
+            .count()
+            == 1)
+            .then(|| p.clone())
+    };
+    let Some(profile_context) = profile(first) else {
+        return Err((Some(0), "no single leading PROFILE_CONTEXT"));
+    };
+    let mut entries = Vec::with_capacity(heads.len());
+    for (i, h) in heads.iter().enumerate() {
+        let repr = Representation::of(h);
+        // SEAM-04 INV-PF-20: one PUT wrote every member of the stripe: one owner, staging lease and PROFILE_CONTEXT
+        if h.kind != RecordKind::DataChunk
+            || h.tenant != first.tenant
+            || h.namespace != first.namespace
+            || h.security_domain != first.security_domain
+            || h.staging_lease_id != first.staging_lease_id
+            || profile(h).as_ref() != Some(&profile_context)
+        {
+            return Err((Some(i), "a data header disagrees with the stripe's"));
+        }
+        // SEAM-04 INV-PF-05: only a sealed member is escrowed (a raw one carries no key TLVs and is never derived from),
+        // and one session's sealer applied one suite to every data member of the stripe
+        if repr.encryption == raw.encryption
+            || repr.encryption != Representation::of(first).encryption
+            || repr
+                != (Representation {
+                    encryption: repr.encryption,
+                    ..raw
+                })
+        {
+            return Err((Some(i), "a data member is not sealed as its stripe's"));
+        }
+        entries.push(EscrowEntry {
+            record_id: h.record_id,
+            encryption_code: repr.encryption.code,
+            encryption_version: repr.encryption.version,
+            // SEAM-04 INV-PF-18: SEGMENT_BINDING is the segment's own, never escrowed
+            tlvs: h
+                .tlvs
+                .iter()
+                .filter(|t| t.typ != TLV_SEGMENT_BINDING)
+                .cloned()
+                .collect(),
+        });
+    }
+    let Ok(staging_lease) = StagingLeaseId::from_bytes(first.staging_lease_id) else {
+        return Err((Some(0), "no staging lease"));
+    };
+    // the codec's own rules (escrowable TLVs only, sealed suites, distinct IDs) hold, or nothing is derived
+    let escrow = encode_escrow(&entries)
+        .ok()
+        .filter(|v| decode_escrow(v).is_ok_and(|d| d == entries))
+        .ok_or((None, "the data headers do not form an escrow"))?;
+    let fragment = fragment
+        .encode()
+        .map_err(|_| (None, "the descriptor's EC_FRAGMENT does not encode"))?;
+    Ok(Sibling {
+        kind: RecordKind::EcFragment,
+        representation: raw,
+        staging_lease,
+        tlvs: vec![
+            profile_context,
+            Tlv {
+                typ: TLV_EC_FRAGMENT,
+                flags: TLV_CRITICAL,
+                value: fragment,
+            },
+            Tlv {
+                typ: TLV_EC_ESCROW,
+                flags: TLV_CRITICAL,
+                value: escrow,
+            },
+        ],
+    })
+}
+
+/// S4.12b R1i: [`parity_from_data`] for parity member `index` of the stripe the decoded descriptor `d` describes, its
+/// data headers `heads` first checked against `d`'s members as [`EcStripe::derive_parity`] checks them (the record ID at
+/// its position, the stripe's tenant and namespace, its security domain); `None` on any refusal.
+pub(super) fn parity_header_from_data(
+    heads: &[RecordHeaderV1],
+    d: &StripeDescriptorV1,
+    index: u8,
+) -> Option<super::DerivedParityHeader> {
+    let k = usize::from(d.k);
+    if heads.len() != k || d.members.len() < k {
+        return None;
+    }
+    let ours = heads.iter().zip(&d.members).all(|(h, m)| {
+        h.record_id == m.record_id
+            && h.tenant == d.tenant_id
+            && h.namespace == d.namespace_id
+            && h.security_domain == d.security_domain_id
+    });
+    if !ours {
+        return None;
+    }
+    let refs: Vec<&RecordHeaderV1> = heads.iter().collect();
+    let s = parity_from_data(&refs, &stripe_fragment(d, index)).ok()?;
+    Some(super::DerivedParityHeader {
+        kind: s.kind,
+        representation: s.representation,
+        staging_lease: s.staging_lease,
+        tlvs: s.tlvs,
+    })
+}
+
 impl EcStripe {
     /// The stripe's `k` data fragments (unpadded): rebuilt once, from any `k` usable members other than `lost`, and
     /// shared by every window of the stripe. `live` is the window's GET (`Window::live`): once that GET has failed or
@@ -995,6 +1491,12 @@ impl EcStripe {
         let mut unreadable = Vec::new();
         let mut have = 0usize;
         let mut escrow: Option<Vec<EscrowEntry>> = None;
+        // S4.12b R1i: a sealed stripe's data headers as read_member verified them, for a parity frame when no parity
+        // record checks out ([`Self::derive_parity`]); never a header that failed its checks
+        let mut heads: Vec<Option<RecordHeaderV1>> = Vec::new();
+        if self.sealed {
+            heads.resize(k, None);
+        }
         for (i, (member, scope)) in self.members.iter().zip(scopes).enumerate() {
             // S4.12b R1h: a sealed stripe's rebuild also holds one parity record that checked out (its escrow, and the
             // frame of a lost parity member's repair), read past the k members when every data member read (a scrub
@@ -1022,6 +1524,9 @@ impl EcStripe {
                     if escrow.is_none() {
                         escrow = e;
                     }
+                    if let Some(slot) = heads.get_mut(i) {
+                        *slot = Some(h);
+                    }
                     // read for its escrow only: the coder takes exactly the k members already read
                     if have == k {
                         continue;
@@ -1039,8 +1544,11 @@ impl EcStripe {
                 }
             }
         }
-        // a sealed stripe's member opens only with its escrow: rebuilding a data member reads at least one parity record
-        if have < k || n > 64 || (self.sealed && escrow.is_none()) {
+        // a sealed stripe's member opens only with its escrow, which a rebuild of a data member always reads (k members
+        // other than a lost data member hold at least one parity record); S4.12b R1i: a sealed stripe whose k data
+        // members all read needs none (the scrub of a stripe that lost only parity), so it is not failed for the lack
+        // of one, and its `Rebuilt::escrow` stays `None` (a window's open then refuses, never opens without one)
+        if have < k || n > 64 {
             return Err(fail(&missing));
         }
         // the members read are lent to the coder (S4.12 slice 2: no staging copy, SEAM-16 §3.19.4), named by `present`
@@ -1080,6 +1588,12 @@ impl EcStripe {
             m = self.m,
             "io.get: an erasure-coded record rebuilt from its stripe"
         );
+        // SEAM-04 INV-PF-20: S4.12b R1i, no parity record of a sealed stripe checked out but its k data members did
+        // (each against its descriptor CRC32C, as was every fragment above): a lost parity member's header is derived
+        // from theirs, exactly as the PUT wrote it from them, or nothing is (fail closed)
+        if self.sealed && escrow.is_none() {
+            self.derive_parity(&heads);
+        }
         self.offer_unreadable(&out, &unreadable);
         let out = Arc::new(Rebuilt { frags: out, escrow });
         *self.rebuilt.lock().map_err(|_| GetError::Internal)? = Some(Arc::clone(&out));
@@ -1535,6 +2049,16 @@ mod tests {
             crc: crc32c(&PAYLOAD),
             allocation: [0x30 + i; 16],
             pool: [0x20 + i; 16],
+            // (S4.12b part (b)) the offer path never reads these: what the scrub's open checks a sealed member against
+            expected: super::super::ExpectedRecord {
+                facts: super::super::RecordFacts {
+                    record_id: [0x10 + i; 16],
+                    security_domain: [3; 16],
+                    stored_length: u64::try_from(PAYLOAD.len()).unwrap(),
+                    repr: super::super::RecordRepr::NONE,
+                },
+                payload_crc32c: crc32c(&PAYLOAD),
+            },
         }
     }
 
@@ -1567,6 +2091,7 @@ mod tests {
             members,
             coder: Arc::new(Unused),
             sealed: true,
+            fragment: fragment(K),
             scopes: OnceLock::new(),
             rebuilt: Mutex::new(None),
             bucket: BucketId::from_bytes([0x0B; 16]).unwrap(),
@@ -1596,24 +2121,27 @@ mod tests {
         s
     }
 
+    /// The stripe's EC_FRAGMENT value for member `index`.
+    fn fragment(index: u8) -> EcFragment {
+        EcFragment {
+            stripe_id: STRIPE,
+            coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+            coding_matrix_version: CODING_MATRIX_VERSION_1,
+            k: K,
+            m: M,
+            fragment_index: index,
+            stripe_data_length: 32,
+            fragment_length: 8,
+            stripe_generation: 1,
+            topology_generation: 1,
+        }
+    }
+
     fn ec_fragment(index: u8) -> Tlv {
         Tlv {
             typ: TLV_EC_FRAGMENT,
             flags: 0,
-            value: EcFragment {
-                stripe_id: STRIPE,
-                coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
-                coding_matrix_version: CODING_MATRIX_VERSION_1,
-                k: K,
-                m: M,
-                fragment_index: index,
-                stripe_data_length: 32,
-                fragment_length: 8,
-                stripe_generation: 1,
-                topology_generation: 1,
-            }
-            .encode()
-            .unwrap(),
+            value: fragment(index).encode().unwrap(),
         }
     }
 
@@ -1719,5 +2247,225 @@ mod tests {
         ));
         s.offer_repair(6, &PAYLOAD, None);
         assert_eq!(queue.len(), 1, "PRESERVE: only the index differs");
+    }
+
+    // ---- S4.12b R1i: no verified parity record, the frame derived from the k verified data headers (fail closed) ----
+
+    /// Sealed data member `i`'s TLVs as its PUT sealed it: PROFILE_CONTEXT, then the sealer's KEY_CONTEXT, AEAD_PARAMS
+    /// and WRAPPED_DEK (each member's own key material).
+    fn sealed_tlvs(i: u8) -> Vec<Tlv> {
+        use nv_stx_format::record::{
+            TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_PROFILE_CONTEXT,
+            TLV_WRAPPED_DEK,
+        };
+        vec![
+            Tlv {
+                typ: TLV_PROFILE_CONTEXT,
+                flags: TLV_CRITICAL | TLV_IN_AAD,
+                // profile_id, profile_version, trust_class 1, reserved zero, then the rest (SEAM-04 §3.9)
+                value: [vec![0xBC; 24], vec![1, 0], vec![0; 6], vec![0xBC; 8]].concat(),
+            },
+            Tlv {
+                typ: TLV_KEY_CONTEXT,
+                flags: TLV_CRITICAL | TLV_IN_AAD,
+                value: vec![0x40 + i; 40],
+            },
+            Tlv {
+                typ: TLV_AEAD_PARAMS,
+                flags: TLV_CRITICAL,
+                value: [vec![0x30 + i; 28], vec![0; 4]].concat(),
+            },
+            Tlv {
+                typ: TLV_WRAPPED_DEK,
+                flags: TLV_CRITICAL,
+                value: vec![0x70 + i; 60],
+            },
+        ]
+    }
+
+    /// Sealed data member `i`'s header as a verified read returns it: kind 1, the stripe's member `i` record ID, owner
+    /// and security domain, suite 0x0202 v1, staging lease `[6; 16]`, its sealed TLVs and the SEGMENT_BINDING CP-014
+    /// stores on a recycled segment (physical: never escrowed).
+    fn sealed_data_header(i: u8) -> RecordHeaderV1 {
+        let mut h = header(RecordKind::DataChunk);
+        h.record_id = [0x10 + i; 16];
+        h.encryption_code = 0x0202;
+        h.tlvs = sealed_tlvs(i);
+        h.tlvs.push(Tlv {
+            typ: nv_stx_format::record::TLV_SEGMENT_BINDING,
+            flags: nv_stx_format::record::TLV_CRITICAL,
+            value: vec![0x5B; 16],
+        });
+        h
+    }
+
+    fn sealed_heads() -> Vec<Option<RecordHeaderV1>> {
+        (0..K).map(|i| Some(sealed_data_header(i))).collect()
+    }
+
+    /// S4.12b R1i ALLOW: a sealed 4+3 stripe with NO parity record verified and its 4 data headers verified frames lost
+    /// parity member 6 from them: kind 3, raw, the data members' staging lease, and PROFILE_CONTEXT, EC_FRAGMENT (the
+    /// descriptor's, index 6) and EC_ESCROW, whose entries are each member's record ID, suite and sealed TLVs in header
+    /// order with SEGMENT_BINDING left out (the oracle: the escrow encoded from the test's own TLV lists, as `put_ec`
+    /// encodes it). PRESERVE (R1h): a verified parity record's template is never replaced by a derivation, and a
+    /// conflict between two verified parity records stays a conflict (nothing offered).
+    #[test]
+    fn s412b_r1i_no_verified_parity_frames_a_lost_parity_member_from_the_k_verified_data_headers() {
+        use nv_stx_format::ec_fragment::{EscrowEntry, encode_escrow};
+        use nv_stx_format::record::TLV_CRITICAL;
+
+        let heads = sealed_heads();
+        let refs: Vec<&RecordHeaderV1> = heads.iter().flatten().collect();
+        assert_eq!(
+            super::parity_from_data(&refs, &fragment(K)).err(),
+            None,
+            "the four headers derive a frame"
+        );
+        let queue = Arc::new(RepairQueue::new());
+        let s = sealed_stripe(&queue);
+        s.derive_parity(&heads);
+        s.offer_repair(6, &PAYLOAD, None);
+        let got = queue.take_all();
+        assert_eq!(got.len(), 1, "the derived frame offers member 6");
+        let i = &got[0];
+        assert_eq!(i.member_index, 6);
+        assert_eq!(i.record_id, RecordId::from_bytes([0x16; 16]).unwrap());
+        assert_eq!(i.kind, RecordKind::EcFragment);
+        assert_eq!(i.representation, super::super::super::put::RAW);
+        assert_eq!(
+            i.staging_lease,
+            StagingLeaseId::from_bytes([6; 16]).unwrap()
+        );
+        assert_eq!(i.payload, PAYLOAD);
+        let escrow = encode_escrow(
+            &(0..K)
+                .map(|m| EscrowEntry {
+                    record_id: [0x10 + m; 16],
+                    encryption_code: 0x0202,
+                    encryption_version: 1,
+                    tlvs: sealed_tlvs(m),
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(
+            i.tlvs,
+            vec![
+                sealed_tlvs(0)[0].clone(),
+                Tlv {
+                    typ: TLV_EC_FRAGMENT,
+                    flags: TLV_CRITICAL,
+                    value: fragment(6).encode().unwrap(),
+                },
+                Tlv {
+                    typ: TLV_EC_ESCROW,
+                    flags: TLV_CRITICAL,
+                    value: escrow,
+                },
+            ],
+            "PROFILE_CONTEXT, EC_FRAGMENT index 6, EC_ESCROW of the four members"
+        );
+
+        // PRESERVE: a verified parity record's template stands (a surviving header is preferred)
+        let queue = Arc::new(RepairQueue::new());
+        let s = sealed_stripe(&queue);
+        s.keep_parity(4, &parity_header(4, 0x42, 0xE5));
+        s.derive_parity(&sealed_heads());
+        s.offer_repair(6, &PAYLOAD, None);
+        let got = queue.take_all();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].tlvs, parity_header(6, 0x42, 0xE5).tlvs);
+        assert_eq!(
+            got[0].staging_lease,
+            StagingLeaseId::from_bytes([0x42; 16]).unwrap()
+        );
+
+        // PRESERVE: two verified parity records that disagree stay a conflict
+        let queue = Arc::new(RepairQueue::new());
+        let s = sealed_stripe(&queue);
+        s.keep_parity(4, &parity_header(4, 0x42, 0xE5));
+        s.keep_parity(5, &parity_header(5, 0x43, 0xE5));
+        s.derive_parity(&sealed_heads());
+        assert!(matches!(
+            *s.parity_template.lock().unwrap(),
+            ParityTemplate::Conflict
+        ));
+        s.offer_repair(6, &PAYLOAD, None);
+        assert!(
+            queue.is_empty(),
+            "a conflict is never lifted by a derivation"
+        );
+    }
+
+    /// S4.12b R1i DENY (fail closed; XO and SEAM-04 owner conditions): with NO parity record verified, any data header
+    /// that did not verify, is not its descriptor member's (a swapped record ID, another namespace or security domain),
+    /// or disagrees with the others on a stripe-wide field (suite, staging lease, PROFILE_CONTEXT), or is not a sealed
+    /// kind-1 record, or carries a TLV the escrow codec refuses, derives nothing: the template is `Refused` and the lost
+    /// parity member 6 is not offered. CONTROL: the unmodified headers offer it (the ALLOW test above).
+    #[test]
+    fn s412b_r1i_deny_a_data_header_that_fails_or_disagrees_derives_no_parity_frame() {
+        type Mutate = fn(&mut Vec<Option<RecordHeaderV1>>);
+        let cases: [(&str, Mutate); 10] = [
+            ("a data header that did not verify", |h| h[2] = None),
+            ("a swapped record ID", |h| {
+                h[1].as_mut().unwrap().record_id = [0x12; 16];
+            }),
+            ("another suite", |h| {
+                h[2].as_mut().unwrap().encryption_version = 2;
+            }),
+            ("another staging lease", |h| {
+                h[3].as_mut().unwrap().staging_lease_id = [7; 16];
+            }),
+            ("another PROFILE_CONTEXT", |h| {
+                h[1].as_mut().unwrap().tlvs[0].value[0] = 0xBD;
+            }),
+            ("another namespace", |h| {
+                h[0].as_mut().unwrap().namespace = [9; 16];
+            }),
+            ("another security domain", |h| {
+                h[3].as_mut().unwrap().security_domain = [8; 16];
+            }),
+            ("a raw data member", |h| {
+                let r = h[0].as_mut().unwrap();
+                r.encryption_code = 0x0201;
+                r.tlvs.truncate(1);
+            }),
+            ("a kind-3 record", |h| {
+                h[1].as_mut().unwrap().kind = RecordKind::EcFragment;
+            }),
+            ("a TLV the escrow codec refuses", |h| {
+                h[2].as_mut().unwrap().tlvs.insert(
+                    1,
+                    Tlv {
+                        typ: 0x7F00,
+                        flags: nv_stx_format::record::TLV_CRITICAL,
+                        value: vec![1; 8],
+                    },
+                );
+            }),
+        ];
+        for (what, mutate) in cases {
+            let queue = Arc::new(RepairQueue::new());
+            let s = sealed_stripe(&queue);
+            let mut heads = sealed_heads();
+            mutate(&mut heads);
+            s.derive_parity(&heads);
+            assert!(
+                matches!(*s.parity_template.lock().unwrap(), ParityTemplate::Refused),
+                "{what}: nothing is derived"
+            );
+            s.offer_repair(6, &PAYLOAD, None);
+            assert!(queue.is_empty(), "{what}: nothing is offered");
+        }
+        // CONTROL: the same harness with the headers unmodified derives and offers
+        let queue = Arc::new(RepairQueue::new());
+        let s = sealed_stripe(&queue);
+        s.derive_parity(&sealed_heads());
+        assert!(matches!(
+            *s.parity_template.lock().unwrap(),
+            ParityTemplate::Kept(_)
+        ));
+        s.offer_repair(6, &PAYLOAD, None);
+        assert_eq!(queue.len(), 1, "CONTROL: offered");
     }
 }
