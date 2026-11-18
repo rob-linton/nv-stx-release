@@ -8,6 +8,11 @@
 //! nv-stx-metadata does not depend on nv-stx-admission (SEAM-03 OD-MD-25), whose `escrow` module does the arithmetic.
 //! Decoding and encoding use [`super::publication::decode_body`] / [`super::publication::encode_body`]; every refusal
 //! is `MD_VALUE_MALFORMED`. The tenant and namespace are the value header's (INV-MD-05).
+//!
+//! (S4.19 PR-A, XO rulings of 18 November 2026) While storage's metering switch is on, an unlimited bucket is counted
+//! too, on [`METERED_SHARDS`] shards, so the UsageCounterShard body is v2: a signed `committed` per shard with a
+//! non-negative sum ([`sum_shards`]), shard 0's `coverage` and a shard's `sealed` flag (the fold that makes a bucket
+//! limited). v1 bodies are still read ([`decode_usage_counter_shard`]).
 
 use super::publication::{Body, bad, id};
 use crate::error::MdCodecError;
@@ -18,8 +23,24 @@ pub const QUOTA_RESERVATION_SCHEMA_ID: u16 = 0x1502;
 pub const QUOTA_RESERVATION_SCHEMA_VERSION: u16 = 1;
 /// `schema_id` of the UsageCounterShard body (pilot allocation in SEAM-21's `0x15xx` range).
 pub const USAGE_COUNTER_SHARD_SCHEMA_ID: u16 = 0x1503;
-/// `schema_version` of the UsageCounterShard body.
-pub const USAGE_COUNTER_SHARD_SCHEMA_VERSION: u16 = 1;
+/// `schema_version` of the UsageCounterShard body. (S4.19 PR-A) v2: `committed` is signed per shard (only a scope's
+/// sum must be at or above zero, [`sum_shards`]) and shard 0 carries `coverage` (field 11); a shard may be `sealed`
+/// (field 12). The decoder still reads v1 ([`USAGE_COUNTER_SHARD_SCHEMA_V1`]): its rules (no negative `committed`, no
+/// field 11 or 12) and `coverage` 0. A v1 binary refuses a v2 value, so a node is never rolled back past its first v2
+/// write.
+pub const USAGE_COUNTER_SHARD_SCHEMA_VERSION: u16 = 2;
+/// The first `schema_version` of the UsageCounterShard body, still read (S4.19 PR-A).
+pub const USAGE_COUNTER_SHARD_SCHEMA_V1: u16 = 1;
+/// (S4.19 PR-A) `coverage` 0: nothing proves the scope's counters covered every byte (a bucket created while metering
+/// was off, or a record written before v2).
+pub const COVERAGE_UNKNOWN: u32 = 0;
+/// (S4.19 PR-A) `coverage` 1: the bucket's counters have counted every byte since it was created (written on shard 0
+/// by the creating transaction while metering is on).
+pub const COVERAGE_SINCE_CREATE: u32 = 1;
+/// (S4.19 PR-A; SEAM-21 OD-ADM-07) the shard count of a metered unlimited bucket's counter: a metered commit counts on
+/// shard `u16::from_be_bytes(commit_id[0..2]) % 8` (SEAM-21 §3.7.2's shard choice), so concurrent PUTs of one bucket
+/// do not meet on one key. A limited bucket keeps `S = 1` (shard 0).
+pub const METERED_SHARDS: u16 = 8;
 /// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID.
 pub const SCOPE_KIND_BUCKET: u32 = 0x04;
 /// SEAM-21 §3.7.3 `ReservationKind::PutObject`.
@@ -97,8 +118,9 @@ pub struct UsageCounterShard {
     /// The escrow slice; unused with `S = 1` (owner ruling R2: the ceiling is read from the limits document), 0.
     #[prost(uint64, tag = "5")]
     pub allowance: u64,
-    /// Committed usage; SEAM-21 §3.7.2 types it `i64` (a free may land on another shard when `S > 1`); with `S = 1`
-    /// it is the bucket's total and slice 2 never writes it below zero, so a negative one is refused.
+    /// Committed usage; SEAM-21 §3.7.2 types it `i64`: (v2) a free may land on another shard than the bytes it frees,
+    /// so one shard may hold a negative value, while the sum over every shard of the scope never may ([`sum_shards`]).
+    /// A v1 body is never negative.
     #[prost(int64, tag = "6")]
     pub committed: i64,
     /// Open reservations.
@@ -113,6 +135,67 @@ pub struct UsageCounterShard {
     /// SEAM-21 §3.7.2 `updated_tso_ms`; 0 until trusted time reaches this path.
     #[prost(uint64, tag = "10")]
     pub updated_tso_ms: u64,
+    /// (v2, S4.19 PR-A) [`COVERAGE_UNKNOWN`] or [`COVERAGE_SINCE_CREATE`]; set on shard 0 only (0 on every other).
+    #[prost(uint32, tag = "11")]
+    pub coverage: u32,
+    /// (v2, S4.19 PR-A) The bucket is limited and this shard (never shard 0) was folded into shard 0: it holds nothing
+    /// (`committed` and `reserved` 0) and no writer counts on it while it is sealed.
+    #[prost(bool, tag = "12")]
+    pub sealed: bool,
+}
+
+/// (S4.19 PR-A) The sum of one scope's shards: `committed` (never below zero) and `reserved`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShardSum {
+    /// Σ `committed`.
+    pub committed: u64,
+    /// Σ `reserved`.
+    pub reserved: u64,
+}
+
+/// (S4.19 PR-A) Sums the shards of one `(scope, dimension)`.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` when Σ `committed` is below zero (corruption: refused, never clamped) or a sum overflows.
+pub fn sum_shards<'a>(
+    shards: impl IntoIterator<Item = &'a UsageCounterShard>,
+) -> Result<ShardSum, MdCodecError> {
+    let mut committed: i128 = 0;
+    let mut reserved: u64 = 0;
+    for s in shards {
+        committed = committed
+            .checked_add(i128::from(s.committed))
+            .ok_or_else(|| bad("shard committed sum overflows"))?;
+        reserved = reserved
+            .checked_add(s.reserved)
+            .ok_or_else(|| bad("shard reserved sum overflows"))?;
+    }
+    // SEAM-21 INV-ADM-03: a scope's committed usage is never below zero; a negative sum is corruption
+    if committed < 0 {
+        return Err(bad("shard committed sum is negative"));
+    }
+    Ok(ShardSum {
+        committed: u64::try_from(committed).map_err(|_| bad("shard committed sum overflows"))?,
+        reserved,
+    })
+}
+
+/// (S4.19 PR-A) Decodes a UsageCounterShard body stored at `schema_version` 1 or 2 (any other is the caller's
+/// refusal). v1 keeps its own rules: no negative `committed`, and no field 11 or 12 (its `coverage` reads 0).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` as [`super::publication::decode_body`], or a v1 body that breaks a v1 rule.
+pub fn decode_usage_counter_shard(
+    body: &[u8],
+    schema_version: u16,
+) -> Result<UsageCounterShard, MdCodecError> {
+    let s: UsageCounterShard = super::publication::decode_body(body)?;
+    if schema_version == USAGE_COUNTER_SHARD_SCHEMA_V1
+        && (s.committed < 0 || s.coverage != COVERAGE_UNKNOWN || s.sealed)
+    {
+        return Err(bad("v1 shard carries a negative committed or a v2 field"));
+    }
+    Ok(s)
 }
 
 /// A scope kind other than System (0x01) and the invalid 0x00, each with a non-zero 16-byte ID.
@@ -169,8 +252,15 @@ impl Body for UsageCounterShard {
     fn check(&self) -> Result<(), MdCodecError> {
         scope(self.scope_kind, &self.scope_id)?;
         dimension_and_shard(self.dimension, self.shard)?;
-        if self.committed < 0 {
-            return Err(bad("shard committed is negative"));
+        // (S4.19 PR-A) a single shard may be negative; the scope's sum may not ([`sum_shards`])
+        if self.coverage > COVERAGE_SINCE_CREATE {
+            return Err(bad("shard coverage is not 0 or 1"));
+        }
+        if self.shard != 0 && self.coverage != COVERAGE_UNKNOWN {
+            return Err(bad("coverage set on a shard other than 0"));
+        }
+        if self.sealed && (self.shard == 0 || self.committed != 0 || self.reserved != 0) {
+            return Err(bad("a sealed shard is shard 0 or holds usage"));
         }
         Ok(())
     }
@@ -212,7 +302,62 @@ mod tests {
             fence: 0,
             constraint_generation: 0,
             updated_tso_ms: 0,
+            coverage: COVERAGE_SINCE_CREATE,
+            sealed: false,
         }
+    }
+
+    /// (S4.19 PR-A) A v1 body (no field 11 or 12) decodes as coverage unknown; a v1 body carrying a negative committed
+    /// or a v2 field is refused, and v2 takes both.
+    #[test]
+    fn a_v1_body_decodes_as_coverage_unknown() {
+        let mut v1 = shard();
+        v1.coverage = COVERAGE_UNKNOWN;
+        let bytes = encode_body(&v1).unwrap();
+        let got = decode_usage_counter_shard(&bytes, USAGE_COUNTER_SHARD_SCHEMA_V1).unwrap();
+        assert_eq!(got.coverage, COVERAGE_UNKNOWN);
+        assert_eq!(got, v1);
+        let v2 = encode_body(&shard()).unwrap();
+        assert!(decode_usage_counter_shard(&v2, USAGE_COUNTER_SHARD_SCHEMA_V1).is_err());
+        assert_eq!(
+            decode_usage_counter_shard(&v2, USAGE_COUNTER_SHARD_SCHEMA_VERSION).unwrap(),
+            shard()
+        );
+        let mut neg = shard();
+        neg.coverage = COVERAGE_UNKNOWN;
+        neg.committed = -5;
+        let bytes = encode_body(&neg).unwrap();
+        assert!(decode_usage_counter_shard(&bytes, USAGE_COUNTER_SHARD_SCHEMA_V1).is_err());
+        assert_eq!(
+            decode_usage_counter_shard(&bytes, USAGE_COUNTER_SHARD_SCHEMA_VERSION)
+                .unwrap()
+                .committed,
+            -5
+        );
+    }
+
+    /// (S4.19 PR-A) DENY + ALLOW: one shard may be negative, the scope's sum may not (refused, never clamped).
+    #[test]
+    fn a_negative_sum_is_refused_and_a_negative_shard_is_not() {
+        let mut a = shard();
+        a.committed = 100;
+        a.reserved = 7;
+        let mut b = shard();
+        b.shard = 3;
+        b.coverage = COVERAGE_UNKNOWN;
+        b.committed = -40;
+        b.reserved = 0;
+        assert!(b.check().is_ok());
+        assert_eq!(
+            sum_shards([&a, &b]).unwrap(),
+            ShardSum {
+                committed: 60,
+                reserved: 7
+            }
+        );
+        b.committed = -101;
+        assert!(sum_shards([&a, &b]).is_err());
+        assert_eq!(sum_shards([]).unwrap(), ShardSum::default());
     }
 
     /// PRESERVE: both bodies round trip.
@@ -252,8 +397,10 @@ mod tests {
             assert!(encode_body(&r).is_err(), "{what}");
         }
         type S = fn(&mut UsageCounterShard);
-        let ss: [(&str, S); 4] = [
-            ("negative committed", |s| s.committed = -1),
+        let ss: [(&str, S); 6] = [
+            ("coverage 2", |s| s.coverage = 2),
+            ("coverage off shard 0", |s| s.shard = 1),
+            ("sealed shard 0", |s| s.sealed = true),
             ("zero scope", |s| s.scope_id = vec![0; 16]),
             ("kind 7", |s| s.scope_kind = 7),
             ("dimension above u16", |s| s.dimension = 0x1_0000),

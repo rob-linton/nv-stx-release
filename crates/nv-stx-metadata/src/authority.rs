@@ -3322,6 +3322,14 @@ impl RecordKey for PrincipalKey {
         let system_subject = self.home.is_none()
             && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
             && scope.binding_subject() == Some(&self.principal);
+        // SEAM-03 INV-MD-02: (S4.19 PR-A, /usage owners[]; SEAM-17 co-owner nv-stx3's condition) a namespace target's
+        // LimitsAdmin scope names a bucket owner's row homed in its own tenant only (never the system home or another
+        // tenant's), so an owner of another tenant is never resolved, only concealed
+        let usage_owner = scope.purpose == ScopePurpose::LimitsAdmin
+            && scope.domain == DomainClass::Namespace
+            && scope.namespace.is_some()
+            && self.home.is_some()
+            && self.home == scope.tenant;
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
         // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
         if !own_actor
@@ -3329,6 +3337,7 @@ impl RecordKey for PrincipalKey {
             && !account_lookup_scope(scope)
             && !authz_subject
             && !system_subject
+            && !usage_owner
         {
             cluster_session_scope(scope)?;
         }
@@ -4227,6 +4236,28 @@ impl ScanKey for QuotaReservationKey {
     }
 }
 
+/// (S4.19 PR-A) a scanned UsageCounterShard `0x61` key read back, so a reader sums every shard present under one
+/// bucket ([`ScopedRange::bucket_shards`]) instead of assuming a shard count; any other scope kind is
+/// `MD_KEY_MALFORMED`, never read as a bucket.
+impl ScanKey for UsageCounterShardKey {
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        if r.byte()? != QUOTA_SCOPE_BUCKET {
+            return Err(MdCodecError::KeyMalformed(
+                "usage counter of a scope this release does not key",
+            )
+            .into());
+        }
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        Ok(Self {
+            bucket,
+            dimension: r.u16()?,
+            shard: r.u16()?,
+        })
+    }
+}
+
 /// The bucket a bucket-scope quota body names: its scope kind must be Bucket and its scope ID a `BucketId`.
 fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
     if kind != u32::from(QUOTA_SCOPE_BUCKET) {
@@ -4300,11 +4331,17 @@ impl Record for crate::records::quota::UsageCounterShard {
         Ok(())
     }
     fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
-        check_schema_version(
+        // (S4.19 PR-A) v2 is written; v1 is still read, under its own rules
+        if schema_version != crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_V1 {
+            check_schema_version(
+                schema_version,
+                crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
+            )?;
+        }
+        Ok(crate::records::quota::decode_usage_counter_shard(
+            body,
             schema_version,
-            crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
-        )?;
-        Ok(bodies::decode_body(body)?)
+        )?)
     }
     fn self_key(&self) -> Result<Option<UsageCounterShardKey>, MdError> {
         // SEAM-03 INV-MD-38: the body names its scope, dimension and shard
@@ -5704,8 +5741,24 @@ pub struct ScopedRange<R: Record> {
     /// (S4.7) A one-byte lead after the family header: IdentityMapping `0x07`'s `subject_kind`, so a listing reads
     /// one kind's subject rows and never the `0xFF` SID rows of the same family.
     lead_byte: Option<u8>,
+    /// (S4.19 PR-A) A 16-byte ID after [`Self::lead_byte`]: the UsageCounterShard `0x61` rows of one bucket
+    /// (`0x04 ‖ bucket_id`).
+    byte_lead_id: Option<[u8; 16]>,
     after: Option<R::Key>,
     _record: core::marker::PhantomData<fn() -> R>,
+}
+
+impl ScopedRange<crate::records::quota::UsageCounterShard> {
+    /// (S4.19 PR-A) Every UsageCounterShard `0x61` row of `bucket` in the scope (every dimension and shard present),
+    /// so a reader sums the shards that exist instead of assuming a shard count.
+    #[must_use]
+    pub fn bucket_shards(bucket: &BucketId) -> Self {
+        Self {
+            lead_byte: Some(QUOTA_SCOPE_BUCKET),
+            byte_lead_id: Some(*bucket.as_bytes()),
+            ..Self::family()
+        }
+    }
 }
 
 impl<R: Record> ScopedRange<R> {
@@ -5715,6 +5768,7 @@ impl<R: Record> ScopedRange<R> {
         Self {
             lead: None,
             lead_byte: None,
+            byte_lead_id: None,
             after: None,
             _record: core::marker::PhantomData,
         }
@@ -5777,6 +5831,9 @@ impl<R: Record> ScopedRange<R> {
         }
         if let Some(b) = self.lead_byte {
             p.u8(b);
+            if let Some(id) = &self.byte_lead_id {
+                p.id(id)?;
+            }
         }
         let prefix = p.as_bytes().to_vec();
         let end = crate::key::strinc(&prefix)?;
