@@ -1664,7 +1664,8 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
         })
         .unwrap();
         // the lease row as it was before this acquire (`lease`, not yet replaced) and the stored capabilities row
-        let w = caps_row_apply(&cas, lease.as_deref(), caps.as_deref(), KNOWN_CAPS, tso).unwrap();
+        let w =
+            caps_row_apply(&cas, lease.as_deref(), caps.as_deref(), KNOWN_CAPS, tso, 0).unwrap();
         if let Some(v) = value {
             *lease = Some(v);
             let (k, v) = w.clone().expect("a lease write carries its caps row");
@@ -1815,10 +1816,131 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
         revision: 9,
         took_over: false,
     };
-    assert!(caps_row_apply(&written, None, Some(b"junk".as_slice()), KNOWN_CAPS, 1).is_err());
+    assert!(caps_row_apply(&written, None, Some(b"junk".as_slice()), KNOWN_CAPS, 1, 0).is_err());
     assert_eq!(
-        caps_row_apply(&MemberLeaseCas::Conflict, None, None, KNOWN_CAPS, 1).unwrap(),
+        caps_row_apply(&MemberLeaseCas::Conflict, None, None, KNOWN_CAPS, 1, 0).unwrap(),
         None
+    );
+}
+
+/// S6.23 MAJOR-B field 8 (test (d) CP-019 half; the SEAM-03 owner's C2-C4): FILL: an acquire writes the caller's held
+/// count, a rejoin writes its FINAL's `late_published + held_unresolved`, both listing md.held-count. DRAIN:
+/// `held_row_apply` (the pure half of `set_node_held`) writes the row with only field 8 changed: every other field and
+/// the body bytes otherwise unchanged, revision + 1. DENY: another instance or generation, a fenced lease, a stale
+/// row, an unchanged count, no row: nothing; a stored row that does not decode (here: one carrying a field this binary
+/// does not know, as the (b2) sibling's field 7 would be before it lands here): refused, never overwritten. C3: a
+/// peer's release writes no 0x23 row, so field 8 is untouched by it.
+#[test]
+fn s623_held_count_is_written_on_fill_and_only_field_8_changes_on_drain() {
+    use crate::membership_audit::FinalCounts;
+    use nv_stx_metadata::records::binding_settings::HELD_COUNT_CAP;
+    use nv_stx_metadata::records::member_lease::{acquire_step, member_lease_key, rejoin_step};
+    use nv_stx_metadata::records::node_md_capabilities::{
+        decode_node_md_capabilities, node_md_capabilities_key,
+    };
+    use nv_stx_metadata::records::publication::encode_body;
+    const NODE: [u8; 16] = [0x4F; 16];
+    const A: [u8; 16] = [0xA1; 16];
+    let lkey = member_lease_key(&NODE).unwrap();
+    let ckey = node_md_capabilities_key(&NODE).unwrap();
+    // FILL (acquire): held 2
+    let (cas, lease) =
+        member_lease_apply(&lkey, None, |s| acquire_step(s, &NODE, &A, 20_000, 5_000)).unwrap();
+    let lease = lease.unwrap();
+    let (_, caps) = caps_row_apply(&cas, None, None, KNOWN_CAPS, 100, 2)
+        .unwrap()
+        .unwrap();
+    let (row, rev) = decode_node_md_capabilities(&ckey, &caps).unwrap();
+    assert_eq!((row.held_count, rev, row.generation), (2, 1, 1));
+    assert!(
+        row.lists(HELD_COUNT_CAP),
+        "the writer of field 8 lists md.held-count"
+    );
+    // DRAIN: only field 8 changes
+    let w = held_row_apply(&NODE, Some(&lease), Some(&caps), &A, 1, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.0, ckey);
+    let (drained, drev) = decode_node_md_capabilities(&ckey, &w.1).unwrap();
+    assert_eq!(drev, 2);
+    assert_eq!(
+        drained,
+        nv_stx_metadata::records::node_md_capabilities::NodeMdCapabilities {
+            held_count: 0,
+            ..row.clone()
+        }
+    );
+    let zero_body = encode_body(&drained).unwrap();
+    let filled_body = encode_body(&row).unwrap();
+    assert_eq!(
+        filled_body,
+        [zero_body.clone(), vec![8 << 3, 2]].concat(),
+        "fields 1-7 byte for byte"
+    );
+    // DENY: nothing to write
+    assert_eq!(
+        held_row_apply(&NODE, Some(&lease), Some(&caps), &A, 1, 2).unwrap(),
+        None
+    );
+    assert_eq!(
+        held_row_apply(&NODE, Some(&lease), Some(&caps), &[9; 16], 1, 0).unwrap(),
+        None
+    );
+    assert_eq!(
+        held_row_apply(&NODE, Some(&lease), Some(&caps), &A, 2, 0).unwrap(),
+        None
+    );
+    assert_eq!(
+        held_row_apply(&NODE, None, Some(&caps), &A, 1, 0).unwrap(),
+        None
+    );
+    assert_eq!(
+        held_row_apply(&NODE, Some(&lease), None, &A, 1, 0).unwrap(),
+        None
+    );
+    let (mut fenced, lrev) = decode_member_lease(&lkey, &lease).unwrap();
+    fenced.fenced_at_generation = 1;
+    let fenced = encode_member_lease(&lkey, &fenced, lrev + 1).unwrap();
+    assert_eq!(
+        held_row_apply(&NODE, Some(&fenced), Some(&caps), &A, 1, 0).unwrap(),
+        None
+    );
+    // DENY: a stored row with a field this binary does not know does not decode: refused, never overwritten
+    let mut unknown = caps.clone();
+    unknown.extend_from_slice(&[7 << 3, 1]);
+    assert!(held_row_apply(&NODE, Some(&lease), Some(&unknown), &A, 1, 0).is_err());
+    assert!(held_row_apply(&NODE, Some(&lease), Some(b"junk".as_slice()), &A, 1, 0).is_err());
+    // FILL (rejoin): the FINAL's held carriers, at the rejoin's generation
+    let counts = FinalCounts {
+        late_published: 3,
+        superseded: 4,
+        dropped: 5,
+        held_unresolved: 1,
+    };
+    assert_eq!(held_of_final(&counts), 4);
+    let (cas, _) = member_lease_apply(&lkey, Some(fenced.as_slice()), |s| {
+        rejoin_step(s, &NODE, &A, 20_000, 5_000)
+    })
+    .unwrap();
+    let (_, rejoined) = caps_row_apply(
+        &cas,
+        Some(&fenced),
+        Some(&caps),
+        KNOWN_CAPS,
+        300,
+        held_of_final(&counts),
+    )
+    .unwrap()
+    .unwrap();
+    let (row, _) = decode_node_md_capabilities(&ckey, &rejoined).unwrap();
+    assert_eq!((row.held_count, row.generation), (4, 2));
+    assert_eq!(
+        held_of_final(&FinalCounts {
+            late_published: u64::MAX,
+            held_unresolved: 1,
+            ..FinalCounts::default()
+        }),
+        u32::MAX
     );
 }
 
@@ -2007,6 +2129,14 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
     );
     // the record, the lease row, the window row, then (S6.23 M6b-1) the audit event and the infrastructure head
     assert_eq!(writes.len(), 5);
+    // S6.23 MAJOR-B (the SEAM-03 owner's C3): a peer's release never writes the victim's NodeMdCapabilities row, so
+    // its field 8 `held_count` is written only by the node itself
+    let victim_caps =
+        nv_stx_metadata::records::node_md_capabilities::node_md_capabilities_key(&Y).unwrap();
+    assert!(
+        writes.iter().all(|(k, _)| *k != victim_caps),
+        "s623 C3: the release leaves field 8 untouched"
+    );
     let (new, rev) = decode_cluster_membership(&rkey, &writes[0].1).unwrap();
     let y = new.member(&Y).unwrap();
     assert_eq!(

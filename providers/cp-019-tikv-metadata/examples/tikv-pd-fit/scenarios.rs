@@ -4736,7 +4736,7 @@ async fn s45_member_methods_product(
         let instance = run_bytes(0x47)?;
         // the lease: acquire, renew over its revision, a stale renew refused
         let r1 = match fa
-            .acquire_member_lease(fnode, instance, 10_000, 3_000)
+            .acquire_member_lease(fnode, instance, 10_000, 3_000, 0)
             .await
         {
             Ok(MemberLeaseCas::Written {

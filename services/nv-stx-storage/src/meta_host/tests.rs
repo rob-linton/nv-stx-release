@@ -948,6 +948,52 @@ mod bench {
         }
     }
 
+    /// S6.23 MAJOR-B (a)/(b), the META path through the real CP-019 adapter: once the start opened the read gate, a
+    /// ResolveRead of a key this node holds unpublished answers the retryable `MD_AUTHORITY_UNAVAILABLE` (S3 503), never
+    /// the adapter's concealed not-found, and is counted. PRESERVE: once its carrier resolves, the same ResolveRead
+    /// reaches the adapter's not-found again; a held key of another bucket never changes the answer.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn s623_majb_a_held_key_resolve_read_answers_503_not_the_adapters_404() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+        h.set_bench(Arc::clone(&ack));
+        ack.mark_replayed();
+        let body = resolve_absent();
+        let resolve = || h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5));
+        let code_of = |r: Result<_, MetaFailure>| match r {
+            Err(MetaFailure::Failed(e)) => e.code(),
+            other => panic!("not a refusal (ok: {})", other.is_ok()),
+        };
+        // the resolve_absent key: bucket 0x42.., "no/such/key"; another bucket's carrier of the same key first
+        let (mut other, receipt) =
+            crate::exec::bench_replay_tests::meta(0x43, b"no/such/key", 1, 100);
+        other.commit_id = [0xC7; 16];
+        ack.held.note([0xA7; 16], &other, &receipt);
+        assert_eq!(
+            code_of(resolve()),
+            nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND
+        );
+        let (mut held, receipt) =
+            crate::exec::bench_replay_tests::meta(0x42, b"no/such/key", 2, 100);
+        held.bucket = [0x42; 16];
+        held.commit_id = [0xC8; 16];
+        ack.held.note([0xA7; 16], &held, &receipt);
+        assert_eq!(
+            code_of(resolve()),
+            md::MD_AUTHORITY_UNAVAILABLE,
+            "503, never 404"
+        );
+        assert_eq!(ack.held.counters().1, 1, "counted");
+        assert!(ack.held.resolved(&[0xC8; 16]));
+        assert_eq!(
+            code_of(resolve()),
+            nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND
+        );
+    }
+
     /// Review M1 raised to HIGH (XO): the read gate holds with `object_meta_one_sync` OFF (no bench state at all), since
     /// a crash with it on may have left answered PUTs only the start's replay publishes. DENY: before the replay
     /// finished a ResolveRead is refused (retryable `MD_AUTHORITY_UNAVAILABLE`); a method that reads no object is

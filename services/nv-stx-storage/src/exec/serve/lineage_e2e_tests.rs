@@ -623,7 +623,7 @@ type Erased = Arc<dyn Any + Send + Sync>;
 struct Captured(Mutex<Option<(Erased, Erased)>>);
 
 impl DataSink for Captured {
-    fn hosted(&self, engine: Erased, store: Erased) {
+    fn hosted(self: Arc<Self>, engine: Erased, store: Erased) {
         *self.0.lock().unwrap() = Some((engine, store));
     }
 }

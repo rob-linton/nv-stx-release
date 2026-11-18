@@ -153,7 +153,7 @@ fn live() -> RecoveryLive {
 }
 
 /// A 1-sync meta of `key` in `bucket`, generation and commit `g`, answered at `at`, with its carrier's receipt.
-fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityReceipt) {
+pub(crate) fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityReceipt) {
     let mut id = [0u8; 16];
     id[15] = g;
     let mut commit = [0xC0u8; 16];

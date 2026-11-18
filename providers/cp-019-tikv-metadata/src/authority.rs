@@ -81,8 +81,8 @@ use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
-    BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP, check_caps, check_cleared_at_caps,
-    check_lineage_caps,
+    BINDING_SETTINGS_CAP, CLEARED_AT_CAP, HELD_COUNT_CAP, LINEAGE_CAP, check_caps,
+    check_cleared_at_caps, check_lineage_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
@@ -1653,10 +1653,16 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 }
 
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
-/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5) and `md.cleared_at` (S6.23). A record
-/// requiring any other code is unreadable here, never stripped or downgraded. Ascending: it is also the set this
-/// binary advertises in its `NodeMdCapabilities` row.
-pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP, LINEAGE_CAP, CLEARED_AT_CAP];
+/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5), `md.cleared_at` (S6.23) and
+/// `md.held-count` (S6.23 MAJOR-B: advertised only, no record header requires it; this binary writes
+/// NodeMdCapabilities field 8). A record requiring any other code is unreadable here, never stripped or downgraded.
+/// Ascending: it is also the set this binary advertises in its `NodeMdCapabilities` row.
+pub const KNOWN_CAPS: &[u16] = &[
+    BINDING_SETTINGS_CAP,
+    LINEAGE_CAP,
+    CLEARED_AT_CAP,
+    HELD_COUNT_CAP,
+];
 
 /// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
 pub const NODE_WINDOW_PAGE: u32 = 256;
@@ -1868,8 +1874,9 @@ pub(crate) type KeyValue = (Vec<u8>, Vec<u8>);
 /// acquire or rejoin makes in its own transaction: when `cas` wrote a lease row, the node's capabilities row at that
 /// row's `(instance, generation)`, `caps` this binary's supported set ([`KNOWN_CAPS`]) and `written_tso` the
 /// transaction's start TSO, at the stored row's revision + 1 (1 when absent). The stored row is decoded first (one that
-/// does not decode is refused, never overwritten blindly). Answers the `(key, value)` to put, or `None` when the lease
-/// answer wrote nothing (a renewal never calls it).
+/// does not decode is refused, never overwritten blindly). S6.23 MAJOR-B: field 8 is `held_count`, the writing node's
+/// own held count (an acquire's held set after its start replay; a rejoin's FINAL counts). Answers the `(key, value)`
+/// to put, or `None` when the lease answer wrote nothing (a renewal never calls it).
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for a stored or new row the codec refuses; `MD_KEY_MALFORMED` for a bad node.
@@ -1879,6 +1886,7 @@ pub(crate) fn caps_row_apply(
     stored: Option<&[u8]>,
     caps: &[u16],
     written_tso: u64,
+    held_count: u32,
 ) -> Result<Option<KeyValue>, MdError> {
     let MemberLeaseCas::Written { row, .. } = cas else {
         return Ok(None);
@@ -1903,11 +1911,57 @@ pub(crate) fn caps_row_apply(
         written_tso,
         prior.as_ref().map(|(l, _)| l),
         stored.as_ref().map(|(c, _)| c),
+        held_count,
     )?;
     let value = encode_node_md_capabilities(&key, &body, revision)?;
     // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
     decode_node_md_capabilities(&key, &value)?;
     Ok(Some((key, value)))
+}
+
+/// S6.23 MAJOR-B (the SEAM-03 owner's C2/C3): the pure half of [`TikvAuthority::set_node_held`] over the node's
+/// MemberLease `0x21` row and NodeMdCapabilities `0x23` row read in the same transaction: the `0x23` row with only
+/// field 8 set to `held` (fields 1-7 decoded and re-encoded unchanged: R4 makes the canonical body the only one, and a
+/// row with a field this binary does not know does not decode), at the stored revision + 1, or `None` when nothing may
+/// be written: no lease or capabilities row, a lease row not at the writer's own `(instance, generation)` or fenced, a
+/// capabilities row not current for that lease (stale, generation 0), or an unchanged count.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` when a stored row does not decode (never overwritten); `MD_KEY_MALFORMED` for a zero node.
+pub(crate) fn held_row_apply(
+    node: &[u8; 16],
+    lease: Option<&[u8]>,
+    stored: Option<&[u8]>,
+    instance: &[u8; 16],
+    generation: u64,
+    held: u32,
+) -> Result<Option<KeyValue>, MdError> {
+    let lkey = member_lease_key(node)?;
+    let ckey = node_md_capabilities_key(node)?;
+    let lease = lease.map(|v| decode_member_lease(&lkey, v)).transpose()?;
+    let stored = stored
+        .map(|v| decode_node_md_capabilities(&ckey, v))
+        .transpose()?;
+    let (Some((lease, _)), Some((row, revision))) = (lease, stored) else {
+        return Ok(None);
+    };
+    let Some(body) = nv_stx_metadata::records::node_md_capabilities::held_row(
+        &row, &lease, instance, generation, held,
+    ) else {
+        return Ok(None);
+    };
+    let value =
+        encode_node_md_capabilities(&ckey, &body, revision.checked_add(1).ok_or_else(malformed)?)?;
+    // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
+    decode_node_md_capabilities(&ckey, &value)?;
+    Ok(Some((ckey, value)))
+}
+
+/// S6.23 MAJOR-B: the held count a rejoin writes with its FINAL: its held carriers, `late_published` (the second pass
+/// publishes them) plus `held_unresolved` (unorderable, kept), saturating.
+#[must_use]
+pub fn held_of_final(counts: &crate::membership_audit::FinalCounts) -> u32 {
+    u32::try_from(counts.late_published.saturating_add(counts.held_unresolved)).unwrap_or(u32::MAX)
 }
 
 /// (S6.23 M6a): one member's activity as a release observer reads it ([`TikvAuthority::member_activity`]):
@@ -2697,16 +2751,19 @@ impl TikvAuthority {
     /// # Errors
     /// `MD_KEY_MALFORMED` for a zero node; `MD_VALUE_MALFORMED` for timing outside the rule or a stored row that does not
     /// decode (never overwritten blindly); the metadata store's (a racing writer is `MD_CONFLICT`).
+    ///
+    /// S6.23 MAJOR-B: `held_count` is the caller's own held count after its start replay (NodeMdCapabilities field 8).
     pub async fn acquire_member_lease(
         &self,
         node: nv_stx_types::id::NodeId,
         instance: [u8; 16],
         ttl_ms: u32,
         renew_ms: u32,
+        held_count: u32,
     ) -> Result<MemberLeaseCas, MdError> {
         let n = *node.as_bytes();
         // S6.23: an acquire advertises this binary's capabilities (NodeMdCapabilities) in its own transaction
-        self.member_lease_cas(node, true, move |stored| {
+        self.member_lease_cas(node, Some(held_count), move |stored| {
             nv_stx_metadata::records::member_lease::acquire_step(
                 stored, &n, &instance, ttl_ms, renew_ms,
             )
@@ -2729,7 +2786,7 @@ impl TikvAuthority {
         expected: Option<u64>,
     ) -> Result<MemberLeaseCas, MdError> {
         // a renewal never writes the capabilities row
-        self.member_lease_cas(node, false, move |stored| {
+        self.member_lease_cas(node, None, move |stored| {
             nv_stx_metadata::records::member_lease::renew_step(
                 stored, &instance, generation, expected,
             )
@@ -2740,11 +2797,12 @@ impl TikvAuthority {
     /// The transaction of [`Self::acquire_member_lease`] and [`Self::renew_member_lease`]: read the row,
     /// [`member_lease_apply`] `decide`, write and commit (or roll back with nothing written). S6.23: with `advertise`
     /// (an acquire or a rejoin, never a renewal) a written lease row is accompanied, in the same transaction, by the
-    /// node's NodeMdCapabilities row at its new `(instance, generation)` ([`caps_row_apply`]).
+    /// node's NodeMdCapabilities row at its new `(instance, generation)` ([`caps_row_apply`]), `advertise` carrying its
+    /// held count (field 8).
     async fn member_lease_cas(
         &self,
         node: nv_stx_types::id::NodeId,
-        advertise: bool,
+        advertise: Option<u32>,
         decide: impl FnOnce(Option<(&MemberLease, u64)>) -> Result<LeaseStep, MdCodecError>,
     ) -> Result<MemberLeaseCas, MdError> {
         let key = member_lease_key(node.as_bytes())?;
@@ -2777,7 +2835,7 @@ impl TikvAuthority {
             return Ok(answer);
         };
         // S6.23 (the SEAM-03 owner's md.cleared_at gate): the capabilities row commits with the lease row or not at all
-        let caps = if advertise {
+        let caps = if let Some(held_count) = advertise {
             let stored_caps = match txn.get(caps_key).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -2792,6 +2850,7 @@ impl TikvAuthority {
                 stored_caps.as_deref(),
                 KNOWN_CAPS,
                 tso,
+                held_count,
             ) {
                 Ok(w) => w,
                 Err(e) => {
@@ -2903,6 +2962,122 @@ impl TikvAuthority {
             cap,
             own.as_ref().map(nv_stx_types::id::NodeId::as_bytes),
         ))
+    }
+
+    /// S6.23 MAJOR-B (readers): the members, `own` left out, whose answered PUTs a read must not call absent, read at
+    /// ONE fresh snapshot (the ClusterMembership `0x22` record, each member's MemberLease `0x21` and NodeMdCapabilities
+    /// `0x23` rows), decided by [`nv_stx_metadata::records::node_md_capabilities::held_members_of`]. A read only; no
+    /// record answers nobody.
+    ///
+    /// # Errors
+    /// A row that does not decode (the caller answers held unknown: a retryable 503); the metadata store's.
+    pub async fn md_held_members(
+        &self,
+        own: Option<nv_stx_types::id::NodeId>,
+    ) -> Result<nv_stx_metadata::records::node_md_capabilities::HeldMembers, MdError> {
+        let rkey = cluster_membership_key()?;
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        let Some(v) = PolicySnapshot::get(&mut snap, rkey.clone()).await? else {
+            return Ok(nv_stx_metadata::records::node_md_capabilities::HeldMembers::default());
+        };
+        let (record, revision) = decode_cluster_membership(&rkey, &v)?;
+        let mut rows: Vec<(Option<MemberLease>, Option<NodeMdCapabilities>)> =
+            Vec::with_capacity(record.members.len());
+        for m in &record.members {
+            let node: [u8; 16] = m.node.as_slice().try_into().map_err(|_| malformed())?;
+            let lkey = member_lease_key(&node)?;
+            let ckey = node_md_capabilities_key(&node)?;
+            let lease = match PolicySnapshot::get(&mut snap, lkey.clone()).await? {
+                None => None,
+                Some(v) => Some(decode_member_lease(&lkey, &v)?.0),
+            };
+            let caps = match PolicySnapshot::get(&mut snap, ckey.clone()).await? {
+                None => None,
+                Some(v) => Some(decode_node_md_capabilities(&ckey, &v)?.0),
+            };
+            rows.push((lease, caps));
+        }
+        Ok(
+            nv_stx_metadata::records::node_md_capabilities::held_members_of(
+                Some((&record, revision)),
+                &rows,
+                own.as_ref().map(nv_stx_types::id::NodeId::as_bytes),
+            ),
+        )
+    }
+
+    /// S6.23 MAJOR-B (the SEAM-03 owner's C2/C3): sets field 8 `held_count` of `node`'s own NodeMdCapabilities row to
+    /// `held`, written by the node itself as the holder of `(instance, generation)`: one optimistic transaction reads
+    /// the MemberLease `0x21` row and the `0x23` row and writes the `0x23` row with only field 8 changed
+    /// ([`held_row_apply`]); nothing else is written. Answers whether it wrote: `false` when the lease moved on (another
+    /// instance or generation, fenced), the row is not current for it, or the count is already `held`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` when a stored row does not decode (never overwritten); a concurrent writer of either row is
+    /// `MD_CONFLICT` (the caller retries, bounded); the metadata store's.
+    pub async fn set_node_held(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        instance: [u8; 16],
+        generation: u64,
+        held: u32,
+    ) -> Result<bool, MdError> {
+        let n = *node.as_bytes();
+        let lkey = member_lease_key(&n)?;
+        let ckey = node_md_capabilities_key(&n)?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let mut read = Vec::with_capacity(2);
+        for k in [&lkey, &ckey] {
+            match txn.get(k.clone()).await {
+                Ok(v) => read.push(v),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_client_error(&e, None));
+                }
+            }
+        }
+        let mut read = read.into_iter();
+        let (lease, stored) = (read.next().flatten(), read.next().flatten());
+        let write = match held_row_apply(
+            &n,
+            lease.as_deref(),
+            stored.as_deref(),
+            &instance,
+            generation,
+            held,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let Some((k, v)) = write else {
+            let _ = txn.rollback().await;
+            return Ok(false);
+        };
+        // the lease row is read, not written: a renewal (renew_seq only) never conflicts; an acquire or rejoin at a new
+        // generation writes this 0x23 row too, so the two conflict on it (MD_CONFLICT, nothing written here); a peer's
+        // release writes no 0x23 row, and field 8 of a fenced member is never read (`held_members_of`)
+        if let Err(e) = txn.put(k, v).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        match txn.commit().await {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
     }
 
     /// (S6.23 M4, the joiner's Active check): the MemberLease `0x21` rows of `nodes`, in order, read at one
@@ -3184,8 +3359,9 @@ impl TikvAuthority {
         if !fenced {
             return Ok(MemberLeaseCas::Fenced);
         }
-        // S6.23: a rejoin is an acquire at a new generation: it advertises too
-        self.member_lease_cas(node, true, move |stored| {
+        // S6.23: a rejoin is an acquire at a new generation: it advertises too (MAJOR-B: held 0, its caller's replay left
+        // no pending ack)
+        self.member_lease_cas(node, Some(0), move |stored| {
             nv_stx_metadata::records::member_lease::rejoin_step(
                 stored, &n, &instance, ttl_ms, renew_ms,
             )
@@ -3284,7 +3460,8 @@ impl TikvAuthority {
                 },
             )?;
             // S6.23 (the SEAM-03 owner's md.cleared_at gate): a rejoin that writes its lease row advertises this
-            // binary's capabilities at the new generation in the same transaction
+            // binary's capabilities at the new generation in the same transaction; S6.23 MAJOR-B: with its held count
+            // (field 8) from the FINAL's counts, so every reader sees the held state the moment the node is unfenced
             if !writes.is_empty()
                 && let Some(w) = caps_row_apply(
                     &cas,
@@ -3292,6 +3469,7 @@ impl TikvAuthority {
                     stored_caps.as_deref(),
                     KNOWN_CAPS,
                     start,
+                    held_of_final(&counts),
                 )?
             {
                 writes.push(w);

@@ -13,9 +13,17 @@
 //!   without a break, kept across its restarts while each acquire finds the previous row current and listing
 //!   `md.cleared_at` ([`capable_since_of`]), so an ordinary restart of a member does not move the gate's
 //!   `all_capable_since`, and a downgrade (a stale row) starts it afresh.
+//! - **Held count** (field 8, S6.23 MAJOR-B, the SEAM-03 owner's yes of 18 November 2026 with conditions C1-C5): the
+//!   number of answered one-sync PUTs the node holds unpublished at this `(instance, generation)` (a released node's
+//!   held carriers: `late_published` + `held_unresolved`), written ONLY by the node itself: with its acquire, with its
+//!   rejoin (the FINAL's counts), and by CP-019 `set_node_held` when its held set drains (fields 1-7 copied as stored).
+//!   A row listing [`HELD_COUNT_CAP`] answers it; a current row without that capability is UNKNOWN (a reader answers a
+//!   retryable 503, never a 404), and an absent or stale row is 0 (a pre-S6.23 core never holds). Readers:
+//!   [`held_members_of`].
 //! - **Read by no older binary**: a binary from before this record never reads the family; nothing it decodes changes.
 //!
-//! Access: CP-019's member lease acquire and rejoin (write) and `md_capability_gate` (read). The body has no `Record`
+//! Access: CP-019's member lease acquire and rejoin and the node's own `set_node_held` (write), `md_capability_gate`
+//! and `md_held_members` (read). The body has no `Record`
 //! impl, so no tenant or namespace scope reaches the family. Encoding and decoding go through
 //! [`encode_node_md_capabilities`] / [`decode_node_md_capabilities`]: the §3.5 header (infrastructure domain, no owner
 //! stamp), the key's node equal to the body's (R9's rule), then [`super::publication::decode_body`] (wire decode, R4,
@@ -67,6 +75,11 @@ pub struct NodeMdCapabilities {
     /// `written_tso`.
     #[prost(uint64, tag = "6")]
     pub capable_since: u64,
+    /// S6.23 MAJOR-B (field 8): how many answered one-sync PUTs this node holds unpublished at this `(instance,
+    /// generation)`; 0 none (and every row written before field 8). Any value; meaningful only on a row listing
+    /// [`HELD_COUNT_CAP`] ([`held_members_of`]).
+    #[prost(uint32, tag = "8")]
+    pub held_count: u32,
 }
 
 impl NodeMdCapabilities {
@@ -80,7 +93,9 @@ impl NodeMdCapabilities {
     /// which it counts).
     #[must_use]
     pub fn current_for(&self, lease: &MemberLease) -> bool {
-        self.node == lease.node
+        // a generation-0 row (advertised with no lease) is never current: no lease row has generation 0
+        self.generation != 0
+            && self.node == lease.node
             && self.instance == lease.instance
             && self.generation == lease.generation
     }
@@ -224,7 +239,7 @@ pub fn capable_since_of(
 /// The row an acquire or rejoin writes beside `lease` (the lease row its transaction writes): the same node, instance
 /// and generation, `caps` the binary's supported set (sorted and deduplicated here), `written_tso` the transaction's
 /// start TSO, `capable_since` as [`capable_since_of`] decides over `prior` (the lease row before this acquire) and
-/// `stored` (the capabilities row before it).
+/// `stored` (the capabilities row before it), and `held_count` (field 8) the writer's own held count.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` when the row breaks a rule (a zero TSO, more than [`CAPS_MAX`] codes, a zero code).
@@ -234,6 +249,7 @@ pub fn row_for(
     written_tso: u64,
     prior: Option<&MemberLease>,
     stored: Option<&NodeMdCapabilities>,
+    held_count: u32,
 ) -> Result<NodeMdCapabilities, MdCodecError> {
     let mut caps: Vec<u32> = caps.iter().map(|c| u32::from(*c)).collect();
     caps.sort_unstable();
@@ -246,9 +262,99 @@ pub fn row_for(
         caps,
         written_tso,
         capable_since: capable_since_of(prior, stored, lists_now, written_tso),
+        held_count,
     };
     row.check()?;
     Ok(row)
+}
+
+/// S6.23 MAJOR-B (field 8, the SEAM-03 owner's C2/C3): the row `set_node_held` writes over `stored` for the holder of
+/// `lease` (the node's current MemberLease row, read in the same transaction): `stored` with only `held_count` set to
+/// `held` (every other field as stored), or `None` when nothing may be written: the lease row is fenced, `stored` is
+/// not current for `lease` (another instance or generation, a generation-0 row), `lease` is not at the writer's own
+/// `(instance, generation)`, or the count is already `held`.
+#[must_use]
+pub fn held_row(
+    stored: &NodeMdCapabilities,
+    lease: &MemberLease,
+    instance: &[u8; 16],
+    generation: u64,
+    held: u32,
+) -> Option<NodeMdCapabilities> {
+    let own = lease.instance.as_slice() == instance.as_slice() && lease.generation == generation;
+    let fenced = lease.fenced_at_generation != 0 && lease.fenced_at_generation == lease.generation;
+    if !own || fenced || !stored.current_for(lease) || stored.held_count == held {
+        return None;
+    }
+    Some(NodeMdCapabilities {
+        held_count: held,
+        ..stored.clone()
+    })
+}
+
+/// What [`held_members_of`] decided over the cluster's members (the S6.23 MAJOR-B readers' view).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldMembers {
+    /// Members whose current row lists [`HELD_COUNT_CAP`] with `held_count` above 0.
+    pub held: Vec<[u8; 16]>,
+    /// Members whose held state is unknown: a current row that does not list [`HELD_COUNT_CAP`] (the SEAM-03 owner's
+    /// C4), or every member when the rows do not match the member set (fail closed).
+    pub unknown: Vec<[u8; 16]>,
+    /// The ClusterMembership record revision it was decided at (0: no record).
+    pub membership_revision: u64,
+}
+
+/// S6.23 MAJOR-B (pure; CP-019's `md_held_members` reads its inputs at one snapshot): the members, `own` left out,
+/// that may hold an answered PUT a read must not call absent. `record` and `rows` as [`capability_gate_of`]'s.
+///
+/// Per member: Removed, or Fenced (its entry, or its lease row fenced at its generation: released, so a 404 elsewhere
+/// is what the release allows), is ignored. No lease row, no capabilities row, or a row not current for the lease
+/// (stale, or generation 0) is 0: a core that does not write this record never holds. A current row listing
+/// [`HELD_COUNT_CAP`] is held when its `held_count` is above 0; a current row without the capability is unknown.
+#[must_use]
+pub fn held_members_of(
+    record: Option<(&ClusterMembership, u64)>,
+    rows: &[(Option<MemberLease>, Option<NodeMdCapabilities>)],
+    own: Option<&[u8; 16]>,
+) -> HeldMembers {
+    let Some((record, revision)) = record else {
+        return HeldMembers::default();
+    };
+    let mut out = HeldMembers {
+        membership_revision: revision,
+        ..HeldMembers::default()
+    };
+    let others = record.members.iter().filter_map(|m| {
+        let node: [u8; 16] = m.node.as_slice().try_into().ok()?;
+        own.is_none_or(|o| *o != node).then_some(node)
+    });
+    if rows.len() != record.members.len() {
+        out.unknown = others.collect();
+        return out;
+    }
+    for (m, (lease, caps)) in record.members.iter().zip(rows) {
+        let Ok(node) = <[u8; 16]>::try_from(m.node.as_slice()) else {
+            continue;
+        };
+        if own.is_some_and(|o| *o == node)
+            || matches!(m.member_state(), MemberState::Removed | MemberState::Fenced)
+        {
+            continue;
+        }
+        let (Some(l), Some(c)) = (lease, caps) else {
+            continue;
+        };
+        let fenced = l.fenced_at_generation != 0 && l.fenced_at_generation == l.generation;
+        if fenced || l.node != m.node || !c.current_for(l) {
+            continue;
+        }
+        if !c.lists(super::binding_settings::HELD_COUNT_CAP) {
+            out.unknown.push(node);
+        } else if c.held_count > 0 {
+            out.held.push(node);
+        }
+    }
+    out
 }
 
 /// What [`capability_gate_of`] decided for one capability over the cluster's members.
@@ -349,6 +455,7 @@ mod tests {
             caps: vec![4, 5, 6],
             written_tso: 1 << 20,
             capable_since: 1 << 19,
+            held_count: 0,
         }
     }
 
@@ -386,6 +493,7 @@ mod tests {
             caps,
             written_tso: tso,
             capable_since: tso,
+            held_count: 0,
         }
     }
 
@@ -445,7 +553,7 @@ mod tests {
     #[test]
     fn row_for_copies_the_lease_and_sorts_the_caps() {
         let l = lease(NODE, 5);
-        let r = row_for(&l, &[6, 4, 5, 4], 99, None, None).unwrap();
+        let r = row_for(&l, &[6, 4, 5, 4], 99, None, None, 3).unwrap();
         assert_eq!(
             (
                 r.node,
@@ -453,12 +561,13 @@ mod tests {
                 r.generation,
                 r.caps,
                 r.written_tso,
-                r.capable_since
+                r.capable_since,
+                r.held_count
             ),
-            (NODE.to_vec(), A.to_vec(), 5, vec![4, 5, 6], 99, 99)
+            (NODE.to_vec(), A.to_vec(), 5, vec![4, 5, 6], 99, 99, 3)
         );
-        assert!(row_for(&l, &[4], 0, None, None).is_err(), "a zero TSO");
-        assert!(row_for(&l, &[0], 9, None, None).is_err(), "a zero cap");
+        assert!(row_for(&l, &[4], 0, None, None, 0).is_err(), "a zero TSO");
+        assert!(row_for(&l, &[0], 9, None, None, 0).is_err(), "a zero cap");
     }
 
     /// The SEAM-03 owner's field 6 rule (test (b) of the ruling): an acquire keeps the stored `capable_since` only when
@@ -480,6 +589,7 @@ mod tests {
             400,
             Some(&lease(NODE, 3)),
             Some(&stored),
+            0,
         )
         .unwrap();
         assert_eq!((next.written_tso, next.capable_since), (400, 100));
@@ -490,6 +600,7 @@ mod tests {
             500,
             Some(&lease(NODE, 4)),
             Some(&next),
+            0,
         )
         .unwrap();
         assert_eq!(again.capable_since, 100);
@@ -501,6 +612,7 @@ mod tests {
             600,
             Some(&lease(NODE, 4)),
             Some(&stored),
+            0,
         )
         .unwrap();
         assert_eq!(up.capable_since, 600);
@@ -644,5 +756,150 @@ mod tests {
         assert!(!capability_gate_of(Some((&two, 7)), &ok_rows[..1], CAP, None).all_capable);
         let none = record(vec![member(z, MemberState::Removed, 2)]);
         assert!(!capability_gate_of(Some((&none, 1)), &[(None, None)], CAP, None).all_capable);
+    }
+
+    /// S6.23 MAJOR-B field 8: a row with `held_count` round-trips, and a row of 0 encodes exactly as one written
+    /// before field 8 (an older reader decodes it unchanged).
+    #[test]
+    fn s623_held_count_round_trips_and_zero_is_the_pre_field_8_encoding() {
+        let held = NodeMdCapabilities {
+            held_count: 3,
+            ..row()
+        };
+        let bytes = encode_body(&held).unwrap();
+        assert_eq!(decode_body::<NodeMdCapabilities>(&bytes).unwrap(), held);
+        let zero = encode_body(&row()).unwrap();
+        // proto3 omits a 0: the field-8 row is the old bytes plus exactly tag 0x40 and the varint 3
+        assert_eq!(bytes, [zero.clone(), vec![8 << 3, 3]].concat());
+    }
+
+    /// S6.23 MAJOR-B (the SEAM-03 owner's C2/C3): `held_row` changes only field 8, and only for the holder of the
+    /// current lease. DENY: another instance or generation, a fenced lease, a stale or generation-0 row, an unchanged
+    /// count.
+    #[test]
+    fn s623_held_row_sets_only_field_8_for_the_current_holder() {
+        let stored = NodeMdCapabilities {
+            caps: vec![4, 5, 6, 8],
+            ..caps_at(NODE, 3, vec![], 150)
+        };
+        let l = lease(NODE, 3);
+        let w = held_row(&stored, &l, &A, 3, 2).unwrap();
+        assert_eq!(
+            w,
+            NodeMdCapabilities {
+                held_count: 2,
+                ..stored.clone()
+            }
+        );
+        let back = held_row(&w, &l, &A, 3, 0).unwrap();
+        assert_eq!(back, stored, "a drain restores every other field as stored");
+        assert_eq!(held_row(&stored, &l, &A, 3, 0), None, "unchanged");
+        assert_eq!(
+            held_row(&stored, &l, &[9; 16], 3, 2),
+            None,
+            "another instance"
+        );
+        assert_eq!(held_row(&stored, &l, &A, 4, 2), None, "another generation");
+        let fenced = MemberLease {
+            fenced_at_generation: 3,
+            ..l.clone()
+        };
+        assert_eq!(held_row(&stored, &fenced, &A, 3, 2), None, "a fenced lease");
+        assert_eq!(
+            held_row(&stored, &lease(NODE, 4), &A, 4, 2),
+            None,
+            "a stale row"
+        );
+        let gen0 = NodeMdCapabilities {
+            generation: 0,
+            ..stored.clone()
+        };
+        let l0 = MemberLease {
+            generation: 0,
+            ..l.clone()
+        };
+        assert!(
+            !gen0.current_for(&l0),
+            "a generation-0 row is never current"
+        );
+        assert_eq!(held_row(&gen0, &l0, &A, 0, 2), None);
+    }
+
+    /// S6.23 MAJOR-B readers (test (d) half, the SEAM-03 owner's C4): held only on a current row listing md.held-count
+    /// with a count above 0; a current row without the cap is unknown; an absent or stale row, a fenced or Removed
+    /// member and the own node count as nothing; a rows/members mismatch makes every other member unknown.
+    #[test]
+    fn s623_held_members_count_only_current_rows_and_unknown_without_the_cap() {
+        let (x, y, z, w) = ([0x58; 16], [0x59; 16], [0x5A; 16], [0x5B; 16]);
+        let record = ClusterMembership {
+            cluster_epoch: 2,
+            protocol_floor: 1,
+            created_on_empty: false,
+            members: vec![
+                member(x, MemberState::Active, 3),
+                member(y, MemberState::Joining, 4),
+                member(z, MemberState::Active, 2),
+                member(w, MemberState::Active, 5),
+            ],
+        };
+        let with = |n, g, held| NodeMdCapabilities {
+            held_count: held,
+            ..caps_at(n, g, vec![6, 8], 100)
+        };
+        let rows = vec![
+            (Some(lease(x, 3)), Some(with(x, 3, 0))),
+            (Some(lease(y, 4)), Some(with(y, 4, 2))),
+            (Some(lease(z, 2)), Some(caps_at(z, 2, vec![6], 100))),
+            (Some(lease(w, 5)), None),
+        ];
+        let v = held_members_of(Some((&record, 7)), &rows, None);
+        assert_eq!(
+            v,
+            HeldMembers {
+                held: vec![y],
+                unknown: vec![z],
+                membership_revision: 7,
+            }
+        );
+        // the own node is left out (its own held set is exact)
+        let own = held_members_of(Some((&record, 7)), &rows, Some(&y));
+        assert!(own.held.is_empty());
+        // DENY: a stale row (y's lease moved on), a fenced lease, a Fenced or Removed entry: nothing
+        let mut stale = rows.clone();
+        stale[1].0 = Some(lease(y, 5));
+        stale[2].1 = Some(caps_at(z, 1, vec![6], 100));
+        assert_eq!(
+            held_members_of(Some((&record, 7)), &stale, None),
+            HeldMembers {
+                membership_revision: 7,
+                ..HeldMembers::default()
+            }
+        );
+        let mut fenced = rows.clone();
+        fenced[1].0 = Some(MemberLease {
+            fenced_at_generation: 4,
+            ..lease(y, 4)
+        });
+        assert!(
+            held_members_of(Some((&record, 7)), &fenced, None)
+                .held
+                .is_empty()
+        );
+        let mut released = record.clone();
+        released.members[1] = member(y, MemberState::Fenced, 4);
+        released.members[2] = member(z, MemberState::Removed, 2);
+        assert_eq!(
+            held_members_of(Some((&released, 8)), &rows, None),
+            HeldMembers {
+                membership_revision: 8,
+                ..HeldMembers::default()
+            }
+        );
+        // no record: nothing; a mismatch: every other member unknown (fail closed)
+        assert_eq!(held_members_of(None, &rows, None), HeldMembers::default());
+        assert_eq!(
+            held_members_of(Some((&record, 7)), &rows[..2], Some(&x)).unknown,
+            vec![y, z, w]
+        );
     }
 }
