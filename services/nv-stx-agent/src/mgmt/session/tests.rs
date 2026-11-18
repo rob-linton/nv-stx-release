@@ -1147,11 +1147,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "PATCH /v1/tenants/{tenant_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
         "POST /v1/system/membership/members/{node_id}/drain",
+        "POST /v1/tenants/{tenant_id}/plugin-installations",
         "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch
@@ -4159,7 +4161,14 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
         if row_dependency(r.operation.0).is_some() {
             table.push(r);
-        } else if r.feature == "API-B29" {
+        } else if r.feature == "API-B29"
+            && !matches!(
+                r.class,
+                nv_stx_mgmt_api::route::RouteClass::ProductDispatch { .. }
+            )
+        {
+            // S2.7 task 3 slice 1's two creates are CP-023's cluster rows (ct_mgt_35 checks their answers), not
+            // this node host's
             others.push(r);
         }
     }

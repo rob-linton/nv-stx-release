@@ -100,7 +100,7 @@ use nv_stx_config::bootstrap::{
     interim_provider_unit,
 };
 use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
-use nv_stx_config::devmode::NEVER_ENTERED;
+use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
     ActivationTarget, HelperAction, HelperRequest, HelperResult, LaunchToken, Outcome, UnitOp,
@@ -255,7 +255,7 @@ pub(crate) fn role_row(role: ServiceRole) -> Option<&'static RoleUnit> {
 pub(crate) const LAUNCH_DIR: &str = "/run/nv-stx/helper/launch";
 
 /// systemd's runtime unit directory, relative to `/` (tmpfs; only root can write it).
-const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
+pub(crate) const RUNTIME_UNIT_DIR_REL: &str = "run/systemd/system";
 
 /// The role unit's runtime drop-in naming its launch environment file.
 pub(crate) const TOKEN_DROPIN: &str = "60-nv-stx-instance-token.conf";
@@ -328,6 +328,13 @@ pub(crate) trait JournalSource {
     /// The `RoleActivation` records, folded per role and keyed by the role's code; a record that does not decode or a
     /// generation that goes back refuses them all (fail closed).
     fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal>;
+    /// The persisted development mode and epoch (`dev_dump`, S2.11 slice 2). A source that cannot say refuses: the
+    /// default fails closed, so no source reads as `Development` by omission.
+    fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        Err(Refusal::refused(
+            "this journal source does not read the development mode",
+        ))
+    }
 }
 
 /// The real systemctl.
@@ -383,6 +390,10 @@ impl JournalSource for JournalReader<'_> {
     fn role_activations(&mut self) -> Result<BTreeMap<u16, RoleFold>, Refusal> {
         self.journal()?.role_activations()
     }
+
+    fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        self.journal()?.mode()
+    }
 }
 
 /// The agent's host-journal directory below its state root: `Store::open_agent`'s `<state_root>/journal`, where the
@@ -422,7 +433,13 @@ impl HostJournal {
     /// The persisted development epoch: per SEAM-19 §3.21, the floor reading of `0x8050` (no record is
     /// [`NEVER_ENTERED`], else the last one); an unreadable record is never read as Production or epoch 1.
     pub(crate) fn epoch(&self) -> Result<DevelopmentEpoch, Refusal> {
-        let mut epoch = NEVER_ENTERED.1;
+        self.mode().map(|(_, epoch)| epoch)
+    }
+
+    /// The persisted development mode and epoch: the floor reading of `0x8050` as [`Self::epoch`] reads it (no record
+    /// is [`NEVER_ENTERED`], `Production`; else the last one); an unreadable record is refused, never `Development`.
+    pub(crate) fn mode(&self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
+        let (mut mode, mut epoch) = NEVER_ENTERED;
         for f in self
             .frames
             .iter()
@@ -434,9 +451,10 @@ impl HostJournal {
                     self.dir_shown, f.seq
                 ))
             })?;
+            mode = r.mode;
             epoch = r.development_epoch;
         }
-        Ok(epoch)
+        Ok((mode, epoch))
     }
 
     /// The `0x8041 CoreUpgrade` record committed at `seq`, if that frame is one: the record a core-update request's
@@ -743,7 +761,7 @@ pub(crate) fn passwd_entries(
 }
 
 /// `/etc/passwd` and `/etc/group`, parsed (root-owned, not group- or other-writable).
-fn account_files(
+pub(crate) fn account_files(
     root: &OwnedFd,
     root_uid: u32,
 ) -> Result<(Vec<accounts::PasswdEntry>, Vec<accounts::GroupEntry>), Refusal> {
@@ -1629,7 +1647,7 @@ fn launch_dir(h: &Host) -> Result<OwnedFd, Refusal> {
 /// `<unit>.d/` in systemd's runtime unit directory, created when missing: every component of
 /// [`RUNTIME_UNIT_DIR_REL`] must exist (systemd made it) and, like `<unit>.d/`, be root-owned and not group- or
 /// other-writable; a symlink is refused, never followed.
-fn runtime_dropin_dir(h: &Host, unit: &str) -> Result<OwnedFd, Refusal> {
+pub(crate) fn runtime_dropin_dir(h: &Host, unit: &str) -> Result<OwnedFd, Refusal> {
     let mut dir: Option<OwnedFd> = None;
     for (path, name) in fsview::prefixes(RUNTIME_UNIT_DIR_REL).zip(RUNTIME_UNIT_DIR_REL.split('/'))
     {
@@ -1701,7 +1719,7 @@ fn place_token(h: &Host, unit: &RoleUnit, token: &LaunchToken) -> Result<(), Ref
 
 /// Unlinks `name` and its temporary name beneath `rel` (a missing directory or file is nothing to remove), then
 /// `fsync`s the directory.
-fn unlink_beneath(h: &Host, rel: &str, name: &str) -> Result<(), Refusal> {
+pub(crate) fn unlink_beneath(h: &Host, rel: &str, name: &str) -> Result<(), Refusal> {
     let dir = match fsview::open_dir(&h.root, rel) {
         Ok(d) => d,
         Err(Errno::NOENT) => return Ok(()),
@@ -1963,6 +1981,14 @@ fn act(
             }),
         HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
             .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
+        // S2.11 slice 2: its own fixed systemctl calls (show MainPID, start the writer), never a compiled row's
+        HelperAction::DevDump { .. } => crate::dev_dump::serve(
+            h,
+            agent.gid,
+            req,
+            journal,
+            &mut crate::dev_dump::SystemDumpPorts,
+        ),
     }
 }
 
