@@ -194,6 +194,8 @@ fn put_in(
     patch: &LimitsPatch,
     key: &ProfileIdempotency,
 ) -> Result<NamespaceLimitsWritten, MdError> {
+    // (S4.19 T3) the enforced-first steps' scopes, of the same tenant, namespace and actor as `s`
+    let steps = crate::budget_grant::tests::Steps::of(s);
     block_on(put_namespace_limits(
         mem,
         &PutScopeLimitsRequest {
@@ -203,6 +205,7 @@ fn put_in(
             registry: &DimensionRegistry::production(),
             idem: key,
         },
+        &steps.enforce(),
         audit_of,
     ))
 }
@@ -273,7 +276,9 @@ fn allow_a_namespace_ceiling_within_its_tenants_with_one_t1_row_per_commit() {
     assert_eq!(read(&mem, Some(2)).generation, 0);
     seed_tenant(&mem, 1000);
     assert_eq!(read(&mem, None).generation, 1);
-    for (g, max) in [(0, 1000), (1, 400)] {
+    // (S4.19 T3) both within the tenant's 1000, raised rather than lowered: the namespace's grant follows each change
+    // enforced-first, and a lowered ceiling is a grant decrease, refused until reclaim exists (budget_grant_tests)
+    for (g, max) in [(0, 400), (1, 1000)] {
         let w = put(&mem, Some(2), g, &bytes(max)).unwrap();
         assert_eq!((w.generation, w.replayed), (g + 1, false));
         assert_eq!(w.audit.partition, 0);
@@ -281,7 +286,10 @@ fn allow_a_namespace_ceiling_within_its_tenants_with_one_t1_row_per_commit() {
         assert_eq!(audit_and_records(&mem), (g as usize + 1, g as usize + 1));
     }
     let n = read(&mem, Some(2));
-    assert_eq!((n.generation, ceiling(&n)), (2, Some(LimitValue::Max(400))));
+    assert_eq!(
+        (n.generation, ceiling(&n)),
+        (2, Some(LimitValue::Max(1000)))
+    );
     // the stored document records the scope's CommitId, under the tenant's administrative header
     let s = limits_scope(Some(2), 0x70);
     let doc = mem

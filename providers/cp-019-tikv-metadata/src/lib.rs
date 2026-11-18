@@ -40,6 +40,10 @@ pub mod bed_system_seed;
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
+/// S4.19 T3: a namespace limits PUT's enforced-first BudgetGrant issue, install and accept (SEAM-21 §3.8.2-§3.8.3).
+pub mod budget_grant;
+/// S4.19 T3: a namespace BudgetGrant's `adm.budget_grant.issued` record on the infrastructure T2 stream.
+pub mod budget_grant_audit;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;

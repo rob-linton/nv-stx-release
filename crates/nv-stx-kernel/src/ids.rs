@@ -300,6 +300,44 @@ let _ = ids::mint::<Storage, NamespaceKind>(&mut E);
 /// }
 /// let _ = ids::mint::<Lb, PrincipalKind>(&mut E);
 /// ```
+///
+/// (S4.19 T3) DENY: nor a BudgetGrant's `GrantId` 0x00B1, which only this marker draws (the lb and the agent are
+/// refused):
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Lb};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{GrantKind, IdEntropy};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Lb, GrantKind>(&mut E);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Agent};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{GrantKind, IdEntropy};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Agent, GrantKind>(&mut E);
+/// ```
+///
+/// ALLOW, the twin: this marker draws it.
+///
+/// ```
+/// use nv_stx_kernel::ids::{self, Storage};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{GrantKind, IdEntropy};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// assert!(ids::mint::<Storage, GrantKind>(&mut E).is_ok());
+/// ```
 #[cfg(feature = "object")]
 pub enum Storage {}
 
@@ -396,12 +434,17 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// create (the policy, its one repository and the E-11 grant its Destination `0x0E` row names; never taken from the
 /// relayed request). §3.2's BAK range row says "Management host / kernel" and 0x0049's "Extension host"; the rows
 /// naming storage's kernel are owed in the same docs PR.
+///
+/// (S4.19, WP-D3-19 task 3, pilot allocation) And 0x00B1 `GrantId`, which nv-stx-storage mints for a BudgetGrant
+/// issue (SEAM-21 §3.8.2; never taken from the request, and the grant's fence never goes in the ID); its §3.2 cell
+/// says "Admission", and the row naming the storage kernel is owed in the same docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::JobKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::DestinationGrantKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ReservationKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::GrantKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ReceiptKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::EcGroupKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::DescriptorKind as IdKind>::KIND_CODE,
@@ -431,6 +474,11 @@ impl IssuedBy<Storage> for nv_stx_types::id::DestinationGrantKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ReservationKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::ReservationKind {}
+// SEAM-02 INV-DM-32: (S4.19 T3, pilot) a BudgetGrant's GrantId 0x00B1, the storage marker only
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::GrantKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::GrantKind {}
 #[cfg(feature = "object")]
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ReceiptKind {}
 #[cfg(feature = "object")]
@@ -733,13 +781,14 @@ mod tests {
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
         // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1, S4.12 slice 1 and S4.7,
-        // pilot, S3.5 slice 3b-ii and S4.18 B4) and exactly the twelve pilot kinds beyond them
+        // pilot, S3.5 slice 3b-ii, S4.18 B4 and S4.19 T3) and exactly the thirteen pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
             admits::<nv_stx_types::id::JobKind>(),
             admits::<nv_stx_types::id::DestinationGrantKind>(),
             admits::<nv_stx_types::id::ReservationKind>(),
+            admits::<nv_stx_types::id::GrantKind>(),
             admits::<nv_stx_types::id::ReceiptKind>(),
             admits::<nv_stx_types::id::EcGroupKind>(),
             admits::<nv_stx_types::id::DescriptorKind>(),
@@ -753,8 +802,8 @@ mod tests {
         assert_eq!(
             pilot,
             [
-                0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047, 0x0080,
-                0x0081, 0x0049
+                0x000F, 0x0018, 0x0045, 0x00B0, 0x00B1, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047,
+                0x0080, 0x0081, 0x0049
             ]
             .into()
         );
@@ -844,10 +893,38 @@ mod tests {
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
-                0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046, 0x000B, 0x00D7, 0x0047, 0x0080,
-                0x0081, 0x0049
+                0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x00B1, 0x0046, 0x000B, 0x00D7, 0x0047,
+                0x0080, 0x0081, 0x0049
             ]
         );
+    }
+
+    /// ALLOW (S4.19 T3, pilot): the storage marker mints a BudgetGrant's `GrantId`, kind 0x00B1, text `qg_...`,
+    /// non-zero, and two draws differ (the grant's fence is a body field, never part of the ID).
+    #[cfg(feature = "object")]
+    #[test]
+    fn the_storage_marker_mints_a_grant_id_of_kind_0x00b1() {
+        use nv_stx_types::id::{GrantId, GrantKind};
+        let mut e = Counter(0);
+        let g: GrantId = mint::<Storage, GrantKind>(&mut e).unwrap();
+        let g2: GrantId = mint::<Storage, GrantKind>(&mut e).unwrap();
+        assert_eq!(<GrantKind as IdKind>::KIND_CODE, 0x00B1);
+        assert_ne!(g.as_bytes(), &[0u8; 16]);
+        assert_ne!(g.as_bytes(), g2.as_bytes());
+        assert!(g.to_text().starts_with("qg_"), "{}", g.to_text());
+        assert!(STORAGE_PILOT_ISSUED.contains(&0x00B1));
+    }
+
+    /// DENY (S4.19 T3): 0x00B1 is not kernel-issued and no always-compiled issuer (lb, agent, kms) admits it; the
+    /// type-level half is the `compile_fail` example on [`Storage`] (`mint::<Lb, GrantKind>`).
+    #[test]
+    fn no_kernel_issued_path_or_other_issuer_mints_a_grant_id() {
+        let code = <nv_stx_types::id::GrantKind as IdKind>::KIND_CODE;
+        assert!(!KERNEL_ISSUED.contains(&code), "0x00B1 is in KERNEL_ISSUED");
+        assert!(!seam_kernel_issued().contains(&code));
+        for (pkg, kinds) in ISSUED_BY {
+            assert!(!kinds.contains(&code), "{pkg} admits GrantId 0x00B1");
+        }
     }
 
     /// DENY: the entropy's error comes back unchanged; a source of zeros ends in `InvalidId`, never an all-zero ID.

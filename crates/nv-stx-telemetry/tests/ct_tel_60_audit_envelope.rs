@@ -796,6 +796,14 @@ impl Flat {
                     f.u(&format!("{p}dropped"), u64::from(x.dropped));
                     f.b(&format!("{p}released_by"), &x.released_by);
                 }
+                Some(Details::AdmBudgetGrantIssued(x)) => {
+                    let p = f.m("details.adm_budget_grant_issued");
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}grant_id"), &x.grant_id);
+                    f.u(&format!("{p}grant_generation"), x.grant_generation);
+                    f.b(&format!("{p}actor"), &x.actor);
+                }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");
                     f.b(&format!("{p}segment_id"), &x.segment_id);

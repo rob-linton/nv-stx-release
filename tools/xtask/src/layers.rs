@@ -5610,6 +5610,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // system role-binding grants, built only by the kernel (its mint functions are part C of the slice)
     ("IngressGroupReadGrant", "mint"),
     ("RoleBindingReadGrant", "mint"),
+    // S4.19 T3 (SEAM-21 §3.8.2): the BudgetGrant issue/accept grant, built only by the kernel's
+    // `mint_budget_grant_admin_grant` (kernel feature `namespace-profile-mint`)
+    ("BudgetGrantAdminGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,

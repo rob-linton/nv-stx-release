@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458779, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -669,6 +669,9 @@ pub mod audit_details {
         /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
         #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
+        /// 0x0007001B `adm.budget_grant.issued` (SEAM-21; S4.19 T3).
+        #[prost(message, tag = "458779")]
+        AdmBudgetGrantIssued(super::AdmBudgetGrantIssued),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1715,6 +1718,28 @@ pub struct TopMembershipChanged {
     /// whose return found no PROVISIONAL may omit the release's fields, M6b-2).
     #[prost(bytes = "vec", tag = "8")]
     pub released_by: Vec<u8>,
+}
+
+/// `AdmBudgetGrantIssued` (S4.19 T3; SEAM-21 §3.8.2 content): the infrastructure authority issued a namespace's
+/// BudgetGrant, on the infrastructure T2 stream, committed in the issuing transaction of a namespace limits PUT. Ids
+/// only: never a limit value or an amount.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AdmBudgetGrantIssued {
+    /// 16 bytes, the grant's `TenantId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant_id: Vec<u8>,
+    /// 16 bytes, the grant's `NamespaceId`; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 bytes, the `GrantId`; required.
+    #[prost(bytes = "vec", tag = "3")]
+    pub grant_id: Vec<u8>,
+    /// The issued grant's generation; at least 1.
+    #[prost(uint64, tag = "4")]
+    pub grant_generation: u64,
+    /// 16 bytes, the PUT's `PrincipalId`; required.
+    #[prost(bytes = "vec", tag = "5")]
+    pub actor: Vec<u8>,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

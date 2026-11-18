@@ -1820,6 +1820,94 @@ impl core::fmt::Debug for LimitsAdminGrant {
     }
 }
 
+/// (S4.19, WP-D3-19 task 3) A storage instance's authority to issue or accept ONE namespace's BudgetGrant (SEAM-21
+/// §3.8.2 two-step; SEAM-03 BudgetGrant `0x0A`, infrastructure, under the owning tenant) for a dispatch CP-023
+/// forwarded over the supervisor channel. Like [`LimitsAdminGrant`] it is NOT a [`RequestContext`] and names no
+/// principal: who may change a grant is CP-019's owner check in the write's own transaction, and this grant only binds
+/// the write to an admitted storage instance, now, to a namespace the live view knows live and Active under `tenant`,
+/// and to one `grant_kind` (0x01 NamespaceGrant in this slice). The fields are private and the one constructor takes the
+/// kernel's [`crate::MintToken`] behind `mint-context` (`nv_stx_kernel::authority::mint_budget_grant_admin_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::BudgetGrantAdminGrant;
+/// let _ = BudgetGrantAdminGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::BudgetGrantAdminGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::BudgetGrantAdminGrant>();
+/// fn t(g: &nv_stx_types::context::BudgetGrantAdminGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct BudgetGrantAdminGrant {
+    tenant: crate::id::TenantId,
+    /// The namespace the grant is for, live and Active under `tenant` when minted.
+    namespace: crate::id::NamespaceId,
+    /// SEAM-21 §3.8.1 `grant_kind`; the kernel admits only 0x01 (NamespaceGrant) in this slice.
+    grant_kind: u8,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl BudgetGrantAdminGrant {
+    /// The kernel's constructor; its caller checked the target against the live view.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: crate::id::NamespaceId,
+        grant_kind: u8,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            grant_kind,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The tenant whose infrastructure grant rows the write touches.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The namespace the grant is for.
+    pub fn namespace(&self) -> crate::id::NamespaceId {
+        self.namespace
+    }
+    /// The SEAM-21 `grant_kind` the grant may touch.
+    pub fn grant_kind(&self) -> u8 {
+        self.grant_kind
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for BudgetGrantAdminGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BudgetGrantAdminGrant")
+            .field("tenant", &self.tenant)
+            .field("namespace", &self.namespace)
+            .field("grant_kind", &self.grant_kind)
+            .finish_non_exhaustive()
+    }
+}
+
 /// (S1.18 cluster session verifier, step 3; SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4) A
 /// storage instance's authority to read, for ONE `internal.auz.session_resolve` dispatch from the agent, exactly the
 /// administrative rows one cluster session check needs: the CredentialHashIndex `0x29` row of an access-token hash,

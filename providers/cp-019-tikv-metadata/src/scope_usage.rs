@@ -130,11 +130,8 @@ async fn tally<T: BucketAdminTxn>(txn: &mut T) -> Result<NamespaceUsage, MdError
         // creation (R1 starts counting at the first finite limit, R2 misses a PUT in flight across it), so the bucket
         // is uncounted and its counter, where one exists, only adds to the lower bound
         usage.uncounted_buckets = usage.uncounted_buckets.saturating_add(1);
-        let shard = UsageCounterShardKey {
-            bucket: key.bucket,
-            dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-            shard: 0,
-        };
+        let shard =
+            UsageCounterShardKey::bucket(key.bucket, DimensionCode::LOGICAL_TOTAL_BYTES.0, 0);
         let counts = match txn.get::<UsageCounterShard>(&shard).await {
             Ok(Some(v)) => match u64::try_from(v.record.committed) {
                 Ok(c) => Some((c, v.record.reserved)),

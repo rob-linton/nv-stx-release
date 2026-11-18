@@ -303,6 +303,7 @@ message AuditDetails {
     BakDestinationGranted bak_destination_granted = 589826;           // 0x00090002, SEAM-24 (S4.18 B4)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
+    AdmBudgetGrantIssued adm_budget_grant_issued = 458779;            // 0x0007001B, SEAM-21 (S4.19 T3)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -474,6 +475,18 @@ message MgtNamespaceLimitsUpdated {
   uint64 from_generation = 2;                   // the replaced generation (0: the namespace had none)
   uint64 to_generation = 3;                     // from_generation + 1
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
+}
+
+// adm.budget_grant.issued (S4.19 T3; SEAM-21 §3.8.2 content; nv-stx3 as SEAM-18 owner, 18 November 2026, code first
+// under pilot): the infrastructure authority issued a namespace's BudgetGrant at its next grant generation, written by
+// CP-019 in the issuing infrastructure transaction of a namespace limits PUT. Envelope: infrastructure T2 (system-scope
+// stream, partition 0), so the tenant and namespace appear only here. Ids only: never a limit value or an amount.
+message AdmBudgetGrantIssued {
+  bytes tenant_id = 1;                          // 16 B, the SEAM-02 TenantId; required, never all zero
+  bytes namespace_id = 2;                       // 16 B, the SEAM-02 NamespaceId; required, never all zero
+  bytes grant_id = 3;                           // 16 B, the SEAM-02 GrantId (0x00B1); required, never all zero
+  uint64 grant_generation = 4;                  // the issued grant's generation; >= 1
+  bytes actor = 5;                              // 16 B, the PUT's PrincipalId; required, never all zero
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage

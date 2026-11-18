@@ -32,11 +32,7 @@ fn with_bucket(mem: &Mem, b: u8, name: &[u8]) {
 /// Writes bucket `b`'s `logical_total_bytes` counter as object-io's slice-2 path does (shard 0).
 fn with_counter(mem: &Mem, b: u8, committed: i64, reserved: u64) {
     let s = scope(NS, OWNER, None);
-    let key = UsageCounterShardKey {
-        bucket: bucket(b),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard: 0,
-    };
+    let key = UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, 0);
     let shard = UsageCounterShard {
         scope_kind: nv_stx_metadata::records::quota::SCOPE_KIND_BUCKET,
         scope_id: bucket(b).as_bytes().to_vec(),
@@ -101,13 +97,9 @@ fn s419c_uncounted_buckets_make_the_usage_partial_with_a_lower_bound() {
     with_counter(&mem, 0x30, 100, 5);
     // a counter row no CP-019 writer would store
     let s = scope(NS, OWNER, None);
-    let bad = UsageCounterShardKey {
-        bucket: bucket(0x32),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard: 0,
-    }
-    .encode(&s)
-    .unwrap();
+    let bad = UsageCounterShardKey::bucket(bucket(0x32), DimensionCode::LOGICAL_TOTAL_BYTES.0, 0)
+        .encode(&s)
+        .unwrap();
     mem.insert_value(bad, vec![1, 2, 3]);
     let u = usage_of(&mem, actor()).unwrap();
     assert_eq!(u.buckets, 3);

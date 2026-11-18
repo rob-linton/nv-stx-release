@@ -3411,7 +3411,11 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
-    out.push(("s21_abandon_race", s21_abandon_race(auth, &a, bucket).await));
+    // (S4.19 T3) boxed: the scoped QuotaReservationKey grew this future past clippy's large_futures bound
+    out.push((
+        "s21_abandon_race",
+        Box::pin(s21_abandon_race(auth, &a, bucket)).await,
+    ));
     out.push((
         "s22_writer_lock_ahead",
         s22_writer_lock_ahead(auth, raw, &a, bucket).await,

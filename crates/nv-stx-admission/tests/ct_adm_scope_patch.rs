@@ -225,8 +225,18 @@ fn ct_adm_scope_view_reports_configured_and_pending_never_applied() {
         (LimitsScope::Namespace, "namespace"),
     ] {
         for g in [0u64, 5] {
-            let v: serde_json::Value =
-                serde_json::from_slice(&scope_view(scope, &reg, g, &configured).unwrap()).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(
+                &scope_view(
+                    scope,
+                    &reg,
+                    g,
+                    &configured,
+                    None,
+                    nv_stx_admission::scope::ApplyState::Pending,
+                )
+                .unwrap(),
+            )
+            .unwrap();
             assert_eq!(v["scope"], name);
             assert_eq!(v["configured_generation"], g.to_string());
             assert_eq!(v["etag"], format!("\"lim-{g}\""));
@@ -243,6 +253,40 @@ fn ct_adm_scope_view_reports_configured_and_pending_never_applied() {
             assert_eq!(uploads, scope == LimitsScope::Namespace, "{name}");
         }
     }
+}
+
+/// S4.19 T3 (SEAM-21 §3.8.3): the view reports the configured generation and the enforced one side by side, with the
+/// caller's `apply_state`. ALLOW: an accepted grant at generation 2 under configured generation 5 shows
+/// `enforced_generation` `"2"`, `configured_generation` `"5"`, `apply_state` `"pending"`. DENY: no enforced record is
+/// `"0"`, never the configured generation; every state renders its own word.
+#[test]
+fn s419_t3_scope_view_reports_both_generations_and_the_apply_state() {
+    use nv_stx_admission::scope::{ApplyState, LimitsScope, scope_view};
+    let reg = DimensionRegistry::production();
+    let mut configured = BTreeMap::new();
+    configured.insert(TOTAL, terms(LimitValue::Max(7)));
+    let view = |enforced, state| -> serde_json::Value {
+        serde_json::from_slice(
+            &scope_view(
+                LimitsScope::Namespace,
+                &reg,
+                5,
+                &configured,
+                enforced,
+                state,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let v = view(Some(2), ApplyState::Pending);
+    assert_eq!(v["configured_generation"], "5");
+    assert_eq!(v["enforced_generation"], "2");
+    assert_eq!(v["apply_state"], "pending");
+    assert_eq!(v["etag"], "\"lim-5\"");
+    assert_eq!(view(None, ApplyState::Pending)["enforced_generation"], "0");
+    assert_eq!(view(Some(5), ApplyState::Applied)["apply_state"], "applied");
+    assert_eq!(view(Some(1), ApplyState::Failed)["apply_state"], "failed");
 }
 
 /// S4.19 slice (c), the SEAM-21 owner's ruling (B) of 14 November 2026, condition 1: the usage view lists the one

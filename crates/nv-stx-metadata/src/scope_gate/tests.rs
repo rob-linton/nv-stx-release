@@ -1026,13 +1026,18 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
                     ),
                     // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
                     // 0x61 by get; DENY: any put or delete of either, a range read of 0x61
+                    // (S4.19 T3) and the grant install: GrantInstance 0x62 get and put, a 0x61 put (the key pins of
+                    // `tests_budget_grant.rs` keep it to the scope's own 0x03 shards; a bucket shard put stays refused
+                    // below); still no delete of either and no range read of 0x61. (S4.19 T3 orchestration) the
+                    // `/limits` read's range read of 0x62 (`scan_of` keeps it to a namespace target)
                     DomainClass::Namespace => matches!(
                         (family, op),
                         (0x0B, Get | Put)
                             | (0x70, Put)
                             | (0x71, Get | Put)
                             | (0x03, Get | Scan)
-                            | (0x61, Get)
+                            | (0x61, Get | Put)
+                            | (0x62, Get | Put | Scan)
                     ),
                     _ => false,
                 };
@@ -1045,7 +1050,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    assert_eq!(admitted, 20);
+    assert_eq!(admitted, 24);
     let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
@@ -1128,11 +1133,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
         use crate::records::quota::UsageCounterShard;
         use nv_stx_types::id::BucketId;
         let bucket = BucketId::from_bytes([0x30; 16]).unwrap();
-        let counter = UsageCounterShardKey {
-            bucket,
-            dimension: 0x0004,
-            shard: 0,
-        };
+        let counter = UsageCounterShardKey::bucket(bucket, 0x0004, 0);
         g.get::<UsageCounterShard>(&counter.encode(&s).unwrap())
             .unwrap();
         g.get::<BucketRecord>(&BucketRecordKey { bucket }.encode(&s).unwrap())
@@ -1227,11 +1228,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     use crate::records::quota::UsageCounterShard;
     let s = scope(ScopePurpose::MeteringReconcile, 2);
     let mut g = ScopeGate::new(&s).unwrap();
-    let shard = UsageCounterShardKey {
-        bucket: BucketId::from_bytes([3; 16]).unwrap(),
-        dimension: 1,
-        shard: 0,
-    };
+    let shard = UsageCounterShardKey::bucket(BucketId::from_bytes([3; 16]).unwrap(), 1, 0);
     let own = shard.encode(&s).unwrap();
     // ALLOW
     g.get::<UsageCounterShard>(&own).unwrap();
@@ -1290,6 +1287,7 @@ every_purpose! {
     AdminAuditSeal,
     BackupPolicyAdmin,
     BackupRead,
+    BudgetGrantAdmin,
     BucketAdmin,
     Catalog,
     ClusterAccountLookup,
@@ -1843,3 +1841,7 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     // harness: every other purpose was tried with both operations
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
 }
+
+// S4.19 T3: the BudgetGrantAdmin gate and the LimitsAdmin install (nv-stx5's C5)
+#[path = "tests_budget_grant.rs"]
+mod budget_grant;

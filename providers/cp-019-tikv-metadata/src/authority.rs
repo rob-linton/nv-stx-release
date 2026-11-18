@@ -1106,6 +1106,16 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
         }
+        // SEAM-03 INV-MD-05: (S4.19 T3) an infrastructure value (a BudgetGrant 0x0A row, an infrastructure audit
+        // 0x12/0x13 row) written under a BudgetGrantAdmin scope carries the all-zero owner §3.5 requires of the domain,
+        // although the scope names its tenant (the key does)
+        (DomainClass::Infrastructure, Some(_), None)
+            if R::DOMAIN == DomainClass::Infrastructure
+                && scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::BudgetGrantAdmin =>
+        {
+            ([0u8; 16], [0u8; 16])
+        }
         // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
         // also when a namespace target's limits scope writes it beside that namespace's own rows
         (_, Some(t), _)
@@ -5165,6 +5175,9 @@ impl GuardedTxn for TikvTxn<'_> {
         // the lead when named, a resume key only inside them); bounded by `limit` (INV-MD-08); read at the start
         // timestamp, never locked
         let b = r.bounds(&self.scope)?;
+        // SEAM-03 INV-MD-07: (S4.19 T3) the gate checks the built range and the limit against its own pins (a
+        // BudgetGrantAdmin scope's one tenant prefix and its cap); every other purpose passes unchanged
+        self.gate.scan_bounded::<R>(&b, limit)?;
         let pairs = self
             .txn
             .scan(b.start..b.end, limit)

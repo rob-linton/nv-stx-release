@@ -28,10 +28,7 @@ fn reservation(mem: &Mem, c: &RequestContext, bucket: BucketId, id: u8, amount: 
     put_row(
         mem,
         c,
-        &QuotaReservationKey {
-            bucket,
-            reservation,
-        },
+        &QuotaReservationKey::bucket(bucket, reservation),
         &QuotaReservation {
             reservation_id: reservation.as_bytes().to_vec(),
             kind: RESERVATION_KIND_PUT_OBJECT,
@@ -51,11 +48,7 @@ fn reservation(mem: &Mem, c: &RequestContext, bucket: BucketId, id: u8, amount: 
 }
 
 fn shard_key(bucket: BucketId) -> UsageCounterShardKey {
-    UsageCounterShardKey {
-        bucket,
-        dimension: 4,
-        shard: 0,
-    }
+    UsageCounterShardKey::bucket(bucket, 4, 0)
 }
 
 fn shard(mem: &Mem, c: &RequestContext, bucket: BucketId) -> (i64, u64) {
@@ -68,10 +61,7 @@ fn shard(mem: &Mem, c: &RequestContext, bucket: BucketId) -> (i64, u64) {
 }
 
 fn present(mem: &Mem, c: &RequestContext, bucket: BucketId, id: u8) -> bool {
-    let k = QuotaReservationKey {
-        bucket,
-        reservation: ReservationId::from_bytes([id; 16]).unwrap(),
-    };
+    let k = QuotaReservationKey::bucket(bucket, ReservationId::from_bytes([id; 16]).unwrap());
     mem.rows
         .lock()
         .unwrap()

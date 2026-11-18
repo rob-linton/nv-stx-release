@@ -152,6 +152,15 @@
 //! every range read must lie inside one partition of the family under that header ([`ScopeGate::scan_range`]): an
 //! unbounded or foreign-prefix range is refused before the store sees it. Every other family and domain, every marker
 //! (both scopes are self-marked) and the unchecked operations are refused.
+//!
+//! (S4.19, WP-D3-19 task 3; nv-stx5's SEAM-03 C2 rules) [`ScopePurpose::BudgetGrantAdmin`] reaches its tenant's
+//! infrastructure BudgetGrant `0x0A` rows (its own grant and the tenant envelope by exact key; the tenant prefix by one
+//! bounded range read), the infrastructure audit partition 0 (`0x12` insert-if-absent, `0x13` get and
+//! insert-if-absent or compare-and-set) and three exact administrative point gets; the pins are in `budget`. A
+//! namespace target's [`ScopePurpose::LimitsAdmin`] also installs an accepted grant: GrantInstance `0x62` get and
+//! insert-if-absent or compare-and-set, and its OWN namespace's UsageCounterShard `0x61` rows (`scope_kind` `0x03`) by
+//! get and insert-if-absent or compare-and-set; a bucket shard (`0x04`) stays read-only and another namespace's shard
+//! is refused.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -164,9 +173,11 @@ use crate::authority::BACKUP_KIND_POLICY;
 use crate::authority::FAMILY_ADMIN_IDEMPOTENCY;
 use crate::authority::FAMILY_BACKUP_RECORD;
 use crate::authority::FAMILY_BUCKET_RECORD;
+use crate::authority::FAMILY_BUDGET_GRANT;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
 use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
 use crate::authority::FAMILY_DESTINATION;
+use crate::authority::FAMILY_GRANT_INSTANCE;
 use crate::authority::FAMILY_IDEMPOTENCY;
 use crate::authority::FAMILY_JOB;
 use crate::authority::FAMILY_JOB_IDEMPOTENCY_INDEX;
@@ -213,6 +224,7 @@ use crate::records::cluster_session::{
 };
 use crate::records::idempotency::IdempotencyRecord;
 use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
+use crate::records::infra_audit::{FAMILY_INFRA_AUDIT_EVENT, FAMILY_INFRA_AUDIT_HEAD};
 use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
 use crate::records::outbox::OutboxConsumer;
 use crate::records::role_binding::{
@@ -259,6 +271,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
         ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
             | ScopePurpose::BackupPolicyAdmin
+            | ScopePurpose::BudgetGrantAdmin
             | ScopePurpose::ClusterAccountLookup
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::ClusterSessionIssue
@@ -409,6 +422,27 @@ pub fn family_admitted(
             _ => false,
         };
     }
+    if purpose == ScopePurpose::BudgetGrantAdmin {
+        // SEAM-03 INV-MD-02: (S4.19 T3, nv-stx5's C2 rules) its tenant's BudgetGrant 0x0A rows (point get, put, the one
+        // bounded tenant range read), the infrastructure audit partition 0 (event put, head get and put) and the three
+        // exact administrative point gets; `ScopeGate` pins every key, expect and range (`budget`). No delete, no other
+        // family or domain
+        return match domain {
+            DomainClass::Infrastructure => matches!(
+                (family, op),
+                (FAMILY_BUDGET_GRANT, Get | Put | Scan)
+                    | (FAMILY_INFRA_AUDIT_EVENT, Put)
+                    | (FAMILY_INFRA_AUDIT_HEAD, Get | Put)
+            ),
+            DomainClass::Administrative => {
+                matches!(
+                    family,
+                    FAMILY_LIMITS_CONFIG | FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL
+                ) && op == Get
+            }
+            _ => false,
+        };
+    }
     if purpose == ScopePurpose::IngressGroups {
         // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 3 (b), (c)) infrastructure
         // IngressGroup 0x0B point gets only (`ScopeGate` pins each to one exact key); no range read, no write, no delete,
@@ -457,13 +491,18 @@ pub fn family_admitted(
             // scope's actor and partition 0. (S4.19 slice (c), SEAM-21 owner nv-stx8's ruling (B) of 14 November
             // 2026) the namespace usage read: its own BucketRecord 0x03 rows by point get and range read and their
             // UsageCounterShard 0x61 rows by point get, read only (no put or delete of either)
+            // (S4.19 T3, nv-stx5's C2 rules) and the accepted grant's install: GrantInstance 0x62 get and put, and a
+            // put of the namespace's OWN 0x61 shards only (`ScopeGate` pins scope_kind 0x03 and the scope's namespace;
+            // a 0x04 bucket shard stays read-only). (S4.19 T3 orchestration) and the `/limits` read's range read of its
+            // own namespace's 0x62 rows (the enforced generation; `scan_of` refuses it to a tenant target)
             DomainClass::Namespace => matches!(
                 (family, op),
                 (FAMILY_IDEMPOTENCY, Get | Put)
                     | (FAMILY_OUTBOX_EVENT, Put)
                     | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
                     | (FAMILY_BUCKET_RECORD, Get | Scan)
-                    | (FAMILY_USAGE_COUNTER_SHARD, Get)
+                    | (FAMILY_USAGE_COUNTER_SHARD, Get | Put)
+                    | (FAMILY_GRANT_INSTANCE, Get | Put | Scan)
             ),
             _ => false,
         };
@@ -617,7 +656,16 @@ pub struct ScopeGate {
     /// `LbAdapter` (S4.21 task 5): the key of the own producer's meter `0x0B` row this transaction inserted, if any:
     /// a delete is admitted only beside that insert (the Committed path of an append).
     meter_inserted: Option<Vec<u8>>,
+    /// (S4.19 T3) A `BudgetGrantAdmin` gate's key, expect and range pins (boxed: every transaction carries a gate);
+    /// `None` for every other purpose.
+    budget: Option<Box<budget::BudgetGate>>,
+    /// (S4.19 T3) Whether the scope is a namespace target's `LimitsAdmin` scope: then the namespace of its `header` is
+    /// the one namespace whose `0x61` shards (`scope_kind` `0x03`) it may read and write.
+    limits_ns: bool,
 }
+
+/// (S4.19 T3) The BudgetGrantAdmin pins.
+mod budget;
 
 /// A `0x28` row a revoke read: its value and revision (`None`: absent).
 type SessionSeen = Option<(ClusterSessionRecord, u64)>;
@@ -628,6 +676,10 @@ fn admin_header(scope: AdminScope) -> Result<Vec<u8>, MdError> {
     k.pop();
     Ok(k)
 }
+
+/// SEAM-21 §3.3 `scope_kind` Bucket and Namespace, the first tuple byte of a UsageCounterShard `0x61` key.
+const QUOTA_SCOPE_BUCKET: u8 = 0x04;
+const QUOTA_SCOPE_NAMESPACE: u8 = 0x03;
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
 const PROFILE_PARTITION: [u8; 2] = 0u16.to_be_bytes();
@@ -856,6 +908,12 @@ impl ScopeGate {
                 .flatten(),
             meter_rows: Vec::new(),
             meter_inserted: None,
+            budget: (scope.purpose() == ScopePurpose::BudgetGrantAdmin)
+                .then(|| Box::new(budget::BudgetGate::new(scope))),
+            // only a namespace target's own scope: the shard's namespace is the scope's header namespace
+            limits_ns: scope.purpose() == ScopePurpose::LimitsAdmin
+                && scope.limits_namespace().is_some()
+                && scope.limits_namespace() == n,
         })
     }
 
@@ -922,12 +980,32 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-02: (S4.19 slice (c)) the usage read's own namespace's bucket records and counters, already
             // pinned to the scope's namespace header by `own_key`; `family_admitted` keeps them read-only
-            FAMILY_BUCKET_RECORD | FAMILY_USAGE_COUNTER_SHARD => {
+            FAMILY_BUCKET_RECORD => self.purpose == ScopePurpose::LimitsAdmin,
+            // SEAM-03 INV-MD-02: (S4.19 T3) a counter of one of its buckets (0x04; `put` keeps those read-only) or of
+            // its OWN namespace (0x03 and the scope's namespace ID); another namespace's 0x03 shard is refused
+            FAMILY_USAGE_COUNTER_SHARD => {
                 self.purpose == ScopePurpose::LimitsAdmin
+                    && (tail.first() == Some(&QUOTA_SCOPE_BUCKET) || self.own_namespace_shard(tail))
             }
+            // SEAM-03 INV-MD-02: (S4.19 T3) the accepted grant's instance, a namespace target's own namespace only
+            // (`own_key` pinned the header)
+            FAMILY_GRANT_INSTANCE => self.purpose == ScopePurpose::LimitsAdmin && self.limits_ns,
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// (S4.19 T3) Whether a `0x61` key tail (after the family byte) names a shard of this namespace target's OWN
+    /// namespace: `scope_kind` `0x03` then the scope's namespace ID (the last 16 bytes of its namespace header).
+    fn own_namespace_shard(&self, tail: &[u8]) -> bool {
+        let own = self
+            .header
+            .get(self.header.len().saturating_sub(16)..)
+            .filter(|n| n.len() == 16);
+        self.limits_ns
+            && own.is_some()
+            && tail.first() == Some(&QUOTA_SCOPE_NAMESPACE)
+            && tail.get(1..17) == own
     }
 
     /// Under `LbAdapter` (S4.20 slice 1): `key` (of `family`, already checked to be this scope's) is one the meter
@@ -961,6 +1039,13 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        // SEAM-03 INV-MD-02: (S4.19 T3) a BudgetGrantAdmin scope names exactly the keys its pins list
+        if self.purpose == ScopePurpose::BudgetGrantAdmin {
+            return match &self.budget {
+                Some(b) => b.own_key(family, key),
+                None => Err(violation()),
+            };
         }
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) the owner check's administrative reads are pinned to their exact keys
         if let Some(exact) = self.profile_admin_key(family, key) {
@@ -1132,6 +1217,11 @@ impl ScopeGate {
             self.meter_rows.push((key.to_vec(), seen));
             return;
         }
+        // (S4.19 T3) a BudgetGrantAdmin gate remembers each 0x0A and 0x13 row's revision: a compare-and-set's base
+        if let Some(b) = &mut self.budget {
+            b.read(R::FAMILY, key, got.map(|v| v.revision));
+            return;
+        }
         // (S4.21 cluster logout) a ClusterSessionRevoke gate remembers each 0x28 row it point-read: the revoke's base
         if self.purpose == ScopePurpose::ClusterSessionRevoke && R::FAMILY == FAMILY_SESSION {
             let seen = got.and_then(|v| session_of(&v.record).map(|s| (s, v.revision)));
@@ -1178,6 +1268,15 @@ impl ScopeGate {
             && R::DOMAIN == DomainClass::Administrative
             && R::FAMILY == FAMILY_ROLE_BINDING
             && !self.limits_tenant
+        {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: (S4.19 T3 orchestration) only a NAMESPACE target's LimitsAdmin scope range-reads its own
+        // namespace's GrantInstance 0x62 rows (the codec builds the bounds under its namespace header); a tenant target
+        // never does
+        if self.purpose == ScopePurpose::LimitsAdmin
+            && R::FAMILY == FAMILY_GRANT_INSTANCE
+            && !self.limits_ns
         {
             return Err(violation());
         }
@@ -1228,6 +1327,23 @@ impl ScopeGate {
         Ok(())
     }
 
+    /// (S4.19 T3) Before a typed range read of `R` (`GuardedTxn::scan`) over the bounds the codec built, with its
+    /// `limit`: under `BudgetGrantAdmin` the range must be exactly its tenant's BudgetGrant `0x0A` prefix (a resume
+    /// start inside it) and `limit` at most [`crate::authority::MAX_BUDGET_GRANT_SCAN`] + 1; every other purpose is
+    /// unchanged (its range is the codec's and its limit `check_scan_limit`'s). Every `GuardedTxn::scan` implementor
+    /// calls it after [`Self::scan_of`] and [`crate::authority::ScopedRange::bounds`].
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` under `BudgetGrantAdmin` for another family, range or a limit above the cap.
+    // SEAM-03 INV-MD-07: (S4.19 T3) the gate checks the range against its own pins, independent of the codec's bounds
+    // SEAM-03 INV-MD-08: (S4.19 T3) the per-tenant cap is enforced here, where the limit is seen
+    pub fn scan_bounded<R: Record>(&self, range: &KeyRange, limit: u32) -> Result<(), MdError> {
+        match &self.budget {
+            Some(b) => b.scan(R::FAMILY, range, limit),
+            None => Ok(()),
+        }
+    }
+
     /// Before a write of `v` (`R`) at `key`. `expected` is the compare-and-set revision of `put_if_revision`
     /// (`Some(None)`: expected absent) and `None` for a plain `put`.
     ///
@@ -1245,6 +1361,13 @@ impl ScopeGate {
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (S4.19 T3) a BudgetGrantAdmin write is insert-if-absent or a compare-and-set at the revision
+        // this transaction read, per key (`budget`); never an unconditional put
+        if let Some(b) = &self.budget {
+            b.put(R::FAMILY, key, expected)?;
+            self.wrote = true;
+            return Ok(());
+        }
         // SEAM-03 INV-MD-61: (S4.20 slice 1) the meter append inserts its events and its idempotency record, never
         // overwrites; the partition head moves only by compare-and-set at the revision read (INV-MD-31)
         if self.purpose == ScopePurpose::LbAdapter {
@@ -1330,6 +1453,16 @@ impl ScopeGate {
                 // SEAM-03 INV-MD-02: (S4.2-B) the T2 head moves by compare-and-set after its locking read (a tenant
                 // target only: `own_key` pinned the key); the event and the AdminIdempotency record are inserted
                 FAMILY_ADMIN_AUDIT_HEAD => expected.is_some() && self.limits_tenant,
+                // SEAM-21 INV-ADM-03: (S4.19 T3) the accepted grant's install: its instance and its OWN namespace's
+                // shards, inserted or moved by compare-and-set; a bucket shard (0x04) is never written here
+                FAMILY_GRANT_INSTANCE => expected.is_some(),
+                FAMILY_USAGE_COUNTER_SHARD => {
+                    expected.is_some()
+                        && self.own_namespace_shard(
+                            key.get(self.header.len().saturating_add(1)..)
+                                .unwrap_or_default(),
+                        )
+                }
                 _ => expected == Some(None),
             };
             if !ok {
@@ -1495,6 +1628,8 @@ impl ScopeGate {
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
+            // (S4.19 T3) self-marked: the infrastructure domain has no marker row
+            | ScopePurpose::BudgetGrantAdmin
             | ScopePurpose::NamespaceAuthzRead
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit

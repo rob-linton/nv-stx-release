@@ -1353,3 +1353,20 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#TopMembershipChanged"
 owner_seam     = "SEAM-11"
 arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.6 (top.membership.changed, infrastructure, A1); SEAM-11 membership (S6.23 design rev 2 §3 M6)"
+
+# (S4.19 budget grants; nv-stx3 as SEAM-18 owner, 18 Nov 2026, code first under pilot): the infrastructure authority
+# issued a namespace's BudgetGrant (SEAM-21 §3.8.2) at its next grant generation. Written by CP-019 in the issuing
+# infrastructure transaction of a namespace limits PUT, on the infrastructure T2 stream (families 0x12/0x13, partition
+# 0, as `top.membership.changed`), so the grant and its record commit together or not at all. Envelope at system scope
+# (no tenant or namespace outside `details`, SEAM-18 0.16); actor the PUT's principal; target the grant; action = MGT
+# audit code 122 (a non-route sub-step of `metadata.namespace_limits.update`), origin ROUTE. Details ids only: the
+# tenant, the namespace, the grant, its generation and the actor; never a limit value or amount. Code 0x0007001B:
+# 0x00070019 is S4.2-C's (`system grant`) and 0x0007001A S4.19's bucket ownership transfer.
+[[kind]]
+code           = 0x0007001B
+name           = "adm.budget_grant.issued"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#AdmBudgetGrantIssued"
+owner_seam     = "SEAM-21"
+arch_source    = "MVP §6 L458 (infrastructure allocates fenced namespace budgets); ADMIN §3 L106 (every administrative mutation is audited); SEAM-21 §3.8.2"

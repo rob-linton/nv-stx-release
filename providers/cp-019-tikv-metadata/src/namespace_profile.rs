@@ -256,7 +256,7 @@ fn denied() -> MdError {
 /// Whether a read failed on the record itself (it does not decode, is stamped for another owner, needs a capability or
 /// schema this reader lacks, or sits under a key it does not name), as opposed to the store: such a fault is answered
 /// as the owner check's denial, never as a code that tells it apart (nv-stx7's ruling C).
-fn record_fault(e: &MdError) -> bool {
+pub(crate) fn record_fault(e: &MdError) -> bool {
     const FAULTS: [ErrorCode; 5] = [
         md::MD_VALUE_MALFORMED,
         md::MD_OWNERSHIP_MISMATCH,
