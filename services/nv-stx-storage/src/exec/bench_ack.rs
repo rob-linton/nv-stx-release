@@ -2999,17 +2999,23 @@ fn settle_with(
     // answer published late (after a newer PUT of the key committed) never replaces the newer version. S6.23 (XO design
     // B): a released node's held write (the replay sets `HeadOrderedBefore` on a release-era job) is also never
     // published over an emptied head it cannot order (no DELETE stamp), nor over an absent head the md.cleared_at gate
-    // does not vouch for (its `absent_after`, kept as the replay set it)
+    // does not vouch for (its `absent_after`, kept as the replay set it), nor (S6.23 (b2)) while its bucket's
+    // UnstampedDeleteMark is within `mark_window` of the answer
     let absent_after = match job.put.conditional {
-        PutCondition::HeadOrderedBefore { absent_after, .. } => Some(absent_after),
+        PutCondition::HeadOrderedBefore {
+            absent_after,
+            mark_window,
+            ..
+        } => Some((absent_after, mark_window)),
         _ => None,
     };
     let ordered = absent_after.is_some();
     let guarded = PutRequest {
         conditional: match absent_after {
-            Some(absent_after) => PutCondition::HeadOrderedBefore {
+            Some((absent_after, mark_window)) => PutCondition::HeadOrderedBefore {
                 at: job.committed_at_ns,
                 absent_after,
+                mark_window,
             },
             None => PutCondition::HeadOlderThan(job.committed_at_ns),
         },

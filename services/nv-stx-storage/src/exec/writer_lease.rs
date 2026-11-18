@@ -130,6 +130,16 @@ pub(crate) trait LeasePort: Send + Sync {
     ) -> Result<LeaseCas, NvStxError> {
         Ok(LeaseCas::Fenced)
     }
+    /// S6.23 (b2), the SEAM-03 owner's join declaration: at this process's start, before its first acquire and whether
+    /// or not its node is a member, writes `node`'s NodeMdCapabilities row at generation 0 for `instance` while the node
+    /// has no MemberLease row (CP-019 `advertise_md_capabilities`). Answers whether it was written; a port without it
+    /// writes nothing.
+    ///
+    /// # Errors
+    /// The metadata store's (the start goes on: its acquire advertises at generation ≥ 1).
+    fn advertise(&self, _node: NodeId, _instance: [u8; 16]) -> Result<bool, NvStxError> {
+        Ok(false)
+    }
 }
 
 /// What [`WriterLease::renew_once`] did.
@@ -741,6 +751,15 @@ pub(crate) fn spawn_renewals(
     std::thread::Builder::new()
         .name("writer-lease".into())
         .spawn(move || {
+            // S6.23 (b2): the join declaration, once, before the first acquire (a failure only leaves the acquire to
+            // advertise: an add under the S6.23 floor before it is refused, never admitted blind)
+            match port.advertise(lease.node(), lease.instance) {
+                Ok(written) => tracing::debug!(written, "S6.23 (b2): md capabilities advertised"),
+                Err(e) => tracing::warn!(
+                    code = %e.code(),
+                    "S6.23 (b2): this node's md capabilities could not be advertised before its first acquire"
+                ),
+            }
             loop {
                 let r = renew_and_join(&lease, &*port, join.as_ref());
                 lease.note_lapse();
@@ -849,6 +868,16 @@ pub(crate) fn renew_and_join(
                         lease.note_one_sync_off("the cluster membership record is gone");
                     }
                 }
+                // S6.23 (b2): a joined process holding its renewed lease writes the S6.23 floor once every member
+                // advertises md.delete-mark (never above this binary's protocol)
+                if r == Renewal::Renewed
+                    && lease.joined()
+                    && rec.as_ref().is_some_and(|(s, _)| {
+                        s.protocol_floor <= super::membership::MEMBERSHIP_PROTOCOL
+                    })
+                {
+                    super::membership::floor_pass(j);
+                }
             }
             Err(e) => {
                 lease.note_members(None);
@@ -954,5 +983,13 @@ impl LeasePort for MdLease {
             );
         }
         Ok(cas_of(cas))
+    }
+
+    fn advertise(&self, node: NodeId, instance: [u8; 16]) -> Result<bool, NvStxError> {
+        self.rt.block_on(
+            self.meta
+                .authority()
+                .advertise_md_capabilities(node, instance),
+        )
     }
 }

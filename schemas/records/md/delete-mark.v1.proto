@@ -1,0 +1,33 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record bodies (S6.23 (b2), the SEAM-03 owner's yes of 18 November 2026): pilot allocations in MD's
+// 0x03xx range, `schema_version` 1. Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Field
+// numbers are never reused.
+//
+// - UnstampedDeleteMark, namespace family 0x1C, tuple `bucket_id:id128` (key `01 30 <tenant> <namespace> 1C
+//   <bucket_id>`): one row per bucket, written in the SAME transaction as every head-clearing write in the bucket that
+//   carries no order stamp, when the row is absent or its TSO is at or below the write's start TSO minus the writer's
+//   renewal interval (monotone, never lowered). A late publication of a released node's answered PUT over a key with no
+//   current version is held while mark + renewal interval > the answer's order time, read in the publication
+//   transaction. The value header names no required capability; the header's owner is the bucket's namespace, and the
+//   key's bucket must equal `bucket` (R9).
+// - DeleteMarkFloor, infrastructure family 0x24, no tuple (key `01 10 24`): the cluster's one S6.23 floor,
+//   insert-only (record revision 1) and never deleted, written only by a transaction whose own snapshot finds every
+//   member advertising md.cleared_at (0x0006) and md.delete-mark (0x0007) at its current lease. The header's owner is
+//   all-zero (infrastructure, INV-MD-05).
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0348, namespace family 0x1C.
+message UnstampedDeleteMark {
+  bytes bucket = 1;                  // the BucketId the row is stored under, 16 B, never all-zero
+  uint64 unstamped_delete_at_tso = 2; // the start TSO of the latest marked head-clearing write with no order stamp,
+                                      // non-zero
+}
+
+// 0x0349, infrastructure family 0x24.
+message DeleteMarkFloor {
+  uint64 floor_tso = 1;              // the start TSO of the transaction that wrote the floor, non-zero
+}
