@@ -91,9 +91,20 @@ pub(crate) struct Mem {
     /// (S4.7 slice 5) When set, what an unlocked read (`get`, `scan`) sees: a start-timestamp snapshot taken before
     /// another transaction committed, as TiKV's; a locking read (`get_for_update`) still sees the latest rows.
     frozen: Mutex<Option<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    /// (S4.21 task 5) When set ([`Mem::gated`]), each transaction asks the real `ScopeGate` before every point read,
+    /// put and delete and shows it every point read's answer, in `TikvTxn`'s order. Off by default (the family rule
+    /// only), so every other test sees the double unchanged.
+    gated: bool,
 }
 
 impl Mem {
+    /// (S4.21 task 5) A store whose transactions run the real `ScopeGate`, as `TikvTxn` does.
+    pub(crate) fn gated() -> Self {
+        Self {
+            gated: true,
+            ..Self::default()
+        }
+    }
     /// (S4.7 slice 5) Freezes what unlocked reads see at the rows as they are now, until [`Mem::thaw`].
     pub(crate) fn freeze(&self) {
         *self.frozen.lock().unwrap() = Some(self.snapshot());
@@ -203,14 +214,20 @@ pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     writes: Vec<Write>,
-    /// (S4.2-B) The real `ScopeGate`, for a tenant target's LimitsAdmin scope only.
+    /// The real gate of this transaction's scope, on a [`Mem::gated`] store, and (S4.2-B) always for a tenant target's
+    /// LimitsAdmin scope.
     gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
 }
 
 impl MemTxn<'_> {
-    fn read<R: Record>(&self, k: &R::Key, locked: bool) -> Result<Option<Versioned<R>>, MdError> {
+    fn read<R: Record>(
+        &mut self,
+        k: &R::Key,
+        locked: bool,
+    ) -> Result<Option<Versioned<R>>, MdError> {
         self.mem.reads.fetch_add(1, Ordering::SeqCst);
         let key = k.encode(&self.scope)?;
+        // TikvTxn's order: the purpose's gate before the store is asked
         if let Some(g) = &self.gate {
             g.get::<R>(&key)?;
         }
@@ -224,9 +241,13 @@ impl MemTxn<'_> {
         } else {
             self.mem.visible().get(&key).cloned()
         };
-        bytes
+        let got = bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
-            .transpose()
+            .transpose()?;
+        if let Some(g) = &mut self.gate {
+            g.read::<R>(&key, got.as_ref());
+        }
+        Ok(got)
     }
 
     fn queue<R: Record>(
@@ -251,9 +272,10 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(&self.scope)?;
+        // (S4.21 task 5) TikvTxn's `queue`: every put and delete passes the real gate on a gated store
         if let Some(g) = &mut self.gate {
             match v {
-                Some(v) => g.put::<R>(
+                Some(v) => g.put(
                     &key,
                     v,
                     match expect {
@@ -521,15 +543,18 @@ impl MetadataAuthority for Mem {
     async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<MemTxn<'_>, MdError> {
         opts.check()?;
         self.begins.fetch_add(1, Ordering::SeqCst);
+        // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
+        // `TikvTxn` does, even on an ungated store; other scopes are gated only on a `Mem::gated` store
+        let gate = if self.gated || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope) {
+            Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
+        } else {
+            None
+        };
         Ok(MemTxn {
             mem: self,
             scope: scope.clone(),
             writes: Vec::new(),
-            // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
-            // `TikvTxn` does; the other scopes keep the double's family-only check
-            gate: nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
-                .then(|| nv_stx_metadata::scope_gate::ScopeGate::new(scope))
-                .transpose()?,
+            gate,
         })
     }
 

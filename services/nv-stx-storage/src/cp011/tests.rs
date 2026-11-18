@@ -250,3 +250,147 @@ fn the_store_registry_adds_exactly_aes_256_gcm_v1() {
     assert!(!r.accepts(ReprField::Compression, repr::ENCRYPTION_AES_256_GCM, 1));
     assert!(!r.accepts(ReprField::Compression, 0x0102, 1));
 }
+
+/// A record header as a sealed PUT leaves it: the suite and its envelope TLVs (values no KMS ever sees here).
+fn sealed_header(len: u64) -> RecordHeaderV1 {
+    let mut sealed = header(len);
+    sealed.encryption_code = SUITE.code;
+    sealed.tlvs.extend([
+        Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: vec![0x11; 40],
+        },
+        Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            value: vec![0; 32],
+        },
+        Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x33; 72],
+        },
+    ]);
+    sealed
+}
+
+/// S4.12b part (b), nv-stx7's R3 and condition 5: a KMS refusal that says the key cannot be released now
+/// (`KEY_UNAVAILABLE`, which is also a destroyed version, `NAMESPACE_INACTIVE`, `KEY_REVOKED`, and the busy
+/// `RATE_LIMITED` and `UNAVAILABLE`) is `KeyUnavailable`, never an integrity failure; every refusal of the envelope
+/// itself (`ENVELOPE_INVALID`, `NAMESPACE_MISMATCH`, `DENIED_POLICY`, `MODE_NOT_PERMITTED`) stays `Authentication`.
+#[test]
+fn s412b_r3_a_kms_refusal_that_is_not_the_envelopes_integrity_is_key_unavailable() {
+    let cases = [
+        (KeyStatus::KeyUnavailable, Some(false)),
+        (KeyStatus::NamespaceInactive, Some(false)),
+        (KeyStatus::KeyRevoked, Some(false)),
+        (KeyStatus::RateLimited, Some(true)),
+        (KeyStatus::Unavailable, Some(true)),
+        (KeyStatus::EnvelopeInvalid, None),
+        (KeyStatus::NamespaceMismatch, None),
+        (KeyStatus::DeniedPolicy, None),
+        (KeyStatus::ModeNotPermitted, None),
+    ];
+    for (status, want) in cases {
+        match (unwrap_refusal(status), want) {
+            (OpenError::KeyUnavailable { busy }, Some(b)) => assert_eq!(busy, b, "{status:?}"),
+            (OpenError::Authentication, None) => {}
+            (got, _) => panic!("{status:?}: {got:?}, expected {want:?}"),
+        }
+    }
+}
+
+/// S4.12b part (b), nv-stx7's conditions 1, 2 and test (d), R4, against a configured data-KMS nothing serves (so any
+/// session attempt shows in its status).
+/// - DENY: a plain PARITY_SCRUB context (no bucket) is refused on both doors (`open`, `open_for_scrub`) with
+///   `ERR_CONCEALED_DENIED`, which no `bucket_keys` answers (its no-bucket answer is `ERR_CONCEALED_NOT_FOUND`); a
+///   SCRUB_OPEN context on the GET's door and a request context on the scrub's door are refused alike; and (R4) a
+///   scrub-open of a header naming another namespace, or no suite, is not authentic. None of them attempted a session:
+///   the status is still `Acquiring`, and no key use is current without a session.
+/// - ALLOW: the kernel's SCRUB_OPEN context on the scrub's door reaches the key path, which fails closed (unreachable),
+///   leaving zeros.
+#[test]
+fn s412b_d_a_parity_scrub_context_never_reaches_bucket_keys_or_unwrap_deks() {
+    use crate::exec::audit_sealer::run_tests::{parity_scrub_ctx_of, scrub_open_ctx_of};
+    let keys = configured_keys("scrub-d");
+    let opener = Cp011Opener::new(keys.clone());
+    let gcm = encrypted(SUITE);
+    let plain_scrub = parity_scrub_ctx_of(&gcm);
+    assert!(
+        plain_scrub.bucket().is_none(),
+        "harness: a plain scrub context"
+    );
+    let scrub_open = scrub_open_ctx_of(&gcm, *gcm.scope(), gcm.bucket().unwrap());
+    assert_eq!(
+        scrub_open.operation(),
+        nv_stx_kernel::authority::op::SCRUB_OPEN
+    );
+    let sealed = sealed_header(8);
+    let denied = |r: Result<(), OpenError>, what: &str| match r {
+        Err(OpenError::Key(e)) => assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{what}"),
+        other => panic!("{what}: {other:?}"),
+    };
+    let mut buf = *b"cipher!!";
+    denied(
+        opener.open(&plain_scrub, &sealed, None, &mut buf),
+        "PARITY_SCRUB on the GET's door",
+    );
+    assert_eq!(buf, [0; 8]);
+    let mut buf = *b"cipher!!";
+    denied(
+        opener
+            .open_for_scrub(&plain_scrub, &sealed, None, &mut buf)
+            .map(|_| ()),
+        "PARITY_SCRUB on the scrub's door",
+    );
+    assert_eq!(buf, [0; 8]);
+    denied(
+        opener.open(&scrub_open, &sealed, None, &mut buf),
+        "SCRUB_OPEN on the GET's door",
+    );
+    denied(
+        opener
+            .open_for_scrub(&gcm, &sealed, None, &mut buf)
+            .map(|_| ()),
+        "a request context on the scrub's door",
+    );
+    // R4: the escrowed header's own facts are read before bucket_keys
+    let mut other_ns = sealed.clone();
+    other_ns.namespace[0] ^= 0x01;
+    let mut raw = sealed.clone();
+    raw.encryption_code = repr::ENCRYPTION_NONE;
+    for (name, h) in [("another namespace", other_ns), ("no suite", raw)] {
+        let mut buf = *b"cipher!!";
+        assert!(
+            matches!(
+                opener.open_for_scrub(&scrub_open, &h, None, &mut buf),
+                Err(OpenError::Authentication)
+            ),
+            "{name}"
+        );
+        assert_eq!(buf, [0; 8], "{name}");
+    }
+    assert_eq!(
+        keys.status(),
+        DataKmsStatus::Acquiring,
+        "no refused context reached UnwrapDeks (no session was attempted)"
+    );
+    assert!(
+        !opener.key_use_current(&scrub_open, KeyUse::at(0)),
+        "no session"
+    );
+    assert!(!opener.key_use_current(&gcm, KeyUse::at(0)));
+    // ALLOW: the scrub-open context reaches the key path, which fails closed here
+    let mut buf = *b"cipher!!";
+    match opener.open_for_scrub(&scrub_open, &sealed, None, &mut buf) {
+        Err(OpenError::Key(e)) => assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE),
+        other => panic!("expected the key path to fail closed, got {other:?}"),
+    }
+    assert_eq!(buf, [0; 8]);
+    assert_eq!(
+        keys.status(),
+        DataKmsStatus::Unavailable(Unavailable::Unreachable),
+        "the scrub-open context reached the KMS"
+    );
+}
