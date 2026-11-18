@@ -56,12 +56,12 @@ const POLL: Duration = Duration::from_millis(20);
 /// Injected per-RPC latency of the load-proxy cases (milliseconds; 2× the heartbeat interval).
 const PROXY_LATENCY_MS: u64 = 100;
 
-type Metrics = openraft::RaftMetrics<u64, EmptyNode>;
+pub(super) type Metrics = openraft::RaftMetrics<u64, EmptyNode>;
 type Signature = Vec<(u64, u64, Option<u64>, Option<u64>, Option<u64>, ServerState)>;
 
 /// Polls the members' metrics every 20 ms until `done` returns a value. Fails as NoData after [`STALL`] without
-/// progress or at [`CAP`]; never fails a case on a fixed deadline.
-async fn wait_progress<T>(
+/// progress or at [`CAP`]; never fails a case on a fixed deadline. Shared with the peer-network cases.
+pub(super) async fn wait_progress<T>(
     rafts: &[(u64, Raft<C>)],
     what: &str,
     mut done: impl FnMut(&[(u64, Metrics)]) -> Option<T>,
@@ -109,10 +109,10 @@ async fn wait_progress<T>(
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> TempDir {
+    pub(super) fn new(tag: &str) -> TempDir {
         let p = std::env::temp_dir().join(format!(
             "nvstx-kms-harness-{}-{tag}-{}",
             std::process::id(),
@@ -121,7 +121,7 @@ impl TempDir {
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
     }
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }

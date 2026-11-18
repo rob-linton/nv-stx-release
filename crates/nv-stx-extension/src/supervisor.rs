@@ -265,12 +265,16 @@ pub struct WorkerSupervisor<L> {
     faults: Vec<FaultArm>,
 }
 
-/// Whether `e` leaves the worker unusable: everything but a typed answer from the hook's author, and the launcher's
-/// own refusal of an input it cannot carry (`ProviderUnavailable`; the session never answers it).
+/// Whether `e` leaves the worker unusable: everything but a typed answer from the hook's author, the launcher's own
+/// refusal of an input it cannot carry (`ProviderUnavailable`; the session never answers it), and (S4.23 piece C) an
+/// answered delivery whose webhook was not delivered (`DependencyUnavailable`: the destination failed, not the worker).
 fn worker_failed(e: &ExtError) -> bool {
     !matches!(
         e,
-        ExtError::HookDenied | ExtError::HookError | ExtError::ProviderUnavailable
+        ExtError::HookDenied
+            | ExtError::HookError
+            | ExtError::ProviderUnavailable
+            | ExtError::DependencyUnavailable
     )
 }
 

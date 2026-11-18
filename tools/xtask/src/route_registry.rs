@@ -852,6 +852,9 @@ fn openapi_operation(row: &Row) -> Value {
             ("ProductDispatch", "agent.mgmt.cluster")
         }
         "product_dispatch" => ("ProductDispatch", "agent.mgmt"),
+        // (S4.22 task 2 slices 2-3) a builtin row served at cluster authority only is agent.mgmt.cluster's too, as a
+        // ProductDispatch one is (agent.mgmt answers it 421)
+        _ if !row.authorities.iter().any(|a| a == "node") => ("Builtin", "agent.mgmt.cluster"),
         _ => ("Builtin", "agent.mgmt"),
     };
     op.insert("x-nv-stx-listener".into(), json!(listener));
@@ -2165,6 +2168,36 @@ mod tests {
                 "{wire}"
             );
         }
+    }
+
+    /// S4.22 task 2 slices 2-3: a builtin row served at cluster authority only is documented on `agent.mgmt.cluster`
+    /// (the namespace metrics row: the agent serves it itself, at cluster authority). PRESERVE: a builtin row with node
+    /// authority, alone or with cluster, stays on `agent.mgmt`.
+    #[test]
+    fn a_cluster_only_builtin_row_is_documented_on_the_cluster_listener() {
+        let at = |authorities: &str| {
+            let raw = row("namespaces.x.get", "GET", "/v1/namespaces/{item_id}/x")
+                .replacen(r#""authorities":["node"]"#, authorities, 1)
+                .replacen(r#""roles":["node.admin"]"#, r#""roles":[]"#, 1);
+            let r: Row = serde_json::from_value(serde_json::from_str(&raw).unwrap()).unwrap();
+            let op = openapi_operation(&r);
+            (
+                op["x-nv-stx-route-class"].clone(),
+                op["x-nv-stx-listener"].clone(),
+            )
+        };
+        assert_eq!(
+            at(r#""authorities":["cluster"]"#),
+            (json!("Builtin"), json!("agent.mgmt.cluster"))
+        );
+        assert_eq!(
+            at(r#""authorities":["node"]"#),
+            (json!("Builtin"), json!("agent.mgmt"))
+        );
+        assert_eq!(
+            at(r#""authorities":["node","cluster"]"#),
+            (json!("Builtin"), json!("agent.mgmt"))
+        );
     }
 
     /// KMS 2e (ii-a2) DENY: a `product_dispatch` row with an unknown role, with no role, or with a stage is refused; a
