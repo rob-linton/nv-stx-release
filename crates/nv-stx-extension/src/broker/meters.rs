@@ -93,9 +93,11 @@ pub struct InvocationCharge {
     /// The bucket the invocation runs for (the binding's bucket).
     pub bucket: Option<BucketId>,
     /// The principal charged for the binding's work (the invoking principal); `None` attributes to `Anonymous`.
-    // DESIGN: SEAM-25 §3.6 charges plugin meters to the "binding principal", which no record names yet (PluginBinding
-    // v1 carries none). Until it does, the series carry SEAM-14 §3.16's `InvocationGrant.principal`, the invoking
-    // principal: the request's verified principal, or the source version's owner for an `object.committed` job.
+    // DESIGN: stands in for SEAM-25 `ChargeTo::BindingPrincipal` (meters 0x0030-0x0033) pending
+    // `PluginBinding.created_by` (nv-stx6, S2.7 chain after #2394; PluginBinding v1 records no principal). Until then
+    // the series carry SEAM-14 §3.16's `InvocationGrant.principal`, the invoking principal (SEAM-25's
+    // `AuthenticatedActor`): the request's verified principal, or the source version's owner for an `object.committed`
+    // job. Metering is off: nothing is billed.
     pub principal: Option<PrincipalId>,
 }
 
