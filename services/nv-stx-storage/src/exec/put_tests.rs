@@ -7607,6 +7607,7 @@ mod bed_rerun {
                             release: None,
                             versioning: None,
                             retention_time: None,
+                            metered: false,
                         },
                     ))
                     .expect("the Complete over the paged part commits");
@@ -8692,6 +8693,7 @@ mod bed_rerun {
                         release: None,
                         versioning: None,
                         retention_time: None,
+                        metered: false,
                     },
                 ));
                 assert_eq!(
@@ -8797,6 +8799,7 @@ mod bed_rerun {
                     release: None,
                     versioning: None,
                     retention_time: None,
+                    metered: false,
                 };
                 let initiated = |mem: &crate::exec::audit_sealer::run_tests::Mem| {
                     mem.rows_of::<MultipartUpload>()
@@ -10316,6 +10319,7 @@ mod bed_rerun {
                             versioning: None,
                             marker_generation: None,
                             bypass_governance: false,
+                            metered: false,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -10440,6 +10444,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect("the DELETE commits");
@@ -10638,6 +10643,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect("the DELETE commits");
@@ -10875,6 +10881,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect_err("the DELETE's reconcile fails");
