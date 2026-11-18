@@ -292,7 +292,8 @@ pub fn row_dependency(operation: &str) -> Option<HostDependency> {
         | "system.plugin_installations.update"
         | "system.plugin_installations.delete"
         | "system.plugin_installations.revoke"
-        | "system.plugin_installations.get" => Some(HostDependency::PackagesStore),
+        | "system.plugin_installations.get"
+        | "system.plugin_installations.list" => Some(HostDependency::PackagesStore),
         _ => None,
     }
 }
@@ -974,9 +975,9 @@ mod tests {
             .map(|r| r.operation.0)
             .collect();
         // 7: S1.7 PR-2 adds system.plugin_installations.create; 8 and 9: S2.2 task 5b its update and its view;
-        // 10: 5c the staged-artifact removal; 11: 5d-a the installation removal; 12: the installation revoke;
-        // 13: EX-D0-04 the staged-artifact inspection
-        assert_eq!(named.len(), 13, "{named:?}");
+        // 10: 5c the staged-artifact removal; 11: 5d-a the installation removal; 12: the installation revoke; 13: the
+        // installation list; 14: EX-D0-04 the staged-artifact inspection
+        assert_eq!(named.len(), 14, "{named:?}");
         // the served document keeps an unavailable feature's operations (S4-R6)
         let doc = served_document().unwrap();
         assert_eq!(

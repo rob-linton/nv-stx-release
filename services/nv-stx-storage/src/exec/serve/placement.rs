@@ -31,6 +31,12 @@
 //! allocation ([`WriteGate::compacts`]). So an allocation already past high-water at its first placement still takes
 //! the reclaimer's compaction and repair writes, and loses them only once not even one record fits in usable. A PUT
 //! never sees the reserve: its WRITE scope still follows the `Segment` verdict.
+//!
+//! S4.5 slice 5 (S11:1160): the reserve is also kept across pools. A PUT is refused, with the same `PF_NO_CAPACITY`,
+//! when one more record would take the open pools' summed free capacity below the reserve
+//! ([`cluster_reserve_refusal`]), so a pool that filled its own reserve with repairs spends it for every pool. And
+//! CP-013 proposes, and the kernel validates, the pool a past-high-water pool's data would relocate to
+//! ([`relocation_target`]); the capacity thread logs it once a minute, and S4.4's rebalance moves the data.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,10 +48,11 @@ use nv_stx_errors::{ErrorCode, err, pf};
 use nv_stx_kernel::placement::KernelPlacementGuard;
 use nv_stx_object_io::pipeline::engine::EngineLimits;
 use nv_stx_topology::placement::{
-    AllocationRequest, NamespaceGrantView, NamespacePlacement, NodeLifecycle, NodeView,
-    OpaqueNamespaceRef, OpaquePoolRef, POOL_HIGH_WATER_PCT, PlacementError, PlacementGuard,
-    PlacementPolicy, PlacementReject, PoolCapacityView, PoolState, ProtectionPolicyId,
-    ProtectionPolicyRef, ScopedInventory, TopologySnapshot, WriteClass, ha_claim,
+    AllocationRequest, CLUSTER_REPAIR_RESERVE_PCT, NamespaceGrantView, NamespacePlacement,
+    NodeLifecycle, NodeView, OpaqueNamespaceRef, OpaquePoolRef, POOL_HIGH_WATER_PCT,
+    PlacementError, PlacementGuard, PlacementPolicy, PlacementReject, PoolCapacityView, PoolState,
+    ProtectionPolicyId, ProtectionPolicyRef, RelocationRequest, ScopedInventory, SlotTarget,
+    TopologySnapshot, WriteClass, cluster_reserve_kept, ha_claim,
 };
 use nv_stx_types::generation::{
     ClusterEpoch, NodePlacementEpoch, PlacementGeneration, TopologyGeneration,
@@ -120,6 +127,9 @@ pub(super) enum Refuser {
     CapacityUnreadable,
     /// No placement ran for the allocation (the open pool has no registration row for this node).
     NotPlaced,
+    /// WP-D3-05 slice 5 (S11:1160): one more record would take the open pools' free capacity, summed, below the
+    /// cluster repair reserve. Never kept on an allocation: a PUT's WRITE scopes are refused while it holds.
+    ClusterReserve,
 }
 
 /// A refused placement, as kept on the allocation and logged on every write it refuses.
@@ -154,6 +164,7 @@ impl Refused {
                     PlacementReject::OverHighWater | PlacementReject::ReserveExhausted
                 )
                 | Refuser::CapacityUnreadable
+                | Refuser::ClusterReserve
         )
     }
 
@@ -175,6 +186,7 @@ impl Refused {
             Refuser::Kernel(e) => ("kernel", e.as_str(), Some(e.check())),
             Refuser::CapacityUnreadable => ("storage", "capacity-unreadable", None),
             Refuser::NotPlaced => ("storage", "not-placed", None),
+            Refuser::ClusterReserve => ("storage", "cluster-repair-reserve", None),
         }
     }
 }
@@ -618,6 +630,166 @@ pub(super) fn place_pool(
     allocations
 }
 
+/// WP-D3-05 slice 5: the multi-pool capacity snapshot, every open pool's view at `now` with its index into `pools`;
+/// a pool with no placement, or whose reading is stale or missing, is absent (never room). Atomic loads only.
+pub(super) fn pool_views(
+    pools: &[super::PoolData],
+    now: Instant,
+) -> impl Iterator<Item = (usize, PoolCapacityView)> + '_ {
+    pools
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, p)| Some((i, p.placement.as_ref()?.view(now)?)))
+}
+
+/// WP-D3-05 slice 5 (SEAM-11 §3.20 check 5, S11:1160 OD-TOP-11): the refusal of a new protected write when one more
+/// record would take the open pools' free capacity, summed over [`pool_views`], below the cluster repair reserve; a
+/// pool that filled its own reserve with repair or compaction spends the shared one. `None` while the reserve holds, or
+/// while any open pool has no placement or no fresh reading: a partial sum is no evidence either way, so each
+/// allocation's own verdict stays the authority, as with a stale reading. The refusal is logged at `warn`, with the
+/// summed usable and free bytes. Atomic loads only on the PUT path; the sums are taken again only on a refusal.
+pub(super) fn cluster_reserve_refusal(pools: &[super::PoolData], now: Instant) -> Option<Refused> {
+    if pool_views(pools, now).count() != pools.len() {
+        return None;
+    }
+    let views = || pool_views(pools, now).map(|(_, v)| v);
+    // SEAM-11 INV-TOP-11 OD-TOP-11: the shared repair reserve is counted once, over every eligible pool
+    if cluster_reserve_kept(views(), SLOT_BYTES) != Some(false) {
+        return None;
+    }
+    let (usable, free) = views()
+        .filter(|v| v.usable_bytes > 0 && v.free_bytes <= v.usable_bytes)
+        .fold((0u64, 0u64), |(u, f), v| {
+            (
+                u.saturating_add(v.usable_bytes),
+                f.saturating_add(v.free_bytes),
+            )
+        });
+    let r = Refused {
+        by: Refuser::ClusterReserve,
+        usable_bytes: usable,
+        free_bytes: free,
+        needed_bytes: SLOT_BYTES,
+    };
+    tracing::warn!(
+        refuser = "storage",
+        reason = "cluster-repair-reserve",
+        usable_bytes = usable,
+        free_bytes = free,
+        needed_bytes = SLOT_BYTES,
+        reserve_pct = CLUSTER_REPAIR_RESERVE_PCT,
+        "exec: a write is refused: one more record would take the pools' free capacity below the cluster repair reserve"
+    );
+    Some(r)
+}
+
+/// WP-D3-05 slice 5 (SEAM-11 §3.29; the destination S4.4's rebalance moves to): the index into `pools` of the pool that
+/// `need` bytes of `(tenant, namespace)`'s data on pool `from` relocate to. CP-013 proposes, over the multi-pool
+/// snapshot ([`pool_views`]), among the other pools holding an allocation of the namespace (its grants), and the
+/// kernel guard validates the proposal for `WriteClass::Migration` against the same snapshot; why there is none
+/// otherwise.
+pub(super) fn relocation_target(
+    pools: &[super::PoolData],
+    from: usize,
+    (tenant, namespace): ([u8; 16], [u8; 16]),
+    need: u64,
+    now: Instant,
+) -> Result<usize, Refuser> {
+    let source = pools
+        .get(from)
+        .and_then(|p| p.placement.as_ref())
+        .ok_or(Refuser::NotPlaced)?;
+    let mut snapshot = local_snapshot(source.node, source.pool, 0, 0);
+    snapshot.pools = pool_views(pools, now).map(|(_, v)| v).collect();
+    let ns = OpaqueNamespaceRef::new(namespace);
+    // SEAM-11 INV-TOP-12: the namespace's grants are the pools its own allocations lie on (one pool each)
+    let grants = NamespaceGrantView {
+        namespace: ns,
+        pools: pools
+            .iter()
+            .filter(|p| super::allocation_of(&p.allocations, tenant, namespace).is_some())
+            .filter_map(|p| Some(p.placement.as_ref()?.pool))
+            .collect(),
+    };
+    let base = AllocationRequest {
+        namespace: ns,
+        placement_generation: PlacementGeneration::FIRST,
+        policy: LOCAL_DEV,
+        slot_bytes: need,
+        slots: 1,
+        class: WriteClass::Migration,
+    };
+    let req = RelocationRequest {
+        base,
+        current: vec![SlotTarget {
+            index: 0,
+            node: source.node,
+            pool: source.pool,
+            node_epoch: NodePlacementEpoch::FIRST,
+        }],
+    };
+    let inv = ScopedInventory {
+        snapshot: &snapshot,
+        pools: &snapshot.pools,
+        namespace_grants: &grants,
+        cluster_epoch: snapshot.cluster_epoch,
+    };
+    let proposal = LocalDevPlacement
+        .propose_relocation(&req, &inv)
+        .map_err(Refuser::Cp013)?;
+    let placement = NamespacePlacement {
+        namespace: ns,
+        generation: PlacementGeneration::FIRST,
+        default_policy: LOCAL_DEV,
+        grants,
+    };
+    // SEAM-11 INV-TOP-12: CP-013 only proposes; the kernel's verdict decides whether anything moves there
+    KernelPlacementGuard
+        .validate(&proposal, &base, &snapshot, &placement)
+        .map_err(Refuser::Kernel)?;
+    let to = proposal.slots.first().map(|t| t.pool);
+    pools
+        .iter()
+        .position(|p| p.placement.as_ref().map(|q| q.pool) == to)
+        .ok_or(Refuser::NotPlaced)
+}
+
+/// WP-D3-05 slice 5: once a minute, for each open pool whose fresh reading is past high-water, the destination
+/// [`relocation_target`] gives its first allocation's data, logged at `info` (or why there is none). Nothing moves:
+/// S4.4's rebalance acts on it.
+fn log_relocation_targets(pools: &[super::PoolData], now: Instant) {
+    for (from, p) in pools.iter().enumerate() {
+        let (Some(placement), Some(a)) = (p.placement.as_ref(), p.allocations.first()) else {
+            continue;
+        };
+        if placement.view(now).is_none() || !placement.over_high_water(now) {
+            continue;
+        }
+        match relocation_target(pools, from, (a.tenant, a.namespace), SLOT_BYTES, now) {
+            Ok(to) => tracing::info!(
+                from,
+                to,
+                "exec: a pool is past high-water; CP-013's relocation destination, validated by the kernel (WP-D3-05)"
+            ),
+            Err(r) => {
+                let (refuser, reason, _) = Refused {
+                    by: r,
+                    usable_bytes: 0,
+                    free_bytes: 0,
+                    needed_bytes: SLOT_BYTES,
+                }
+                .fields();
+                tracing::info!(
+                    from,
+                    refuser,
+                    reason,
+                    "exec: a pool is past high-water and has no relocation destination (WP-D3-05)"
+                );
+            }
+        }
+    }
+}
+
 /// WP-D3-05 slice 1: the home index into `scopes` (the pools taking a PUT's writes, in `pools`' order) at `cursor`:
 /// CP-013's headroom pick over those pools' last capacity readings, or the plain rotation when none is known with
 /// room. It only orders pools the placement gate already admitted, never adds or drops one: the stripe and EC sets
@@ -672,6 +844,7 @@ pub(super) fn spawn_capacity_refresh(data: Weak<OnceLock<super::DataPath>>) {
                 if ticks % SUMMARY_TICKS != 0 {
                     continue;
                 }
+                log_relocation_targets(&d.pools, Instant::now());
                 let puts_now = d.next_start.load(Ordering::Relaxed);
                 let rr_now = d.homes_round_robin.load(Ordering::Relaxed);
                 let (puts, round_robin) = (
