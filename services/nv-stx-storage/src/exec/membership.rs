@@ -1251,6 +1251,66 @@ where
     true
 }
 
+/// The first backoff of [`product_membership_on_retrying`]; it doubles up to [`DECLARED_RETRY_MAX`].
+pub(crate) const DECLARED_RETRY_FIRST: Duration = Duration::from_millis(250);
+/// The longest wait between two start-time reads of [`product_membership_on_retrying`].
+pub(crate) const DECLARED_RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// S6.23 L1 (XO MAJOR on #2965) over SKEW-STALE-READ: [`product_membership_on`] at a product start, except that a read
+/// that fails retryably (an error whose class is Backoff, Reselect or Refresh) or does not finish within `bound` is
+/// tried again, after a backoff from [`DECLARED_RETRY_FIRST`] doubling to [`DECLARED_RETRY_MAX`], until it answers, so a
+/// Removed entry behind a transient TiKV fault is still seen. An answer decides by [`product_membership_on`]'s rule (on
+/// unless the record names this node Removed). An error that retrying cannot change (class No or AfterChange) leaves
+/// membership off (one INFO line): every PUT then takes two-sync and the read gate stays shut, so it is never a stale
+/// read. Each retry logs one WARN with the error code. `read` makes one fresh read per attempt.
+pub(crate) async fn product_membership_on_retrying<R, F>(read: R, node: NodeId, bound: Duration) -> bool
+where
+    R: Fn() -> F,
+    F: core::future::Future<Output = Result<Option<(ClusterMembership, u64)>, NvStxError>>,
+{
+    let mut wait = DECLARED_RETRY_FIRST;
+    let mut attempt: u32 = 1;
+    loop {
+        let outcome = match tokio::time::timeout(bound, read()).await {
+            Ok(Err(e))
+                if matches!(
+                    e.retry(),
+                    nv_stx_errors::RetryClass::Backoff
+                        | nv_stx_errors::RetryClass::Reselect
+                        | nv_stx_errors::RetryClass::Refresh
+                ) =>
+            {
+                Err(e.code().to_string())
+            }
+            Err(_) => Err("timeout".to_owned()),
+            Ok(Err(e)) => {
+                tracing::info!(
+                    code = %e.code(),
+                    "SKEW-STALE-READ: the start-time ClusterMembership read failed with an error retrying cannot \
+                     change; membership is off and every PUT takes two-sync"
+                );
+                return false;
+            }
+            Ok(answer) => Ok(answer),
+        };
+        match outcome {
+            Ok(answer) => return product_membership_on(async { answer }, node, bound).await,
+            Err(code) => {
+                tracing::warn!(
+                    code = %code,
+                    attempt,
+                    retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    "S6.23 L1: the start-time ClusterMembership read failed; retrying (membership is decided only by \
+                     an answer)"
+                );
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2).min(DECLARED_RETRY_MAX);
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
 /// The [`MembershipPort`] over CP-019's ClusterMembership calls (the bed's, and a declared product node's).
 pub(crate) struct MdMembership {
     pub(crate) meta: crate::meta_serve::SharedAuthority,

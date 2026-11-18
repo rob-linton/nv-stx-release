@@ -398,6 +398,7 @@ mod answered {
                         versioning: None,
                         marker_generation: None,
                         bypass_governance: false,
+                        metered: false,
                     },
                 ))
                 .unwrap();

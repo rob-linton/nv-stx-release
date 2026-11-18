@@ -36,6 +36,14 @@
       "site": "the worker supervisor's call site (nv_stx_extension::supervisor, WorkerSupervisor::serve), the [dev_worker] supervised route only, in a storage built with dev-worker and dev-failpoints; armed as `ext.worker.kill=<prefix>` (every hook the route serves) or `ext.worker.kill@<hook>=<prefix>` (that catalogue hook only, so `@object.pre-publish` leaves the same PUT's put.admit alone; an unknown hook is refused with a logged error and arms nothing): for a call of the armed hook whose object key starts with the armed prefix the worker is stopped, the INVOKE sent, and the worker killed while the call waits for its answer (EXT_WORKER_CRASHED), the gate refuses, and the next call is served by a fresh worker; the nvpv/1 development gate (nv-stx-plugin dev --serve) is not covered"
     },
     {
+      "name": "ext.outbox.duplicate",
+      "process": "nv-stx-storage",
+      "armed_by": "bed-env",
+      "actions": [],
+      "seam": "SEAM-16",
+      "site": "the object.committed feed's page delivery (services/nv-stx-storage exec::committed_feed, CommittedFeed::drain_page), in a bed storage built with dev-failpoints; armed as `ext.outbox.duplicate=<prefix>` (an empty prefix is refused with a logged error and arms nothing): each object.committed event whose object key starts with the armed prefix and that the feed settled is delivered once more at the end of its page, after the events behind it and before the cursor moves, so the consumer sees it duplicated and out of order (SEAM-20 §3.28, CT-ERR-30); a job port's duplicate finds the event's job ended and calls no provider, a port without jobs is called again; the duplicate never stops the partition"
+    },
+    {
       "name": "io.w6.before_commit",
       "process": "nv-stx-storage",
       "armed_by": "dev.faults.arm",

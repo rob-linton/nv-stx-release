@@ -980,6 +980,8 @@ pub(crate) async fn product_prestart(
                 .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
                 .with_scrub(cfg.scrub_bytes_per_s)
+                // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
+                .with_release_after(cfg.membership_release_after_ms)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -1028,11 +1030,12 @@ pub(crate) async fn product_prestart(
                     host.set_bench(Arc::clone(ack));
                 }
                 // SKEW-STALE-READ (P3 slice 1): membership runs on every one-sync product node (it seeds the record or
-                // adds itself); only a Removed entry leaves it off, and then every PUT takes two-sync and the read
-                // gate stays shut
+                // adds itself); only a Removed entry (or a read error retrying cannot change) leaves it off, and then
+                // every PUT takes two-sync and the read gate stays shut. S6.23 L1: a transient read failure is retried
+                // with backoff until the record answers
                 let declared = bench.is_some()
-                    && crate::exec::membership::product_membership_on(
-                        authority.authority().cluster_membership(),
+                    && crate::exec::membership::product_membership_on_retrying(
+                        || authority.authority().cluster_membership(),
                         service.issuer.node,
                         crate::product_meta::PD_CONNECT_TIMEOUT,
                     )

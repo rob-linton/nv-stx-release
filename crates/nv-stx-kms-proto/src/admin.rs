@@ -594,6 +594,10 @@ pub struct RewrapCensus {
     /// its staging lease is open.
     #[prost(uint64, tag = "4")]
     pub oldest_open_staging_ms: u64,
+    /// The same instant's qualified upper bound (Unix ms), at least `census_at_ms`: a read snapshot opened before the
+    /// census may live until `MAX_SNAPSHOT_HOLD` after the census's latest possible time (S4.3 C2, R-S43C1-e).
+    #[prost(uint64, tag = "5")]
+    pub census_until_ms: u64,
 }
 
 /// `RetireKeyBody`: op `0x0223`'s `op_body` (SEAM-22 §3.7 "Retire": `DecryptOnly` → `Retired`; one other key admin's
@@ -634,8 +638,13 @@ impl RetireKeyBody {
     pub fn campaign_complete(&self) -> bool {
         self.census
             .as_ref()
-            .is_some_and(|c| c.outstanding == 0 && c.snapshot_commit_ts != 0 && c.census_at_ms != 0)
+            .is_some_and(|c| c.outstanding == 0 && census_timed(c))
     }
+}
+
+/// A census read at a real snapshot, at a real time, with an upper bound not below its lower one.
+fn census_timed(c: &RewrapCensus) -> bool {
+    c.snapshot_commit_ts != 0 && c.census_at_ms != 0 && c.census_until_ms >= c.census_at_ms
 }
 
 impl Body for RetireKeyBody {
@@ -644,12 +653,7 @@ impl Body for RetireKeyBody {
         // SEAM-22 INV-KMS-34: an unknown step is refused before anything is issued
         ensure(self.sub_op == RETIRE_SUB_OP_RETIRE, "sub_op")?;
         // a census read at no snapshot or no time is malformed, not "incomplete"
-        ensure(
-            self.census
-                .as_ref()
-                .is_none_or(|c| c.snapshot_commit_ts != 0 && c.census_at_ms != 0),
-            "census",
-        )
+        ensure(self.census.as_ref().is_none_or(census_timed), "census")
     }
 }
 

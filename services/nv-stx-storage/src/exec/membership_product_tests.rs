@@ -20,7 +20,7 @@ use nv_stx_types::id::NodeId;
 use super::member_clock::Boottime;
 use super::membership::{
     DEFAULT_RELEASE_AFTER_MS, Join, MEMBERSHIP_PROTOCOL, MembershipPort, join_once,
-    product_membership_on,
+    product_membership_on, product_membership_on_retrying,
 };
 use super::writer_lease::{LeaseCas, LeasePort, WriterLease, renew_and_join, spawn_renewals};
 
@@ -331,6 +331,93 @@ fn s623_m9_1_skew_product_membership_is_on_unless_removed() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(rows.acquires.load(Ordering::Relaxed), 1);
+    rows.fence.store(true, Ordering::Release);
+    while lease.held_for_ack() {
+        assert!(Instant::now() < until, "a fenced lease stayed held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// S6.23 L1 (XO MAJOR on #2965): the start-time read fails twice (a retryable MD_AUTHORITY_UNAVAILABLE, then a read
+/// slower than its bound), then answers a record naming this node: membership is on, decided well before T, and the
+/// lease thread then holds and renews the lease. DENY: an error retrying cannot change (MD_VALUE_MALFORMED, class No)
+/// is read once and leaves membership off, as before.
+#[test]
+fn s623_l1_start_read_fails_twice_then_membership_is_on_and_the_node_renews_before_t() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let me = id(0x4E);
+    let bound = Duration::from_millis(100);
+    let named = record(vec![declared(0x4E)]);
+    let calls = AtomicU64::new(0);
+    let started = Instant::now();
+    let on = rt.block_on(product_membership_on_retrying(
+        || {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            let named = named.clone();
+            async move {
+                match n {
+                    0 => Err(
+                        NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+                    ),
+                    1 => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Ok(None)
+                    }
+                    _ => Ok(Some((named, 2))),
+                }
+            }
+        },
+        me,
+        bound,
+    ));
+    assert!(on, "membership on after two failed reads");
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        3,
+        "two retries, then the answer"
+    );
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(DEFAULT_RELEASE_AFTER_MS / 10),
+        "decided long before T: {took:?}"
+    );
+    // DENY: a non-retryable failure is read once and leaves membership off
+    let once = AtomicU64::new(0);
+    assert!(!rt.block_on(product_membership_on_retrying(
+        || {
+            once.fetch_add(1, Ordering::Relaxed);
+            async { Err(NvStxError::builder(nv_stx_errors::md::MD_VALUE_MALFORMED).build()) }
+        },
+        me,
+        bound,
+    )));
+    assert_eq!(once.load(Ordering::Relaxed), 1, "not retried");
+    // the node then renews: the lease thread holds the lease and renews it, before T
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((named, 2));
+    let rows = Arc::new(Rows::default());
+    let lease = Arc::new(WriterLease::new(true, me, [8; 16], 20_000, 50).require_join());
+    spawn_renewals(
+        Arc::clone(&lease),
+        Arc::clone(&rows) as Arc<dyn LeasePort>,
+        Some(product_join(&map)),
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !(lease.held_for_ack() && rows.renewals.load(Ordering::Relaxed) >= 1) {
+        assert!(
+            Instant::now() < until,
+            "the lease was never held and renewed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        "renewed before T"
+    );
     rows.fence.store(true, Ordering::Release);
     while lease.held_for_ack() {
         assert!(Instant::now() < until, "a fenced lease stayed held");
