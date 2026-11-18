@@ -4988,6 +4988,7 @@ async fn s49_release_member_product(
             instance_generation: g,
             protocol: u32::from(g != 0),
             fenced_at_generation: 0,
+            windowless_acks: false,
         };
         let planted = ClusterMembership {
             cluster_epoch: 5,
