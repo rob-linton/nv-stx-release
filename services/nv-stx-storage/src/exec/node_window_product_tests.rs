@@ -431,3 +431,29 @@ fn p4a_holder_floor_covers_only_whole_namespaces() {
         "DENY: a failed read is not fewer holders"
     );
 }
+
+/// ALLOW (XO on #2996 review M1, q134 rolling upgrade). While multi-node product writes stay two-sync
+/// (`product_cluster_one_sync_ready` is false), the start sets no holders floor, so a mixed multi-holder product (a
+/// holder that is pre-P4a or has one-sync off writes no row) still serves its cross-node reads, never a 503.
+#[test]
+fn p4a_mixed_holder_read_is_served_while_multi_node_one_sync_is_off() {
+    assert!(!super::bench_ack::product_cluster_one_sync_ready());
+    let src = serve_src();
+    let gate = once(
+        &src,
+        "ifsuper::bench_ack::product_cluster_one_sync_ready(){windows.require_holders(HolderFloor{",
+    );
+    assert!(gate > 0, "the floor is set only behind the predicate");
+    // what the start builds with the predicate false: a window with no floor; holder A (pre-P4a) has no row
+    let port = Arc::new(Rows::default());
+    port.put(&ns(), empty_row(B, 900));
+    let w = NodeWindows::new(id(B), Arc::clone(&port) as _).advertising(0);
+    w.ready();
+    w.refresh(&ns(), &NoPlaces);
+    let none = |_: Duration| {};
+    assert!(
+        w.hold_for(&ns(), bucket(), Duration::from_millis(300), &none),
+        "ALLOW: a mixed-holder read is served, not refused"
+    );
+    assert_eq!(w.refusal_count(), 0);
+}

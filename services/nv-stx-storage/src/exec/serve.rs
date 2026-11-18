@@ -1681,10 +1681,15 @@ impl<S: ExecSource> ExecHost<S> {
         if let Some(l) = &lease {
             windows.gate_on(Arc::clone(l));
         }
-        windows.require_holders(HolderFloor {
-            catalog: holders,
-            lease: lease.clone(),
-        });
+        // XO on #2996 review M1 (q134 rolling upgrade): the holders floor guards answered, unpublished cross-node writes,
+        // and there are none while multi-node product writes stay two-sync; a mixed (pre-P4a or one-sync-off) holder
+        // must not turn every read into a 503, so the floor is required only once multi-node one-sync is on
+        if super::bench_ack::product_cluster_one_sync_ready() {
+            windows.require_holders(HolderFloor {
+                catalog: holders,
+                lease: lease.clone(),
+            });
+        }
         // S6.23 restart replay: before any rewrite, the buckets the replay left unpublished stay held
         windows.hold_replayed(self.left_unpublished.take());
         windows.ready();
