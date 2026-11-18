@@ -615,8 +615,8 @@ impl ProductReady {
         false
     }
 
-    /// SEAM-18 §3.7 "Failure": the exec server's S1 audit spool did not open (it has no boot epoch); `false` without an
-    /// exec server.
+    /// The SEAM-18 §3.7 "Failure" row: the exec server's S1 audit spool did not open (it has no boot epoch); `false`
+    /// without an exec server.
     #[cfg(feature = "data-path")]
     pub(crate) fn audit_spool_unavailable(&self) -> bool {
         self.exec
@@ -1754,10 +1754,10 @@ async fn start_and_serve(
     // P3b-2 S5: the product exec server is the pool opening's data sink (the GET engine over the shared authority)
     #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
     let product_sink = product.as_ref().and_then(ProductReady::data_sink);
-    // SEAM-18 §3.7 "Failure": an exec server whose S1 audit spool did not open (no boot epoch) refuses audited work,
-    // and storage's readiness reports it as the advisory `audit_spool_unavailable` in its STATUS line (the agent reads
-    // it back into `GET /v1/readiness` `data.advisories`). The spool is opened once, so this holds for the process's
-    // life; a process with no exec server has no spool to report.
+    // The SEAM-18 §3.7 "Failure" row: an exec server whose S1 audit spool did not open (no boot epoch) refuses audited
+    // work, and storage's readiness reports it as the advisory `audit_spool_unavailable` in its STATUS line (the agent
+    // reads it back into `GET /v1/readiness` `data.advisories`). The spool is opened once, so this holds for the
+    // process's life; a process with no exec server has no spool to report.
     #[cfg(feature = "bed-config-source")]
     let audit_spool_unavailable = exec_host.as_ref().is_some_and(|e| e.s1_boot().is_none());
     #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]

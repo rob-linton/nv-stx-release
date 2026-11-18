@@ -244,10 +244,10 @@ fn the_spool_directory_is_refused_when_open_to_others_or_a_symlink() {
     assert!(d.open().is_err(), "a symlinked component is refused");
 }
 
-/// SEAM-18 §3.7 "Failure" (nv-stx2's MINOR, XO ruling of 18 November 2026): what storage readiness reports comes from
-/// `start`'s boot. DENY: a pool whose spool was written for ANOTHER node does not open (the header is not this node's),
-/// so `start` returns no boot and `serve.rs` raises the advisory `audit_spool_unavailable`; no pool is the same. ALLOW:
-/// this node's own spool opens and has a boot, so no advisory.
+/// The SEAM-18 §3.7 "Failure" row (nv-stx2's MINOR, XO ruling of 18 November 2026): what storage readiness reports
+/// comes from `start`'s boot. DENY: a pool whose spool was written for ANOTHER node does not open (the header is not
+/// this node's), so `start` returns no boot and `serve.rs` raises the advisory `audit_spool_unavailable`; no pool is
+/// the same. ALLOW: this node's own spool opens and has a boot, so no advisory.
 #[test]
 fn another_nodes_spool_gives_no_boot_and_raises_the_advisory_and_its_own_does_not() {
     use nv_stx_config::readiness::AdvisoryCode;
