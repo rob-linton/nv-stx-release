@@ -2711,6 +2711,27 @@
           "more": { "type": "boolean" }
         }
       },
+      "KeyChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (S4.14; SEAM-22 §3.19 ops 0x0220 RotateKey and 0x0222 RevokeKey): the change nv-stx-kms committed for this request, or committed earlier for the same Idempotency-Key (SEAM-22 RequestDedup), with the KMS audit index of that entry as a decimal string. The lineage's versions after the change are what GET /v1/namespaces/{namespace_id}/keys/{key_id} answers",
+        "required": ["key_id", "change", "audit_index"],
+        "properties": {
+          "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+          "change": { "type": "string", "enum": ["rotated", "revoked"] },
+          "audit_index": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "KeyRevoke": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/keys/{key_id}/revoke (S4.14; SEAM-22 §3.19 op 0x0222, RevokeKeyBody): the version to revoke, a u64 decimal string, and a SEAM-22 §3.11 reason (codes 1..7; billing and licensing are no reason to revoke, INV-KMS-21)",
+        "required": ["version", "reason"],
+        "properties": {
+          "version": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "reason": { "type": "string", "enum": ["security_incident", "key_compromised", "admission_revoked", "namespace_suspended", "member_removed", "policy_change", "operator_request"] }
+        }
+      },
       "IngressGroupView": {
         "type": "object",
         "additionalProperties": false,

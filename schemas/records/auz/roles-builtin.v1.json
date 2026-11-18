@@ -12,7 +12,9 @@
       "actions": [
         "mgmt:namespaces.security_profile.update",
         "mgmt:namespaces.keys.list",
-        "mgmt:namespaces.keys.get"
+        "mgmt:namespaces.keys.get",
+        "mgmt:namespaces.keys.rotate",
+        "mgmt:namespaces.keys.revoke"
       ],
       "never_combined_with": [
         "namespace.admin"

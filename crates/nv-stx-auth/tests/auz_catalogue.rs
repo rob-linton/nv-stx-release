@@ -91,13 +91,15 @@ fn the_builtin_roles_equal_the_json_and_key_admin_holds_only_the_route() {
     let key_admin = catalogue::builtin_role(&RoleId::from_bytes(ROLE_NAMESPACE_KEY_ADMIN).unwrap())
         .expect("namespace.key-admin");
     assert_eq!(key_admin.name, "namespace.key-admin");
-    // the security-profile route and (S4.14) the namespace key list and item, nothing else
+    // the security-profile route and (S4.14) the namespace key list, item, rotation and revocation, nothing else
     assert_eq!(
         key_admin.actions,
         &[
             format!("mgmt:{ROUTE_OPERATION}").as_str(),
             "mgmt:namespaces.keys.list",
-            "mgmt:namespaces.keys.get"
+            "mgmt:namespaces.keys.get",
+            "mgmt:namespaces.keys.rotate",
+            "mgmt:namespaces.keys.revoke"
         ]
     );
     assert!(!key_admin.system_only);
@@ -222,6 +224,51 @@ fn the_keys_get_row_is_held_by_key_admin_only() {
         .map(|r| r["name"].as_str().unwrap())
         .collect();
     assert_eq!(json_holders, ["namespace.key-admin"]);
+}
+
+/// (S4.14) key rotation and revocation: each row in both files, namespace scope, assurance 1, no reason; held by
+/// `namespace.key-admin` alone (ALLOW), never by `namespace.admin` or any system role (DENY, INV-AUZ-47).
+#[test]
+fn the_keys_rotate_and_revoke_rows_are_held_by_key_admin_only() {
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    for (id, rust_id) in [
+        (
+            "mgmt:namespaces.keys.rotate",
+            catalogue::ACTION_NAMESPACE_KEYS_ROTATE,
+        ),
+        (
+            "mgmt:namespaces.keys.revoke",
+            catalogue::ACTION_NAMESPACE_KEYS_REVOKE,
+        ),
+    ] {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("{id} is in actions.v1.json"));
+        assert_eq!(row["plane"], "mgmt", "{id}");
+        assert_eq!(row["scope_kind"], "namespace", "{id}");
+        assert_eq!(row["min_assurance"], 1, "{id}");
+        assert_eq!(row["requires_reason"], false, "{id}");
+        let rust = catalogue::action(id).unwrap();
+        assert_eq!(rust.id, rust_id);
+        let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+            .iter()
+            .filter(|r| r.allows(id))
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(holders, ["namespace.key-admin"], "{id}");
+        let json_holders: Vec<&str> = roles["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["actions"].as_array().unwrap().iter().any(|a| a == id))
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(json_holders, ["namespace.key-admin"], "{id}");
+    }
 }
 
 /// (S4.2-B, nv-stx7's SEAM-14 ruling C) `system.super-admin` is row 1 of the §3.9 built-in role table, ID `0x…0101`, in

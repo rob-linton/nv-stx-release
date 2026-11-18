@@ -2978,6 +2978,57 @@
         "success": { "status": 200, "description": "The lineage's KeyDetail" },
         "problems": [400, 401, 403, 404, 409, 421, 500, 503]
       }
+    },
+    {
+      "operation": "namespaces.keys.rotate",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/keys/{key_id}/rotate",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.rotate" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 117,
+      "response_schema": "KeyChanged",
+      "openapi": {
+        "summary": "Rotate a key lineage of the namespace (S4.14; SEAM-22 §3.19 op 0x0220 RotateKey, §3.7 \"Generate / Rotate\"; SEAM-17 §3.21.3 N/keys/{key_id}/rotate): the lineage's next version becomes Active and the previous one DecryptOnly. No body is read. Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). Idempotency-Key is required (400 without it); the agent derives the SEAM-22 KmsAdminRequest request_id from the principal, the operation and the key, so a retry within the KMS's 10-minute RequestDedup retention answers what the first request committed and changes nothing, and the same key with another body is 409 KMS_STATE_CONFLICT. A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.get: storage's internal.auz.evaluate decides the action on the path's namespace with the op and the SHA-256 of its body, and on the explicit allow mints the SEAM-14 KmsAdminAssertion bound to them; the agent dispatches op, body and assertion to CP-023, which posts the KmsAdminRequest to the KMS card's agent; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a key the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; a version in a state that cannot change is 409 KMS_STATE_CONFLICT; another KMS refusal is 503. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "success": { "status": 200, "description": "The rotation committed: the key and the KMS audit index" },
+        "problems": [400, 401, 403, 404, 409, 421, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.keys.revoke",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/keys/{key_id}/revoke",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.revoke" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 256 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 118,
+      "request_schema": "KeyRevoke",
+      "response_schema": "KeyChanged",
+      "openapi": {
+        "summary": "Revoke one version of a key lineage of the namespace (S4.14; SEAM-22 §3.19 op 0x0222 RevokeKey, §3.7 \"Revoke\", INV-KMS-06: never delayed, no approval; every later lease is refused). The body names the version (a decimal string) and a §3.11 reason (security_incident, key_compromised, admission_revoked, namespace_suspended, member_removed, policy_change, operator_request: codes 1..7; billing and licensing are no reason, INV-KMS-21); anything else is 422. Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt, INV-MGT-03). Idempotency-Key is required (400 without it); the agent derives the SEAM-22 KmsAdminRequest request_id from the principal, the operation and the key, so a retry within the KMS's 10-minute RequestDedup retention answers what the first request committed and changes nothing, and the same key with another body is 409 KMS_STATE_CONFLICT. A key_id that is not ky_ text is 400 DM_INVALID_ID before anything is asked. Then as namespaces.keys.get: storage's internal.auz.evaluate decides the action on the path's namespace with the op and the SHA-256 of its body, and on the explicit allow mints the SEAM-14 KmsAdminAssertion bound to them; the agent dispatches op, body and assertion to CP-023, which posts the KmsAdminRequest to the KMS card's agent; nv-stx-kms verifies the assertion itself. A namespace that is unknown, of another tenant or not granted to the caller (namespace.key-admin only) is the same concealed 404; a system principal is 403; a key the KMS does not hold in the namespace is the KMS's 404 AUZ_NOT_FOUND; a version in a state that cannot change is 409 KMS_STATE_CONFLICT; another KMS refusal is 503. 503 when storage cannot mint, when CP-023 is down or holds no client leaf, or when the KMS card is unreachable",
+        "success": { "status": 200, "description": "The revocation committed: the key and the KMS audit index" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
     }
   ]
 }

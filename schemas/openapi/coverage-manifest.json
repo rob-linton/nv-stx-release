@@ -503,11 +503,14 @@
         "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction.",
         "S4.14 adds GET /v1/namespaces/{namespace_id}/keys (namespaces.keys.list, mgmt:namespaces.keys.list held by namespace.key-admin): the agent asks internal.auz.evaluate with kms_op, storage mints the SEAM-14 KmsAdminAssertion on ALLOW, the agent sends DispatchRequest.kms_admin to CP-023, which posts the KmsAdminRequest over mTLS to the KMS card's /v1/system/kms/admin-requests and answers the KmsAdminResult unchanged;",
         "the agent maps it to KeyList.",
-        "Its item twin GET /v1/namespaces/{namespace_id}/keys/{key_id} (namespaces.keys.get, mgmt:namespaces.keys.get held by namespace.key-admin) takes the same path with GetKeyBody sub_op GET for the path's key_id (a key_id that is not ky_ text is 400 before anything is asked) and maps GetKeyAnswer to KeyDetail."
+        "Its item twin GET /v1/namespaces/{namespace_id}/keys/{key_id} (namespaces.keys.get, mgmt:namespaces.keys.get held by namespace.key-admin) takes the same path with GetKeyBody sub_op GET for the path's key_id (a key_id that is not ky_ text is 400 before anything is asked) and maps GetKeyAnswer to KeyDetail.",
+        "S4.14 PR B adds POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke (namespaces.keys.rotate and .revoke, held by namespace.key-admin) on the same path with RotateKeyBody and RevokeKeyBody: Idempotency-Key is required and the KMS request_id is derived from it, so a retry answers the change nv-stx-kms committed (SEAM-22 RequestDedup); the agent maps the KmsAdminResult to KeyChanged."
       ],
       "operations": [
         "namespaces.keys.get",
         "namespaces.keys.list",
+        "namespaces.keys.revoke",
+        "namespaces.keys.rotate",
         "namespaces.role_bindings.create",
         "namespaces.role_bindings.revoke",
         "namespaces.security_profile.update",
