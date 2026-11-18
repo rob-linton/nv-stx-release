@@ -146,9 +146,23 @@ fn s419_t1b_a_limits_namespace_scan_never_leaves_its_namespaces_family_prefix() 
         g.scan_range::<BucketRecord>(&range(p61.clone(), strinc(&p61))),
         "another family's prefix",
     );
+    // (main #2986, S4.19 PR-A) 0x61 is range-read by `ScopedRange::bucket_shards`: inside the own namespace's 0x61
+    // prefix it passes, another namespace's 0x61 prefix is refused
+    g.scan_range::<UsageCounterShard>(&range(p61.clone(), strinc(&p61)))
+        .unwrap();
+    let other = lscope(t, Some(NS_B));
+    let shard_b = UsageCounterShardKey {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        dimension: 1,
+        shard: 0,
+    }
+    .encode(&other)
+    .unwrap();
+    let p61b = shard_b[..pa.len()].to_vec();
+    assert_ne!(p61b, p61);
     scope_violation(
-        g.scan_range::<UsageCounterShard>(&range(p61.clone(), strinc(&p61))),
-        "0x61 is point get only",
+        g.scan_range::<UsageCounterShard>(&range(p61b.clone(), strinc(&p61b))),
+        "another namespace's 0x61 rows",
     );
 }
 
@@ -172,4 +186,51 @@ fn s419_t1b_a_limits_tenant_scope_scans_nothing() {
             "the codec's range of a tenant target",
         );
     }
+}
+
+/// (S4.2-B on main, kept by the rebuild) The one range a tenant target reads is its role check's System RoleBinding
+/// `0x06` rows. ALLOW: the codec's System `0x06` range, and a sub-range under it. DENY: the tenant's own administrative
+/// `0x06` prefix, an end past the System prefix's `strinc`, and a namespace target's System `0x06` range.
+#[test]
+fn s419_t1b_a_limits_tenant_scope_reads_only_the_system_role_bindings() {
+    use crate::key::{AdminScope, KeyBuf};
+    use crate::records::role_binding::RoleBinding;
+    let t = [1; 16];
+    let s = lscope(t, None);
+    let g = ScopeGate::new(&s).unwrap();
+    let system_06 = KeyBuf::administrative(AdminScope::System, 0x06)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let b = ScopedRange::<RoleBinding>::family().bounds(&s).unwrap();
+    assert!(
+        b.start.starts_with(&system_06),
+        "the codec's range is the System 0x06 one"
+    );
+    g.scan_range::<RoleBinding>(&b).unwrap();
+    let mut sub = system_06.clone();
+    sub.extend_from_slice(&[0xB1; 16]);
+    g.scan_range::<RoleBinding>(&range(sub.clone(), strinc(&sub)))
+        .unwrap();
+
+    let tenant_06 = KeyBuf::administrative(AdminScope::Tenant(t), 0x06)
+        .unwrap()
+        .finish()
+        .unwrap();
+    scope_violation(
+        g.scan_range::<RoleBinding>(&range(tenant_06.clone(), strinc(&tenant_06))),
+        "the tenant's own 0x06 rows",
+    );
+    let mut past = strinc(&system_06);
+    past.push(0);
+    scope_violation(
+        g.scan_range::<RoleBinding>(&range(system_06.clone(), past)),
+        "an end past the System prefix",
+    );
+    let ns = lscope(t, Some(NS_A));
+    let gn = ScopeGate::new(&ns).unwrap();
+    scope_violation(
+        gn.scan_range::<RoleBinding>(&range(system_06.clone(), strinc(&system_06))),
+        "a namespace target's System 0x06 range",
+    );
 }

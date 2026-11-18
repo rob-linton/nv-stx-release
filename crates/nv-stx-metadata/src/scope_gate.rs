@@ -1486,12 +1486,26 @@ impl ScopeGate {
             // SEAM-03 INV-MD-02: (S4.19 T1 slice 2, nv-stx5's yes, 18 Nov, C5 (a), family-generic arm) both bounds inside
             // the scope namespace's own `header ‖ R::FAMILY` prefix, the header built by the gate from the verified scope,
             // and a non-empty range; any family the purpose may range-read (`admit` above), a sub-range included. A
-            // tenant target names no namespace and range-reads nothing
-            if !self.limits_namespace {
+            // tenant target names no namespace and range-reads nothing, except main's S4.2-B role check below
+            let prefix = if self.limits_namespace {
+                let mut p = self.header.clone();
+                p.push(R::FAMILY);
+                p
+            } else if self.limits_tenant
+                && R::DOMAIN == DomainClass::Administrative
+                && R::FAMILY == FAMILY_ROLE_BINDING
+            {
+                // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's one range read is its role check's System 0x06 rows,
+                // both bounds under the System header the codec builds (`ScopedRange::bounds`), never a tenant's
+                crate::key::KeyBuf::administrative(
+                    crate::key::AdminScope::System,
+                    FAMILY_ROLE_BINDING,
+                )?
+                .as_bytes()
+                .to_vec()
+            } else {
                 return Err(violation());
-            }
-            let mut prefix = self.header.clone();
-            prefix.push(R::FAMILY);
+            };
             let end = crate::key::strinc(&prefix)?;
             if !range.start.starts_with(prefix.as_slice())
                 || range.end.as_slice() > end.as_slice()
