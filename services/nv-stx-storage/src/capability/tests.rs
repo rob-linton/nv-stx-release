@@ -27,6 +27,10 @@ const SHIM: &[u8] = b"shim bytes (a test payload, never loaded)\n";
 const SELECTED: ArtifactDigest = ArtifactDigest([0x5e; 32]);
 const GENERATION: u64 = 4;
 
+fn node() -> nv_stx_types::id::NodeId {
+    nv_stx_types::id::NodeId::from_bytes([7; 16]).unwrap()
+}
+
 fn sha(b: &[u8]) -> [u8; 32] {
     digest(&SHA256, b).as_ref().try_into().unwrap()
 }
@@ -106,6 +110,7 @@ impl Bed {
 
     fn source(&self, mode: NodeMode) -> Result<SignatureState, &'static str> {
         source(
+            node(),
             SELECTED,
             GENERATION,
             Some(&self.doc_path()),
@@ -128,6 +133,7 @@ fn s413_a_trusted_document_for_this_launch_admits_a_signed_shim() {
     b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
     assert_eq!(b.source(NodeMode::Production), Ok(SignatureState::Signed));
     let src = source(
+        node(),
         SELECTED,
         GENERATION,
         Some(&b.doc_path()),
@@ -139,6 +145,48 @@ fn s413_a_trusted_document_for_this_launch_admits_a_signed_shim() {
     assert_eq!(src.artifact.path, b.so());
     assert_eq!(src.artifact.sha256, sha(SHIM));
     assert_eq!(src.artifact.vendor_pins_digest, [0x77; 32]);
+}
+
+/// S4.13 task 5: the document's RDMA claims become the source's SEAM-26 claims on this node (none without the
+/// member); a malformed claim admits nothing.
+#[test]
+fn s413_the_documents_rdma_claims_are_the_sources_claims() {
+    use nv_stx_types::platform::{
+        DelegationId, OwnerId, PlatformResourceKind, ResourceId, ResourceOwnerRef, Selector,
+    };
+    let b = Bed::new("claims");
+    let claim = ResourceOwnerRef {
+        kind: PlatformResourceKind::NetworkFunction,
+        resource: ResourceId {
+            node: node(),
+            selector: Selector::parse("fn/0000:03:00.0").unwrap(),
+        },
+        owner: OwnerId::PLATFORM_OS,
+        generation: 1,
+        delegation: Some((DelegationId(2), 1)),
+    };
+    let run = |b: &Bed| {
+        source(
+            node(),
+            SELECTED,
+            GENERATION,
+            Some(&b.doc_path()),
+            b.ids(),
+            NodeMode::Production,
+            &b.root(),
+        )
+        .map(|s| s.claims)
+    };
+    b.write(&b.doc(Signature::Signed).encode().unwrap(), 0o440);
+    assert_eq!(run(&b), Ok(Vec::new()));
+    let doc = b.doc(Signature::Signed).with_rdma_claims([&claim]);
+    b.write(&doc.encode().unwrap(), 0o440);
+    assert_eq!(run(&b), Ok(vec![claim]));
+    let text = String::from_utf8(doc.encode().unwrap())
+        .unwrap()
+        .replace("fn/0000:03:00.0", "fn/mlx5_0");
+    b.write(text.as_bytes(), 0o440);
+    assert_eq!(run(&b), Err("document_malformed"));
 }
 
 /// ALLOW and DENY (R-S413-2b conditions 2, 7): an unsigned development shim only in development mode.
@@ -201,6 +249,7 @@ fn s413_an_untrusted_document_admits_nothing() {
     let owner = std::fs::metadata(b.doc_path()).unwrap().uid();
     assert_eq!(
         source(
+            node(),
             SELECTED,
             GENERATION,
             Some(&b.doc_path()),
@@ -213,6 +262,7 @@ fn s413_an_untrusted_document_admits_nothing() {
     );
     assert_eq!(
         source(
+            node(),
             SELECTED,
             GENERATION,
             Some(&b.doc_path()),
@@ -232,6 +282,7 @@ fn s413_a_missing_mismatched_or_malformed_document_admits_nothing() {
     let b = Bed::new("mismatch");
     let at = |doc: Option<&Path>, selected, generation| {
         source(
+            node(),
             selected,
             generation,
             doc,

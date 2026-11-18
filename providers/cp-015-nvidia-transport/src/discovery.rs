@@ -20,6 +20,12 @@
 //!   development mode, a path outside `<native-deps>/nvidia-shim/<release_id>/lib/libnvstx_nvidia_shim.so.1` or reached
 //!   through a symlink, a group- or world-writable library and a library whose bytes do not hash to the document's
 //!   digest, all before any load. The loader re-hashes the descriptor it loads (`ShimLibrary::load`).
+//! - **Ownership** (S4.13 task 5, WP-D3-13; SEAM-26 §3.8, SEAM-09 `RdmaDeviceReport.ownership`). The source carries the
+//!   claims the agent's document lists ([`ShimSource::claims`]: SEAM-26 `ResourceOwnerRef`s of the functions nv-stx
+//!   may `Use`). Discovery stays an observation over the allowlist and is unchanged; the report's device entry carries
+//!   the claim whose selector is `fn/<that device's pci_bdf>` as its `ownership`, and none (discovered, not claimed)
+//!   otherwise. Opening a device context goes through [`open_claimed`], which refuses `not_delegated` before any
+//!   native call unless such a claim names the device's function.
 
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -28,11 +34,12 @@ use std::path::{Path, PathBuf};
 use nv_stx_config::admitted_native::{AdmittedNative, SHIM_LIBRARY, Signature, plain_absolute};
 use nv_stx_nvidia::report::{ReportError, read_boot_id};
 use nv_stx_nvidia::{
-    AdmissionError, AdmissionPolicy, AdmittedArtifact, CapabilityReport, ContextConfig,
-    NativeContext, NativeError, QualificationManifest, ReportContext, ReportSource, ServiceKind,
-    ShimLibrary,
+    AdmissionError, AdmissionPolicy, AdmittedArtifact, CapabilityReport, ContextConfig, Device,
+    DeviceObservation, NativeContext, NativeError, QualificationManifest, ReportContext,
+    ReportSource, ServiceKind, ShimLibrary,
 };
 use nv_stx_types::id::NodeId;
+use nv_stx_types::platform::{PlatformResourceKind, ResourceOwnerRef};
 
 /// The node mode activation runs in (SEAM-10 §3.2 step 4), re-exported so the service that activates CP-015 names it
 /// without depending on nv-stx-nvidia itself.
@@ -69,6 +76,9 @@ pub enum Refusal {
     Io,
     /// The library's bytes do not hash to the document's `native_shim.sha256`.
     DigestMismatch,
+    /// No claim names the device's function (`fn/<pci_bdf>`), or the device has no PCI address (SEAM-26 §3.8,
+    /// `NVP_NOT_DELEGATED`).
+    NotDelegated,
 }
 
 impl Refusal {
@@ -84,6 +94,7 @@ impl Refusal {
             Self::TooLarge => "too_large",
             Self::Io => "io",
             Self::DigestMismatch => "digest_mismatch",
+            Self::NotDelegated => "not_delegated",
         }
     }
 }
@@ -198,6 +209,7 @@ pub fn shim_source(artifact: AdmittedArtifact) -> ShimSource {
         devices: DEFAULT_DEVICES.iter().map(|d| (*d).to_owned()).collect(),
         manifest: QualificationManifest::new(),
         policy,
+        claims: Vec::new(),
     }
 }
 
@@ -223,6 +235,8 @@ pub struct ShimSource {
     pub manifest: QualificationManifest,
     /// The engines the node admits.
     pub policy: AdmissionPolicy,
+    /// The SEAM-26 claims on this node's functions that nv-stx may `Use` (module docs, "Ownership"); none by default.
+    pub claims: Vec<ResourceOwnerRef>,
 }
 
 /// The held result of activation.
@@ -312,9 +326,89 @@ pub fn activate(source: Option<&ShimSource>, node_id: NodeId, mode: NodeMode) ->
         mode,
     );
     match report {
-        Ok(r) => observed_from(&r, ACTIVATION_GENERATION),
+        Ok(mut r) => {
+            attach_ownership(&mut r, &src.claims);
+            observed_from(&r, ACTIVATION_GENERATION)
+        }
         Err(e) => unavailable("report", report_kind(&e)),
     }
+}
+
+/// The claim in `claims` on the function at `pci_bdf`: a `NetworkFunction` reference whose selector is exactly
+/// `fn/<pci_bdf>`. An empty (unknown) address matches nothing.
+#[must_use]
+pub fn claim_for<'a>(
+    pci_bdf: &str,
+    claims: &'a [ResourceOwnerRef],
+) -> Option<&'a ResourceOwnerRef> {
+    if pci_bdf.is_empty() {
+        return None;
+    }
+    claims.iter().find(|c| {
+        c.kind == PlatformResourceKind::NetworkFunction
+            && c.resource
+                .selector
+                .as_str()
+                .strip_prefix("fn/")
+                .is_some_and(|b| b == pci_bdf)
+    })
+}
+
+/// Sets each device entry's `ownership` (SEAM-09 `RdmaDeviceReport.ownership`) to the claim on its function, or none:
+/// discovered, not claimed (module docs, "Ownership").
+pub fn attach_ownership(report: &mut CapabilityReport, claims: &[ResourceOwnerRef]) {
+    for d in &mut report.devices {
+        d.ownership = d
+            .pci_bdf
+            .as_deref()
+            .and_then(|b| claim_for(b, claims))
+            .cloned();
+    }
+}
+
+/// Why [`open_claimed`] opened nothing.
+#[derive(Debug)]
+pub enum OpenError {
+    /// Refused before any native call ([`Refusal::NotDelegated`]).
+    Refused(Refusal),
+    /// The shim's `dev_open` failed.
+    Native(NativeError),
+}
+
+/// The SEAM-26 device-context-open check (§3.8: `Use` on the `NetworkFunction`): the claim in `claims` on the
+/// function at `pci_bdf` (the device's observed PCI address), which the caller keeps as the open's ownership
+/// reference.
+///
+/// # Errors
+/// [`Refusal::NotDelegated`] with no such claim, or no address.
+pub fn device_claim<'a>(
+    pci_bdf: &str,
+    claims: &'a [ResourceOwnerRef],
+) -> Result<&'a ResourceOwnerRef, Refusal> {
+    claim_for(pci_bdf, claims).ok_or(Refusal::NotDelegated)
+}
+
+/// Opens `device`'s context on `ctx` only on a claim that names its function ([`device_claim`]): the refusal comes
+/// before any native call. The device and the claim it was opened under.
+///
+/// # Errors
+/// [`OpenError::Refused`] without a claim; [`OpenError::Native`] when the shim refuses the open.
+pub fn open_claimed(
+    ctx: &NativeContext,
+    device: &DeviceObservation,
+    claims: &[ResourceOwnerRef],
+) -> Result<(std::sync::Arc<Device>, ResourceOwnerRef), OpenError> {
+    // SEAM-26 INV-NVP-02: CP-015's device-context open presents the function's Use claim before the native open
+    let claim = device_claim(&device.pci_bdf, claims).map_err(|r| {
+        tracing::warn!(
+            provider = PROVIDER,
+            reason = r.as_str(),
+            "CP-015 device context not opened: no ownership claim names the device's PCI function"
+        );
+        OpenError::Refused(r)
+    })?;
+    let dev = ctx.open_device(&device.name).map_err(OpenError::Native)?;
+    Ok((dev, claim.clone()))
 }
 
 /// The held form of `report` at `provider_generation`: its compact JSON (never the pretty form), or
@@ -474,6 +568,7 @@ mod tests {
                     engine("doca_dma", 4, Support::Absent),
                     engine("doca_ec", 1, Support::Simulated),
                 ],
+                ownership: None,
             }],
             cuobject_client_limits: None,
             claim_class: ClaimClass::RuntimeObserved,
@@ -502,6 +597,7 @@ mod tests {
             devices: vec!["mlx5_0".to_owned()],
             manifest: QualificationManifest::new(),
             policy: AdmissionPolicy::new(),
+            claims: Vec::new(),
         };
         assert_eq!(
             activate(Some(&src), node(), NodeMode::Production),
@@ -574,6 +670,126 @@ mod tests {
         );
         assert_eq!(MAX_REPORT_JSON_BYTES, scc::MAX_REPORT_JSON_BYTES);
         assert!(scc::CapabilityReport::observed(report_json, ACTIVATION_GENERATION, 0).is_ok());
+    }
+
+    fn claim(selector: &str, kind: PlatformResourceKind) -> ResourceOwnerRef {
+        use nv_stx_types::platform::{DelegationId, OwnerId, ResourceId, Selector};
+        ResourceOwnerRef {
+            kind,
+            resource: ResourceId {
+                node: node(),
+                selector: Selector::parse(selector).unwrap(),
+            },
+            owner: OwnerId::PLATFORM_OS,
+            generation: 1,
+            delegation: Some((DelegationId(2), 1)),
+        }
+    }
+
+    /// S4.13 task 5 (SEAM-09 `RdmaDeviceReport.ownership`): the device whose function is claimed carries the claim
+    /// in the held report, in its compact form; a device of an unclaimed function and a device without a PCI address
+    /// carry none (discovered, not claimed), and the report still passes the agent's check.
+    #[test]
+    fn s413_the_report_carries_the_claim_of_a_claimed_function_only() {
+        let mut r = synthetic(node());
+        let mut second = r.devices[0].clone();
+        second.name = "mlx5_1".to_owned();
+        second.pci_bdf = Some("0000:03:00.1".to_owned());
+        let third = r.devices[0].clone(); // no address
+        r.devices[0].pci_bdf = Some("0000:03:00.0".to_owned());
+        r.devices.push(second);
+        r.devices.push(third);
+        let claims = [
+            claim("fn/0000:03:00.0", PlatformResourceKind::NetworkFunction),
+            // a queue budget is no device claim
+            claim(
+                "q/fn/0000:03:00.1/rdma",
+                PlatformResourceKind::QueueAllocation,
+            ),
+        ];
+        attach_ownership(&mut r, &claims);
+        assert_eq!(r.devices[0].ownership.as_ref(), Some(&claims[0]));
+        assert_eq!(r.devices[1].ownership, None);
+        assert_eq!(r.devices[2].ownership, None);
+        let Discovery::Observed { report_json, .. } = observed_from(&r, ACTIVATION_GENERATION)
+        else {
+            panic!("observed")
+        };
+        let v: serde_json::Value = serde_json::from_slice(&report_json).unwrap();
+        assert_eq!(
+            v["devices"][0]["ownership"],
+            serde_json::json!({"kind_code": 32, "selector": "fn/0000:03:00.0", "owner": 3, "generation": 1,
+                               "delegation": [2, 1]})
+        );
+        assert!(
+            v["devices"][1].get("ownership").is_none(),
+            "discovered, not claimed"
+        );
+        assert!(v["devices"][2].get("ownership").is_none());
+        assert!(nv_stx_mgmt_api::scc::check_report_json(&report_json, &node().to_text()).is_ok());
+        // no claims: the report is the one of before, member for member
+        let plain = synthetic(node());
+        let mut attached = plain.clone();
+        attach_ownership(&mut attached, &[]);
+        assert_eq!(
+            serde_json::to_vec(&attached).unwrap(),
+            serde_json::to_vec(&plain).unwrap()
+        );
+    }
+
+    /// DENY (S4.13 task 5, SEAM-26 §3.8): the device-context-open check refuses `not_delegated` for a function with no
+    /// claim, a claim on another function, a queue-budget claim, a device without a PCI address and an address that
+    /// only shares a prefix; this is what `open_claimed` runs before any native call.
+    #[test]
+    fn s413_deny_a_device_open_without_a_claim_on_its_function() {
+        let claims = [
+            claim("fn/0000:03:00.0", PlatformResourceKind::NetworkFunction),
+            claim(
+                "q/fn/0000:03:00.1/rdma",
+                PlatformResourceKind::QueueAllocation,
+            ),
+        ];
+        for bdf in [
+            "0000:03:00.1",
+            "0000:04:00.0",
+            "",
+            "0000:03:00",
+            "0000:03:00.00",
+        ] {
+            assert_eq!(
+                device_claim(bdf, &claims),
+                Err(Refusal::NotDelegated),
+                "{bdf:?}"
+            );
+        }
+        assert_eq!(
+            device_claim("0000:03:00.0", &[]),
+            Err(Refusal::NotDelegated)
+        );
+        assert_eq!(Refusal::NotDelegated.as_str(), "not_delegated");
+    }
+
+    /// ALLOW (S4.13 task 5): the function the agent's document claims passes the check with that claim.
+    #[test]
+    fn s413_allow_a_device_open_on_a_claimed_function() {
+        let claims = [
+            claim("fn/0000:03:00.1", PlatformResourceKind::NetworkFunction),
+            claim("fn/0000:03:00.0", PlatformResourceKind::NetworkFunction),
+        ];
+        assert_eq!(device_claim("0000:03:00.0", &claims), Ok(&claims[1]));
+        assert_eq!(shim_source_claims_default(), 0);
+    }
+
+    /// `shim_source` keeps its callers: a source without claims.
+    fn shim_source_claims_default() -> usize {
+        shim_source(AdmittedArtifact {
+            path: "/nonexistent/libnvstx_nvidia_shim.so.1".into(),
+            sha256: [1; 32],
+            signature: nv_stx_nvidia::SignatureState::Signed,
+            vendor_pins_digest: [2; 32],
+        })
+        .claims
+        .len()
     }
 
     /// Generation 0 is the absent answer's, never a report's; an oversize report is never held.

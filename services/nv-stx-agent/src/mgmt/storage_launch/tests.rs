@@ -286,6 +286,7 @@ fn card_with(release: Arc<dyn StorageRelease>, observed: Observed) -> Card {
             packages: None,
             services_root: rt.0.join("services"),
             native_deps_root: rt.0.join("native-deps"),
+            rdma: None,
         }),
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     };

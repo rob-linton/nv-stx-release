@@ -15,7 +15,8 @@
 //!     `discovery::admitted_artifact` then builds the `AdmittedArtifact` from it alone (condition 8), under the
 //!     native-dependency store's `nvidia-shim` root, and its source is activated. Any refusal, a missing or malformed
 //!     document included, is [`Held::Unavailable`] with one `warn!` naming why: 503 at the agent, never absent and never
-//!     a default path (R34 (3), R32a rule 2).
+//!     a default path (R34 (3), R32a rule 2). The document's `rdma_claims` (S4.13 task 5) become the source's SEAM-26
+//!     ownership claims on this node: CP-015 reports them per device and opens a device context only on one.
 //! - **Without CP-015** (the generic build): the explicit absent answer directly; no CP-015 code is linked.
 //! - **Unknown is not absent.** A configured source that failed is [`Held::Unavailable`]: storage sends nothing for the
 //!   query and closes the session, so the agent answers 503, never absent (R32a rule 2).
@@ -73,6 +74,7 @@ pub(crate) fn at_activation(
     let root = std::path::Path::new(nv_stx_mgmt_api::service_upgrade::NATIVE_DEPS_ROOT)
         .join(nv_stx_config::admitted_native::SHIM_NAME);
     match source(
+        node,
         selected,
         cfg.generation,
         cfg.admitted_native.as_deref(),
@@ -138,12 +140,13 @@ pub(crate) fn document_trusted(
 
 /// The discovery source of the selected shim release `selected`, for storage's configuration generation
 /// `generation`, from the admitted-native document at `doc` (module docs): the document's trust, shape, selection
-/// and generation, then CP-015's admission under `shim_root` in `mode`.
+/// and generation, then CP-015's admission under `shim_root` in `mode`; the document's RDMA claims on `node`.
 ///
 /// # Errors
 /// Why nothing is admitted (a stable reason for the warn).
 #[cfg(feature = "provider-cp-015")]
 pub(crate) fn source(
+    node: nv_stx_types::id::NodeId,
     selected: nv_stx_types::ArtifactDigest,
     generation: u64,
     doc: Option<&std::path::Path>,
@@ -196,9 +199,15 @@ pub(crate) fn source(
     if doc.config_generation != generation {
         return Err("document_for_another_config_generation");
     }
+    let claims = doc
+        .rdma_owner_refs(node)
+        .map_err(|_| "document_malformed")?;
     let artifact =
         discovery::admitted_artifact(&doc, mode, shim_root).map_err(discovery::Refusal::as_str)?;
-    Ok(discovery::shim_source(artifact))
+    Ok(discovery::ShimSource {
+        claims,
+        ..discovery::shim_source(artifact)
+    })
 }
 
 /// The held answer of the generic build: no CP-015, so the explicit absent answer, decided at start; nothing is read.

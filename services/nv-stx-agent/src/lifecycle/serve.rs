@@ -40,7 +40,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use nv_stx_config::readiness::{NodeReadiness, RunningState};
-use nv_stx_platform::ownership::{OwnershipGuard as _, Registry, RegistryGuard, m0_baseline};
+use nv_stx_platform::ownership::{OwnershipGuard as _, Registry, RegistryGuard};
 use nv_stx_runtime::exit;
 use nv_stx_runtime::notify::{MAX_STATUS_BYTES, Notifier, spawn_watchdog, watchdog_interval};
 use nv_stx_runtime::service::{
@@ -503,8 +503,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let share = PathBuf::from(preset::PRODUCTION_SHARE_DIR);
     // WP-D0-04 task 8: the ownership registry host with zero adapters, loaded with the M0 platform baseline (the
     // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against; the
-    // claim host serves its snapshot at GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26)
-    let ownership = std::sync::Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline())));
+    // claim host serves its snapshot at GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26).
+    // S4.13 task 5: a node in development mode at start also holds SEAM-26 §3.28's RDMA records of its functions
+    // (platform-owned, Use delegated to nv-stx, no Allocate); a production node none until an administrator assigns
+    let rdma_development = devmode
+        .as_deref()
+        .is_some_and(|d| d.state().mode == nv_stx_config::devmode::NodeMode::Development);
+    #[cfg(feature = "bed-probe-root")]
+    let sys_root = a.probe_root.clone().unwrap_or_else(|| PathBuf::from("/"));
+    #[cfg(not(feature = "bed-probe-root"))]
+    let sys_root = PathBuf::from("/");
+    let ownership = std::sync::Arc::new(RegistryGuard::new(Registry::with_records(
+        crate::rdma_ownership::initial_records(&sys_root, rdma_development),
+    )));
     // node.toml's label and [topology] tags (SEAM-11 §3.6), served as declared at
     // GET /v1/system/nodes/{node_id}/topology, with the admitted facts' deployment profile
     let topology = mgmt::local::NodeTopologySource {
@@ -1045,6 +1056,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     || root.join("releases/native-deps"),
                     |p| p.join("releases/native-deps"),
                 ),
+                // S4.13 task 5: the RDMA functions nv-stx may Use, from the node's ownership registry
+                rdma: Some(crate::rdma_ownership::ClaimSource {
+                    guard: std::sync::Arc::clone(&ownership),
+                    node: node.node_id,
+                }),
             }),
             relaunch: mgmt::storage_launch::Relaunch::default(),
         })

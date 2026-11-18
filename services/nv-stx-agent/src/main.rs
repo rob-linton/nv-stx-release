@@ -101,6 +101,8 @@ mod accounts;
 mod release;
 
 mod mgmt;
+// S4.13 task 5 (WP-D3-13): the node's RDMA ownership records (development seeding) and the claims storage gets
+mod rdma_ownership;
 // WP-D1-18 slice 1a: the recovery policy (SEAM-17 §3.19)
 mod recovery;
 

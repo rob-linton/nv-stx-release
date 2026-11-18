@@ -1770,6 +1770,8 @@ const fn delegated_rights_word(r: nv_stx_platform::ownership::DelegatedRights) -
     match r {
         R::Observe => "observe",
         R::Use => "use",
+        // the quota is not in view v1: one closed word, never parameterised
+        R::Allocate { .. } => "allocate",
         R::Own => "own",
     }
 }
