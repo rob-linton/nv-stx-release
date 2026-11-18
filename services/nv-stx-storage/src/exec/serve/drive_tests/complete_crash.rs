@@ -1481,7 +1481,10 @@ fn q150_p1_the_carrier_is_written_on_its_own_lane_class_never_a_part_segment() {
         part_segments.extend(ready.receipts().iter().map(|r| r.locator.segment_id));
         node.commit_part(n, &req, &ready);
     }
-    assert!(!part_segments.is_empty(), "harness: the parts have segments");
+    assert!(
+        !part_segments.is_empty(),
+        "harness: the parts have segments"
+    );
     let c = ctx();
     let k = key();
     let etags: Vec<Vec<u8>> = (1..=parts).map(etag).collect();
