@@ -2620,6 +2620,11 @@ impl<'s, St: EncodedStore> CommitLane<'s, St> {
     }
 }
 
+/// The lane class of a [`CommitLane`] record (a commit mark or a one-sync Complete's root-page carrier): SEAM-04 §3.7
+/// class 3, manifest/descriptor records, apart from the payload records' [`LaneClass::LargeSequential`].
+#[cfg(feature = "object-meta")]
+pub const CARRIER_LANE: LaneClass = LaneClass::ManifestDescriptor;
+
 #[cfg(feature = "object-meta")]
 impl<St: EncodedStore> CommitLane<'_, St> {
     /// Writes one empty data record carrying `meta` (an encoded `nv_stx_format::object_meta::ObjectMetaV1`) as its
@@ -2636,6 +2641,10 @@ impl<St: EncodedStore> CommitLane<'_, St> {
     }
 
     /// [`Self::write_commit`] with `payload` as the record's raw payload (q87 MP2b: a Complete's root page).
+    ///
+    /// The record goes on [`CARRIER_LANE`], never on the large-sequential lanes that multipart part records share (q150
+    /// P1 A/B, 18 November 2026): a small batch always triggers CP-014's zero-ahead (one 4 MiB step), and on a part
+    /// lane the next part records overwrote those zeros, about 4 MiB of extra device writes per completed object.
     ///
     /// # Errors
     /// As [`Self::write_commit`]; `ERR_INTERNAL` for a payload whose length does not fit `u64`.
@@ -2669,7 +2678,7 @@ impl<St: EncodedStore> CommitLane<'_, St> {
             .write_records(
                 &self.scope,
                 WriteBatch {
-                    lane: LaneClass::LargeSequential,
+                    lane: CARRIER_LANE,
                     media: MediaClass::Nvme,
                     records: &records,
                     stream: None,

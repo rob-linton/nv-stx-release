@@ -26,6 +26,7 @@ use nv_stx_encoded_store::store::{
 };
 use nv_stx_errors::{NvStxError, err, s3};
 use nv_stx_format::object_meta::{MetaAudit, MetaPart, ObjectMetaV1};
+use nv_stx_format::segment::LaneClass;
 use nv_stx_kernel::resources::metering::Metering;
 use nv_stx_metadata::authority::{
     BucketRecordKey, MdError, MetadataAuthority, MetadataScope, MultipartPartKey,
@@ -197,6 +198,8 @@ struct Counted {
     inner: Arc<DriveSet<XfsStore>>,
     calls: AtomicUsize,
     receipts: Mutex<Vec<DurabilityReceipt>>,
+    /// The lane class of each `write_records` batch, in call order.
+    lanes: Mutex<Vec<LaneClass>>,
 }
 
 impl Counted {
@@ -205,6 +208,7 @@ impl Counted {
             inner: Arc::clone(inner),
             calls: AtomicUsize::new(0),
             receipts: Mutex::new(Vec::new()),
+            lanes: Mutex::new(Vec::new()),
         }
     }
 
@@ -226,6 +230,7 @@ impl EncodedStore for Counted {
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.lanes.lock().unwrap().push(batch.lane);
         let out = self.inner.write_records(scope, batch).await;
         if let Ok(r) = &out {
             self.receipts.lock().unwrap().extend_from_slice(r);
@@ -1449,6 +1454,80 @@ fn q150_p1_the_largest_one_page_complete_takes_one_fdatasync_and_one_part_more_t
     let (head, upload, _) = node.state(0);
     assert_eq!(upload, UploadState::Completed);
     assert!(head.is_some());
+    drop(counted);
+    drop(set);
+}
+
+// ---------------------------------------------------------------- the carrier's own lane (A/B regression)
+
+/// q150 P1 A/B regression (18 November 2026): the carrier shared the large-sequential lane of the part records, so its
+/// small batch's zero-ahead step (4 MiB) was overwritten by the next parts, about 4 MiB of extra device writes per
+/// object. The carrier now goes on its own lane class, 3 (SEAM-04 §3.7 manifest/descriptor records): its one batch
+/// names `CARRIER_LANE`, and its receipt's segment is none of the parts' segments. PRESERVE: still one record under one
+/// fdatasync, and the Complete is acked.
+#[test]
+fn q150_p1_the_carrier_is_written_on_its_own_lane_class_never_a_part_segment() {
+    let _log = log();
+    let parts: u16 = 3;
+    let case = 32;
+    let (node, set) = Node::new(case);
+    let five: Vec<u8> = (0..PART).map(|i| (i % 251) as u8).collect();
+    let mut part_segments = BTreeSet::new();
+    for n in 1..=parts {
+        let body = if n == parts { &five[..4096] } else { &five[..] };
+        let (req, ready, _) = node
+            .write_part(&set, n, body, 8 << 20, false)
+            .unwrap_or_else(|e| panic!("harness: part {n}: {e:?}"));
+        part_segments.extend(ready.receipts().iter().map(|r| r.locator.segment_id));
+        node.commit_part(n, &req, &ready);
+    }
+    assert!(!part_segments.is_empty(), "harness: the parts have segments");
+    let c = ctx();
+    let k = key();
+    let etags: Vec<Vec<u8>> = (1..=parts).map(etag).collect();
+    let all = listed(&etags);
+    let (_, ids, lease) = complete_ids(case);
+    let write = write_scopes(&node.pools, &c, CAP).unwrap()[0].1.clone();
+    let md = MemAuth(Arc::clone(&node.md));
+    let counted = Counted::new(&set);
+    let lane = CommitLane::for_record(&counted, write, &c, lease).unwrap();
+    let ports = LivePorts {
+        md: &md,
+        lane: &lane,
+        rt: node.rt.handle(),
+    };
+    let req = complete_req(&c, case, &k, &all, 5_000);
+    let EarlyComplete::Acked(_, job) = complete_early(&ports, &req, ids) else {
+        panic!("3 parts take the one-sync path");
+    };
+    drop(job);
+    let lanes = counted.lanes.lock().unwrap().clone();
+    let carrier: Vec<[u8; 16]> = counted
+        .receipts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.locator.segment_id)
+        .collect();
+    tracing::warn!(
+        ?lanes,
+        carrier_segments = carrier.len(),
+        part_segments = part_segments.len(),
+        "q150 P1 carrier lane"
+    );
+    assert_eq!(
+        counted.counts(),
+        (1, 1, 1),
+        "one carrier record under one fdatasync"
+    );
+    assert_eq!(lanes, vec![nv_stx_object_io::pipeline::put::CARRIER_LANE]);
+    assert_eq!(lanes[0], LaneClass::ManifestDescriptor);
+    assert_eq!(lanes[0].code(), 3, "SEAM-04 §3.7 class 3");
+    assert!(
+        carrier.iter().all(|s| !part_segments.contains(s)),
+        "the carrier's segment is never a part segment"
+    );
+    drop(lane);
     drop(counted);
     drop(set);
 }
