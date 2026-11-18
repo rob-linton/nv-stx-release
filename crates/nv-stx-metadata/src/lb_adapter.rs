@@ -203,7 +203,9 @@ impl AppendMeterCheckpoint {
     }
 }
 
-/// The answer to `AppendMeterCheckpoint`: the commit order only (a resend answers `Duplicate`).
+/// The answer to `AppendMeterCheckpoint`: the commit order only (a resend answers `Duplicate` with the first append's
+/// order; (S4.21 task 5) a stale-by-one resend, after the next seq committed and deleted its row, answers `Duplicate`
+/// with the next checkpoint's order).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppendMeterCheckpointResult {
     Committed { commit_order: u64 },

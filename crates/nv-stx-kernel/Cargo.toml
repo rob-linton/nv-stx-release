@@ -30,6 +30,11 @@ test-doubles = []
 # replay publishes an acknowledged PUT under. Granted to nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled
 # only by its `data-path` feature (in storage's `default`, `generic` and `bed-config-source`; P1 of the product data path)
 recovery-mint = []
+# S4.12b part (b) (SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1):
+# `authority::mint_scrub_open_context`, the per-stripe context the storage parity scrub opens one sealed member under to
+# verify it before repair (operation SCRUB_OPEN, scope ParityScrub). Granted to nv-stx-storage alone in SEAM-01
+# `[kernel-features]`, enabled only by its `data-path` feature; check-layers refuses every other enabler (INV-WS-09)
+scrub-open-mint = []
 # the S1 node spool and its after-the-answer writer (`resources::audit`, SEAM-18 §3.7-§3.9). Granted to nv-stx-storage
 # alone in SEAM-01 `[kernel-features]` (0.77; nv-stx's OK of 10 Nov 2026). It carries the kernel's only edges to
 # nv-stx-journal (the NVJ1 codec), rustix (`fs`) and nv-stx-telemetry, all optional and enabled by nothing else, so

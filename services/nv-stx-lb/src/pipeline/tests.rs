@@ -13429,6 +13429,130 @@ fn s35_a_source_whose_bucket_name_moved_is_denied() {
     assert_lineage_denied(&a, "a source whose name moved");
 }
 
+// ---- S3.5 slice 3b-ii: the M1 bound on the lineage guard's policy reads (SEAM-16 INV-EXT-35) ----------------------
+
+/// The owner's HEAD of the derived `/own/k` in `d`: its status and every `ReadPolicyState` the request made (its own
+/// and the guard's).
+fn lineage_head_reads(tag: &str, d: Double) -> (Answer, usize) {
+    let (a, d) = one(tag, d, signed("HEAD", "/own/k", &[]));
+    let n = d.calls(double::READ_POLICY_STATE);
+    (a, n)
+}
+
+/// [`lineage_world`] with `n` more buckets of namespace A the owner owns (`own-l0`, `own-l1`, …) and one readable source
+/// in each.
+fn lineage_bucket_spread(n: usize) -> Double {
+    let names: Vec<Vec<u8>> = (0..n).map(|i| format!("own-l{i}").into_bytes()).collect();
+    let sources = names
+        .iter()
+        .map(|b| lineage_source(b, "src/a.jpg", None))
+        .collect();
+    let mut d = lineage_world(sources);
+    d.buckets.extend(names.into_iter().map(|b| (A, b, OWNER)));
+    d
+}
+
+/// ALLOW, one read per bucket: a derived version with 64 sources in one bucket (one folder) is served after exactly
+/// the one policy read (`ReadPolicyState` #1 and #2) a single source costs, and each further distinct bucket costs one
+/// more read; two sources in one bucket under different folders are two reads (each key's own folder chain is read,
+/// never another key's).
+#[test]
+fn s35_b_sixty_four_sources_in_one_bucket_cost_one_policy_read() {
+    let (a, one_source) = lineage_head_reads(
+        "lin4-one",
+        lineage_world(vec![lineage_source(b"own", "src/a0.jpg", None)]),
+    );
+    assert_head_served(&a, "ALLOW one source");
+    let many = (0..64)
+        .map(|i| lineage_source(b"own", &format!("src/a{i}.jpg"), None))
+        .collect();
+    let (a, sixty_four) = lineage_head_reads("lin4-64", lineage_world(many));
+    assert_head_served(&a, "ALLOW 64 sources in one bucket");
+    assert_eq!(
+        sixty_four, one_source,
+        "64 sources in one bucket: the one bucket's policy read, once"
+    );
+    let (a, two_buckets) = lineage_head_reads("lin4-two", lineage_world(readable_sources()));
+    assert_head_served(&a, "ALLOW two buckets");
+    assert_eq!(
+        two_buckets,
+        one_source + 2,
+        "a second bucket is one more read (#1 and #2)"
+    );
+    let (a, two_folders) = lineage_head_reads(
+        "lin4-folders",
+        lineage_world(vec![
+            lineage_source(b"own", "src/a.jpg", None),
+            lineage_source(b"own", "other/b.jpg", None),
+        ]),
+    );
+    assert_head_served(&a, "ALLOW two folders in one bucket");
+    assert_eq!(
+        two_folders,
+        one_source + 2,
+        "another folder of the same bucket is its own read"
+    );
+}
+
+/// The cap is one named constant: 8 distinct source buckets.
+#[test]
+fn s35_b_the_source_bucket_cap_is_eight() {
+    assert_eq!(
+        nv_stx_metadata::records::derived_artifact::MAX_LINEAGE_SOURCE_BUCKETS,
+        8
+    );
+}
+
+/// ALLOW at the cap: 8 distinct source buckets are each read once and the version served. DENY over it: 9 are refused
+/// 403 `EXT_LINEAGE_DENIED`, naming no source, before any source's policy is read (never a partial evaluation).
+#[test]
+fn s35_b_nine_source_buckets_are_refused_and_eight_are_evaluated() {
+    let (a, one_source) = lineage_head_reads("lin4-cap-1", lineage_bucket_spread(1));
+    assert_head_served(&a, "ALLOW one bucket");
+    let (a, eight) = lineage_head_reads("lin4-cap-8", lineage_bucket_spread(8));
+    assert_head_served(&a, "ALLOW 8 source buckets");
+    assert_eq!(eight, one_source + 2 * 7, "each of the 8 buckets read once");
+    let (a, nine) = lineage_head_reads("lin4-cap-9", lineage_bucket_spread(9));
+    assert_lineage_denied_quietly(&a, "9 source buckets");
+    assert!(a.head_only && a.response.body.is_empty());
+    assert_eq!(
+        nine,
+        one_source - 2,
+        "refused before any source's policy read"
+    );
+}
+
+/// The M1 bound across folders (SEAM-05 owner's ruling, 13 November 2026): ALLOW at 16 distinct (bucket, folder chain)
+/// evaluations, each read once; DENY at 17, refused 403 `EXT_LINEAGE_DENIED` before any source's policy read, however
+/// few buckets they span.
+#[test]
+fn s35_b_seventeen_source_folders_are_refused_and_sixteen_are_evaluated() {
+    assert_eq!(super::lineage::MAX_LINEAGE_POLICY_READS, 16);
+    let folders = |n: usize| {
+        lineage_world(
+            (0..n)
+                .map(|i| lineage_source(b"own", &format!("f{i}/a.jpg"), None))
+                .collect(),
+        )
+    };
+    let (a, one_source) = lineage_head_reads("lin4-fold-1", folders(1));
+    assert_head_served(&a, "ALLOW one folder");
+    let (a, sixteen) = lineage_head_reads("lin4-fold-16", folders(16));
+    assert_head_served(&a, "ALLOW 16 folders in one bucket");
+    assert_eq!(
+        sixteen,
+        one_source + 2 * 15,
+        "each of the 16 folders read once"
+    );
+    let (a, seventeen) = lineage_head_reads("lin4-fold-17", folders(17));
+    assert_lineage_denied_quietly(&a, "17 source folders");
+    assert_eq!(
+        seventeen,
+        one_source - 2,
+        "refused before any source's policy read"
+    );
+}
+
 /// GetObjectTagging reads the version: ALLOW with readable sources (200, its TagSet), DENY with an unreadable one or
 /// none (403, no TagSet, no source named).
 #[test]

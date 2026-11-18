@@ -34,7 +34,8 @@
 //!      `Start` needs the record active and enabled, its artifact equal to `expected_release` and to the admitted
 //!      release, the persisted epoch, the instance's service account (ruling (a): in the compiled table, present in
 //!      `/etc/passwd` and `/etc/group`, uid and gid not 0), and the release's provider entrypoint (`exec_start.rs`, A3)
-//!      equal to the row's compiled entrypoint. node.toml is not read: the journal is the start authority;
+//!      equal to the row's compiled entrypoint. node.toml is not read as authority: the journal is the start
+//!      authority (step 5 reads it only for a fast-listener address);
 //!    - **no record of `<i>` ever** (the interim rule of #1808, nv-stx-59's rulings (a) and (b)): `journal_seq` is the
 //!      agent's last committed sequence and binds nothing. `Stop` needs only the unit and a valid request; `Start` also
 //!      needs `<i>` in `[providers] hosted` of the root-owned `/etc/nv-stx/node.toml`, its admitted release equal to
@@ -43,7 +44,9 @@
 //!      stopped; logged at warn), while `Start` fails closed (whether a record exists is unknown);
 //! 5. acts: `Start` writes the socket and service drop-ins, both rendered by the row
 //!    (`InterimProviderUnit::socket_dropin`, `InterimProviderUnit::service_dropin`: the one `ExecStart=`, the row's
-//!    entrypoint under the admitted release's directory, `User=`, `Group=` and the row's fixed environment), then
+//!    entrypoint under the admitted release's directory, `User=`, `Group=` and the row's fixed environment; for a row
+//!    with a fast listener, cp-020, also `NVSTX_CP020_FAST_ADDR` from node.toml's first `[management] bind` IP and the
+//!    listener-registry row's port, or no such line when node.toml gives no usable address ([`fast_addr`])), then
 //!    `systemctl daemon-reload` and `systemctl start <socket>`; `Stop` runs `systemctl stop <socket>` then
 //!    `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the next `Start` rewrites them). A row
 //!    with a management socket (`InterimProviderUnit::mgmt`, today only cp-020: a handler of `nv-stx.mgmt-handler.v1`
@@ -864,6 +867,12 @@ pub(crate) enum Plan {
 /// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance` (the rule for an instance
 /// with no `0x8032` record ever).
 fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
+    Ok(read_node(h)?.providers.hosts(instance))
+}
+
+/// The root-owned `/etc/nv-stx/node.toml`, parsed: a regular file of root's, neither group- nor other-writable and at
+/// most [`MAX_BOOTSTRAP_BYTES`].
+fn read_node(h: &Host) -> Result<NodeBootstrap, Refusal> {
     let fd = fsview::open_file(&h.root, NODE_TOML_REL).map_err(|e| match e {
         Errno::NOENT => Refusal::refused("/etc/nv-stx/node.toml is missing"),
         e => errno("/etc/nv-stx/node.toml", e),
@@ -881,9 +890,48 @@ fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
         .map_err(|e| errno("/etc/nv-stx/node.toml", e))?;
     let text =
         String::from_utf8(b).map_err(|_| Refusal::refused("/etc/nv-stx/node.toml is not UTF-8"))?;
-    let node = NodeBootstrap::parse(&text)
-        .map_err(|e| Refusal::refused(format!("/etc/nv-stx/node.toml: {e}")))?;
-    Ok(node.providers.hosts(instance))
+    NodeBootstrap::parse(&text).map_err(|e| Refusal::refused(format!("/etc/nv-stx/node.toml: {e}")))
+}
+
+/// The address the helper writes as `NVSTX_CP020_FAST_ADDR` into the service drop-in of a row with a fast listener
+/// ([`InterimProviderUnit::fast_listener`], cp-020; S4.21, XO decision (b)): the first `[management] bind` IP of
+/// node.toml with the listener-registry row's default port ([`NodeBootstrap::cp020_fast_addr`]), never a literal.
+/// node.toml is read for this value only, never as start authority: when it is missing, untrusted or invalid (a
+/// wildcard bind is refused at parse), or the row has no port, there is no address, the drop-in carries no such line
+/// and CP-020 serves no fast listener (its route answers `ERR_FEATURE_DISABLED`); logged at info with the reason.
+fn fast_addr(h: &Host, unit: &InterimProviderUnit) -> Option<std::net::SocketAddr> {
+    let name = unit.fast_listener?;
+    let no_line = |reason: &str| {
+        tracing::info!(
+            svc = "agent",
+            instance = "nv-stx-helper",
+            origin = "core",
+            f.unit = unit.service,
+            f.listener = name,
+            f.reason = reason,
+            "drain-queue: no fast-listener address in the service drop-in; the provider serves no fast listener"
+        );
+    };
+    // SEAM-12 INV-NET-01: the registry row's explicit port, never 0
+    let Some(port) = nv_stx_net::registry::listener_by_name(name)
+        .and_then(|l| l.default_port)
+        .filter(|p| *p != 0)
+    else {
+        no_line("the listener-registry row has no default port");
+        return None;
+    };
+    let node = match read_node(h) {
+        Ok(node) => node,
+        Err(r) => {
+            no_line(&r.detail);
+            return None;
+        }
+    };
+    let addr = node.cp020_fast_addr(port);
+    if addr.is_none() {
+        no_line("node.toml has no usable [management] bind");
+    }
+    addr
 }
 
 /// The admitted release of `unit`'s instance (R-D; `release.rs`), keyed by the row's entrypoint. The one source of
@@ -1363,8 +1411,8 @@ fn release_hex(release: &ArtifactDigest) -> String {
 
 /// The service drop-in's exact text (`InterimProviderUnit::service_dropin`): the one `ExecStart=` (the row's
 /// entrypoint under the admitted release's directory), the service account from the compiled table, the admitted
-/// release (64 lowercase hex, the form the providers parse), the host account's uid and the row's fixed environment,
-/// nothing from the request.
+/// release (64 lowercase hex, the form the providers parse), the host account's uid, the row's fixed environment and,
+/// for a row with a fast listener, its node.toml address ([`fast_addr`]), nothing from the request.
 pub(crate) fn service_dropin(
     unit: &InterimProviderUnit,
     release: &ArtifactDigest,
@@ -1372,8 +1420,16 @@ pub(crate) fn service_dropin(
     agent_uid: u32,
     user: &str,
     group: &str,
+    fast_addr: Option<std::net::SocketAddr>,
 ) -> String {
-    unit.rendered_service_dropin(&release_hex(release), host_uid, agent_uid, user, group)
+    unit.rendered_service_dropin(
+        &release_hex(release),
+        host_uid,
+        agent_uid,
+        user,
+        group,
+        fast_addr,
+    )
 }
 
 /// The socket drop-in's exact text: the row's fixed constants (§3.9).
@@ -1664,7 +1720,8 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
                 service_account(&h.root, h.root_uid, unit.instance)?;
             }
             // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
-            let service = service_dropin(unit, release, *host_uid, *agent_uid, user, group);
+            let fast = fast_addr(h, unit);
+            let service = service_dropin(unit, release, *host_uid, *agent_uid, user, group, fast);
             // An upgrade or reinstall rewrites the service drop-in (its ExecStart names the release); a running
             // service keeps the old one until restarted, so it is restarted only then. A Start that leaves the
             // drop-in unchanged (a socket repair) never bounces a running provider.
