@@ -593,6 +593,43 @@ pub(crate) async fn read_body<S: AsyncRead + Unpin>(
     Ok(body)
 }
 
+/// [`read_body`] for a secret body (an officer unseal share, `super::kms_unseal`): at most `cap` bytes (413 over it,
+/// before a byte of it is read), read straight into one zeroizing buffer of exactly `declared` bytes, never through a
+/// staging chunk; the bytes read with the head are moved in and wiped from `head`, which is consumed.
+pub(crate) async fn read_secret_body<S: AsyncRead + Unpin>(
+    s: &mut S,
+    mut head: Head,
+    cap: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Refusal> {
+    use zeroize::Zeroize as _;
+    let declared = head.declared;
+    if declared > cap {
+        head.prefix.zeroize();
+        return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    // a byte received after the declared body (a pipelined request)
+    if head.prefix.len() > declared {
+        head.prefix.zeroize();
+        return Err(Refusal::problem(err::ERR_MALFORMED_MESSAGE));
+    }
+    let mut body = zeroize::Zeroizing::new(vec![0u8; declared]);
+    let mut at = head.prefix.len();
+    body.get_mut(..at)
+        .ok_or(Refusal::Close)?
+        .copy_from_slice(&head.prefix);
+    // SEAM-22 INV-KMS-13: no second copy of a share outlives this read
+    head.prefix.zeroize();
+    while at < declared {
+        let buf = body.get_mut(at..).ok_or(Refusal::Close)?;
+        let n = s.read(buf).await.map_err(|_| Refusal::Close)?;
+        if n == 0 {
+            return Err(Refusal::Close);
+        }
+        at = at.saturating_add(n);
+    }
+    Ok(body)
+}
+
 /// `head` with its body, at most [`MAX_BODY_BYTES`].
 async fn small<S: AsyncRead + Unpin>(s: &mut S, head: Head) -> Result<Request, Refusal> {
     let body = read_body(s, &head, MAX_BODY_BYTES).await?;
@@ -666,6 +703,10 @@ async fn route<S: AsyncRead + Unpin>(
             return Answer::Unauthenticated(code);
         }
     };
+    // WP-D3-14 task 5: the officer unseal share checks its role and the KMS role before it reads its secret body
+    if super::kms_unseal::is_route(&head) {
+        return super::kms_unseal::route(s, head, &session, host, request).await;
+    }
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
         return package::route(s, head, &session, host).await;
@@ -891,6 +932,8 @@ async fn route<S: AsyncRead + Unpin>(
         // served above, before any session, on a KMS card only (SEAM-17 §3.21.3); off one, or with a query string, the
         // route is absent
         "system.kms.admin_requests.create" => concealed(),
+        // served above, before the body is read (WP-D3-14 task 5); a target with a query string is not that route
+        "system.kms.unseal_shares.create" => concealed(),
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -1123,7 +1166,7 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
 }
 
 /// Whether the node is in development now (the development state machine's mode; production without one).
-fn in_development(host: &ClaimHost) -> bool {
+pub(crate) fn in_development(host: &ClaimHost) -> bool {
     host.devmode
         .as_deref()
         .is_some_and(|d| d.state().mode == nv_stx_config::devmode::NodeMode::Development)

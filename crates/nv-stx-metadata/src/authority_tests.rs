@@ -999,6 +999,7 @@ fn publish_with(
                 head_revision: head.map_or(1, |h| h.revision + 1),
                 last_commit_id: vec![commit; 16],
                 payload_inline: false,
+                cleared_at_tso: 0,
             },
         )?;
         t.commit(Some(
@@ -1079,6 +1080,7 @@ fn t4_publication_sequence_and_conflict_through_the_traits() {
             head_revision: 2,
             last_commit_id: vec![0x52; 16],
             payload_inline: false,
+            cleared_at_tso: 0,
         },
     )
     .unwrap();
@@ -1468,6 +1470,7 @@ fn publish_other_key(mem: &Mem, s: &MetadataScope) {
                 head_revision: 1,
                 last_commit_id: vec![0x59; 16],
                 payload_inline: false,
+                cleared_at_tso: 0,
             },
         )
         .unwrap();
@@ -2223,6 +2226,7 @@ fn t11_scan_answers_only_the_scope_and_the_lead() {
         head_revision: 1,
         last_commit_id: vec![0x62; 16],
         payload_inline: false,
+        cleared_at_tso: 0,
     };
     let hk = |bucket: u8, k: &[u8]| ObjectHeadKey {
         bucket: id(bucket),
