@@ -2614,9 +2614,10 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    let got = scrub_after("s44-eio", |m| {
+    // Box::pin: the S4.19 `budget_grant` field in `MetadataScope` pushed this future over 16 KiB (all-features clippy)
+    let got = Box::pin(scrub_after("s44-eio", |m| {
         failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
-    })
+    }))
     .await;
     assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
 }
@@ -2627,7 +2628,8 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
     use nv_stx_cp_014_xfs_store::failpoints;
-    let (corrupt, total, held, _) = scrub_after("s44-m2", |m| {
+    // Box::pin: the S4.19 `budget_grant` field in `MetadataScope` pushed this future over 16 KiB (all-features clippy)
+    let (corrupt, total, held, _) = Box::pin(scrub_after("s44-m2", |m| {
         flip_record_byte(&m.source_file, &m.objects[3].1[0]);
         let path = m.source_file.clone();
         failpoints::before_scrub_recheck(m.source.segment_id, move || {
@@ -2637,7 +2639,7 @@ async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
             std::fs::write(&tmp, b).unwrap();
             std::fs::rename(&tmp, &path).unwrap();
         });
-    })
+    }))
     .await;
     assert_eq!(
         (corrupt, total, held),
