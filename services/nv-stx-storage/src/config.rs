@@ -1029,7 +1029,8 @@ struct DevWorkerValues {
     output_grant: Option<String>,
     /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one a supervised worker's
     /// session implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
-    /// `derived.create`). Both launch routes apply it (the local launch since S3.9). Absent or empty: no grant, so
+    /// `derived.create`, and since S3.9 slice 3 `source.read`). Both launch routes apply it (the local launch since
+    /// S3.9). Absent or empty: no grant, so
     /// every host call is denied, as before.
     #[serde(default)]
     capabilities: Vec<String>,
@@ -1194,7 +1195,7 @@ fn dev_worker_grant(
         return Err(field(
             DEV_WORKER_KEY,
             "capabilities: each must be one a supervised worker implements (log.emit, metric.emit, \
-             egress:https-webhook-v1, derived.create)",
+             egress:https-webhook-v1, derived.create, source.read)",
         ));
     }
     if v.webhook_destination.is_empty() {

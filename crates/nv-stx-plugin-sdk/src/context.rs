@@ -608,8 +608,9 @@ impl CommittedEvent {
         &self.content_type
     }
 
-    /// The handle of this object for [`Self::describe`] (S3.2), given by the host when the binding holds
-    /// `metadata.read`; `None` otherwise, and on a context built with `::new`.
+    /// The handle of this object for [`Self::describe`] and `read_range` (S3.2), given by the host when the binding
+    /// holds `metadata.read` or `source.read`; `None` otherwise, and on a context built with `::new`. (S3.9 slice 3) In
+    /// a job, `read_range` through it reads exactly the committed version this event names.
     pub fn source(&self) -> Option<&SourceHandle> {
         self.source.as_ref()
     }

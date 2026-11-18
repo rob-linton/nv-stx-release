@@ -2455,12 +2455,16 @@ mod s32_output_port {
     }
 
     /// The feed's lease double: counts what reached it and answers grant reads from a script of records, one per
-    /// read (the last repeated), so a test can revoke or reissue the grant between begin and finish.
+    /// read (the last repeated), so a test can revoke or reissue the grant between begin and finish. (S3.9 slice 3) It
+    /// answers source reads from `body` (`None`: `EXT_UNSUPPORTED`, as the trait's default) and counts them, the
+    /// stand-in for the feed's GET of the event's committed generation.
     #[derive(Default)]
     struct Feed {
         steps: Mutex<Vec<String>>,
         grants: Mutex<VecDeque<Option<DestinationGrant>>>,
         reads: AtomicU64,
+        body: Option<Vec<u8>>,
+        source_reads: AtomicU64,
     }
 
     impl Feed {
@@ -2473,6 +2477,10 @@ mod s32_output_port {
 
         fn reads(&self) -> u64 {
             self.reads.load(Ordering::SeqCst)
+        }
+
+        fn source_reads(&self) -> u64 {
+            self.source_reads.load(Ordering::SeqCst)
         }
     }
 
@@ -2487,6 +2495,15 @@ mod s32_output_port {
                 .unwrap()
                 .push(format!("checkpoint {}", String::from_utf8_lossy(p)));
             Ok(())
+        }
+        fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+            self.source_reads.fetch_add(1, Ordering::SeqCst);
+            let body = self.body.as_ref().ok_or(ExtError::Unsupported)?;
+            let start = usize::try_from(offset).unwrap();
+            let end = start + usize::try_from(len).unwrap();
+            body.get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or(ExtError::DependencyUnavailable)
         }
     }
 
@@ -2934,35 +2951,51 @@ mod s32_output_port {
     /// summary of a committed object as the job's one derived output, under the grant the host names
     /// (`CommittedInput.output_grant`); the feed then publishes the answered output through its sink
     /// (`an_output_is_published_under_the_jobs_lease_and_its_job_succeeds`).
-    /// - ALLOW: with `derived.create` granted and the port's grant live, the output is the canonical summary byte for
-    ///   byte (written here by hand from the CP-008 summary format, not computed by the plugin), at
+    /// - ALLOW: with `derived.create` and `source.read` granted and the port's grant live, the output is the canonical
+    ///   summary byte for byte (written here by hand from the CP-008 summary format, not computed by the plugin), at
     ///   `.nvstx-derived/cp-008/k1/v2.summary.json` with `application/json`, and the grant's record is read at begin
     ///   and at finish. (Slice 2) the older version 1 (null), delivered after version 2, gets its own key
     ///   `…/k1/v1.summary.json` and its own members: out-of-order delivery never overwrites the newer summary.
+    ///   (Slice 3) the summary's `sha256` is the source body's hash as aws-lc computes it here (an oracle independent
+    ///   of the plugin SDK's digest), the body read through the job's lease in two sequential reads (1 MiB and the
+    ///   rest).
     /// - DENY (SEAM-16 INV-EXT-14): the same worker without `derived.create` is refused at `begin_output`
     ///   (`EXT_CAPABILITY_DENIED`), answers an author error and stages nothing; with no output grant on the port the
     ///   worker is named none and stages nothing, and no grant is read. (Slice 2) an event naming no committed version
-    ///   (`version_seq` 0) is an author error that stages nothing.
+    ///   (`version_seq` 0) is an author error that stages nothing. (Slice 3, the XO's condition) without `source.read`
+    ///   the worker gets no Source handle, answers an author error and stages nothing, and the lease's source read (the
+    ///   feed's GET) is never asked: count 0; a lease whose source read fails stages nothing either.
     ///
     /// Local development launch, never isolation evidence (SEAM-16 §3.21).
     #[cfg(feature = "data-path")]
     #[test]
     fn s3_9_cp008_stages_its_summary_under_the_jobs_grant() {
+        const SIZE: u64 = (1 << 20) + 4096;
         let (exe, digest) =
             crate::exec::tests::put_admit_gate::build_plugin("cp-008-derived-output", "s3-9-cp008");
-        let ev = event(4096);
+        let ev = event(SIZE);
+        // a body no chunk of which repeats another
+        let body: Vec<u8> = (0..SIZE)
+            .map(|i| u8::try_from((i * 7 + i / 251) % 256).unwrap())
+            .collect();
+        let oracle: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let bucket_text = String::from_utf8(hex(bucket().as_bytes())).unwrap();
         let expected = |kind: &str, seq: u64| {
             format!(
-                "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v2\",\"key\":\"k1\",\"size\":4096,\"version_kind\":\"{kind}\",\"version_seq\":{seq}}}"
+                "{{\"bucket\":\"{bucket_text}\",\"content_type\":\"\",\"format\":\"cp-008.summary.v3\",\"key\":\"k1\",\"sha256\":\"{oracle}\",\"size\":{SIZE},\"version_kind\":\"{kind}\",\"version_seq\":{seq}}}"
             )
         };
         let mut grant = live(1);
         grant.release_digest = digest.to_vec();
-        let run = |tag: &str,
-                   ev: &CommittedEvent,
-                   capabilities: Vec<String>,
-                   output: Option<OutputPort>| {
+        let run_with = |tag: &str,
+                        ev: &CommittedEvent,
+                        capabilities: Vec<String>,
+                        output: Option<OutputPort>,
+                        body: Option<Vec<u8>>| {
             let scratch = std::env::temp_dir()
                 .join(format!("nvstx-storage-s3-9-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&scratch);
@@ -2980,17 +3013,26 @@ mod s32_output_port {
                 get_admit: false,
             })
             .unwrap();
-            let feed = Feed::with([Some(grant.clone())]);
+            let feed = Feed {
+                body,
+                ..Feed::with([Some(grant.clone())])
+            };
             let got = WorkerDeliver::new(s.observe, digest)
                 .unwrap()
                 .with_output(output)
                 .deliver_job(ev, &feed);
             let _ = std::fs::remove_dir_all(&scratch);
-            (got, feed.reads())
+            (got, feed.reads(), feed.source_reads())
         };
-        let allowed = || vec!["derived.create".to_owned()];
-        // ALLOW: version 2 (versioned)
-        let ((d, o, out), reads) = run("allow", &ev, allowed(), Some(terms(128 * 1024)));
+        let run = |tag: &str,
+                   ev: &CommittedEvent,
+                   capabilities: Vec<String>,
+                   output: Option<OutputPort>| {
+            run_with(tag, ev, capabilities, output, Some(body.clone()))
+        };
+        let allowed = || vec!["derived.create".to_owned(), "source.read".to_owned()];
+        // ALLOW: version 2 (versioned), its sha256 the body's, read in two sequential chunks (1 MiB, then the rest)
+        let ((d, o, out), reads, sourced) = run("allow", &ev, allowed(), Some(terms(128 * 1024)));
         assert_eq!((d, o), (Delivery::Delivered, ACK));
         let v2 = out.expect("the summary is staged");
         assert_eq!(v2.key, b".nvstx-derived/cp-008/k1/v2.summary.json");
@@ -3000,37 +3042,68 @@ mod s32_output_port {
             expected("versioned", 2)
         );
         assert_eq!(reads, 2, "read at begin and once more at finish");
+        assert_eq!(sourced, 2, "the source read through the job's lease");
         // ALLOW: the older version 1 (null) delivered after it gets its own key and members
         let older = CommittedEvent {
             version_seq: 1,
             version_kind: 1,
-            ..event(4096)
+            ..event(SIZE)
         };
-        let ((d, o, out), _) = run("older", &older, allowed(), Some(terms(128 * 1024)));
+        let ((d, o, out), _, _) = run("older", &older, allowed(), Some(terms(128 * 1024)));
         assert_eq!((d, o), (Delivery::Delivered, ACK));
         let v1 = out.expect("the older version's summary is staged");
         assert_eq!(v1.key, b".nvstx-derived/cp-008/k1/v1.summary.json");
         assert_ne!(v1.key, v2.key, "out of order never overwrites");
         assert_eq!(String::from_utf8(v1.body).unwrap(), expected("null", 1));
-        // DENY: no derived.create, so begin_output is refused and nothing is staged
-        let ((d, o, out), reads) = run("nocap", &ev, Vec::new(), Some(terms(128 * 1024)));
+        // DENY: no derived.create, so begin_output is refused (after the hash) and nothing is staged
+        let ((d, o, out), reads, _) = run(
+            "nocap",
+            &ev,
+            vec!["source.read".to_owned()],
+            Some(terms(128 * 1024)),
+        );
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no capability: no output");
         assert_eq!(reads, 0, "refused before the grant is read");
+        // DENY (slice 3, the XO's condition): no source.read, so no Source handle, an author error, nothing staged,
+        // and the lease's source read (the feed's GET) is never asked
+        let ((d, o, out), reads, sourced) = run(
+            "nosource",
+            &ev,
+            vec!["derived.create".to_owned()],
+            Some(terms(128 * 1024)),
+        );
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no source.read: no summary");
+        assert_eq!(sourced, 0, "no source read is asked without source.read");
+        assert_eq!(reads, 0, "nothing begun");
+        // DENY (slice 3): a source read the host refuses (here: no bytes for the job) stages nothing, never a summary
+        // without its hash
+        let ((d, o, out), reads, sourced) = run_with(
+            "noread",
+            &ev,
+            allowed(),
+            Some(terms(128 * 1024)),
+            Some(Vec::new()),
+        );
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "a refused read: no summary");
+        assert_eq!((reads, sourced), (0, 1));
         // DENY: no output grant on the port, so the worker is named none
-        let ((d, o, out), reads) = run("nogrant", &ev, allowed(), None);
+        let ((d, o, out), reads, sourced) = run("nogrant", &ev, allowed(), None);
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no grant: no output");
-        assert_eq!(reads, 0);
+        assert_eq!((reads, sourced), (0, 0));
         // DENY: an event naming no committed version has no per-version key
         let unknown = CommittedEvent {
             version_seq: 0,
             version_kind: 0,
-            ..event(4096)
+            ..event(SIZE)
         };
-        let ((d, o, out), reads) = run("nover", &unknown, allowed(), Some(terms(128 * 1024)));
+        let ((d, o, out), reads, sourced) =
+            run("nover", &unknown, allowed(), Some(terms(128 * 1024)));
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no version: no output");
-        assert_eq!(reads, 0);
+        assert_eq!((reads, sourced), (0, 0));
     }
 }

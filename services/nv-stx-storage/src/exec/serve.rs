@@ -113,6 +113,10 @@ mod scrub;
 #[cfg(feature = "dev-gate")]
 mod repository_read;
 
+// (S3.9 slice 3) a job's `read_range`: the committed generation its event names, through this server's GET engine
+#[cfg(feature = "dev-gate")]
+pub(in crate::exec) mod source_read;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -1209,11 +1213,15 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
     /// background thread delivers the events through `deliver` (its own provider session, never the gate's) at least
     /// once, after their PUTs were answered (SEAM-16 INV-EXT-24, INV-EXT-34).
+    ///
+    /// (S3.9 slice 3) `source` answers the job workers' source reads (`read_range`: the committed generation each
+    /// event names, `source_reader`); `None` answers them `EXT_UNSUPPORTED`.
     #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
         sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
+        source: Option<Arc<dyn super::committed_feed::SourceRead>>,
     ) -> Self {
         // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
         let grants = HostGrantLive {
@@ -1226,6 +1234,9 @@ impl<S: ExecSource> ExecHost<S> {
             .with_buckets(self.gate_buckets.clone());
         if let Some(sink) = sink {
             feed = feed.with_sink(sink);
+        }
+        if let Some(source) = source {
+            feed = feed.with_source(source);
         }
         let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());

@@ -24,7 +24,8 @@
 //! handle (a `HandleRef` bound to this session and invocation, `broker::handles`) for the object it is invoked on, and
 //! `describe` answers that object's metadata for that handle only; any other handle is `EXT_HANDLE_INVALID`. 0x0001
 //! `read_range` (`source.read`, which only a source-read hook such as `object.committed` keeps) reads that object's
-//! bytes sequentially from the host's `set_source_bytes`, as a `HOST_RESULT` then `DATA` on the call's stream. The
+//! bytes sequentially from the host's `set_source_bytes` (S3.9 slice 3: in a job, through its lease's `read_source`,
+//! the committed generation the job's event names), as a `HOST_RESULT` then `DATA` on the call's stream. The
 //! invocation's deadline keeps running through its host calls. S3.4 adds the job context: `notify_job` delivers an
 //! `object.committed` event as a job under the host's `JobLease`, with one Job handle (`HandleRef` kind 3) in
 //! `CommittedInput.job_handle`; 0x0009 `heartbeat` and 0x0008 `checkpoint` are allowed only in such an invocation and
@@ -1093,7 +1094,7 @@ impl<T: Transport> BrokerSession<T> {
                                 self.session_tag,
                                 &mut self.read_calls,
                                 &mut self.read_offset,
-                                self.source_bytes.as_deref(),
+                                (lease, self.source_bytes.as_deref()),
                                 Instant::now(),
                             ))
                         }
@@ -1494,6 +1495,12 @@ fn source_of(
 /// [`READ_MAX_LEN`]: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the invocation's own: `EXT_HANDLE_INVALID`. An offset
 /// other than the bytes already read: `EXT_CAPABILITY_DENIED` (random access is `source.range`, not offered). No host
 /// bytes: `EXT_UNSUPPORTED`. A host that answers other than the asked length: `EXT_DEPENDENCY_UNAVAILABLE`.
+///
+/// (S3.9 slice 3) `sources` is the delivery's job lease, if any, and the session's own bytes, if any. A job reads
+/// through its lease ([`JobLease::read_source`]: the committed generation its event names), and only after every check
+/// above passed, so a call outside the allowlist (no `source.read`, refused by the gate before this runs), another
+/// handle or a random offset never reaches the host's reader. A lease that answers `EXT_UNSUPPORTED` falls back to the
+/// session's bytes (local development).
 #[allow(clippy::too_many_arguments)]
 fn host_read_range(
     args: &[u8],
@@ -1502,7 +1509,7 @@ fn host_read_range(
     session_tag: u64,
     calls: &mut u32,
     offset_read: &mut u64,
-    source: Option<&dyn SourceBytes>,
+    sources: (Option<&dyn JobLease>, Option<&dyn SourceBytes>),
     now: Instant,
 ) -> Result<(Vec<u8>, Vec<u8>), ExtError> {
     *calls = calls.saturating_add(1);
@@ -1526,13 +1533,16 @@ fn host_read_range(
     if a.offset != *offset_read {
         return Err(ExtError::CapabilityDenied);
     }
-    let source = source.ok_or(ExtError::Unsupported)?;
+    let (lease, source) = sources;
+    if lease.is_none() && source.is_none() {
+        return Err(ExtError::Unsupported);
+    }
     let left = object.size.saturating_sub(a.offset);
     let len = u32::try_from(left.min(u64::from(a.len))).unwrap_or(a.len);
     let bytes = if len == 0 {
         Vec::new()
     } else {
-        source.read(object, a.offset, len)?
+        read_source(lease, source, object, a.offset, len)?
     };
     if usize::try_from(len).ok() != Some(bytes.len()) {
         return Err(ExtError::DependencyUnavailable);
@@ -1544,6 +1554,27 @@ fn host_read_range(
         extensions: Default::default(),
     };
     Ok((value.encode_to_vec(), bytes))
+}
+
+/// (S3.9 slice 3) `len` bytes of `object` at `offset`, already checked by [`host_read_range`]: through the job's lease
+/// when it reads sources, else the session's own bytes; neither is `EXT_UNSUPPORTED`.
+fn read_source(
+    lease: Option<&dyn JobLease>,
+    source: Option<&dyn SourceBytes>,
+    object: &proto::PermittedMetadata,
+    offset: u64,
+    len: u32,
+) -> Result<Vec<u8>, ExtError> {
+    if let Some(lease) = lease {
+        // SEAM-16 INV-EXT-32: a job's handle reads the committed generation its lease names, never the key's current
+        match lease.read_source(offset, len) {
+            Err(ExtError::Unsupported) => {}
+            answered => return answered,
+        }
+    }
+    source
+        .ok_or(ExtError::Unsupported)?
+        .read(object, offset, len)
 }
 
 /// Host method 0x0002 `describe` (S3.2): the metadata of the object the invocation's Source handle was issued for.

@@ -296,18 +296,60 @@ pub(crate) trait FeedLease: JobLease {
     ) -> Result<Option<DestinationGrant>, ExtError>;
 }
 
+/// (S3.9 slice 3) Why a job's source read gave no bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceReadError {
+    /// Refused for good: the generation is gone or unknown, not this bucket's or namespace's, not released, or the job
+    /// context was not minted. The worker gets no bytes (`EXT_HANDLE_INVALID`).
+    Refused,
+    /// Not readable now (no source context under an outbox grant, the data path not open, a metadata or store outage):
+    /// the worker gets no bytes (`EXT_DEPENDENCY_UNAVAILABLE`) and the event is delivered again.
+    Retry,
+}
+
+/// (S3.9 slice 3) Where a job's `read_range` reads its source (SEAM-16 INV-EXT-32/33): exactly the committed generation
+/// the event names (`CommittedEvent::generation`), at the event's key in the event's own bucket, as a context the host
+/// mints for this job from `source` (the page's kernel-minted context: only its tenant, namespace and epoch carry over),
+/// never the key's current version and never another version on a miss. `offset + len` is within the event's size (the
+/// broker checked it). `source` is `None` under an outbox grant (no source context): a reader answers
+/// [`SourceReadError::Retry`].
+pub(crate) trait SourceRead: Send + Sync {
+    /// `len` bytes at `offset` of `ev`'s committed version, exactly, or why not.
+    fn read<'a>(
+        &'a self,
+        source: Option<&'a RequestContext>,
+        ev: &'a CommittedEvent,
+        offset: u64,
+        len: u32,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Vec<u8>, SourceReadError>> + Send + 'a>,
+    >;
+}
+
 /// (S3.4) One step a job's worker asks of its lease, from the delivery thread to the feed's coordinator.
 enum LeaseStep {
     Heartbeat,
     Checkpoint(Vec<u8>),
     /// (S3.2 output methods) A read of a DestinationGrant record ([`FeedLease::destination_grant`]).
     Grant(nv_stx_types::id::DestinationGrantId),
+    /// (S3.9 slice 3) A read of the job's source version ([`JobLease::read_source`]).
+    Read {
+        offset: u64,
+        len: u32,
+    },
 }
 
-/// (S3.4) A step and where its answer goes: the grant read answers its record, the lease steps `None`.
+/// (S3.4) What a lease step answers: a lease step nothing, the grant read its record, a source read its bytes.
+enum StepAnswer {
+    Done,
+    Grant(Option<DestinationGrant>),
+    Bytes(Vec<u8>),
+}
+
+/// (S3.4) A step and where its answer goes.
 type LeaseCall = (
     LeaseStep,
-    std::sync::mpsc::Sender<Result<Option<DestinationGrant>, ExtError>>,
+    std::sync::mpsc::Sender<Result<StepAnswer, ExtError>>,
 );
 
 /// (S3.4) The [`JobLease`] a delivery thread hands the port: each step goes to the feed's task, which runs it through the
@@ -318,7 +360,7 @@ struct ChannelLease {
 }
 
 impl ChannelLease {
-    fn ask(&self, step: LeaseStep) -> Result<Option<DestinationGrant>, ExtError> {
+    fn ask(&self, step: LeaseStep) -> Result<StepAnswer, ExtError> {
         let (reply, answer) = std::sync::mpsc::channel();
         self.tx
             .blocking_send((step, reply))
@@ -336,6 +378,13 @@ impl JobLease for ChannelLease {
         self.ask(LeaseStep::Checkpoint(progress.to_vec()))
             .map(|_| ())
     }
+
+    fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+        match self.ask(LeaseStep::Read { offset, len })? {
+            StepAnswer::Bytes(b) => Ok(b),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
+    }
 }
 
 impl FeedLease for ChannelLease {
@@ -343,7 +392,10 @@ impl FeedLease for ChannelLease {
         &self,
         grant: nv_stx_types::id::DestinationGrantId,
     ) -> Result<Option<DestinationGrant>, ExtError> {
-        self.ask(LeaseStep::Grant(grant))
+        match self.ask(LeaseStep::Grant(grant))? {
+            StepAnswer::Grant(g) => Ok(g),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
     }
 }
 
@@ -375,14 +427,22 @@ fn lease_refusal(e: &NvStxError) -> ExtError {
     }
 }
 
+/// (S3.4) A refused lease step, logged, as the worker sees it ([`lease_refusal`]).
+fn step_refused(e: &NvStxError) -> ExtError {
+    tracing::warn!(code = %e.code(), "object.committed feed: a job worker's lease step was refused");
+    lease_refusal(e)
+}
+
 /// (S3.4) What a job delivery's lease steps run under: the coordinator, the page's metadata, scope and bucket, and the
-/// event's lease.
+/// event's lease; (S3.9 slice 3) and the page's source context a source read mints the job's context from (`None`
+/// under an outbox grant).
 struct JobStep<'a, M> {
     jobs: &'a Jobs,
     md: &'a M,
     scope: &'a MetadataScope,
     bucket: BucketId,
     lease: &'a Lease,
+    ctx: Option<&'a RequestContext>,
 }
 
 /// The outcome of a delivery the observer acknowledged.
@@ -490,6 +550,9 @@ pub(crate) struct CommittedFeed {
     /// (WP-D2-05 slice 1) Where an observer's derived output is published; `None` refuses every output
     /// (`EXT_CAPABILITY_DENIED`, the job dead-lettered, never `Done`).
     sink: Option<Arc<dyn PublicationSink>>,
+    /// (S3.9 slice 3) Where a job's worker reads its source version (`read_range`); `None`: every source read answers
+    /// `EXT_UNSUPPORTED`.
+    source: Option<Arc<dyn SourceRead>>,
     /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, delivering and writing nothing.
     stamp: crate::stamp::TickStamp,
     /// (S6.25 (F)) The live view grants are minted and revalidated against; `None`: no namespace is granted.
@@ -521,6 +584,7 @@ impl CommittedFeed {
             jobs: Jobs::new(stamp),
             pending: Mutex::new(HashMap::new()),
             sink: None,
+            source: None,
             stamp: crate::stamp::TickStamp::new(stamp, "object.committed feed"),
             grant_live: None,
             idle: Mutex::new(IdleList::default()),
@@ -742,6 +806,12 @@ impl CommittedFeed {
         self
     }
 
+    /// (S3.9 slice 3) This feed answering its job workers' source reads through `source`.
+    pub(crate) fn with_source(mut self, source: Arc<dyn SourceRead>) -> Self {
+        self.source = Some(source);
+        self
+    }
+
     /// WP-D1-07 task 3, interim: only the buckets `only` lists are delivered; another bucket's event is consumed with no
     /// provider call, no span and no job (the empty plan, SEAM-16 INV-EXT-38), and so is an event whose bucket record is
     /// gone (its name is then unknown). `None` delivers every bucket's events.
@@ -832,27 +902,58 @@ impl CommittedFeed {
             );
             return (Delivery::Retry, "ERR_INTERNAL", None);
         }
+        // S3.9 slice 3: a source read that was not answered now (retryable) makes the delivery a retry, whatever the
+        // worker answered without those bytes, so a summary is never lost to an outage
+        let mut read_retry = false;
         loop {
             tokio::select! {
                 r = &mut done => {
-                    return r.unwrap_or((Delivery::Retry, "ERR_INTERNAL", None));
+                    let r = r.unwrap_or((Delivery::Retry, "ERR_INTERNAL", None));
+                    if read_retry && r.0 == Delivery::Delivered {
+                        tracing::warn!("object.committed feed: a job's source read was not answered now; delivered again");
+                        return (Delivery::Retry, "EXT_DEPENDENCY_UNAVAILABLE", None);
+                    }
+                    return r;
                 }
                 Some((step, reply)) = steps.recv() => {
                     let r = match step {
-                        LeaseStep::Heartbeat => {
-                            job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await.map(|_| None)
-                        }
+                        LeaseStep::Heartbeat => job
+                            .jobs
+                            .heartbeat(job.md, job.scope, job.bucket, job.lease)
+                            .await
+                            .map(|_| StepAnswer::Done)
+                            .map_err(|e| step_refused(&e)),
                         LeaseStep::Checkpoint(p) => {
                             // slice 5b: the worker's checkpoint is rate bounded; the feed's own outcome write is not
-                            job.jobs.worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await.map(|_| None)
+                            job.jobs
+                                .worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p)
+                                .await
+                                .map(|_| StepAnswer::Done)
+                                .map_err(|e| step_refused(&e))
                         }
                         // S3.2 output methods: the output port's grant read, under the job's own namespace scope
-                        LeaseStep::Grant(g) => read_destination_grant(job.md, job.scope, g).await,
+                        LeaseStep::Grant(g) => read_destination_grant(job.md, job.scope, g)
+                            .await
+                            .map(StepAnswer::Grant)
+                            .map_err(|e| step_refused(&e)),
+                        // S3.9 slice 3: the event's own committed generation, read as the job (never the key's current)
+                        LeaseStep::Read { offset, len } => match self.source.as_ref() {
+                            None => Err(ExtError::Unsupported),
+                            Some(source) => match source.read(job.ctx, ev, offset, len).await {
+                                Ok(b) => Ok(StepAnswer::Bytes(b)),
+                                Err(SourceReadError::Refused) => {
+                                    tracing::warn!("object.committed feed: a job worker's source read was refused");
+                                    Err(ExtError::HandleInvalid)
+                                }
+                                Err(SourceReadError::Retry) => {
+                                    read_retry = true;
+                                    tracing::warn!("object.committed feed: a job worker's source read is not available now");
+                                    Err(ExtError::DependencyUnavailable)
+                                }
+                            },
+                        },
                     };
-                    if let Err(e) = &r {
-                        tracing::warn!(code = %e.code(), "object.committed feed: a job worker's lease step was refused");
-                    }
-                    let _ = reply.send(r.map_err(|e| lease_refusal(&e)));
+                    let _ = reply.send(r);
                 }
             }
         }
@@ -1060,6 +1161,7 @@ impl CommittedFeed {
             scope,
             bucket,
             lease: &lease,
+            ctx,
         };
         let (delivery, outcome, output) = self.deliver_one(ev, step).await;
         // WP-D2-05 slice 1: an output is published under this lease before the job ends; an answer that was not a
@@ -2361,6 +2463,11 @@ impl JobLease for OutputLease<'_> {
 
     fn checkpoint(&self, progress: &[u8]) -> Result<(), ExtError> {
         self.inner.checkpoint(progress)
+    }
+
+    // S3.9 slice 3: the job's source version, read by the feed (the broker checked the call first)
+    fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+        self.inner.read_source(offset, len)
     }
 
     fn output_grant(&self) -> Option<[u8; 16]> {
