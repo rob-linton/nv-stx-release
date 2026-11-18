@@ -78,6 +78,7 @@ pub(in crate::exec) fn publish_request_default<'a>(
         inline: None,
         etag: Vec::new(),
         committed_at_ns: 0,
+        lease_guard: None,
         tso_ordered: false,
         answered: false,
         placement_generation: 1,
