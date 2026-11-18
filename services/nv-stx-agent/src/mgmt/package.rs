@@ -12,15 +12,21 @@
 //!   policy at [`PRODUCTION_TRUST_POLICY`]), then checks the verified manifest against the reservation (step 1,
 //!   `DEP_UPLOAD_UNBOUND`). A verified tree is renamed into `staged/<artifact-digest>/`: inert, nothing installed.
 //!   Anything else leaves nothing staged. The client polls `GET` for `verified` or `failed`.
-//! - **Durable resume (S1.7 PR-2a).** Every durable change of a session is one host-journal `0x0031 UploadProgress`
-//!   record (one batch, one `fdatasync`) written before the 2xx: reserve (`open`), chunk progress once per
-//!   [`PROGRESS_STRIDE`] newly covered bytes (after the chunk's bytes are `fdatasync`ed), complete (`completing`, the
-//!   full ranges) and each terminal state. A failed append answers the persistence error and the in-memory session
-//!   does not change. A reserve needs [`JOURNAL_FLOOR`] left in the journal's state share. Compaction folds the
+//! - **Durable resume (S1.7 PR-2a).** Every lifecycle change of a session is one host-journal `0x0031 UploadProgress`
+//!   record (one batch, one `fdatasync`) written before the 2xx: reserve (`open`), complete (`completing`, the full
+//!   ranges) and each terminal state. A failed append answers the persistence error and the in-memory session does not
+//!   change. A reserve needs [`JOURNAL_FLOOR`] left in the journal's state share. Compaction folds the
 //!   records under [`UploadProgressFold`]: a settled upload's frames all go. At start the store folds the
 //!   records ([`fold_progress`]): the last record of an upload wins, and only an `open` or `completing` session that has not
 //!   expired and whose artifact file still holds every received byte comes back, as `open`. Everything else, and every
 //!   upload with a record that does not decode, is dropped with its directory.
+//! - **Chunk progress (SEAM-17 R42, R43).** A chunk answered 200 survives a kill. Its bytes are `fdatasync`ed, then
+//!   the session's whole received set is written to [`PROGRESS_FILE`] in the upload directory (temporary file,
+//!   `fdatasync`, rename, directory `fsync`), under the sessions' lock, before the 200. So the file only ever holds
+//!   ranges whose bytes are durable, and a chunk still in flight never appears in another chunk's answer or in the
+//!   file. Chunks journal nothing, so the journal stays flat per upload. At start a resumed session takes the file's
+//!   ranges when the file is well formed and every range lies within `total_size` and the artifact's length; otherwise
+//!   it falls back to the last journalled ranges with one warning ([`read_progress`]).
 //! - **Durable staging (S1.7 PR-2b).** A verified artifact is journalled as one host-journal `0x8030` record
 //!   (VerificationRecord + staged state, [`staged_rec`]) in the same batch as the session's `0x0031` `verified`
 //!   record, one record per staged digest (a digest already recorded gets only the `0x0031`). If that batch fails, the
@@ -131,11 +137,23 @@ pub(crate) fn effective_staging_budget(configured: NonZeroU64) -> NonZeroU64 {
 const STAGING_FREE_FLOOR: u64 = 1024 * 1024 * 1024;
 /// The artifact's file inside its upload directory.
 const ARTIFACT_FILE: &str = "artifact";
-/// Chunk progress is journalled at most once per this many newly covered bytes (XO ruling on PR-2a HIGH-1); reserve,
-/// complete, abort and the terminal states are always journalled.
-const PROGRESS_STRIDE: u64 = 64 * 1024 * 1024;
 /// A reserve is refused while the journal's state share has less than this left (XO ruling on PR-2a HIGH-1).
 const JOURNAL_FLOOR: u64 = 256 * 1024;
+/// A session's chunk progress inside its upload directory (SEAM-17 R43): its received ranges, rewritten whole before
+/// every chunk's 200 that grows them. 0600, removed with the upload directory.
+const PROGRESS_FILE: &str = "progress";
+/// [`PROGRESS_FILE`] while it is written; renamed over it once durable.
+const PROGRESS_TMP: &str = "progress.tmp";
+/// [`PROGRESS_FILE`]'s first bytes.
+const PROGRESS_MAGIC: &[u8; 8] = b"NVSTXUP1";
+/// [`PROGRESS_FILE`]'s size bound: the magic, a `u16` count, at most [`progress::MAX_RANGES`] ranges of two `u64`s, and
+/// a SHA-256. A larger file is never written: a chunk that would take the received set past
+/// [`progress::MAX_RANGES`] ranges is refused `ERR_LIMIT_EXCEEDED` before its write. The staging budget stays the
+/// artifact bytes (R43 condition 4, option (b), nv-stx3, 18 Nov 2026): every session's file fits inside
+/// [`STAGING_FREE_FLOOR`], the free space staging leaves on the same filesystem.
+const PROGRESS_FILE_MAX: u64 = 8 + 2 + (progress::MAX_RANGES as u64) * 16 + 32;
+const _: () = assert!(PROGRESS_FILE_MAX == 4138);
+const _: () = assert!((MAX_SESSIONS as u64) * PROGRESS_FILE_MAX <= STAGING_FREE_FLOOR);
 /// The `0x8030` record's `verifier_version`: the agent that ran SEAM-19 §3.15.
 const VERIFIER_VERSION: &str = concat!("nv-stx-agent/", env!("CARGO_PKG_VERSION"));
 
@@ -219,8 +237,6 @@ pub(crate) struct PackageHost {
     wall_origin_ms: u64,
     /// The node's host journal, shared with the claim store; locked after `inner`, never before.
     journal: Arc<Mutex<dyn Journal>>,
-    /// [`PROGRESS_STRIDE`] (a test lowers it).
-    progress_stride: u64,
     /// The effective staging budget ([`effective_staging_budget`]; [`MAX_TOTAL_SIZE`] when opened without one): the
     /// largest `total_size` a reservation may declare, the reserved bytes of open and completing sessions together,
     /// and the unpacked bytes one verification may stage, enforced by [`DirSink`] as each file begins (review H1: the
@@ -400,8 +416,8 @@ struct Upload {
     reservation: UploadReservation,
     state: UploadState,
     received: Vec<ByteRange>,
-    /// The bytes `received` covered when its last record was journalled.
-    journalled: u64,
+    /// The bytes `received` covers in its last durable form (the progress file or, after a restart, its source).
+    durable: u64,
     in_flight: Vec<ByteRange>,
     /// On the monotonic clock.
     expires_ms: u64,
@@ -1035,7 +1051,6 @@ impl PackageHost {
             origin: Instant::now(),
             wall_origin_ms,
             journal,
-            progress_stride: PROGRESS_STRIDE,
             staging_budget,
             devmode: None,
             journal_trust: Mutex::new(journal_trust),
@@ -2895,9 +2910,24 @@ impl PackageHost {
         if rec.received.last().is_some_and(|&(_, end)| len < end) {
             return Err("the artifact file is shorter than the received bytes");
         }
+        let mut u = upload_of(rec, expires_ms);
+        // SEAM-17 INV-MGT-07: the progress file's ranges when it proves them, else the journal's (R43 condition 2)
+        match read_progress(&dir, &rec.upload_id, rec.total_size.get(), len) {
+            Ok(ranges) => {
+                for r in ranges {
+                    merge(&mut u.received, r);
+                }
+                u.durable = covered(&u.received);
+            }
+            Err(why) => tracing::warn!(
+                f.upload_id = %rec.upload_id.to_text(),
+                reason = why,
+                "package upload: the progress file is not used; resuming from the journalled ranges"
+            ),
+        }
         Ok(Upload {
             file: Some(Arc::new(file)),
-            ..upload_of(rec, expires_ms)
+            ..u
         })
     }
 
@@ -3432,7 +3462,9 @@ impl PackageHost {
                     .mode(0o640)
                     .open(dir.join(ARTIFACT_FILE))
             })
-            .and_then(|f| f.set_len(r.total_size).map(|()| f));
+            .and_then(|f| f.set_len(r.total_size).map(|()| f))
+            // an empty progress file from the start, so a missing one at a restart is an anomaly worth a warning
+            .and_then(|f| write_progress(&dir, &upload_id, &[]).map(|()| f));
         let file = match file {
             Ok(f) => f,
             Err(e) => {
@@ -3452,7 +3484,7 @@ impl PackageHost {
             reservation: r,
             state: UploadState::Open,
             received: Vec::new(),
-            journalled: 0,
+            durable: 0,
             in_flight: Vec::new(),
             file: Some(Arc::new(file)),
             verification: None,
@@ -3636,15 +3668,25 @@ impl PackageHost {
             Some(u) if u.state == UploadState::Open => {
                 let mut received = u.received.clone();
                 merge(&mut received, range);
-                // progress is journalled once per progress_stride newly covered bytes (the bytes were fdatasynced
-                // first, so a journalled range is never ahead of its bytes); a restart resumes from the last record and
-                // the client re-sends the rest. When due, the range is kept only once its record is durable
+                // SEAM-17 INV-MGT-07: (R42, R43) a chunk that grows the ranges rewrites the progress file before its
+                // 200, after its own bytes were fdatasynced, under this lock, so the file holds only ranges whose
+                // bytes are durable (a chunk still in flight is not in `received`) and an acknowledged range survives
+                // a kill. An identical re-send adds nothing and writes nothing. The range is kept only once it is
+                // durable; nothing is journalled
                 let now = covered(&received);
-                if now.saturating_sub(u.journalled) >= self.progress_stride {
-                    if let Err(code) = self.persist(u, ProgressState::Open, &received) {
-                        return refuse(Refusal::problem(code));
+                if now > u.durable {
+                    if received.len() > progress::MAX_RANGES {
+                        return refuse(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
                     }
-                    u.journalled = now;
+                    if let Err(e) = write_progress(&self.dir_of(id), &u.upload_id, &received) {
+                        tracing::warn!(
+                            f.upload_id = %id,
+                            error = %e,
+                            "package upload: the progress file was not written; the chunk is not acknowledged"
+                        );
+                        return refuse(Refusal::problem(err::ERR_INTERNAL));
+                    }
+                    u.durable = now;
                 }
                 u.received = received;
                 self.answer(200, id, u)
@@ -4182,7 +4224,7 @@ fn upload_of(rec: &UploadProgressRecord, expires_ms: u64) -> Upload {
             expires_in_s: None,
         },
         state: UploadState::Open,
-        journalled: covered(&received),
+        durable: covered(&received),
         received,
         in_flight: Vec::new(),
         expires_ms,
@@ -4392,6 +4434,108 @@ fn write_chunk(
     file.write_all_at(body, offset)
         .map_err(|_| ChunkError::Io)?;
     file.sync_data().map_err(|_| ChunkError::Io)
+}
+
+/// [`PROGRESS_FILE`]'s bytes for `ranges` of upload `id`: the magic, a little-endian `u16` count, each range's start
+/// and end as little-endian `u64`s, then the SHA-256 of the upload ID's bytes followed by everything before it (so a
+/// file is bound to its upload). `None` past [`progress::MAX_RANGES`] ranges.
+fn encode_progress(id: &PackageUploadId, ranges: &[ByteRange]) -> Option<Vec<u8>> {
+    let n = u16::try_from(ranges.len())
+        .ok()
+        .filter(|&n| usize::from(n) <= progress::MAX_RANGES)?;
+    let mut out = Vec::with_capacity(10 + ranges.len() * 16 + 32);
+    out.extend_from_slice(PROGRESS_MAGIC);
+    out.extend_from_slice(&n.to_le_bytes());
+    for r in ranges {
+        out.extend_from_slice(&r.start.to_le_bytes());
+        out.extend_from_slice(&r.end.to_le_bytes());
+    }
+    let mut bound = id.as_bytes().to_vec();
+    bound.extend_from_slice(&out);
+    out.extend_from_slice(&sha256(&bound));
+    Some(out)
+}
+
+/// Replaces `dir`'s [`PROGRESS_FILE`] with `ranges` durably: a 0600 temporary file, written and `fdatasync`ed, renamed
+/// over it, then the directory `fsync`ed, so after a crash the file is the old set or the new one, never a mix.
+fn write_progress(dir: &Path, id: &PackageUploadId, ranges: &[ByteRange]) -> io::Result<()> {
+    let bytes = encode_progress(id, ranges)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too many received ranges"))?;
+    let tmp = dir.join(PROGRESS_TMP);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&bytes)?;
+    f.sync_data()?;
+    drop(f);
+    fs::rename(&tmp, dir.join(PROGRESS_FILE))?;
+    File::open(dir)?.sync_all()
+}
+
+/// `dir`'s [`PROGRESS_FILE`] ranges for upload `id`, or why they are not proven (SEAM-17 R43 condition 2): the file is
+/// missing, not a regular file, past [`PROGRESS_FILE_MAX`], of the wrong form or digest (another upload's, truncated or
+/// corrupt), or a range is empty, out of order, or past `total_size` or the artifact file's length `artifact_len`.
+///
+/// The artifact file is preallocated to `total_size` at reserve (and may be sparse), so the length check is weak: it
+/// cannot show the bytes were written. The ranges are trusted because the file is written only after their bytes'
+/// `fdatasync`; the whole-artifact digest at complete (SEAM-19 §3.15 step 4) is the backstop.
+fn read_progress(
+    dir: &Path,
+    id: &PackageUploadId,
+    total_size: u64,
+    artifact_len: u64,
+) -> Result<Vec<ByteRange>, &'static str> {
+    let path = dir.join(PROGRESS_FILE);
+    let meta = fs::symlink_metadata(&path).map_err(|_| "the progress file is missing")?;
+    if !meta.is_file() {
+        return Err("the progress file is not a regular file");
+    }
+    if meta.len() > PROGRESS_FILE_MAX {
+        return Err("the progress file is past its bound");
+    }
+    let bytes = fs::read(&path).map_err(|_| "the progress file cannot be read")?;
+    let body_len = bytes
+        .len()
+        .checked_sub(32)
+        .ok_or("the progress file is truncated")?;
+    let (body, digest) = bytes.split_at(body_len);
+    let mut bound = id.as_bytes().to_vec();
+    bound.extend_from_slice(body);
+    if sha256(&bound).as_slice() != digest {
+        return Err("the progress file's digest does not match");
+    }
+    let rest = body
+        .strip_prefix(PROGRESS_MAGIC.as_slice())
+        .ok_or("the progress file has the wrong magic")?;
+    let (n, rest) = rest
+        .split_first_chunk::<2>()
+        .ok_or("the progress file is truncated")?;
+    let n = usize::from(u16::from_le_bytes(*n));
+    if n > progress::MAX_RANGES || rest.len() != n * 16 {
+        return Err("the progress file's count does not match its length");
+    }
+    let mut out: Vec<ByteRange> = Vec::with_capacity(n);
+    for pair in rest.as_chunks::<16>().0 {
+        let (s, e) = pair.split_at(8);
+        let (Ok(s), Ok(e)) = (<[u8; 8]>::try_from(s), <[u8; 8]>::try_from(e)) else {
+            return Err("the progress file is truncated");
+        };
+        let r = ByteRange {
+            start: u64::from_le_bytes(s),
+            end: u64::from_le_bytes(e),
+        };
+        if r.start >= r.end || out.last().is_some_and(|p| r.start <= p.end) {
+            return Err("the progress file's ranges are empty or out of order");
+        }
+        if r.end > total_size || r.end > artifact_len {
+            return Err("a progress range lies past the reservation or the artifact file");
+        }
+        out.push(r);
+    }
+    Ok(out)
 }
 
 /// The bytes the disjoint `ranges` cover.

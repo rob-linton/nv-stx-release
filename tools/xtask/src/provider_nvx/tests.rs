@@ -28,6 +28,10 @@ const CP020: (&str, &str) = (
     "nv-stx-cp-020-rack-telemetry",
 );
 const AUTHN: (&str, &str) = ("nv-stx-authn-reference", "nv-stx-authn-reference");
+const CP006: (&str, &str) = (
+    "nv-stx-cp-006-telemetry-export",
+    "nv-stx-cp-006-telemetry-export",
+);
 
 pub(crate) fn tree(p: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p)
@@ -358,9 +362,9 @@ fn the_fixture_policy_copy_keeps_every_rule_of_the_real_policy() {
 
 // ------------------------------------------------------------------------------------------------ ALLOW
 
-/// ALLOW: the produced and signed cp-023 and cp-020 releases are admitted in production under the fixture copy, with
-/// the signature and the provenance verified, V8-V12 passing at step 8 under node authority and the interim node
-/// ceilings. PRESERVE pairing: the same artifact under the real pre-release policy is refused at step 10 (the
+/// ALLOW: the produced and signed cp-023, cp-020, authn-reference and cp-006 releases are admitted in production under
+/// the fixture copy, with the signature and the provenance verified, V8-V12 passing at step 8 under node authority and
+/// the interim node ceilings. PRESERVE pairing: the same artifact under the real pre-release policy is refused at step 10 (the
 /// in-memory key is not the policy's), so the admission rests on the signature, not on a skipped check.
 #[test]
 fn the_produced_and_signed_provider_is_admitted() {
@@ -370,6 +374,7 @@ fn the_produced_and_signed_provider_is_admitted() {
         ("cp-023", CP023),
         ("cp-020", CP020),
         ("authn-reference", AUTHN),
+        ("cp-006", CP006),
     ] {
         let inst = instance(inst).unwrap();
         let (unsigned, req, name) = produce(inst, &dist(pb), inst.name);
@@ -532,6 +537,7 @@ fn the_manifest_has_the_approved_shape() {
     for (name, pb, kind) in [
         ("cp-023", CP023, "management-handler"),
         ("cp-020", CP020, "general"),
+        ("cp-006", CP006, "general"),
     ] {
         let inst = instance(name).unwrap();
         let (nvx, req, file) = produce(inst, &dist(pb), &format!("shape-{name}"));
@@ -605,8 +611,8 @@ fn the_manifest_has_the_approved_shape() {
     }
 }
 
-/// F1 (EX-D0-04 generic host, SEAM-19 §3.4): cp-023's and authn-reference's releases each pack their account's
-/// `sysusers.d` fragment, the bytes of `packaging/providers/<instance>/sysusers.d/nv-stx-provider.conf` read from the
+/// F1 (EX-D0-04 generic host, SEAM-19 §3.4): cp-023's, authn-reference's and cp-006's releases each pack their
+/// account's `sysusers.d` fragment, the bytes of `packaging/providers/<instance>/sysusers.d/nv-stx-provider.conf` read from the
 /// tree here (not the `include_bytes!` the producer uses), listed 0444 in `files[]` at the path `nv-stx-helper` reads:
 /// `nv_stx_config::core_layout::RELEASE_SYSUSERS`, read from that crate's source because xtask may not link it.
 /// cp-020's release packs none, so an installed older helper (which refuses a cp-020 fragment) still installs it; the
@@ -625,6 +631,7 @@ fn the_release_packs_its_sysusers_fragment() {
         ("cp-023", CP023, true),
         ("authn-reference", AUTHN, true),
         ("cp-020", CP020, false),
+        ("cp-006", CP006, true),
     ] {
         let inst = instance(name).unwrap();
         let (nvx, req, _) = produce(inst, &dist(pb), &format!("sysusers-{name}"));
@@ -723,6 +730,11 @@ fn the_instances_resolve_to_their_provider_crates() {
         resolve(&ws, instance("cp-020").unwrap()).unwrap(),
         (CP020.0.to_owned(), CP020.1.to_owned())
     );
+    // S4.22: cp-006 by its `cp` key
+    assert_eq!(
+        resolve(&ws, instance("cp-006").unwrap()).unwrap(),
+        (CP006.0.to_owned(), CP006.1.to_owned())
+    );
     // S4.7: authn-reference has no `cp` key and is selected by its package name; its kind is nv-stx6's ruling 3
     assert_eq!(
         resolve(&ws, instance("authn-reference").unwrap()).unwrap(),
@@ -743,6 +755,11 @@ fn the_instances_resolve_to_their_provider_crates() {
             "cp-020",
             "providers/cp-020-rack-telemetry/src/provider.rs",
             "nv-stx.telemetry.v1",
+        ),
+        (
+            "cp-006",
+            "providers/cp-006-telemetry-export/src/provider.rs",
+            "nv-stx.telemetry-export.v1",
         ),
     ] {
         let text = std::fs::read_to_string(tree(src)).unwrap();
@@ -1028,4 +1045,61 @@ fn ct_dep_13_the_production_policy_matrix() {
         let (code, detail) = refusal(at(&blob, &p, t));
         assert_eq!(code, want, "{what}: {detail}");
     }
+}
+
+/// S4.28 R2b: the two NVIDIA integration adapters are packaged like any provider. Each instance resolves by its package
+/// name (no `cp` key) to its one `[[bin]]`, which is the entrypoint nv-stx-config's `INTERIM_PROVIDER_ENTRYPOINTS` and
+/// `INTERIM_PROVIDER_UNITS` name (read from that crate's source: xtask may not link it); its kind is
+/// `integration-adapter`; and its release packs its account's `sysusers.d` fragment (the tree's bytes, 0444, at
+/// `SYSUSERS_PATH`), the fragment `nv-stx-helper`'s InstallRelease applies. DENY: an instance not in the table is
+/// unknown, and the BMC adapter's instance resolves only to its neutral binary.
+#[test]
+fn the_integration_adapters_resolve_and_pack_their_account_fragment() {
+    let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+    let config = std::fs::read_to_string(tree("crates/nv-stx-config/src/bootstrap.rs")).unwrap();
+    for (name, pkg_bin) in [
+        ("nvi-06-dts", ("nv-stx-nvi-06-dts", "nv-stx-nvi-06-dts")),
+        ("nvi-11-bmc", (NVI11_PACKAGE, "nv-stx-nvi-11-bmc")),
+    ] {
+        let inst = instance(name).unwrap();
+        assert_eq!(inst.kind, ProductServiceKind::IntegrationAdapter, "{name}");
+        assert_eq!(execution_class(inst.kind), "integration-adapter");
+        assert_eq!(
+            resolve(&ws, inst).unwrap(),
+            (pkg_bin.0.to_owned(), pkg_bin.1.to_owned()),
+            "{name}"
+        );
+        assert!(ws.pkgs[pkg_bin.0].meta_str("cp").is_none(), "{name}");
+        for want in [
+            format!("(\"{name}\", \"{}\"),", pkg_bin.1),
+            format!("entrypoint: \"{}\",", pkg_bin.1),
+            format!("socket: \"nv-stx-provider@{name}.socket\","),
+        ] {
+            assert!(config.contains(&want), "{name}: nv-stx-config lacks {want}");
+        }
+        let (nvx, req, _) = produce(inst, &dist(pkg_bin), &format!("adapter-{name}"));
+        let m: Value =
+            serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(m["execution_class"], "integration-adapter", "{name}");
+        let want = std::fs::read(tree(&format!(
+            "packaging/providers/{name}/sysusers.d/nv-stx-provider.conf"
+        )))
+        .unwrap();
+        let listed: Vec<&Value> = m["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["path"] == SYSUSERS_PATH)
+            .collect();
+        assert_eq!(listed.len(), 1, "{name}: one fragment");
+        assert_eq!(listed[0]["mode"], "0444", "{name}");
+        assert_eq!(listed[0]["sha256"], sha256_hex(&want).as_str(), "{name}");
+        assert!(
+            nvx.windows(want.len()).any(|w| w == want.as_slice()),
+            "{name}: the .nvx carries the fragment's bytes"
+        );
+    }
+    assert!(instance("nvi-07-flow").is_none());
+    assert!(instance(NVI11_PACKAGE).is_none());
 }

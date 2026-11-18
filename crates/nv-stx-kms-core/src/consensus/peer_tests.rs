@@ -150,7 +150,7 @@ fn deny_secret_body_against_the_type_allow_it_on_unseal_transfer() {
 // ---- session gate -----------------------------------------------------------------------------------------------
 
 /// Both ends of one session after the hello exchange (initiator, responder).
-fn after_hello() -> (PeerSession, PeerSession) {
+pub(crate) fn after_hello() -> (PeerSession, PeerSession) {
     let mut i = PeerSession::new(PeerRole::Initiator);
     let mut r = PeerSession::new(PeerRole::Responder);
     i.send(PeerFrameType::PeerHello).unwrap();
@@ -304,7 +304,7 @@ fn constants() {
 
 // ---- peer admission (§3.13, INV-KMS-09) ---------------------------------------------------------------------
 
-fn mid(b: u8) -> KmsMemberId {
+pub(crate) fn mid(b: u8) -> KmsMemberId {
     KmsMemberId::from_bytes([b; 16]).unwrap()
 }
 
@@ -313,7 +313,7 @@ fn authority(b: u8) -> KeyAuthorityId {
 }
 
 /// Member 0x31's record: its certificate's SPKI hash and hardening digest.
-fn member_31() -> PeerMemberView {
+pub(crate) fn member_31() -> PeerMemberView {
     PeerMemberView {
         member_id: mid(0x31),
         kms_cert_spki_sha256: [0xc1; 32],
@@ -329,7 +329,7 @@ fn another_card(w: &mut World) {
 }
 
 /// The owned facts of one admission: member 0x31 of authority 0x0a, epoch 4, `prod`, every check passing.
-struct World {
+pub(crate) struct World {
     chain_valid: bool,
     peer_spki_sha256: [u8; 32],
     admission: Option<PeerAdmissionDecision>,
@@ -339,13 +339,13 @@ struct World {
     authority_id: KeyAuthorityId,
     epoch: u32,
     trust_domain: TrustDomain,
-    committed: Vec<PeerMemberView>,
-    pending_joins: Vec<PeerMemberView>,
+    pub(crate) committed: Vec<PeerMemberView>,
+    pub(crate) pending_joins: Vec<PeerMemberView>,
     removed: Vec<KmsMemberId>,
 }
 
 impl World {
-    fn ok() -> World {
+    pub(crate) fn ok() -> World {
         let other = PeerMemberView {
             member_id: mid(0x32),
             kms_cert_spki_sha256: [0xc2; 32],
@@ -379,7 +379,7 @@ impl World {
         }
     }
 
-    fn facts(&self) -> PeerAdmissionFacts<'_> {
+    pub(crate) fn facts(&self) -> PeerAdmissionFacts<'_> {
         PeerAdmissionFacts {
             chain_valid: self.chain_valid,
             peer_spki_sha256: self.peer_spki_sha256,

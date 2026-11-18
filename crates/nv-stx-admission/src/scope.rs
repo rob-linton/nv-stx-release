@@ -138,11 +138,37 @@ mod json {
         unreadable_namespaces: Option<String>,
     }
 
+    /// (S4.19 PR-A) One bucket owner's level, as `/usage` reports it in `owners[]`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct OwnerLevel {
+        /// The owner's principal ID, in its lowercase text form (SEAM-02).
+        pub principal_id: String,
+        /// Its live and deleting buckets in the namespace.
+        pub buckets: u64,
+        /// The sum of its buckets' committed bytes (a lower bound unless `counted`).
+        pub committed: u64,
+        /// The sum of their reserved bytes, under the same rule.
+        pub reserved: u64,
+        /// Every one of its buckets is counted since creation.
+        pub counted: bool,
+    }
+
+    #[derive(Serialize)]
+    struct Owner<'a> {
+        principal_id: &'a str,
+        buckets: String,
+        committed: String,
+        reserved: String,
+        counted: bool,
+    }
+
     #[derive(Serialize)]
     struct UsageEntry<'a> {
         dimension: &'a str,
         unit: &'a str,
         usage: Usage<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owners: Option<Vec<Owner<'a>>>,
     }
 
     #[derive(Serialize)]
@@ -160,6 +186,9 @@ mod json {
     /// A tenant's view (`unreadable_namespaces` `Some`, condition 4) is the sum of its namespaces' and also names how
     /// many of them could not be read: any makes it `"partial"`, never skipped as if empty.
     ///
+    /// (S4.19 PR-A) A namespace's view (`owners` `Some`) also lists, per bucket owner of the caller's own tenant, the
+    /// sum of its buckets' levels (`owners[]`, decimals as strings), `counted` only when every one of its buckets is.
+    ///
     /// # Errors
     /// `serde_json`'s, which these types never raise.
     pub fn usage_view(
@@ -168,6 +197,7 @@ mod json {
         reserved: u64,
         uncounted_buckets: u64,
         unreadable_namespaces: Option<u64>,
+        owners: Option<&[OwnerLevel]>,
     ) -> Result<Vec<u8>, serde_json::Error> {
         let code = DimensionCode::LOGICAL_TOTAL_BYTES;
         let (dimension, unit) = code
@@ -189,13 +219,24 @@ mod json {
                     uncounted_buckets: uncounted_buckets.to_string(),
                     unreadable_namespaces: unreadable_namespaces.map(|n| n.to_string()),
                 },
+                owners: owners.map(|os| {
+                    os.iter()
+                        .map(|o| Owner {
+                            principal_id: &o.principal_id,
+                            buckets: o.buckets.to_string(),
+                            committed: o.committed.to_string(),
+                            reserved: o.reserved.to_string(),
+                            counted: o.counted,
+                        })
+                        .collect()
+                }),
             }],
         })
     }
 }
 
 #[cfg(feature = "json")]
-pub use json::{scope_view, usage_view};
+pub use json::{OwnerLevel, scope_view, usage_view};
 
 /// A tenant's current ceilings, the parent of its namespaces: one per dimension of its configured document. A
 /// dimension the document does not name takes the registry default, which is never a `Max` (§3.5), so it is

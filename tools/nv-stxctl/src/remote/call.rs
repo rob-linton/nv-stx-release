@@ -200,8 +200,11 @@ pub(crate) fn parse(
         (RevisionRule::IfMatchRequired, None) => {
             return Err(format!("{operation} needs --if-match <generation>"));
         }
-        (RevisionRule::None, None) => None,
-        (RevisionRule::None, Some(_)) => return Err(format!("{operation} takes no --if-match")),
+        // (S2.7 task 3) a create has no revision to match: the agent refuses an If-Match on one (412), so none is sent
+        (RevisionRule::None | RevisionRule::Create, None) => None,
+        (RevisionRule::None | RevisionRule::Create, Some(_)) => {
+            return Err(format!("{operation} takes no --if-match"));
+        }
     };
     let keyed = match route.idempotency {
         IdempotencyRule::Required | IdempotencyRule::Optional => true,

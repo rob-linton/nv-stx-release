@@ -29,6 +29,13 @@ pub const LINEAGE_CAP: u16 = 0x0005;
 /// [`check_cleared_at_caps`]).
 // SEAM-03 INV-MD-39: SEAM-02 §3.12 md.cleared_at 0x0006 (owner ruling 18 Nov 2026, row pending in the daily docs PR)
 pub const CLEARED_AT_CAP: u16 = 0x0006;
+/// SEAM-02 §3.12 `compact_code` of `md.delete-mark` (minimum version 1, semantics MD): the binary writes an
+/// UnstampedDeleteMark `0x1C` row in the same transaction as every head-clearing write that carries no order stamp (S6.23
+/// (b2), [`super::delete_mark`]). No record's `required_caps` names it: it is advertised only (NodeMdCapabilities
+/// `0x23`), so a joiner under the S6.23 floor is admitted only when it lists it.
+// SEAM-03 INV-MD-39: SEAM-02 §3.12 md.delete-mark 0x0007 (SEAM-03 owner's yes of 18 Nov 2026, row pending in the daily
+// docs PR)
+pub const DELETE_MARK_CAP: u16 = 0x0007;
 /// The shortest settings value: `{}`.
 pub const MIN_SETTINGS_LEN: usize = 2;
 /// The longest settings value (16 KiB, inside the 64 KiB value bound).

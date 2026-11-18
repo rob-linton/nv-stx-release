@@ -3,8 +3,12 @@
 //! not serve (the M4 gate, `nv-stx-storage` `exec::membership::Serving`; the M6a membership fence, CP-019
 //! `authority::MemberFence`, `MD_INSTANCE_FENCED`); this view decides only where traffic goes.
 //!
-//! - **Read.** A bed lb reads the record through C2 `ReadClusterMembership` every [`POLL_EVERY`] and at once when a
-//!   session is lost ([`MembershipView::wake`]); a product start reads nothing, so it routes as before.
+//! - **Read.** Every lb (S6.23 L1: the product's as well as the bed's) reads the record through C2
+//!   `ReadClusterMembership` every [`POLL_EVERY`] and at once when a session is lost ([`MembershipView::wake`]).
+//! - **Product rule (S6.23 L1, the XO's ruling Q1 of 18 November 2026).** A product lb ([`MembershipView::product`])
+//!   bars only Fenced and Removed nodes (with C3's generation bar below, unchanged), and gives Draining and Drained no
+//!   new writes (C2); every other node (Declared-seeded, Declared-api, Joining, Active, a node the record does not name)
+//!   is routed exactly as a product lb routed it before it read the record: every request. The bed's rule follows.
 //! - **Absent is not empty (C1).** Before the first answer, and while storage answers that no record exists, every
 //!   configured target is routed as before. Only a present record filters.
 //! - **By state.** Active: everything. Draining (and Drained): everything but a new PutObject or CreateMultipartUpload
@@ -27,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_metadata::records::cluster_membership::{ClusterMembership, MemberState};
 
-/// How often a bed lb reads the record.
+/// How often an lb reads the record.
 pub(crate) const POLL_EVERY: Duration = Duration::from_secs(2);
 
 /// A failed read is logged on the first failure after an answer and then once per this many failures (~1 min).
@@ -43,7 +47,7 @@ pub(crate) enum Route {
     Joining,
     /// Draining or Drained: every request but a new PutObject or CreateMultipartUpload (C2).
     NoNewWrites,
-    /// Nothing: Declared, not in the record, or Fenced / Removed (C3).
+    /// Nothing: Fenced / Removed (C3); in a bed lb also Declared or not in the record.
     Nothing,
 }
 
@@ -62,9 +66,12 @@ struct Known {
     answered_at: Option<Instant>,
 }
 
-/// The membership the lb routes by, shared by the poller, the exec pool and each exec session.
+/// The membership the lb routes by, shared by the poller, the exec pool and each exec session. [`Default`] is the bed's
+/// view; [`MembershipView::product`] the product's.
 #[derive(Debug, Default)]
 pub(crate) struct MembershipView {
+    /// S6.23 L1: the product rule (module documentation); `false`: the bed's.
+    product: bool,
     known: RwLock<Known>,
     /// Session nodes already logged as not in the record (logged once each).
     told: Mutex<HashSet<[u8; 16]>>,
@@ -78,6 +85,19 @@ pub(crate) struct MembershipView {
 }
 
 impl MembershipView {
+    /// S6.23 L1: a product lb's view: only Fenced and Removed bar a node, Draining and Drained take no new writes, and
+    /// every other node is routed (the XO's ruling Q1, module documentation).
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(dead_code, reason = "a bed start routes by the bed's view")
+    )]
+    pub(crate) fn product() -> Self {
+        Self {
+            product: true,
+            ..Self::default()
+        }
+    }
+
     /// Where `node`'s sessions may be routed.
     pub(crate) fn route(&self, node: &[u8; 16]) -> Route {
         let k = self.known.read().unwrap_or_else(PoisonError::into_inner);
@@ -91,6 +111,9 @@ impl MembershipView {
                 Some(Some((state, generation))) if generation > *barred && !barring(state) => {}
                 _ => return Route::Nothing,
             }
+        }
+        if self.product {
+            return product_route(entry);
         }
         match entry {
             // C1: no record, or none read yet: every configured target, as before
@@ -204,6 +227,17 @@ impl MembershipView {
     }
 }
 
+/// S6.23 L1, the XO's ruling Q1: a product lb's route for a node not barred by C3, by its entry (`None`: no record or
+/// none read yet; `Some(None)`: the record does not name it). Only Fenced and Removed are refused; Draining and Drained
+/// take no new writes; everything else is routed as before the product lb read the record.
+fn product_route(entry: Option<Option<(MemberState, u64)>>) -> Route {
+    match entry {
+        Some(Some((state, _))) if barring(state) => Route::Nothing,
+        Some(Some((MemberState::Draining | MemberState::Drained, _))) => Route::NoNewWrites,
+        None | Some(None | Some(_)) => Route::All,
+    }
+}
+
 /// Fenced or Removed: a state that bars the node until a higher instance generation (C3).
 fn barring(s: MemberState) -> bool {
     matches!(s, MemberState::Fenced | MemberState::Removed)
@@ -248,7 +282,7 @@ pub(crate) async fn read_through(
         .map_err(|e| e.class())
 }
 
-/// The bed lb's poller: reads the record through `read` every [`POLL_EVERY`], or at once on [`MembershipView::wake`],
+/// The lb's poller (bed and product): reads the record through `read` every [`POLL_EVERY`], or at once on [`MembershipView::wake`],
 /// and applies each outcome. It runs until the process ends.
 pub(crate) async fn poll<F, Fut>(view: std::sync::Arc<MembershipView>, read: F)
 where
