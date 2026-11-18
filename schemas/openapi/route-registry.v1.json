@@ -2669,6 +2669,31 @@
       }
     },
     {
+      "operation": "namespaces.observability.metrics.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/observability/metrics",
+      "authorities": ["cluster"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:namespaces.observability.metrics.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": null,
+      "openapi": {
+        "summary": "One namespace's metrics (S4.22 task 2 slices 2-3; SEAM-18 §3.11 plane P3, scope Namespace, §3.29 Prometheus mapping): the lb's per-namespace S3 request series the agent holds from the lb's supervisor channel, served by the agent itself (builtin, no product handler). Cluster authority only, on agent.mgmt.cluster: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Authorized exactly as the racks snapshot: the agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.metrics.get on [the caller's home tenant, the path's namespace] and reads the namespace's series only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. After the allow: any query is 422 MGT_FIELD_INVALID; no lb snapshot held (the lb not launched under a token the agent holds, unreachable or refusing) is 503 ERR_DEPENDENCY_UNAVAILABLE; a snapshot with no series of the namespace from a recorder that held its limits is the concealed 404 (absent, never an empty 200 that reads as zero); a render refused is 500 ERR_INTERNAL, never a partial body. The 200 is never a sample of another namespace or of the system scope, and /v1/system/metrics never carries this namespace's samples (INV-TEL-09, INV-TEL-10)",
+        "success": { "status": 200, "description": "The namespace's exposition, content type text/plain; version=0.0.4; charset=utf-8 (not JSON); or, when the lb recorder dropped points at its series cap or left requests unrecorded at its namespace limit and holds no series of this namespace, the one line `not recorded (recorder cap)` with content type text/plain; charset=utf-8 (no counts)" },
+        "problems": [401, 403, 404, 421, 422, 500, 503]
+      }
+    },
+    {
       "operation": "system.ingress_groups.get",
       "method": "GET",
       "path_template": "/v1/system/ingress-groups/{ingress_group_id}",

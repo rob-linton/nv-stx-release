@@ -1,0 +1,6 @@
+# HOST_RESULT body (S3.2 output methods, WP-D2-02): the OK answer to host-call-finish-output.hex, value a
+# FinishOutputValue (the staged result): length 12
+# message: HostResult
+# expect: ok
+12 02                    # field 2 value (FinishOutputValue), length 2
+08 0C                    #   field 1 length 12

@@ -1334,6 +1334,7 @@ every_purpose! {
     ParityScrub,
     PrincipalAdmin,
     Restore,
+    RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
 }
@@ -1807,6 +1808,10 @@ mod cluster_session;
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]
 mod installation_admin;
+
+// (S4.3 PR-C C1) the RetireCensus scope (purpose 37) and its read snapshots
+#[path = "tests_retire_census.rs"]
+mod retire_census;
 
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
