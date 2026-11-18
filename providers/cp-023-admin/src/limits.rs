@@ -52,7 +52,7 @@ pub const OP_NAMESPACE_USAGE_GET: &str = "namespaces.usage.get";
 pub const OP_TENANT_USAGE_GET: &str = "tenants.usage.get";
 /// (S4.19 T3 user grant) `GET /v1/tenants/{tenant_id}/users/{user_id}/limits`: the user's per-namespace grants.
 pub const OP_TENANT_USER_GET: &str = "tenants.users.limits.get";
-/// (S4.19 T3 user grant) `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits`: one namespace's grant of the user.
+/// (S4.19 T3 user grant) `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits`: the user's grants in 1 to 64 namespaces.
 pub const OP_TENANT_USER_UPDATE: &str = "tenants.users.limits.update";
 
 /// The inner operations CP-019 serves for these routes (storage's allowlist rows for CP-023).
@@ -414,8 +414,8 @@ fn user_get(
 /// (S4.19 T3 user grant) `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits`: as the tenant change
 /// ([`tenant_update`]), but for a principal of the target's own tenant (CP-019 then decides: the tenant's Active root
 /// only on this base, never the user itself) and with the T2 audit check: CP-019's 200 must carry this tenant's T2 head
-/// `AuditRef`, otherwise the answer is `ERR_OUTCOME_UNKNOWN`. `If-Match` names the user's grant in the body's namespace:
-/// its generation + 1 (`"r1"` for no grant yet).
+/// `AuditRef`, otherwise the answer is `ERR_OUTCOME_UNKNOWN`. One `If-Match` covers the whole body: the
+/// generation + 1 every changing entry's grant is at (`"r1"` for no grant yet).
 fn user_update(
     request: &DispatchRequest,
     id: &[u8; 16],
