@@ -697,6 +697,52 @@
           "up_for_s": {"description": "u64, decimal string: whole seconds since the session up now came up, or null", "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$"}
         },
         "additionalProperties": false
+      },
+      "DumpsView": {
+        "description": "The card's dev.dumps.list answer: its controlled dumps from their capture labels, at most 64, in capture-ID order, and how many labels the bound left out",
+        "type": "object",
+        "required": ["dumps", "omitted"],
+        "properties": {
+          "dumps": {"type": "array", "maxItems": 64, "items": {"$ref": "#/components/schemas/DumpView"}},
+          "omitted": {"description": "u64, decimal string: the capture labels the 64-entry bound left out", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+        },
+        "additionalProperties": false
+      },
+      "DumpView": {
+        "description": "One controlled dump the card holds, from its capture label",
+        "type": "object",
+        "required": ["capture_id", "development_epoch", "installation_id", "instance", "size", "truncated_bytes", "unreadable_segments"],
+        "properties": {
+          "capture_id": {"description": "SEAM-02 CaptureId text form", "type": "string", "pattern": "^cp_[0-9a-hjkmnp-tv-z]{26}$"},
+          "development_epoch": {"description": "u64, decimal string: the development epoch the capture was taken in", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "installation_id": {"description": "SEAM-02 InstallationId text form: the installation whose provider process was dumped", "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$"},
+          "instance": {"description": "The provider instance name", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"},
+          "size": {"description": "u64, decimal string: the core file's size in bytes (0 when the core file is gone)", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "truncated_bytes": {"description": "u64, decimal string: readable bytes the size cap left out", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "unreadable_segments": {"description": "u64, decimal string: mappings whose read failed or came back short, each left empty in the core", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+        },
+        "additionalProperties": false
+      },
+      "DumpCaptureRequest": {
+        "description": "The installation whose hosted provider process the card dumps; nothing else",
+        "type": "object",
+        "required": ["installation_id"],
+        "properties": {
+          "installation_id": {"description": "SEAM-02 InstallationId text form", "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$"}
+        },
+        "additionalProperties": false
+      },
+      "DumpCapturedView": {
+        "description": "The card's dev.dumps.capture answer: the capture it wrote",
+        "type": "object",
+        "required": ["capture_id", "sha256", "size", "truncated_bytes"],
+        "properties": {
+          "capture_id": {"description": "SEAM-02 CaptureId text form", "type": "string", "pattern": "^cp_[0-9a-hjkmnp-tv-z]{26}$"},
+          "sha256": {"description": "The core file's SHA-256, lowercase hex, no prefix", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "size": {"description": "u64, decimal string: the core file's size in bytes", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "truncated_bytes": {"description": "u64, decimal string: readable bytes the size cap left out", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -931,6 +977,51 @@
         "summary": "The card's dev.processes.list over its live channel, under the same checks and outcomes as /capabilities: the card's hosted provider processes (providers only in this build)",
         "responses": {
           "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProcessesView"}}}, "description": "The card's provider processes"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/cards/{node_id}/dumps": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/node_id"}],
+      "get": {
+        "operationId": "dev.sessions.cards.dumps.list",
+        "summary": "The card's dev.dumps.list over its live channel, under the same checks and outcomes as /capabilities: the controlled dumps the card holds, from their capture labels (S2.11 slice 2)",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpsView"}}}, "description": "The card's controlled dumps"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      },
+      "post": {
+        "operationId": "dev.sessions.cards.dumps.create",
+        "summary": "Capture a controlled core dump of one hosted provider process of an installation the card's binding created (S2.11 slice 2): relayed under the same checks as /capabilities to the card's dev.dumps.capture (a mutation with a fresh operation key, TTL 300 s), and the card decides and writes the core file while the process keeps running. Each request is a new capture; the console stores no record of it. A malformed body is 400 ERR_MALFORMED_MESSAGE with nothing sent; a card refusal is answered with the card's code unchanged; no answer within the TTL is CON_REQUEST_EXPIRED",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpCaptureRequest"}}}},
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpCapturedView"}}}, "description": "The capture the card wrote"},
+          "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
