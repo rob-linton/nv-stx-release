@@ -61,6 +61,8 @@ pub(crate) mod kms_relay;
 pub(crate) mod kms_unseal;
 // Ruling R14 (SEAM-19 §3.11 step 8): the agent's copy of each role launch's token, so its restart adopts the role
 pub(crate) mod launch_copy;
+// XO MAJOR 18 Nov 2026: the agent.mgmt leaf re-minted in-process when it no longer fits the clock
+pub(crate) mod leaf_renew;
 pub(crate) mod listener;
 pub(crate) mod local;
 // S4.22 (the XO's option (b)): the lb card launches nv-stx-lb, an activated role, bound to its RoleActivation records

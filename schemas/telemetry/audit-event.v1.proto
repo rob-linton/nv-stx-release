@@ -318,6 +318,8 @@ message AuditDetails {
     ExtPackageStagedRemoved ext_package_staged_removed = 524297;      // 0x00080009, SEAM-16 (S2.2 task 5c)
     ExtInstallationRemoved ext_installation_removed = 524298;         // 0x0008000A, SEAM-16 (S2.2 task 5d-a)
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
+    ExtBindingCreated ext_binding_created = 524300;                   // 0x0008000C, SEAM-16 (S2.7 task 3)
+    ExtTenantInstallationCreated ext_tenant_installation_created = 524301; // 0x0008000D, SEAM-16 (S2.7 task 3)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
@@ -1050,6 +1052,26 @@ message ExtInstallationRevoked {
   InstallStateCode prior_state = 3;             // the effective state read in the revoking transaction (ACTIVE)
   uint64 revocation_floor = 4;                  // >= 1: the node-scope floor the record holds, never lowered
   ExtTeardownMode mode = 5;                     // DRAIN or CANCEL, as asked for (recorded only: no stop path yet)
+}
+
+// ext.binding.created (0x0008000C, S2.7 task 3 slice 1): a bucket's plugin binding created at generation 1 in the CP-019
+// transaction that wrote it. The bucket is the envelope's target, never a details field. IDs, digest and code only.
+message ExtBindingCreated {
+  bytes binding_id = 1;                         // 16 B, the SEAM-02 BindingId created, never all-zero
+  bytes installation_id = 2;                    // 16 B, the tenant installation it pins, never all-zero
+  bytes release_digest = 3;                     // 32 B, the release the installation pins, never all-zero
+  uint32 effective_state = 4;                   // R22's EffectiveState code: 1 PENDING or 2 ACTIVE at create
+}
+
+// ext.tenant_installation.created (0x0008000D, S2.7 task 3 slice 1): a tenant installation (0x07) created in the CP-019
+// transaction that wrote it; the tenant is the stream's scope. IDs, digests and codes only.
+message ExtTenantInstallationCreated {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId created, never all-zero
+  bytes release_digest = 2;                     // 32 B, the admitted release pinned, never all-zero
+  bytes schema_digest = 3;                      // 32 B; all-zero only for a configless release
+  bytes allowed_hooks = 4;                      // 1..=26 bytes, one SEAM-16 hook code (1..=27) each, strictly
+                                                // increasing (packed: §3.5 has no repeated field)
+  uint64 generation = 5;                        // >= 1 (1 at create)
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

@@ -29,6 +29,10 @@ pub mod admin_audit;
 pub mod principal_mirror;
 // PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
 pub mod plugin_binding;
+// TenantInstallation 0x07 body v1, administrative tenant scope (S2.7 task 3; pilot schema 0x033C).
+pub mod tenant_installation;
+#[cfg(test)]
+mod tenant_installation_tests;
 // A binding's settings values, PluginBinding field 32, and capability `md.binding-settings` (WP-D1-08 task 2, C2).
 pub mod binding_settings;
 // The MVCC GC coordination records: SafePoint 0x02, RegistrationEpoch 0x03, GcCoordinatorLease 0x04 and
@@ -97,6 +101,11 @@ pub mod node_window;
 // MemberLease infrastructure 0x21: one storage node's writer lease and membership heartbeat (S6.23 slice C1; pilot
 // schema 0x033A; CP-019 bed-only access).
 pub mod member_lease;
+// S4.21 5a: the infrastructure assignment records behind AppendMeterCheckpoint's acceptance rule, ServiceAssignment
+// 0x0E (pilot schema 0x0343) and TelemetryAssignment 0x11 with the SEAM-18 producer mapping (pilot schema 0x0344);
+// CP-019 access only (`infra_assign`, `assign_cache`).
+pub mod service_assignment;
+pub mod telemetry_assignment;
 // NodeMdCapabilities infrastructure 0x23: the metadata capabilities one storage node's binary supports, written with
 // its MemberLease acquire or rejoin (S6.23, the md.cleared_at gate; pilot schema 0x0346; CP-019 access only).
 pub mod node_md_capabilities;
