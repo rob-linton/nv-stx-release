@@ -603,6 +603,8 @@ pub struct PeerSession {
     admitted: bool,
     /// The peer was admitted as an approved pending join, not a committed member: no unseal frame either way.
     pending_join: bool,
+    /// The member the admission checks admitted on this session.
+    peer: Option<KmsMemberId>,
     /// This side sent an `UNSEAL_REQUEST` that no `UNSEAL_TRANSFER` has answered yet.
     request_sent: bool,
     /// The peer sent an `UNSEAL_REQUEST` that this side has not answered yet.
@@ -619,6 +621,7 @@ impl PeerSession {
             hello_received: false,
             admitted: false,
             pending_join: false,
+            peer: None,
             request_sent: false,
             request_received: false,
             closed: false,
@@ -633,6 +636,18 @@ impl PeerSession {
     /// Whether the peer admission checks passed for this session.
     pub const fn admitted(&self) -> bool {
         self.admitted
+    }
+
+    /// The member an `UNSEAL_TRANSFER` may go to now (SEAM-22 INV-KMS-10): `Some` only while the session is open, its
+    /// peer passed admission as a member of the committed membership (never an approved pending join), and the peer's
+    /// `UNSEAL_REQUEST` was received and not yet answered. The member is the one admission checked, never a caller's
+    /// claim.
+    pub const fn unseal_requester(&self) -> Option<KmsMemberId> {
+        if self.closed || !self.admitted || self.pending_join || !self.request_received {
+            None
+        } else {
+            self.peer
+        }
     }
 
     /// Runs the §3.13 peer admission checks ([`check_peer_admission`]) on `facts` for the peer of this session and,
@@ -656,6 +671,7 @@ impl PeerSession {
             Ok(a) => {
                 self.admitted = true;
                 self.pending_join = a.pending_join;
+                self.peer = Some(a.member_id);
                 Ok(a)
             }
             Err(e) => {
@@ -796,4 +812,4 @@ impl PeerSession {
 
 #[cfg(test)]
 #[path = "peer_tests.rs"]
-mod tests;
+pub(crate) mod tests;
