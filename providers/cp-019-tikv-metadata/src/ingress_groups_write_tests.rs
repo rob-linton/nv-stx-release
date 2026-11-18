@@ -279,8 +279,10 @@ fn s58w_a_mismatched_if_match_writes_nothing() {
 /// revoked (row revision bumped), the binding at another revision, another subject's binding. Each writes nothing.
 #[test]
 fn s58w_a_principal_or_binding_moved_since_the_evaluation_writes_nothing() {
+    /// What one case changes in the store after the evaluation.
+    type Move = Box<dyn Fn(&Mem)>;
     let disabled: u32 = PRINCIPAL_ACTIVE + 1;
-    let cases: [(&str, Box<dyn Fn(&Mem)>); 6] = [
+    let cases: [(&str, Move); 6] = [
         (
             "generation moved",
             Box::new(|m| plant_principal(m, PRINCIPAL_ACTIVE, GEN + 1)),

@@ -4060,8 +4060,9 @@ pub struct TikvTxn<'a> {
     gate: ScopeGate,
     /// (S5.8 slice 2; nv-stx5's ruling (A): two scopes, one transaction) The joined administrative audit scope and its
     /// own gate ([`GuardedTxn::join_admin_audit`]): the T2 audit families `0x20`-`0x22` are built, gated and decoded
-    /// under it; every other family under `scope`. `None` until joined.
-    audit: Option<(MetadataScope, ScopeGate)>,
+    /// under it; every other family under `scope`. `None` until joined. Boxed: every transaction's future carries this
+    /// field, and only the one write that joins an audit scope fills it.
+    audit: Option<Box<(MetadataScope, ScopeGate)>>,
     buf: WriteBuffer,
     /// Keys `Guard::NoWriterLock` requires absent, and (S4.6 slice 3) the keys `Guard::WriterLockHeld` requires held by
     /// the publisher: locked and checked in `apply`'s one batch, with no write.
@@ -4533,7 +4534,7 @@ impl TikvTxn<'_> {
 
     /// The scope `R`'s keys are built and decoded under (`scope`, or the joined audit scope for its families).
     fn scope_of<R: Record>(&self) -> &MetadataScope {
-        match &self.audit {
+        match self.audit.as_deref() {
             Some((s, _)) if self.audit_lane::<R>() => s,
             _ => &self.scope,
         }
@@ -4542,7 +4543,7 @@ impl TikvTxn<'_> {
     /// The gate `R`'s reads and writes pass (`gate`, or the joined audit scope's for its families).
     fn gate_of<R: Record>(&mut self) -> &mut ScopeGate {
         let lane = self.audit_lane::<R>();
-        match &mut self.audit {
+        match self.audit.as_deref_mut() {
             Some((_, g)) if lane => g,
             _ => &mut self.gate,
         }
@@ -5315,7 +5316,7 @@ impl GuardedTxn for TikvTxn<'_> {
             return Err(NvStxError::builder(md::MD_DEADLINE).build());
         }
         let gate = ScopeGate::new(audit)?;
-        self.audit = Some((audit.clone(), gate));
+        self.audit = Some(Box::new((audit.clone(), gate)));
         Ok(())
     }
 
