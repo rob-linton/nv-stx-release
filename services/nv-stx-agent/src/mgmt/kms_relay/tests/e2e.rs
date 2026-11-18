@@ -204,28 +204,18 @@ fn read_run_file(path: &Path, verifier: &mut Proc, log: &Path) -> Run {
 /// The e2e cases stop the verifier and start it again on the address it first bound. A port the kernel handed out for
 /// `:0` is ephemeral: once the first verifier exits, any other socket of the parallel suite can take it as its own local
 /// port, and the restart's bind then fails (train 032314Z and 050803Z under union load: "exited before binding"). A port
-/// below `ip_local_port_range` is never handed out implicitly, so only another explicit bind can hold it; the probe
-/// below skips one that is bound, and the start points are spread by pid across the separate test processes.
+/// below `ip_local_port_range` is never handed out implicitly, so only another explicit bind can hold it.
+///
+/// That explicit bind must also be excluded, so the port is claimed through the shared flocked claim directory
+/// (`nv_stx_testkit::ports`), as the console e2e, service_main and lb tests claim theirs, and the claim is held until
+/// this test process exits, across every stop and restart. A random unclaimed pick in that band raced those claimants
+/// between its probe and the verifier's bind (u45, #2496: the first start's bind of 127.0.0.1:28008, in the claim band,
+/// failed "Address already in use" in the agent card bed step).
 fn restartable_listen() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok())
-        .unwrap_or(32_768)
-        .clamp(12_000, 61_000);
-    let (base, span) = (10_000_u32, low - 10_000);
-    let seed = std::process::id().wrapping_mul(2_654_435_761);
-    for _ in 0..span {
-        let port = base + (seed.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span);
-        let Ok(port) = u16::try_from(port) else {
-            continue;
-        };
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return format!("127.0.0.1:{port}");
-        }
-    }
-    panic!("harness: no free port below the ephemeral range (NO DATA)");
+    let port = nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for serve --listen (NO DATA): {e}"))
+        .keep();
+    format!("127.0.0.1:{port}")
 }
 
 /// One verifier, its development root and the node's association (the bed's `MK` pin), in `dir`.
