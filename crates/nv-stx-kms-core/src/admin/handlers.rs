@@ -307,17 +307,24 @@ pub struct CompleteCensus {
     pub census_at_ms: u64,
     /// Creation time (Unix ms) of the oldest `StagingLease` open at that snapshot; `None` when none was.
     pub oldest_open_staging_ms: Option<u64>,
+    /// The same instant's qualified upper bound (Unix ms).
+    pub census_until_ms: u64,
 }
 
-/// The drift margin on top of [`LEASE_TTL_CEILING_MS`] before a stopped version counts as quiet (S4.3 C1).
-pub const RETIRE_DRIFT_MARGIN_MS: u64 = 1_000;
+pub use nv_stx_kms_proto::retire::{
+    CLOCK_RATE_SLACK_MS, RETIRE_DRIFT_MARGIN_MS, RETIRE_QUIET_AFTER_MS, RETIRE_SNAPSHOT_HOLD_MS,
+    TSO_TRUSTED_SKEW_MS,
+};
 
 /// A complete census proves the version can no longer be sealed under (S4.3 C1, SEAM-22 owner ruling of 16 Nov
-/// 2026). Since `DecryptOnly` the KMS grants no write lease under it, but a lease granted while it was `Active` lasts
-/// up to [`LEASE_TTL_CEILING_MS`], and a PUT that took a DEK under it may seal while its staging lease is open. So:
-/// the version has a recorded stop `s`; the census and the KMS's own time are both at or after
-/// `s + ceiling + margin`, and the census is not in the KMS's future; and no staging lease created before
-/// `s + ceiling` was still open at the census.
+/// 2026; SEAM-03 R-S43C1-c). Since `DecryptOnly` the KMS grants no write lease under it, but a lease granted while it
+/// was `Active` lasts up to [`LEASE_TTL_CEILING_MS`], and a record sealed under it may still publish while storage's
+/// publication guard allows (`nv_stx_kms_proto::retire`). So: the version has a recorded stop `s`; the census and the
+/// KMS's own time are both at or after `s + RETIRE_QUIET_AFTER_MS`, and the census is not in the KMS's future; no
+/// staging lease created before `s + ceiling` was still open at the census; and (R-S43C1-e) the KMS's own time is at
+/// least `RETIRE_SNAPSHOT_HOLD_MS` + `TSO_TRUSTED_SKEW_MS` past the census's qualified UPPER bound, so no read
+/// snapshot opened before the census is still alive. `TSO_TRUSTED_SKEW_MS` is an assumption: PD's TSO physical clock
+/// within 1 s of trusted time (no SEAM-06 bound covers PD; MINOR-LOG 16 Nov 2026).
 #[must_use]
 pub fn issuance_stopped(
     decrypt_only_since_ms: Option<u64>,
@@ -330,7 +337,7 @@ pub fn issuance_stopped(
     let ceiling = u64::from(LEASE_TTL_CEILING_MS);
     let (Some(staging_floor), Some(quiet)) = (
         since.checked_add(ceiling),
-        since.checked_add(ceiling + RETIRE_DRIFT_MARGIN_MS),
+        since.checked_add(RETIRE_QUIET_AFTER_MS),
     ) else {
         return false;
     };
@@ -340,8 +347,17 @@ pub fn issuance_stopped(
     ) else {
         return false;
     };
-    census.census_at_ms >= quiet
+    // R-S43C1-e: every read snapshot opened before the census has ended
+    let Some(snapshots_ended) = census
+        .census_until_ms
+        .checked_add(RETIRE_SNAPSHOT_HOLD_MS + TSO_TRUSTED_SKEW_MS)
+    else {
+        return false;
+    };
+    census.census_until_ms >= census.census_at_ms
+        && census.census_at_ms >= quiet
         && lower >= quiet
+        && lower >= snapshots_ended
         && census.census_at_ms <= upper
         && census
             .oldest_open_staging_ms

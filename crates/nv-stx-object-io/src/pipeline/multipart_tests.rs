@@ -3323,6 +3323,81 @@ fn c8c_a_withdrawn_given_up_complete_is_never_held_again() {
     assert_eq!(upload_row(&md2, &ctx).holds.len(), 1);
 }
 
+// ---------------------------------------------------------------- S4.3 C2: the publication guard (R-S43C1-c)
+
+/// [`part_with`] under a lease guard on `clock` (oldest deadline `DEADLINE`), answered or not.
+fn part_guarded(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    (g, c): (u8, u8),
+    len: u64,
+    etag: &[u8],
+    clock: &crate::pipeline::publication::tests::lease_guard_tests::StepClock,
+) -> Result<PartOutcome, NvStxError> {
+    use crate::pipeline::lease_guard::LeaseGuard;
+    use crate::pipeline::publication::tests::lease_guard_tests::{DEADLINE, TIMING};
+    let case = Case::new(g, c, &[len]);
+    let mut staged = case.req(ctx);
+    staged.etag = etag.to_vec();
+    staged.lease_guard = Some(LeaseGuard::new(DEADLINE, TIMING, clock));
+    block_on(commit_part(
+        md,
+        &PartCommitRequest {
+            leaves: &[],
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: n,
+            checksum_alg: 0,
+            checksum: None,
+        },
+    ))
+}
+
+/// DENY (R-S43C1-c): an UploadPart's staging commit (UploadPartCopy commits through it) whose record's lease deadline
+/// + G has passed is refused `IO_ADMISSION_REJECTED` with no part row and no commit; ALLOW: inside G it commits.
+#[test]
+fn s43c2_deny_a_guarded_part_past_its_lease_deadline_plus_g_commits_nothing() {
+    use crate::pipeline::publication::tests::lease_guard_tests::{DEADLINE, G_NS, StepClock};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let before = (rows(&md), md.0.lock().unwrap().commits);
+    let late = StepClock::at(DEADLINE + G_NS + 1);
+    let e = part_guarded(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &late).unwrap_err();
+    assert_eq!(e.code(), io::IO_ADMISSION_REJECTED);
+    assert_eq!((rows(&md), md.0.lock().unwrap().commits), before);
+    assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none());
+    let inside = StepClock::at(DEADLINE + G_NS);
+    part_guarded(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &inside).unwrap();
+    assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_some());
+}
+
+/// CompleteMultipartUpload is not guarded (R-S43C1-c): a part committed inside G whose lease deadline + G has since
+/// passed (a part under the same guard would now be refused) still completes.
+#[test]
+fn s43c2_complete_is_not_guarded_an_old_lease_part_completes() {
+    use crate::pipeline::publication::tests::lease_guard_tests::{DEADLINE, G_NS, StepClock};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let clock = StepClock::at(DEADLINE);
+    part_guarded(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, &clock).unwrap();
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).unwrap();
+    clock.set(DEADLINE + 2 * G_NS);
+    let e = part_guarded(&md, &ctx, 3, (0x23, 0x33), 7, E2, &clock).unwrap_err();
+    assert_eq!(
+        e.code(),
+        io::IO_ADMISSION_REJECTED,
+        "the clock is past the part's deadline + G"
+    );
+    let out = complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
 /// S4.7 folder ACL slice B (pilot review H1): `complete_upload_gated`, the orchestration storage runs with a bound
 /// object.pre-publish gate, keeps the request's pin. DENY: a gated Complete pinned to a version the head does not select
 /// is `IO_SELECTION_MOVED`, nothing committed, the upload still `Initiated`. ALLOW: a gated Complete pinned to "no
