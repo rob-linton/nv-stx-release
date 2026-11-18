@@ -51,8 +51,8 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
-//! - `console dev sessions create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|start|stop|
-//!   reset|reseed` (WP-D1-04, S2.11, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
+//! - `console dev sessions create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|
+//!   start|stop|reset|reseed` (WP-D1-04, S2.11, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
@@ -555,7 +555,8 @@ pub(crate) fn parse_argv_with(
                 || dev_deployments::FLAGS.contains(&a)
                 || dev_builds::FLAGS.contains(&a)
                 || dev_runs::FLAGS.contains(&a)
-                || dev_faults::FLAGS.contains(&a) =>
+                || dev_faults::FLAGS.contains(&a)
+                || dev_sessions::PROFILE_FLAGS.contains(&a) =>
             {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
@@ -631,7 +632,8 @@ pub(crate) fn parse_argv_with(
             if let Some(t) = ttl.take() {
                 dev_flags.push(("--ttl", t));
             }
-            // `--installation` is also `deploy`'s flag and the scan above filed it there; `dumps capture` takes it here
+            // `--installation` is also `deploy`'s flag and the scan above filed it there; `dumps capture` and
+            // `profiles start` take it here
             if let Some(i) = installation.take() {
                 dev_flags.push(("--installation", i));
             }
@@ -810,7 +812,7 @@ pub(crate) fn parse_argv_with(
                  <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
-                 create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
+                 create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|profiles start|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev deployments create|list|show`, `console dev builds \
                  request|list|show|cancel`, `console dev runs \

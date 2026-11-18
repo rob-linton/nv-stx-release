@@ -1169,6 +1169,7 @@ fn argv(words: &[&str]) -> Vec<OsString> {
 }
 
 /// Actions that each count a call in `calls` and return 0.
+#[allow(clippy::type_complexity)]
 fn counting(
     calls: &Cell<u32>,
 ) -> Actions<
@@ -1192,6 +1193,7 @@ fn counting(
 }
 
 /// Actions where only `verb`'s runs, returning `code`; any other panics.
+#[allow(clippy::type_complexity)]
 fn only(
     verb: Verb,
     code: u8,

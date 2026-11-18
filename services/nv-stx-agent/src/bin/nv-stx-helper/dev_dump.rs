@@ -424,7 +424,7 @@ fn seal(
     for &file in files {
         let (gid, perm) = (agent_gid, 0o440);
         let fd = fsview::open_file(&dir, file).map_err(|e| errno(file, e))?;
-        let st = rustix::fs::fstat(&fd).map_err(|e| errno(&file, e))?;
+        let st = rustix::fs::fstat(&fd).map_err(|e| errno(file, e))?;
         let regular =
             rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::RegularFile;
         if !regular || st.st_uid != a.uid || st.st_nlink != 1 {
@@ -432,8 +432,8 @@ fn seal(
                 "dev_dump: {file} is not a regular file of the writer account's with one link"
             )));
         }
-        rustix::fs::fchown(&fd, root, Some(Gid::from_raw(gid))).map_err(|e| errno(&file, e))?;
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(perm)).map_err(|e| errno(&file, e))?;
+        rustix::fs::fchown(&fd, root, Some(Gid::from_raw(gid))).map_err(|e| errno(file, e))?;
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(perm)).map_err(|e| errno(file, e))?;
     }
     Ok(dir)
 }

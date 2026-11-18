@@ -1968,6 +1968,7 @@
         "dev.sessions.cards.dumps.create",
         "dev.sessions.cards.dumps.list",
         "dev.sessions.cards.processes.get",
+        "dev.sessions.cards.profiles.create",
         "dev.sessions.cards.state.get",
         "dev.sessions.checkpoints.create",
         "dev.sessions.checkpoints.export",

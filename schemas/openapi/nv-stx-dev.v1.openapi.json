@@ -730,12 +730,13 @@
       "DumpView": {
         "description": "One controlled dump the card holds, from its capture label",
         "type": "object",
-        "required": ["capture_id", "development_epoch", "installation_id", "instance", "size", "truncated_bytes", "unreadable_segments"],
+        "required": ["capture_id", "development_epoch", "installation_id", "instance", "kind", "size", "truncated_bytes", "unreadable_segments"],
         "properties": {
           "capture_id": {"description": "SEAM-02 CaptureId text form", "type": "string", "pattern": "^cp_[0-9a-hjkmnp-tv-z]{26}$"},
           "development_epoch": {"description": "u64, decimal string: the development epoch the capture was taken in", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
           "installation_id": {"description": "SEAM-02 InstallationId text form: the installation whose provider process was dumped", "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$"},
           "instance": {"description": "The provider instance name", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"},
+          "kind": {"description": "What the capture holds: core (a core dump, dev.dumps.capture) or profile (a perf.data CPU profile, dev.profiles.start; S2.11 slice 3). GET .../dumps/{capture_id}/core fetches either", "type": "string", "enum": ["core", "profile"]},
           "size": {"description": "u64, decimal string: the core file's size in bytes (0 when the core file is gone)", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
           "truncated_bytes": {"description": "u64, decimal string: readable bytes the size cap left out", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
           "unreadable_segments": {"description": "u64, decimal string: mappings whose read failed or came back short, each left empty in the core", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
@@ -760,6 +761,30 @@
           "sha256": {"description": "The core file's SHA-256, lowercase hex, no prefix", "type": "string", "pattern": "^[0-9a-f]{64}$"},
           "size": {"description": "u64, decimal string: the core file's size in bytes", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
           "truncated_bytes": {"description": "u64, decimal string: readable bytes the size cap left out", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+        },
+        "additionalProperties": false
+      },
+      "ProfileStartRequest": {
+        "description": "The installation whose hosted provider process the card samples, for how long and how often; nothing else",
+        "type": "object",
+        "required": ["installation_id", "seconds"],
+        "properties": {
+          "installation_id": {"description": "SEAM-02 InstallationId text form", "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$"},
+          "seconds": {"description": "How long the card samples, 1..=5 (synchronous)", "type": "integer", "minimum": 1, "maximum": 5},
+          "hz": {"description": "Samples per second, 1..=999; 99 when absent", "type": "integer", "minimum": 1, "maximum": 999, "default": 99}
+        },
+        "additionalProperties": false
+      },
+      "ProfileStartedView": {
+        "description": "The card's dev.profiles.start answer: the profile it wrote (listed in GET .../dumps with kind profile)",
+        "type": "object",
+        "required": ["capture_id", "hz", "seconds", "sha256", "size"],
+        "properties": {
+          "capture_id": {"description": "SEAM-02 CaptureId text form", "type": "string", "pattern": "^cp_[0-9a-hjkmnp-tv-z]{26}$"},
+          "hz": {"description": "u64, decimal string: the samples per second the card used", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "seconds": {"description": "u64, decimal string: the seconds the card sampled", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "sha256": {"description": "The profile file's SHA-256, lowercase hex, no prefix", "type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "size": {"description": "u64, decimal string: the profile file's size in bytes", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
         },
         "additionalProperties": false
       }
@@ -1040,6 +1065,31 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpCaptureRequest"}}}},
         "responses": {
           "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DumpCapturedView"}}}, "description": "The capture the card wrote"},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/cards/{node_id}/profiles": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/node_id"}],
+      "post": {
+        "operationId": "dev.sessions.cards.profiles.create",
+        "summary": "Take a CPU profile (perf record, frame-pointer call graphs) of one hosted provider process of an installation the card's binding created (S2.11 slice 3): relayed as a dump capture is to the card's dev.profiles.start (a mutation with a fresh operation key, TTL 8.5 s); the card samples synchronously for 1-5 s as the process's own user with CAP_PERFMON only, seals the perf.data file and records it before it answers. Each request is a new profile; the console stores no record of it. A malformed body (seconds or hz out of range) is 400 ERR_MALFORMED_MESSAGE with nothing sent; a card refusal is answered with the card's code unchanged; no answer within the TTL is CON_REQUEST_EXPIRED",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProfileStartRequest"}}}},
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProfileStartedView"}}}, "description": "The profile the card wrote"},
           "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},

@@ -28,9 +28,9 @@ use nv_stx_config::devmode::NodeMode;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelRequest, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP,
     DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP,
-    DEV_PROCESSES_LIST_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP,
-    DevCapabilities, DevProcess, DevProcesses, DevStateSnapshot, DevWorkspaceReset,
-    DevWorkspaceResult, MAX_DEV_PROCESSES,
+    DEV_PROCESSES_LIST_OP, DEV_PROFILES_START_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP,
+    DEV_WORKSPACE_RESET_OP, DevCapabilities, DevProcess, DevProcesses, DevStateSnapshot,
+    DevWorkspaceReset, DevWorkspaceResult, MAX_DEV_PROCESSES,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::{ErrorCode, con, err};
@@ -67,6 +67,8 @@ pub(crate) enum Handler {
     DumpsList,
     /// [`dumps`] (S2.11 slice 2b): `dev.dumps.fetch`.
     DumpsFetch,
+    /// [`dumps`] (S2.11 slice 3): `dev.profiles.start`, through the helper.
+    ProfilesStart,
 }
 
 /// What an op reads at the request: the binding as the journal holds it now (generations, revision, key epoch,
@@ -141,6 +143,11 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         name: DEV_DUMPS_FETCH_OP,
         read: true,
         handler: Handler::DumpsFetch,
+    },
+    DevOp {
+        name: DEV_PROFILES_START_OP,
+        read: false,
+        handler: Handler::ProfilesStart,
     },
 ];
 
@@ -240,7 +247,10 @@ pub(crate) fn answer(
             Err(code) => return refusal(request_id, code),
         },
         // served by [`dumps`], off the channel's task; never reaches here
-        Handler::DumpsCapture | Handler::DumpsList | Handler::DumpsFetch => {
+        Handler::DumpsCapture
+        | Handler::DumpsList
+        | Handler::DumpsFetch
+        | Handler::ProfilesStart => {
             return refusal(request_id, err::ERR_INTERNAL);
         }
     };
@@ -263,7 +273,7 @@ fn ok<E>(request_id: nv_stx_types::id::RequestId, body: Result<Vec<u8>, E>) -> C
     }
 }
 
-/// `dev.dumps.capture`, `dev.dumps.list` and `dev.dumps.fetch` of `req`, which passed the §3.12 checks ([`crate::mgmt::dev_dumps`]): the
+/// `dev.dumps.capture`, `dev.dumps.list`, `dev.dumps.fetch` and `dev.profiles.start` of `req`, which passed the §3.12 checks ([`crate::mgmt::dev_dumps`]): the
 /// binding's console delegate is the owner; the helper wait and the directory read run on a blocking thread. A card
 /// without a packages store answers `ERR_UNSUPPORTED`.
 pub(crate) async fn dumps(
@@ -296,6 +306,10 @@ pub(crate) async fn dumps(
         match handler {
             Handler::DumpsCapture => {
                 dev_dumps::capture(&p, owner, &dev, &body, dev_dumps::CAPTURE_WAIT)
+                    .map(|c| c.encode().map_err(|_| ()))
+            }
+            Handler::ProfilesStart => {
+                dev_dumps::profile(&p, owner, &dev, &body, dev_dumps::CAPTURE_WAIT)
                     .map(|c| c.encode().map_err(|_| ()))
             }
             Handler::DumpsFetch => {
