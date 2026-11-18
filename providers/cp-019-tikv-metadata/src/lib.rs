@@ -116,6 +116,9 @@ pub mod system_authz;
 /// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
 /// InstallationAdmin grant scope.
 pub mod tenant_installation;
+/// S4.19 T1 slice 3: one tenant's tenant-homed Principal `0x04` rows, get and list, read for its Active root under the
+/// kernel-minted read-only TenantInventoryRead grant scope (purpose 42), in one transaction that writes nothing.
+pub mod tenant_users;
 /// S4.19 task 1: one tenant's TenantRecord `0x01`, read for its Active root under the kernel-minted LimitsAdmin grant
 /// scope of a tenant target, in one transaction that writes nothing.
 pub mod tenants;

@@ -5616,6 +5616,10 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // system role-binding grants, built only by the kernel (its mint functions are part C of the slice)
     ("IngressGroupReadGrant", "mint"),
     ("RoleBindingReadGrant", "mint"),
+    // S4.19 T1 slice 3 (SEAM-03 owner nv-stx5's yes of 18 November 2026, purpose 42, C5): the read-only tenant
+    // inventory grant, built only by the kernel's `mint_tenant_inventory_read_grant` (kernel feature
+    // `namespace-profile-mint`)
+    ("TenantInventoryReadGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,

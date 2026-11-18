@@ -2713,6 +2713,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.list", "TenantList"),
     ("namespaces.buckets.get", "BucketView"),
     ("namespaces.buckets.list", "BucketList"),
+    ("tenants.users.get", "UserView"),
+    ("tenants.users.list", "UserList"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

@@ -805,6 +805,86 @@ fn s419_t1b_b_on_as_namespace_is_exactly_a_missing_namespace() {
     }
 }
 
+/// S4.19 task 1 slice 3: the user get's path for `tenant` and `user`, and the list's (`None`).
+fn users_path(tenant: &str, user: Option<&str>) -> String {
+    user.map_or_else(
+        || format!("/v1/tenants/{tenant}/users"),
+        |u| format!("/v1/tenants/{tenant}/users/{u}"),
+    )
+}
+
+/// S4.19 task 1 slice 3, ALLOW (tenancy; SEAM-03 owner nv-stx5's C2): the user get and list on the caller's own tenant
+/// target `[the caller's home tenant]`, the tenant from the session; the get's canonical `principal_id` rides as its one
+/// path parameter, the list has none; no If-Match and no idempotency binding (read rows).
+#[test]
+fn s419_t1c_user_reads_target_the_callers_home_tenant_and_the_paths_principal() {
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let user = nv_stx_types::id::PrincipalId::from_bytes([0x5C; 16]).unwrap();
+    let g = read_outer(&session(), &users_path(&own, Some(&user.to_text()))).unwrap();
+    let l = read_outer(&session(), &users_path(&own, None)).unwrap();
+    for (r, op) in [(&g, "tenants.users.get"), (&l, "tenants.users.list")] {
+        assert_eq!(r.operation, op);
+        assert_eq!(r.target_chain.len(), 1, "{op}");
+        assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+        assert!(r.if_match.is_none() && r.idempotency.is_none() && r.body.is_empty());
+        assert_eq!(r.principal_state_generation, PSG);
+    }
+    assert_eq!(g.path_params.len(), 1);
+    assert_eq!(g.path_params[0].name, "principal_id");
+    assert_eq!(g.path_params[0].value, user.to_text());
+    assert!(l.path_params.is_empty());
+}
+
+/// S4.19 task 1 slice 3, DENY (tenancy; nv-stx7's conditions 1 and 5): B's user get and list on A's tenant are exactly
+/// what a tenant ID that names no tenant answers, and so are a malformed tenant ID and a malformed or non-canonical
+/// principal ID (an ID of another kind, a name, upper case): the concealed not-found, before anything is built or sent.
+/// A system principal reaching the tenant target directly is the system deny, never that 404 (its own path asks
+/// storage's evaluate first, `cluster_dispatch_system_tests`).
+#[test]
+fn s419_t1c_b_on_as_users_is_exactly_a_missing_tenant() {
+    let user = nv_stx_types::id::PrincipalId::from_bytes([0x5C; 16])
+        .unwrap()
+        .to_text();
+    let missing_tenant = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let a = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    for u in [Some(user.as_str()), None] {
+        let missing = read_outer(&session(), &users_path(&missing_tenant, u)).unwrap_err();
+        assert_eq!(missing, concealed, "{u:?}");
+        assert_eq!(
+            read_outer(&session(), &users_path(&a, u)).unwrap_err(),
+            missing,
+            "B on A's path {u:?}"
+        );
+        assert_eq!(
+            read_outer(&session(), &users_path("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz", u)).unwrap_err(),
+            missing,
+            "a malformed tenant ID {u:?}"
+        );
+    }
+    for bad in [
+        "pr_zzzzzzzzzzzzzzzzzzzzzzzzzz".to_owned(),
+        "alice".to_owned(),
+        user.to_uppercase(),
+        TenantId::from_bytes([0x5C; 16]).unwrap().to_text(),
+    ] {
+        assert_eq!(
+            read_outer(&session(), &users_path(&own, Some(&bad))).unwrap_err(),
+            concealed,
+            "{bad}"
+        );
+    }
+    for path in [users_path(&own, Some(&user)), users_path(&own, None)] {
+        assert_eq!(
+            read_outer(&system_session(), &path).unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{path}"
+        );
+    }
+}
+
 /// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
 /// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
 /// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.

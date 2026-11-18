@@ -71,12 +71,18 @@ pub const ACTION_TENANTS_LIST: &str = "mgmt:tenants.list";
 pub const ACTION_NAMESPACE_BUCKETS_GET: &str = "mgmt:namespaces.buckets.get";
 /// (S4.19 task 1 slice 2) A namespace's bucket list: `mgmt:` + SEAM-17 `namespaces.buckets.list`, as the get.
 pub const ACTION_NAMESPACE_BUCKETS_LIST: &str = "mgmt:namespaces.buckets.list";
+/// (S4.19 task 1 slice 3; SEAM-14 owner nv-stx7's yes of 18 November 2026) One tenant-homed principal of a tenant:
+/// `mgmt:` + SEAM-17 `tenants.users.get`. Scope Tenant, not system-only, held by no role: only the tenant's Active root
+/// holds it, implicitly ([`TENANT_ROOT_IMPLICIT_ACTIONS`]); no System role holds it either, as [`ACTION_TENANTS_GET`].
+pub const ACTION_TENANT_USERS_GET: &str = "mgmt:tenants.users.get";
+/// (S4.19 task 1 slice 3) A tenant's user list: `mgmt:` + SEAM-17 `tenants.users.list`, as the get.
+pub const ACTION_TENANT_USERS_LIST: &str = "mgmt:tenants.users.list";
 
 /// (S3.6 task 1; nv-stx7's condition 2) The tenant root's closed implicit set, the tenant-scope twin of the system root's
 /// implicit `system.infrastructure-admin` set: the actions the tenant's Active root holds with no binding, and the only
 /// ones. Matched exactly ([`tenant_root_holds`]); no role holds them. The decision that the caller IS that root is
 /// CP-019's owner check (the TenantRecord's `root_principal`, at the session's generation), never this table's.
-/// (S4.19 task 1) Plus the tenant reads, and (slice 2) the namespace bucket reads.
+/// (S4.19 task 1) Plus the tenant reads, (slice 2) the namespace bucket reads and (slice 3) the tenant user reads.
 pub static TENANT_ROOT_IMPLICIT_ACTIONS: &[&str] = &[
     ACTION_TENANT_PLUGIN_INSTALLATIONS_GET,
     ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST,
@@ -84,6 +90,8 @@ pub static TENANT_ROOT_IMPLICIT_ACTIONS: &[&str] = &[
     ACTION_TENANTS_LIST,
     ACTION_NAMESPACE_BUCKETS_GET,
     ACTION_NAMESPACE_BUCKETS_LIST,
+    ACTION_TENANT_USERS_GET,
+    ACTION_TENANT_USERS_LIST,
 ];
 
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
@@ -249,6 +257,24 @@ pub static ACTIONS: &[ActionRow] = &[
     ActionRow {
         id: ACTION_NAMESPACE_METRICS_GET,
         scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANT_USERS_GET,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANT_USERS_LIST,
+        scope_kind: ScopeKind::Tenant,
         system_only: false,
         requires_reason: false,
         min_assurance: 1,

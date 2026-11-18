@@ -854,11 +854,14 @@ fn system_tenant_target(
 /// (S3.6 task 1; SEAM-14 owner nv-stx7's condition 1) The tenant reads whose resource another tenant's caller or a
 /// system principal must see as absent (the concealed not-found an unknown installation gets), never as forbidden.
 /// (S4.19 task 1, nv-stx7's conditions 1 and 5) The tenant get joins them for another tenant's caller only: a system
-/// principal never reaches [`tenant_target`] on it ([`TENANT_READS`]).
-const CONCEALED_TENANT_READS: [&str; 3] = [
+/// principal never reaches [`tenant_target`] on it ([`TENANT_READS`]). (S4.19 task 1 slice 3) So do the tenant user
+/// get and list: their tenant is in the path, so another tenant's caller sees what a missing tenant gets on both.
+const CONCEALED_TENANT_READS: [&str; 5] = [
     "tenants.plugin_installations.get",
     "tenants.plugin_installations.list",
     "tenants.get",
+    "tenants.users.get",
+    "tenants.users.list",
 ];
 
 /// (S4.19 task 1; SEAM-14 owner nv-stx7's condition 5) The tenant reads `GET /v1/tenants/{tenant_id}` and
@@ -872,11 +875,17 @@ const CONCEALED_TENANT_READS: [&str; 3] = [
 /// `GET /v1/namespaces/{namespace_id}/buckets` take the same system path (the system-scope bucket scan does not exist
 /// either); a tenant principal's target is `[its home tenant, namespace]` (and the bucket), and a namespace of another
 /// tenant, an unknown one and a malformed ID are the concealed not-found (storage's kernel grant refuses the first two).
-pub(crate) const TENANT_READS: [&str; 4] = [
+/// (S4.19 task 1 slice 3) The tenant user reads `GET /v1/tenants/{tenant_id}/users/{principal_id}` and
+/// `GET /v1/tenants/{tenant_id}/users` take the same system path (no system-scope user scan exists); a tenant
+/// principal's target is `[its home tenant]`, and another tenant's, an unknown or a malformed tenant ID and a malformed
+/// principal ID are the concealed not-found.
+pub(crate) const TENANT_READS: [&str; 6] = [
     "tenants.get",
     "tenants.list",
     "namespaces.buckets.get",
     "namespaces.buckets.list",
+    "tenants.users.get",
+    "tenants.users.list",
 ];
 
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
@@ -967,6 +976,25 @@ fn tenant_target(
                     id: tenant.as_bytes().to_vec(),
                 }],
                 Some(("installation_id", install.to_text())),
+            )
+        }
+        // (S4.19 task 1 slice 3) one tenant user: [tenant] as above, its `{principal_id}` riding as field 6; another
+        // tenant and an ID that is not a canonical PrincipalId are the concealed not-found, like an unknown user
+        [("tenant_id", t), ("principal_id", p)] => {
+            if TenantId::parse_text(t).ok() != Some(tenant) {
+                tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
+                return Err(Refused::Code(refusal));
+            }
+            let user = nv_stx_types::id::PrincipalId::parse_text(p)
+                .ok()
+                .filter(|x| x.to_text() == *p)
+                .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (
+                vec![ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                }],
+                Some(("principal_id", user.to_text())),
             )
         }
         [("namespace_id", ns)] => (namespace_chain(ns)?, None),

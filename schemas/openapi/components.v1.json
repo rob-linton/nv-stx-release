@@ -2632,6 +2632,34 @@
           }
         }
       },
+      "UserView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One tenant-homed principal as its tenant's Active root reads it (S4.19 task 1 slice 3, WP-D3-19; SEAM-14 §3.3 Principal 0x04): exactly its principal ID, its kind (SEAM-02 PrincipalKind) by name and its state by name. No credential, password hash, state generation, role binding, login name or home tenant (the tenant is the path's); the tenant's root is marked by nothing but its kind",
+        "required": ["principal_id", "kind", "state"],
+        "properties": {
+          "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "kind": {
+            "type": "string",
+            "enum": ["local_user", "service_account", "mapped_external", "service_identity", "node_maintenance", "extension_job"]
+          },
+          "state": { "type": "string", "enum": ["active", "suspended", "deleted"] }
+        }
+      },
+      "UserList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant's tenant-homed principals (S4.19 task 1 slice 3, WP-D3-19), the root included, as UserViews in principal ID byte order, read in one snapshot: the first 256, and truncated true exactly when a further one exists (false when the list is whole). Carries nothing of another tenant or of the system home: no count, no continuation",
+        "required": ["users", "truncated"],
+        "properties": {
+          "users": {
+            "type": "array",
+            "maxItems": 256,
+            "items": { "$ref": "#/components/schemas/UserView" }
+          },
+          "truncated": { "type": "boolean" }
+        }
+      },
       "LimitsPatch": {
         "type": "object",
         "additionalProperties": false,

@@ -22,6 +22,8 @@ pub mod provider;
 pub mod role_bindings;
 pub mod security_profile;
 pub mod tenant_installation;
+/// S4.19 task 1 slice 3: the tenant user reads (`tenants.users.get`, `.list`), decided by CP-019.
+pub mod tenant_users;
 /// S4.19 task 1: the tenant reads (`tenants.get`, `tenants.list`), decided by CP-019.
 pub mod tenants;
 

@@ -136,6 +136,27 @@ fn mint_grant(
     }
 }
 
+/// (S4.19 T1 slice 3) The kernel's read-only tenant inventory grant over `live` (purpose 42; SEAM-03 owner nv-stx5's
+/// yes of 18 November 2026, C5), with the limits grant's error mapping.
+fn mint_inventory_grant(
+    live: &dyn nv_stx_kernel::authority::LiveAuthority,
+    local: &nv_stx_kernel::authority::LocalService,
+    tenant: nv_stx_types::id::TenantId,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<nv_stx_types::context::TenantInventoryReadGrant, ErrorCode> {
+    // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C5) the scope comes from the kernel's
+    // grant over the live view, never from the request alone
+    match nv_stx_kernel::authority::mint_tenant_inventory_read_grant(live, local, tenant, deadline)
+    {
+        Ok(g) => Ok(g),
+        Err(nv_stx_types::DomainError::ScopeMismatch) => Err(err::ERR_CONCEALED_NOT_FOUND),
+        Err(e) => {
+            tracing::warn!(refusal = ?e, "SCC tenant inventory: grant refused");
+            Err(err::ERR_DEPENDENCY_UNAVAILABLE)
+        }
+    }
+}
+
 pub(super) fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id)
         .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
@@ -193,6 +214,21 @@ impl ProductHandler {
                 Ok((mint_grant(&live, &self.local, tenant, None, deadline)?, 0))
             }
         }
+    }
+
+    /// (S4.19 T1 slice 3) The read-only tenant inventory grant for `tenant` (the tenant user reads,
+    /// [`super::tenant_users`]): this instance's admission now, as the tenant limits read's.
+    pub(super) fn inventory_grant(
+        &self,
+        tenant: nv_stx_types::id::TenantId,
+        deadline_unix_ms: u64,
+    ) -> Result<nv_stx_types::context::TenantInventoryReadGrant, ErrorCode> {
+        let deadline = deadline_of(deadline_unix_ms, nv_stx_kernel_clock::read())?;
+        let live = TenantLive {
+            local: self.local,
+            admission: self.admission_now()?,
+        };
+        mint_inventory_grant(&live, &self.local, tenant, deadline)
     }
 
     /// `metadata.tenant_limits.get` / `metadata.namespace_limits.get` (module docs).

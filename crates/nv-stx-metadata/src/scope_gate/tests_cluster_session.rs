@@ -326,7 +326,11 @@ fn s118_every_other_purpose_is_refused_for_the_three_key_types() {
             };
             // (S4.19 PR-A, /usage owners[]) a namespace target's LimitsAdmin scope builds a principal's key homed in
             // its own tenant (one exact key; the system home stays refused, and its gate test pins the rest)
-            if p == ScopePurpose::LimitsAdmin && home.is_some() {
+            // (S4.19 T1 slice 3, nv-stx5's yes, purpose 42, C3) the tenant inventory read names a principal homed in its
+            // own tenant by design (tests_inventory.rs pins it); its system-home key stays refused here
+            if (p == ScopePurpose::LimitsAdmin && home.is_some())
+                || (p == ScopePurpose::TenantInventoryRead && home == Some(tenant()))
+            {
                 k.encode(&s).unwrap();
                 continue;
             }

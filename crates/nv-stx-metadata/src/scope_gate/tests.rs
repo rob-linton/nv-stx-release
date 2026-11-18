@@ -183,6 +183,15 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
+    // builds it
+    if purpose == ScopePurpose::TenantInventoryRead {
+        return MetadataScope::for_test_tenant_inventory_read(
+            Some(tenant()),
+            deadline(),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+        );
+    }
     // (S4.12b part (b)) the scrub's scope always carries a scrub operation, as `for_maintenance` builds it
     if purpose == ScopePurpose::ParityScrub {
         return MetadataScope::for_test_operation(
@@ -1393,6 +1402,7 @@ every_purpose! {
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
+    TenantInventoryRead,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -1868,6 +1878,10 @@ mod installation_admin;
 // (S4.3 PR-C C1) the RetireCensus scope (purpose 37) and its read snapshots
 #[path = "tests_retire_census.rs"]
 mod retire_census;
+
+// (S4.19 T1 slice 3, purpose 42, C1-C3) the TenantInventoryRead scope
+#[path = "tests_inventory.rs"]
+mod inventory;
 
 // (S4.19 T1 slice 2, C5 (a)) the LimitsAdmin family-generic range-read arm
 #[path = "tests_limits_scan.rs"]
