@@ -13,6 +13,10 @@
 //! - The page holds at most `--limit` lines (default 1,000; at most 10,000, SEAM-18 §3.31's page bound) after the first
 //!   `--after` matching lines; `next` is the `--after` of the next page, or `null` when this page reached the end. The
 //!   position counts matching lines in the order above, so it shifts if a spool rotates between pages.
+//! - A page also holds at most 64 MiB of span lines (SEAM-18 §3.31's export bound, [PROPOSED]; counted as each listed
+//!   line's JSON text plus one separator byte). A page that reaches it ends early: `next` is then the position of the
+//!   first line it did not list, so paging on `next` loses no line. A page always lists its first line, so `next` always
+//!   moves forward.
 //! - Output (stdout, one JSON object): `{"spans": [<span line objects as written>], "next": <n>|null, "sources":
 //!   {"lb": "read"|"missing"|"unreadable", "storage": …}, "skipped": <n>, "loss_markers": <n>}`. The span lines are
 //!   passed through as the spools wrote them: the writers put no object key, bucket, principal, credential or payload
@@ -40,6 +44,8 @@ const EXIT_NOT_FOUND: u8 = 5;
 pub(crate) const MAX_LIMIT: u64 = 10_000;
 /// The page size without `--limit`.
 const DEFAULT_LIMIT: u64 = 1_000;
+/// The most bytes of span lines one page holds (SEAM-18 §3.31's 64 MiB export bound, [PROPOSED]).
+pub(crate) const MAX_PAGE_BYTES: u64 = 64 << 20;
 
 /// A parsed `development traces`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,18 +137,42 @@ struct Page<'a> {
     more: bool,
     /// Whether the request named by `--request` has any line at all.
     request_seen: bool,
+    /// The byte bound ([`MAX_PAGE_BYTES`]; smaller in tests).
+    max_bytes: u64,
+    /// The bytes listed so far (each line's JSON text plus one separator byte).
+    bytes: u64,
+    /// The position of the first line the byte bound kept off the page, once it did.
+    cut: Option<u64>,
 }
 
 impl Page<'_> {
     /// Takes one well-formed span object.
     fn take(&mut self, v: Value) {
         let end = self.t.after.saturating_add(self.t.limit);
-        if self.matched >= end {
+        if self.cut.is_some() || self.matched >= end {
             self.more = true;
         } else if self.matched >= self.t.after {
-            self.spans.push(v);
+            let n = serde_json::to_string(&v)
+                .map_or(0, |t| t.len() as u64)
+                .saturating_add(1);
+            // the first line is always listed, so a page never stalls on one line larger than the bound
+            if !self.spans.is_empty() && self.bytes.saturating_add(n) > self.max_bytes {
+                self.cut = Some(self.matched);
+                self.more = true;
+            } else {
+                self.bytes = self.bytes.saturating_add(n);
+                self.spans.push(v);
+            }
         }
         self.matched = self.matched.saturating_add(1);
+    }
+
+    /// The `--after` of the next page, or `None` when this page reached the end.
+    fn next(&self) -> Option<u64> {
+        self.more.then(|| {
+            self.cut
+                .unwrap_or_else(|| self.t.after.saturating_add(self.t.limit))
+        })
     }
 }
 
@@ -215,12 +245,20 @@ fn read_spool(svc: SpanService, page: &mut Page<'_>) -> Read {
 
 /// Runs `t`.
 pub(crate) fn run(t: &Traces, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    run_bounded(t, MAX_PAGE_BYTES, out, err)
+}
+
+/// [`run`] with the page's byte bound `max_bytes`.
+fn run_bounded(t: &Traces, max_bytes: u64, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let mut page = Page {
         t,
         matched: 0,
         spans: Vec::new(),
         more: false,
         request_seen: false,
+        max_bytes,
+        bytes: 0,
+        cut: None,
     };
     let mut sources = Map::new();
     let (mut skipped, mut losses, mut readable) = (0u64, 0u64, false);
@@ -253,7 +291,7 @@ pub(crate) fn run(t: &Traces, out: &mut impl Write, err: &mut impl Write) -> u8 
     if skipped > 0 {
         let _ = writeln!(err, "nv-stxctl: {skipped} malformed line(s) skipped");
     }
-    let next = page.more.then(|| t.after.saturating_add(t.limit));
+    let next = page.next();
     let doc = json!({
         "spans": page.spans,
         "next": next,
@@ -544,5 +582,78 @@ mod tests {
                 after: 5
             }
         );
+    }
+
+    /// SEAM-18 §3.31's 64 MiB bound: a page ends early once its listed lines would pass the byte bound, with `next`
+    /// at the first line it did not list, so paging on `next` lists every line exactly once; a line larger than the
+    /// bound is still listed alone (the page never stalls); and the real bound is 64 MiB.
+    #[test]
+    fn a_page_ends_at_the_byte_bound_and_next_loses_no_line() {
+        assert_eq!(MAX_PAGE_BYTES, 64 * 1024 * 1024);
+        let m = mount("bytes");
+        let lines: Vec<String> = (0..5)
+            .map(|i| span("storage", RQ, &format!("op{i}"), 10 + i))
+            .collect();
+        write(&m, "storage", "span.v1.jsonl", &lines);
+        // each listed line counts its JSON text plus one separator byte
+        let size = |l: &str| {
+            serde_json::to_string(&serde_json::from_str::<Value>(l).unwrap())
+                .unwrap()
+                .len() as u64
+                + 1
+        };
+        let one = size(&lines[0]);
+        assert!(lines.iter().all(|l| size(l) == one));
+        let ms = m.to_str().unwrap();
+        let page = |after: u64, cap: u64| {
+            let t = parse_argv(&[
+                "development",
+                "traces",
+                "--mount",
+                ms,
+                "--limit",
+                "10",
+                "--after",
+                &after.to_string(),
+            ])
+            .unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(run_bounded(&t, cap, &mut out, &mut err), 0);
+            serde_json::from_slice::<Value>(&out).unwrap()
+        };
+        // a bound of two lines and a byte short of three: pages of 2, 2 and 1, every line once, in order
+        let cap = 3 * one - 1;
+        let (mut after, mut seen) = (0u64, Vec::new());
+        let mut nexts = Vec::new();
+        loop {
+            let v = page(after, cap);
+            seen.extend(ops(&v));
+            nexts.push(v["next"].clone());
+            match v["next"].as_u64() {
+                Some(n) => after = n,
+                None => break,
+            }
+        }
+        assert_eq!(nexts, [json!(2), json!(4), Value::Null]);
+        assert_eq!(
+            seen,
+            [
+                "storage:op0",
+                "storage:op1",
+                "storage:op2",
+                "storage:op3",
+                "storage:op4"
+            ]
+        );
+        // a bound smaller than one line: the first line is still listed alone, and `next` moves on by one
+        let v = page(1, one - 1);
+        assert_eq!(
+            (ops(&v), &v["next"]),
+            (vec!["storage:op1".to_owned()], &json!(2))
+        );
+        // the real bound holds all five
+        let v = page(0, MAX_PAGE_BYTES);
+        assert_eq!((ops(&v).len(), &v["next"]), (5, &Value::Null));
+        let _ = std::fs::remove_dir_all(&m);
     }
 }
