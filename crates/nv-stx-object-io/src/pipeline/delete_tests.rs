@@ -118,6 +118,7 @@ fn delete_full(
             versioning,
             marker_generation: marker.map(generation),
             bypass_governance: false,
+            metered: false,
         },
     ))
 }
@@ -848,6 +849,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             marker_generation: None,
             bypass_governance: false,
             removed_event_id: None,
+            metered: false,
         },
     ));
     assert_eq!(current.unwrap_err().code(), err::ERR_INTERNAL);
@@ -924,12 +926,23 @@ fn r2_allow_unversioned_delete_of_the_current_generation_removes_it() {
     {
         let s = md.0.lock().unwrap();
         // version, order and release removed; the head rewritten in place; the DELETE's marker added, and (WP-D0-13
-        // task 6) its gc.handoff event, in the partition the PUT's audit event already opened
-        assert_eq!(s.rows.len(), rows_before - 3 + 2);
+        // task 6) its gc.handoff event, in the partition the PUT's audit event already opened; S6.23 (b2): and the
+        // bucket's UnstampedDeleteMark (this DELETE writes no order stamp)
+        assert_eq!(s.rows.len(), rows_before - 3 + 3);
         let m = s.markers.last().unwrap();
         assert_eq!(m.commit_id, vec![0xD0; 16]);
         assert_eq!(m.generation, vec![GEN_A; 16]);
     }
+    assert_eq!(head.record.cleared_at_tso, 0);
+    let mark = read::<nv_stx_metadata::records::delete_mark::UnstampedDeleteMark>(
+        &md,
+        &ctx,
+        &nv_stx_metadata::authority::UnstampedDeleteMarkKey {
+            bucket: bucket_ctx().bucket,
+        },
+    )
+    .expect("the unstamped DELETE marks its bucket");
+    assert_eq!(mark.record.bucket, bucket_ctx().bucket.as_bytes().to_vec());
     assert_eq!(
         delete(&md, &ctx, GEN_A).unwrap_err().code(),
         io::IO_NOT_FOUND
@@ -1364,6 +1377,7 @@ fn delete_named_by(
             withdraw: &[],
             withdraw_ids: &[],
             withdraw_chunks: &[],
+            metered: false,
         },
     ))
 }
@@ -1640,6 +1654,8 @@ fn seed_shard(md: &Mem, ctx: &RequestContext, committed: u64) {
         fence: 0,
         constraint_generation: 0,
         updated_tso_ms: 0,
+        coverage: 0,
+        sealed: false,
     };
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let key = k.encode(&scope).unwrap();
@@ -2429,6 +2445,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         },
     ))
     .unwrap();
@@ -2456,6 +2473,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         },
     ))
     .unwrap();

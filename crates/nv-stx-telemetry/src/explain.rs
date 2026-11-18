@@ -71,6 +71,9 @@ pub struct HookRef {
     pub hook: String,
     /// The package's release digest (hex).
     pub package_digest: String,
+    /// The generation of the plugin binding the hook ran under (S3.7, WP-D2-07 task 4: per-hook provenance), when the
+    /// span carries one; `None` for an older spool line or a binding whose generation was unknown.
+    pub binding_generation: Option<u64>,
     /// The hook mode.
     pub mode: String,
     /// The outcome's code name.
@@ -121,6 +124,8 @@ pub struct SpanLine {
     pub policy_generation: Option<u64>,
     /// The quota reservation's outcome ([`SpanAttr::Quota`]).
     pub quota: Option<String>,
+    /// The version a publication committed or a delivery carried ([`SpanAttr::VersionGeneration`], hex).
+    pub version_generation: Option<String>,
     /// A GET root's inline classes.
     pub inline: Vec<InlineChild>,
 }
@@ -161,6 +166,11 @@ pub enum SpanAttr {
     PolicyGeneration(u64),
     /// `"quota":"<outcome>"`: the W1 reservation's outcome (`kernel.quota.reserve`).
     Quota(QuotaOutcome),
+    /// `"version_generation":"<32 hex>"`: the InternalGenerationId of the version a publication committed
+    /// (`cp019.publish`, `cp019.publish_group`, `cp019.complete_ordered`) and of the version an `object.committed`
+    /// delivery carried (S3.7, WP-D2-07 tasks 1-2): the one value that joins a PUT to its deliveries, which run on the
+    /// feed's own thread under no trace. An internal ID, never a key, bucket or metadata value.
+    VersionGeneration([u8; 16]),
 }
 
 impl SpanAttr {
@@ -169,6 +179,14 @@ impl SpanAttr {
         let _ = match self {
             Self::PolicyGeneration(g) => write!(o, ",\"policy_generation\":{g}"),
             Self::Quota(q) => write!(o, ",\"quota\":\"{}\"", q.name()),
+            Self::VersionGeneration(g) => {
+                o.push_str(",\"version_generation\":\"");
+                for b in g {
+                    let _ = write!(o, "{b:02x}");
+                }
+                o.push('"');
+                Ok(())
+            }
         };
     }
 }
@@ -391,6 +409,8 @@ pub struct ExplainStep {
     pub policy_generation: Option<u64>,
     /// The quota reservation's outcome.
     pub quota: Option<String>,
+    /// The version a publication committed or a delivery carried (hex).
+    pub version_generation: Option<String>,
 }
 
 impl ExplainStep {
@@ -421,6 +441,11 @@ pub struct CausalExplanation {
     pub missing: Vec<(SpanService, GapReason)>,
     /// The steps, in causal order.
     pub steps: Vec<ExplainStep>,
+    /// The `object.committed` deliveries of the version(s) this request published, by start ([`Self::with_deliveries`];
+    /// S3.7, WP-D2-07 tasks 1-2): `ext.hook` lines the committed feed wrote on its own thread, under no request or
+    /// trace, joined to the request by [`SpanAttr::VersionGeneration`]. Each retry is its own step. Empty when none was
+    /// found: the feed is off, the delivery has not run yet, or the spool rotated past it (never a gap).
+    pub deliveries: Vec<ExplainStep>,
     /// The publication state.
     pub publication: Option<Publication>,
     /// The lb root's answer.
@@ -430,6 +455,45 @@ pub struct CausalExplanation {
 }
 
 impl CausalExplanation {
+    /// The versions this request's publication steps committed ([`SpanAttr::VersionGeneration`]), each once.
+    #[must_use]
+    pub fn published_generations(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self
+            .steps
+            .iter()
+            .filter(|s| s.kind == Some(StepKind::Publication))
+            .filter_map(|s| s.version_generation.as_deref())
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Adds, as [`Self::deliveries`], the `object.committed` `ext.hook` lines of `candidates` whose version is one this
+    /// request published ([`Self::published_generations`]); any other candidate is ignored. Each delivery is a root of
+    /// its own (depth 0): it runs on the feed's thread, under no trace of this request.
+    #[must_use]
+    pub fn with_deliveries(mut self, candidates: &[SpanLine]) -> Self {
+        let gens = self.published_generations();
+        let mut d: Vec<&SpanLine> = candidates
+            .iter()
+            .filter(|l| l.svc == SpanService::Storage && l.op == "ext.hook")
+            .filter(|l| {
+                l.hook
+                    .as_ref()
+                    .is_some_and(|h| h.hook == "object.committed")
+            })
+            .filter(|l| {
+                l.version_generation
+                    .as_deref()
+                    .is_some_and(|g| gens.contains(&g))
+            })
+            .collect();
+        d.sort_by_key(|l| l.start_unix_ns);
+        self.deliveries = d.into_iter().map(|l| step_of(l, 0)).collect();
+        self
+    }
+
     /// Whether no gap was found.
     #[must_use]
     pub fn complete(&self) -> bool {
@@ -464,6 +528,13 @@ impl CausalExplanation {
         }
         o.push_str("]},\"steps\":[");
         for (i, s) in self.steps.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            step_json(&mut o, s);
+        }
+        o.push_str("],\"deliveries\":[");
+        for (i, s) in self.deliveries.iter().enumerate() {
             if i > 0 {
                 o.push(',');
             }
@@ -544,6 +615,8 @@ fn step_json(o: &mut String, s: &ExplainStep) {
             json_str(o, &h.hook);
             o.push_str(",\"package_digest\":");
             json_str(o, &h.package_digest);
+            o.push_str(",\"binding_generation\":");
+            opt_u64(o, h.binding_generation);
             o.push_str(",\"mode\":");
             json_str(o, &h.mode);
             o.push_str(",\"outcome\":");
@@ -555,6 +628,8 @@ fn step_json(o: &mut String, s: &ExplainStep) {
     opt_u64(o, s.policy_generation);
     o.push_str(",\"quota\":");
     opt_str(o, s.quota.as_deref());
+    o.push_str(",\"version_generation\":");
+    opt_str(o, s.version_generation.as_deref());
     o.push('}');
 }
 
@@ -575,6 +650,7 @@ fn step_of(l: &SpanLine, depth: u32) -> ExplainStep {
         hook: l.hook.clone(),
         policy_generation: l.policy_generation,
         quota: l.quota.clone(),
+        version_generation: l.version_generation.clone(),
     }
 }
 
@@ -717,6 +793,7 @@ pub fn explain_with_losses(
             .map(|l| l.trace_id.clone()),
         missing,
         steps,
+        deliveries: Vec::new(),
         publication,
         final_response: root.map(|r| FinalResponse {
             op: r.op.clone(),
@@ -762,6 +839,7 @@ fn place<'a>(
             hook: None,
             policy_generation: None,
             quota: None,
+            version_generation: None,
         });
     }
     let Some(id) = l.span_id.as_deref() else {

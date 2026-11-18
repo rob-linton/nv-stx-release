@@ -253,7 +253,8 @@ def build(d, opts):
     if o.get("snapshot_dirty_end"):
         write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
     for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
-                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip", "ethtool", "dd"]),
+                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip", "ethtool", "dd",
+                                  "sync"]),
                         ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo", "getent"])):
         for t in tools:
             exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
@@ -488,6 +489,10 @@ def tool(host, name, argv):
     m = modes()
     if name == "nproc":
         print(m.get("nproc", 8))
+    elif name == "sync":
+        # the settle gate's `sync` (minio_session.py wb_script): the card's own, never the test host's; under three
+        # overlapping gates (u238, 18 Nov 2026) every settle timed out at its 240 s script bound and the tier went NoData
+        return 0
     elif name == "systemctl":
         if m.get("limit_missing") and "bf3-cpu-limit" in argv:
             print("disabled" if argv[0] == "is-enabled" else "inactive")
@@ -1152,6 +1157,11 @@ def guard(argv):
     # `kingston-hot-pulled-back`: the card pulls back once the driver's host stop has touched the run's stop marker
     # (checked before the workload's own exit, which that marker also causes)
     pull_back_on = None
+    # test-only `guard_stall`: this guard loop is descheduled until its workload has ended (a starved gate slot, made
+    # deterministic); bounded by the workload's end, which the driver's teardown forces, and the run's max_duration_s
+    if m.get("guard_stall", {}).get(rid):
+        while p.poll() is None and time.time() - t0 < d["max_duration_s"]:
+            time.sleep(0.05)
     while end is None:
         time.sleep(0.2)
         now = time.time()
@@ -1163,7 +1173,10 @@ def guard(argv):
             end = {"kind": "PulledBack", "trigger": "nvme-t2-time", "source": "nvme-smart-log"}
             log("card", "pulled-back-after-host-stop", [rid])
             break
-        rc = p.poll()
+        # Event-ordered (XO ruling (a) on the d37 flake, 18 Nov 2026): an injected run's workload end is observed only
+        # once its injection has fired, so the injection always lands inside the run. The wall-clock order alone lets
+        # a guard loop descheduled past the workload's end report Completed (driver rc 0) under oversubscribed gates.
+        rc = p.poll() if fired or not kind else None
         if rc is not None:
             end = {"kind": "Completed", "exit_code": rc}
             if kind == "survivors":
