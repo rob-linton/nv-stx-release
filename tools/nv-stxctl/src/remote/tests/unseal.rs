@@ -182,3 +182,69 @@ fn a_refused_or_misshapen_share_does_not_exit_zero() {
     assert_eq!(refusal_exit(V::CommitmentMismatch), Some(14));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// ALLOW: `keys unseal-share status` parses to the status verb, whose target the registry resolves to
+/// `system.kms.status.get`. DENY: it takes no `--share-fd` and no extra word.
+#[test]
+fn the_unseal_share_status_verb_parses_to_a_get_of_the_status_row() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["keys", "unseal-share", "status"]),
+        Ok(Command::UnsealStatus)
+    );
+    let target = get_target(&Command::UnsealStatus).unwrap();
+    assert_eq!(target, "/v1/system/kms/status");
+    assert_eq!(
+        nv_stx_mgmt_api::route::resolve("GET", &target)
+            .unwrap()
+            .0
+            .operation
+            .0,
+        "system.kms.status.get"
+    );
+    assert!(parse(&["keys", "unseal-share", "status", "--share-fd", "3"]).is_err());
+    assert!(parse(&["keys", "unseal-share", "status", "extra"]).is_err());
+}
+
+/// ALLOW: the run sends `GET /v1/system/kms/status` (the registry's `system.kms.status.get`) with the session token
+/// and no body, prints the 200 status and exits 0; the table form is STATE, HELD and THRESHOLD. DENY: a 403 problem
+/// exits non-zero (its kind's exit), and a body that is not exactly the status view has no table.
+#[test]
+fn the_unseal_share_status_run_gets_the_status_and_prints_the_counts() {
+    let status = r#"{"state":"sealed","held":2,"threshold":3}"#;
+    let (code, out, err, req) = run_once(
+        "unseal-status-double",
+        Command::UnsealStatus,
+        (200, status.to_owned()),
+    );
+    assert_eq!(code, 0, "{err}");
+    let text = String::from_utf8_lossy(&req);
+    assert_eq!(operation_of(&text), "system.kms.status.get");
+    assert!(text.starts_with("GET /v1/system/kms/status "), "{text}");
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("authorization: bearer nvx1a_secretvalue"),
+        "{text}"
+    );
+    assert!(body_of(&req).is_empty(), "a status read has no body");
+    assert_eq!(out, status);
+    assert_eq!(
+        super::super::unseal::status_table(status.as_bytes()).as_deref(),
+        Some("STATE      sealed\nHELD       2\nTHRESHOLD  3\n")
+    );
+    assert_eq!(
+        super::super::unseal::status_table(
+            br#"{"state":"sealed","held":2,"threshold":3,"refusal":"none"}"#
+        ),
+        None
+    );
+    // DENY
+    let problem = r#"{"type":"about:blank","title":"Forbidden","status":403,"code":"permission_denied","detail_code":"AUZ_DENIED"}"#;
+    let (code, _, _, _) = run_once(
+        "unseal-status-denied",
+        Command::UnsealStatus,
+        (403, problem.to_owned()),
+    );
+    assert_ne!(code, 0);
+}
