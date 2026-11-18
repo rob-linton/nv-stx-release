@@ -902,6 +902,14 @@ impl Flat {
                     f.b(&format!("{p}input_commit_id"), &x.input_commit_id);
                     f.b(&format!("{p}output_generation"), &x.output_generation);
                 }
+                Some(Details::ExtHookDenied(x)) => {
+                    let p = f.m("details.ext_hook_denied");
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.s(&format!("{p}refusal_code"), &x.refusal_code);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
+                    f.t(&format!("{p}overflow"), x.overflow);
+                }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
                     f.s(&format!("{p}instance"), &x.instance);

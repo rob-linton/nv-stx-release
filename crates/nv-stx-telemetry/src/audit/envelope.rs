@@ -322,6 +322,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
         (kinds::EXT_JOB_FINISHED, &LEAF),
+        (kinds::EXT_HOOK_DENIED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
@@ -435,6 +436,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
         Details::ExtJobFinished(_) => kinds::EXT_JOB_FINISHED,
+        Details::ExtHookDenied(_) => kinds::EXT_HOOK_DENIED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
@@ -994,6 +996,25 @@ fn job_finished_ok(j: &proto::ExtJobFinished) -> Result<(), AuditCodecError> {
     ensure(
         j.output_generation.is_empty() || id16(&j.output_generation),
         "details.output_generation",
+    )
+}
+
+/// The hooks whose refusals `ext.hook.denied` records (S3.7 task 4b): the PUT's metadata gates.
+pub const HOOK_DENIED_HOOKS: [&str; 2] = ["put.admit", "object.pre-publish"];
+
+/// `ExtHookDenied` (S3.7 task 4b): a hook of [`HOOK_DENIED_HOOKS`], a refusal code that is a SEAM-20 code name, and a
+/// bucket ID of 16 bytes that is not all-zero, or empty exactly on an overflow record. Nothing else (CT-TEL-12: no key,
+/// metadata or payload).
+fn hook_denied_ok(h: &proto::ExtHookDenied) -> Result<(), AuditCodecError> {
+    ensure(HOOK_DENIED_HOOKS.contains(&h.hook.as_str()), "details.hook")?;
+    ensure(error_code_ok(&h.refusal_code), "details.refusal_code")?;
+    ensure(
+        if h.overflow {
+            h.bucket_id.is_empty()
+        } else {
+            id16(&h.bucket_id)
+        },
+        "details.bucket_id",
     )
 }
 
@@ -1653,6 +1674,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtInstallationRemoved(r) => installation_removed_ok(r),
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
         Details::ExtJobFinished(j) => job_finished_ok(j),
+        Details::ExtHookDenied(h) => hook_denied_ok(h),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")
@@ -1900,10 +1922,71 @@ fn superseded_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     )
 }
 
+/// `ext.hook.denied` (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026): an S1 record with no partition, the
+/// outcome denied with the details' `refusal_code`, storage's own system actor and the refused request's `RequestId`.
+/// A key's record has the namespace's scope on its stream and target (the forwarder's T1 stream); an overflow record
+/// counts refusals of many namespaces, so its stream and target are the node's and it names no bucket. The bucket is in
+/// the details only: no resource on the target.
+fn hook_denied_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    let denied = match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::ExtHookDenied(h)) => h,
+        _ => return Err(AuditCodecError::Missing("details")),
+    };
+    let want = if denied.overflow {
+        proto::ScopeKind::Node
+    } else {
+        proto::ScopeKind::Namespace
+    };
+    let scoped = |s: Option<&TelemetryScope>| {
+        s.is_some_and(|s| proto::ScopeKind::try_from(s.kind) == Ok(want))
+    };
+    let stream = ev.stream.as_ref();
+    ensure(
+        scoped(stream.and_then(|s| s.scope.as_ref())),
+        "stream.scope",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.stream_kind == proto::StreamKind::S1 as i32),
+        "stream.stream_kind",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.partition.is_empty()),
+        "stream.partition",
+    )?;
+    let target = ev.target.as_ref();
+    ensure(
+        scoped(target.and_then(|t| t.scope.as_ref())),
+        "target.scope",
+    )?;
+    ensure(
+        target.is_some_and(|t| t.resource_kind.is_empty() && t.resource_id.is_empty()),
+        "target.resource",
+    )?;
+    match ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Denied(d)) => ensure(d.reason == denied.refusal_code, "outcome.reason")?,
+        _ => return Err(AuditCodecError::Invalid("outcome")),
+    }
+    ensure(id16(&ev.request_id), "request_id")?;
+    ensure(
+        ev.trace_id.is_empty() && ev.operation_id.is_empty() && ev.idempotency_digest.is_empty(),
+        "correlation",
+    )?;
+    ensure(
+        matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::System(s)) if s.service == "nv-stx-storage"
+        ),
+        "actor",
+    )
+}
+
 /// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
 fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     if ev.kind_code == kinds::IO_PUBLICATION_SUPERSEDED {
         return superseded_rules(ev);
+    }
+    if ev.kind_code == kinds::EXT_HOOK_DENIED {
+        return hook_denied_rules(ev);
     }
     if ev.kind_code != kinds::RPC_REQUEST_REJECTED {
         return Ok(());

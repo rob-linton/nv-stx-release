@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 524308, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 524308, 524309, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -615,6 +615,9 @@ pub mod audit_details {
         /// 0x00080014 `ext.job.finished` (SEAM-16; S3.7 task 4a).
         #[prost(message, tag = "524308")]
         ExtJobFinished(super::ExtJobFinished),
+        /// 0x00080015 `ext.hook.denied` (SEAM-16; S3.7 task 4b).
+        #[prost(message, tag = "524309")]
+        ExtHookDenied(super::ExtHookDenied),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -2017,6 +2020,28 @@ pub struct ExtJobFinished {
     /// Empty, or 16 bytes, the `InternalGenerationId` of the job's derived output.
     #[prost(bytes = "vec", tag = "11")]
     pub output_generation: Vec<u8>,
+}
+
+/// `ExtHookDenied` (SEAM-16; S3.7 task 4b): the details of `ext.hook.denied`, a metadata gate's refusal of a PUT, one
+/// record per (namespace, bucket, hook, refusal code) per 60 s window (S1, folded at emission). Code names, the bucket
+/// ID and counts only: no object key, user metadata or payload (CT-TEL-12).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtHookDenied {
+    /// `put.admit` or `object.pre-publish`.
+    #[prost(string, tag = "1")]
+    pub hook: String,
+    /// The SEAM-20 code name the caller saw.
+    #[prost(string, tag = "2")]
+    pub refusal_code: String,
+    /// 16 bytes, the SEAM-02 `BucketId`; empty exactly on an overflow record.
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket_id: Vec<u8>,
+    /// The window's later refusals folded into this record (saturating).
+    #[prost(uint32, tag = "4")]
+    pub suppressed: u32,
+    /// The hook's overflow record: refusals of keys the full fold table did not hold.
+    #[prost(bool, tag = "5")]
+    pub overflow: bool,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

@@ -319,6 +319,7 @@ message AuditDetails {
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
     ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
+    ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -1063,6 +1064,18 @@ message ExtJobFinished {
   uint64 binding_generation = 9;                // >= 1 with a binding_id, 0 exactly when binding_id is empty
   bytes input_commit_id = 10;                   // empty, or 16 B, the CommitId of the publication the event announced
   bytes output_generation = 11;                 // empty, or 16 B, the InternalGenerationId of its derived output
+}
+
+// ext.hook.denied (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026: via S1 + emission fold): a metadata
+// gate refused a PUT. One record per (namespace, bucket, hook, refusal code) per 60 s window, naming the window's
+// first refusal (the envelope's request_id). The envelope's outcome is denied with refusal_code. Code names, the
+// bucket ID and counts only: no object key, user metadata or payload (CT-TEL-12).
+message ExtHookDenied {
+  string hook = 1;                              // put.admit or object.pre-publish
+  string refusal_code = 2;                      // the SEAM-20 code name the caller saw
+  bytes bucket_id = 3;                          // 16 B, the SEAM-02 BucketId; empty exactly on an overflow record
+  uint32 suppressed = 4;                        // the window's later refusals folded into this record (saturating)
+  bool overflow = 5;                            // the hook's overflow record: refusals of keys the full table held not
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

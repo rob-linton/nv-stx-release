@@ -454,10 +454,44 @@ def superseded_rules(ev):
     need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
 
 
+K_HOOK_DENIED, HOOK_DENIED_ACTION = 0x00080015, 132  # ext.hook.denied (S3.7 task 4b; nv-stx3, 18 November 2026)
+
+
+def hook_denied_rules(ev):
+    """ext.hook.denied (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026): an S1 record with no partition,
+    outcome denied with the details' refusal_code, the storage service as the system actor and the refused request's
+    RequestId. A key's record is the namespace's (stream and target scope Namespace); an overflow record counts many
+    namespaces' refusals, so its stream and target are the node's. No resource on the target (the bucket is in the
+    details)."""
+    h = ev.get("details", {}).get("ext_hook_denied")
+    if h is None:
+        raise Reject("Missing(details)")
+    want = 2 if h.get("overflow", False) else 4
+    scoped = lambda s: s is not None and s.get("kind", 0) == want  # noqa: E731
+    st = ev.get("stream", {})
+    need(scoped(st.get("scope")), "stream.scope")
+    need(st.get("stream_kind", 0) == 3, "stream.stream_kind")
+    need(not st.get("partition", b""), "stream.partition")
+    t = ev.get("target", {})
+    need(scoped(t.get("scope")), "target.scope")
+    need(not t.get("resource_kind", "") and not t.get("resource_id", b""), "target.resource")
+    o = ev.get("outcome", {})
+    need("denied" in o, "outcome")
+    need(o["denied"].get("reason", "") == h.get("refusal_code", ""), "outcome.reason")
+    need(id16(ev.get("request_id", b"")), "request_id")
+    need(not ev.get("trace_id", b"") and not ev.get("operation_id", b"") and not ev.get("idempotency_digest", b""),
+         "correlation")
+    a = ev.get("actor", {})
+    need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
+
+
 def kind_rules(ev):
     """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
     if ev.get("kind_code") == K_SUPERSEDED:
         superseded_rules(ev)
+        return
+    if ev.get("kind_code") == K_HOOK_DENIED:
+        hook_denied_rules(ev)
         return
     if ev.get("kind_code") != K_REJECTED:
         return
@@ -771,6 +805,13 @@ def validate_member(name, m):
         need(c == b"" or id16(c), "details.input_commit_id")
         o = m.get("output_generation", b"")
         need(o == b"" or id16(o), "details.output_generation")
+    elif name == "ext_hook_denied":
+        # S3.7 task 4b: the gate's hook, the code the caller saw, and the bucket (none on an overflow record); counts
+        # only beyond that, nothing of the object (CT-TEL-12)
+        need(m.get("hook", "") in ("put.admit", "object.pre-publish"), "details.hook")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("refusal_code", "")) is not None, "details.refusal_code")
+        b = m.get("bucket_id", b"")
+        need(b == b"" if m.get("overflow", False) else id16(b), "details.bucket_id")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
                   "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
@@ -1334,6 +1375,26 @@ def goldens():
                   target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
                   action=JOB_FINISHED_ACTION, details={"ext_job_finished": details})
         ev.pop("request_id", None)
+        g[name] = ev
+    # S3.7 task 4b: ext.hook.denied, storage's S1 record of a metadata gate's refusals (one per (namespace, bucket,
+    # hook, code) per 60 s window): a put.admit key's window of 5 refusals, a pre-publish key's single refusal, and a
+    # hook's overflow record (node-scoped, no bucket)
+    hook_req = bytes.fromhex("72710000000000000000000000000031")
+    for n, name, scope, details in (
+            (86, "kind-ext-hook-denied", ns_stream, {
+                "hook": "put.admit", "refusal_code": "EXT_HOOK_DENIED", "bucket_id": BUCKET, "suppressed": 4}),
+            (92, "kind-ext-hook-denied-pre-publish", ns_stream, {
+                "hook": "object.pre-publish", "refusal_code": "EXT_GATE_INDETERMINATE", "bucket_id": BUCKET}),
+            (93, "kind-ext-hook-denied-overflow", NODE_SCOPE, {
+                "hook": "put.admit", "refusal_code": "EXT_HOOK_DENIED", "suppressed": 1200, "overflow": True})):
+        ev = base(n, K_HOOK_DENIED)
+        ev.update(stream={"scope": dict(scope), "stream_kind": 3},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "nv-stx-storage"}},
+                  target={"scope": dict(scope)},
+                  action=HOOK_DENIED_ACTION, request_id=hook_req,
+                  outcome={"denied": {"reason": details["refusal_code"]}},
+                  details={"ext_hook_denied": details})
         g[name] = ev
     # S6.23 D2-2: io.object.withdrawn, a given-up one-sync PUT withdrawn by a committed DELETE of its key (same stream)
     ev = base(61, K_WITHDRAWN)
@@ -2695,6 +2756,31 @@ def refusals(g):
            lambda e: e["details"]["io_replay_record_quarantined"].update(reason_code=0))
     mutate("refuse-quarantined-commit-without-generation", q, "Invalid(details.commit_id)",
            lambda e: e["details"]["io_replay_record_quarantined"].update(internal_generation=b""))
+    # S3.7 task 4b: ExtHookDenied's hook, code and bucket, and its envelope: S1, the namespace's scope (the node's on
+    # an overflow record), no resource, the code as the denial reason, storage's system actor, never a principal
+    hd, hdw, hdo = "kind-ext-hook-denied", "ext_hook_denied", "kind-ext-hook-denied-overflow"
+    mutate("refuse-hook-denied-hook-committed", hd, "Invalid(details.hook)",
+           lambda e: e["details"][hdw].update(hook="object.committed"))
+    mutate("refuse-hook-denied-bucket-zero", hd, "Invalid(details.bucket_id)",
+           lambda e: e["details"][hdw].update(bucket_id=bytes(16)))
+    mutate("refuse-hook-denied-overflow-with-bucket", hdo, "Invalid(details.bucket_id)",
+           lambda e: e["details"][hdw].update(bucket_id=BUCKET))
+    mutate("refuse-hook-denied-key-on-node-stream", hd, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope=dict(NODE_SCOPE)))
+    mutate("refuse-hook-denied-overflow-on-namespace-stream", hdo, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope=dict(g[hd]["stream"]["scope"])))
+    mutate("refuse-hook-denied-t1", hd, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=1))
+    mutate("refuse-hook-denied-partition", hd, "Invalid(stream.partition)",
+           lambda e: e["stream"].update(partition=b"\x00\x00"))
+    mutate("refuse-hook-denied-target-resource", hd, "Invalid(target.resource)",
+           lambda e: e["target"].update(resource_kind="bucket", resource_id=BUCKET))
+    mutate("refuse-hook-denied-reason-mismatch", hd, "Invalid(outcome.reason)",
+           lambda e: e["outcome"]["denied"].update(reason="ERR_INTERNAL"))
+    mutate("refuse-hook-denied-no-request-id", hd, "Invalid(request_id)",
+           lambda e: e.pop("request_id"))
+    mutate("refuse-hook-denied-lb-actor", hd, "Invalid(actor)",
+           lambda e: e.update(actor={"system": {"service": "nv-stx-lb"}}))
     # S3.7 task 4a: ExtJobFinished's job, hook, closed outcome, code (dead-letter only) and binding pair
     jf, jfw = "kind-ext-job-finished", "ext_job_finished"
     mutate("refuse-job-finished-id-zero", jf, "Invalid(details.job_id)",
