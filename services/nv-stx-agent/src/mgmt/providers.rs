@@ -235,6 +235,8 @@ pub(crate) const NVI11BMC: ProviderSpec = ProviderSpec {
     unit_socket: nv_stx_config::bootstrap::INTERIM_NVI11_SOCKET,
     exclusive: true,
     thread: "nvstx-nvi11-supervisor",
+    // never dumped: the adapter holds the BMC credential it dials with
+    dump: DumpPolicy::Refused,
 };
 
 /// The NVIDIA integration adapters whose sessions carry the host method `integration_status` (S4.28): each reports
