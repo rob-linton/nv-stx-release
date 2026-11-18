@@ -20,4 +20,5 @@ pub mod keyref;
 pub mod lease_types;
 pub mod messages;
 pub mod registry;
+pub mod retire;
 pub mod wrap_context;

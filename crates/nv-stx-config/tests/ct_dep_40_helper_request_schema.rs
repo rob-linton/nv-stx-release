@@ -417,3 +417,74 @@ fn ct_dep_40_both_new_verbs_refuse_the_same_shapes_as_the_parser() {
         assert!(!parsed, "{name}: the parser accepted it");
     }
 }
+
+fn dev_dump_fixture() -> Value {
+    with_action(
+        json!({"verb": "dev_dump", "installation_id": "in_01h00000000000000000000000", "instance": "cp-023",
+               "capture_id": "cp_01h00000000000000000000000", "session": "ds_01h00000000000000000000000"}),
+    )
+}
+
+/// S2.11 slice 2: `dev_dump` declares exactly the parser's members, its instance enum is the closed hostable list in
+/// order, it validates and parses for every hostable instance, and the shapes the schema can state it refuses like the
+/// parser (a unit, pid or path member, an off-list instance, a missing member, a `null`).
+#[test]
+fn s211_dev_dump_validates_and_parses_and_refuses_like_the_parser() {
+    let s = schema();
+    let mut keys: Vec<String> = s["$defs"]["dev_dump"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "capture_id",
+            "installation_id",
+            "instance",
+            "session",
+            "verb"
+        ]
+    );
+    let instances: Vec<&str> = s["$defs"]["dev_dump"]["properties"]["instance"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(instances, HOSTABLE_PROVIDERS);
+    for inst in HOSTABLE_PROVIDERS {
+        let mut v = dev_dump_fixture();
+        v["action"]["instance"] = json!(inst);
+        assert_eq!(both(&v), (Ok(()), true), "{inst}");
+    }
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    for (k, val) in [
+        ("unit", json!("nv-stx-kms.service")),
+        ("pid", json!(1234)),
+        ("path", json!("/proc/1")),
+    ] {
+        let mut v = dev_dump_fixture();
+        v["action"][k] = val;
+        cases.push((k, v));
+    }
+    for (k, val) in [
+        ("instance", json!("kms")),
+        ("instance", json!("nv-stx-storage")),
+        ("session", json!(null)),
+    ] {
+        let mut v = dev_dump_fixture();
+        v["action"][k] = val;
+        cases.push((k, v));
+    }
+    let mut v = dev_dump_fixture();
+    v["action"].as_object_mut().unwrap().remove("capture_id");
+    cases.push(("missing capture_id", v));
+    for (name, v) in cases {
+        let (schema_ok, parsed) = both(&v);
+        assert!(schema_ok.is_err(), "{name}: the schema accepted it");
+        assert!(!parsed, "{name}: the parser accepted it");
+    }
+}

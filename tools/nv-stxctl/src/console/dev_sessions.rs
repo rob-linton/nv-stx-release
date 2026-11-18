@@ -26,6 +26,15 @@
 //!   the caller's active session and prints the card's answer: its development ops, debug levels and fault points, or
 //!   its generations, mode, development epoch, journal sequence and loaded core. Reads only; a card refusal passes
 //!   through with the card's code, and a card that does not answer in time is `CON_REQUEST_EXPIRED`.
+//! - `console dev sessions processes <ds> <nd>`: `GET /dev/v1/sessions/{ds}/cards/{nd}/processes`, the same read for
+//!   `dev.processes.list`: the card's hosted provider processes, each with its state, the admitted release of the
+//!   session up now and its uptime in seconds. Providers only in this build: plugin workers are not listed.
+//! - `console dev sessions dumps list <ds> <nd>`: `GET /dev/v1/sessions/{ds}/cards/{nd}/dumps`, the same read for
+//!   `dev.dumps.list`: the controlled dumps the card holds, from their capture labels (S2.11 slice 2).
+//! - `console dev sessions dumps capture <ds> <nd> --installation <in_…>`:
+//!   `POST /dev/v1/sessions/{ds}/cards/{nd}/dumps` `{installation_id}`. The console relays `dev.dumps.capture` and the card writes a core dump of that installation's
+//!   provider process while it keeps running; the capture's ID, size, SHA-256 and truncated bytes are printed. Each
+//!   call is a new capture; a lost answer is `outcome_unknown` (12): the card may have written the dump.
 //! - `console dev sessions reset <ds>` and `reseed <ds>`: `POST /dev/v1/sessions/{ds}/reset` (or `/reseed`) `{}`. The
 //!   console records the session's next workspace generation; the card side stays `pending` until the card frame
 //!   exists. Each call is a new generation; a created or active session only.
@@ -36,20 +45,20 @@
 //! `ds_…` ID and a card that is an `nd_…` ID, so no ID can reshape the path; an SSH host key fingerprint in OpenSSH's SHA-256 form (`SHA256:` and
 //! 43 base64), a login account (`[a-z_][a-z0-9_-]{0,31}`), 1-2 distinct actions of `inspect` and `restart`, and a
 //! recovery card that is one of the session's cards (named when the session has several). The nine create options
-//! belong to `create` only.
+//! belong to `create` only; `--installation`, exactly once and an `in_…` ID, belongs to `dumps capture` only.
 //!
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
 //! and any other answers the concealed 404 (5); a card the console has not registered is the concealed 404 (5); a
 //! card whose binding does not delegate `dev` is `CON_ACTION_NOT_DELEGATED` (4); another administrator's session, or
 //! none, is the concealed 404 (5) on show, start, stop, reset and reseed alike, and on a card read so is a session that
 //! is not active or does not pin the card. A lost answer to create, start, stop,
-//! reset or reseed is `outcome_unknown` (12), with a stderr line saying what the console may have done.
+//! reset, reseed or a dump capture is `outcome_unknown` (12), with a stderr line saying what the console may have done.
 
 use std::io::Write;
 use std::ops::RangeInclusive;
 
 use nv_stx_mgmt_api::health::get_request;
-use nv_stx_types::id::{DevSessionId, NodeId};
+use nv_stx_types::id::{DevSessionId, InstallationId, NodeId};
 
 use super::{ConsoleRemote, USER_AGENT, answer, failed, head_for, send};
 use crate::remote::EXIT_USAGE;
@@ -64,10 +73,16 @@ const RESET_SUFFIX: &str = "/reset";
 const RESEED_SUFFIX: &str = "/reseed";
 /// The `D/readiness` suffix.
 const READINESS_SUFFIX: &str = "/readiness";
-/// The segment before a card, and the card-read suffixes (`D/cards/{node_id}/capabilities` and `…/state`).
+/// The segment before a card, and the card-read suffixes (`D/cards/{node_id}/capabilities`, `…/state` and
+/// `…/processes`).
 const CARDS_SEGMENT: &str = "/cards/";
 const CAPABILITIES_SUFFIX: &str = "/capabilities";
 const STATE_SUFFIX: &str = "/state";
+const PROCESSES_SUFFIX: &str = "/processes";
+/// `D/cards/{node_id}/dumps`: `GET` lists the card's dumps, `POST` captures one.
+const DUMPS_SUFFIX: &str = "/dumps";
+/// The option of `dumps capture`.
+const INSTALLATION_FLAG: &str = "--installation";
 /// The console's bounds (`nv-stx-console` `api/dev.rs` `create`).
 const MAX_CARDS: usize = 16;
 const MAX_OPERATIONS: usize = 64;
@@ -94,8 +109,9 @@ pub(super) const USAGE: &str = "console dev sessions serves `create --card nd_�
                      <a,b,…> [--endpoint-allow <e>]… [--ttl <s>] [--ssh-recovery-host-key SHA256:… \
                      --ssh-recovery-account <acct> --ssh-recovery-actions inspect[,restart] \
                      [--ssh-recovery-card nd_…]]`, `list`, `show <ds>`, `readiness <ds>`, \
-                     `capabilities <ds> <nd>`, `state <ds> <nd>`, `start <ds>`, `stop <ds>`, `reset <ds>` and \
-                     `reseed <ds>`";
+                     `capabilities <ds> <nd>`, `state <ds> <nd>`, `dumps list <ds> <nd>`, `dumps capture <ds> <nd> \
+                     --installation <in_…>`, `processes <ds> <nd>` (providers only in this build), `start <ds>`, \
+                     `stop <ds>`, `reset <ds>` and `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +136,12 @@ pub(crate) enum DevSessionsCommand {
     Capabilities(String, String),
     /// `state <ds> <nd>`: the session, then the card.
     State(String, String),
+    /// `processes <ds> <nd>`: the session, then the card.
+    Processes(String, String),
+    /// `dumps list <ds> <nd>`: the session, then the card.
+    DumpsList(String, String),
+    /// `dumps capture <ds> <nd> --installation <in_…>`: the session, the card, then the installation.
+    DumpsCapture(String, String, String),
 }
 
 /// A checked `create` request.
@@ -342,8 +364,15 @@ fn create(flags: &[(&str, &str)]) -> Result<Create, String> {
 /// # Errors
 /// A usage message.
 pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSessionsCommand, String> {
+    if let ["dumps", "capture", ds, nd] = words {
+        return dumps_capture(ds, nd, flags);
+    }
     if let (Some((f, _)), false) = (flags.first(), words == ["create"]) {
-        return Err(format!("{f} belongs to `console dev sessions create` only"));
+        return Err(if *f == INSTALLATION_FLAG {
+            format!("{f} belongs to `console dev sessions dumps capture` only")
+        } else {
+            format!("{f} belongs to `console dev sessions create` only")
+        });
     }
     Ok(match words {
         ["create"] => DevSessionsCommand::Create(create(flags)?),
@@ -356,8 +385,30 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
         ["readiness", ds] => DevSessionsCommand::Readiness(session_id(ds)?),
         ["capabilities", ds, nd] => DevSessionsCommand::Capabilities(session_id(ds)?, card_id(nd)?),
         ["state", ds, nd] => DevSessionsCommand::State(session_id(ds)?, card_id(nd)?),
+        ["processes", ds, nd] => DevSessionsCommand::Processes(session_id(ds)?, card_id(nd)?),
+        ["dumps", "list", ds, nd] => DevSessionsCommand::DumpsList(session_id(ds)?, card_id(nd)?),
         _ => return Err(USAGE.to_owned()),
     })
+}
+
+/// `dumps capture <ds> <nd>` with its one option, `--installation <in_…>`, given exactly once.
+fn dumps_capture(ds: &str, nd: &str, flags: &[(&str, &str)]) -> Result<DevSessionsCommand, String> {
+    let (ds, nd) = (session_id(ds)?, card_id(nd)?);
+    let mut installation = None;
+    for &(f, v) in flags {
+        if f != INSTALLATION_FLAG {
+            return Err(format!(
+                "{f} does not apply to `console dev sessions dumps capture`"
+            ));
+        }
+        if installation.replace(v).is_some() {
+            return Err(format!("{f} given twice"));
+        }
+    }
+    let v = installation.ok_or("dumps capture needs --installation <in_…>")?;
+    let id = InstallationId::parse_text(v)
+        .map_err(|_| format!("--installation {v} is not an installation ID (in_…)"))?;
+    Ok(DevSessionsCommand::DumpsCapture(ds, nd, id.to_text()))
 }
 
 /// Runs `d` against the console of `c` (`host` its `host:port`).
@@ -386,6 +437,24 @@ pub(crate) fn run(
             format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{STATE_SUFFIX}"),
             None,
             None,
+        ),
+        DevSessionsCommand::Processes(ds, nd) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{PROCESSES_SUFFIX}"),
+            None,
+            None,
+        ),
+        DevSessionsCommand::DumpsList(ds, nd) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{DUMPS_SUFFIX}"),
+            None,
+            None,
+        ),
+        DevSessionsCommand::DumpsCapture(ds, nd, installation) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{DUMPS_SUFFIX}"),
+            Some(serde_json::json!({ "installation_id": installation }).to_string()),
+            Some(
+                "the card may have written the dump: run `console dev sessions dumps list` before capturing \
+                 another",
+            ),
         ),
         DevSessionsCommand::Create(x) => {
             let mut v = serde_json::json!({

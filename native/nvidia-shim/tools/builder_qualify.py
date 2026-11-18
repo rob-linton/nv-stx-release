@@ -8,7 +8,7 @@ every start and stop is logged. The only things uploaded are native/nvidia-shim,
 convention header the shim header includes, SEAM-10 0.7) and the vendor packages
 tools/make-sysroot.sh reads (no secret, D12); make-sysroot re-verifies every package on the builder.
 
-Usage: builder_qualify.py OUT_LOG [--jobs N] [--timeout-s S] [--keep-running] [--trust-first-use]
+Usage: builder_qualify.py OUT_LOG [--jobs N] [--timeout-s S] [--keep-running] [--trust-first-use] [--fetch-lib DIR]
        builder_qualify.py OUT_LOG --build-release DEST_DIR [...]   (S4.13 slice 3: build the release DOCA+cuObject
        library with tools/build_release.sh instead of qualifying, and fetch it to DEST_DIR; no QUALIFY verdict)
 """
@@ -84,6 +84,10 @@ def main():
                     help="measurement pass only (NVSTX_QUALIFY_MEASURE=1): print UCX digests/pins, check nothing")
     ap.add_argument("--fuzz-seconds", type=int, default=600,
                     help="libFuzzer budget per target (part B3a; SEAM-10 §3.19 proposes 10 min per target per change)")
+    ap.add_argument("--fetch-lib", metavar="DIR",
+                    help="after the run, copy the DOCA build's shim library (build-doca, the cuObject engine included) "
+                         f"to DIR/{DOCA_LIB} with DIR/{DOCA_LIB}.sha256 (S0.9 task 3 card kit); the builder's own "
+                         "sha256 must match the bytes received")
     ap.add_argument("--build-release", metavar="DEST_DIR",
                     help="run tools/build_release.sh (release DOCA+cuObject library, no qualification) and fetch the "
                          "library, its build header and sha256s to DEST_DIR")
@@ -118,12 +122,35 @@ def main():
         header.append(f"# remote exit status: {r.returncode}")
         if a.build_release:
             return fetch_release(b, a, r, header, bid, head, digest, tree_sha256(files))
+        if a.fetch_lib:
+            header += fetch_lib(b, f"{d}/work/build-doca/{DOCA_LIB}", Path(a.fetch_lib))
     out = "\n".join(header) + "\n\n" + r.stdout.decode(errors="replace")
     Path(a.out_log).write_text(out)
     print(f"builder_qualify: exit {r.returncode}; log {a.out_log}")
     rec = record(ob.store_dir(None), bid, head, clean_tree(), a.measure, int(a.fuzz_seconds), r.returncode, out)
     print(verdict_line(rec))
     return r.returncode
+
+
+DOCA_LIB = "libnvstx_nvidia_shim.so.1"
+
+
+def fetch_lib(b, remote, out_dir):
+    """Copies the builder's DOCA shim library to out_dir and checks the received bytes against the sha256 the builder
+    computed itself, so a short or altered transfer is refused rather than staged for the card. Returns header lines;
+    a missing library (the doca build did not run or failed) is reported, never an empty file."""
+    want = b.ssh(f"sha256sum {remote}", check=False)
+    if want.returncode != 0:
+        return [f"# fetch-lib: {remote} absent on the builder (exit {want.returncode}); nothing fetched"]
+    want_sha = want.stdout.decode().split()[0]
+    body = b.ssh(f"cat {remote}").stdout
+    got_sha = hashlib.sha256(body).hexdigest()
+    if got_sha != want_sha:
+        raise SystemExit(f"fetch-lib: received sha256 {got_sha} != builder's {want_sha} for {remote}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / DOCA_LIB).write_bytes(body)
+    (out_dir / f"{DOCA_LIB}.sha256").write_text(f"{got_sha}  {DOCA_LIB}\n")
+    return [f"# fetch-lib: {remote} -> {out_dir / DOCA_LIB} sha256 {got_sha} ({len(body)} bytes)"]
 
 
 RELEASE_LIB_RE = re.compile(r"^release-lib (/\S+)$", re.M)

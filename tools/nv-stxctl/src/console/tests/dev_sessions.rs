@@ -31,6 +31,14 @@ const CAPABILITIES: &str =
     r#"{"ops":["dev.capabilities.get","dev.state.snapshot"],"debug":[1,2],"faults":["io.write"]}"#;
 /// A `D/cards/{nd}/state` answer (the console's `StateView`).
 const CARD_STATE: &str = r#"{"binding_generation":"3","credential_generation":"1","delegation_revision":"2","key_epoch":"1","mode":"development","development_epoch":"7","journal_high_seq":"41","loaded_core":null}"#;
+/// A `D/cards/{nd}/processes` answer (the console's `ProcessesView`): one running provider, one not installed.
+const CARD_PROCESSES: &str = r#"{"processes":[{"instance":"cp-005","state":"not_installed","running_release":null,"up_for_s":null},{"instance":"cp-023","state":"running","running_release":"sha256:abababababababababababababababababababababababababababababababab","up_for_s":"90"}]}"#;
+/// A `GET D/cards/{nd}/dumps` answer (the console's `DumpsView`): one capture.
+const CARD_DUMPS: &str = r#"{"dumps":[{"capture_id":"cp_00000000000000000000000001","installation_id":"in_00000000000000000000000001","instance":"cp-023","size":"4096","truncated_bytes":"0","unreadable_segments":"2","development_epoch":"7"}],"omitted":"0"}"#;
+/// A `POST D/cards/{nd}/dumps` answer (the console's `DumpCapturedView`).
+const DUMP_CAPTURED: &str = r#"{"capture_id":"cp_00000000000000000000000001","size":"4096","sha256":"e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3","truncated_bytes":"0"}"#;
+/// An installation ID for `dumps capture`.
+const IN1: &str = "in_00000000000000000000000001";
 /// A `D/reset` answer: the next workspace generation, the card side pending.
 const RESET: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","workspace_generation":"2","workspace_reset":{"kind":"reset","requested_at":"2026-11-09T01:00:00.000Z","card_state":"pending"},"permitted_operations":["builds"],"external_test_endpoints":[],"state":"active","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
 /// `ERR_CONCEALED_NOT_FOUND` as the console renders it: no `detail_code` (SEAM-20 INV-ERR-06).
@@ -262,6 +270,18 @@ fn dev_sessions_list_show_and_stop_send_their_routes() {
             CARD_STATE,
         ),
         (
+            vec!["console", "dev", "sessions", "processes", DS, ND2],
+            format!("GET /dev/v1/sessions/{DS}/cards/{ND2}/processes HTTP/1.1"),
+            "",
+            CARD_PROCESSES,
+        ),
+        (
+            vec!["console", "dev", "sessions", "dumps", "list", DS, ND2],
+            format!("GET /dev/v1/sessions/{DS}/cards/{ND2}/dumps HTTP/1.1"),
+            "",
+            CARD_DUMPS,
+        ),
+        (
             vec!["console", "dev", "sessions", "reset", DS],
             format!("POST /dev/v1/sessions/{DS}/reset HTTP/1.1"),
             "{}",
@@ -289,6 +309,65 @@ fn dev_sessions_list_show_and_stop_send_their_routes() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+/// S2.11 slice 2, ALLOW: `dumps capture <ds> <nd> --installation <in_…>` sends
+/// `POST /dev/v1/sessions/{ds}/cards/{nd}/dumps` with the bearer, a JSON content type and exactly
+/// `{"installation_id": "<in_…>"}`, whether the option comes before or after the IDs; the 200's view is printed and the
+/// exit is 0.
+#[test]
+fn dev_sessions_dumps_capture_sends_the_exact_body_and_prints_the_capture() {
+    let f = Fixture::new("ds-dump-capture");
+    for verb in [
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            ND1,
+            "--installation",
+            IN1,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            "--installation",
+            IN1,
+            DS,
+            ND1,
+        ],
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(200, DUMP_CAPTURED)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        assert_eq!(out, format!("{DUMP_CAPTURED}\n"), "{verb:?}");
+        let (head, body) = sent(&got.recv().unwrap());
+        assert!(
+            head.starts_with(&format!(
+                "POST /dev/v1/sessions/{DS}/cards/{ND1}/dumps HTTP/1.1\r\n"
+            )),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret"),
+            "{head}"
+        );
+        assert!(
+            head.contains("\r\nContent-Type: application/json\r\n"),
+            "{head}"
+        );
+        assert_eq!(
+            json(&body),
+            serde_json::json!({"installation_id": IN1}),
+            "{verb:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
 /// DENY: what the console refuses never exits 0. Stop by another administrator is the router's owner rule, the
 /// concealed 404 (exit 5), the same answer as an unknown session; a card whose binding lacks `dev` is
 /// `CON_ACTION_NOT_DELEGATED` (4); a card the console has not registered is the concealed 404 (5); a console that is
@@ -302,13 +381,50 @@ fn dev_session_refusals_exit_by_their_problem() {
     let start = ["console", "dev", "sessions", "start", DS];
     let caps = ["console", "dev", "sessions", "capabilities", DS, ND1];
     let state = ["console", "dev", "sessions", "state", DS, ND1];
+    let processes = ["console", "dev", "sessions", "processes", DS, ND1];
+    let dumps = ["console", "dev", "sessions", "dumps", "list", DS, ND1];
+    let capture = [
+        "console",
+        "dev",
+        "sessions",
+        "dumps",
+        "capture",
+        DS,
+        ND1,
+        "--installation",
+        IN1,
+    ];
     for (verb, status, problem, exit, needle) in [
         // a card read of another administrator's session, or one not active or not pinning the card
         (&caps[..], 404, CONCEALED, 5, "not_found"),
         (&state[..], 404, CONCEALED, 5, "not_found"),
+        (&processes[..], 404, CONCEALED, 5, "not_found"),
+        (&dumps[..], 404, CONCEALED, 5, "not_found"),
+        (&capture[..], 404, CONCEALED, 5, "not_found"),
         // the card's own refusal passes through
         (
             &state[..],
+            403,
+            NOT_DELEGATED,
+            4,
+            "CON_ACTION_NOT_DELEGATED",
+        ),
+        (
+            &processes[..],
+            403,
+            NOT_DELEGATED,
+            4,
+            "CON_ACTION_NOT_DELEGATED",
+        ),
+        (
+            &dumps[..],
+            403,
+            NOT_DELEGATED,
+            4,
+            "CON_ACTION_NOT_DELEGATED",
+        ),
+        (
+            &capture[..],
             403,
             NOT_DELEGATED,
             4,
@@ -382,6 +498,32 @@ fn a_lost_answer_to_create_or_stop_is_outcome_unknown() {
             &["console", "dev", "sessions", "state", DS, ND1][..],
             13,
             None,
+        ),
+        (
+            &["console", "dev", "sessions", "processes", DS, ND1][..],
+            13,
+            None,
+        ),
+        (
+            &["console", "dev", "sessions", "dumps", "list", DS, ND1][..],
+            13,
+            None,
+        ),
+        // a capture is a write: the card may have written the dump
+        (
+            &[
+                "console",
+                "dev",
+                "sessions",
+                "dumps",
+                "capture",
+                DS,
+                ND1,
+                "--installation",
+                IN1,
+            ][..],
+            12,
+            Some("may have written the dump"),
         ),
     ] {
         let got = serve_and_drop(&f.l, &f.cfg);
@@ -605,6 +747,10 @@ fn dev_session_arguments_are_checked_before_any_connection() {
         ],
         vec!["console", "dev", "sessions", "state", DS, "../cards"],
         vec!["console", "dev", "sessions", "state", DS, ND1, "x"],
+        vec!["console", "dev", "sessions", "processes", DS],
+        vec!["console", "dev", "sessions", "processes", ND1, DS],
+        vec!["console", "dev", "sessions", "processes", DS, "../cards"],
+        vec!["console", "dev", "sessions", "processes", DS, ND1, "x"],
         vec![
             "console",
             "dev",
@@ -616,6 +762,149 @@ fn dev_session_arguments_are_checked_before_any_connection() {
         vec![
             "console", "dev", "sessions", "state", DS, ND1, "--card", ND2,
         ],
+        // dumps (S2.11 slice 2): a list without its card or with an extra word, IDs swapped or reshaping the path; a
+        // capture without --installation, with it twice, with an ID that is not an installation ID (another kind, not
+        // an ID, empty), with another verb's option, a bad session or card, an extra word; --installation on a list
+        vec!["console", "dev", "sessions", "dumps", "list", DS],
+        vec!["console", "dev", "sessions", "dumps", "list", DS, ND1, "x"],
+        vec!["console", "dev", "sessions", "dumps", "list", ND1, DS],
+        vec![
+            "console", "dev", "sessions", "dumps", "list", DS, "../cards",
+        ],
+        vec!["console", "dev", "sessions", "dumps", DS, ND1],
+        vec!["console", "dev", "sessions", "dumps", "capture", DS, ND1],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            ND1,
+            "--installation",
+            IN1,
+            "--installation",
+            IN1,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            ND1,
+            "--installation",
+            ND2,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            ND1,
+            "--installation",
+            "in_x",
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            ND1,
+            "--installation",
+            "",
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            ND1,
+            "--installation",
+            IN1,
+            "--ttl",
+            "60",
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            ND1,
+            "--installation",
+            IN1,
+            "--card",
+            ND2,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            "ds_x",
+            ND1,
+            "--installation",
+            IN1,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            "../cards",
+            "--installation",
+            IN1,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "capture",
+            DS,
+            ND1,
+            "x",
+            "--installation",
+            IN1,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "dumps",
+            "list",
+            DS,
+            ND1,
+            "--installation",
+            IN1,
+        ],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "state",
+            DS,
+            ND1,
+            "--installation",
+            IN1,
+        ],
+        CREATE
+            .iter()
+            .copied()
+            .chain(["--installation", IN1])
+            .collect(),
         // the create options on another verb
         vec!["console", "dev", "sessions", "list", "--card", ND1],
         vec!["console", "dev", "sessions", "show", DS, "--ttl", "60"],

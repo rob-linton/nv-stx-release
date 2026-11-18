@@ -59,6 +59,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nv_stx_config::bootstrap::Providers;
+use nv_stx_config::dev_dump::DumpPolicy;
 use nv_stx_config::helper::HostedInstance;
 use nv_stx_config::installation_record::Teardown;
 use nv_stx_config::provider_run::{self, RunSource};
@@ -99,6 +100,11 @@ pub(crate) struct ProviderSpec {
     pub(crate) exclusive: bool,
     /// The supervisor thread's name.
     pub(crate) thread: &'static str,
+    /// Whether a development dump (`dev.dumps.capture`, S2.11 slice 2) may target this provider's process: the
+    /// positive marker of the XO's ruling of 18 November 2026 (a provider can hold key material itself). No default:
+    /// every spec states it, with its reason on the spec. The helper, which does not link these specs, checks the same
+    /// set through `nv_stx_config::dev_dump::NO_KEY_MATERIAL_PROVIDERS`; a test pins the two together.
+    pub(crate) dump: DumpPolicy,
 }
 
 /// CP-023, hosted by the agent itself on its `nvpv/1` socket (S1.18 slice 1; nv-stx6's ruling 1 for the family).
@@ -111,6 +117,9 @@ pub(crate) const CP023: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-023/nvpv.sock",
     exclusive: false,
     thread: "nvstx-cp023-supervisor",
+    // dumpable: admin, billing, limits and role bindings; its source handles no secret, credential or key (its
+    // `token` is the SEAM-12 grammar token)
+    dump: DumpPolicy::NoKeyMaterial,
 };
 
 /// CP-020's management session (WP-D3-21 slice 3): nv-stx-lb is its data host; the agent connects only to
@@ -129,6 +138,8 @@ pub(crate) const CP020: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-020/nvpv.sock",
     exclusive: true,
     thread: "nvstx-cp020-supervisor",
+    // never dumped: its data host is nv-stx-lb, a key-holding unit
+    dump: DumpPolicy::Refused,
 };
 
 /// The reference `AuthenticationProvider` (WP-D3-07 slice 4b), dialled by the node realm's login broker
@@ -145,6 +156,8 @@ pub(crate) const AUTHN_REF: ProviderSpec = ProviderSpec {
     unit_socket: "providers/authn-reference/nvpv.sock",
     exclusive: true,
     thread: "nvstx-authnref-broker",
+    // never dumped: an authentication provider (and not in HOSTED)
+    dump: DumpPolicy::Refused,
 };
 
 /// CP-006, the telemetry export provider (S4.22 S2a), hosted by the agent itself on its `nvpv/1` socket
@@ -162,6 +175,8 @@ pub(crate) const CP006: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-006/nvpv.sock",
     exclusive: false,
     thread: "nvstx-cp006-supervisor",
+    // never dumped: telemetry export may hold export endpoint credentials
+    dump: DumpPolicy::Refused,
 };
 
 /// CP-005's management session (S4.18 B4), CP-020's shape: nv-stx-storage is its data host (its `nvpv/1` session); the
@@ -179,6 +194,8 @@ pub(crate) const CP005: ProviderSpec = ProviderSpec {
     unit_socket: "providers/cp-005/nvpv.sock",
     exclusive: true,
     thread: "nvstx-cp005-supervisor",
+    // never dumped: backup may hold repository credentials and keys
+    dump: DumpPolicy::Refused,
 };
 
 /// The read-only NVIDIA DTS adapter (S4.28 slice 1; SEAM-26 §3.14 `nv-stx-provider@nvi-06-dts`), hosted by the agent
@@ -195,6 +212,8 @@ pub(crate) const NVI06DTS: ProviderSpec = ProviderSpec {
     unit_socket: "providers/nvi-06-dts/nvpv.sock",
     exclusive: true,
     thread: "nvstx-nvi06-supervisor",
+    // dumpable: the read-only DTS telemetry adapter, no secret, credential or key
+    dump: DumpPolicy::NoKeyMaterial,
 };
 
 /// How many instances the agent supervises ([`HOSTED`]).
@@ -261,9 +280,12 @@ impl ProviderState {
 
 /// The shared view of the supervisor's state that the routes read: the state (lock-free), and while a session is up
 /// the admitted release digest its handshake was checked against (S2.2 task 5d-a: the one source the agent has for a
-/// provider process running from a release).
+/// provider process running from a release) and when that session came up (S2.11, `dev.processes.list`).
 #[derive(Clone, Debug)]
-pub(crate) struct ProviderStatus(Arc<AtomicU8>, Arc<Mutex<Option<[u8; 32]>>>);
+pub(crate) struct ProviderStatus(Arc<AtomicU8>, Arc<Mutex<Option<UpSession>>>);
+
+/// A session that is up: the admitted release digest its handshake was checked against, and when it came up.
+type UpSession = ([u8; 32], Instant);
 
 impl ProviderStatus {
     /// Nothing hosted.
@@ -286,8 +308,14 @@ impl ProviderStatus {
     /// A running session from release `digest`, for route tests.
     #[cfg(test)]
     pub(crate) fn running_from(digest: [u8; 32]) -> Self {
+        Self::running_since(digest, Instant::now())
+    }
+
+    /// A running session from release `digest` that came up at `at`, for route tests.
+    #[cfg(test)]
+    pub(crate) fn running_since(digest: [u8; 32], at: Instant) -> Self {
         let s = Self::fixed(ProviderState::Running);
-        *s.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        *s.1.lock().unwrap_or_else(PoisonError::into_inner) = Some((digest, at));
         s
     }
 
@@ -298,6 +326,16 @@ impl ProviderStatus {
 
     /// The admitted release digest of the session up now; `None` without one.
     pub(crate) fn running_release(&self) -> Option<[u8; 32]> {
+        self.session().map(|(d, _)| d)
+    }
+
+    /// When the session up now came up; `None` without one.
+    pub(crate) fn up_since(&self) -> Option<Instant> {
+        self.session().map(|(_, at)| at)
+    }
+
+    /// The session up now: its admitted release digest and when it came up.
+    fn session(&self) -> Option<UpSession> {
         if self.get() != ProviderState::Running {
             return None;
         }
@@ -308,9 +346,9 @@ impl ProviderStatus {
         self.0.store(state.code(), Ordering::SeqCst);
     }
 
-    /// A session came up from release `digest` (the digest first, so a reader that sees `Running` sees it).
+    /// A session came up from release `digest` now (the digest first, so a reader that sees `Running` sees it).
     fn set_running(&self, digest: [u8; 32]) {
-        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some((digest, Instant::now()));
         self.set(ProviderState::Running);
     }
 
