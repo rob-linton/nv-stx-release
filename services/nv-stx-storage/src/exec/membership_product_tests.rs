@@ -20,7 +20,7 @@ use nv_stx_types::id::NodeId;
 use super::member_clock::Boottime;
 use super::membership::{
     DEFAULT_RELEASE_AFTER_MS, Join, MEMBERSHIP_PROTOCOL, MembershipPort, join_once,
-    product_declared,
+    product_membership_on,
 };
 use super::writer_lease::{LeaseCas, LeasePort, WriterLease, renew_and_join, spawn_renewals};
 
@@ -135,6 +135,7 @@ fn product_join(port: &Arc<Map>) -> Join {
         create: false,
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
         pending: None,
+        windowless: None,
     }
 }
 
@@ -253,10 +254,12 @@ fn s623_m9_1_a_declared_product_node_acquires_renews_and_joins() {
 
 /// A product start with membership on runs the `writer-lease` thread (counted on the port): the lease is acquired and
 /// the declared entry joined, so the lease is held; a fence at the next renewal ends the thread and the lease is never
-/// held again. The start-time read: a record naming this node turns membership on; no record, a failed read, a record
-/// that names another node, or a read slower than its bound leaves it off.
+/// held again. The start-time read (SKEW-STALE-READ, nv-stx5's P3 slice 1, contract changed from S6.23 M9-1's "only
+/// when declared"): membership is on for a record naming this node, no record, a record naming another node only, a
+/// failed read and a read slower than its bound (the node seeds or adds itself, or joins when it can); DENY: a record
+/// naming this node Removed leaves it off.
 #[test]
-fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
+fn s623_m9_1_skew_product_membership_is_on_unless_removed() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -265,9 +268,13 @@ fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
     let bound = Duration::from_millis(200);
     let named = record(vec![declared(0x4C)]);
     let ok = |r: Option<(ClusterMembership, u64)>| async move { Ok::<_, NvStxError>(r) };
-    assert!(rt.block_on(product_declared(ok(Some((named.clone(), 2))), me, bound)));
-    assert!(!rt.block_on(product_declared(ok(None), me, bound)));
-    assert!(!rt.block_on(product_declared(
+    assert!(rt.block_on(product_membership_on(
+        ok(Some((named.clone(), 2))),
+        me,
+        bound
+    )));
+    assert!(rt.block_on(product_membership_on(ok(None), me, bound)));
+    assert!(rt.block_on(product_membership_on(
         ok(Some((record(vec![declared(0x4D)]), 2))),
         me,
         bound
@@ -282,17 +289,21 @@ fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
         let mut m = declared(0x4C);
         m.state = state as i32;
         assert_eq!(
-            rt.block_on(product_declared(ok(Some((record(vec![m]), 3))), me, bound)),
+            rt.block_on(product_membership_on(
+                ok(Some((record(vec![m]), 3))),
+                me,
+                bound
+            )),
             on,
             "{state:?}"
         );
     }
-    assert!(!rt.block_on(product_declared(
+    assert!(rt.block_on(product_membership_on(
         async { Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()) },
         me,
         bound
     )));
-    assert!(!rt.block_on(product_declared(
+    assert!(rt.block_on(product_membership_on(
         async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok(None)
@@ -575,8 +586,20 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
         let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
         ack.set_lease(Arc::clone(&lease));
         let a = Arc::clone(&ack);
+        // a product start's windowless gate and settled check (as `serve.rs` sets them), and its seeding join
+        let weak = Arc::downgrade(&ack);
+        let w = Arc::new(super::membership::Windowless {
+            gate: super::membership::PeerGate::unread(),
+            settled: Arc::new(move || {
+                weak.upgrade()
+                    .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+            }),
+        });
+        ack.set_windowless(Arc::clone(&w));
         let join = Join {
             pending: Some(Arc::new(move || a.pending_all())),
+            windowless: Some(w),
+            create: true,
             ..product_join(&map)
         };
         (ack, lease, join, Rows::default())

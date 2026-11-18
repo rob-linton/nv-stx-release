@@ -307,6 +307,9 @@ pub(crate) struct BenchAck {
     /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
     /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
     lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
+    /// SKEW-STALE-READ: a windowless (product) process's read gate and settled check ([`Self::set_windowless`]);
+    /// unset on a bed (every node keeps a window), where reads are never gated on it.
+    windowless: std::sync::OnceLock<Arc<super::membership::Windowless>>,
     /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
     no_lease_two_sync: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
@@ -1102,9 +1105,23 @@ impl BenchAck {
     }
 
     /// S6.23 M9-2b: this node's own membership entry is Draining or Drained
-    /// ([`super::writer_lease::WriterLease::draining`]); never when no lease is set.
+    /// ([`super::writer_lease::WriterLease::draining`]); SKEW-STALE-READ: or this windowless node is not (or no longer)
+    /// the cluster's only member ([`super::writer_lease::WriterLease::one_sync_off`]); never when no lease is set.
     fn draining(&self) -> bool {
-        self.lease.get().is_some_and(|l| l.draining())
+        self.lease
+            .get()
+            .is_some_and(|l| l.draining() || l.one_sync_off())
+    }
+
+    /// SKEW-STALE-READ: sets this windowless process's gate and settled check (once; a second call is ignored). Set at
+    /// a product start, before any META read is served.
+    pub(crate) fn set_windowless(&self, w: Arc<super::membership::Windowless>) {
+        let _ = self.windowless.set(w);
+    }
+
+    /// SKEW-STALE-READ: this windowless process's gate and settled check, once set.
+    pub(crate) fn windowless(&self) -> Option<Arc<super::membership::Windowless>> {
+        self.windowless.get().cloned()
     }
 
     /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT
@@ -1701,6 +1718,9 @@ impl BenchAck {
         match meta_read(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             Some(_) if self.replay_pending() => false,
+            // SKEW-STALE-READ: another member may hold one-sync acks no window lists (or this node's membership is not
+            // judged yet): refused as the replay's (retryable), never a stale answer
+            Some(_) if self.windowless.get().is_some_and(|w| !w.gate.clear()) => false,
             Some(r) => {
                 let bound = bound.min(READ_BARRIER);
                 // S6.25 (q77): this node's pending publications of the keys the read names, never the whole bucket

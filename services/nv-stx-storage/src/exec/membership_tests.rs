@@ -261,6 +261,7 @@ fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
         create: true,
         release_after: T,
         pending: None,
+        windowless: None,
     }
 }
 

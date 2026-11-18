@@ -1011,19 +1011,42 @@ pub(crate) async fn product_prestart(
                     )
                     .await
                     .apply(ack);
+                    // SKEW-STALE-READ: a product start keeps no NodeWindow rows: its META reads wait on its membership
+                    // gate (Unread until the first record read), set before the META host serves anything
+                    let weak = Arc::downgrade(ack);
+                    ack.set_windowless(Arc::new(crate::exec::membership::Windowless {
+                        gate: crate::exec::membership::PeerGate::unread(),
+                        settled: Arc::new(move || {
+                            weak.upgrade()
+                                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+                        }),
+                    }));
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
                 }
-                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node (read once,
-                // bounded); no record, a failed read or no entry leaves it off: no lease, no fence, no thread
+                // SKEW-STALE-READ (P3 slice 1): membership runs on every one-sync product node (it seeds the record or
+                // adds itself); only a Removed entry leaves it off, and then every PUT takes two-sync and the read
+                // gate stays shut
                 let declared = bench.is_some()
-                    && crate::exec::membership::product_declared(
+                    && crate::exec::membership::product_membership_on(
                         authority.authority().cluster_membership(),
                         service.issuer.node,
                         crate::product_meta::PD_CONNECT_TIMEOUT,
                     )
                     .await;
-                let e = e.with_bench(bench).with_product_membership(declared);
+                if !declared && let Some(ack) = &bench {
+                    ack.two_sync_process("the ClusterMembership record names this node Removed");
+                }
+                let holders = match &start.catalog {
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
+                        c.holder_nodes()
+                    }
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
+                };
+                let e = e
+                    .with_bench(bench)
+                    .with_product_membership(declared)
+                    .with_product_holders(holders);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery

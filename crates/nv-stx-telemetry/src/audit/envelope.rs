@@ -989,15 +989,20 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
                 | proto::TopMembershipStatus::Final
                 | proto::TopMembershipStatus::Declared
                 | proto::TopMembershipStatus::Draining
-                | proto::TopMembershipStatus::Removed)
+                | proto::TopMembershipStatus::Removed
+                | proto::TopMembershipStatus::Seeded
+                | proto::TopMembershipStatus::SelfAdded)
         ),
         "details.status",
     )?;
+    // (SKEW-STALE-READ, nv-stx3's R38) SEEDED and SELF_ADDED, a product node's own seed or self-add, take DECLARED's rules
     if matches!(
         status,
         Ok(proto::TopMembershipStatus::Declared
             | proto::TopMembershipStatus::Draining
-            | proto::TopMembershipStatus::Removed)
+            | proto::TopMembershipStatus::Removed
+            | proto::TopMembershipStatus::Seeded
+            | proto::TopMembershipStatus::SelfAdded)
     ) {
         // SEAM-18 INV-TEL-54: (S6.23 M9-2; M9-2b, R28: drain and remove too) an administrator's change is no release: it
         // names the member and the record's epoch only

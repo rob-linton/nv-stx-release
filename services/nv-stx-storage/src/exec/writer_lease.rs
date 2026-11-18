@@ -202,6 +202,10 @@ pub(crate) struct WriterLease {
     /// S6.23 M9-2b: this process's own entry was read Draining or Drained: no new one-sync PUT is admitted
     /// ([`Self::draining`]; set only, SeqCst: `super::membership::drain_pass`'s ordering).
     draining: AtomicBool,
+    /// SKEW-STALE-READ: this windowless process may no longer answer one-sync (it joined beside another member that may
+    /// hold an ack, or saw one join; [`Self::one_sync_off`]; set only, SeqCst, read again by `BenchAck::admit` under its
+    /// state lock, as [`Self::draining`]).
+    one_sync_off: AtomicBool,
     /// S6.23 (the md.cleared_at gate): the ClusterMembership record revision the lease thread read last (0: none or
     /// unread); a change drops the DELETE stamp gate's cache (`super::cleared_at_gate`).
     membership_revision: AtomicU64,
@@ -278,6 +282,7 @@ impl WriterLease {
             rejoin: AtomicBool::new(false),
             rejoin_counts: Mutex::new(super::bench_replay::FinalCounts::default()),
             draining: AtomicBool::new(false),
+            one_sync_off: AtomicBool::new(false),
             membership_revision: AtomicU64::new(0),
             #[cfg(test)]
             last_release: Mutex::new(None),
@@ -499,6 +504,28 @@ impl WriterLease {
     /// S6.23 M9-2b: whether this process's own entry was read Draining or Drained (no new one-sync PUT is admitted).
     pub(crate) fn draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
+    }
+
+    /// SKEW-STALE-READ: this windowless process answers no further PUT one-sync (sticky for the process; one WARN at the
+    /// change naming `why`). Answers whether it was already off (an earlier pass set it: the flag clear's precondition,
+    /// as [`Self::note_draining`]'s for the Drained CAS).
+    pub(crate) fn note_one_sync_off(&self, why: &str) -> bool {
+        // SEAM-05 INV-IO-01: SeqCst, read again by `BenchAck::admit` under its state lock (drain_pass's ordering)
+        let earlier = self.one_sync_off.swap(true, Ordering::SeqCst);
+        if !earlier {
+            tracing::warn!(
+                why,
+                generation = self.generation(),
+                "SKEW-STALE-READ: this node keeps no NodeWindow rows and is not the cluster's only member: its new PUTs \
+                 take two-sync (automatic, no operator action)"
+            );
+        }
+        earlier
+    }
+
+    /// SKEW-STALE-READ: whether this windowless process answers no further PUT one-sync.
+    pub(crate) fn one_sync_off(&self) -> bool {
+        self.one_sync_off.load(Ordering::SeqCst)
     }
 
     /// S6.23 M9-2b: this process's own entry was read Removed while it runs: the lease is lost for good (never acks
@@ -748,10 +775,17 @@ pub(crate) fn renew_and_join(
             &*lease.clock,
             lease.rejoin.load(Ordering::Acquire),
         ) {
-            Ok(draining) => {
+            Ok(joined) => {
                 // S6.23 M9-2b: a restart over a Draining or Drained entry admits no one-sync PUT, from its first ack on
-                if draining {
+                if joined.draining {
                     lease.note_draining();
+                }
+                // SKEW-STALE-READ: a windowless process answers one-sync only as the sole member under its own flag,
+                // from its first ack on
+                if j.windowless.is_some() && !joined.windowless {
+                    lease.note_one_sync_off(
+                        "this node joined beside another member that may hold an ack (or its record's floor is below 2)",
+                    );
                 }
                 lease.note_joined();
                 tracing::info!(
@@ -806,6 +840,14 @@ pub(crate) fn renew_and_join(
                 // S6.23 M9-2b: this process's own Draining, Drained or Removed entry
                 if let Some(stored) = &rec {
                     super::membership::drain_pass(lease, j, stored, r == Renewal::Renewed);
+                    // SKEW-STALE-READ: the read gate, the demotion and the flag clear
+                    super::membership::windowless_pass(lease, j, stored, r == Renewal::Renewed);
+                } else if let Some(w) = j.windowless.as_ref() {
+                    // no record: no entry of this node either (the record was deleted): fail closed
+                    w.gate.set(super::membership::GateState::Unread, &[]);
+                    if lease.joined() {
+                        lease.note_one_sync_off("the cluster membership record is gone");
+                    }
                 }
             }
             Err(e) => {

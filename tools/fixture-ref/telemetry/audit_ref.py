@@ -702,8 +702,9 @@ def validate_member(name, m):
         # (uint32), never a list
         member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
         need(id16(member), "details.member")
-        need(st in (1, 2, 3, 4, 5), "details.status")
-        if st in (3, 4, 5):
+        need(st in (1, 2, 3, 4, 5, 6, 7), "details.status")
+        # (SKEW-STALE-READ, R38) 6 SEEDED and 7 SELF_ADDED, a product node's own seed and self-add, as DECLARED
+        if st in (3, 4, 5, 6, 7):
             # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count;
             # (M9-2b, R28) 4 DRAINING and 5 REMOVED, an administrator's drain and remove, take the same rules
             need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
@@ -1003,6 +1004,9 @@ MEMBERSHIP_RECONCILE = 112
 MEMBERSHIP_DECLARE = 113
 # S6.23 M9-2b: MGT actions 114 `membership.drain` and 115 `membership.remove` (the XO's register)
 MEMBERSHIP_DRAIN, MEMBERSHIP_REMOVE = 114, 115
+# SKEW-STALE-READ (nv-stx3's R38, 18 Nov 2026): MGT actions 133 `membership.seed` and 134 `membership.self_add`: a product
+# storage node's own creation of the record from its catalog, and its own addition of its entry (a system actor)
+MEMBERSHIP_SEED, MEMBERSHIP_SELF_ADD = 133, 134
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -1366,6 +1370,19 @@ def goldens():
     ev.update(event_id=eid(75), occurred_unix_ns=T0 + 75, action=MEMBERSHIP_REMOVE)
     ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 5}}
     g["top-membership-changed-removed"] = ev
+    # SKEW-STALE-READ (nv-stx3's R38): SEEDED, a product storage node that found no record and created it from its
+    # signed catalog (action 133 membership.seed), and SELF_ADDED, one that added its own entry to a record not naming
+    # it (action 134 membership.self_add): written by CP-019 in the 0x22 write's own transaction; storage's system
+    # actor, the member is the writing node itself, no request; field rules as DECLARED
+    ev = _copy(g["kind-top-membership-changed"])
+    ev.update(event_id=eid(84), occurred_unix_ns=T0 + 84, action=MEMBERSHIP_SEED,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": NODE})
+    ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 1, "status": 6}}
+    g["top-membership-changed-seeded"] = ev
+    ev = _copy(ev)
+    ev.update(event_id=eid(85), occurred_unix_ns=T0 + 85, action=MEMBERSHIP_SELF_ADD)
+    ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 3, "status": 7}}
+    g["top-membership-changed-self-added"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -2691,8 +2708,13 @@ def refusals(g):
     # carries no FINAL count and names its release in full; the releasing member is never the member
     mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
     mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
-    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED, so the first value the enum does not define is 6)
-    mutate("refuse-membership-status-6", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=6))
+    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED; SKEW-STALE-READ R38: 6 SEEDED and 7 SELF_ADDED, so
+    # the first value the enum does not define is 8)
+    mutate("refuse-membership-status-8", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=8))
+    # (R38) a SEEDED or SELF_ADDED record names no release either
+    for st_name in ("seeded", "self-added"):
+        mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",
+               "Invalid(details.released_by)", lambda e: mcd(e).update(released_by=PEER))
     # S6.23 M9-2b (R28): a DRAINING or REMOVED record names no release either
     for st_name in ("draining", "removed"):
         mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",
