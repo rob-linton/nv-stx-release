@@ -199,6 +199,7 @@ fn scrub_live(
             namespace_epoch: base.fencing().namespace_epoch,
         }),
         buckets: buckets.iter().map(|b| (b.bucket, b.clone())).collect(),
+        versioned: Default::default(),
     };
     (local, live)
 }
@@ -302,6 +303,15 @@ pub(crate) struct Mem {
     pub(crate) membership_reads: AtomicUsize,
     /// S6.29-P4b: point reads of a NodeWindow `0x1B` row through a transaction.
     pub(crate) window_reads: AtomicUsize,
+    /// S6.23 (XO design B): CP-019's membership fence of a released process, at commit as CP-019 checks it (after
+    /// every read and guard of the transaction, so G3 is decided first): a commit whose write set is not withdraw-only
+    /// (`fence_exemption::withdraw_only`) answers `MD_INSTANCE_FENCED` with nothing written. `false`: no fence.
+    pub(crate) fenced: std::sync::atomic::AtomicBool,
+    /// S6.23 (XO ruling on Q4): every transaction's start timestamp (a DELETE's order stamp); 0 answers 1, as before.
+    pub(crate) start_ts: std::sync::atomic::AtomicU64,
+    /// S6.23 (the md.cleared_at gate, C1): the ClusterMembership record revision a transaction reads
+    /// (`GuardedTxn::cluster_membership_revision`); 0 answers no record.
+    pub(crate) membership_revision: std::sync::atomic::AtomicU64,
 }
 
 /// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
@@ -585,7 +595,13 @@ impl MemTxn<'_> {
 
 impl GuardedTxn for MemTxn<'_> {
     fn start_ts(&self) -> u64 {
-        1
+        self.mem.start_ts.load(Ordering::SeqCst).max(1)
+    }
+    fn cluster_membership_revision(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<u64>, MdError>> + Send {
+        let r = self.mem.membership_revision.load(Ordering::SeqCst);
+        async move { Ok((r != 0).then_some(r)) }
     }
     fn get<R: Record>(
         &mut self,
@@ -1036,6 +1052,36 @@ impl MemTxn<'_> {
                     let mut body = Vec::new();
                     m.body().encode_body(&mut body)?;
                     set.push((m.key().encode(&self.scope)?, Some(body), true));
+                }
+                // S6.23 (XO design B): the membership fence, as CP-019's commit checks it, with its one exemption
+                if self.mem.fenced.load(Ordering::SeqCst) {
+                    use nv_stx_cp_019_tikv_metadata::fence_exemption::{
+                        FencedWrite, withdraw_only,
+                    };
+                    let ns = (
+                        self.scope
+                            .tenant_id()
+                            .map(|t| *t.as_bytes())
+                            .unwrap_or_default(),
+                        self.scope
+                            .namespace_id()
+                            .map(|n| *n.as_bytes())
+                            .unwrap_or_default(),
+                    );
+                    let exempt = withdraw_only(
+                        set.iter().map(|(k, v, a)| FencedWrite {
+                            key: k,
+                            put: v.as_deref(),
+                            absent: *a,
+                        }),
+                        ns,
+                    );
+                    if exempt.is_err() {
+                        return Err(nv_stx_errors::NvStxError::builder(
+                            nv_stx_errors::md::MD_INSTANCE_FENCED,
+                        )
+                        .build());
+                    }
                 }
                 *self.mem.last_writes.lock().unwrap() = set;
             }

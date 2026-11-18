@@ -3607,8 +3607,16 @@ mod bed_view {
         }
     }
 
-    /// A's NsPolicy stripe 0 at generation 4 and A's bucket `BUCKET` in `state`, as real encoded records.
+    /// A's NsPolicy stripe 0 at generation 4 and A's bucket `BUCKET` in `state`, Unversioned, as real encoded records.
+    /// S6.24 slice 1: the permit view now reads the bucket's versioning, and one-sync answers an Unversioned bucket's
+    /// PUT as before (an Enabled one's only in a bed build, [`store_versioned`]), so the harness's default bucket is the
+    /// one main's one-sync tests model.
     pub(super) fn store(state: BucketState) -> MemPolicyStore {
+        store_versioned(state, Versioning::Unversioned as i32)
+    }
+
+    /// [`store`] with A's bucket's stored versioning `versioning`.
+    pub(super) fn store_versioned(state: BucketState, versioning: i32) -> MemPolicyStore {
         let mut m = MemPolicyStore::default();
         let key = PolicyStripeKey {
             scope: StripeScope::Namespace,
@@ -3623,7 +3631,11 @@ mod bed_view {
         }
         .encode_in(&ns(A))
         .unwrap();
-        let value = encode_owned(&ns(A), &key, &bucket_record(state)).unwrap();
+        let record = BucketRecord {
+            versioning,
+            ..bucket_record(state)
+        };
+        let value = encode_owned(&ns(A), &key, &record).unwrap();
         m.insert(key, value);
         m
     }
@@ -3795,6 +3807,34 @@ mod bed_view {
         let fx = fixture_with(ReadAudit::Required);
         let reads = ExecReads::new(store(BucketState::Active), &fx);
         assert!(!view_of(&reads, &peer(&[A]), A).reads_need_no_audit());
+    }
+
+    /// S6.24 slice 1 (a), over real CP-019 reads of A's BucketRecord in the Dispatch's view: the view carries the
+    /// bucket's stored `versioning` from the same snapshot as its context (Enabled, Suspended, Unversioned exactly);
+    /// DENY: no bucket answered (a Deleting bucket, another namespace's view) carries `0`, never another state's value.
+    #[test]
+    fn s624_the_view_carries_the_buckets_versioning() {
+        let fx = fixture();
+        for v in [
+            Versioning::Unversioned,
+            Versioning::Enabled,
+            Versioning::Suspended,
+        ] {
+            let reads = ExecReads::new(store_versioned(BucketState::Active, v as i32), &fx);
+            let view = view_of(&reads, &peer(&[A, B]), A);
+            assert_eq!(view.bucket_versioning(), v as i32, "{v:?}");
+            assert_eq!(reads.store().snapshots(), 1, "{v:?}: one snapshot");
+            assert_eq!(view_of(&reads, &peer(&[A, B]), B).bucket_versioning(), 0);
+        }
+        let enabled = Versioning::Enabled as i32;
+        let reads = ExecReads::new(store_versioned(BucketState::Deleting, enabled), &fx);
+        let view = view_of(&reads, &peer(&[A]), A);
+        assert_eq!(view.bucket(&ns(A), tid(BUCKET)), None);
+        assert_eq!(
+            view.bucket_versioning(),
+            0,
+            "a Deleting bucket is no bucket"
+        );
     }
 
     /// PRESERVE: the view answers its own scope's real values, from exactly one snapshot. DENY: another namespace of
@@ -5306,6 +5346,7 @@ mod put_admit_gate {
                 release_digest: digest,
                 slot: None,
                 committed: false,
+                output_grant: None,
                 capabilities: Vec::new(),
                 webhooks: None,
                 pre_publish: false,
@@ -5821,6 +5862,7 @@ mod put_admit_gate {
             release_digest: DIGEST,
             slot: None,
             committed: false,
+            output_grant: None,
             capabilities: Vec::new(),
             webhooks: None,
             pre_publish: false,
@@ -5890,6 +5932,7 @@ mod put_admit_gate {
             release_digest,
             slot: None,
             committed: false,
+            output_grant: None,
             capabilities: Vec::new(),
             webhooks: None,
             pre_publish: false,
@@ -5998,6 +6041,7 @@ mod put_admit_gate {
             release_digest: digest,
             slot: None,
             committed: false,
+            output_grant: None,
             capabilities: Vec::new(),
             webhooks: None,
             pre_publish: false,

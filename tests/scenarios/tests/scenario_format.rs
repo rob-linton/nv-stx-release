@@ -323,6 +323,54 @@ fn every_shipped_scenario_sits_under_a_registered_seam_code() {
         found.contains(&"lk/single-member-race".to_owned()),
         "the writer-lock race scenario was not discovered: {found:?}"
     );
+    assert!(
+        found.contains(&"io/storage-restart-read-back".to_owned()),
+        "the tier-B example was not discovered: {found:?}"
+    );
+}
+
+/// The tier-B class's failpoint rule names a failpoint by its owning seam's code (SEAM-17 §3.18.6): its code list is
+/// exactly the registry's, read independently of it.
+#[test]
+fn the_failpoint_seam_codes_are_the_registry_codes() {
+    let registry: std::collections::BTreeSet<String> = registry_codes().into_values().collect();
+    let ours: std::collections::BTreeSet<String> = nv_stx_scenarios::scenario::SEAM_CODES
+        .iter()
+        .map(|c| (*c).to_owned())
+        .collect();
+    assert_eq!(ours, registry);
+}
+
+/// The shipped tier-B example: class tier-b, two os-service faults on one target that restore what they change, each
+/// with a precheck naming the passing GET before them, and only public `/v1` management routes.
+#[test]
+fn the_tier_b_example_parses() {
+    use nv_stx_scenarios::scenario::{Class, FaultAction, FaultController};
+    let sc = Scenario::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/io/storage-restart-read-back/scenario.toml"
+    )))
+    .unwrap();
+    assert_eq!(sc.class, Some(Class::TierB));
+    let faults: Vec<_> = sc.steps.iter().filter(|s| s.op == Op::Fault).collect();
+    assert_eq!(
+        faults
+            .iter()
+            .map(|s| (s.controller, s.action))
+            .collect::<Vec<_>>(),
+        [
+            (Some(FaultController::OsService), Some(FaultAction::Stop)),
+            (Some(FaultController::OsService), Some(FaultAction::Start))
+        ]
+    );
+    for f in &faults {
+        let pre = f.positive_precheck.as_ref().unwrap();
+        assert_eq!(pre.step, "get-before");
+    }
+    assert!(sc.tier_b_errors().is_empty());
+    for s in sc.steps.iter().filter(|s| s.op == Op::Mgmt) {
+        assert!(s.path.as_deref().unwrap().starts_with("/v1/"));
+    }
 }
 
 // Actors, `via`, `id` and `negative` (WP-D3-01 task 3). Each DENY edits the shipped isolation scenario, so the PRESERVE
