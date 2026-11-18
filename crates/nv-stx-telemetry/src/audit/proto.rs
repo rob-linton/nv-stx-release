@@ -612,6 +612,9 @@ pub mod audit_details {
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
+        /// 0x00080014 `ext.job.finished` (SEAM-16; S3.7 task 4a).
+        #[prost(message, tag = "524308")]
+        ExtJobFinished(super::ExtJobFinished),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -1960,6 +1963,60 @@ pub struct ExtInstallationRevoked {
     /// [`ExtTeardownMode`]: the revoke's `mode` as asked for (`Drain` or `Cancel`); recorded only, no stop path yet.
     #[prost(enumeration = "ExtTeardownMode", tag = "5")]
     pub mode: i32,
+}
+
+/// `ExtJobOutcome` (S3.7 task 4a): how a hook delivery job ended (SEAM-16 §3.18.1); closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtJobOutcome {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// 1: succeeded.
+    Succeeded = 1,
+    /// 2: dead-letter (refused for good, or its attempts spent).
+    DeadLetter = 2,
+    /// 3: cancelled.
+    Cancelled = 3,
+}
+
+/// `ExtJobFinished` (SEAM-16; S3.7 task 4a): the details of `ext.job.finished`, the job step that ended a hook
+/// delivery job, written in that step's transaction. IDs, generations, counts and closed code names only: no object
+/// key, user metadata or payload (CT-TEL-12).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtJobFinished {
+    /// 16 bytes, the SEAM-02 `JobId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+    /// The catalogue hook the job delivered (1-64 bytes, `[a-z][a-z0-9.-]*`).
+    #[prost(string, tag = "2")]
+    pub hook: String,
+    /// [`ExtJobOutcome`], never `Unspecified`.
+    #[prost(enumeration = "ExtJobOutcome", tag = "3")]
+    pub outcome: i32,
+    /// `DeadLetter` only: the SEAM-20 code name that ended the job; empty otherwise.
+    #[prost(string, tag = "4")]
+    pub outcome_code: String,
+    /// The job's fence when it ended.
+    #[prost(uint64, tag = "5")]
+    pub lease_fence: u64,
+    /// The attempts spent (0 for a job cancelled before its first claim).
+    #[prost(uint32, tag = "6")]
+    pub attempts: u32,
+    /// The authorised dead-letter replays before this end.
+    #[prost(uint32, tag = "7")]
+    pub replays: u32,
+    /// Empty, or 16 bytes, the SEAM-02 `PluginBindingId`.
+    #[prost(bytes = "vec", tag = "8")]
+    pub binding_id: Vec<u8>,
+    /// At least 1 with a `binding_id`, 0 exactly when it is empty.
+    #[prost(uint64, tag = "9")]
+    pub binding_generation: u64,
+    /// Empty, or 16 bytes, the `CommitId` of the publication the delivered event announced.
+    #[prost(bytes = "vec", tag = "10")]
+    pub input_commit_id: Vec<u8>,
+    /// Empty, or 16 bytes, the `InternalGenerationId` of the job's derived output.
+    #[prost(bytes = "vec", tag = "11")]
+    pub output_generation: Vec<u8>,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

@@ -755,6 +755,22 @@ def validate_member(name, m):
         need(m.get("prior_state", 0) == STATE_ACTIVE, "details.prior_state")
         need(m.get("revocation_floor", 0) >= 1, "details.revocation_floor")
         need(m.get("mode", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.mode")
+    elif name == "ext_job_finished":
+        # S3.7 task 4a: the job, its hook, a closed outcome (a code name for a dead-letter only), the binding pair and
+        # the optional input commit and output generation; nothing of the object (CT-TEL-12)
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(re.fullmatch(r"[a-z][a-z0-9.-]{0,63}", m.get("hook", "")) is not None, "details.hook")
+        out = m.get("outcome", 0)
+        need(out in (JOB_SUCCEEDED, JOB_DEAD_LETTER, JOB_CANCELLED), "details.outcome")
+        code = m.get("outcome_code", "")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None if out == JOB_DEAD_LETTER else code == "",
+             "details.outcome_code")
+        b, bg = m.get("binding_id", b""), m.get("binding_generation", 0)
+        need(bg == 0 if b == b"" else (id16(b) and bg >= 1), "details.binding_id")
+        c = m.get("input_commit_id", b"")
+        need(c == b"" or id16(c), "details.input_commit_id")
+        o = m.get("output_generation", b"")
+        need(o == b"" or id16(o), "details.output_generation")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
                   "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
@@ -1087,6 +1103,12 @@ TEARDOWN_DRAIN, TEARDOWN_CANCEL = 1, 2  # ExtTeardownMode
 # the revoke writer: POST /v1/system/plugin-installations/{installation_id}/revoke revoked an active installation
 # (ExtInstallationRevoked); action 77 = system.plugin_installations.revoke; the target is the installation
 K_INST_REVOKED = 0x0008000B
+# S3.7 task 4a (nv-stx3's SEAM-18 allocation of 18 November 2026): a hook delivery job ended, written by storage in the
+# job step's own T1 transaction (outbox partition 0); action 131 (no route drives it); the target is the bucket
+K_JOB_FINISHED, JOB_FINISHED_ACTION = 0x00080014, 131
+JOB_SUCCEEDED, JOB_DEAD_LETTER, JOB_CANCELLED = 1, 2, 3  # ExtJobOutcome
+HOOK_JOB = bytes.fromhex("6a620000000000000000000000000020")
+HOOK_BINDING = bytes.fromhex("70620000000000000000000000000021")
 PLUGIN_INSTALLATIONS_REVOKE = 77
 # S2.7 3e B1: the plugin form of POST /v1/system/plugin-installations journalled a plugin's version-5 installed record
 # (ExtInstallationChange: instance "plugin", generation 1, no code); action 73, the create row's
@@ -1294,6 +1316,25 @@ def goldens():
               details={"io_replay_record_quarantined": {"segment_id": SEGMENT, "offset": 4096, "len": 0,
                                                         "reason_code": 0x04000001}})
     g["kind-io-replay-record-quarantined-scan"] = ev
+    # S3.7 task 4a: ext.job.finished, the storage job step that ended a hook delivery job (T1, partition 0; system
+    # actor, never a principal; the target is the bucket). Succeeded under a binding, and dead-lettered with its code.
+    for n, name, details in (
+            (84, "kind-ext-job-finished", {
+                "job_id": HOOK_JOB, "hook": "object.committed", "outcome": JOB_SUCCEEDED, "lease_fence": 3,
+                "attempts": 1, "binding_id": HOOK_BINDING, "binding_generation": 2, "input_commit_id": COMMIT,
+                "output_generation": GENERATION}),
+            (85, "kind-ext-job-finished-dead-letter", {
+                "job_id": HOOK_JOB, "hook": "object.committed", "outcome": JOB_DEAD_LETTER,
+                "outcome_code": "ERR_DEPENDENCY_UNAVAILABLE", "lease_fence": 6, "attempts": 5, "replays": 1,
+                "input_commit_id": COMMIT})):
+        ev = base(n, K_JOB_FINISHED)
+        ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "storage"}},
+                  target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+                  action=JOB_FINISHED_ACTION, details={"ext_job_finished": details})
+        ev.pop("request_id", None)
+        g[name] = ev
     # S6.23 D2-2: io.object.withdrawn, a given-up one-sync PUT withdrawn by a committed DELETE of its key (same stream)
     ev = base(61, K_WITHDRAWN)
     ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
@@ -2654,6 +2695,30 @@ def refusals(g):
            lambda e: e["details"]["io_replay_record_quarantined"].update(reason_code=0))
     mutate("refuse-quarantined-commit-without-generation", q, "Invalid(details.commit_id)",
            lambda e: e["details"]["io_replay_record_quarantined"].update(internal_generation=b""))
+    # S3.7 task 4a: ExtJobFinished's job, hook, closed outcome, code (dead-letter only) and binding pair
+    jf, jfw = "kind-ext-job-finished", "ext_job_finished"
+    mutate("refuse-job-finished-id-zero", jf, "Invalid(details.job_id)",
+           lambda e: e["details"][jfw].update(job_id=bytes(16)))
+    mutate("refuse-job-finished-hook-key-like", jf, "Invalid(details.hook)",
+           lambda e: e["details"][jfw].update(hook="photos/2026/a.jpg"))
+    mutate("refuse-job-finished-outcome-unspecified", jf, "Invalid(details.outcome)",
+           lambda e: e["details"][jfw].update(outcome=0))
+    mutate("refuse-job-finished-outcome-4", jf, "Invalid(details.outcome)",
+           lambda e: e["details"][jfw].update(outcome=4))
+    mutate("refuse-job-finished-code-on-success", jf, "Invalid(details.outcome_code)",
+           lambda e: e["details"][jfw].update(outcome_code="ERR_INTERNAL"))
+    mutate("refuse-job-finished-dead-letter-no-code", "kind-ext-job-finished-dead-letter",
+           "Invalid(details.outcome_code)", lambda e: e["details"][jfw].pop("outcome_code"))
+    mutate("refuse-job-finished-dead-letter-free-text", "kind-ext-job-finished-dead-letter",
+           "Invalid(details.outcome_code)", lambda e: e["details"][jfw].update(outcome_code="provider said no"))
+    mutate("refuse-job-finished-binding-generation-zero", jf, "Invalid(details.binding_id)",
+           lambda e: e["details"][jfw].update(binding_generation=0))
+    mutate("refuse-job-finished-generation-without-binding", jf, "Invalid(details.binding_id)",
+           lambda e: e["details"][jfw].pop("binding_id"))
+    mutate("refuse-job-finished-commit-15", jf, "Invalid(details.input_commit_id)",
+           lambda e: e["details"][jfw].update(input_commit_id=COMMIT[:15]))
+    mutate("refuse-job-finished-output-zero", jf, "Invalid(details.output_generation)",
+           lambda e: e["details"][jfw].update(output_generation=bytes(16)))
     sup = "kind-io-publication-superseded"
     ns_scope = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
     # never a namespace or tenant stream (integrity alarm: system-only, never fanned out)

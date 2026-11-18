@@ -888,6 +888,20 @@ impl Flat {
                     f.u(&format!("{p}generation"), x.generation);
                     f.s(&format!("{p}code"), &x.code);
                 }
+                Some(Details::ExtJobFinished(x)) => {
+                    let p = f.m("details.ext_job_finished");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.e(&format!("{p}outcome"), x.outcome);
+                    f.s(&format!("{p}outcome_code"), &x.outcome_code);
+                    f.u(&format!("{p}lease_fence"), x.lease_fence);
+                    f.u(&format!("{p}attempts"), u64::from(x.attempts));
+                    f.u(&format!("{p}replays"), u64::from(x.replays));
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.b(&format!("{p}input_commit_id"), &x.input_commit_id);
+                    f.b(&format!("{p}output_generation"), &x.output_generation);
+                }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
                     f.s(&format!("{p}instance"), &x.instance);

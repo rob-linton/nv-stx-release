@@ -318,6 +318,7 @@ message AuditDetails {
     ExtInstallationRemoved ext_installation_removed = 524298;         // 0x0008000A, SEAM-16 (S2.2 task 5d-a)
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
+    ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
@@ -1037,6 +1038,31 @@ message ExtInstallationRevoked {
   InstallStateCode prior_state = 3;             // the effective state read in the revoking transaction (ACTIVE)
   uint64 revocation_floor = 4;                  // >= 1: the node-scope floor the record holds, never lowered
   ExtTeardownMode mode = 5;                     // DRAIN or CANCEL, as asked for (recorded only: no stop path yet)
+}
+
+// How a hook delivery job ended (SEAM-16 §3.18.1). Closed and append-only; 0 is refused.
+enum ExtJobOutcome {
+  EXT_JOB_OUTCOME_UNSPECIFIED = 0;
+  EXT_JOB_OUTCOME_SUCCEEDED = 1;
+  EXT_JOB_OUTCOME_DEAD_LETTER = 2;              // refused for good, or its attempts spent
+  EXT_JOB_OUTCOME_CANCELLED = 3;
+}
+
+// ext.job.finished (S3.7 task 4a; nv-stx3's SEAM-18 allocation of 18 November 2026): the job step that ended a hook
+// delivery job, in its own transaction (T1, outbox partition 0). The bucket is target.resource_id. IDs, generations,
+// counts and closed code names only: no object key, user metadata or payload (CT-TEL-12).
+message ExtJobFinished {
+  bytes job_id = 1;                             // 16 B, the SEAM-02 JobId, never all-zero
+  string hook = 2;                              // the catalogue hook the job delivered (1-64 B, [a-z][a-z0-9.-]*)
+  ExtJobOutcome outcome = 3;                    // never UNSPECIFIED
+  string outcome_code = 4;                      // DEAD_LETTER only: the SEAM-20 code name that ended it; else empty
+  uint64 lease_fence = 5;                       // the job's fence when it ended
+  uint32 attempts = 6;                          // the attempts spent; 0 for a job cancelled before its first claim
+  uint32 replays = 7;                           // the authorised dead-letter replays before this end
+  bytes binding_id = 8;                         // empty, or 16 B, the SEAM-02 PluginBindingId
+  uint64 binding_generation = 9;                // >= 1 with a binding_id, 0 exactly when binding_id is empty
+  bytes input_commit_id = 10;                   // empty, or 16 B, the CommitId of the publication the event announced
+  bytes output_generation = 11;                 // empty, or 16 B, the InternalGenerationId of its derived output
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

@@ -447,6 +447,24 @@ details_schema = "audit-event.v1.proto#ExtInstallationChange"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MKT §8 L269 (package lifecycle audited); SEAM-19 §3.17 (installation records)"
 
+# `finished` (S3.7 task 4a, WP-D2-07; nv-stx3's SEAM-18 allocation of 18 November 2026, conditions 1-6): a hook
+# delivery job ended (SEAM-16 §3.18.1): `succeeded`, `dead_letter` (a refusal, or its attempts spent) or `cancelled`.
+# Written by nv-stx-storage on the namespace's T1 stream, outbox partition 0, in the same transaction as the job step
+# that ends the job, and only in that step: a re-run of the step on an ended job is refused and writes nothing, so a
+# job end has exactly one event. A2, not A1: the job's durable record is the authority and is written first in the
+# transaction, which the audit event only joins; nothing answers a client. An authorised dead-letter replay that ends the
+# job again writes one more event, with `replays` naming the run. The actor is the system service `storage`; the target
+# is the event's bucket (resource_kind "bucket"); `action` 131 (nv-stx3's allocation: no route drives it). Details: IDs, generations, counts and closed code names only; no
+# object key, user metadata or payload (CT-TEL-12).
+[[kind]]
+code           = 0x00080014
+name           = "ext.job.finished"
+stream         = "namespace"
+requirement    = "A2"
+details_schema = "audit-event.v1.proto#ExtJobFinished"
+owner_seam     = "SEAM-16"
+arch_source    = "MKT L485 (durable job: retry/dead-letter and cancellation state); MKT §12 L622 (committed required jobs are never silently dropped; durable processing/audit events stay distinct); SEAM-16 §3.18.1 (job states)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the

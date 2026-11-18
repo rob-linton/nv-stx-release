@@ -321,6 +321,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
         (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
+        (kinds::EXT_JOB_FINISHED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
@@ -433,6 +434,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationRemoved(_) => kinds::EXT_INSTALLATION_REMOVED,
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
         Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
+        Details::ExtJobFinished(_) => kinds::EXT_JOB_FINISHED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
@@ -947,6 +949,51 @@ fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), Audi
             Ok(proto::ExtTeardownMode::Drain | proto::ExtTeardownMode::Cancel)
         ),
         "details.teardown",
+    )
+}
+
+/// `ExtJobFinished` (S3.7 task 4a): a 16-byte job ID that is not all-zero, a catalogue hook name (1-64 bytes,
+/// `[a-z][a-z0-9.-]*`), an outcome that is not `Unspecified`, an outcome code that is a SEAM-20 code name for a
+/// dead-letter and empty otherwise, a binding ID of 16 bytes with a generation of at least 1 or neither, and an input
+/// commit and output generation each empty or 16 bytes. Nothing else (CT-TEL-12: no key, metadata or payload).
+fn job_finished_ok(j: &proto::ExtJobFinished) -> Result<(), AuditCodecError> {
+    ensure(id16(&j.job_id), "details.job_id")?;
+    let h = j.hook.as_bytes();
+    ensure(
+        (1..=64).contains(&h.len())
+            && h.first().is_some_and(u8::is_ascii_lowercase)
+            && h.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-'),
+        "details.hook",
+    )?;
+    let dead = match proto::ExtJobOutcome::try_from(j.outcome) {
+        Ok(proto::ExtJobOutcome::DeadLetter) => true,
+        Ok(proto::ExtJobOutcome::Succeeded | proto::ExtJobOutcome::Cancelled) => false,
+        _ => return Err(AuditCodecError::Invalid("details.outcome")),
+    };
+    ensure(
+        if dead {
+            error_code_ok(&j.outcome_code)
+        } else {
+            j.outcome_code.is_empty()
+        },
+        "details.outcome_code",
+    )?;
+    ensure(
+        if j.binding_id.is_empty() {
+            j.binding_generation == 0
+        } else {
+            id16(&j.binding_id) && j.binding_generation >= 1
+        },
+        "details.binding_id",
+    )?;
+    ensure(
+        j.input_commit_id.is_empty() || id16(&j.input_commit_id),
+        "details.input_commit_id",
+    )?;
+    ensure(
+        j.output_generation.is_empty() || id16(&j.output_generation),
+        "details.output_generation",
     )
 }
 
@@ -1605,6 +1652,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtPackageStagedRemoved(r) => staged_removed_ok(r),
         Details::ExtInstallationRemoved(r) => installation_removed_ok(r),
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
+        Details::ExtJobFinished(j) => job_finished_ok(j),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")
