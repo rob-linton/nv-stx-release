@@ -114,7 +114,7 @@ fn system_scope() -> nv_stx_telemetry::audit::proto::TelemetryScope {
 }
 
 /// Everything of the write's `mgt.system.ingress_group_updated` event but its revisions, which only the transaction
-/// reads (kind 0x0007001C, T2, the system stream).
+/// reads (kind 0x0007001D, T2, the system stream).
 pub(super) struct IngressGroupEvent {
     pub(super) event_id: [u8; 16],
     pub(super) node: [u8; 16],

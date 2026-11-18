@@ -128,7 +128,7 @@ pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
 pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 
 /// `mgt.system.ingress_group_updated` (owner SEAM-17).
-pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001C;
+pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;

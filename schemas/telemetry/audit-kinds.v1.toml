@@ -811,10 +811,10 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADM
 # administrative stream (partition 0) by `append_admin_audit`, in the group write's own transaction (the #2382 shape);
 # never sampled. Actor the dispatch's principal, target the group (`resource_kind` "ingress_group"). Details: the
 # group's ID, the prior record revision (0 on a create), the new one and `created`; the revisions are also field 16. No
-# address, hostname, alias or SNI of the body. Code 0x0007001C: 0x00070017 is #2821's and 0x00070019-1B are held by open
-# PR branches (lane nv-stx8's re-check, 18 November 2026; the ruling named 0x00070017).
+# address, hostname, alias or SNI of the body. Code 0x0007001D: 0x00070017 is #2821's, 0x00070019-1B are held by open PR branches
+# and 0x0007001C is reserved for nv-stx6's mgt.namespace.job_requested (SEAM-18 ledger; nv-stx3, 18 November 2026).
 [[kind]]
-code           = 0x0007001C
+code           = 0x0007001D
 name           = "mgt.system.ingress_group_updated"
 stream         = "administrative"
 requirement    = "A1"
