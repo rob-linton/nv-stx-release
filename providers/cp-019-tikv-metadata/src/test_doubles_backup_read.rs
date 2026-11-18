@@ -189,6 +189,73 @@ pub fn principal_row(m: &mut MemPolicyStore, who: u8, state: u32, generation: u6
     );
 }
 
+/// (S3.9 slice 5b B2) The system-scope Session `0x28` key of session `id`.
+#[must_use]
+#[allow(clippy::unwrap_used)]
+pub fn session_key(id: [u8; 16]) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(
+        AdminScope::System,
+        nv_stx_metadata::authority::FAMILY_SESSION,
+    )
+    .unwrap();
+    k.id(&id).unwrap();
+    k.finish().unwrap()
+}
+
+/// (S3.9 slice 5b B2) Session `id` of `who` (homed in the tenant), in `state`, issued at principal state `generation`:
+/// a system row (no owner tenant or namespace), as the cluster session issue stores it.
+#[allow(clippy::unwrap_used)]
+pub fn session_row(m: &mut MemPolicyStore, id: [u8; 16], who: u8, state: u32, generation: u64) {
+    use nv_stx_metadata::records::cluster_session::ClusterSessionRecord;
+    type R = ClusterSessionRecord;
+    let t0 = 1_800_000_000_000;
+    let record = ClusterSessionRecord {
+        session_id: id.to_vec(),
+        principal_id: vec![who; 16],
+        home_tenant_id: TENANT.to_vec(),
+        cluster_id: vec![0x0c; 16],
+        realm_id: vec![0x71; 16],
+        provider_instance_id: vec![],
+        provider_generation: 0,
+        aal: 2,
+        factors: 3,
+        auth_time_ms: t0,
+        principal_state_generation: generation,
+        access_hash: vec![0xA5; 32],
+        access_expires_at_ms: t0 + 15 * 60_000,
+        refresh_hash: vec![0xB6; 32],
+        refresh_seq: 0,
+        prior_refresh: vec![],
+        idle_expires_at_ms: t0 + 60 * 60_000,
+        absolute_expires_at_ms: t0 + 12 * 3_600_000,
+        state,
+        revoke_reason: 0,
+        restriction: 0,
+        mapped_groups: vec![],
+        commit_id: Vec::new(),
+    };
+    let key = session_key(id);
+    let mut body = Vec::new();
+    record.encode_body(&mut body).unwrap();
+    let header = ValueHeader {
+        domain: <R as Record>::DOMAIN,
+        family: <R as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <R as Record>::SCHEMA_ID,
+        schema_version: <R as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [0; 16],
+        owner_namespace: [0; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    let bytes = encode_value(&kh, &header, &body).unwrap();
+    crate::authority::decode_record::<R>(&key, &bytes).unwrap();
+    m.insert(key, bytes);
+}
+
 /// The cp-005 E-11 Destination `d` with the SEAM-24 profile bytes `profile`.
 #[must_use]
 pub fn destination(d: [u8; 16], profile: Vec<u8>) -> Destination {

@@ -77,6 +77,9 @@ pub mod tenant_create;
 pub mod backup_policy;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
+/// S3.9 slice 5b B2: one `job.requested` job's source-context mint transaction (purpose 45): its pinned reads, its
+/// T1 audit row and its dedupe marker.
+pub mod job_mint;
 /// S3.9 slice 5: one job request's idempotency record, T1 audit row and `job.requested` event (purpose 43).
 pub mod jobs_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
