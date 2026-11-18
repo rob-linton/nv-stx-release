@@ -2657,7 +2657,8 @@ pub(crate) fn connect_and_run(
                 }
             }
         };
-        // boxed: the scenario future outgrew clippy's large_futures bound when MetadataScope gained a field (S4.7 slice 5)
+        // boxed: the scenario future holds every scope it builds and outgrew clippy's large_futures bound when
+        // MetadataScope gained a field (S4.7 slice 5)
         tokio::time::timeout(limit, Box::pin(all))
             .await
             .unwrap_or_else(|_| {
@@ -3215,7 +3216,8 @@ pub(crate) async fn run(
     out.push(("s6_foreign_stamp_refused", s6));
 
     // S7: the inline page and the RecordDirectory entry, written in the publication transaction (SEAM-05 E3, E9)
-    let s7 = async {
+    // boxed (clippy large_futures): the scope grew with S2.7's binding/installation fields and S4.19's usage prefix
+    let s7 = Box::pin(async {
         let manifest = ids(ManifestId::from_bytes(run_bytes(0x4D)?), "manifest")?;
         let record = ids(RecordId::from_bytes(run_bytes(0x5E)?), "record")?;
         let page =
@@ -3307,7 +3309,7 @@ pub(crate) async fn run(
             Err(e) => Err(format!("R9 refusal {:?}", e.code())),
             Ok(()) => Err("an entry was accepted under another record's key".into()),
         }
-    }
+    })
     .await;
     out.push(("s7_inline_page_and_directory", s7));
 
@@ -3403,6 +3405,7 @@ pub(crate) async fn run(
     out.push(("s14_outbox_emit", s14));
     out.push((
         "s15_audit_sealer_reads",
+        // boxed: the scope fields of the binding and installation grants grew this future past clippy's large_futures bound
         Box::pin(s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1)).await,
     ));
     out.push(("s31_scoped_scan", s31_scoped_scan(auth, &a, &b).await));

@@ -160,6 +160,12 @@ pub const EXT_INSTALLATION_REMOVED: u32 = 0x0008_000A;
 /// `ext.installation.revoked` (owner SEAM-16).
 pub const EXT_INSTALLATION_REVOKED: u32 = 0x0008_000B;
 
+/// `ext.binding.created` (owner SEAM-16).
+pub const EXT_BINDING_CREATED: u32 = 0x0008_000C;
+
+/// `ext.tenant_installation.created` (owner SEAM-16).
+pub const EXT_TENANT_INSTALLATION_CREATED: u32 = 0x0008_000D;
+
 /// `ext.installation.installed` (owner SEAM-16).
 pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
 
@@ -781,6 +787,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtInstallationRevoked",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_BINDING_CREATED,
+        name: "ext.binding.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_TENANT_INSTALLATION_CREATED,
+        name: "ext.tenant_installation.created",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtTenantInstallationCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },
