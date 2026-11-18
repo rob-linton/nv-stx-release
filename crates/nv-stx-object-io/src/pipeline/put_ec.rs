@@ -7,8 +7,9 @@
 //! flight per session. S4.12b A1: a body of `n` stripes ([`super::super::ec::ec_limits`]'s even cut; A2: over one page
 //! too, the stream lane, whose members still go to each pool's shared lane) writes its stripes in object order and the
 //! session keeps each written one; [`PutSession::finish`] then encodes one
-//! SEAM-04 §3.12 descriptor per stripe, each with its own `group_sha256`: the SHA-256 of that stripe's data bytes (a
-//! second hasher per stripe; for a one-stripe body that is the engine's own SHA-256 of the body, which it reuses). A
+//! SEAM-04 §3.12 descriptor per stripe with its `group_sha256`: for a one-stripe raw body the engine's own SHA-256 of
+//! the body (reused, no second pass); for a sealed stripe the SHA-256 of its stored ciphertext; for a raw stripe of a
+//! body of several, zero (R-F, operator q44: one SHA-256 per PUT byte; XO ruling of 17 November 2026, option (d)). A
 //! stripe whose buffers find no gather budget within [`super::EC_BUDGET_WAIT`] is refused `IO_ADMISSION_REJECTED` (S3
 //! `503 SlowDown`) before any byte, never written plain.
 
@@ -26,13 +27,14 @@ use nv_stx_format::record::{RecordKind, TLV_CRITICAL, TLV_EC_FRAGMENT, Tlv};
 use nv_stx_format::segment::LaneClass;
 use nv_stx_format::stripe::{
     CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
-    StripeFragment, StripeMember, encode_stripe_descriptor,
+    StripeFragment, StripeMember,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{EcGroupId, RecordId, SecurityDomainId};
 
 use super::super::drive_io::{DriveId, DynDriveIo};
 use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, EcStripeRows, ParityCoder};
+use super::super::stripe_auth::{DescriptorAuth, encode_descriptor};
 use super::{
     EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
     answered_all, bind_store_scope, oldest_deadline, refuse, seal_record_with,
@@ -51,6 +53,8 @@ pub(super) struct EcState<'s> {
     /// S4.12b A1: the stripes this body cuts into (the planned records over `k`).
     stripes: usize,
     written: Vec<Written>,
+    /// S4.12b C2: the host's manifest-auth authenticator, which a sealed stripe's descriptor is tagged with.
+    auth: Option<Arc<dyn DescriptorAuth>>,
 }
 
 /// A written stripe: its ID, its members and their CRCs in member order, the parity records' receipts, and its data
@@ -206,6 +210,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             _hold: hold,
             stripes,
             written: Vec::with_capacity(stripes),
+            auth: None,
         });
         Ok(true)
     }
@@ -213,6 +218,19 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// Whether this session writes erasure-coded stripes (S4.12 slice 1).
     pub fn erasure_coded(&self) -> bool {
         self.ec.is_some()
+    }
+
+    /// S4.12b C2: injects the manifest-auth authenticator this session's stripe descriptors are tagged with (a sealed
+    /// stripe's descriptor is v2 and refuses without one; a raw stripe's is v1 and never tagged). Whether it was set:
+    /// only after [`Self::set_ec`] took the plan.
+    pub fn set_descriptor_auth(&mut self, auth: Arc<dyn DescriptorAuth>) -> bool {
+        match self.ec.as_mut() {
+            Some(s) => {
+                s.auth = Some(auth);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether this session holds a chunked body as a q79 chain ([`PutSession::defer_chained`]): its link records are
@@ -308,8 +326,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         // bytes as its group digest, never the whole object's; a one-stripe body's group is the body, whose digest the
         // engine already takes. S4.12b C1 (SEAM-04 owner's ruling on #2514): a sealed stripe's group, at any N, is its k
         // data members' stored ciphertext in member order, unpadded (the bytes parity covers), so key-less repair can
-        // check it and no plaintext digest reaches the descriptor row (§3.12)
-        let group_sha256 = (s.stripes > 1 || !sealed.is_empty()).then(|| {
+        // check it and no plaintext digest reaches the descriptor row (§3.12).
+        // R-F (operator q44, one SHA-256 per PUT byte; XO ruling of 17 November 2026, option (d)): a RAW stripe of a body
+        // of several stripes takes no group digest (zero, absent): the object's payload_sha256 is the PUT's one SHA-256
+        // pass, and the stripe's integrity rests on its fragments' fragment_crc32c. A sealed stripe keeps its ciphertext
+        // SHA-256, the content its descriptor's manifest-auth tag binds ([ARCH] MVP §10 L633, MKT §6 L244)
+        let group_sha256 = (!sealed.is_empty()).then(|| {
             let mut c = Context::new(&SHA256);
             for p in &payloads {
                 c.update(p);
@@ -543,15 +565,24 @@ fn self_len(n: usize) -> Result<u64, NvStxError> {
     u64::try_from(n).map_err(|_| refuse(err::ERR_INTERNAL))
 }
 
+/// q143 = B: the data members of one stripe of `s` (its `k`), for the session's whole-digest bound
+/// (`PutSession::keep_bound`).
+pub(super) fn data_members(s: &EcState<'_>) -> u64 {
+    u64::from(s.k)
+}
+
 /// The stripes' rows for [`PutSession::finish`]: `None` without an EC plan; with one, every planned stripe written,
 /// each with its SEAM-04 §3.12 descriptor (its owner the session's scope and security domain; its group digest its own
-/// data's SHA-256, or for a one-stripe body the engine's own SHA-256 of the body) and its parity receipts.
+/// data's SHA-256, or for a one-stripe body the engine's own SHA-256 of the body) and its parity receipts. q143 = B: a
+/// one-stripe body is within the session's whole-digest bound, so it always has that digest; `None` there is a wiring
+/// fault (`ERR_INTERNAL`), never a zero group digest.
 pub(super) fn rows(
     ec: Option<&EcState<'_>>,
+    sealed: bool,
     scope: &StoreScope,
     security_domain: SecurityDomainId,
     record_size: u64,
-    sha256: &[u8; 32],
+    sha256: Option<&[u8; 32]>,
     logical_length: u64,
 ) -> Result<Option<EcRows>, NvStxError> {
     let Some(s) = ec else {
@@ -567,7 +598,9 @@ pub(super) fn rows(
     for w in &s.written {
         let group_sha256 = match (w.group_sha256, s.stripes) {
             (Some(g), _) => g,
-            (None, 1) => *sha256,
+            (None, 1) => *sha256.ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            // R-F (XO ruling of 17 November 2026, option (d)): a raw stripe of several has no group digest
+            (None, _) if !sealed => [0u8; 32],
             (None, _) => return Err(refuse(err::ERR_INTERNAL)),
         };
         total = total
@@ -590,7 +623,8 @@ pub(super) fn rows(
             fragments: w.fragments.clone(),
             group_sha256,
         };
-        let descriptor = encode_stripe_descriptor(&d).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        // S4.12b C2 (SEAM-04 §3.12 [ARCH]): a sealed stripe's descriptor is v2 with its manifest-auth tag, a raw one's v1
+        let descriptor = encode_descriptor(&d, sealed, s.auth.as_deref())?;
         stripes.push(EcStripeRows {
             stripe_id: w.stripe_id,
             descriptor,

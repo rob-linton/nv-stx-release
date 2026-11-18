@@ -1215,7 +1215,7 @@ pub fn handle_retire(store: &Store, verified: VerifiedAdminRequest) -> Result<()
     if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
         return Err(refuse(AdminRefusal::Denied));
     }
-    // SEAM-22 §3.7: no complete campaign, no retire (the approval path is not carried): checked before the version is
+    // No complete campaign, no retire (SEAM-22 §3.7; the approval path is not carried): checked before the version is
     // read, so it tells nothing about the key
     let Some(census) = op.census else {
         return Err(refuse(AdminRefusal::ApprovalRequired));
@@ -1394,6 +1394,8 @@ fn facts(
         clearance: ctx.clearance,
         data_backup_dependencies: ctx.backup_key_dependencies,
         retained_kms_backups: ctx.retained_kms_backups,
+        // no source counts stored v2 stripe descriptors yet: a manifest-auth version is refused at guard 3
+        tagged_descriptor_refs: None,
         leases_possibly_live_until: leases,
         requester,
         approvers: approvers.iter().copied().collect(),

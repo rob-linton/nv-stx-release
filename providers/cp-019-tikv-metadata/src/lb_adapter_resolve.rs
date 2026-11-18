@@ -12,7 +12,11 @@
 //!    `Folder` guard is re-read like the others);
 //! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
 //! 6. one snapshot: the context check, the head, the version, the release row and, for an object, the one inline
-//!    manifest page (SEAM-04 `verify_root`), its RecordDirectory rows and the holders;
+//!    manifest page (SEAM-04 `verify_root`), its RecordDirectory rows and the holders. (S4.7 task 3, the M1 pin) With
+//!    `expected_selection` (the oneof of field 8 `expected_generation` and field 9 `expected_none`, `Current` or `Null`
+//!    only), what the head selects must be the same: that version, or still nothing (then the usual concealed answer).
+//!    Any difference is `MD_SELECTION_MOVED` before the version's rows are read: nothing is served, never the pinned
+//!    older version;
 //! 7. the plan, its token sealed by the adapter's long-lived `TokenSealer`, `check_shape` and encode.
 
 use core::num::NonZeroU64;
@@ -27,9 +31,9 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CandidateHolder, LB_READ_PLAN_ENCODED_MAX, LayoutTag, LbReadPlan, LbVerifiedContext,
-    LineageSource, PageSummary, ReadPlanToken, TagEntry, UserMetadataEntry, bucket_name_ok,
-    release_state_from_code,
+    CandidateHolder, EvaluatedSelection, LB_READ_PLAN_ENCODED_MAX, LayoutTag, LbReadPlan,
+    LbVerifiedContext, LineageSource, PageSummary, ReadPlanToken, TagEntry, UserMetadataEntry,
+    bucket_name_ok, release_state_from_code,
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
 use nv_stx_metadata::records::derived_artifact::DerivedArtifact;
@@ -54,9 +58,9 @@ use nv_stx_types::{
 };
 
 use super::{
-    EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, MIXED_VALUE_MAX, PolicySnapshot,
-    PolicyStateStore, Prefetch, ServiceAssignments, error, guard_first_keys, guard_second_keys,
-    malformed, not_assigned, read_guard, read_record, read_records,
+    EndpointDirectory, GuardStandIns, GuardsRead, HolderDirectory, LbAdapter, MIXED_VALUE_MAX,
+    PolicySnapshot, PolicyStateStore, Prefetch, ServiceAssignments, compare_guards, error,
+    guard_first_keys, guard_second_keys, malformed, not_assigned, read_record, read_records,
 };
 
 /// D37: primes `snap` with what [`LbAdapter::build_plan`] reads before the manifest, in two batch rounds: round 1 the
@@ -77,7 +81,7 @@ async fn prime_resolve<P: PolicySnapshot>(
         PublicVersionSelector::Id(t) => Some(t.generation()),
         PublicVersionSelector::Current | PublicVersionSelector::Null => None,
     };
-    prime_object_read(
+    prime_object_read_pinned(
         snap,
         scope,
         req.bucket,
@@ -85,6 +89,7 @@ async fn prime_resolve<P: PolicySnapshot>(
         generation,
         &guard_keys,
         Vec::new(),
+        req.expected_selection,
     )
     .await
 }
@@ -103,6 +108,30 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
     generation: Option<InternalGenerationId>,
     guard_keys: &[PolicyGuardKey],
     extra: Vec<Vec<u8>>,
+) -> Result<(), MdError> {
+    prime_object_read_pinned(
+        snap, scope, bucket, key, generation, guard_keys, extra, None,
+    )
+    .await
+}
+
+/// [`prime_object_read`] for a read pinned to `pin` (S4.7 task 3, the M1 pin; `ResolveRead`'s `expected_selection`):
+/// round 2 primes the head's current version only when it is the pinned one, so a pin the head no longer selects
+/// (another version, or `NoVersion` where a version now is) reads no row of what replaced it (the read is then refused
+/// before any version row).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prime_object_read's seven and the pin; a struct for one private helper adds nothing"
+)]
+async fn prime_object_read_pinned<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: Option<InternalGenerationId>,
+    guard_keys: &[PolicyGuardKey],
+    extra: Vec<Vec<u8>>,
+    pin: Option<EvaluatedSelection>,
 ) -> Result<(), MdError> {
     let version_keys = |generation: InternalGenerationId| {
         [
@@ -154,6 +183,7 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
         && let Some(generation) = <[u8; 16]>::try_from(head.current.as_slice())
             .ok()
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+        && pin.is_none_or(|p| p == EvaluatedSelection::Version(generation))
     {
         second.extend(version_keys(generation));
     }
@@ -161,7 +191,6 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
 }
 use crate::token_seal::TokenRootRing;
 use nv_stx_auth::s3cred::Clock;
-use nv_stx_metadata::lb_adapter::GuardRead;
 
 /// Whether a read failure is a refusal of the stored state (malformed, or owned by another key or scope) rather than
 /// the store's own failure class, which passes through unchanged (a retryable outage is never a lineage verdict).
@@ -171,7 +200,7 @@ fn stored_state_refused(e: &MdError) -> bool {
 
 /// (S3.5 slice 3b-i; SEAM-03 owner's condition 3) An encoded plan within SEAM-08's META-1 carriage bound
 /// ([`LB_READ_PLAN_ENCODED_MAX`]) is answered whole; one past it is refused `MD_BOUND_EXCEEDED`, never truncated. The
-/// shape rules keep every valid plan below it (CT-MD-65: 102,503 bytes at most), so a refusal here means a field grew
+/// shape rules keep every valid plan below it (CT-MD-65: 103,655 bytes at most), so a refusal here means a field grew
 /// past its counted bound: logged with the sizes only.
 ///
 /// # Errors
@@ -426,6 +455,8 @@ async fn lineage_sources<P: PolicySnapshot>(
             bucket_name: record.name,
             key: k.as_bytes().to_vec(),
             version_id,
+            // S4.7 task 3 (the lineage pin): the exact version the row names, found Released above in this snapshot
+            generation: g,
         });
     }
     Ok(sources)
@@ -610,7 +641,9 @@ where
         let generation = match req.version {
             PublicVersionSelector::Id(t) => t.generation(),
             PublicVersionSelector::Current | PublicVersionSelector::Null => {
-                let head = read_record::<ObjectHead, _>(
+                // what the head selects, `None` for nothing (no head, or an empty selection); a selected id that does
+                // not parse is malformed and refused as before
+                let selected = match read_record::<ObjectHead, _>(
                     snap,
                     ObjectHeadKey {
                         bucket: req.bucket,
@@ -619,32 +652,60 @@ where
                     .encode_in(scope)?,
                 )
                 .await?
-                .ok_or_else(concealed)?;
-                let selected = if req.version != PublicVersionSelector::Null {
-                    head.current
-                } else if !head.null_version.is_empty() {
-                    head.null_version
-                } else {
-                    // SEAM-03 INV-MD-34: a head written before slice 3a set `null_version` on a never-versioned bucket
-                    // (#1705's served case): there every version is the null version, so it is the current one. The
-                    // record is read in this snapshot; versioning never returns to Unversioned. On any other bucket
-                    // the empty null version stays concealed
-                    let record = read_record::<BucketRecord, _>(
-                        snap,
-                        BucketRecordKey { bucket: req.bucket }.encode_in(scope)?,
-                    )
-                    .await?
-                    .ok_or_else(concealed)?;
-                    if record.versioning == Versioning::Unversioned as i32 {
-                        head.current
-                    } else {
-                        Vec::new()
+                {
+                    None => None,
+                    Some(head) => {
+                        let selected = if req.version != PublicVersionSelector::Null {
+                            head.current
+                        } else if !head.null_version.is_empty() {
+                            head.null_version
+                        } else {
+                            // SEAM-03 INV-MD-34: a head written before slice 3a set `null_version` on a never-versioned
+                            // bucket (#1705's served case): there every version is the null version, so it is the
+                            // current one. The record is read in this snapshot; versioning never returns to
+                            // Unversioned. On any other bucket (or none) the empty null version stays concealed
+                            let record = read_record::<BucketRecord, _>(
+                                snap,
+                                BucketRecordKey { bucket: req.bucket }.encode_in(scope)?,
+                            )
+                            .await?;
+                            match record {
+                                Some(r) if r.versioning == Versioning::Unversioned as i32 => {
+                                    head.current
+                                }
+                                _ => Vec::new(),
+                            }
+                        };
+                        if selected.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                InternalGenerationId::from_bytes(id16(&selected)?)
+                                    .map_err(|_| malformed())?,
+                            )
+                        }
                     }
                 };
-                if selected.is_empty() {
-                    return Err(concealed());
+                // SEAM-03 INV-MD-34: (S4.7 task 3, the M1 pin) what nv-stx-lb's ReadPolicyState compared the owner on
+                // must be what this snapshot's head selects for the same selector: the same version, or still nothing.
+                // A writer moved it in between (another version, a key created, a key deleted): refused before the
+                // version's row is read, so nothing is served, and never the pinned older version, which may be in
+                // reclaim or below the GC safe point. Absent: as before the fields
+                let moved = match (req.expected_selection, selected) {
+                    (None, _) | (Some(EvaluatedSelection::NoVersion), None) => false,
+                    (Some(EvaluatedSelection::Version(g)), Some(s)) => g != s,
+                    (Some(_), _) => true,
+                };
+                if moved {
+                    // SEAM-18 INV-TEL-10: the code only, never the key or a generation
+                    tracing::info!(
+                        code = ?md::MD_SELECTION_MOVED,
+                        "md.lb_adapter: a pinned ResolveRead found the head moved; nothing served"
+                    );
+                    return Err(error(md::MD_SELECTION_MOVED));
                 }
-                InternalGenerationId::from_bytes(id16(&selected)?).map_err(|_| malformed())?
+                // the head absent, or selecting nothing, is the concealed answer (expected nothing included)
+                selected.ok_or_else(concealed)?
             }
         };
         // (iii) the version: absent answers as `resolve` does (M3; INV-MD-34)
@@ -1132,31 +1193,13 @@ where
         // MAX_POLICY_GUARDS (1,024)
         let pairs: Vec<(PolicyGuardKey, NonZeroU64)> =
             ctx.guards.pairs().map(|(k, g)| (k.clone(), g)).collect();
-        for (k, g) in &pairs {
-            let (k, g) = (k, *g);
-            match read_guard(snap, scope, k, &self.ports.guards, stripe0).await {
-                // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed
-                // state, never a policy change; ReadPolicyState refuses the same store (0.25)
-                Ok(GuardRead::Present(now_g))
-                    if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now_g != stripe0 =>
-                {
-                    return Err(malformed());
-                }
-                Ok(GuardRead::Present(now_g)) if now_g == g => {}
-                Ok(GuardRead::Present(_)) => return Err(policy_changed()),
-                // SEAM-14 OD-AUZ-28: (S4.7) a bound folder whose record is gone was deleted under the decision
-                Ok(GuardRead::Absent) if matches!(k, PolicyGuardKey::Folder { .. }) => {
-                    return Err(policy_changed());
-                }
-                // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
-                // ReadPolicyState answers it (M9)
-                Ok(GuardRead::Absent) => return Err(malformed()),
-                // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
-                Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Err(policy_changed()),
-                Err(e) => return Err(e),
-            }
+        // S3.5 key-on item 7: the one shared comparison (CP-019's publication PolicyGuards guard calls it too)
+        match compare_guards(snap, scope, &pairs, &self.ports.guards, stripe0, None).await? {
+            GuardsRead::Current => Ok(()),
+            // SEAM-03 INV-MD-34 OD-MD-32: a moved pair, a deleted bound folder and a caller-named guard with no record
+            // all changed under the decision
+            GuardsRead::Moved | GuardsRead::Unknown => Err(policy_changed()),
         }
-        Ok(())
     }
 }
 

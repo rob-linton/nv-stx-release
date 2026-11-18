@@ -604,11 +604,23 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
             return Ok((pool.pick_put(ns, eh).await.map_err(exec_err)?, None));
         }
+        // S6.23 M5a (C2): a new upload only on a node that takes new writes; the steps of an upload created before
+        // (UploadPart, UploadPartCopy, Complete, Abort) route below as before, to the node that holds it
+        if matches!(op, S3OperationId::CreateMultipartUpload) {
+            let picked = pool.pick_create().ok_or_else(|| {
+                exec_err(super::exec::not_routed(
+                    "S6.23 M5a: no storage node the membership routes takes a new upload",
+                ))
+            })?;
+            return Ok((picked, None));
+        }
         if pool.targets() <= 1 {
             return Ok((pool.pick(), None));
         }
+        // S6.23 M5a (H1): an existing upload's step stays on target 0's node, never repicked onto another (whose answer
+        // would be a non-retryable NoSuchUpload): a 503 to retry when the membership routes nothing there
         if super::multipart::operation_code(op).is_some() {
-            return Ok((pool.pick_target(0).unwrap_or_else(|| pool.pick()), None));
+            return Ok((pool.pick_upload_step().map_err(exec_err)?, None));
         }
         let get = match op {
             S3OperationId::GetObject => true,
@@ -657,20 +669,35 @@ impl<C: MonotonicClock> Pipeline<C> {
         key_bytes: &[u8],
         version: PublicVersionSelector,
     ) -> ResolveRead {
+        Self::resolve_request_for(r.ev, r.decided, scope, key_bytes, version)
+    }
+
+    /// [`Self::resolve_request_of`] for the decision `decided` of the request whose evidence is `ev` (a lineage
+    /// source's own decision included). (S4.7 task 3, the M1 pin) A decision that resolved `CREATOR OWNER` on what the
+    /// head selected (`Decided::evaluated_selection`: a version, or `NoVersion` for a missing key) pins it for `Current`
+    /// and `Null`, so CP-019 serves that version (or still answers no such key) or refuses `MD_SELECTION_MOVED`, never
+    /// another version under that owner's decision. A named version (`Id`) is pinned by its token and carries none.
+    pub(crate) fn resolve_request_for(
+        ev: &VerifiedRequestEvidence,
+        decided: &Decided,
+        scope: NamespaceScope,
+        key_bytes: &[u8],
+        version: PublicVersionSelector,
+    ) -> ResolveRead {
         ResolveRead {
             ctx: LbVerifiedContext {
-                endpoint: r.ev.endpoint,
-                endpoint_generation: r.ev.endpoint_generation,
+                endpoint: ev.endpoint,
+                endpoint_generation: ev.endpoint_generation,
                 scope,
-                principal: r.ev.principal,
+                principal: ev.principal,
                 credential: nv_stx_types::principal::CredentialRef {
-                    id: r.ev.credential,
-                    generation: r.ev.credential_generation,
+                    id: ev.credential,
+                    generation: ev.credential_generation,
                 },
-                policy_generation: r.decided.view.policy_generation,
-                guards: r.decided.accepted.guards().clone(),
+                policy_generation: decided.view.policy_generation,
+                guards: decided.accepted.guards().clone(),
             },
-            bucket: r.decided.bucket.bucket,
+            bucket: decided.bucket.bucket,
             key: key_bytes.to_vec(),
             version,
             range: None,
@@ -678,6 +705,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             // S3.5 slice 3a: this lb guards a lineage version's reads itself ([`Pipeline::guard_lineage`]), and its
             // DELETE needs the plan, so CP-019 plans the version instead of refusing it
             lineage_aware: true,
+            expected_selection: decided
+                .evaluated_selection
+                .filter(|_| !matches!(version, PublicVersionSelector::Id(_))),
         }
     }
 
@@ -887,7 +917,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         // resolves the version itself); a node that holds none of the version's records refuses before Accepted
         // (SOURCE_MOVED, or no allocation for the namespace: both ERR_NOT_AVAILABLE, nothing written), and the hint is
         // dropped and the GET routed by ResolveRead below. A GET has no body, so it may be dispatched again.
-        let hint = (pool.targets() > 1 && r.p.op() == S3OperationId::GetObject).then(|| {
+        // S4.7 task 3 (the M1 pin): a pinned GET never takes the unresolved hint path; it is routed by its pinned plan
+        let hint = (pool.targets() > 1
+            && r.p.op() == S3OperationId::GetObject
+            && r.decided.evaluated_selection.is_none())
+        .then(|| {
             super::holder_hint::slot(r.authority.scope(), &r.decided.bucket.bucket, key_bytes)
         });
         // D503 (XO bound: one transport-loss retry per request): set when the hinted node's session was lost and the
@@ -1114,6 +1148,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 r: &r,
                 eh: &eh,
                 normalized: &normalized,
+                if_none_match_any: conditions.if_none_match_any,
                 bucket: bucket.bucket,
                 key: key_bytes,
                 issue: &issue_with,
@@ -1262,6 +1297,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         let selected = normalized.version;
         let unresolved_if_match = match &conditions.if_match {
             _ if selected != PublicVersionSelector::Current => None,
+            // S4.7 task 3 (the M1 pin): a decision that resolved CREATOR OWNER on the version the head selected is
+            // read only through a ResolveRead pinned to that generation (the resolved path below), never the worker's
+            // own unresolved selection, which could be a version another writer put since
+            _ if r.decided.evaluated_selection.is_some() => None,
             None | Some(IfMatch::Any) => Some(Vec::new()),
             Some(IfMatch::Tags(t)) => match t.as_slice() {
                 [one] if one.len() <= nv_stx_rpc::exec::MAX_ETAG => Some(one.clone()),
@@ -1681,7 +1720,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             _ => PutMetadata::default(),
         }
         // S4.6 slice 3: PutTarget field 8, the bytes the io slot's fingerprint names (empty: no token)
-        .with_lock_token(lock_token);
+        .with_lock_token(lock_token)
+        // S3 If-None-Match: PutTarget field 11, from the conditions taken off the operation before it was encoded
+        .with_if_none_match(conditions.if_none_match_any);
         // S2.7 (SEAM-16 OD-EXT-04 (a)): a PutObject's put.admit, before its Dispatch, its 100 Continue and its first body
         // byte; a refusal is the final answer and storage sees nothing of the PUT
         if normalized.op == S3OperationId::PutObject {
@@ -1689,6 +1730,13 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .await
                 .map_err(code)?;
         }
+        // S4.7 folder ACL slice B: a PutObject decided under a folder carries the selection its decision was made on
+        // (`Decided::evaluated_selection`: the version the head selected, or none); storage publishes only while the
+        // head still selects it. No folder: no pin, the PutTarget byte-identical to before
+        let pin = r
+            .decided
+            .evaluated_selection
+            .filter(|_| normalized.op == S3OperationId::PutObject);
         let begun = exec
             .begin_put(
                 &eh,
@@ -1698,6 +1746,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 declared,
                 *generation.as_bytes(),
                 metadata,
+                pin,
             )
             .await;
         let mut put = match begun {

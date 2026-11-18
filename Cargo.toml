@@ -46,6 +46,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   "providers/attest-tpm", "providers/attest-bf3",        # no CP number (SEAM-01 §3.2; SEAM-16 §3.19.6, OD-EXT-37)
   "providers/dev-gate",                                  # no CP number: the bed-only development gate (WP-D1-07 slice 2)
   "providers/version-lifecycle-reference",               # no CP number: the reference versioning provider (S4.6)
+  "providers/nvi-06-dts",                                # no CP number: NVI-06 DTS read-only adapter (SEAM-26 §3.14, S4.28)
   # L8 tools, T build/test tools
   "tools/nv-stxctl", "tools/nv-stx-plugin", "tools/pdk-mcp", "tools/xtask", "tools/nv-stx-build",
   "tests/scenarios",
@@ -135,7 +136,8 @@ nv-stx-cp-016-repair           = { path = "providers/cp-016-repair", version = "
 nv-stx-cp-017-gc               = { path = "providers/cp-017-gc", version = "=0.1.0" }
 nv-stx-cp-018-authz            = { path = "providers/cp-018-authz", version = "=0.1.0" }
 nv-stx-cp-019-tikv-metadata    = { path = "providers/cp-019-tikv-metadata", version = "=0.1.0" }
-nv-stx-cp-020-rack-telemetry   = { path = "providers/cp-020-rack-telemetry", version = "=0.1.0" }
+# S4.21: CP-020's default set holds `quic`; its one dependent (nv-stx-agent's dev edge) needs no QUIC stack
+nv-stx-cp-020-rack-telemetry   = { path = "providers/cp-020-rack-telemetry", version = "=0.1.0", default-features = false }
 nv-stx-cp-021-s3               = { path = "providers/cp-021-s3", version = "=0.1.0" }
 nv-stx-cp-022-kms-adapters     = { path = "providers/cp-022-kms-adapters", version = "=0.1.0" }
 nv-stx-cp-023-admin            = { path = "providers/cp-023-admin", version = "=0.1.0" }
@@ -146,6 +148,7 @@ nv-stx-attest-tpm              = { path = "providers/attest-tpm", version = "=0.
 nv-stx-attest-bf3              = { path = "providers/attest-bf3", version = "=0.1.0" }
 nv-stx-dev-gate                = { path = "providers/dev-gate", version = "=0.1.0" }
 nv-stx-version-lifecycle-reference = { path = "providers/version-lifecycle-reference", version = "=0.1.0" }
+nv-stx-nvi-06-dts              = { path = "providers/nvi-06-dts", version = "=0.1.0" }
 
 # third-party. Every adopted version is classified in schemas/workspace/dependency-policy.toml (INV-WS-38,
 # `cargo xtask check-deps`) and passes cargo-deny; there is no minimum publication age (SEAM-01 0.4). Security-critical

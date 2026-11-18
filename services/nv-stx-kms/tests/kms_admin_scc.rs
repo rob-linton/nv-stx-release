@@ -94,13 +94,8 @@ use test_fixtures::{
 
 /// Genesis with version 1 revoked: a destruction request for it passes guard 1.
 const REVOKED: Genesis = Genesis {
-    k: 1,
-    n: 1,
-    store: true,
     revoke_v1: true,
-    software: false,
-    pool: false,
-    rotated: false,
+    ..Genesis::test_default()
 };
 /// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
 /// under the NRK (S4.14 CP-022).
@@ -1682,13 +1677,29 @@ fn binary_get_key_over_scc_reads_the_lineage_and_hides_another_namespace() {
         state,
         decrypt_only_since_ms: 0,
     };
+    // S4.3 C1 (SEAM-22 owner ruling, 16 Nov 2026): v1's rotation to v2 recorded its stop time, and the revoke kept it;
+    // the Active v2 has none
+    // (the stamp is the entry's qualified time, its upper bound, so it may lead the wall clock by the uncertainty)
+    let v1_since = all.versions.first().map_or(0, |v| v.decrypt_only_since_ms);
+    let now = now_ms();
+    assert!(
+        v1_since > 0 && v1_since.abs_diff(now) <= 600_000,
+        "v1 carries its recorded stop time, from this run: {v1_since} vs now {now}"
+    );
     assert_eq!(
         all,
         GetKeyAnswer {
             key_id: key.as_bytes().to_vec(),
             current_active: 2,
             next_version: 3,
-            versions: vec![info(1, 4), info(2, 1)],
+            versions: vec![
+                KeyVersionInfo {
+                    version: 1,
+                    state: 4,
+                    decrypt_only_since_ms: v1_since,
+                },
+                info(2, 1)
+            ],
             more: false,
         }
     );
@@ -2129,13 +2140,9 @@ fn binary_feed_client_without_a_verifier_refuses_id_revocation_feed_stale() {
 /// The `local-software` pool genesis (`src/test_fixtures.rs` `PoolFixture`): namespace A's domain and BEP, namespace B
 /// with its own domain, key and BEP, the genesis instance assigned to both; no revocation.
 const POOL: Genesis = Genesis {
-    k: 1,
-    n: 1,
-    store: true,
-    revoke_v1: false,
     software: true,
     pool: true,
-    rotated: false,
+    ..Genesis::test_default()
 };
 /// The SEAM-14 role naming the CP-023 service principal (the wire string nv-stx8's minter puts in the assertion).
 const REGISTRAR: &str = "namespace.key-domain-registrar";

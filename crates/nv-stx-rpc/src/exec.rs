@@ -43,7 +43,7 @@ pub const WINDOW_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
 pub const POLICY_STATE_BODY_MAX: u32 = 128 * 1024;
 /// The fourth exception (S3.5 slice 3b-i, SEAM-16 INV-EXT-27): the `RESPONSE` on a stream whose `REQUEST` was META
 /// `ResolveRead`, the `LbReadPlan`, may reach 128 KiB too, so a derived version's plan carrying its lineage's 64 sources
-/// (each a key of up to 1,024 bytes; 102,503 bytes in the worst case, CT-MD-65) fits one frame. The same rules as
+/// (each a key of up to 1,024 bytes; 103,655 bytes in the worst case, CT-MD-65) fits one frame. The same rules as
 /// [`POLICY_STATE_BODY_MAX`]: the stream's allowance from the REQUEST's kind ([`response_body_max`]), checked from the
 /// header, only on a session that agreed `max_frame_body` this large (`crate::meta::MAX_LB_READ_PLAN` is the body's
 /// carriage bound inside it). An ordinary plan stays well under 64 KiB. The §3.3 row is owed in the daily docs PR.
@@ -1143,6 +1143,27 @@ pub(crate) fn validate_header(
     e: &proto::Envelope,
     negotiated: FeatureSet,
 ) -> Result<(&proto::RequestIds, &proto::EnvelopeScope)> {
+    match header_checks(e, negotiated, true)? {
+        (ids, Some(scope)) => Ok((ids, scope)),
+        (_, None) => Err(ExecError::Missing { field: "scope" }),
+    }
+}
+
+/// [`validate_header`] for an infrastructure META read (S6.23 M5a `ReadClusterMembership`), bound to no namespace: the
+/// same checks, and the envelope must carry no scope.
+pub(crate) fn validate_header_unscoped(
+    e: &proto::Envelope,
+    negotiated: FeatureSet,
+) -> Result<&proto::RequestIds> {
+    Ok(header_checks(e, negotiated, false)?.0)
+}
+
+/// The header checks in their order; `scoped`: a scope is required and checked, else one is refused.
+fn header_checks(
+    e: &proto::Envelope,
+    negotiated: FeatureSet,
+    scoped: bool,
+) -> Result<(&proto::RequestIds, Option<&proto::EnvelopeScope>)> {
     // SEAM-08 INV-RPC-05: a required feature outside the session's negotiated set rejects the message, never stripped
     if let Some(r) = e.required
         && !FeatureSet::from(r).is_subset_of(negotiated)
@@ -1160,8 +1181,15 @@ pub(crate) fn validate_header(
     if ids.delegation_depth != 1 {
         return Err(ExecError::DelegationDepth);
     }
-    let scope = need(&e.scope, "scope")?;
-    validate_scope(scope)?;
+    let scope = if scoped {
+        let scope = need(&e.scope, "scope")?;
+        validate_scope(scope)?;
+        Some(scope)
+    } else if e.scope.is_some() {
+        return Err(ExecError::Unexpected { field: "scope" });
+    } else {
+        None
+    };
     // SEAM-08 INV-RPC-27: deadlines cross the wire only as a relative budget, never 0
     if e.budget_ms == 0 {
         return Err(ExecError::Zero { field: "budget_ms" });
@@ -1567,6 +1595,19 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     field: "target.lock_token",
                 });
             }
+            // S4.7 folder ACL slice B (SEAM-08 PutTarget oneof fields 9/10): a pinned generation is exactly 16 non-zero
+            // bytes, refused at decode as field 4 is; "no version" is only `true` (a `false` member names nothing)
+            match &p.expected_head {
+                Some(px::put_target::ExpectedHead::ExpectedGeneration(g)) => {
+                    id(g, "target.expected_generation")?;
+                }
+                Some(px::put_target::ExpectedHead::ExpectedNone(false)) => {
+                    return Err(ExecError::Inconsistent {
+                        rule: "target.expected_none is true when present",
+                    });
+                }
+                None | Some(px::put_target::ExpectedHead::ExpectedNone(true)) => {}
+            }
             Ok(TargetKind::Put)
         }
         Some(px::target_identity::Kind::Delete(t)) => {
@@ -1597,6 +1638,18 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             id(&c.upload_id, "target.upload_id")?;
             id(&c.generation, "target.generation")?;
             validate_parts(&c.parts, 0, &TARGET_PARTS)?;
+            // S4.7 folder ACL slice B (SEAM-08 CompleteTarget oneof fields 7/8): PutTarget's rules
+            match &c.expected_head {
+                Some(px::complete_target::ExpectedHead::ExpectedGeneration(g)) => {
+                    id(g, "target.expected_generation")?;
+                }
+                Some(px::complete_target::ExpectedHead::ExpectedNone(false)) => {
+                    return Err(ExecError::Inconsistent {
+                        rule: "target.expected_none is true when present",
+                    });
+                }
+                None | Some(px::complete_target::ExpectedHead::ExpectedNone(true)) => {}
+            }
             Ok(TargetKind::Complete)
         }
         Some(px::target_identity::Kind::Upload(u)) => {

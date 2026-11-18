@@ -663,6 +663,35 @@ fn expected_sha(cfg: &Config, i: u64) -> [u8; 32] {
     out
 }
 
+/// Every object's [`expected_sha`] (objects `0..cfg.objects`), hashed on up to `threads` OS threads (never more than
+/// there are objects, at least one). Object `i` goes to thread `i / chunk` (`chunk` = objects / threads, rounded up):
+/// one contiguous run of indices each, all objects one size, so the runs take about equal time. A thread holds one
+/// generator block ([`gen_data::stream_as`]'s 1 MiB, or the range tail) and its own `(i, digest)` list (40 bytes an
+/// object); the lists are merged into one map, so the result is the serial map's whatever the thread count. A C7b GET
+/// set (11,520 x 64 MiB) took about 935 s on one thread of the c6in.32xlarge client (c7b-20261116), each GET cell.
+fn expected_digests(cfg: &Config, threads: usize) -> BTreeMap<u64, [u8; 32]> {
+    let n = cfg.objects;
+    let threads = u64::try_from(threads.max(1)).unwrap_or(1).min(n.max(1));
+    let chunk = n.div_ceil(threads);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = (0..threads)
+            .map(|k| {
+                let (lo, hi) = ((k * chunk).min(n), ((k + 1) * chunk).min(n));
+                s.spawn(move || {
+                    (lo..hi)
+                        .map(|i| (i, expected_sha(cfg, i)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts
+            .into_iter()
+            // a digest thread's panic is the caller's, as the serial computation's would be
+            .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
+}
+
 /// Runs one driver session and returns its report.
 pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     if cfg.concurrency == 0 || cfg.size == 0 {
@@ -676,11 +705,10 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     {
         return Err("a range tail is for a connection GET, 1 ..= size bytes".into());
     }
-    // expected digests for GET are computed before any timing, never inside a window
+    // expected digests for GET are computed before any timing, never inside a window: on every core the host offers
     let expected: Arc<BTreeMap<u64, [u8; 32]>> = Arc::new(if cfg.mode == Mode::Get {
-        (0..cfg.objects)
-            .map(|i| (i, expected_sha(&cfg, i)))
-            .collect()
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        expected_digests(&cfg, cores)
     } else {
         BTreeMap::new()
     });
@@ -1113,6 +1141,57 @@ mod tests {
         );
         assert_eq!(at(1_709_208_000), "20240229T120000Z", "leap day");
         assert_eq!(at(1_793_577_600), "20261102T000000Z");
+    }
+
+    /// The parallel digest map is the serial one: 37 objects x 4 KiB on 1, 3 and 8 threads (and more threads than
+    /// objects), whole objects and a range tail, random and compressible content. The oracle is the generator itself
+    /// (a whole object generated in one buffer and hashed), never `expected_sha`.
+    #[test]
+    fn expected_digests_on_any_thread_count_equal_the_serial_map() {
+        fn oracle(cfg: &Config) -> BTreeMap<u64, [u8; 32]> {
+            (0..cfg.objects)
+                .map(|i| {
+                    let mut body = vec![0u8; usize::try_from(cfg.size).unwrap()];
+                    gen_data::fill_as(cfg.content, cfg.seed, i, 0, &mut body);
+                    let from =
+                        usize::try_from(cfg.size - cfg.range_tail.unwrap_or(cfg.size)).unwrap();
+                    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body[from..]);
+                    (i, <[u8; 32]>::try_from(d.as_ref()).unwrap())
+                })
+                .collect()
+        }
+        for (content, tail) in [
+            (gen_data::Content::Random, None),
+            (gen_data::Content::Random, Some(1000)),
+            ("compressible:2.5".parse().unwrap(), None),
+        ] {
+            let cfg = Config {
+                mode: Mode::Get,
+                size: 4096,
+                seed: 20_261_117,
+                objects: 37,
+                content,
+                range_tail: tail,
+                ..timed_cfg()
+            };
+            let want = oracle(&cfg);
+            assert_eq!(want.len(), 37);
+            for threads in [0, 1, 3, 8, 64] {
+                assert_eq!(
+                    expected_digests(&cfg, threads),
+                    want,
+                    "{threads} threads, {tail:?}"
+                );
+            }
+            // the objects differ, so a map that swapped two indices could not pass
+            assert_ne!(want[&0], want[&1]);
+        }
+        let none = Config {
+            mode: Mode::Get,
+            objects: 0,
+            ..timed_cfg()
+        };
+        assert!(expected_digests(&none, 8).is_empty());
     }
 
     // `tally` with injected instants: every op is placed at an exact offset from one origin, so the warm-up and window

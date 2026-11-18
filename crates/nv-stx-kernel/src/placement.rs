@@ -8,13 +8,15 @@
 //!    in order, all on one node;
 //! 4. approved racks, residency, media tiers and execution class: no input under `local-dev`, recorded
 //!    [`CheckOutcome::NotApplicable`];
-//! 5. each target pool stays at or below high-water ([`POOL_HIGH_WATER_PCT`]) after all its slots;
+//! 5. each target pool stays at or below high-water ([`POOL_HIGH_WATER_PCT`]) after all its slots; a write class that
+//!    may use the repair reserve (repair, migration: `WriteClass::may_use_repair_reserve`) may fill the reserve above
+//!    it up to the pool's usable bytes, and past them is refused [`PlacementReject::ReserveExhausted`];
 //! 6. the request is the namespace's own and every slot's pool is in the namespace's grants.
 
 use nv_stx_topology::placement::{
-    AllocationProposal, AllocationRequest, CheckOutcome, NamespacePlacement, NodeLifecycle,
-    OpaquePoolRef, POOL_HIGH_WATER_PCT, PlacementGuard, PlacementReject, PoolState,
-    ProtectionPolicyId, TopologySnapshot, ValidatedPlacement,
+    AllocationProposal, AllocationRequest, CLUSTER_REPAIR_RESERVE_PCT, CheckOutcome,
+    NamespacePlacement, NodeLifecycle, OpaquePoolRef, POOL_HIGH_WATER_PCT, PlacementGuard,
+    PlacementReject, PoolState, ProtectionPolicyId, TopologySnapshot, ValidatedPlacement,
 };
 
 /// The kernel's [`PlacementGuard`].
@@ -132,6 +134,16 @@ fn below_high_water(
     req: &AllocationRequest,
     now: &TopologySnapshot,
 ) -> Result<(), PlacementReject> {
+    // SEAM-11 INV-TOP-11 OD-TOP-11: repair and relocation may fill the repair reserve up to usable; every other class
+    // stops at high-water
+    let (pct, reject) = if req.class.may_use_repair_reserve() {
+        (
+            POOL_HIGH_WATER_PCT + CLUSTER_REPAIR_RESERVE_PCT,
+            PlacementReject::ReserveExhausted,
+        )
+    } else {
+        (POOL_HIGH_WATER_PCT, PlacementReject::OverHighWater)
+    };
     let mut seen: Vec<OpaquePoolRef> = Vec::with_capacity(1);
     for s in &p.slots {
         if seen.contains(&s.pool) {
@@ -145,11 +157,11 @@ fn below_high_water(
         let used = pool
             .usable_bytes
             .checked_sub(pool.free_bytes)
-            .ok_or(PlacementReject::OverHighWater)?;
-        let limit = u128::from(pool.usable_bytes) * u128::from(POOL_HIGH_WATER_PCT);
-        // SEAM-11 INV-TOP-11 OD-TOP-11: a pool past 80% of its usable bytes after the request takes no new slot
+            .ok_or(reject)?;
+        let limit = u128::from(pool.usable_bytes) * u128::from(pct);
+        // SEAM-11 INV-TOP-11 OD-TOP-11: a pool past its limit (80%, or usable for the reserve) takes no new slot
         if pool.usable_bytes == 0 || (u128::from(used) + need) * 100 > limit {
-            return Err(PlacementReject::OverHighWater);
+            return Err(reject);
         }
     }
     Ok(())

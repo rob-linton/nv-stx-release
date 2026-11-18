@@ -308,6 +308,7 @@ message AuditDetails {
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
     IoObjectWithdrawn io_object_withdrawn = 131076;                   // 0x00020004, SEAM-05 (S6.23 D2-2)
     LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
+    TopMembershipChanged top_membership_changed = 393217;             // 0x00060001, SEAM-11 (S6.23 M6b-1)
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
     ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
     ExtInstallationChange ext_installation_failed = 524294;           // 0x00080006, SEAM-16
@@ -316,8 +317,10 @@ message AuditDetails {
     ExtPackageStagedRemoved ext_package_staged_removed = 524297;      // 0x00080009, SEAM-16 (S2.2 task 5c)
     ExtInstallationRemoved ext_installation_removed = 524298;         // 0x0008000A, SEAM-16 (S2.2 task 5d-a)
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
+    ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
+    DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
@@ -539,6 +542,20 @@ message DepUpgradeStarted {
   bytes from_digest = 3;                        // 32 B, as DepUpgradePlanned.from_digest
   bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
   bool drain_required = 5;                      // the plan's drain is `required` (0x8041 key 9)
+}
+
+// dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence
+// after a core outage (SEAM-17 §3.18.7). The envelope's source is Reconciled{original_source, original_unix_ns,
+// importer}; the evidence body is the 0x0043 ExternalEvidence record in the same batch, named here by its SHA-256 and
+// length, never carried.
+message DevOsActionReconciled {
+  MgtCommon common = 1;                         // required
+  bytes dev_session = 2;                        // 16 B (ds), the development session the action was taken in
+  uint32 action = 3;                            // 1 inspect, 2 restart
+  string command = 4;                           // 1-256 printable ASCII bytes (0x20-0x7E), the command as reported
+  optional int64 exit_code = 5;                 // the command's exit status, in the int32 range; absent when it has none
+  bytes evidence_sha256 = 6;                    // 32 B, SHA-256 of the 0x0043 body's bytes
+  uint32 evidence_len = 7;                      // 1-16,384, the body's length in bytes
 }
 
 // --- SEAM-14 members (held here until SEAM-14 publishes auz-audit-details.v1.proto; the bytes do not change) ---
@@ -862,6 +879,49 @@ message IoObjectWithdrawn {
                                                 // the DELETE's own CommitId, never commit_id
 }
 
+// --- SEAM-11 members ---
+
+// The status of a membership-change record (nv-stx3's ruling, 16 November 2026): closed and append-only, 0 refused.
+enum TopMembershipStatus {
+  TOP_MEMBERSHIP_STATUS_UNSPECIFIED = 0;
+  TOP_MEMBERSHIP_STATUS_PROVISIONAL = 1;        // written at the release: what may be lost is not known yet
+  TOP_MEMBERSHIP_STATUS_FINAL = 2;              // written at the member's return, once its pending acks are reconciled
+  TOP_MEMBERSHIP_STATUS_DECLARED = 3;           // S6.23 M9-2: a cluster administrator declared the member (DeclaredApi);
+                                                // no release: released_by empty, release_tso and every count 0
+  TOP_MEMBERSHIP_STATUS_DRAINING = 4;           // S6.23 M9-2b (R28): a cluster administrator drained the member; field
+                                                // rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_REMOVED = 5;            // S6.23 M9-2b (R28): a cluster administrator removed the member; field
+                                                // rules as DECLARED
+}
+
+// top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
+// DECLARED): a storage member's ClusterMembership entry changed. Envelope: infrastructure T2 (system-scope stream,
+// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never a bucket, object key or
+// ack. Field rules by status:
+// - PROVISIONAL (another member released it): member, cluster_epoch >= 1, release_tso >= 1, released_by (never
+//   member) and pending_buckets; late_published and dropped are 0.
+// - FINAL (the member's return): member, the release's cluster_epoch, release_tso and released_by, plus
+//   late_published and dropped; a FINAL without a PROVISIONAL may omit the release's fields (M6b-2).
+// - DECLARED (S6.23 M9-2, a cluster administrator's declare): member and the cluster_epoch it was written at (>= 1).
+//   It names no release, so the release-only fields mean nothing here and stay unset: released_by is empty, and
+//   release_tso, pending_buckets, late_published and dropped are 0. A decoder refuses a DECLARED record that carries
+//   any of them.
+// - DRAINING and REMOVED (S6.23 M9-2b, nv-stx3's R28: a cluster administrator's drain or remove): as DECLARED, the
+//   member and the record's cluster_epoch after the change (>= 1), every release field unset and every count 0. The
+//   member's own Draining -> Drained change writes no record.
+message TopMembershipChanged {
+  bytes member = 1;                             // 16 B, the changed member's SEAM-02 NodeId; required
+  uint64 cluster_epoch = 2;                     // the record's cluster epoch the release committed; PROVISIONAL >= 1
+  TopMembershipStatus status = 3;               // required
+  uint32 pending_buckets = 4;                   // PROVISIONAL: the buckets its settled window rows listed, saturating
+  uint64 release_tso = 5;                       // the release transaction's start TSO; PROVISIONAL >= 1
+  uint32 late_published = 6;                    // FINAL only: covered acks published after the release; else 0
+  uint32 dropped = 7;                           // FINAL only: covered acks withdrawn; else 0
+  bytes released_by = 8;                        // 16 B, the releasing member's NodeId, never member; required in
+                                                // PROVISIONAL (a FINAL without a PROVISIONAL may omit the release's
+                                                // fields, M6b-2)
+}
+
 // --- SEAM-16 members ---
 
 // ext.installation.activating, ext.installation.activated and ext.installation.failed (SEAM-16; SEAM-19 §3.17
@@ -869,6 +929,8 @@ message IoObjectWithdrawn {
 // nv-stx-agent in the host-journal batch of the 0x8032 InstallationRecord of that state. The installation is
 // target.resource_id. No paths, no principal-supplied text. ext.installation.disabled (S2.2 task 5b) is the same shape
 // for PATCH .../{installation_id} with desired_state disabled (the record's Staged state); generation is the kept one.
+// ext.installation.installed (S2.7 3e B1) is the same shape for a plugin create's version-5 `installed` record:
+// instance "plugin" (the record's key 2), generation 1 (a plugin has no generation chain), code empty.
 message ExtInstallationChange {
   string instance = 1;                          // 1-64 B: the hosted provider instance (a SEAM-19 HOSTABLE_PROVIDERS entry, e.g. "cp-023"); [a-z][a-z0-9-]*
   bytes artifact = 2;                           // 32 B: the SEAM-19 ArtifactDigest (sha256 of the canonical manifest)
@@ -926,6 +988,7 @@ enum InstallStateCode {
   INSTALL_STATE_CODE_FAILED = 3;
   INSTALL_STATE_CODE_REMOVED = 4;
   INSTALL_STATE_CODE_REVOKED = 5;
+  INSTALL_STATE_CODE_INSTALLED = 6;             // a plugin's release is installed (S2.7 3e B1; record state 6)
 }
 
 // The ?teardown= an installation removal was asked for (S2.2 task 5d-a): closed and append-only, 0 refused.

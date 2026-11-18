@@ -1227,8 +1227,10 @@ impl XfsStore {
         }
         let owner = self.owner(scope, *req.security_domain.as_bytes());
         let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
-        // q121 `data_read_advice`: the pool's file advice, once per reader at open (no-op for `none` and `direct`)
-        self.io.advise_reader(reader.fd());
+        // q121 `data_read_advice`, S6.18 L2 `data_random_below_bytes`: the file advice, once per reader at open, by the
+        // record's span on disk (a large object's record keeps the pool's advice even when read in windows)
+        let span = u64::from(req.locator.span_len);
+        self.io.advise_reader(reader.fd(), span);
         // S6.29: a buffered pool keeps the plain reader (no second descriptor, ever)
         Ok(if self.io.cfg.read_mode == ReadMode::Buffered {
             reader
@@ -1548,6 +1550,64 @@ impl XfsStore {
         Ok(out)
     }
 
+    /// S4.4 slice 2 (scrub): every segment of the scope's allocation with its file length, for the scrub planner. A
+    /// segment that cannot be opened beneath the root is left out.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ or an allocation that does not match its `ALLOC.desc`; `PF_IO`.
+    #[cfg(feature = "object-meta")]
+    pub fn segment_lengths_blocking(
+        &self,
+        scope: &StoreScope,
+    ) -> Result<Vec<([u8; 16], u64)>, PfError> {
+        // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
+        scope.ops.check(StoreOps::READ)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        let mut out = Vec::new();
+        for id in self.segment_ids(&alloc)? {
+            let Ok(fd) = rustix::fs::openat2(
+                self.root.as_fd(),
+                crate::lane::segment_path(&alloc, &id).as_str(),
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NOFOLLOW,
+                rustix::fs::Mode::empty(),
+                crate::lane::resolve(),
+            ) else {
+                continue;
+            };
+            if let Ok(st) = rustix::fs::fstat(&fd) {
+                out.push((id, u64::try_from(st.st_size).unwrap_or(0)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// S4.4 slice 2 (WP-D3-04 task 1, CT-PF-19): verifies sealed segment `segment` of the scope's allocation whole
+    /// ([`crate::lane::verify_segment`]): every record and the seal. An open segment is reported unsealed, unread.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ, an allocation that does not match its `ALLOC.desc`, or a
+    /// segment of another owner; the header codec's errors; `PF_IO`.
+    #[cfg(feature = "object-meta")]
+    pub fn verify_segment_blocking(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+    ) -> Result<crate::lane::SegmentVerify, PfError> {
+        // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
+        scope.ops.check(StoreOps::READ)?;
+        self.check_allocation(scope)?;
+        crate::lane::verify_segment(
+            self.root.as_fd(),
+            scope.allocation.as_bytes(),
+            segment,
+            (scope.tenant.as_bytes(), scope.namespace.as_bytes()),
+            self.reg.as_ref(),
+        )
+    }
+
     /// Option (A) (cargo feature `object-meta`; small-put-parity.md option (A) = F2): every committed object of the
     /// scope's allocation, read from the blocks alone, in full (no replay floor): [`Self::scan_object_meta_bounded`]
     /// with every segment read.
@@ -1787,10 +1847,15 @@ impl XfsStore {
             };
             // never silent: a segment with damage, quarantined records or an unverified tail is reported, and stays
             // unsettled (never on the floor) so every start reports it again until an operator acts or it is reclaimed
+            // S1.19 B5-11 (pilot review M1): a torn tail stays off the floor until the storage kernel seals it, so a
+            // restart before that pass finds it again (a sealed segment's next scan ends clean and settles)
             let unsettled = held
                 || !scan.damaged.is_empty()
                 || !scan.quarantined.is_empty()
-                || matches!(scan.end, ReplayEnd::TailUnverified { .. });
+                || matches!(
+                    scan.end,
+                    ReplayEnd::TailUnverified { .. } | ReplayEnd::Torn { .. }
+                );
             out.damaged.extend(scan.damaged.iter().map(region));
             out.quarantined.extend(scan.quarantined.iter().map(region));
             if !unsettled {
@@ -1965,6 +2030,82 @@ impl XfsStore {
             &segment.segment_id,
             &owner,
             segment.segment_generation,
+        )
+    }
+
+    /// The owner of segment `segment_id` of `scope`'s allocation as its on-disk header names it, checked against the
+    /// scope (INV-PF-09), refusing a segment a lane of this process writes (recovery acts only on a log a crash left).
+    fn recovery_owner(
+        &self,
+        scope: &StoreScope,
+        segment_id: &[u8; 16],
+    ) -> Result<SegmentOwner, PfError> {
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        {
+            let map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+            for (k, l) in map.iter() {
+                if k.allocation == alloc
+                    && l.lock().map_err(|_| poisoned_lock())?.header().segment_id == *segment_id
+                {
+                    return Err(mismatch());
+                }
+            }
+        }
+        let scan = scan_segment(self.root.as_fd(), &alloc, segment_id, self.reg.as_ref())?;
+        if scan.header.tenant_id != *scope.tenant.as_bytes()
+            || scan.header.namespace_id != *scope.namespace.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        Ok(self.owner(scope, scan.header.security_domain_id))
+    }
+
+    /// S1.19 B5-11 (SEAM-04 §3.19 "Torn tail as absent"): the unverified `record_id` of the torn record at `offset` of
+    /// segment `segment_id` (the start scan's [`ScanStop`]), the key of the storage kernel's RecordDirectory check
+    /// before it truncates; `None` when the bytes hold none ([`crate::lane::torn_record_id_at`]).
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ, an allocation that does not match its `ALLOC.desc`, a segment of
+    /// another tenant or namespace or one a lane of this process writes; the segment open's errors.
+    pub fn torn_record_id(
+        &self,
+        scope: &StoreScope,
+        segment_id: &[u8; 16],
+        offset: u64,
+    ) -> Result<Option<RecordId>, PfError> {
+        scope.ops.check(StoreOps::READ)?;
+        let owner = self.recovery_owner(scope, segment_id)?;
+        let id = crate::lane::torn_record_id_at(self.root.as_fd(), segment_id, &owner, offset)?;
+        Ok(id.and_then(|b| RecordId::from_bytes(b).ok()))
+    }
+
+    /// S1.19 B5-11 (SEAM-04 §3.19 step 3, CT-PF-12): truncates segment `segment_id`, open and torn at `cut` (the start
+    /// scan's [`ScanStop`]), to its last complete record and seals it there ([`crate::lane::seal_torn_segment`]). The
+    /// seal index record's ID is a fresh CSPRNG `Id128` (INV-PF-34). The storage kernel calls it only for a torn offset
+    /// no live RecordDirectory entry references.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without RECLAIM (the truncation is destructive, INV-PF-21), an allocation that
+    /// does not match its `ALLOC.desc`, a segment of another tenant or namespace or one a lane of this process writes;
+    /// then [`crate::lane::seal_torn_segment`]'s errors.
+    pub fn seal_torn_tail(
+        &self,
+        scope: &StoreScope,
+        segment_id: &[u8; 16],
+        cut: u64,
+    ) -> Result<crate::lane::TornSeal, PfError> {
+        // SEAM-04 INV-PF-21: a destructive call needs the kernel's RECLAIM scope
+        scope.ops.check(StoreOps::RECLAIM)?;
+        let owner = self.recovery_owner(scope, segment_id)?;
+        let id = self.ids.segment_id()?;
+        crate::lane::seal_torn_segment(
+            self.root.as_fd(),
+            segment_id,
+            &owner,
+            cut,
+            self.reg.as_ref(),
+            id,
         )
     }
 
@@ -2197,13 +2338,21 @@ impl XfsStore {
                 scratch.header().cloned().ok_or_else(mismatch)
             });
             match prefix {
-                // SEAM-04 INV-PF-20: the same ID keeps its kind, representation, length, lease and TLVs
+                // SEAM-04 INV-PF-20: the same ID keeps its kind, representation, length, lease and TLVs. SEAM-04
+                // INV-PF-18 (S4.12b R1c, XO MAJOR of 16 November 2026): SEGMENT_BINDING is physical (the segment's own
+                // ID, set by the store, never in the AAD), so it is left out on both sides; every other TLV still
+                // compares byte for byte, in order
                 Ok(h) => {
+                    let logical = |t: &&Tlv| t.typ != nv_stx_format::record::TLV_SEGMENT_BINDING;
                     if h.kind != rec.kind
                         || Representation::of(&h) != rec.representation
                         || h.logical_length != rec.logical_length
                         || h.staging_lease_id != *rec.staging_lease.as_bytes()
-                        || h.tlvs.as_slice() != rec.tlvs
+                        || !h
+                            .tlvs
+                            .iter()
+                            .filter(logical)
+                            .eq(rec.tlvs.iter().filter(logical))
                     {
                         return Err(mismatch());
                     }

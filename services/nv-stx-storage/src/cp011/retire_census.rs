@@ -234,7 +234,7 @@ pub(super) async fn census_within<S: SnapshotSource, P: CensusPins, Q: PendingPu
             }
         }
     }
-    // SEAM-03 §3.14-§3.15: no census while an older reader of the namespace may still see rows below the snapshot
+    // No census while an older reader of the namespace may still see rows below the snapshot (SEAM-03 §3.14-§3.15)
     if pins.blocks(&mut snap).await? {
         tracing::warn!(
             "storage: retirement census: a pin of the namespace is older than the census snapshot; refused"

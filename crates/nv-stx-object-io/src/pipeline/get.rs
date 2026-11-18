@@ -725,6 +725,150 @@ struct Window {
     /// Rob q125: the record's other copies this GET may read (a placement whose allocation the request has a scope
     /// for), tried in order when the read of `req.locator` fails or does not verify ([`fetch_checked`]).
     alternates: Vec<(RecordLocatorV1, Arc<StoreScope>)>,
+    /// S4.12b R1c: where a copy this GET found lost is offered for repair (`None` without the host's queue).
+    #[cfg(feature = "ec-provisional")]
+    copy_repair: Option<Arc<CopyRepair>>,
+}
+
+/// S4.12b R1e (XO MAJOR, 16 November 2026; R1e-2, data members too): the host's scrub of stripe `stripe` of the object
+/// `(bucket, key)`. The stripe's descriptor and member entries are read in one read-only transaction of `md` under the
+/// maintenance `scope` (SEAM-03 §3.7b serves snapshots to `ObjectIo` scopes only), rolled back before any record read;
+/// then every member, data and parity, on a pool the kernel's READ `scopes` of the context `ctx` (lent for its
+/// namespace only) reach is read whole and checked against its descriptor, and an unreadable one is rebuilt or
+/// re-encoded from the stripe and offered to `queue`, as a GET's rebuild offers it (R1a, R1b). Returns the member
+/// indexes found unreadable; `None` when the stripe does not check out (warned). S4.12b R1i: a stripe with fewer than
+/// `k` usable members returns its unreadable members too (counted; nothing offered), and a sealed stripe that lost all
+/// its parity has it offered from a frame derived from its verified data headers ([`sealed_parity_header_from_data`]).
+///
+/// S4.12b part (b) (XO MAJOR): with `open` (the host's opener, per-stripe scrub-open mint and the namespace's budget
+/// for the pass), an unreadable DATA member of a SEALED stripe is verified by one open under the kernel's scrub-open
+/// context and its ciphertext offered (`scrub_open::ScrubOpen`); one left unverifiable this pass is not returned.
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` for a stripe of another namespace; metadata failures.
+#[cfg(feature = "ec-provisional")]
+#[allow(clippy::too_many_arguments)]
+pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
+    md: &A,
+    store: &S,
+    scope: &MetadataScope,
+    coder: &Arc<dyn super::ec::ParityCoder>,
+    queue: &Arc<super::repair::RepairQueue>,
+    ctx: &Arc<RequestContext>,
+    scopes: &[Arc<StoreScope>],
+    bucket: nv_stx_types::id::BucketId,
+    key: &nv_stx_types::name::ObjectKey,
+    stripe: nv_stx_types::id::EcGroupId,
+    auth: Option<&dyn super::stripe_auth::DescriptorAuth>,
+    open: Option<&super::scrub_open::ScrubOpen<'_>>,
+) -> Result<Option<Vec<usize>>, NvStxError> {
+    let mut txn = md
+        .begin(
+            scope,
+            nv_stx_metadata::authority::TxnOptions::publication(scope.deadline()),
+        )
+        .await?;
+    let read = ec::scrub_stripe_of(
+        &mut ec::TxnRows(&mut txn),
+        coder,
+        queue,
+        bucket,
+        key,
+        *stripe.as_bytes(),
+        auth,
+    )
+    .await;
+    // read-only: nothing was locked or written
+    let _ = nv_stx_metadata::authority::GuardedTxn::rollback(txn).await;
+    let Some(s) = read.map_err(GetError::into_error)? else {
+        return Ok(None);
+    };
+    // S4.12b part (b): a sealed member's SupersedingEnvelope row is read only for a member the scrub is about to open
+    let rows = ec::ScrubSuperseding { md, scope };
+    let open = open.map(|o| (o, &rows as &dyn ec::SupersedingSource));
+    ec::scrub_read(&s, store, ctx, scopes, open)
+        .await
+        .map(Some)
+        .map_err(GetError::into_error)
+}
+
+/// S4.12b R1i: the non-physical header fields of a sealed stripe's parity record, as derived from its data members'
+/// headers ([`sealed_parity_header_from_data`]).
+#[cfg(feature = "ec-provisional")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct DerivedParityHeader {
+    pub kind: nv_stx_format::record::RecordKind,
+    pub representation: nv_stx_encoded_store::store::Representation,
+    pub staging_lease: nv_stx_types::id::StagingLeaseId,
+    /// PROFILE_CONTEXT, EC_FRAGMENT (this member's index), EC_ESCROW, in that order.
+    pub tlvs: Vec<nv_stx_format::record::Tlv>,
+}
+
+// S4.12b R1i (review LOW-2): EC_ESCROW carries the data members' wrapped DEKs, so Debug names each TLV's type and
+// length only, never a value
+#[cfg(feature = "ec-provisional")]
+impl std::fmt::Debug for DerivedParityHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tlvs: Vec<(u16, usize)> = self.tlvs.iter().map(|t| (t.typ, t.value.len())).collect();
+        f.debug_struct("DerivedParityHeader")
+            .field("kind", &self.kind)
+            .field("representation", &self.representation)
+            .field("staging_lease", &self.staging_lease)
+            .field("tlvs_type_len", &tlvs)
+            .finish()
+    }
+}
+
+/// S4.12b R1i (XO MAJOR, 17 November 2026): the header fields parity member `index` of the sealed stripe the decoded
+/// descriptor `descriptor` describes is framed with when its scrub finds NO parity record verified, derived from the
+/// stripe's `k` data headers `data` (member order, as the store returned them; each must name the descriptor's member
+/// at its position, of its tenant, namespace and security domain): the derivation the scrub itself runs, for an oracle
+/// test against the headers a PUT wrote. `None` when anything does not check out (fail closed).
+#[cfg(feature = "ec-provisional")]
+pub fn sealed_parity_header_from_data(
+    data: &[RecordHeaderV1],
+    descriptor: &nv_stx_format::stripe::StripeDescriptorV1,
+    index: u8,
+) -> Option<DerivedParityHeader> {
+    ec::parity_header_from_data(data, descriptor, index)
+}
+
+/// S4.12b R1c: the host's repair queue and the object a GET's records belong to (shared by the GET's windows).
+#[cfg(feature = "ec-provisional")]
+struct CopyRepair {
+    queue: Arc<super::repair::RepairQueue>,
+    bucket: nv_stx_types::id::BucketId,
+    key: nv_stx_types::name::ObjectKey,
+}
+
+/// S4.12b R1c: offers each copy in `failed` for repair from `source`, the copy of the same record this GET read and
+/// verified after them (only a copy whose own read failed or did not verify: a copy this GET has no scope for is never
+/// tried, so never offered).
+#[cfg(feature = "ec-provisional")]
+fn offer_copies(win: &Window, failed: &[RecordLocatorV1], source: RecordLocatorV1) {
+    let Some(r) = &win.copy_repair else {
+        return;
+    };
+    for &replaces in failed {
+        let offered = r.queue.offer_copy(super::repair::CopyIntent {
+            ctx: Arc::clone(&win.ctx),
+            capability: *win.store_scope.capability.as_bytes(),
+            bucket: r.bucket,
+            key: r.key.clone(),
+            record_id: win.req.record_id,
+            security_domain: win.req.security_domain,
+            replaces,
+            source,
+            crc: win.expected.payload_crc32c,
+            stored_length: win.expected.facts.stored_length,
+        });
+        if offered {
+            tracing::warn!(
+                record = ?win.req.record_id,
+                "io.get: a lost copy of a record is queued for repair from the copy read"
+            );
+        }
+    }
 }
 
 /// S4.12 slice 1: a planned read's stripe and member index (cargo feature `ec-provisional`).
@@ -754,6 +898,9 @@ async fn fetch_checked<S: EncodedStore>(
         return fetch_copy(store, pool, win).await;
     }
     let mut out = fetch_copy(store, pool, win.clone()).await;
+    // S4.12b R1c: the copies whose read failed or did not verify, and the copy last read
+    let mut failed: Vec<RecordLocatorV1> = Vec::new();
+    let mut current = win.req.locator;
     for (locator, scope) in alternates {
         match &out {
             Err(GetError::Store(e)) => {
@@ -772,10 +919,16 @@ async fn fetch_checked<S: EncodedStore>(
             }
             _ => break,
         }
+        failed.push(current);
+        current = locator;
         let mut next = win.clone();
         next.req.locator = locator;
         next.store_scope = scope;
         out = fetch_copy(store, pool, next).await;
+    }
+    #[cfg(feature = "ec-provisional")]
+    if out.is_ok() && !failed.is_empty() {
+        offer_copies(&win, &failed, current);
     }
     out
 }
@@ -853,6 +1006,32 @@ async fn fetch_sealed<S: EncodedStore>(
     out
 }
 
+/// The checks a sealed record passes before any opener sees it (SEAM-05 INV-IO-12): `header` names the directory's
+/// record, security domain, length and representation (`expected`), and `payload` is the whole record with the
+/// directory's `payload_crc32c`. Shared by a GET's [`open_sealed`] and (S4.12b part (b)) the scrub's open of a rebuilt
+/// sealed member, which takes no lease.
+fn sealed_facts(
+    header: &RecordHeaderV1,
+    expected: &ExpectedRecord,
+    payload: &[u8],
+) -> Result<(), Integrity> {
+    // SEAM-05 INV-IO-12: the bytes are the whole record the directory names, before it is opened
+    if header_facts(header) != expected.facts
+        || u64::try_from(payload.len()).ok() != Some(expected.facts.stored_length)
+    {
+        return Err(Integrity::WindowMismatch);
+    }
+    let actual = nv_stx_format::crc32c::crc32c(payload);
+    if actual != expected.payload_crc32c {
+        return Err(Integrity::Record(VerifyError::Crc {
+            block: None,
+            expected: expected.payload_crc32c,
+            actual,
+        }));
+    }
+    Ok(())
+}
+
 /// A sealed record's whole stored bytes and header, read (or, S4.12b C1, rebuilt from its stripe and framed with its
 /// escrowed header), checked and opened in place, then the window's part served: the header must name the directory's
 /// record, security domain, length and representation, and the bytes must have the directory's `payload_crc32c`; then
@@ -873,26 +1052,16 @@ fn open_sealed(
             Some(&win.expected.facts.record_id),
         )
     };
-    let stored = win.expected.facts.stored_length;
-    // SEAM-05 INV-IO-12: the bytes are the whole record the directory names, before it is opened
-    if header_facts(header) != win.expected.facts
-        || u64::try_from(payload.len()).ok() != Some(stored)
-    {
-        return Err(report(Integrity::WindowMismatch));
-    }
-    let actual = nv_stx_format::crc32c::crc32c(payload);
-    if actual != win.expected.payload_crc32c {
-        return Err(report(Integrity::Record(VerifyError::Crc {
-            block: None,
-            expected: win.expected.payload_crc32c,
-            actual,
-        })));
-    }
+    sealed_facts(header, &win.expected, payload).map_err(report)?;
     // SEAM-15 INV-KEY-28: plaintext exists only once the tag verified; a refusal leaves zeros, never bytes
     opener
         .open(&win.ctx, header, win.superseding.as_deref(), payload)
         .map_err(|e| match e {
-            OpenError::Authentication => report(Integrity::Sealed),
+            // (S4.12b part (b), nv-stx7's R3) a KMS refusal that is not the envelope's integrity renders exactly as
+            // before it had its own variant: the record does not open here, IO_INTEGRITY_FAILURE, no byte
+            OpenError::Authentication | OpenError::KeyUnavailable { .. } => {
+                report(Integrity::Sealed)
+            }
             OpenError::Key(e) => GetError::Key(e),
         })?;
     let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;
@@ -1410,9 +1579,17 @@ pub struct GetEngine<M> {
     /// S4.12 slice 1: the parity coder the host injected ([`GetEngine::set_parity_coder`]); without one an
     /// erasure-coded record is read as a plain one (healthy reads need no coder) and a lost one fails as before.
     coder: std::sync::OnceLock<Arc<dyn super::ec::ParityCoder>>,
+    /// S4.12b R1a: the host's repair queue ([`GetEngine::set_repair_queue`]); a degraded GET whose data member's own
+    /// read failed offers the rebuilt member to it. Without one nothing is offered.
+    #[cfg(feature = "ec-provisional")]
+    repair: std::sync::OnceLock<Arc<super::repair::RepairQueue>>,
     /// WP-M0-20 4c slice 2b: the record opener the host injected ([`GetEngine::set_record_opener`]); without one an
     /// encrypted record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
+    /// S4.12b C2: the manifest-auth authenticator a sealed stripe's descriptor tag is checked with
+    /// ([`GetEngine::set_descriptor_auth`]); without one a sealed stripe is refused, never read unauthenticated.
+    #[cfg(feature = "ec-provisional")]
+    descriptor_auth: std::sync::OnceLock<Arc<dyn super::stripe_auth::DescriptorAuth>>,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -1634,14 +1811,32 @@ impl<M: SnapshotSource> GetEngine<M> {
             pool: inline_pool,
             in_place,
             coder: std::sync::OnceLock::new(),
+            #[cfg(feature = "ec-provisional")]
+            repair: std::sync::OnceLock::new(),
             opener: std::sync::OnceLock::new(),
+            #[cfg(feature = "ec-provisional")]
+            descriptor_auth: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.12b R1a: injects the queue a degraded GET offers a lost data member's rebuilt bytes to (the host drains it in
+    /// its maintenance pass). Set once; whether this call set it.
+    #[cfg(feature = "ec-provisional")]
+    pub fn set_repair_queue(&self, queue: Arc<super::repair::RepairQueue>) -> bool {
+        self.repair.set(queue).is_ok()
     }
 
     /// S4.12 slice 1: injects the parity coder a degraded GET of an erasure-coded record rebuilds it with. Set once;
     /// whether this call set it.
     pub fn set_parity_coder(&self, coder: Arc<dyn super::ec::ParityCoder>) -> bool {
         self.coder.set(coder).is_ok()
+    }
+
+    /// S4.12b C2: injects the manifest-auth authenticator every GET checks a sealed stripe's descriptor tag with. Set
+    /// once; whether this call set it.
+    #[cfg(feature = "ec-provisional")]
+    pub fn set_descriptor_auth(&self, auth: Arc<dyn super::stripe_auth::DescriptorAuth>) -> bool {
+        self.descriptor_auth.set(auth).is_ok()
     }
 
     /// WP-M0-20 4c slice 2b: injects the opener every GET of an encrypted bucket's records opens them with (storage's
@@ -1717,7 +1912,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         let scopes: ReadScopes = scopes.into();
         admit_and_bind(&ctx, req, &scopes)?;
         let plan = self.plan(&ctx, req, whole_digest).await?;
-        self.open_session(ctx, scopes, exec, plan)
+        self.open_session(ctx, req, scopes, exec, plan)
     }
 
     /// [`GetEngine::get_with`] reading at the timestamp of a snapshot the caller already holds from an earlier read of
@@ -1748,7 +1943,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         // key below is built and checked under it, exactly as a fresh snapshot's would be
         let snap = held.scoped(&scope).map_err(md)?;
         let plan = self.plan_in(snap, &ctx, req, whole_digest).await?;
-        self.open_session(ctx, scopes, exec, plan)
+        self.open_session(ctx, req, scopes, exec, plan)
     }
 
     /// (S4.3 PR-B; SEAM-15 §3.7, SEAM-04 OD-PF-18 (b)) The sealed records of `req`'s version as this engine's GET
@@ -1849,10 +2044,14 @@ impl<M: SnapshotSource> GetEngine<M> {
     fn open_session(
         &self,
         ctx: Arc<RequestContext>,
+        req: &GetRequest,
         scopes: ReadScopes,
         exec: ExecutionGeneration,
         plan: Plan,
     ) -> Result<GetSession, GetError> {
+        // S4.12b R1c: the request names the object a lost copy belongs to (read only by the ec-provisional repair)
+        #[cfg(not(feature = "ec-provisional"))]
+        let _ = req;
         // every read's scope, decided before any read or lease (S6.27, the SEAM-04 owner's Q1: the locator only selects
         // among the kernel's scopes). E4 (multi-node bed): a version whose records sit in an allocation of another
         // node's pool is not read here, so the lb routes the GET to the records' holder (SEAM-08 SOURCE_MOVED). A record
@@ -1980,7 +2179,17 @@ impl<M: SnapshotSource> GetEngine<M> {
             session.ended = true;
             return Ok(session);
         }
-        let opener = self.opener.get().cloned();
+        // S4.12b C3: borrowed, so a GET of unencrypted records clones no opener (cloned per sealed window only)
+        let opener = self.opener.get();
+        // S4.12b R1c: the host's repair queue, with the object the GET's copies belong to
+        #[cfg(feature = "ec-provisional")]
+        let copy_repair = self.repair.get().map(|q| {
+            Arc::new(CopyRepair {
+                queue: Arc::clone(q),
+                bucket: req.bucket,
+                key: req.key.clone(),
+            })
+        });
         session.windows = plan
             .reads
             .into_iter()
@@ -1990,7 +2199,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             .map(|(((p, store_scope), degraded), alternates)| {
                 // planning marks a record sealed only when the engine holds an opener (`expected_from_directory`)
                 let opener = if p.sealed {
-                    Some(opener.clone().ok_or(GetError::Internal)?)
+                    Some(Arc::clone(opener.ok_or(GetError::Internal)?))
                 } else {
                     None
                 };
@@ -2011,6 +2220,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                     opener,
                     superseding: p.superseding,
                     alternates,
+                    #[cfg(feature = "ec-provisional")]
+                    copy_repair: copy_repair.clone(),
                 })
             })
             .collect::<Result<_, GetError>>()?;
@@ -2502,7 +2713,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             return Err(GetError::Internal);
         }
         #[cfg(feature = "ec-provisional")]
-        let mut stripes = ec::StripeCache::default();
+        // S4.12b C3: borrowed from the engine, so a plan clones no authenticator
+        let mut stripes = ec::StripeCache::new(self.descriptor_auth.get().map(|a| &**a));
         for ((leaf, a, b, record), entry) in touched.into_iter().zip(entries) {
             let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
             let entry = entry
@@ -2529,7 +2741,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             #[cfg(feature = "ec-provisional")]
             if let (Some(coder), Some(sref)) = (self.coder.get(), entry.stripe.as_ref())
                 && let Some((stripe, index)) = stripes
-                    .stripe_of(snap, req, coder, sref, &entry, sealed)
+                    .stripe_of(snap, req, coder, self.repair.get(), sref, &entry, sealed)
                     .await
                     .map_err(at_leaf)?
             {

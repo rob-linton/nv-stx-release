@@ -354,6 +354,14 @@ impl MemPolicyStore {
     pub fn stored_keys(&self) -> Vec<Vec<u8>> {
         self.map.keys().cloned().collect()
     }
+    /// (S3.5 pre-key item 6) Every stored `(key, value)`, keys as stored: the same rows a real-TiKV test seeds with
+    /// [`put_raw_rows`], so it decides over the very records the in-memory tests do.
+    pub fn stored_rows(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
     /// Every later snapshot reads but takes no TSO of its own (`read_ts` is `None`).
     pub fn set_no_tso(&mut self, no_tso: bool) {
         self.no_tso = no_tso;
@@ -401,6 +409,142 @@ fn kv_pairs(rows: Vec<tikv_client::KvPair>) -> Vec<(Vec<u8>, Vec<u8>)> {
     rows.into_iter()
         .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
         .collect()
+}
+
+/// (S3.5 pre-key item 6) Writes `rows` (encoded keys and values, as [`MemPolicyStore::stored_rows`] holds them) into
+/// the real TiKV behind `authority` in one optimistic transaction: a real-TiKV test's seed, for a caller that may not
+/// name the TiKV client (nv-stx-storage, SEAM-03 INV-MD-01). Test tooling only; no product or bed build has it.
+///
+/// # Errors
+/// The store's failure class ([`crate::authority::map_client_error`]); nothing is written.
+pub async fn put_raw_rows(
+    authority: &crate::authority::TikvAuthority,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<(), MdError> {
+    use crate::authority::map_client_error;
+    let mut t = authority
+        .client()
+        .begin_with_options(
+            tikv_client::TransactionOptions::new_optimistic()
+                .drop_check(tikv_client::CheckLevel::Warn),
+        )
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    for (k, v) in rows {
+        if let Err(e) = t.put(k, v).await {
+            let _ = t.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+    }
+    t.commit()
+        .await
+        .map(|_| ())
+        .map_err(|e| map_client_error(&e, None))
+}
+
+/// (S3.5 key-on (c)) Writes `rows` into the real TiKV behind `authority` as a policy writer commits them: one
+/// pessimistic transaction that first reads every key locked (one `batch_get_for_update`), so a key another transaction
+/// holds locked refuses it once the client's lock backoff is spent (nothing is written), then puts them and commits.
+/// Answers the commit timestamp. Test tooling only.
+///
+/// # Errors
+/// The store's failure class; nothing is written.
+pub async fn put_raw_rows_locked(
+    authority: &crate::authority::TikvAuthority,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<u64, MdError> {
+    use crate::authority::map_client_error;
+    use tikv_client::TimestampExt as _;
+    let mut t = authority
+        .client()
+        .begin_with_options(
+            tikv_client::TransactionOptions::new_pessimistic()
+                .drop_check(tikv_client::CheckLevel::Warn),
+        )
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    let keys: Vec<Vec<u8>> = rows.iter().map(|(k, _)| k.clone()).collect();
+    if let Err(e) = t.batch_get_for_update(keys).await {
+        let _ = t.rollback().await;
+        return Err(map_client_error(&e, None));
+    }
+    for (k, v) in rows {
+        if let Err(e) = t.put(k, v).await {
+            let _ = t.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+    }
+    match t.commit().await {
+        Ok(ts) => Ok(ts.map_or(0, |t| t.version())),
+        Err(e) => Err(map_client_error(&e, None)),
+    }
+}
+
+/// (S3.5 pre-key item 6) Every stored `(key, value)` in `[lo, hi)`, at most `limit`, read raw at one fresh timestamp
+/// from the real TiKV behind `authority`: a real-TiKV test's oracle of what a writer committed, independent of the
+/// writer's own reads. Test tooling only.
+///
+/// # Errors
+/// The store's failure class.
+pub async fn scan_raw_rows(
+    authority: &crate::authority::TikvAuthority,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    limit: u32,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    let ts = authority
+        .client()
+        .current_timestamp()
+        .await
+        .map_err(|e| crate::authority::map_client_error(&e, None))?;
+    scan_raw_rows_at(authority, lo, hi, limit, ts).await
+}
+
+/// (S3.5 key-on (c)) [`scan_raw_rows`] at the TSO `version` (a commit timestamp minus one reads what was committed
+/// strictly before that commit). Test tooling only.
+///
+/// # Errors
+/// The store's failure class.
+pub async fn scan_raw_rows_at_version(
+    authority: &crate::authority::TikvAuthority,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    limit: u32,
+    version: u64,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    use tikv_client::TimestampExt as _;
+    scan_raw_rows_at(
+        authority,
+        lo,
+        hi,
+        limit,
+        tikv_client::Timestamp::from_version(version),
+    )
+    .await
+}
+
+async fn scan_raw_rows_at(
+    authority: &crate::authority::TikvAuthority,
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    limit: u32,
+    ts: tikv_client::Timestamp,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    use crate::authority::map_client_error;
+    let client = authority.client();
+    let mut snap = client.snapshot(
+        ts,
+        tikv_client::TransactionOptions::new_optimistic().read_only(),
+    );
+    Ok(snap
+        .scan(lo..hi, limit)
+        .await
+        .map_err(|e| map_client_error(&e, None))?
+        .map(|p| {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            (Vec::<u8>::from(k), v)
+        })
+        .collect())
 }
 
 /// A test TSO: PD's shape (physical milliseconds above 18 logical bits), from a fixed physical time (9 November 2026;
@@ -624,3 +768,55 @@ impl Clock for &LbAdapterFixture {
 /// (S4.18 B3a) One development-loopback backup read's records and stand-ins.
 #[path = "test_doubles_backup_read.rs"]
 pub mod backup_read;
+
+/// (S4.20 slice 1) The `AppendMeterCheckpoint` acceptance stand-in: the lb members' ServiceAssignments and the SEAM-18
+/// `LbRelay` producers recorded for `(node, index)`. A separate fixture from [`LbAdapterFixture`], so an adapter test
+/// wires meter ports only where it means to.
+#[derive(Clone, Debug, Default)]
+pub struct MeterFixture {
+    assignments: Vec<(NodeId, NamespaceScope)>,
+    producers: Vec<(NodeId, u16, nv_stx_types::id::ProducerId)>,
+}
+
+impl MeterFixture {
+    /// The fixture of `assignments` (node, scope) and `producers` (node, index, producer; kind LbRelay).
+    pub fn for_test(
+        assignments: Vec<(NodeId, NamespaceScope)>,
+        producers: Vec<(NodeId, u16, nv_stx_types::id::ProducerId)>,
+    ) -> Self {
+        Self {
+            assignments,
+            producers,
+        }
+    }
+}
+
+impl crate::lb_adapter::seal::Sealed for MeterFixture {}
+
+// SEAM-25 INV-BIL-30: exact rows (SEAM-03 OD-MD-29), as the catalog's (SEAM-11 and SEAM-18 records replace them)
+impl crate::lb_adapter::MeterAcceptance for MeterFixture {
+    fn assigned_scope(
+        &self,
+        peer: &ServiceInstanceRef,
+        namespace: &nv_stx_types::id::NamespaceId,
+    ) -> Option<NamespaceScope> {
+        self.assignments
+            .iter()
+            .find(|(n, s)| *n == peer.node && s.namespace == *namespace)
+            .map(|(_, s)| *s)
+    }
+    fn producer_of(
+        &self,
+        node: &NodeId,
+        kind: u8,
+        index: u16,
+    ) -> Option<nv_stx_types::id::ProducerId> {
+        if kind != nv_stx_metadata::lb_adapter::PRODUCER_KIND_LB_RELAY {
+            return None;
+        }
+        self.producers
+            .iter()
+            .find(|(n, i, _)| n == node && *i == index)
+            .map(|(.., p)| *p)
+    }
+}

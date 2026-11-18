@@ -13,7 +13,7 @@ use core::pin::Pin;
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::BucketId;
+use nv_stx_types::id::{BucketId, PrincipalId};
 use nv_stx_types::name::ObjectKey;
 
 use crate::errors::ExtError;
@@ -87,19 +87,27 @@ pub struct JobFence {
 }
 
 /// A derived output proposed for publication (SEAM-16 §3.15 `DerivedOutputProposal`, slice 1 subset: inline bytes,
-/// the source object's bucket, no lineage record yet).
+/// the source object's bucket, key and generation; the sink decides whether a lineage record is written).
 #[derive(Clone, Debug)]
 pub struct DerivedOutputProposal {
     /// The source object's bucket, from the committed event (kernel authority, never provider input).
     pub bucket: BucketId,
     /// The source object's key.
     pub source_key: Vec<u8>,
+    /// (S3.5 slice 3b-ii) The source version's InternalGenerationId, from the committed event (kernel authority, never
+    /// provider input): the exact version a lineage record names.
+    pub source_generation: [u8; 16],
     /// The output.
     pub output: DerivedOutput,
     /// The job's §3.18.3 idempotency key.
     pub idempotency: [u8; 32],
     /// The job and fence it runs under.
     pub job: JobFence,
+    /// (S4.7, SEAM-14 §3.16 "invoking or explicitly delegated service principal") The principal whose request caused
+    /// the job: the source version's `owner_principal`, read by the kernel with the committed event (never provider
+    /// input); `None` when the version names none. In a bucket with folders the kernel decides the output's creation
+    /// for it, and `None` is refused there.
+    pub invoker: Option<PrincipalId>,
 }
 
 /// What a publication came to.

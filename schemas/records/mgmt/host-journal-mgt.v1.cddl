@@ -93,6 +93,17 @@ idempotency-record-v1 = {
 ; State table (SEAM-20 §3.16): 1 accepted (an asynchronous operation's 202), 2 completed
 idempotency-state = 1 / 2
 
+; record_type 0x0043 ExternalEvidence, payload_version 1 (S2.12; SEAM-17 §3.18.7 and its §3.13.1 row, payload
+; MGT / TEL; SEAM-19 §3.20 0x0043 row). Codec: nv_stx_mgmt_api::external_evidence (hand-laid vectors in its tests).
+; The bounded body of one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence. Written as
+; the first record of the item's batch; the batch's second record is the dev.os_action.reconciled audit event (0x0100)
+; that names this body by its SHA-256 and length and is the authoritative record. Unknown keys are refused; a new
+; field is payload_version 2. Never folded by compaction: kept as long as the referencing audit event.
+external-evidence-v1 = {
+  1 => tstr .size (1..16384),     ; body: the evidence text, 1..16,384 bytes of UTF-8 (the SHA-256 is over these bytes)
+  2 => bstr .size 16,             ; audit_event: the AuditEventId (SEAM-02 0x00A3) of the batch's event, never all-zero
+}
+
 ; record_type 0x8023 EnrollmentClaim, payload_version 1 (SEAM-17 §3.13.1, 0.15). Unknown keys are refused; a new
 ; field is payload_version 2. Cross-field rules that CDDL cannot state are listed after the rule.
 enrollment-claim-v1 = {

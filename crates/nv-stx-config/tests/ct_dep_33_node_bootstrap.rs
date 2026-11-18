@@ -198,6 +198,11 @@ fn ct_dep_33_providers_hosted_is_a_closed_strict_list() {
         "hosted = [\"authn-reference\", \"authn-reference\"]",
         "hosted = [\"authn_reference\"]",
         "hosted = [\"Authn-Reference\"]",
+        // S4.28 slice 1: nvi-06-dts only under its exact name, once; no other nvi-* adapter is hostable
+        "hosted = [\"nvi-06-dts\", \"nvi-06-dts\"]",
+        "hosted = [\"NVI-06-DTS\"]",
+        "hosted = [\"nvi-06\"]",
+        "hosted = [\"nvi-11-redfish\"]",
     ] {
         assert_eq!(
             invalid(&with("providers", bad)),
@@ -259,6 +264,7 @@ fn ct_dep_33_providers_hosted_accepts_cp006_in_file_order() {
         let b = NodeBootstrap::parse(&with("providers", text)).unwrap();
         assert_eq!(b.providers.hosted, want, "{text}");
         assert!(b.providers.hosts("cp-006"), "{text}");
+        assert!(!b.providers.hosts("nvi-06-dts"), "{text}");
         assert_eq!(
             b.providers.hosts("cp-020"),
             want.contains(&"cp-020"),
@@ -289,7 +295,14 @@ fn ct_dep_33_the_schema_enum_is_the_hostable_list() {
     assert_eq!(schema, HOSTABLE_PROVIDERS);
     assert_eq!(
         schema,
-        ["cp-023", "cp-020", "cp-006", "cp-005", "authn-reference"]
+        [
+            "cp-023",
+            "cp-020",
+            "cp-006",
+            "cp-005",
+            "nvi-06-dts",
+            "authn-reference"
+        ]
     );
     // every schema member parses, alone
     for name in schema {
@@ -392,6 +405,39 @@ fn ct_dep_33_cluster_binds_are_off_by_default_and_distinct() {
         vec!["10.9.1.2:7445".parse::<std::net::SocketAddr>().unwrap()]
     );
     assert_eq!(b.management.bind.len(), 1);
+}
+
+/// S4.21 (XO decision (b)): CP-020's fast-address drop-in is written from node configuration: the first management
+/// bind's address (the Management plane) with the port the caller passes (the SEAM-12 row's), never the agent's own
+/// port; IPv6 in brackets. DENY: port 0 writes nothing, and a wildcard never reaches it (the bind is refused at parse).
+#[test]
+fn ct_dep_33_cp020_fast_dropin_is_the_management_address_and_the_given_port() {
+    let b = NodeBootstrap::parse(MINIMAL).unwrap();
+    assert_eq!(
+        b.cp020_fast_addr(7446),
+        Some("10.9.1.2:7446".parse::<SocketAddr>().unwrap())
+    );
+    assert_eq!(
+        b.cp020_fast_dropin(7446).as_deref(),
+        Some("[Service]\nEnvironment=NVSTX_CP020_FAST_ADDR=10.9.1.2:7446\n")
+    );
+    assert_eq!(
+        nv_stx_config::bootstrap::CP020_FAST_ADDR_ENV,
+        "NVSTX_CP020_FAST_ADDR"
+    );
+    let v6 = MINIMAL.replace("\"10.9.1.2:7443\"", "\"[fd00::2]:7443\", \"10.9.1.2:7443\"");
+    let b6 = NodeBootstrap::parse(&v6).unwrap();
+    assert_eq!(
+        b6.cp020_fast_dropin(7446).as_deref(),
+        Some("[Service]\nEnvironment=NVSTX_CP020_FAST_ADDR=[fd00::2]:7446\n")
+    );
+    // DENY
+    assert_eq!(b.cp020_fast_addr(0), None);
+    assert_eq!(b.cp020_fast_dropin(0), None);
+    assert_eq!(
+        invalid(&MINIMAL.replace("10.9.1.2:7443", "0.0.0.0:7443")),
+        "management.bind"
+    );
 }
 
 #[test]

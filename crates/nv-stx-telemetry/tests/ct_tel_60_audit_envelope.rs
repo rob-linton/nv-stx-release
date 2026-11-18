@@ -601,6 +601,21 @@ impl Flat {
                     f.b(&format!("{p}to_digest"), &x.to_digest);
                     f.t(&format!("{p}drain_required"), x.drain_required);
                 }
+                Some(Details::DevOsActionReconciled(x)) => {
+                    let p = f.m("details.dev_os_action_reconciled");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}dev_session"), &x.dev_session);
+                    f.u(&format!("{p}action"), u64::from(x.action));
+                    f.s(&format!("{p}command"), &x.command);
+                    // an `optional` scalar is written when present, 0 included
+                    if let Some(e) = x.exit_code {
+                        f.0.push(format!("{p}exit_code={e}"));
+                    }
+                    f.b(&format!("{p}evidence_sha256"), &x.evidence_sha256);
+                    f.u(&format!("{p}evidence_len"), u64::from(x.evidence_len));
+                }
                 Some(Details::MgtTrustUpdated(x)) => {
                     let p = f.m("details.mgt_trust_updated");
                     if let Some(c) = &x.common {
@@ -770,6 +785,17 @@ impl Flat {
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
                     f.b(&format!("{p}withdrawn_by"), &x.withdrawn_by);
                 }
+                Some(Details::TopMembershipChanged(x)) => {
+                    let p = f.m("details.top_membership_changed");
+                    f.b(&format!("{p}member"), &x.member);
+                    f.u(&format!("{p}cluster_epoch"), x.cluster_epoch);
+                    f.e(&format!("{p}status"), x.status);
+                    f.u(&format!("{p}pending_buckets"), u64::from(x.pending_buckets));
+                    f.u(&format!("{p}release_tso"), x.release_tso);
+                    f.u(&format!("{p}late_published"), u64::from(x.late_published));
+                    f.u(&format!("{p}dropped"), u64::from(x.dropped));
+                    f.b(&format!("{p}released_by"), &x.released_by);
+                }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");
                     f.b(&format!("{p}segment_id"), &x.segment_id);
@@ -841,6 +867,13 @@ impl Flat {
                     f.e(&format!("{p}prior_state"), x.prior_state);
                     f.u(&format!("{p}revocation_floor"), x.revocation_floor);
                     f.e(&format!("{p}mode"), x.mode);
+                }
+                Some(Details::ExtInstallationInstalled(x)) => {
+                    let p = f.m("details.ext_installation_installed");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
                 }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");

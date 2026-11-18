@@ -18,7 +18,7 @@
 use core::ops::Range;
 
 use nv_stx_errors::{NvStxError, err};
-use nv_stx_format::stripe::decode_stripe_descriptor;
+use nv_stx_format::stripe::decode_stripe_descriptor_authenticated;
 use nv_stx_metadata::authority::StripeDescriptorKey;
 use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef};
 
@@ -30,8 +30,9 @@ use nv_stx_metadata::authority::RecordDirectoryKey;
 /// part of exactly `n × k` data records (not inline; S4.12b A2: one page, or chunks), every descriptor decodes, belongs
 /// to the request's tenant and namespace, and names its own `k` data receipts in order and then its `m` parity
 /// receipts; the stripes are distinct and their data lengths add up to the PUT's or part's length. Group digests
-/// (SEAM-04 owner ruling 1(c)): a one-stripe body's is the body's own digest (the verdict's, a part's own); a stripe of
-/// a body of several stripes has its own, never zero and never the whole body's.
+/// (SEAM-04 owner ruling 1(c); R-F, XO ruling of 17 November 2026, option (d)): a one-stripe raw body's is the body's
+/// own digest (the verdict's, a part's own); a sealed stripe has its ciphertext's, never zero; a raw stripe of a body of
+/// several has none (zero) or, written before the ruling, its own; never the whole body's.
 ///
 /// # Errors
 /// `ERR_INTERNAL` for any disagreement (a wiring fault, never a client's input).
@@ -51,7 +52,7 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
     let scope = req.ctx.scope();
     let mut total = 0u64;
     for (j, (s, data)) in ec.stripes.iter().zip(req.receipts.chunks(k)).enumerate() {
-        let d = decode_stripe_descriptor(&s.descriptor).map_err(|_| bad())?;
+        let (d, tag) = decode_stripe_descriptor_authenticated(&s.descriptor).map_err(|_| bad())?;
         // SEAM-04 INV-PF-06: a stripe holds one namespace's data, this request's
         if d.k != ec.k
             || d.m != ec.m
@@ -72,11 +73,24 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
         let sealed = data
             .iter()
             .any(|r| r.representation.encryption != RAW.encryption);
+        // S4.12b C2 (SEAM-04 owner's C2 ruling): a stripe whose data members are sealed publishes a tagged (v2)
+        // descriptor, a raw one an untagged (v1) descriptor; the tag itself was computed by this PUT's own authenticator
+        if tag.is_some() != sealed {
+            return Err(bad());
+        }
+        // q143 = B: a one-stripe raw body is within its session's whole-digest bound, so the verdict has the body's
+        // digest; one without it is refused here, never compared with zeros
         let group_ok = if n == 1 && !sealed {
-            d.group_sha256 == *req.verdict.digest()
+            req.verdict.digest() == Some(&d.group_sha256)
+        } else if sealed {
+            // owner ruling 1(c), C1: a sealed stripe's group is its ciphertext's SHA-256, bound by the descriptor's tag; a
+            // zero or whole-object digest is refused
+            d.group_sha256 != [0u8; 32] && req.verdict.digest() != Some(&d.group_sha256)
         } else {
-            // owner ruling 1(c): the group is the stripe's data; a zero or whole-object digest is refused
-            d.group_sha256 != [0u8; 32] && d.group_sha256 != *req.verdict.digest()
+            // R-F (operator q44; XO ruling of 17 November 2026, option (d)): a raw stripe of several carries no group
+            // digest (zero); a descriptor written before the ruling carries its stripe's SHA-256, never the whole
+            // object's
+            req.verdict.digest() != Some(&d.group_sha256)
         };
         if !group_ok {
             return Err(bad());

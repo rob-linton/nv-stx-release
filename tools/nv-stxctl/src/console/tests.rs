@@ -64,8 +64,15 @@ fn write_token(d: &Path, name: &str) -> PathBuf {
     p
 }
 
-/// What `main` does with argv outside the local verbs: (exit, stdout, stderr).
+/// What `main` does with argv outside the local verbs: (exit, stdout, stderr). These tests pin the human output, so
+/// an argv without `--output` is run with `--output table` given explicitly (S2.19 slice 2: `agent` is the default,
+/// and `main`'s envelope is tested in `crate::agent`).
 fn cli(argv: &[&str], env: Env<'_>) -> (u8, String, String) {
+    let mut argv = argv.to_vec();
+    if !argv.contains(&"--output") {
+        argv.splice(0..0, ["--output", "table"]);
+    }
+    let argv = argv.as_slice();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = match parse(argv, env) {
         Ok(i) => run_invocation(&i, &process_owns, &mut out, &mut err),
@@ -927,6 +934,7 @@ mod dev_artifacts;
 mod dev_builds;
 mod dev_bundles;
 mod dev_core_bootstraps;
+mod dev_deployments;
 mod dev_faults;
 mod dev_os_actions;
 mod dev_runs;

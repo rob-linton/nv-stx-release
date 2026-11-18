@@ -31,6 +31,9 @@ use nv_stx_metadata::lb_adapter::{
     ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, LookupCredential,
     PolicyStateAnswer, ReadPolicyState, ResolveRead,
 };
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, cluster_membership_key, decode_cluster_membership,
+};
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::meta::{self as rpc_meta, method};
@@ -199,6 +202,11 @@ impl MetaError {
             MetaError::Peer { error, .. } if RESOLVE_RETRY_CODES.contains(&error.code) => {
                 error.code
             }
+            // (S4.7 task 3) a pin the chosen session cannot carry: nothing was sent; a retryable 503, never a 500 and
+            // never an unpinned read in its place
+            MetaError::Refused { rule, .. } if *rule == RESOLVE_PIN_UNNEGOTIATED => {
+                auz::AUZ_DEPENDENCY_UNAVAILABLE
+            }
             other => other.policy_code(),
         }
     }
@@ -236,8 +244,13 @@ pub(crate) const LIST_PEER_CODES: [ErrorCode; 3] = [
 /// trusted time; `freshness_unavailable`). Both render `ServiceUnavailable` 503 (SEAM-20 §3.20 kind defaults), never a
 /// 500. The pilot relay does not yet run SEAM-14 §3.11's one re-read and re-evaluation before answering
 /// `AUZ_POLICY_CHANGED`; the client's retry is a fresh request that re-reads policy.
-pub(crate) const RESOLVE_RETRY_CODES: [ErrorCode; 2] =
-    [auz::AUZ_POLICY_CHANGED, auz::AUZ_TIME_UNTRUSTED];
+/// (S4.7 task 3) `MD_SELECTION_MOVED` too: a pinned `ResolveRead` whose head moved (kind `overloaded`, `SlowDown`
+/// 503); the pipeline decides and resolves once more before it answers it.
+pub(crate) const RESOLVE_RETRY_CODES: [ErrorCode; 3] = [
+    auz::AUZ_POLICY_CHANGED,
+    auz::AUZ_TIME_UNTRUSTED,
+    md::MD_SELECTION_MOVED,
+];
 
 /// (#735 follow-up) The codes a `ResolveRead` answers a missing key with: SEAM-03 §3.16 item (f)'s concealed miss and
 /// the object path's `IO_NOT_FOUND`. Both render `NoSuchKey` 404 for an object (SEAM-20 §3.20 `not_found` by resource).
@@ -292,6 +305,11 @@ fn refused_code(status: RpcStatus) -> ErrorCode {
 /// The rule a versions-mode `ListObjects` is refused by on a session without bit 21 `meta.list-versions`.
 pub(crate) const LIST_VERSIONS_UNNEGOTIATED: &str =
     "a versions-mode ListObjects needs bit 21 meta.list-versions negotiated";
+
+/// (S4.7 task 3) The rule a pinned `ResolveRead` is refused by on a session without bit 24 `meta.resolve-pin` (a
+/// session to an older storage formed after the decision): never sent unpinned instead.
+pub(crate) const RESOLVE_PIN_UNNEGOTIATED: &str =
+    "a pinned ResolveRead needs bit 24 meta.resolve-pin negotiated";
 
 fn refused(status: RpcStatus, rule: &'static str) -> MetaError {
     MetaError::Refused { status, rule }
@@ -354,6 +372,19 @@ pub(crate) struct MetaClient {
     /// place of another node.
     targets: std::sync::Arc<[usize]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// S6.23 M5a (lb owner MED-1): the membership META places are routed by, and per place its session's storage node
+    /// ([`MetaClient::with_membership`], [`MetaClient::set_node`]); `None`: no filter (every product start). CP-021
+    /// builds only: the membership view lives in the S3 front end.
+    #[cfg(feature = "provider-cp-021")]
+    routing: Option<MetaRouting>,
+}
+
+/// S6.23 M5a: a META client's membership view and each place's storage node.
+#[cfg(feature = "provider-cp-021")]
+#[derive(Clone, Debug)]
+struct MetaRouting {
+    view: std::sync::Arc<crate::membership::MembershipView>,
+    nodes: std::sync::Arc<[std::sync::RwLock<[u8; 16]>]>,
 }
 
 /// The place for turn `turn` of `n`: the turn's own place, or the next one whose session is not lost (#830 review
@@ -414,7 +445,55 @@ impl MetaClient {
                 .map(|(_, c)| std::sync::RwLock::new(c))
                 .collect(),
             next: std::sync::Arc::default(),
+            #[cfg(feature = "provider-cp-021")]
+            routing: None,
         })
+    }
+
+    /// S6.23 M5a: the client whose calls go to the places `view` routes ([`MetaClient::session_at`]), `nodes` naming each
+    /// place's storage node in place order; `None` (every product start), or a count other than the places': no filter.
+    #[cfg(feature = "provider-cp-021")]
+    pub(crate) fn with_membership(
+        mut self,
+        view: Option<std::sync::Arc<crate::membership::MembershipView>>,
+        nodes: Vec<[u8; 16]>,
+    ) -> MetaClient {
+        self.routing = view
+            .filter(|_| nodes.len() == self.sessions.len())
+            .map(|view| MetaRouting {
+                view,
+                nodes: nodes.into_iter().map(std::sync::RwLock::new).collect(),
+            });
+        self
+    }
+
+    /// S6.23 M5a: place `i`'s session is now `node`'s (a re-established session); `false` when there is no place `i` or
+    /// no membership.
+    #[cfg(feature = "provider-cp-021")]
+    pub(crate) fn set_node(&self, i: usize, node: [u8; 16]) -> bool {
+        let Some(n) = self.routing.as_ref().and_then(|r| r.nodes.get(i)) else {
+            return false;
+        };
+        *n.write().unwrap_or_else(std::sync::PoisonError::into_inner) = node;
+        true
+    }
+
+    /// S6.23 M5a: whether the membership routes place `i`'s node (always with no membership).
+    #[cfg(feature = "provider-cp-021")]
+    fn routed(&self, i: usize) -> bool {
+        let Some(r) = &self.routing else {
+            return true;
+        };
+        r.nodes.get(i).is_none_or(|n| {
+            let node = *n.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            r.view.route(&node) != crate::membership::Route::Nothing
+        })
+    }
+
+    /// Without CP-021 there is no membership: every place is routed.
+    #[cfg(not(feature = "provider-cp-021"))]
+    fn routed(&self, _i: usize) -> bool {
+        true
     }
 
     /// Marks place `i`'s session lost: calls pass it over until [`MetaClient::replace`] fills it again. `false` when
@@ -483,15 +562,21 @@ impl MetaClient {
         self.session_at().1
     }
 
-    /// [`MetaClient::session`] and its place.
+    /// [`MetaClient::session`] and its place. S6.23 M5a (lb owner MED-1): among the places whose node the membership
+    /// routes; among all only when it routes none (so the membership read itself is never starved).
     fn session_at(&self) -> (usize, Client) {
         let turn = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let i = live_place(
-            turn,
-            self.sessions.len(),
-            |p| flag(&self.lost, p),
-            |p| flag(&self.ended, p),
-        );
+        let n = self.sessions.len();
+        let i = if (0..n).any(|p| self.routed(p)) {
+            live_place(
+                turn,
+                n,
+                |p| !self.routed(p) || flag(&self.lost, p),
+                |p| !self.routed(p) || flag(&self.ended, p),
+            )
+        } else {
+            live_place(turn, n, |p| flag(&self.lost, p), |p| flag(&self.ended, p))
+        };
         (i, self.client_at(i))
     }
 
@@ -600,11 +685,34 @@ impl MetaClient {
             .await;
         timer.end("meta.read_policy_state", bytes.is_ok());
         let bytes = bytes?;
-        wire::decode_policy_state_answer(&bytes, req).map_err(|_| {
+        let mut answer = wire::decode_policy_state_answer(&bytes, req).map_err(|_| {
             fail(
                 method::READ_POLICY_STATE,
                 malformed("the PolicyStateAnswer is outside its SEAM-03 shape or does not answer the request"),
             )
+        })?;
+        // S4.7 task 3 (the SEAM-03 co-owner's condition 1): an owner answer the lb cannot pin into its ResolveRead is
+        // never used. Unless every META session negotiated bit 24 `meta.resolve-pin`, the owner is unknown: a CREATOR
+        // OWNER allow is dropped and a CREATOR OWNER deny refuses (cp-018 `ObjectOwner::Unknown`)
+        if answer.caller_is_owner.is_some() && !self.resolve_pin_everywhere() {
+            tracing::debug!(
+                reason = RESOLVE_PIN_UNNEGOTIATED,
+                "an owner answer treated as unknown: the ResolveRead pin is not negotiated"
+            );
+            answer.caller_is_owner = None;
+            answer.evaluated_selection = None;
+            answer.evaluated_delete_marker = false;
+        }
+        Ok(answer)
+    }
+
+    /// (S4.7 task 3) Whether every META session negotiated bit 24 `meta.resolve-pin`, so a pinned `ResolveRead` can go
+    /// to whichever one the next call takes.
+    pub(crate) fn resolve_pin_everywhere(&self) -> bool {
+        (0..self.sessions.len()).all(|i| {
+            self.client_at(i)
+                .features()
+                .contains(Feature::META_RESOLVE_PIN)
         })
     }
 
@@ -640,13 +748,22 @@ impl MetaClient {
                 "the ResolveRead request is outside its SEAM-03 shape",
             )
         })?;
+        // S4.7 task 3 (the SEAM-03 co-owner's condition 1): a pin only on a session that negotiated bit 24
+        // `meta.resolve-pin`; an older storage would drop fields 8/9 and serve whatever its head selects, so the call is
+        // refused here and never sent (and never sent again without the pin)
+        let need = if req.expected_selection.is_some() {
+            FeatureSet::EMPTY.with(Feature::META_RESOLVE_PIN)
+        } else {
+            FeatureSet::EMPTY
+        };
         // R4: as `meta.lookup_credential`, the child span `meta.resolve_read`
         let timer = crate::spans::Timer::start();
         let bytes = self
-            .call(
+            .call_needing(
                 h,
                 method::RESOLVE_READ,
                 proto::envelope::Body::ResolveRead(body),
+                need,
             )
             .await;
         timer.end("meta.resolve_read", bytes.is_ok());
@@ -868,6 +985,42 @@ impl MetaClient {
         Ok(a)
     }
 
+    /// S6.23 M5a: C2 `ReadClusterMembership` (method 14, bed only): the cluster's ClusterMembership `0x22` record as
+    /// storage read it from TiKV (`None`: no record exists), decoded through SEAM-03's own codec. The envelope carries no
+    /// scope (an infrastructure read); `h.scope` is not sent.
+    ///
+    /// # Errors
+    /// [`MetaError`] (a storage that does not serve it answers `METHOD_UNSUPPORTED`).
+    pub(crate) async fn read_cluster_membership(
+        &self,
+        h: &MetaHeader,
+    ) -> Result<Option<ClusterMembership>, MetaError> {
+        let key = cluster_membership_key().map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ClusterMembership key does not encode",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::READ_CLUSTER_MEMBERSHIP,
+                proto::envelope::Body::ReadClusterMembership(key.clone()),
+            )
+            .await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        decode_cluster_membership(&key, &bytes)
+            .map(|(record, _revision)| Some(record))
+            .map_err(|_| {
+                fail(
+                    method::READ_CLUSTER_MEMBERSHIP,
+                    malformed("the ClusterMembership value is outside its SEAM-03 shape"),
+                )
+            })
+    }
+
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps
     /// 2-4).
     async fn call(
@@ -936,7 +1089,11 @@ impl MetaClient {
         if !need.is_subset_of(negotiated) {
             return Err(refused(
                 RpcStatus::RequiredFeatureUnknown,
-                LIST_VERSIONS_UNNEGOTIATED,
+                if need.contains(Feature::META_RESOLVE_PIN) {
+                    RESOLVE_PIN_UNNEGOTIATED
+                } else {
+                    LIST_VERSIONS_UNNEGOTIATED
+                },
             ));
         }
         // SEAM-20 INV-ERR-19: (#652 review MED-1) the forwarded budget is what is left of the request's deadline after
@@ -966,7 +1123,8 @@ impl MetaClient {
                 delegation_depth: 1,
                 commit_id: Vec::new(),
             }),
-            scope: Some(h.scope.clone()),
+            // S6.23 M5a: the membership read binds no namespace, so it carries no scope
+            scope: (method != method::READ_CLUSTER_MEMBERSHIP).then(|| h.scope.clone()),
             budget_ms: budget.millis(),
             trace: h.trace.to_vec(),
             config_generation: h.config_generation.get(),

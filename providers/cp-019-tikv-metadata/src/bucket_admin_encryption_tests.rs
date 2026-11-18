@@ -115,7 +115,11 @@ fn refused_with_nothing_written(mem: &Mem, s: &MetadataScope, want: ErrorCode) {
 }
 
 fn selected_at(v: u64, sd: [u8; 16]) -> NamespaceSecurityProfile {
-    NamespaceSecurityProfile::new(v, Some(selected(sd)))
+    NamespaceSecurityProfile::new(
+        v,
+        Some(selected(sd)),
+        nv_stx_types::profile::MetadataValueProtection::None,
+    )
 }
 
 #[test]
@@ -163,7 +167,15 @@ fn allow_no_profile_or_a_none_default_keeps_explicit_none() {
     // the highest version wins: selected at v1, none at v2 is none
     let mem = Mem::default();
     put(&mem, &s, &selected_at(1, SD_X));
-    put(&mem, &s, &NamespaceSecurityProfile::new(2, None));
+    put(
+        &mem,
+        &s,
+        &NamespaceSecurityProfile::new(
+            2,
+            None,
+            nv_stx_types::profile::MetadataValueProtection::None,
+        ),
+    );
     create_photos(&mem, &s).unwrap();
     let mode = context_of(&mem, &s, 0x30).encryption.mode;
     assert_eq!(mode, EncryptionSummary::None);
@@ -250,6 +262,8 @@ fn the_namespace_creation_row_is_version_1_explicit_none() {
     let (k, v) = crate::bed_source::namespace_profile_v1_row(&ns).unwrap();
     let got = crate::authority::decode_record::<NamespaceSecurityProfile>(&k, &v).unwrap();
     assert_eq!(got.record, NamespaceSecurityProfile::initial_none());
+    // S4.15 MV-b: the creation row carries metadata-value protection none explicitly (0x01), never absent
+    assert_eq!(got.record.metadata_value_protection, Some(0x01));
     assert_eq!(
         got.record.encryption_default().unwrap(),
         (EncryptionDefault::None, None)

@@ -30,6 +30,7 @@ pub mod pool;
 pub mod provider;
 pub mod secret;
 pub mod session;
+pub mod working;
 
 /// The key-version retirement timing constants (S4.3), shared with the KMS.
 pub use nv_stx_kms_proto::retire;
@@ -73,8 +74,10 @@ pub enum KeyError {
     LeaseExpired,
     /// A grant's authority stamp or revocation sequence is lower than one already seen (SEAM-15 INV-KEY-08).
     StaleAuthority,
-    /// The release mode would deliver a working key, which this client does not receive yet (only pool DEKs land in
-    /// its locked arena; SEAM-15 INV-KEY-12).
+    /// The release mode would deliver a working key where none can land: a purpose without one (`key-record-verify`),
+    /// a call that does not read material ([`session::KmsSession::acquire`]; only
+    /// [`session::KmsSession::acquire_working_key`] lands one in a locked slot, SEAM-15 INV-KEY-12), or a
+    /// [`working::WorkingKeySource`] purpose other than `metadata-value` and `audit-seal`.
     ModeNotSupported,
     /// The OS random source could not mint a request ID: no request is made.
     RequestIdUnavailable,
@@ -243,6 +246,33 @@ impl KeyProviderHandle {
         }
     }
 
+    /// (S4.12b part (b), nv-stx7's R1') [`Self::unwrap_deks`] and the revocation sequence the unwrap ran under
+    /// ([`provider::KmsProvider::unwrap_deks_observed`]).
+    ///
+    /// # Errors
+    /// As [`Self::issue_dek_batch`].
+    pub fn unwrap_deks_observed(
+        &self,
+        domain: nv_stx_kms_proto::keyref::KeyDomain,
+        items: &[pool::UnwrapRequest],
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+    ) -> Result<(Vec<pool::Unwrapped>, u64), session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => p.unwrap_deks_observed(domain, items, trace_context),
+        }
+    }
+
+    /// (S4.12b part (b), nv-stx7's R1') Read only: `scope`'s session's highest revocation sequence, `None` with no open
+    /// session or an [`Self::Absent`] handle ([`provider::KmsProvider::revocation_seq`]). Opens nothing.
+    #[must_use]
+    pub fn revocation_seq(&self, scope: &nv_stx_types::scope::NamespaceScope) -> Option<u64> {
+        match self {
+            Self::Absent => None,
+            Self::Present(p) => p.revocation_seq(scope),
+        }
+    }
+
     /// Move record envelopes to version `to` of their key (SEAM-15 §3.13 `RewrapEnvelopes`; S4.3): one new WRAPPED_DEK
     /// value, or the item's refusal, per envelope, in order. No DEK reaches this process.
     ///
@@ -258,6 +288,27 @@ impl KeyProviderHandle {
         match self {
             Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
             Self::Present(p) => p.rewrap_envelopes(domain, to, items, trace_context),
+        }
+    }
+}
+
+impl working::WorkingKeySource for KeyProviderHandle {
+    /// A leased working key (S4.15 MV-a; SEAM-15 §3.13 `AcquireLease`, mode `leased-working-key`) in the provider's
+    /// locked arena. An [`Self::Absent`] handle makes no call (SEAM-15 INV-KEY-01, -03).
+    fn lease_working_key(
+        &self,
+        scope: &nv_stx_types::scope::NamespaceScope,
+        purpose: nv_stx_kms_proto::registry::KeyPurpose,
+        ops: nv_stx_kms_proto::registry::KeyOps,
+        selector: nv_stx_kms_proto::lease_types::KeySelector,
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+        clock: &dyn nv_stx_locks::MonotonicClock,
+    ) -> Result<working::WorkingKeyLease, session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => {
+                p.lease_working_key(scope, purpose, ops, selector, trace_context, clock)
+            }
         }
     }
 }

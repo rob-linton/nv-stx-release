@@ -448,7 +448,7 @@ fn record_of(
 ) -> InstallationRecord {
     InstallationRecord {
         installation_id: InstallationId::from_bytes([id; 16]).unwrap(),
-        instance: instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(instance.parse().unwrap()),
         artifact,
         generation,
         state,
@@ -595,46 +595,13 @@ fn s22_5db1_allow_start_on_the_latest_active_record_with_exec_start_from_the_rel
 /// applies the account line first (`systemd-sysusers --inline`, the stand-in creating it), writes the management
 /// socket's unit file and the drop-ins, starts the management socket before the nvpv/1 socket, and the service
 /// drop-in names nv-stx-lb's uid (read from `/etc/passwd`) as the host and the agent's as the agent. node.toml is not
-/// read.
+/// read as authority; its `[management] bind` IP gives the fast-listener address (S4.21).
 #[test]
 fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
-    const EP20: &str = "nv-stx-cp-020-rack-telemetry";
-    let b = bed_of(
-        None,
-        &manifest("provider", "product-service-provider", EP20, &files(EP20)),
-    );
-    accounts(
-        &b.dir,
-        &format!("{CP023_PW}\nnvstx-lb:x:986:986:x:/nonexistent:/usr/sbin/nologin\n"),
-        &format!("{CP023_GR}\nnvstx-lb:x:986:\n"),
-    );
+    let b = cp020_journal_bed();
     let mgmt_unit = b
         .dir
         .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket");
-    assert!(
-        !mgmt_unit.exists(),
-        "the older helper wrote no management unit"
-    );
-    let exe = b.state.join(format!("releases/{}/bin/{EP20}", b.name));
-    std::fs::write(&exe, b"exe").unwrap();
-    mode(&exe, 0o555);
-    let inst = b.state.join("installations/cp-020");
-    std::fs::create_dir_all(&inst).unwrap();
-    mode(&inst, 0o755);
-    std::os::unix::fs::symlink(format!("../../releases/{}", b.name), inst.join("active")).unwrap();
-    write_journal(
-        &b,
-        &[(
-            1,
-            [
-                header(1),
-                mode_record(2, EPOCH, 1),
-                install_of(3, "cp-020", b.digest.0, InstallationState::Activating),
-                install_of(ACTIVE_SEQ, "cp-020", b.digest.0, InstallationState::Active),
-            ]
-            .concat(),
-        )],
-    );
     let row = &INTERIM_PROVIDER_UNITS[2];
     let m = row.mgmt.as_ref().unwrap();
     put(
@@ -682,7 +649,8 @@ fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
     assert_ne!(agent, 986);
     let want = format!(
         "[Service]\nExecStart={}\nUser=nvstx-cp020\nGroup=nvstx-cp020\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={}\n\
-         Environment=NVSTX_PROVIDER_HOST_UID=986\nEnvironment=NVSTX_PROVIDER_AGENT_UID={agent}\n\
+         Environment=NVSTX_PROVIDER_HOST_UID=986\nEnvironment=NVSTX_CP020_FAST_ADDR=10.9.1.2:7446\n\
+         Environment=NVSTX_PROVIDER_AGENT_UID={agent}\n\
          Sockets=nv-stx-provider@cp-020.socket nv-stx-provider-mgmt@cp-020.socket\n\
          [Unit]\nRequires=nv-stx-provider-mgmt@cp-020.socket\nAfter=nv-stx-provider-mgmt@cp-020.socket\n",
         exec_start_of(&b, &format!("bin/{EP20}")),
@@ -715,6 +683,151 @@ fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
     assert!(unit.contains("\nSocketMode=0660\n"), "{unit}");
     assert!(!unit.contains("[Install]"), "{unit}");
     assert_eq!(result(&b)["outcome"], "executed");
+}
+
+/// cp-020's entrypoint, spelled out.
+const EP20: &str = "nv-stx-cp-020-rack-telemetry";
+
+/// A journal-decided cp-020 bed in the state an older helper leaves after installing it (plugin first, then core): its
+/// activating then active `0x8032` records and its release's provider entrypoint, no management unit file and no
+/// `nvstx-cp020` account, only nvstx-lb's (uid 986). node.toml is the bed's [`NODE`] (bind 10.9.1.2:7443, no hosted).
+fn cp020_journal_bed() -> Bed {
+    let b = bed_of(
+        None,
+        &manifest("provider", "product-service-provider", EP20, &files(EP20)),
+    );
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\nnvstx-lb:x:986:986:x:/nonexistent:/usr/sbin/nologin\n"),
+        &format!("{CP023_GR}\nnvstx-lb:x:986:\n"),
+    );
+    let mgmt_unit = b
+        .dir
+        .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket");
+    assert!(
+        !mgmt_unit.exists(),
+        "the older helper wrote no management unit"
+    );
+    let exe = b.state.join(format!("releases/{}/bin/{EP20}", b.name));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let inst = b.state.join("installations/cp-020");
+    std::fs::create_dir_all(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{}", b.name), inst.join("active")).unwrap();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                header(1),
+                mode_record(2, EPOCH, 1),
+                install_of(3, "cp-020", b.digest.0, InstallationState::Activating),
+                install_of(ACTIVE_SEQ, "cp-020", b.digest.0, InstallationState::Active),
+            ]
+            .concat(),
+        )],
+    );
+    b
+}
+
+/// S4.21 (XO decision (b)): cp-020's journal-decided Start writes `NVSTX_CP020_FAST_ADDR` into its `50-nv-stx.conf`
+/// service drop-in from node.toml, never as start authority.
+/// - ALLOW: a node.toml whose first `[management] bind` is 10.20.30.40:7443 renders
+///   `NVSTX_CP020_FAST_ADDR=10.20.30.40:7446`, the IP with SEAM-12 §3.3 row 0x0013 `lb.telemetry.wt`'s port, in
+///   `[Service]`; the value round-trips through CP-020's own parser (`fast::listen_addr`) to that address and to the
+///   port CP-020 reads from the registry (`fast::default_port`).
+/// - DENY: node.toml absent, with a wildcard bind (0.0.0.0, `::`) or with no `[management]` renders no such line, and
+///   the Start still executes with the drop-in otherwise unchanged.
+#[test]
+fn s421_cp020_start_writes_the_fast_addr_from_node_toml_or_no_line() {
+    use nv_stx_cp_020_rack_telemetry::fast;
+    const HEAD: &str = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"bf-1\"\n";
+    let cases: [(Option<String>, Option<&str>); 5] = [
+        (
+            Some(format!(
+                "{HEAD}[management]\nbind = [\"10.20.30.40:7443\", \"10.9.1.2:7443\"]\ninterface = \"oob_net0\"\n"
+            )),
+            Some("10.20.30.40:7446"),
+        ),
+        (None, None),
+        (
+            Some(format!(
+                "{HEAD}[management]\nbind = [\"0.0.0.0:7443\"]\ninterface = \"oob_net0\"\n"
+            )),
+            None,
+        ),
+        (
+            Some(format!(
+                "{HEAD}[management]\nbind = [\"[::]:7443\"]\ninterface = \"oob_net0\"\n"
+            )),
+            None,
+        ),
+        (Some(HEAD.to_owned()), None),
+    ];
+    let row = &INTERIM_PROVIDER_UNITS[2];
+    assert_eq!(row.fast_listener, Some(fast::LISTENER_NAME));
+    for (node, want) in cases {
+        let b = cp020_journal_bed();
+        let path = b.dir.join("etc/nv-stx/node.toml");
+        match &node {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        put(
+            &b,
+            &request(
+                row.socket,
+                "start",
+                &b.digest.to_string(),
+                EPOCH,
+                ACTIVE_SEQ,
+            ),
+        );
+        let mut r = Rec {
+            service_dropin: dropin(&b, row.service),
+            accounts_root: Some(b.dir.clone()),
+            ..rec(&b)
+        };
+        assert_eq!(run(&b, &mut r), Ok(Done::Executed), "{node:?}");
+        assert_eq!(result(&b)["outcome"], "executed", "{node:?}");
+        let text = std::fs::read_to_string(dropin(&b, row.service)).unwrap();
+        assert_eq!(r.service_dropin_at_start, [Some(text.clone())], "{node:?}");
+        let values: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("Environment=NVSTX_CP020_FAST_ADDR="))
+            .collect();
+        let agent = b.host.agent.clone().unwrap().uid;
+        let fast_line = want.map_or(String::new(), |v| {
+            format!("Environment=NVSTX_CP020_FAST_ADDR={v}\n")
+        });
+        assert_eq!(
+            text,
+            format!(
+                "[Service]\nExecStart={}\nUser=nvstx-cp020\nGroup=nvstx-cp020\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={}\n\
+                 Environment=NVSTX_PROVIDER_HOST_UID=986\n{fast_line}Environment=NVSTX_PROVIDER_AGENT_UID={agent}\n\
+                 Sockets=nv-stx-provider@cp-020.socket nv-stx-provider-mgmt@cp-020.socket\n\
+                 [Unit]\nRequires=nv-stx-provider-mgmt@cp-020.socket\nAfter=nv-stx-provider-mgmt@cp-020.socket\n",
+                exec_start_of(&b, &format!("bin/{EP20}")),
+                b.name
+            ),
+            "{node:?}"
+        );
+        match want {
+            Some(v) => {
+                assert_eq!(values, [v], "{node:?}");
+                let addr = fast::listen_addr(values[0]).unwrap();
+                assert_eq!(
+                    addr,
+                    "10.20.30.40:7446".parse::<std::net::SocketAddr>().unwrap()
+                );
+                assert_eq!(Some(addr.port()), fast::default_port());
+                // the line sits in [Service], before [Unit]
+                assert!(text.find("NVSTX_CP020_FAST_ADDR").unwrap() < text.find("[Unit]").unwrap());
+            }
+            None => assert!(values.is_empty(), "{node:?}: {text}"),
+        }
+    }
 }
 
 /// S2.2 5d-b-1 ALLOW: Stop on a latest record that is not active (removed, failed, revoked, activating) stops the

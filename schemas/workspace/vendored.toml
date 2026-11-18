@@ -49,15 +49,18 @@
 # cleanup_locks counts only the locks it removed; a status is cached or reused for the transaction's other locks only
 # when final (client-go StatusCacheable/IsRolledBack: never a pessimistic lock's LockNotExistDoNothing or
 # TtlExpirePessimisticRollback). Patch 0008 (11 Nov 2026): a lock-wait observer the embedding process registers once
-# (keys, primaries and the wait of each request that met locks; CP-019 logs families only). tree-sha256 is the tree
-# with all eight patches applied.
+# (keys, primaries and the wait of each request that met locks; CP-019 logs families only). Patch 0009 (15 Nov 2026,
+# S6.28 q126 M1, measurement only): pd_tso_site_total{site, thread}, one count per client call that asks PD for a
+# timestamp, read by storage's NV_STX_PROF_TSO profile. Patch 0010 (S6.23 M6a, 15 Nov 2026): a read accessor for the
+# transaction's latest for_update_ts, at which CP-019's membership fence reads instead of taking a TSO of its own.
+# tree-sha256 is the tree with all ten patches applied.
 [[tree]]
 path        = "vendor/rust/client-rust-547a216"
 upstream    = "https://github.com/tikv/client-rust"
 commit      = "547a216fa1a4c2cca5dce5443b04d59e97014774"
 commit-date = "2026-10-13"
 license     = "Apache-2.0"
-tree-sha256 = "7cdfc382fb7f33709727777f467af43f7b01d008aebc926e02641964d2b33eb2"
+tree-sha256 = "d602aabbe45fd6695c63bbbc45e5364d71d1287edfc4b7c66141714d51cc644a"
 crates      = ["tikv-client"]
 consumers   = ["nv-stx-cp-019-tikv-metadata"]
 native      = false
@@ -65,4 +68,5 @@ reason      = "SEAM-03 OD-MD-02 (a): pin the upstream Rust client and maintain a
 patches     = ["0001-kv-connections-per-store.patch", "0002-plaintext-loopback-only.patch",
                "0003-skip-relock-of-held-keys.patch", "0004-insert-constraint-check.patch",
                "0005-first-lock-at-start-ts.patch", "0006-async-commit.patch",
-               "0007-lock-resolution-as-client-go.patch", "0008-lock-wait-observer.patch"]
+               "0007-lock-resolution-as-client-go.patch", "0008-lock-wait-observer.patch",
+               "0009-tso-site-counts.patch", "0010-for-update-timestamp.patch"]

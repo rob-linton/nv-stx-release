@@ -169,7 +169,7 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
         placement_generation: 1,
         committed_at_ns: at,
         logical_length: 65_536,
-        sha256: [g; 32],
+        sha256: Some([g; 32]),
         etag: b"\"e\"".to_vec(),
         key: key.to_vec(),
         content_type: b"application/octet-stream".to_vec(),
@@ -444,7 +444,11 @@ impl ReplayPort for Md {
             job.put.key.as_bytes().to_vec(),
             *job.put.generation.as_bytes(),
             *job.commit_id.as_bytes(),
-            *job.verdict.digest().first_chunk::<16>().unwrap(),
+            *job.verdict
+                .digest()
+                .expect("digest")
+                .first_chunk::<16>()
+                .unwrap(),
         ));
         self.audit.borrow_mut().push((
             *job.audit_event_id.as_bytes(),
@@ -1146,7 +1150,7 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 ready: nv_stx_object_io::pipeline::put::PutReady::recovered(
                     job.commit_id,
                     job.ready.logical_length(),
-                    *job.ready.sha256(),
+                    job.ready.sha256().copied(),
                     job.ready.receipts()[0].clone(),
                 )
                 .unwrap()
@@ -3034,7 +3038,7 @@ fn complete_meta(md: &Md, g: u8, page: &[u8], stored: &[u8]) -> (ObjectMetaV1, D
     m.complete = Some(MetaComplete {
         upload_id: [0x55; 16],
     });
-    m.sha256 = nv_stx_object_io::pipeline::multipart::page_sha256(page);
+    m.sha256 = Some(nv_stx_object_io::pipeline::multipart::page_sha256(page));
     m.logical_length = 10 << 20;
     r.logical_length = u64::try_from(page.len()).unwrap();
     r.stored_length = r.logical_length;

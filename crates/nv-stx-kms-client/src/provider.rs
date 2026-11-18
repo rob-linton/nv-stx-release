@@ -27,15 +27,19 @@ use nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN;
 /// The proto codes [`ProviderHello`] names, re-exported so a service that holds a provider links only this client
 /// (SEAM-01 §3.6: storage's artifact links `nv-stx-kms-client`).
 pub use nv_stx_kms_proto::messages::{NODE_MODE_DEVELOPMENT, NODE_MODE_PRODUCTION};
-pub use nv_stx_kms_proto::registry::{KeyPurpose, KmsClientRole};
+pub use nv_stx_kms_proto::registry::{KeyPurpose, KeyStatus, KmsClientRole};
 use nv_stx_locks::MonotonicClock;
 use nv_stx_types::id::{BucketEncryptionProfileId, InstanceId, NodeId};
 use nv_stx_types::scope::NamespaceScope;
 
+use nv_stx_kms_proto::lease_types::KeySelector;
+use nv_stx_kms_proto::registry::{KeyOps, ReleaseMode};
+
 use crate::lease::{Lease, LeaseRequest};
 use crate::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest, Unwrapped};
-use crate::secret::DekArena;
+use crate::secret::{DekArena, WorkingKey};
 use crate::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
+use crate::working::WorkingKeyLease;
 use crate::{DataKmsStatus, KeyError, Unavailable};
 
 /// The most sessions (namespace scopes) a provider holds open; opening one more first closes the session of the lowest
@@ -107,7 +111,14 @@ impl ProviderHello {
             development_epoch,
             // audit only (SEAM-15 §3.12.4): storage has no release digest source yet
             software_digest: [0u8; 32],
-            purposes: vec![KeyPurpose::ObjectRecord],
+            // S4.12b C2b-2: storage also leases the manifest-auth working key that tags its sealed stripe descriptors
+            // (SEAM-15 §3.4: Storage may hold ManifestAuth MAC/MAC_VERIFY)
+            // S4.15 MV-a: CP-019 metadata-value sealing leases its working key on the same session
+            purposes: vec![
+                KeyPurpose::ObjectRecord,
+                KeyPurpose::ManifestAuth,
+                KeyPurpose::MetadataValue,
+            ],
         })
     }
 
@@ -247,6 +258,44 @@ impl KmsProvider {
         r
     }
 
+    /// (S4.12b part (b), nv-stx7's R1') [`Self::unwrap_deks`], and the scope's session's highest revocation sequence read
+    /// under the same lock right after the answer (an `UnwrapDeks` never moves it, so it is the sequence the unwrap ran
+    /// under). The caller compares it with [`Self::revocation_seq`] before it acts on what the DEKs opened.
+    ///
+    /// # Errors
+    /// As [`Self::unwrap_deks`].
+    pub fn unwrap_deks_observed(
+        &self,
+        domain: KeyDomain,
+        items: &[UnwrapRequest],
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+    ) -> Result<(Vec<Unwrapped>, u64), ClientError> {
+        let arena = self.arena()?;
+        let scope = domain.scope();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self
+            .session(&mut sessions, scope)
+            .map_err(ClientError::Key)?;
+        let r = session.unwrap_deks(domain, items, trace_context, arena);
+        let seq = session.highest_revocation_seq();
+        if r.is_err() {
+            sessions.remove(scope);
+        }
+        r.map(|answers| (answers, seq))
+    }
+
+    /// (S4.12b part (b), nv-stx7's R1') Read only: the highest revocation sequence of `scope`'s open session, or `None`
+    /// when no session is open for it (none was, or the last call closed it). Opens nothing and sends nothing. Known
+    /// limit: the sequence moves only on `HELLO_ACK` and lease grants ([`KmsSession::highest_revocation_seq`]).
+    #[must_use]
+    pub fn revocation_seq(&self, scope: &NamespaceScope) -> Option<u64> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(scope)
+            .map(KmsSession::highest_revocation_seq)
+    }
+
     /// `RewrapEnvelopes` on `domain`'s scope: one new WRAPPED_DEK value or refusal status per item, in order
     /// ([`KmsSession::rewrap_envelopes`]). No DEK reaches this process.
     ///
@@ -307,6 +356,61 @@ impl KmsProvider {
             .session(&mut sessions, scope)
             .map_err(ClientError::Key)?;
         let r = session.acquire(req, trace_context, clock);
+        if r.is_err() {
+            sessions.remove(scope);
+        }
+        r
+    }
+
+    /// A leased working key of `purpose` in `scope` (S4.15 MV-a; [`crate::working::WorkingKeySource`]), through the
+    /// scope's session's [`KmsSession::acquire_working_key`]: the key lands in its own locked slot. A failed call drops
+    /// the scope's session, as every other call does.
+    ///
+    /// # Errors
+    /// [`KeyError::ModeNotSupported`] for a purpose without a leased working key (no session is opened);
+    /// [`KmsSession::acquire_working_key`]'s errors.
+    pub fn lease_working_key(
+        &self,
+        scope: &NamespaceScope,
+        purpose: KeyPurpose,
+        ops: KeyOps,
+        selector: KeySelector,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+    ) -> Result<WorkingKeyLease, ClientError> {
+        let domain = crate::working::working_domain(scope, purpose)?;
+        let mut req = LeaseRequest::new(
+            domain,
+            selector,
+            ops,
+            ReleaseMode::LeasedWorkingKey,
+            crate::working::WORKING_KEY_TTL_MS,
+        )
+        .map_err(ClientError::Key)?;
+        self.acquire_working_key(scope, &mut req, trace_context, clock)
+            .map(|(lease, key)| WorkingKeyLease::new(lease, key))
+    }
+
+    /// (S4.12b C2b-2) Acquires a leased working key on `scope`'s session, opening it first if needed
+    /// ([`KmsSession::acquire_working_key`]): the lease and the key, which lives in its own locked slot. A session the
+    /// call leaves unusable is closed, and the next call opens a new one.
+    ///
+    /// # Errors
+    /// [`ClientError::Key`] with [`KeyError::AuthorityUnavailable`] when the session cannot be opened (fail closed);
+    /// otherwise [`KmsSession::acquire_working_key`]'s errors.
+    pub fn acquire_working_key(
+        &self,
+        scope: &NamespaceScope,
+        req: &mut LeaseRequest,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+    ) -> Result<(Lease, WorkingKey), ClientError> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self
+            .session(&mut sessions, scope)
+            .map_err(ClientError::Key)?;
+        // the S4.12b C2b-1 mode-1 lease: the key lands in its own locked slot of the purpose's length
+        let r = session.acquire_working_key(req, trace_context, clock);
         if r.is_err() {
             sessions.remove(scope);
         }
@@ -376,7 +480,14 @@ mod tests {
             (NODE_MODE_DEVELOPMENT, 5)
         );
         assert_eq!(dev.role, KmsClientRole::Storage);
-        assert_eq!(dev.purposes, vec![KeyPurpose::ObjectRecord]);
+        assert_eq!(
+            dev.purposes,
+            vec![
+                KeyPurpose::ObjectRecord,
+                KeyPurpose::ManifestAuth,
+                KeyPurpose::MetadataValue
+            ]
+        );
         let prod = hello(DecisionMode::Production, 5).unwrap();
         assert_eq!(
             (prod.node_mode, prod.development_epoch),
@@ -395,5 +506,41 @@ mod tests {
             (NODE_MODE_DEVELOPMENT, 5)
         );
         assert!(p.lb_ingress.is_empty());
+    }
+
+    /// S4.12b part (b) (nv-stx7's R1'): the revocation-sequence getter is read only. A provider with no session for a
+    /// scope answers `None` and opens nothing (its status stays `Acquiring`: no connect was attempted), and the
+    /// `Absent` handle answers `None` with no call.
+    #[test]
+    fn the_revocation_seq_getter_reads_only_and_answers_none_without_a_session() {
+        use crate::session::{ClientKey, LocalKmsConfig};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let local = LocalKmsConfig {
+            socket: std::env::temp_dir().join(format!(
+                "nvstx-kms-client-seq-{}-nobody-listens.sock",
+                std::process::id()
+            )),
+            pinned_root: CertificateDer::from(vec![0u8; 4]),
+            expected_kms_uri: "spiffe://dev-test/kms".to_owned(),
+            chain: vec![CertificateDer::from(vec![0u8; 4])],
+            key: ClientKey::Der(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(vec![0u8; 4]))),
+            io_timeout: std::time::Duration::from_millis(50),
+            call_deadline_ms: 50,
+        };
+        let provider = KmsProvider::new(local, hello(DecisionMode::Development, 5).unwrap());
+        let scope = NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([0x44; 16]).unwrap(),
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0x55; 16]).unwrap(),
+        };
+        assert_eq!(provider.revocation_seq(&scope), None);
+        assert_eq!(
+            provider.status(),
+            DataKmsStatus::Acquiring,
+            "the getter attempted no connect"
+        );
+        assert_eq!(
+            crate::KeyProviderHandle::Absent.revocation_seq(&scope),
+            None
+        );
     }
 }

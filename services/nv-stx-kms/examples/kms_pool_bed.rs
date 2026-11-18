@@ -45,13 +45,13 @@ use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::NodeId;
 
-use test_fixtures::{AdmissionFixture, DEV, Genesis, Scratch, genesis, pem, write_file};
+use test_fixtures::{AdmissionFixture, Genesis, Scratch, genesis, pem, write_file};
 
 /// The development genesis in `local-software` custody with pool DEKs (`tests/client_e2e.rs` `POOL`).
 const POOL: Genesis = Genesis {
     software: true,
     pool: true,
-    ..DEV
+    ..Genesis::test_default()
 };
 /// Bound on serve's start (state load, TLS inputs, bind).
 const READY_WITHIN: Duration = Duration::from_secs(30);
@@ -132,11 +132,61 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Exactly 32 lowercase hex digits, as 16 bytes; anything else is `None`.
+fn id16_hex(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// `scope=<tenant 32 hex>:<namespace 32 hex>` as (tenant, namespace); anything else is `None`.
+fn scope_arg(arg: &str) -> Option<([u8; 16], [u8; 16])> {
+    let (tenant, namespace) = arg.strip_prefix("scope=")?.split_once(':')?;
+    Some((id16_hex(tenant)?, id16_hex(namespace)?))
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let (Some(serve_bin), Some(out)) = (args.next(), args.next()) else {
-        panic!("usage: kms_pool_bed <serve-binary> <out-dir>");
+        panic!(
+            "usage: kms_pool_bed <serve-binary> <out-dir> [manifest-auth|manifest-auth-revoked] \
+             [scope=<tenant32hex>:<ns32hex>]"
+        );
     };
+    // S4.12b C2b-2: with `manifest-auth` the genesis also holds the domain's manifest-auth working key (storage's
+    // stripe-descriptor tag key); `manifest-auth-revoked` revokes version 1 of each lineage; `scope=` pins the
+    // domain's namespace scope (otherwise random), each option at most once
+    let mut genesis_of = POOL;
+    let (mut option, mut scope) = (false, false);
+    for arg in args {
+        let arg = arg
+            .to_str()
+            .unwrap_or_else(|| panic!("kms_pool_bed: unknown option {arg:?}"));
+        match arg {
+            "manifest-auth" | "manifest-auth-revoked" if !option => {
+                option = true;
+                genesis_of.manifest_auth = true;
+                genesis_of.revoke_v1 = arg == "manifest-auth-revoked";
+            }
+            _ if !scope && arg.starts_with("scope=") => {
+                scope = true;
+                genesis_of.scope = Some(
+                    scope_arg(arg)
+                        .unwrap_or_else(|| panic!("kms_pool_bed: malformed option {arg}")),
+                );
+            }
+            other => panic!("kms_pool_bed: unknown option {other}"),
+        }
+    }
     let out = PathBuf::from(out);
     let scratch = Scratch::new("pool-bed");
     let dir = scratch.0.clone();
@@ -146,7 +196,7 @@ fn main() {
         p
     };
     let state_dir = mkdir("state");
-    let fixture = genesis(&state_dir, POOL);
+    let fixture = genesis(&state_dir, genesis_of);
     let pool = fixture.pool.expect("a pool genesis");
     let ausk_public = dir.join("ausk.pub");
     write_file(&ausk_public, &fixture.ausk_public, 0o644);
@@ -281,6 +331,15 @@ fn main() {
         format!("other_bep={}", hex(pool.other_bep.as_bytes())),
         format!("kms_uri={}", hex(kms_uri.as_bytes())),
         format!("socket={}", hex(socket.as_os_str().as_encoded_bytes())),
+        // S4.12b C2b-2: the manifest-auth working key's lineage, when the genesis has one
+        format!(
+            "working_id={}",
+            fixture
+                .manifest_auth
+                .as_ref()
+                .map(|m| hex(m.working_id.as_bytes()))
+                .unwrap_or_default()
+        ),
     ];
     put("bed.txt", lines.join("\n").as_bytes(), 0o644);
     let mut stdout = io::stdout();

@@ -996,21 +996,31 @@ mod tests {
     }
 
     /// WP-D2-01 task 2 ("keep the generated manifest and descriptor; do not hand-write what the template generates"):
-    /// the first-party CP-007 validator's author manifest and descriptor are byte for byte what `new` renders for its
-    /// name. Its source is the author's (WP-D2-08 grows the template's hook bodies into CP-007's schema check), so it
-    /// is held only to the template's hooks: every `#[hook(…)]` the render declares is still declared. Its `Cargo.toml`
-    /// and toolchain pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
+    /// the first-party CP-007 validator's descriptor is byte for byte what `new` renders for its name, and its author
+    /// manifest keeps every rendered line, in order. WP-D2-08's observe-committed feature grows the manifest past the
+    /// render (a hook, two capabilities, two metrics: MKT §11 "selected hooks and requested capabilities" are the
+    /// author's), so additions sit between the rendered lines. Its source is the author's (WP-D2-08 grows the
+    /// template's hook bodies into CP-007's schema check and adds the observer), so it is held to the template's hooks
+    /// (every `#[hook(…)]` the render declares is still declared) and to its own manifest (every hook it declares is a
+    /// `[hooks]` key there). Its `Cargo.toml` and toolchain pin are the nested workspace's shape (SEAM-01 §3.1), not
+    /// compared.
     #[test]
     fn the_cp007_validator_is_what_the_template_renders() {
         let name = "nv-stx-cp-007-validator";
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/cp-007-validator");
         let f = render(name, TEMPLATE, None).unwrap();
-        for rel in ["nv-stx-plugin.toml", "config.schema.json"] {
-            let checked_in = std::fs::read(dir.join(rel)).unwrap();
-            assert_eq!(
-                std::str::from_utf8(&checked_in).unwrap(),
-                file(&f, rel),
-                "plugins/cp-007-validator/{rel} differs from the template's render"
+        let read = |rel: &str| String::from_utf8(std::fs::read(dir.join(rel)).unwrap()).unwrap();
+        assert_eq!(
+            read("config.schema.json"),
+            file(&f, "config.schema.json"),
+            "plugins/cp-007-validator/config.schema.json differs from the template's render"
+        );
+        let manifest = read("nv-stx-plugin.toml");
+        let mut rest = manifest.lines();
+        for line in file(&f, "nv-stx-plugin.toml").lines() {
+            assert!(
+                rest.any(|l| l == line),
+                "plugins/cp-007-validator/nv-stx-plugin.toml lost or reordered the rendered line {line:?}"
             );
         }
         let source = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
@@ -1023,12 +1033,24 @@ mod tests {
         };
         let rendered = hooks(file(&f, "src/main.rs"));
         assert!(!rendered.is_empty(), "harness: the template declares hooks");
-        // exactly the template's hooks: none dropped, and none the manifest does not list
-        assert_eq!(
-            hooks(&source),
-            rendered,
-            "plugins/cp-007-validator/src/main.rs declares other hooks than the template's"
+        let declared = hooks(&source);
+        // none of the template's hooks dropped
+        assert!(
+            declared.is_superset(&rendered),
+            "plugins/cp-007-validator/src/main.rs dropped a template hook: {rendered:?} not all in {declared:?}"
         );
+        // and none the manifest does not list
+        let listed: toml::Table = toml::from_str(&manifest).unwrap();
+        let listed = listed["hooks"].as_table().unwrap();
+        for attr in &declared {
+            let hook = attr
+                .trim_start_matches("#[hook(\"")
+                .trim_end_matches("\")]");
+            assert!(
+                listed.contains_key(hook),
+                "plugins/cp-007-validator/src/main.rs declares {hook:?}, which nv-stx-plugin.toml does not list"
+            );
+        }
     }
 
     /// WP-D2-01 task 2, CP-008: `plugins/cp-008-derived-output` is the `async-worker` template's render for its

@@ -1630,6 +1630,18 @@ mod tests {
             let mut f = Findings::default();
             audit_profile(pkg, false, true, &d, &mut f);
             assert!(f.errors.is_empty(), "{pkg} bluefield: {:?}", f.errors);
+            // S4.12b C3 (XO, 15 November 2026): every shipped storage build seals, so both of its feature sets link
+            // CP-011 (its software engine: the generic graph stays free of NVIDIA code, audited above)
+            if pkg == "nv-stx-storage" {
+                for (set, graph) in [("generic", &g), ("default", &d)] {
+                    assert!(
+                        graph
+                            .iter()
+                            .any(|x| x.name == "nv-stx-cp-011-crypto-at-rest"),
+                        "{pkg} {set} lacks CP-011"
+                    );
+                }
+            }
         }
     }
 
@@ -1688,23 +1700,26 @@ mod tests {
 
     /// CT-WS-52 for the S1.7 provider processes CP-023 and CP-020 and S4.7's authn-reference (nv-stx4's OK,
     /// 10 November 2026: CP-019's pattern),
-    /// the INV-WS-55 audit both ways. Each real manifest declares the empty `generic` set and no `provider-cp-015`, so a
-    /// generic-host dist resolves. The resolved x86_64 `generic` graph holds the provider (not vacuous) and passes the
-    /// generic half; the same graph with CP-015 added fails it. The resolved aarch64 default graph passes the bluefield
-    /// half, which requires CP-015 only of a package declaring `provider-cp-015`.
+    /// the INV-WS-55 audit both ways. Each real manifest declares its `generic` set and no `provider-cp-015`, so a
+    /// generic-host dist resolves: the empty set, except CP-020's `["quic"]` (XO amends R-H for CP-020, 15 Nov 2026
+    /// 21:3x (10:3xZ): the QUIC stack is not NVIDIA code). The resolved x86_64 `generic` graph holds the provider (not
+    /// vacuous), and CP-020's holds quinn (its feature set took effect), and passes the generic half; the same graph
+    /// with CP-015 added fails it. The resolved aarch64 default graph passes the bluefield half, which requires CP-015
+    /// only of a package declaring `provider-cp-015`.
     #[test]
     fn ct_ws_52_provider_process_generic_graphs_have_no_nvidia_code() {
         let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
-        for pkg_name in [
-            "nv-stx-cp-023-admin",
-            "nv-stx-cp-020-rack-telemetry",
-            "nv-stx-authn-reference",
+        for (pkg_name, generic_set) in [
+            ("nv-stx-cp-023-admin", &[][..]),
+            ("nv-stx-cp-020-rack-telemetry", &["quic"][..]),
+            ("nv-stx-authn-reference", &[][..]),
         ] {
             let pkg = ws.pkgs.get(pkg_name).expect("a workspace package");
+            let want: Vec<String> = generic_set.iter().map(|s| (*s).to_owned()).collect();
             assert_eq!(
                 pkg.features.get("generic"),
-                Some(&Vec::new()),
-                "{pkg_name} declares the empty `generic` set"
+                Some(&want),
+                "{pkg_name} declares its `generic` set"
             );
             assert!(!pkg.features.contains_key("provider-cp-015"));
             assert_eq!(
@@ -1737,6 +1752,13 @@ mod tests {
                 let g = tree(target, generic);
                 // PRESERVE (non-vacuous): the graph holds the provider itself
                 assert!(g.iter().any(|x| x.name == pkg_name), "harness: empty graph");
+                // CP-020's QUIC stack is in both profiles' graphs (S4.21: on in the shipped build)
+                if pkg_name == "nv-stx-cp-020-rack-telemetry" {
+                    assert!(
+                        g.iter().any(|x| x.name == "quinn"),
+                        "{pkg_name} generic={generic}: quinn is not in the graph"
+                    );
+                }
                 let mut f = Findings::default();
                 audit_profile(pkg_name, generic, false, &g, &mut f);
                 assert!(
@@ -2333,6 +2355,73 @@ mod tests {
             );
             assert!(f.ok(), "{feats:?}: {f:?}");
         }
+    }
+
+    /// S5.8 slice 1 part J (nv-stx7's SEAM-14 condition 1): CP-019's bed seeds, the system principal's login rows among
+    /// them (`bed_system_seed`), compile only under its `bed-config-source`, and no product or generic build dist makes
+    /// reaches that feature. DENY, over the real manifests: for every first-party package, every build `build_matrix`
+    /// accepts (its `--features` and, unless `--no-default-features`, `default`) and its `default` and `generic`
+    /// closures reach neither a `bed-config-source` feature nor CP-019's; and no normal or build dependency edge on
+    /// CP-019 enables it directly. PRESERVE: the detector sees storage's bed feature reach CP-019's, and storage has
+    /// dist builds to check.
+    #[test]
+    fn cp019_bed_seeds_are_in_no_product_or_generic_dist_build() {
+        const CP019: &str = "nv-stx-cp-019-tikv-metadata";
+        const BED: &str = "bed-config-source";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let bed = |e: &str| {
+            e == BED
+                || e.split_once('/')
+                    .is_some_and(|(d, f)| d.trim_end_matches('?') == CP019 && f == BED)
+        };
+        let mut checked = 0usize;
+        for (name, pkg) in &ws.pkgs {
+            let mut roots: Vec<(String, String)> = Vec::new();
+            for set in ["default", "generic"] {
+                if pkg.features.contains_key(set) {
+                    roots.push((set.to_owned(), set.to_owned()));
+                }
+            }
+            for b in build_matrix(pkg) {
+                let mut feats = b.features.clone();
+                if !b.no_default_features {
+                    feats.push("default".to_owned());
+                }
+                for f in feats {
+                    roots.push((format!("{} {}", b.class, b.target), f));
+                }
+            }
+            for (why, root) in roots {
+                let c = crate::layers::feature_closure(pkg, &root);
+                assert!(
+                    !c.iter().any(|e| bed(e)),
+                    "{name} ({why}): `{root}` reaches a bed feature: {c:?}"
+                );
+                checked = checked.saturating_add(1);
+            }
+            for d in &pkg.deps {
+                if d.name == CP019 && d.kind != crate::workspace::DepKind::Dev {
+                    assert!(
+                        !d.features.iter().any(|f| f == BED),
+                        "{name} enables {CP019}/{BED} on its {:?} edge",
+                        d.kind
+                    );
+                }
+            }
+        }
+        assert!(checked > 0, "harness: no build was checked");
+        // PRESERVE: storage's bed build does reach CP-019's bed feature, and dist builds storage
+        let storage = ws.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(
+            crate::layers::feature_closure(storage, BED)
+                .iter()
+                .any(|e| bed(e) && e != BED),
+            "harness: the detector does not see storage's bed edge"
+        );
+        assert!(
+            !build_matrix(storage).is_empty(),
+            "harness: dist builds storage"
+        );
     }
 
     #[test]

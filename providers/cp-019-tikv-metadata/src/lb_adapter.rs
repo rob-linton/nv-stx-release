@@ -92,6 +92,13 @@ pub mod backup_read;
 /// value path; not an adapter operation.
 #[path = "exec_reads.rs"]
 pub mod exec_reads;
+/// (S4.20 slice 1) C2 `AppendMeterCheckpoint`, the adapter's one write, and its meter ports.
+#[path = "lb_adapter_meter.rs"]
+pub mod meter;
+/// (S3.5 key-on item 7) The publication commit's `Guard::PolicyGuards` check, over the same guard reads as the re-checks.
+#[path = "policy_guards.rs"]
+pub(crate) mod policy_guards;
+pub use meter::{MeterAcceptance, MeterAppend, MeterFuture, MeterLog, MeterPorts};
 use zeroize::Zeroizing;
 
 /// An endpoint's namespace at its current generation (SEAM-12 §3.8 EndpointRecord; SEAM-03 §3.16 acceptance rule).
@@ -468,6 +475,9 @@ pub struct LbAdapter<E, S, P, G, O, K, R, H> {
     authz_providers: Option<AuthzProviders>,
     /// The heads one search page may examine (SEAM-03 §3.11: [`nv_stx_metadata::list::SEARCH_SCAN_BUDGET`]).
     search_scan_budget: u32,
+    /// (S4.20 slice 1) The meter ports `AppendMeterCheckpoint` is served with; `None`, the default and every product
+    /// build, answers it `ERR_FEATURE_DISABLED`.
+    meter: Option<MeterPorts>,
 }
 
 /// The host's admitted, healthy instance of an authorization provider, if any (`resolve_evaluator`'s `admitted`).
@@ -766,6 +776,7 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
             ring_missing: AtomicBool::new(false),
             authz_providers: None,
             search_scan_budget: nv_stx_metadata::list::SEARCH_SCAN_BUDGET,
+            meter: None,
         }
     }
 
@@ -1217,8 +1228,8 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `AppendMeterCheckpoint`, `ReadTimeState`); refused
-    ///   before any read.
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `ReadTimeState`), and (S4.20) `AppendMeterCheckpoint`
+    ///   on an adapter without meter ports; refused before any read.
     /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served;
     ///   SEAM-21 slice 1: `LookupLimits` is served for a bucket scope).
     pub async fn serve_meta(
@@ -1267,11 +1278,14 @@ where
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
+            // (S4.20 slice 1) served only with meter ports; ERR_FEATURE_DISABLED without them
+            method::APPEND_METER_CHECKPOINT => self
+                .append_meter_checkpoint(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
             // SEAM-03 INV-MD-34 OD-MD-29: the closed C2 set outside the skeleton subset is refused, never answered
-            method::PAGE_WINDOW
-            | method::SUBSCRIBE_INVALIDATIONS
-            | method::APPEND_METER_CHECKPOINT
-            | method::READ_TIME_STATE => {
+            method::PAGE_WINDOW | method::SUBSCRIBE_INVALIDATIONS | method::READ_TIME_STATE => {
                 Err(ServeMetaError::Failed(error(err::ERR_FEATURE_DISABLED)))
             }
             _ => Err(ServeMetaError::MethodUnsupported),
@@ -1306,9 +1320,19 @@ where
         request: &[u8],
     ) -> Result<Vec<u8>, NvStxError> {
         let (store, stand_ins) = (&self.ports.store, &self.ports.guards);
-        // SEAM-03 INV-MD-34: the fixed shape is checked before any read
-        let req = wire::decode_read_policy_state(request)
-            .map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
+        // SEAM-03 INV-MD-34: the fixed shape is checked before any read; (S4.7 folder ACL slice C, the SEAM-03 owner's
+        // ruling) a container ask outside its own rules is MD_KEY_MALFORMED, also before any read
+        let req = wire::decode_read_policy_state(request).map_err(|e| {
+            if e.is_key_malformed() {
+                tracing::debug!(
+                    code = ?md::MD_KEY_MALFORMED,
+                    "md.lb_adapter: a container ask outside its rules; nothing read"
+                );
+                error(md::MD_KEY_MALFORMED)
+            } else {
+                error(err::ERR_MALFORMED_MESSAGE)
+            }
+        })?;
         // SEAM-03 INV-MD-61: the acceptance rule of skeleton item (c), with its one uniform answer
         if peer.role != ServiceRole::Lb {
             return Err(not_assigned());
@@ -1421,12 +1445,34 @@ where
             // SEAM-03 INV-MD-34: (S4.7) the gate: folders and identity rows are read only for an answered bucket whose
             // record says it has had a folder, and only when the request names prefixes; otherwise the read set is
             // exactly the one before S4.7
-            let (folders, caller_mapping) = match (&bucket, folders_ever) {
+            // (S4.7 task 3) and whether the caller owns the version the request names, beside a Present folder
+            // (S4.7 task 3, the M1 pin) and what the head selected for that comparison, when it selected
+            let folders::FolderReads {
+                folders,
+                caller_mapping,
+                caller_is_owner,
+                evaluated_selection,
+                evaluated_delete_marker,
+            } = match (&bucket, folders_ever) {
                 (Some(ctx), true) if !prefixes.is_empty() => {
-                    folders::read_folders(&mut snap, &scope, ctx.bucket, &prefixes, credential)
-                        .await?
+                    // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a listing's container
+                    // ask reads no owner and no version
+                    let object = (!req.folder_chain.is_container()).then(|| folders::OwnerAsk {
+                        key: req.folder_chain.key(),
+                        version: req.version_id,
+                        versioning: bucket_versioning,
+                    });
+                    folders::read_folders(
+                        &mut snap,
+                        &scope,
+                        ctx.bucket,
+                        &prefixes,
+                        folders::FolderCaller::Credential(credential),
+                        object,
+                    )
+                    .await?
                 }
-                _ => (Vec::new(), None),
+                _ => folders::FolderReads::default(),
             };
             let bucket_has_folders = bucket.is_some() && folders_ever;
             // SEAM-14 INV-AUZ-16: (S4.7 slice 3, §3.9) a non-owner caller's own namespace role bindings, in this snapshot
@@ -1449,6 +1495,9 @@ where
                 folders,
                 caller_mapping,
                 role_bindings,
+                caller_is_owner,
+                evaluated_selection,
+                evaluated_delete_marker,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -1952,6 +2001,65 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
     })
 }
 
+/// How a bound guard set reads in one snapshot ([`compare_guards`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuardsRead {
+    /// Every pair is at its bound generation.
+    Current,
+    /// A pair's generation moved, or a bound folder's record is gone.
+    Moved,
+    /// A caller-named key (a bucket, credential or principal) has no record in this namespace (foreign, deleted or
+    /// invented alike, INV-MD-34).
+    Unknown,
+}
+
+/// The one comparison of a bound guard set's `pairs` against `snap` (S3.5 key-on item 7: extracted, so every re-check
+/// reads and compares alike): `ResolveRead`'s and `ListObjects`' context check, storage's exec re-read and CP-019's
+/// publication `Guard::PolicyGuards`. Each caller names its own code for `Moved` and `Unknown`. `as_read`, when given,
+/// receives each pair as read (complete only when the answer is `Current`). `stripe0` is NsPolicy stripe 0 as `snap`
+/// read it.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a stored NsPolicy stripe that disagrees with stripe 0 or a structural key with no record;
+/// `read_guard`'s refusals; the store's failure class.
+pub(crate) async fn compare_guards<P: PolicySnapshot, G: GuardStandIns>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    pairs: &[(PolicyGuardKey, NonZeroU64)],
+    stand_ins: &G,
+    stripe0: NonZeroU64,
+    mut as_read: Option<&mut Vec<(PolicyGuardKey, NonZeroU64)>>,
+) -> Result<GuardsRead, MdError> {
+    for (k, g) in pairs {
+        match read_guard(snap, scope, k, stand_ins, stripe0).await {
+            // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed state,
+            // never a policy change; ReadPolicyState refuses the same store (0.25)
+            Ok(GuardRead::Present(now))
+                if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now != stripe0 =>
+            {
+                return Err(malformed());
+            }
+            Ok(GuardRead::Present(now)) if now == *g => {
+                if let Some(v) = as_read.as_mut() {
+                    v.push((k.clone(), now));
+                }
+            }
+            Ok(GuardRead::Present(_)) => return Ok(GuardsRead::Moved),
+            // SEAM-14 OD-AUZ-28: (S4.7) a bound folder whose record is gone was deleted under the decision
+            Ok(GuardRead::Absent) if matches!(k, PolicyGuardKey::Folder { .. }) => {
+                return Ok(GuardsRead::Moved);
+            }
+            // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
+            // ReadPolicyState answers it (M9)
+            Ok(GuardRead::Absent) => return Err(malformed()),
+            // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
+            Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Ok(GuardsRead::Unknown),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(GuardsRead::Current)
+}
+
 async fn stripe_generation<P: PolicySnapshot>(
     snap: &mut P,
     scope: &NamespaceScope,
@@ -2047,7 +2155,7 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     snap: &mut P,
     scope: &NamespaceScope,
     id: BucketId,
-) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, bool)>, MdError> {
     // SEAM-03 INV-MD-05: an ID of another namespace is simply not under this namespace's key; the same answer as none
     let Some(record) =
         read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket: id }.encode_in(scope)?)
@@ -2062,7 +2170,7 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     let found = read_bucket(snap, scope, &record.name, name_key).await?;
     Ok(found
         .filter(|(b, _, _, _)| b.context.bucket == id)
-        .map(|(b, p, _versioning, _folders)| (b, p)))
+        .map(|(b, p, _versioning, folders_ever)| (b, p, folders_ever)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

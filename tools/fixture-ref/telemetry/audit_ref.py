@@ -346,6 +346,11 @@ def validate(ev):
         live_ok(r["importer"], c1, "source.importer")
     else:
         raise Reject("Invalid(source)")
+    # S2.12 (SEAM-17 §3.18.7): an imported SSH/OS action is reconciled from os (1) or ssh (2) at its original time
+    if ev.get("kind_code") == K_OS_ACTION_RECONCILED:
+        r = src.get("reconciled")
+        need(r is not None and r.get("original_source", 0) in (1, 2) and r.get("original_unix_ns", 0) > 0,
+             "source.reconciled")
     ac = ev.get("actor")
     if ac is None:
         raise Reject("Missing(actor)")
@@ -536,6 +541,17 @@ def validate_member(name, m):
         need(id16(m.get("upgrade_id", b"")), "details.upgrade_id")
         need(len(m.get("from_digest", b"")) == 32, "details.from_digest")
         need(len(m.get("to_digest", b"")) == 32, "details.to_digest")
+    elif name == "dev_os_action_reconciled":
+        # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
+        common_ok(m.get("common"))
+        need(id16(m.get("dev_session", b"")), "details.dev_session")
+        need(m.get("action", 0) in (1, 2), "details.action")
+        c = m.get("command", "").encode()
+        need(1 <= len(c) <= 256 and all(0x20 <= b <= 0x7e for b in c), "details.command")
+        x = m.get("exit_code")
+        need(x is None or -(1 << 31) <= x < (1 << 31), "details.exit_code")
+        need(len(m.get("evidence_sha256", b"")) == 32, "details.evidence_sha256")
+        need(1 <= m.get("evidence_len", 0) <= 16384, "details.evidence_len")
     elif name == "mgt_trust_updated":
         common_ok(m.get("common"))
         f, t = m.get("from_generation", 0), m.get("to_generation", 0)
@@ -662,6 +678,28 @@ def validate_member(name, m):
         # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
         by = m.get("withdrawn_by", b"")
         need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
+    elif name == "top_membership_changed":
+        # S6.23 M6b (nv-stx3's rulings of 16 November 2026): status 1 PROVISIONAL or 2 FINAL, nothing else; both name
+        # the release in full (epoch, TSO, the releasing member, never the member itself: M6b-2 writes a FINAL only
+        # over its release's PROVISIONAL); a PROVISIONAL record carries no FINAL count. pending_buckets is a count
+        # (uint32), never a list
+        member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
+        need(id16(member), "details.member")
+        need(st in (1, 2, 3, 4, 5), "details.status")
+        if st in (3, 4, 5):
+            # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count;
+            # (M9-2b, R28) 4 DRAINING and 5 REMOVED, an administrator's drain and remove, take the same rules
+            need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
+            need(by == b"", "details.released_by")
+            need(m.get("release_tso", 0) == 0, "details.release_tso")
+            need(m.get("pending_buckets", 0) == 0 and m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0,
+                 "details.final_counts")
+            return
+        need(id16(by) and by != member, "details.released_by")
+        need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
+        need(m.get("release_tso", 0) >= 1, "details.release_tso")
+        if st == 1:
+            need(m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0, "details.final_counts")
     elif name == "io_replay_record_quarantined":
         need(id16(m.get("segment_id", b"")), "details.segment_id")
         need(m.get("reason_code", 0) != 0, "details.reason_code")
@@ -699,7 +737,8 @@ def validate_member(name, m):
         need(m.get("prior_state", 0) == STATE_ACTIVE, "details.prior_state")
         need(m.get("revocation_floor", 0) >= 1, "details.revocation_floor")
         need(m.get("mode", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.mode")
-    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
+    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
+                  "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
         need(m.get("generation", 0) >= 1, "details.generation")
@@ -936,6 +975,16 @@ SEGMENT = bytes.fromhex("7367000000000000000000000000000c")
 # S6.23 D2-2: io.object.withdrawn; 0x00020004 by the SEAM-18 owner ruling of 11 November 2026 (0x00020002 is
 # io.replay.record_quarantined, #1667; 0x00020003 is claimed by io.publication.superseded)
 K_WITHDRAWN = 0x00020004
+# S6.23 M6b-1: top.membership.changed (SEAM-11 details; nv-stx3's rulings, 16 November 2026), written by CP-019 in the
+# release transaction on the infrastructure T2 stream; MGT action 111 `membership.release` (the XO's register)
+K_MEMBERSHIP_CHANGED, MEMBERSHIP_RELEASE = 0x00060001, 111
+# S6.23 M6b-2: MGT action 112 `membership.reconcile` (the XO's register): a returning released node's FINAL record and
+# the io.object.withdrawn records of its start's reconcile (its own system actor, never a DELETE's action)
+MEMBERSHIP_RECONCILE = 112
+# S6.23 M9-2: MGT action 113 `membership.declare` (the XO's register): a cluster administrator's declare of a member
+MEMBERSHIP_DECLARE = 113
+# S6.23 M9-2b: MGT actions 114 `membership.drain` and 115 `membership.remove` (the XO's register)
+MEMBERSHIP_DRAIN, MEMBERSHIP_REMOVE = 114, 115
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -1012,13 +1061,16 @@ BINDING = bytes.fromhex("41000000000000000000000000000062")
 # (ExtInstallationRemoved); action 76 = system.plugin_installations.delete; the target is the installation
 K_INST_REMOVED = 0x0008000A
 PLUGIN_INSTALLATIONS_DELETE = 76
-INSTALL_STATES = (1, 2, 3, 4, 5)  # InstallStateCode: the 0x8032 key 5 table
-STATE_ACTIVE, STATE_FAILED = 2, 3
+INSTALL_STATES = (1, 2, 3, 4, 5, 6)  # InstallStateCode: the 0x8032 key 5 table (6 installed: S2.7 3e B1)
+STATE_ACTIVE, STATE_FAILED, STATE_INSTALLED = 2, 3, 6
 TEARDOWN_DRAIN, TEARDOWN_CANCEL = 1, 2  # ExtTeardownMode
 # the revoke writer: POST /v1/system/plugin-installations/{installation_id}/revoke revoked an active installation
 # (ExtInstallationRevoked); action 77 = system.plugin_installations.revoke; the target is the installation
 K_INST_REVOKED = 0x0008000B
 PLUGIN_INSTALLATIONS_REVOKE = 77
+# S2.7 3e B1: the plugin form of POST /v1/system/plugin-installations journalled a plugin's version-5 installed record
+# (ExtInstallationChange: instance "plugin", generation 1, no code); action 73, the create row's
+K_INST_INSTALLED = 0x00080011
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -1093,6 +1145,8 @@ K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
 K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
 K_DEV_SESSION_FAULT = 0x000B0022  # S2.13: con.dev_session.fault (nv-stx3's condition 4)
+# S2.12: dev.os_action.reconciled (XO register, 15 November 2026), audit_code 110 (XO 15 Nov 22:1x)
+K_OS_ACTION_RECONCILED, LOCAL_EXTERNAL_EVIDENCE = 0x000A000C, 110
 DEV_SESSIONS_FAULTS_CREATE, DEV_SESSIONS_FAULTS_REMOVE = 91, 92
 DEVICE_AUTHORIZATIONS_CREATE, DEVICE_AUTHORIZATIONS_APPROVE = 56, 57
 DEVICE_AUTHORIZATIONS_DENY, DEVICE_AUTHORIZATIONS_REDEEM = 58, 59
@@ -1236,6 +1290,50 @@ def goldens():
     ev.update(event_id=eid(62), occurred_unix_ns=T0 + 62)
     ev["details"]["io_object_withdrawn"].pop("withdrawn_by")
     g["kind-io-object-withdrawn-blind"] = ev
+    # S6.23 M6b-2: the same withdrawal made by a returning released node's start (its fenced replay, option R-a): the
+    # node's own system actor and action 112 membership.reconcile, never a DELETE's; no withdrawn_by, no request
+    ev = _copy(ev)
+    ev.update(event_id=eid(63), occurred_unix_ns=T0 + 63, actor={"system": {"service": "nv-stx-storage"}},
+              action=MEMBERSHIP_RECONCILE, request_id=b"", trace_id=b"")
+    g["kind-io-object-withdrawn-reconcile"] = ev
+    # S6.23 M6b-1: top.membership.changed PROVISIONAL, a release committed by member NODE over member PEER: the
+    # infrastructure T2 stream (system scope, partition 0), storage's system actor, the member as the target, no request
+    ev = base(71, K_MEMBERSHIP_CHANGED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 0}},
+              actor={"system": {"service": "nv-stx-storage"}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": PEER},
+              action=MEMBERSHIP_RELEASE, request_id=b"",
+              details={"top_membership_changed": {"member": PEER, "cluster_epoch": 4, "status": 1,
+                                                  "pending_buckets": 2, "release_tso": 463_877_204_291_158_017,
+                                                  "released_by": NODE}})
+    g["kind-top-membership-changed"] = ev
+    # the FINAL (S6.23 M6b-2), written by the member itself at its return, atomically with its rejoin: its release's
+    # PROVISIONAL fields repeated, its counts set, action 112 membership.reconcile
+    ev = _copy(ev)
+    ev.update(event_id=eid(72), occurred_unix_ns=T0 + 72, action=MEMBERSHIP_RECONCILE,
+              source={"live": {"node_id": PEER, "service": "storage", "boot_epoch": 0}})
+    ev["details"]["top_membership_changed"].update(status=2, late_published=0, dropped=3)
+    g["top-membership-changed-final"] = ev
+    # S6.23 M9-2: DECLARED, a cluster administrator's PUT /v1/system/membership/members/{node_id}, written by CP-019 on
+    # storage in the declare's own transaction: the system principal as the actor, the request and its idempotency
+    # digest, action 113 membership.declare (the XO's register); no release, so no releasing member, TSO or count
+    ev = _copy(ev)
+    ev.update(event_id=eid(73), occurred_unix_ns=T0 + 73, action=MEMBERSHIP_DECLARE,
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}}, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 1, "status": 3}}
+    g["top-membership-changed-declared"] = ev
+    # S6.23 M9-2b (nv-stx3's R28): DRAINING, an administrator's POST .../members/{node_id}/drain (action 114, the epoch
+    # after the drain's bump), and REMOVED, the DELETE (action 115); as DECLARED, no release field and no count
+    ev = _copy(ev)
+    ev.update(event_id=eid(74), occurred_unix_ns=T0 + 74, action=MEMBERSHIP_DRAIN)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 4}}
+    g["top-membership-changed-draining"] = ev
+    ev = _copy(ev)
+    ev.update(event_id=eid(75), occurred_unix_ns=T0 + 75, action=MEMBERSHIP_REMOVE)
+    ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 5}}
+    g["top-membership-changed-removed"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1380,6 +1478,25 @@ def goldens():
                   "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
                   "revocation_floor": 6, "mode": TEARDOWN_CANCEL}})
     g["kind-ext-installation-revoked"] = ev
+    # S2.7 3e B1: a plugin create journalled the version-5 installed record, in its batch; the node.admin principal as
+    # the actor, the installation as the target, action 73, ExtInstallationChange as activating's with instance
+    # "plugin" and generation 1 (a plugin has no generation chain)
+    ev = base(70, K_INST_INSTALLED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_CREATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_installed": {"instance": "plugin", "artifact": ARTIFACT, "generation": 1}})
+    g["kind-ext-installation-installed"] = ev
+    # InstallStateCode 6 installed is a removal's prior state the codec accepts: S2.7 3e removal writes it for a plugin
+    # installation removed once its create settled
+    ev = base(71, K_INST_REMOVED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_DELETE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_removed": {
+                  "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_INSTALLED,
+                  "teardown": TEARDOWN_DRAIN}})
+    g["installation-removed-prior-installed"] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -1926,6 +2043,28 @@ def goldens():
                                                      "failpoint": "mgt.journal.after_persist_before_reply",
                                                      "node_id": NODE}})
         g[name] = ev
+    # S2.12 (SEAM-17 §3.18.7): one SSH/OS evidence item imported on agent.admin.local by node-root; the source is
+    # Reconciled (the action's own time, the agent as the importer), occurred_unix_ns the import time; the target the
+    # development session; action 110; no request ID; the 0x0043 body named by its SHA-256 and length. An ssh restart
+    # with its exit status in production, then an os inspect with no exit status in development
+    for n, name, orig, act, cmd, exit_code, mode in (
+            (90, "kind-dev-os-action-reconciled", 2, 2, "systemctl restart nv-stx-agent", 0, {"production": {}}),
+            (91, "dev-os-action-reconciled-os-inspect", 1, 1, "journalctl -u nv-stx-agent -n 200", None,
+             {"development": {"epoch": 2, "signature_policy": 2}})):
+        ev = base(n, K_OS_ACTION_RECONCILED)
+        ev.update(source={"reconciled": {"original_source": orig, "original_unix_ns": T0 - 3_600_000_000_000,
+                                         "importer": {"node_id": NODE, "service": "agent"}}},
+                  actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_EXTERNAL_EVIDENCE, request_id=b"",
+                  claim_class=3, mode=mode,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "development_session",
+                          "resource_id": DEV_SESSION},
+                  details={"dev_os_action_reconciled": {"common": common("local.audit.external_evidence.create"),
+                                                        "dev_session": DEV_SESSION, "action": act, "command": cmd,
+                                                        "exit_code": exit_code, "evidence_sha256": bytes([0x33] * 32),
+                                                        "evidence_len": 1234}})
+        if exit_code is None:
+            ev["details"]["dev_os_action_reconciled"].pop("exit_code")
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -2129,6 +2268,8 @@ def refusals(g):
            lambda e: e["details"]["ext_installation_activating"].update(generation=0))
     mutate("refuse-installation-code-on-activating", act, "Invalid(details.code)",
            lambda e: e["details"]["ext_installation_activating"].update(code="DEP_HELPER_REFUSED"))
+    mutate("refuse-installation-code-on-installed", "kind-ext-installation-installed", "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_installed"].update(code="DEP_HELPER_REFUSED"))
     mutate("refuse-installation-failed-no-code", fail, "Invalid(details.code)",
            lambda e: e["details"]["ext_installation_failed"].pop("code"))
     mutate("refuse-installation-failed-lowercase-code", fail, "Invalid(details.code)",
@@ -2179,8 +2320,8 @@ def refusals(g):
            lambda e: e["details"][irn].update(artifact_digest=ARTIFACT[:31]))
     mutate("refuse-installation-removed-prior-unspecified", irm, "Invalid(details.prior_state)",
            lambda e: e["details"][irn].update(prior_state=0))
-    mutate("refuse-installation-removed-prior-6", irm, "Invalid(details.prior_state)",
-           lambda e: e["details"][irn].update(prior_state=6))
+    mutate("refuse-installation-removed-prior-7", irm, "Invalid(details.prior_state)",
+           lambda e: e["details"][irn].update(prior_state=7))
     mutate("refuse-installation-removed-teardown-unspecified", irm, "Invalid(details.teardown)",
            lambda e: e["details"][irn].update(teardown=0))
     mutate("refuse-installation-removed-teardown-3", irm, "Invalid(details.teardown)",
@@ -2308,6 +2449,19 @@ def refusals(g):
              bytes(16))):
         mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
                lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))
+    # S2.12: dev.os_action.reconciled's details bounds and its reconciled source (os or ssh, a non-zero original time)
+    for n, field, value in (("session-zero", "dev_session", bytes(16)), ("action-three", "action", 3),
+                            ("command-control", "command", "ls\n"), ("command-long", "command", "a" * 257),
+                            ("exit-wide", "exit_code", 1 << 31), ("sha-short", "evidence_sha256", b"\x01" * 31),
+                            ("len-zero", "evidence_len", 0), ("len-over", "evidence_len", 16385)):
+        mutate(f"refuse-os-action-{n}", "kind-dev-os-action-reconciled", f"Invalid(details.{field})",
+               lambda e, field=field, value=value: e["details"]["dev_os_action_reconciled"].update({field: value}))
+    mutate("refuse-os-action-live-source", "kind-dev-os-action-reconciled", "Invalid(source.reconciled)",
+           lambda e: e.update(source={"live": {"node_id": NODE, "service": "agent"}}))
+    mutate("refuse-os-action-console-source", "kind-dev-os-action-reconciled", "Invalid(source.reconciled)",
+           lambda e: e["source"]["reconciled"].update(original_source=3))
+    mutate("refuse-os-action-time-zero", "kind-dev-os-action-reconciled", "Invalid(source.reconciled)",
+           lambda e: e["source"]["reconciled"].update(original_unix_ns=0))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
@@ -2469,6 +2623,48 @@ def refusals(g):
            lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=bytes([1] * 15)))
     mutate("refuse-withdrawn-generation-short", "kind-io-object-withdrawn", "Invalid(details.internal_generation)",
            lambda e: e["details"]["io_object_withdrawn"].update(internal_generation=bytes([1] * 15)))
+    # S6.23 M6b-1 (nv-stx3's rulings): the status enum refuses 0 and any value it does not define; a PROVISIONAL record
+    # carries no FINAL count and names its release in full; the releasing member is never the member
+    mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
+    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED, so the first value the enum does not define is 6)
+    mutate("refuse-membership-status-6", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=6))
+    # S6.23 M9-2b (R28): a DRAINING or REMOVED record names no release either
+    for st_name in ("draining", "removed"):
+        mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",
+               "Invalid(details.released_by)", lambda e: mcd(e).update(released_by=NODE))
+    # S6.23 M9-2: a DECLARED record names no release: a releasing member, a TSO or a count is refused, as is epoch 0
+    md_, mdd = "top-membership-changed-declared", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-declared-released-by", md_, "Invalid(details.released_by)",
+           lambda e: mdd(e).update(released_by=NODE))
+    mutate("refuse-membership-declared-release-tso", md_, "Invalid(details.release_tso)",
+           lambda e: mdd(e).update(release_tso=1))
+    mutate("refuse-membership-declared-pending-buckets", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(pending_buckets=1))
+    mutate("refuse-membership-declared-dropped", md_, "Invalid(details.final_counts)",
+           lambda e: mdd(e).update(dropped=1))
+    mutate("refuse-membership-declared-epoch-zero", md_, "Invalid(details.cluster_epoch)",
+           lambda e: mdd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-provisional-dropped", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(dropped=1))
+    mutate("refuse-membership-provisional-late-published", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(late_published=1))
+    mutate("refuse-membership-provisional-epoch-zero", mc, "Invalid(details.cluster_epoch)",
+           lambda e: mcd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-provisional-no-released-by", mc, "Invalid(details.released_by)",
+           lambda e: mcd(e).pop("released_by"))
+    mutate("refuse-membership-released-by-member", mc, "Invalid(details.released_by)",
+           lambda e: mcd(e).update(released_by=PEER))
+    mutate("refuse-membership-member-short", mc, "Invalid(details.member)",
+           lambda e: mcd(e).update(member=bytes([1] * 15)))
+    # S6.23 M6b-2 (nv-stx3's ruling): a FINAL names its release in full too (epoch, TSO, releasing member)
+    mf, mfd = "top-membership-changed-final", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-final-epoch-zero", mf, "Invalid(details.cluster_epoch)",
+           lambda e: mfd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-final-tso-zero", mf, "Invalid(details.release_tso)",
+           lambda e: mfd(e).update(release_tso=0))
+    mutate("refuse-membership-final-no-released-by", mf, "Invalid(details.released_by)",
+           lambda e: mfd(e).pop("released_by"))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

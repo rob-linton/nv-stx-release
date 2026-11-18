@@ -26,9 +26,11 @@ mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
 pub mod metrics_registry;
+pub mod native_nvx;
 pub mod net_registry;
 pub mod package_console;
 pub mod package_core;
+pub mod profile_nvx;
 pub mod provider_nvx;
 pub mod route_registry;
 pub mod schemas;
@@ -80,8 +82,19 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     (§3.21, INV-WS-58)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
+  consumers --since REV             the regression consumers a branch must rerun (§3.21)
+  consumers --manifest PATH         the regression consumers a verification manifest's modified_files reach, each
+                                    with a Pass rerun in its consumer_runs or listed as missing/not-pass (fails
+                                    then; WP-D4-02 task 7)
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
-  evidence validate PATH            validate build records and verification manifests (§3.20)
+  evidence validate PATH [--since REV]
+                                    validate build records and verification manifests (§3.20); with --since,
+                                    a manifest must rerun every consumer `consumers --since REV` lists (WP-D3-01)
+  evidence validate --gate production PATH
+                                    also refuse any run record that cannot stand for a production-gate CT (WP-D4-02)
+  evidence nodata [PATH]            NO DATA and harness-failure runs, listed per gate (default evidence/runs; WP-D4-02)
+  evidence matrix [PATH]            the qualification matrix, CT x profile x gate x outcome, as tab-separated rows
+                                    with outcome counts per gate (default evidence/runs; WP-D4-02 task 5)
   dist -p PKG [--bin BIN] [--target T] [--profile release|dev] --builder-kind KIND [--builder-image ID]
        [--source-revision REV] [--artifact-class card|ws] [--deployment-profile bluefield|generic-host]
        [--features F] [--no-default-features] [-j N]
@@ -97,11 +110,25 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
                                     output and its signing-request.json for tools/signing/nvx-sign.py (S1.7);
                                     --deployment-profile must equal the build record's
-  package-service --nvx --role kms --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
+  package-service --nvx --role kms|storage|lb|verifier|console --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
        --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
-                                    the unsigned role-service .nvx (kms-service: binary, shipped unit, build
-                                    record, SBOM) of one dist output and its signing-request.json for
+                                    the unsigned role-service .nvx (kms-, data- or management-service: binary, shipped
+                                    unit if any, build record, SBOM) of one dist output and its signing-request.json for
                                     tools/signing/nvx-sign.py (S5.3, WP-D4-03 task 1)
+  package-profile --pin NVX [--pin NVX]... --out DIR --trust-policy FILE --kernel-min M.N --security-version N
+       --license SPDX [--name NAME] [--version V]
+                                    the unsigned profile .nvx whose dependencies[] pin each --pin (core and role
+                                    releases of one target and one build) by digest, name and kind, in order, and its
+                                    signing-request.json for tools/signing/nvx-sign.py: the profile of a
+                                    `nv-stxctl plugins import-dir` bundle (S5.3 T5, WP-D4-03 task 5)
+  package-native-dep --nvx --name nvidia-shim --lib FILE --vendor-pins FILE --release-json FILE --release-id ID
+       --version V --out DIR --trust-policy FILE --kernel-min M.N --security-version N --license SPDX
+                                    the unsigned native-dependency .nvx (aarch64 shim library + its vendor-pins
+                                    file) and its signing-request.json for tools/signing/nvx-sign.py; --release-json
+                                    is builder_qualify.py --build-release's (its build-release.log beside it);
+                                    refuses a library that is not an AArch64 shared object with the row's
+                                    DT_SONAME, a vendor-pins file other than the one compiled into it, or a
+                                    dirty-tree build (S4.13 slice 3)
   verify-nvx --nvx FILE --trust-policy FILE --platform FILE --now UNIX_S [--expected-digest D]
                                     production verification (node authority, interim node ceilings, installed
                                     host ABIs) of a signed .nvx; exit 0 admitted, 1 refused
@@ -167,10 +194,29 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+/// Every value of the repeatable flag `name`, in order; an occurrence with no value is an error.
+fn flags(args: &[String], name: &str) -> Result<Vec<String>> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| *a == name)
+        .map(|(i, _)| {
+            args.get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{name} needs a value\n{USAGE}"))
+        })
+        .collect()
+}
+
 /// The `--nvx` flags of `package-core`, `package-provider` and `package-service` (values SEAM-19 gives no default for).
 fn nvx_opts(args: &[String], cmd: &str) -> Result<core_nvx::NvxOpts> {
-    let need =
-        |n: &str| flag(args, n).ok_or_else(|| anyhow::anyhow!("{cmd} --nvx needs {n}\n{USAGE}"));
+    nvx_flags(args, &format!("{cmd} --nvx"), true)
+}
+
+/// [`nvx_opts`] for `what`; without `resources` (`package-profile`: a profile runs nothing) `--memory-bytes` and
+/// `--cpu-milli` are not read and are zero.
+fn nvx_flags(args: &[String], what: &str, resources: bool) -> Result<core_nvx::NvxOpts> {
+    let need = |n: &str| flag(args, n).ok_or_else(|| anyhow::anyhow!("{what} needs {n}\n{USAGE}"));
     let num = |n: &str| -> Result<u64> {
         let v = need(n)?;
         v.parse()
@@ -179,8 +225,8 @@ fn nvx_opts(args: &[String], cmd: &str) -> Result<core_nvx::NvxOpts> {
     Ok(core_nvx::NvxOpts {
         trust_policy: PathBuf::from(need("--trust-policy")?),
         kernel_min: need("--kernel-min")?,
-        memory_bytes: num("--memory-bytes")?,
-        cpu_milli: num("--cpu-milli")?,
+        memory_bytes: if resources { num("--memory-bytes")? } else { 0 },
+        cpu_milli: if resources { num("--cpu-milli")? } else { 0 },
         security_version: u32::try_from(num("--security-version")?)
             .map_err(|_| anyhow::anyhow!("--security-version is above u32"))?,
         license_spdx: need("--license")?,
@@ -225,12 +271,42 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("consumers") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("--since"), Some(rev)) => consumers::run_since(&root, rev),
             (Some("--since"), None) => bail!("consumers --since needs a REV"),
+            (Some("--manifest"), Some(path)) => consumers::run_manifest(&root, path),
+            (Some("--manifest"), None) => bail!("consumers --manifest needs a PATH"),
             (Some(s), _) => consumers::run(&root, s),
             (None, _) => bail!("consumers needs a SYMBOL or --since REV"),
         },
         Some("coverage-check") => coverage::run(&root),
         Some("evidence") if args.get(1).map(String::as_str) == Some("validate") => {
-            evidence::run(&root, args.get(2).map_or("evidence", String::as_str))
+            // WP-D3-01: `evidence validate PATH --since REV` (no gate); otherwise WP-D4-02's
+            // `evidence validate [--gate production] [PATH]`, the gate before or after the path
+            if let Some(i) = args.iter().position(|a| a == "--since") {
+                let Some(rev) = args.get(i + 1).filter(|r| !r.starts_with('-')) else {
+                    bail!("evidence validate PATH --since needs one REV")
+                };
+                let rest: Vec<String> = args[2..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| j + 2 != i && j + 2 != i + 1)
+                    .map(|(_, a)| a.clone())
+                    .collect();
+                let (gate, path) = evidence::validate_args(&rest)?;
+                if gate.is_some() {
+                    bail!("evidence validate: --since and --gate are not combined");
+                }
+                evidence::run_since(&root, &path, rev)
+            } else {
+                let (gate, path) = evidence::validate_args(&args[2..])?;
+                evidence::run_gate(&root, &path, gate)
+            }
+        }
+        Some("evidence") if args.get(1).map(String::as_str) == Some("nodata") => {
+            // WP-D4-02 task 6: the per-gate list of NO DATA and harness-failure runs
+            evidence::run_nodata(&root, &args[2..])
+        }
+        Some("evidence") if args.get(1).map(String::as_str) == Some("matrix") => {
+            // WP-D4-02 task 5: the qualification matrix (CT x profile x gate x outcome)
+            evidence::run_matrix(&root, &args[2..])
         }
         Some("dist") => {
             let Some(package) = flag(args, "-p") else {
@@ -336,6 +412,46 @@ pub fn run(args: &[String]) -> Result<bool> {
                     nvx: nvx_opts(args, "package-service")?,
                 },
             )
+        }
+        Some("package-profile") => {
+            let pins = flags(args, "--pin")?;
+            let Some(out) = flag(args, "--out").map(PathBuf::from) else {
+                bail!("package-profile needs --out\n{USAGE}")
+            };
+            profile_nvx::run(&profile_nvx::Opts {
+                pins: pins.into_iter().map(PathBuf::from).collect(),
+                out,
+                spec: profile_nvx::ProfileSpec {
+                    name: flag(args, "--name"),
+                    version: flag(args, "--version"),
+                },
+                nvx: nvx_flags(args, "package-profile", false)?,
+            })
+        }
+        Some("package-native-dep") => {
+            if !has("--nvx") {
+                bail!("package-native-dep writes only the .nvx form: pass --nvx\n{USAGE}")
+            }
+            let need = |n: &str| {
+                flag(args, n)
+                    .ok_or_else(|| anyhow::anyhow!("package-native-dep needs {n}\n{USAGE}"))
+            };
+            let sv = need("--security-version")?;
+            native_nvx::run(&native_nvx::Opts {
+                name: need("--name")?,
+                lib: PathBuf::from(need("--lib")?),
+                vendor_pins: PathBuf::from(need("--vendor-pins")?),
+                release_json: PathBuf::from(need("--release-json")?),
+                release_id: need("--release-id")?,
+                version: need("--version")?,
+                out: PathBuf::from(need("--out")?),
+                trust_policy: PathBuf::from(need("--trust-policy")?),
+                kernel_min: need("--kernel-min")?,
+                security_version: sv
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--security-version {sv:?} is not a u32"))?,
+                license_spdx: need("--license")?,
+            })
         }
         Some("verify-nvx") => {
             let need = |n: &str| {
@@ -478,5 +594,41 @@ mod tests {
         let other = here.join("../../crates/nv-stx-errors");
         assert!(!is_xtask_dir(&other));
         assert!(!is_xtask_dir(Path::new("/nonexistent/dir")));
+    }
+
+    /// `package-profile`'s repeatable `--pin`: every value in order; DENY: a `--pin` with no value (last word, or
+    /// followed by another flag). Without resources, `--memory-bytes` and `--cpu-milli` are neither needed nor read.
+    #[test]
+    fn repeatable_pins_and_the_profile_flags() {
+        let a = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let args = a(&[
+            "package-profile",
+            "--pin",
+            "x.nvx",
+            "--out",
+            "o",
+            "--pin",
+            "y.nvx",
+        ]);
+        assert_eq!(flags(&args, "--pin").unwrap(), ["x.nvx", "y.nvx"]);
+        assert!(flags(&a(&["--pin"]), "--pin").is_err());
+        assert!(flags(&a(&["--pin", "--out", "o"]), "--pin").is_err());
+        assert!(flags(&a(&["--out", "o"]), "--pin").unwrap().is_empty());
+        let nvx = a(&[
+            "--trust-policy",
+            "p.json",
+            "--kernel-min",
+            "5.15",
+            "--security-version",
+            "3",
+            "--license",
+            "MIT",
+        ]);
+        let o = nvx_flags(&nvx, "package-profile", false).unwrap();
+        assert_eq!((o.memory_bytes, o.cpu_milli, o.security_version), (0, 0, 3));
+        assert!(
+            nvx_flags(&nvx, "package-service --nvx", true).is_err(),
+            "PRESERVE: the role packagers still need --memory-bytes and --cpu-milli"
+        );
     }
 }

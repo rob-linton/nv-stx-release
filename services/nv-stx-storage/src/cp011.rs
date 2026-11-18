@@ -39,7 +39,7 @@ use nv_stx_format::record::{
 use nv_stx_kms_client::pool::{
     DekBatch, KeyDomain, KeyVersion, RewrapRequest, UnwrapRequest, envelope_key_ref,
 };
-use nv_stx_kms_client::provider::KeyPurpose;
+use nv_stx_kms_client::provider::{KeyPurpose, KeyStatus};
 use nv_stx_kms_client::secret::KeyImportSink;
 use nv_stx_kms_client::session::ClientError;
 use nv_stx_kms_client::{KeyError, KeyProviderHandle};
@@ -49,7 +49,9 @@ use nv_stx_metadata::records::record_directory::SupersedingEnvelope;
 use nv_stx_object_io::pipeline::engine::GetRequest;
 use nv_stx_object_io::pipeline::get::{GetEngine, GetError, ReadScopes, SnapshotSource};
 use nv_stx_object_io::pipeline::rewrap::{REWRAP_BATCH, RewrapRow, write_superseding};
-use nv_stx_object_io::pipeline::seal::{OpenError, RecordOpener, RecordSealer, Superseding};
+use nv_stx_object_io::pipeline::seal::{
+    KeyUse, OpenError, RecordOpener, RecordSealer, Superseding,
+};
 use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary, RequestContext};
 use nv_stx_types::id::{CommitId, RecordId};
 use nv_stx_types::repr::{self, ReprTag};
@@ -290,6 +292,27 @@ fn tlv(h: &RecordHeaderV1, typ: u16) -> Option<&[u8]> {
     }
 }
 
+/// (S4.12b part (b), nv-stx7's R3 and condition 5) A KMS refusal of one record's envelope: a refusal that says the key
+/// cannot be released now (`KEY_UNAVAILABLE`, which is also a destroyed version, `NAMESPACE_INACTIVE`, `KEY_REVOKED`,
+/// and the busy `RATE_LIMITED` and `UNAVAILABLE`) is [`OpenError::KeyUnavailable`]; every other refusal says the
+/// envelope does not authenticate here (`ENVELOPE_INVALID`, `NAMESPACE_MISMATCH`, ...) and stays
+/// [`OpenError::Authentication`]. A GET renders both alike (object-io `open_sealed`), so its error is unchanged.
+fn unwrap_refusal(status: KeyStatus) -> OpenError {
+    match status {
+        KeyStatus::KeyUnavailable | KeyStatus::NamespaceInactive | KeyStatus::KeyRevoked => {
+            OpenError::KeyUnavailable { busy: false }
+        }
+        KeyStatus::RateLimited | KeyStatus::Unavailable => OpenError::KeyUnavailable { busy: true },
+        _ => OpenError::Authentication,
+    }
+}
+
+/// Whether `ctx` is one of the kernel's scrub contexts (`PARITY_SCRUB`, `SCRUB_OPEN`).
+fn scrub_context(ctx: &RequestContext) -> bool {
+    use nv_stx_kernel::authority::op;
+    ctx.operation() == op::PARITY_SCRUB || ctx.operation() == op::SCRUB_OPEN
+}
+
 impl Cp011Opener {
     fn open_inner(
         &self,
@@ -297,7 +320,26 @@ impl Cp011Opener {
         header: &RecordHeaderV1,
         superseding: Option<&Superseding>,
         buf: &mut [u8],
-    ) -> Result<(), OpenError> {
+        scrub: bool,
+    ) -> Result<Option<u64>, OpenError> {
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's conditions 1 and 2) a scrub's open runs only under the kernel's
+        // scrub-open context, and a GET's never under a scrub context: a plain PARITY_SCRUB context (no bucket), a noted
+        // request context on the scrub path, or a scrub context on the GET path never reaches bucket_keys or UnwrapDeks
+        let scrub_open = ctx.operation() == nv_stx_kernel::authority::op::SCRUB_OPEN;
+        if scrub != scrub_open || (!scrub && scrub_context(ctx)) {
+            return Err(OpenError::Key(refuse(err::ERR_CONCEALED_DENIED)));
+        }
+        // SEAM-15 INV-KEY-10: §3.10 checks 2 and 4 (nv-stx7's R4): a scrub-open reads the record's own escrowed header, already
+        // checked against its directory facts and CRC by object-io, before bucket_keys: the record says it is encrypted
+        // with this build's suite and names the context's tenant and namespace, never the bucket's default
+        if scrub
+            && (header.encryption_code != SUITE.code
+                || header.encryption_version != SUITE.version
+                || header.tenant != *ctx.scope().tenant.as_bytes()
+                || header.namespace != *ctx.scope().namespace.as_bytes())
+        {
+            return Err(OpenError::Authentication);
+        }
         let (domain, enc) = bucket_keys(ctx).map_err(OpenError::Key)?;
         // SEAM-04 INV-PF-25: the record names this build's suite and carries its envelope, or it is not authentic here
         if header.encryption_code != SUITE.code
@@ -336,19 +378,29 @@ impl Cp011Opener {
             wrapped_dek_value: wrapped.to_vec(),
             record_id,
         };
-        let mut answers = self
-            .keys
-            .unwrap_deks(domain, core::slice::from_ref(&item), NO_TRACE)
-            .map_err(|e| {
-                tracing::warn!(error = ?e, "storage: CP-011: UnwrapDeks failed; the GET fails closed");
-                OpenError::Key(key_refusal(&e))
-            })?;
+        let failed = |e: ClientError| {
+            tracing::warn!(error = ?e, "storage: CP-011: UnwrapDeks failed; the open fails closed");
+            OpenError::Key(key_refusal(&e))
+        };
+        // (S4.12b part (b), nv-stx7's R1') a scrub's unwrap also takes the revocation sequence it ran under
+        let (mut answers, seq) = if scrub {
+            self.keys
+                .unwrap_deks_observed(domain, core::slice::from_ref(&item), NO_TRACE)
+                .map(|(a, seq)| (a, Some(seq)))
+                .map_err(failed)?
+        } else {
+            self.keys
+                .unwrap_deks(domain, core::slice::from_ref(&item), NO_TRACE)
+                .map(|a| (a, None))
+                .map_err(failed)?
+        };
         let dek = match (answers.pop(), answers.pop()) {
             (Some(Ok(dek)), None) => dek,
-            // SEAM-15 INV-KEY-14: the KMS refused this record's envelope: it does not authenticate here
+            // SEAM-15 INV-KEY-14: the KMS refused this record's envelope: it does not authenticate here, or (R3) its key
+            // cannot be released now
             (Some(Err(status)), None) => {
                 tracing::warn!(status = ?status, "storage: CP-011: the KMS refused a record's envelope");
-                return Err(OpenError::Authentication);
+                return Err(unwrap_refusal(status));
             }
             _ => return Err(OpenError::Key(refuse(err::ERR_DEPENDENCY_UNAVAILABLE))),
         };
@@ -365,7 +417,8 @@ impl Cp011Opener {
         // SEAM-15 INV-KEY-28: plaintext only after the tag verified; the engine zeroes `buf` on failure
         SoftwareEngine
             .open_in_place(&key, &params, &aad, buf)
-            .map_err(|_| OpenError::Authentication)
+            .map_err(|_| OpenError::Authentication)?;
+        Ok(seq)
     }
 }
 
@@ -377,12 +430,41 @@ impl RecordOpener for Cp011Opener {
         superseding: Option<&Superseding>,
         buf: &mut [u8],
     ) -> Result<(), OpenError> {
-        let out = self.open_inner(ctx, header, superseding, buf);
+        let out = self.open_inner(ctx, header, superseding, buf, false);
         if out.is_err() {
             // the trait's word: on any failure the buffer holds zeros, never ciphertext handed on as bytes
             buf.fill(0);
         }
-        out
+        out.map(|_| ())
+    }
+
+    /// S4.12b part (b): the scrub's open under the kernel's scrub-open context, as [`Self::open`], with the DEK of this
+    /// one open dropped inside it and the revocation sequence its unwrap ran under.
+    fn open_for_scrub(
+        &self,
+        ctx: &RequestContext,
+        header: &RecordHeaderV1,
+        superseding: Option<&Superseding>,
+        buf: &mut [u8],
+    ) -> Result<KeyUse, OpenError> {
+        let out = self.open_inner(ctx, header, superseding, buf, true);
+        if out.is_err() {
+            buf.fill(0);
+        }
+        match out? {
+            Some(seq) => Ok(KeyUse::at(seq)),
+            None => {
+                buf.fill(0);
+                Err(OpenError::Key(refuse(err::ERR_INTERNAL)))
+            }
+        }
+    }
+
+    /// S4.12b part (b) (nv-stx7's R1'): the scope's KMS session still holds the revocation sequence `used` ran under
+    /// (read only; a closed session is not current).
+    fn key_use_current(&self, ctx: &RequestContext, used: KeyUse) -> bool {
+        ctx.operation() == nv_stx_kernel::authority::op::SCRUB_OPEN
+            && self.keys.revocation_seq(ctx.scope()) == Some(used.revocation_seq())
     }
 }
 

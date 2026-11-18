@@ -211,8 +211,9 @@ pub(crate) trait ReplayPort {
     /// S6.25 (XO, 9 Nov 2026): the replay minted `ctx` for a carrier of `bucket`/`key` in this namespace. Its
     /// `object.committed` event (or another of the namespace's) may never have been delivered before the crash, and
     /// the feeds learn a namespace only from a commit handed to them. The port hands it to its feeds
-    /// ([`queue_settled`]), which read from their own cursors, so nothing already delivered is delivered again. A port
-    /// without a feed does nothing.
+    /// ([`queue_settled`]), which read from their own cursors, so nothing already delivered is delivered again, and
+    /// (B5-18) to its T1 audit sealer (`AuditSealer::resume`), which seals from its own cursor. A port without a feed
+    /// or a sealer does nothing.
     fn seen(&self, _ctx: &RequestContext, _bucket: BucketId, _key: &ObjectKey) {}
     /// q87 MP2b: the payload of a Complete's carrier record (its pinned ASSEMBLY root page), as the store returned it.
     /// A port without one answers an error, which is the record's own (a Complete it cannot read is never published).
@@ -282,6 +283,20 @@ pub(crate) trait ReplayPort {
     /// refused, a writer lock refused its publication, or it was quarantined), so this node's window rows keep the
     /// bucket listed until a start publishes it ([`LeftUnpublished`]). A port without a window keeps nothing.
     fn left_unpublished(&self, _bucket: BucketId) {}
+    /// S6.23 M6a (review HIGH-2): the membership fence refused an answered PUT's replayed publication (this node was
+    /// released): kept for M6b, its bucket not listed, and the start does not rejoin ([`LeftUnpublished::note_fenced`]).
+    fn left_fenced(&self) {}
+    /// S6.23 M6b-2 (option R-a): withdraws `job`, an answered PUT CP-019's membership fence refused at this start's
+    /// replay (this node was released): its `Abandoned` marker and its `io.object.withdrawn` record (the node's system
+    /// actor, action 112 `membership.reconcile`) in one transaction the fence admits, counted dropped in the FINAL record
+    /// ([`LeftUnpublished::note_dropped`]). A port without it answers an error: the record is kept as M6a keeps it
+    /// ([`Self::left_fenced`]: no rejoin, retried at the next start).
+    ///
+    /// # Errors
+    /// The withdrawal's (fail closed: the start keeps the record and does not rejoin).
+    fn withdraw_fenced(&self, _job: &Job) -> Result<(), NvStxError> {
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
     /// S6.23 (review M4): `job`, an answered PUT a writer lock refused at this start's replay (left for a later start),
     /// noted for its key's DELETE on this node to withdraw ([`GivenUp::note_kept`]). A port without a registry keeps
     /// nothing.
@@ -574,6 +589,8 @@ pub(crate) struct Replayed {
     pub(crate) quarantined: u64,
     /// E3: published v1 metas (written before E3, no audit IDs), whose T1 event got a fresh ID.
     pub(crate) v1_audit_ids_reminted: u64,
+    /// S6.23 M6b-2: answered PUTs the membership fence refused (this node was released) that this start withdrew.
+    pub(crate) reconciled_dropped: u64,
 }
 
 /// S6.27: the segments a start replay holds for carriers it did not publish: each carrier's own segment and the segment
@@ -605,8 +622,11 @@ pub(crate) fn carrier_segments(
 /// segments stay off the floor, so every later start
 /// reads them again and publishes it once its stand-in or bucket is live: it is never settled behind the client's
 /// back. A meta refused for good (another namespace's bucket) only costs that namespace's scan at each start.
+///
+/// S6.23 M6b-2: nor after this start withdrew a released node's acks: the next start reads them again as withdrawn
+/// (`Replayed::withdrawn`), so a crash between the withdrawals and the FINAL record still counts them there.
 pub(crate) fn floor_may_advance(n: &Replayed) -> bool {
-    n.refused == 0 && n.quarantined == 0
+    n.refused == 0 && n.quarantined == 0 && n.reconciled_dropped == 0
 }
 
 /// A 16-byte ID in lower-case hex, for the log.
@@ -622,8 +642,22 @@ pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 /// quarantined record, which a later start may publish). A cluster node's window rows keep each one listed for the life
 /// of the process (`NodeWindows::hold_replayed`), so another node never serves a read of the bucket around such a
 /// write, nor commits a DELETE, lock change or DeleteBucket there that the later start's publication would undo. Filled by the attempt that succeeded: each attempt starts empty.
+///
+/// S6.23 M6a (review HIGH-2): the second field says the replay kept a record CP-019's membership fence refused (this
+/// node was released). Its bucket is NOT listed: the fence keeps it from ever publishing (until M6b reconciles it), so
+/// the hold would protect nothing and only undo the release (another node's reads and DELETEs proceed, as the release
+/// allowed); but the process does not rejoin, as a rejoin unfences the lease row and a later start would publish it.
+///
+/// S6.23 M6b-2: the third field counts what the start withdrew instead (option R-a): the acks the membership fence
+/// refused that its replay withdrew, and the answered PUTs whose marker it found `Abandoned` already (a crash between
+/// a withdrawal and its FINAL record leaves those; an older DELETE's withdrawal still above the floor counts too, each
+/// with its own `io.object.withdrawn` record): the FINAL record's `dropped`.
 #[derive(Default)]
-pub(crate) struct LeftUnpublished(std::sync::Mutex<std::collections::BTreeSet<BucketId>>);
+pub(crate) struct LeftUnpublished(
+    std::sync::Mutex<std::collections::BTreeSet<BucketId>>,
+    std::sync::atomic::AtomicBool,
+    std::sync::atomic::AtomicU64,
+);
 
 impl LeftUnpublished {
     fn set(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<BucketId>> {
@@ -637,13 +671,34 @@ impl LeftUnpublished {
         self.set().insert(bucket);
     }
 
-    /// Forgets every bucket (a new start attempt).
+    /// S6.23 M6a: notes a record the membership fence refused (kept, its bucket not listed).
+    pub(crate) fn note_fenced(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// S6.23 M6a: whether a record the membership fence refused was kept (the start must not rejoin).
+    pub(crate) fn fenced(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// S6.23 M6b-2: counts `n` acks this start dropped (withdrawn by it, or found withdrawn).
+    pub(crate) fn note_dropped(&self, n: u64) {
+        self.2.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// S6.23 M6b-2: the acks this start dropped (its FINAL record's `dropped`).
+    pub(crate) fn dropped(&self) -> u64 {
+        self.2.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Forgets every bucket, the fence mark and the dropped count (a new start attempt).
     pub(crate) fn clear(&self) {
         self.set().clear();
+        self.1.store(false, std::sync::atomic::Ordering::Release);
+        self.2.store(0, std::sync::atomic::Ordering::Release);
     }
 
     /// The buckets noted, leaving none.
-    #[cfg(feature = "bed-config-source")]
     pub(crate) fn take(&self) -> std::collections::BTreeSet<BucketId> {
         std::mem::take(&mut *self.set())
     }
@@ -1505,7 +1560,12 @@ fn replay_one(
                 None => None,
                 Some(c) => {
                     let root_page = port.carrier(&receipt).map_err(own)?;
-                    if nv_stx_object_io::pipeline::multipart::page_sha256(&root_page) != m.sha256 {
+                    // q143 = B: a Complete's carrier always records its page's digest; one without it is refused
+                    if m.sha256
+                        != Some(nv_stx_object_io::pipeline::multipart::page_sha256(
+                            &root_page,
+                        ))
+                    {
                         return Err(own(integrity()));
                     }
                     Some(super::bench_ack::JobComplete {
@@ -1574,6 +1634,7 @@ fn replay_one(
                         // would have published it
                         tags: m.tags,
                     },
+                    expected_head: None,
                 },
                 verdict,
                 ready,
@@ -1674,6 +1735,43 @@ fn replay_one(
                         // SEAM-05 INV-IO-21: S6.23, a writer lock refused it over an absent marker: nothing was
                         // written and the marker stays absent, so it is left for a later start (counted refused: its
                         // segments stay off the replay floor and held from the sweep), never counted as published
+                        // S6.23 M6a (review HIGH-2): CP-019's membership fence refused it (this node was released):
+                        // nothing written, its record kept (counted refused: its segments stay off the replay floor),
+                        // its bucket NOT held (the fence keeps it unpublished; the release let the others go on), and
+                        // this start does not rejoin (M6b reconciles it)
+                        // S6.23 M6b-2 (option R-a): withdrawn instead (never published late), counted dropped in the
+                        // node's FINAL record; a failed withdrawal keeps M6a's stop (fail closed, retried next start)
+                        Err(e) if super::bench_ack::member_fenced(&e) => {
+                            match port.withdraw_fenced(&job) {
+                                Ok(()) => {
+                                    tracing::warn!(
+                                        namespace = %live.scope.namespace,
+                                        bucket = ?job.put.bucket,
+                                        commit_id = %hex16(job.commit_id.as_bytes()),
+                                        "BENCH REPLAY: this node was released; an answered PUT it still held is \
+                                         withdrawn (Abandoned marker, io.object.withdrawn by membership.reconcile): \
+                                         a named loss, counted dropped in its FINAL record"
+                                    );
+                                    out.reconciled_dropped =
+                                        out.reconciled_dropped.saturating_add(1);
+                                }
+                                Err(w) => {
+                                    tracing::error!(
+                                        namespace = %live.scope.namespace,
+                                        bucket = ?job.put.bucket,
+                                        commit_id = %hex16(job.commit_id.as_bytes()),
+                                        code = %e.code(),
+                                        withdraw_code = %w.code(),
+                                        "BENCH REPLAY: this node was released; an answered PUT's replayed \
+                                         publication is refused and its withdrawal failed (marker absent, record \
+                                         kept off the replay floor, no rejoin; the next start retries)"
+                                    );
+                                    out.refused = out.refused.saturating_add(1);
+                                    port.left_fenced();
+                                }
+                            }
+                            return Ok(());
+                        }
                         Err(e) if super::bench_ack::writer_lock_refusal(&e) => {
                             tracing::error!(
                                 namespace = %live.scope.namespace,
@@ -1753,6 +1851,72 @@ pub(crate) fn deadline() -> Deadline {
     )
 }
 
+/// S6.23 M6b-2 (option R-a): the withdrawal of `job` ([`ReplayPort::withdraw_fenced`]) over `meta`: object-io's
+/// `withdraw_reconciled` (no head, version or versioning read) with the node's own system actor and action 112
+/// `membership.reconcile` (never a DELETE's), its IDs kernel-minted here, an answered chained body's chunks handed to
+/// CP-017 in the same transaction (a chained part's as its one manifest), a given-up Complete's upload woken; then the
+/// T1 reserve step (`serve::withdraw_commit_as`). CP-019 admits the batch through the released node's membership fence
+/// (its `fence_exemption`), and nothing else.
+///
+/// # Errors
+/// `ERR_INTERNAL` on an entropy failure (never a substitute ID); the withdrawal's.
+pub(crate) fn withdraw_reconciling<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &tokio::runtime::Handle,
+    sealer: &super::audit_sealer::AuditSealer,
+    job: &Job,
+) -> Result<(), NvStxError> {
+    use nv_stx_cp_019_tikv_metadata::membership_audit::{
+        ACTION_MEMBERSHIP_RECONCILE, RECONCILE_ACTOR,
+    };
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_object_io::pipeline::delete::{WithdrawActor, WithdrawRequest};
+    use nv_stx_object_io::pipeline::gc_handoff::{AnsweredChunks, AnsweredPart};
+    use nv_stx_types::id::OutboxEventKind;
+    let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
+    let withdraw = [(job.commit_id, job.put.generation)];
+    let ids = super::serve::mint_withdrawal_ids(&[job.complete.as_ref().map(|c| c.upload_id)])
+        .ok_or_else(internal)?;
+    let part = job.part.as_ref().map(|p| {
+        Some(AnsweredPart {
+            upload: p.upload_id,
+            part_number: p.part_number,
+            leaves: u16::try_from(job.chunks.len()).ok()?,
+        })
+    });
+    let chunks = match (job.ready.receipts().first(), part) {
+        // a chained part whose leaf count does not fit: a leak, never a loss (its first leaf's handoff stays)
+        (_, Some(None)) | (None, _) => Vec::new(),
+        _ if job.chunks.is_empty() => Vec::new(),
+        (Some(r), part) => vec![AnsweredChunks {
+            commit: job.commit_id,
+            lease: r.staging_lease_id,
+            chunks: match part {
+                Some(_) => vec![job.manifest_id],
+                None => job.chunks.iter().map(|c| c.manifest_id).collect(),
+            },
+            event_id: ids::mint::<Storage, OutboxEventKind>(&mut super::entropy::OsEntropy::new())
+                .map_err(|_| internal())?,
+            time_ns: job.committed_at_ns,
+            part: part.flatten(),
+        }],
+    };
+    let req = WithdrawRequest {
+        ctx: &job.ctx,
+        bucket: job.put.bucket,
+        key: &job.put.key,
+        withdraw: &withdraw,
+        withdraw_ids: &ids,
+        withdraw_chunks: &chunks,
+        now_ns: super::route_put::COMMIT_CLOCK.latest().max(1),
+    };
+    let actor = WithdrawActor::Reconcile {
+        service: RECONCILE_ACTOR,
+        action: ACTION_MEMBERSHIP_RECONCILE,
+    };
+    super::serve::withdraw_commit_as(meta, rt, sealer, &req, actor).map(|_| ())
+}
+
 /// [`ReplayPort`] over the bed metadata: the head through `MetadataAuthority::resolve`, the publication and its marker
 /// through the background arm's own port (`MdBackground`), each run to its end on `rt`.
 pub(crate) struct MdReplay<'a> {
@@ -1801,6 +1965,12 @@ impl ReplayPort for MdReplay<'_> {
     }
     fn left_unpublished(&self, bucket: BucketId) {
         self.left.note(bucket);
+    }
+    fn left_fenced(&self) {
+        self.left.note_fenced();
+    }
+    fn withdraw_fenced(&self, job: &Job) -> Result<(), NvStxError> {
+        withdraw_reconciling(self.meta.authority(), &self.rt, &self.publisher.sealer, job)
     }
     fn kept(&self, job: &Job) {
         self.given_up.note_kept(job);
@@ -1960,6 +2130,9 @@ impl ReplayPort for MdReplay<'_> {
             bucket,
             key,
         );
+        // SEAM-18 INV-TEL-03: B5-18, the T1 sealer learns the namespace from the same kernel-minted context, so the
+        // events the crash left unsealed are sealed on its next tick, not at the namespace's next PUT
+        self.publisher.sealer.resume(ctx, bucket);
     }
 
     fn current_generations(

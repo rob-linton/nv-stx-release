@@ -35,6 +35,7 @@ pub use crate::broker::egress::Egress;
 #[cfg(feature = "webhook-egress")]
 pub use crate::broker::egress::{
     DestinationError, EgressNet, WebhookDestination, WebhookDestinations, WebhookEgress,
+    webhook_files,
 };
 pub use crate::broker::handles::MemorySource;
 /// The types a `dev` run's webhook destinations are named with (S4.23 slice 2 piece A), so a tool needs no edge of its

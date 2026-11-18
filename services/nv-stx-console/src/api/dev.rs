@@ -4,7 +4,13 @@
 //! - `POST /dev/v1/sessions` (console session): pins the exact cards, the disposable workspace, the permitted
 //!   operations and the external test endpoints. Session admission (§3.20.1): every card is registered to this
 //!   console and its binding delegates the `dev` group; an unknown card is the concealed 404, a card without `dev` is
-//!   `CON_ACTION_NOT_DELEGATED`. The session is durable before the answer and starts `created`.
+//!   `CON_ACTION_NOT_DELEGATED`. The session is durable before the answer and starts `created`. An optional
+//!   `ssh_recovery` {`card`, `host_key_sha256`, `account`, `actions`} (SEAM-17 §3.18.5 `SshRecoveryScope`; WP-D1-12
+//!   task 1) names the one session card SSH/OS recovery may reach (`card` may be left out when the session pins one
+//!   card), that card's SSH host key fingerprint pin (`SHA256:` and 43 base64, as `ssh-keygen -l` prints it), the login
+//!   account and a non-empty set of `inspect` and `restart`; anything else is malformed. It is stored with the session
+//!   and returned on every session read (`null` when absent). The console never reaches the card over SSH: the tool
+//!   (`nv-stx-plugin core recover`) reads the scope and refuses anything outside it.
 //! - `GET /dev/v1/sessions`, `GET /dev/v1/sessions/{ds}` (console session).
 //! - `POST /dev/v1/sessions/{ds}/os-actions`, `GET …/os-actions` (console session): the SSH/OS actions the tooling
 //!   reports in a session (SEAM-23 §3.20.4 `OsActionRecord`): `inspect` or `restart` of a discovered unit on one of the
@@ -56,13 +62,15 @@
 //!   durable before the request goes out. Needs the session's `faults` operation. A production console serves none of
 //!   these (the `pdk` role check below).
 //! - `POST /dev/v1/sessions/{ds}/deployments`, `GET …/deployments`, `GET …/deployments/{dj}` (console session;
-//!   [`create_deployment`]; S2.6, WP-D1-06 task 6 slice 1): SEAM-17 §3.18.5 `D/deployments` for `artifact_kind` `core`
-//!   only (another kind is `ERR_UNSUPPORTED`, nothing recorded). A deployment is the ordinary `S/deployment-jobs`
-//!   `core_upgrade` job of the artifact on one of the session's pinned cards (another card is `CON_TARGET_MISMATCH`),
-//!   built and recorded by the same rules with its `con.job.created` record, under the request's `Idempotency-Key`
-//!   (scoped to the session), and linked to the session: its ID is the job's `dj_…`, and only this session's list and
-//!   item show it. Needs the session's `deployments` operation. Activation is the job's own `/v1/system/upgrades` plan
-//!   and start; nothing here changes the card's mode or epoch.
+//!   [`create_deployment`]; S2.6, WP-D1-06 task 6 slice 1 and task 3): SEAM-17 §3.18.5 `D/deployments` for
+//!   `artifact_kind` `core`, `plugin` and `provider` (another kind is `ERR_UNSUPPORTED`, nothing recorded). A
+//!   deployment is the ordinary `S/deployment-jobs` job of the artifact on one of the session's pinned cards (another
+//!   card is `CON_TARGET_MISMATCH`): `core_upgrade` for a core, the request's `install`, `update` or `set_state` for a
+//!   plugin or provider ([`job_body`]). It is built and recorded by the same rules with its `con.job.created` record,
+//!   under the request's `Idempotency-Key` (scoped to the session), and linked to the session: its ID is the job's
+//!   `dj_…`, and only this session's list and item show it. Needs the session's `deployments` operation. Activation
+//!   is the job's own `/v1/system/upgrades` plan and start, or the card's own installation activation; nothing here
+//!   changes the card's mode or epoch, and nothing binds a bucket.
 //!
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds`, recording an artifact needs
 //! `artifacts`, submitting a run needs `runs` and creating a deployment needs `deployments` in the session's list (else
@@ -104,7 +112,7 @@
 //!   stays the concealed 404.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
+//! 404. Interim (PR body): no `If-Match` or `Idempotency-Key`;
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
 //! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
 //! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
@@ -116,9 +124,9 @@ use std::sync::{Arc, LazyLock};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_auth::session::VerifiedSession;
-use nv_stx_errors::{ErrorCode, auz, con, err};
+use nv_stx_errors::{ErrorCode, auz, con, err, mgt};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::{DeploymentJobId, DevSessionId, NodeId};
+use nv_stx_types::id::{BucketId, DeploymentJobId, DevSessionId, NamespaceId, NodeId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind, DomainError};
 use serde::{Deserialize, Serialize};
 
@@ -142,9 +150,9 @@ use crate::store::{
     BootstrapVerification, BuildProfile, BuildState, BundleState, CardWorkspace,
     CardWorkspaceOutcome, CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevFault, DevRun,
     DevSession, DevSessionState, Enrollment, FaultAction, FaultCleanup, FaultLifetime,
-    FaultProbability, FaultState, FaultTarget, FaultTrigger, HeartbeatSource, OsAction,
-    OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState, TxnError, WorkspaceReset,
-    WorkspaceResetKind,
+    FaultProbability, FaultSelector, FaultState, FaultTarget, FaultTrigger, HeartbeatSource,
+    OsAction, OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState, SshRecoveryScope,
+    TxnError, WorkspaceReset, WorkspaceResetKind,
 };
 
 /// The session collection.
@@ -208,6 +216,61 @@ struct CreateRequest {
     external_test_endpoints: Vec<String>,
     #[serde(default)]
     ttl_s: Option<u64>,
+    #[serde(default)]
+    ssh_recovery: Option<SshRecoveryRequest>,
+}
+
+/// The create's `ssh_recovery` (SEAM-17 §3.18.5; WP-D1-12 task 1). Only these members, so no key, password or token
+/// can reach the store. `card` may be left out when the session pins exactly one card.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshRecoveryRequest {
+    #[serde(default)]
+    card: Option<String>,
+    host_key_sha256: String,
+    account: String,
+    actions: Vec<OsActionKind>,
+}
+
+impl SshRecoveryRequest {
+    /// The stored scope for a session pinning `cards` (canonical `nd_…`), or `None` when the request is malformed: a
+    /// card outside the session (or none named while the session has several), a fingerprint not in OpenSSH's SHA-256
+    /// form, an account that is not a login name, or an action list that is empty or repeats an action.
+    fn scope(self, cards: &[String]) -> Option<SshRecoveryScope> {
+        let card = match self.card {
+            Some(c) => NodeId::parse_text(&c).ok()?.to_text(),
+            None if cards.len() == 1 => cards.first()?.clone(),
+            None => return None,
+        };
+        let distinct = self
+            .actions
+            .iter()
+            .enumerate()
+            .all(|(i, a)| !self.actions.iter().take(i).any(|b| b == a));
+        (cards.contains(&card)
+            && valid_host_key_fingerprint(&self.host_key_sha256)
+            && valid_account(&self.account)
+            && !self.actions.is_empty()
+            && distinct)
+            .then_some(SshRecoveryScope {
+                card,
+                host_key_sha256: self.host_key_sha256,
+                account: self.account,
+                // filled from the card's registration inside the create transaction
+                management_key_fingerprint: String::new(),
+                actions: self.actions,
+            })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SshRecoveryView {
+    card: String,
+    host_key_sha256: String,
+    account: String,
+    /// The card's registered management-key fingerprint (`nvfp1:…`).
+    management_key_fingerprint: String,
+    actions: Vec<OsActionKind>,
 }
 
 #[derive(Debug, Serialize)]
@@ -225,6 +288,8 @@ struct SessionView {
     state: DevSessionState,
     created_at: Option<Rfc3339Millis>,
     expires_at: Option<Rfc3339Millis>,
+    /// The SSH recovery scope, `null` when the session grants none.
+    ssh_recovery: Option<SshRecoveryView>,
 }
 
 /// The last workspace replacement asked for, and each session card's answer to its `dev.workspace.reset|reseed`.
@@ -316,6 +381,13 @@ fn view(x: &DevSession) -> SessionView {
         state: x.state,
         created_at: Rfc3339Millis::from_unix_millis(x.created_unix_ms),
         expires_at: Rfc3339Millis::from_unix_millis(x.expires_unix_ms),
+        ssh_recovery: x.ssh_recovery.as_ref().map(|r| SshRecoveryView {
+            card: r.card.clone(),
+            host_key_sha256: r.host_key_sha256.clone(),
+            account: r.account.clone(),
+            management_key_fingerprint: r.management_key_fingerprint.clone(),
+            actions: r.actions.clone(),
+        }),
     }
 }
 
@@ -472,6 +544,11 @@ pub(crate) async fn create(
     {
         return malformed();
     }
+    let ssh_recovery = match req.ssh_recovery.map(|r| r.scope(&cards)) {
+        None => None,
+        Some(Some(s)) => Some(s),
+        Some(None) => return malformed(),
+    };
     let Ok(ds) = DevSessionId::generate(&mut entropy()) else {
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
@@ -491,6 +568,7 @@ pub(crate) async fn create(
         created_unix_ms: now,
         expires_unix_ms: expires,
         workspace_reset: None,
+        ssh_recovery,
     };
     let who = audit::admin(session);
     let c = Arc::clone(console);
@@ -509,6 +587,14 @@ pub(crate) async fn create(
                 || e.sessions.iter().filter(|x| live(x, now)).count() >= MAX_LIVE
             {
                 return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            // the scope pins the card's registered management key, read here under the same lock as the admission
+            let mut rec = rec;
+            if let Some(s) = rec.ssh_recovery.as_mut() {
+                s.management_key_fingerprint = e
+                    .device(&s.card)
+                    .map(|d| d.fingerprint.clone())
+                    .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
             }
             let answer = view(&rec);
             // con.dev_session.created (audit code 62): the session and its pinned cards, in the session's order
@@ -2113,7 +2199,7 @@ pub(crate) fn fault_path(target: &str) -> Option<FaultPath<'_>> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FaultRequest {
+pub(crate) struct FaultRequest {
     failpoint: String,
     target: FaultTarget,
     action: FaultAction,
@@ -2121,7 +2207,13 @@ struct FaultRequest {
     lifetime: FaultLifetime,
     #[serde(default)]
     cleanup: FaultCleanup,
+    /// S2.13 PR-3: required when `target.service` is [`STORAGE_SERVICE`], refused otherwise.
+    #[serde(default)]
+    selector: Option<FaultSelector>,
 }
+
+/// The service whose failpoints (SEAM-05 §3.29 `io.w6.*`, `io.w7.*`) fire only on a selected write (S2.13 PR-3).
+const STORAGE_SERVICE: &str = "nv-stx-storage";
 
 #[derive(Debug, Serialize)]
 struct FaultView {
@@ -2133,6 +2225,7 @@ struct FaultView {
     trigger: FaultTrigger,
     lifetime: FaultLifetime,
     cleanup: FaultCleanup,
+    selector: Option<FaultSelector>,
     state: FaultState,
     armed_id: Option<u64>,
     expires_at: Option<Rfc3339Millis>,
@@ -2153,6 +2246,7 @@ fn fault_view(x: &DevFault) -> FaultView {
         trigger: x.trigger.clone(),
         lifetime: x.lifetime,
         cleanup: x.cleanup,
+        selector: x.selector.clone(),
         state: x.state,
         armed_id: x.armed_id,
         expires_at: x.expires_unix_ms.and_then(Rfc3339Millis::from_unix_millis),
@@ -2167,7 +2261,7 @@ fn fault_view(x: &DevFault) -> FaultView {
 /// The card's `dev.faults.arm` body for request `r` at `seq`, or `None` when a member is out of its form or bounds:
 /// the bounds are the wire type's own (`DevFaultArm::validate`, the card's check), never a second copy here. Whether
 /// the failpoint, action and service are registered in the card's build is the card's decision at arming.
-fn wire_arm(seq: NonZeroU32, r: &FaultRequest) -> Option<wire::DevFaultArm> {
+pub(crate) fn wire_arm(seq: NonZeroU32, r: &FaultRequest) -> Option<wire::DevFaultArm> {
     let action = match &r.action {
         FaultAction::Delay { ms } => wire::FaultAction::Delay { ms: *ms },
         FaultAction::Error { code } => wire::FaultAction::Error { code: code.clone() },
@@ -2209,9 +2303,15 @@ fn wire_arm(seq: NonZeroU32, r: &FaultRequest) -> Option<wire::DevFaultArm> {
             FaultCleanup::Auto => wire::FaultCleanup::Auto,
             FaultCleanup::OnSessionStop => wire::FaultCleanup::OnSessionStop,
         },
-        // S2.13 PR-3: D/faults does not take a storage selector yet, so a storage point is refused at the card
-        // (ERR_MALFORMED_MESSAGE) until it does
-        selector: None,
+        // S2.13 PR-3: the selector travels unchanged; the card checks it against the point's process again
+        selector: match &r.selector {
+            Some(s) => Some(wire::FaultSelector {
+                namespace_id: NamespaceId::parse_text(&s.namespace_id).ok()?,
+                bucket_id: BucketId::parse_text(&s.bucket_id).ok()?,
+                key_prefix: s.key_prefix.as_bytes().to_vec(),
+            }),
+            None => None,
+        },
         critical_keys: Vec::new(),
     };
     arm.validate().ok().map(|()| arm)
@@ -2305,6 +2405,12 @@ pub(crate) async fn create_fault(
     let Some(req) = parse::<FaultRequest>(body) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
+    // S2.13 PR-3 (nv-stx's SEAM-05 §3.29 condition 3): a storage point fires only on its selected bucket's writes, so
+    // it needs a selector and every other point refuses one; refused here, before any record or relay, with the
+    // code the card answers for the same body
+    if (req.target.service == STORAGE_SERVICE) != req.selector.is_some() {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
     let Some(mut arm) = wire_arm(NonZeroU32::MIN, &req) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
@@ -2353,6 +2459,7 @@ pub(crate) async fn create_fault(
                 trigger: req.trigger,
                 lifetime: req.lifetime,
                 cleanup: req.cleanup,
+                selector: req.selector,
                 state: FaultState::Requested,
                 requested_by: by,
                 created_unix_ms: now,
@@ -3356,19 +3463,77 @@ struct DeploymentRequest {
     artifact_digest: String,
     artifact_kind: String,
     target: String,
+    /// `core`: absent or `core_upgrade`. `plugin` and `provider` (S2.6 task 3): `install`, `update` or `set_state`,
+    /// the `S/deployment-jobs` plugin-installation actions.
+    #[serde(default)]
+    action: Option<String>,
+    /// `install` and `update`: the card's v1 `InstallationCreate`, as `S/deployment-jobs` takes it.
+    #[serde(default)]
+    create: Option<serde_json::Value>,
+    /// `set_state`: the installation, its new desired state and the revision it is pinned to.
+    #[serde(default)]
+    installation_id: Option<String>,
+    #[serde(default)]
+    desired_state: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<String>,
 }
 
-/// The `S/deployment-jobs` create body a core deployment runs (SEAM-23 §3.19): the ordinary `core_upgrade` job of the
-/// artifact on the one target, one card at a time (INV-CON-27), with the default drain.
-fn core_job_body(r: &DeploymentRequest) -> Vec<u8> {
-    serde_json::json!({
+impl DeploymentRequest {
+    /// Whether any plugin-installation member is present.
+    fn installation_members(&self) -> bool {
+        self.create.is_some()
+            || self.installation_id.is_some()
+            || self.desired_state.is_some()
+            || self.expected_revision.is_some()
+    }
+}
+
+/// The `S/deployment-jobs` create body a deployment runs, or why the request is refused with nothing recorded:
+/// - `core` (SEAM-23 §3.19): the ordinary `core_upgrade` job of the artifact on the one target, one card at a time
+///   (INV-CON-27), with the default drain; an `action` other than `core_upgrade`, or an installation member, is
+///   `MGT_FIELD_INVALID` (the members of another action are refused, never ignored);
+/// - `plugin` and `provider` (S2.6 task 3; SEAM-17 §3.18.5 "ordinary installation operations"): the job's `install`,
+///   `update` or `set_state` action on the one target with the request's installation members, which
+///   `S/deployment-jobs` checks as it checks its own (`jobs::plugin_spec`); no `action` is `MGT_FIELD_INVALID`, an
+///   unserved one `ERR_UNSUPPORTED`;
+/// - another kind: `ERR_UNSUPPORTED`.
+fn job_body(r: &DeploymentRequest, kind: ArtifactKind) -> Result<Vec<u8>, ErrorCode> {
+    let mut body = serde_json::json!({
         "artifact": r.artifact_digest,
         "targets": {"devices": [r.target]},
-        "action": "core_upgrade",
-        "rollout": {"group_size": 1},
-    })
-    .to_string()
-    .into_bytes()
+    });
+    match kind {
+        ArtifactKind::Core => {
+            if r.action.as_deref().is_some_and(|a| a != "core_upgrade") || r.installation_members()
+            {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            body["action"] = "core_upgrade".into();
+            body["rollout"] = serde_json::json!({"group_size": 1});
+        }
+        ArtifactKind::Plugin | ArtifactKind::Provider => {
+            let action = r.action.as_deref().ok_or(mgt::MGT_FIELD_INVALID)?;
+            if !["install", "update", "set_state"].contains(&action) {
+                return Err(err::ERR_UNSUPPORTED);
+            }
+            body["action"] = action.into();
+            if let Some(c) = &r.create {
+                body["create"] = c.clone();
+            }
+            for (k, v) in [
+                ("installation_id", &r.installation_id),
+                ("desired_state", &r.desired_state),
+                ("expected_revision", &r.expected_revision),
+            ] {
+                if let Some(v) = v {
+                    body[k] = v.as_str().into();
+                }
+            }
+        }
+        _ => return Err(err::ERR_UNSUPPORTED),
+    }
+    Ok(body.to_string().into_bytes())
 }
 
 /// The job's `Idempotency-Key` for the client's `key` in the session `ds`: scoped to the session, so a key reused in
@@ -3397,21 +3562,26 @@ fn deployment_gate(e: &Enrollment, ds: &str, target: &str, now: u64) -> Result<(
     Ok(())
 }
 
-/// `POST /dev/v1/sessions/{ds}/deployments` under `key` (S2.6, WP-D1-06 task 6 slice 1; SEAM-17 §3.18.5 `D/deployments`):
-/// a `core` artifact onto one of the session's cards through the ordinary `S/deployment-jobs` `core_upgrade` job, the
-/// same rules and the same records ([`super::jobs::prepare`], [`super::jobs::records`]); the job is linked to the
-/// session. Activation happens only through that job's `/v1/system/upgrades` plan and start on the card
-/// ([`super::rollout::upgrade`]); nothing here changes a mode or an epoch, and an upload or a lost channel is never
-/// activation. Order, each refusal with nothing recorded:
+/// `POST /dev/v1/sessions/{ds}/deployments` under `key` (S2.6, WP-D1-06 task 6 slice 1 and task 3; SEAM-17 §3.18.5
+/// `D/deployments`): a `core`, `plugin` or `provider` artifact onto one of the session's cards through the ordinary
+/// `S/deployment-jobs` job ([`job_body`]), the same rules and the same records ([`super::jobs::prepare`],
+/// [`super::jobs::records`]); the job is linked to the session. A core activates only through that job's
+/// `/v1/system/upgrades` plan and start on the card ([`super::rollout::upgrade`]), a plugin or provider only through
+/// the card's own installation activation; nothing here changes a mode or an epoch, and an upload or a lost channel is
+/// never activation. Order, each refusal with nothing recorded:
 /// 1. the `pdk` role (else the concealed 404);
-/// 2. the body: `artifact_digest` canonical, `target` a canonical `nd_…`, a SEAM-02 `artifact_kind`, no other member
-///    (`ERR_MALFORMED_MESSAGE`); a kind other than `core` is `ERR_UNSUPPORTED` (profiles come later);
+/// 2. the body: `artifact_digest` canonical, `target` a canonical `nd_…`, a SEAM-02 `artifact_kind`, only the
+///    members of [`DeploymentRequest`] (`ERR_MALFORMED_MESSAGE`); then [`job_body`]'s kind and action rules
+///    (`ERR_UNSUPPORTED` for a kind other than `core`, `plugin` and `provider` or an unserved action,
+///    `MGT_FIELD_INVALID` for a missing plugin action or another action's member);
 /// 3. [`deployment_gate`];
 /// 4. the administrator's `console:jobs.run` ([`super::jobs::rights`]);
 /// 5. the replay: the same key and body answer the same job, another body under the key is
 ///    `ERR_IDEMPOTENCY_KEY_REUSED` (SEAM-20 INV-ERR-14, as `S/deployment-jobs`);
-/// 6. every `S/deployment-jobs` rule (a cached artifact of another kind is `MGT_FIELD_INVALID`, SEAM-23 INV-CON-31,
-///    SEAM-17 INV-MGT-16; the card's `core_upgrade` delegation; an unverified artifact is recorded `failed`);
+/// 6. every `S/deployment-jobs` rule (a cached artifact of a kind the action does not take is `MGT_FIELD_INVALID`,
+///    SEAM-23 INV-CON-31, SEAM-17 INV-MGT-16; the installation members checked by the card's own `InstallationCreate`
+///    rules; the card's delegation of the job's channel groups; an unverified artifact is recorded `failed`), then a
+///    cached artifact whose kind is not the request's `artifact_kind` (`MGT_FIELD_INVALID`);
 /// 7. one batch under the store lock: [`deployment_gate`] again, the replay again, then the job, its rollout and its
 ///    C1 `con.job.created` record (audit code 61).
 pub(crate) async fn create_deployment(
@@ -3430,18 +3600,24 @@ pub(crate) async fn create_deployment(
     }) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
-    match req.artifact_kind.parse::<ArtifactKind>() {
-        Ok(ArtifactKind::Core) => {}
-        Ok(_) | Err(DomainError::UnsupportedSchema) => {
+    let job = match req.artifact_kind.parse::<ArtifactKind>() {
+        Ok(kind) => job_body(&req, kind),
+        Err(DomainError::UnsupportedSchema) => Err(err::ERR_UNSUPPORTED),
+        Err(_) => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+    };
+    let job = match job {
+        Ok(j) => j,
+        Err(code) => {
             tracing::info!(
                 f.dev_session_id = %ds,
                 f.artifact_kind = %req.artifact_kind,
-                "console: development deployment of a kind not served yet; nothing recorded"
+                f.action = req.action.as_deref().unwrap_or(""),
+                f.code = %code_name(code),
+                "console: development deployment of a kind or action not served; nothing recorded"
             );
-            return Answer::Problem(err::ERR_UNSUPPORTED, None);
+            return Answer::Problem(code, None);
         }
-        Err(_) => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
-    }
+    };
     let (c, ds, principal, body) = (
         Arc::clone(console),
         ds.to_owned(),
@@ -3450,17 +3626,28 @@ pub(crate) async fn create_deployment(
     );
     let console_session = Some(*session.session_id.as_bytes());
     super::audit::blocking(move || {
-        deployment_blocking(&c, &ds, &req, &principal, console_session, &key, &body)
+        deployment_blocking(
+            &c,
+            &ds,
+            &req,
+            &job,
+            &principal,
+            console_session,
+            &key,
+            &body,
+        )
     })
     .await
     .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
 
-/// [`create_deployment`] from step 3, blocking.
+/// [`create_deployment`] from step 3, blocking; `job` is the `S/deployment-jobs` body ([`job_body`]).
+#[allow(clippy::too_many_arguments)] // the request, its job body and the caller's context
 fn deployment_blocking(
     c: &Console,
     ds: &str,
     req: &DeploymentRequest,
+    job: &[u8],
     principal: &str,
     console_session: Option<[u8; 16]>,
     key: &str,
@@ -3486,7 +3673,7 @@ fn deployment_blocking(
         Ok(Ok(None)) => {}
         Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
-    let mut p = match jobs::prepare(c, principal, &job_key, &core_job_body(req)) {
+    let mut p = match jobs::prepare(c, principal, &job_key, job) {
         Ok(p) => p,
         Err(r) => {
             tracing::info!(
@@ -3499,6 +3686,19 @@ fn deployment_blocking(
             return r.answer();
         }
     };
+    // a cached artifact's kind must be the one the request names (a plugin is never deployed as a provider, nor the
+    // reverse; `core` is the job rules' own check); an uncached digest is recorded by the job rules (`set_state` needs
+    // none, an install records it failed)
+    if !p.job.artifact_kind.is_empty() && p.job.artifact_kind != req.artifact_kind {
+        tracing::info!(
+            f.dev_session_id = %ds,
+            f.artifact = %req.artifact_digest,
+            f.artifact_kind = %req.artifact_kind,
+            f.cached_kind = %p.job.artifact_kind,
+            "console: development deployment names another kind than the cached artifact's; nothing recorded"
+        );
+        return Answer::Problem(mgt::MGT_FIELD_INVALID, None);
+    }
     // the replay compares this request's own bytes, and the job belongs to the session
     p.job.request_sha256 = request_sha;
     p.job.dev_session = Some(ds.to_owned());
@@ -3520,7 +3720,8 @@ fn deployment_blocking(
                 f.node_id = %req.target,
                 f.artifact = %req.artifact_digest,
                 f.state = %p.job.state,
-                "console: development core deployment recorded"
+                f.action = %p.job.action,
+                "console: development deployment recorded"
             );
             jobs::answer_dev_job(201, c, ds, &dj)
         }

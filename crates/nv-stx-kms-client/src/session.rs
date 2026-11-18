@@ -19,13 +19,16 @@
 //!
 //! 5. (WP-M0-20 task 4c slice 2a) [`KmsSession::issue_dek_batch`] and [`KmsSession::unwrap_deks`]: pool-mode DEKs
 //!    (SEAM-15 §3.6 mode 2), landed in the caller's [`DekArena`] ([`crate::pool`]).
-//! 6. (S4.3) [`KmsSession::rewrap_envelopes`]: same-profile rewrap of record envelopes to a later key version inside
+//! 6. (S4.12b C2b-1) [`KmsSession::acquire_working_key`]: a mode-1 (`leased-working-key`) lease and its working key,
+//!    landed in a locked slot of the purpose's length ([`crate::secret::WorkingKey`]); [`KmsSession::acquire`] refuses
+//!    mode 1 before any frame.
+//! 7. (S4.3) [`KmsSession::rewrap_envelopes`]: same-profile rewrap of record envelopes to a later key version inside
 //!    the KMS; the answer carries new WRAPPED_DEK values only, never a DEK, so it is never read as a secret frame.
 //!
 //! Frames go through `nv_stx_kms_proto::frame` (header checked before the body is read). A `SECRET_BODY` frame is
-//! refused before its body is read except as the answer to `IssueDekBatch` or `UnwrapDeks`, whose body is read into a
-//! locked buffer and whose DEKs are copied into arena slots taken before the request was sent (SEAM-15 INV-KEY-12).
-//! `leased-working-key` is still not requested (a working key's consumer arrives later). Any failure past the filter
+//! refused before its body is read except as the answer to `IssueDekBatch`, `UnwrapDeks` or a mode-1 `AcquireLease`,
+//! whose body is read into a locked buffer and whose keys are copied into slots taken before the request was sent
+//! (SEAM-15 INV-KEY-12). Any failure past the filter
 //! and the local checks leaves the session unusable; the caller opens a new one.
 
 use std::io::{self, Read, Write};
@@ -46,7 +49,7 @@ use nv_stx_kms_proto::frame::{
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyVersion};
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector, TransportMismatch};
 use nv_stx_kms_proto::messages::{
-    self as wire, Message, Method, ProtocolVersion, TRACE_CONTEXT_LEN,
+    self as wire, Message, Method, ProtocolVersion, TRACE_CONTEXT_LEN, working_key_len,
 };
 use nv_stx_kms_proto::registry::{
     KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode, TransportProfile,
@@ -62,7 +65,7 @@ use crate::KeyError;
 use crate::filter::{ClientRoleFilter, FilterError, LbKeyPath};
 use crate::lease::{GrantFacts, Lease, LeaseRequest, MonoInstant};
 use crate::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest, Unwrapped};
-use crate::secret::{Dek, DekArena, SecretArena};
+use crate::secret::{Dek, DekArena, SecretArena, WorkingKey, land_working_key, working_key_slot};
 
 /// The name the colocated client dials (SEAM-12 `kms.local`). Never the KMS's identity: the pinned-URI verifier
 /// ignores it.
@@ -373,6 +376,14 @@ impl KmsSession {
         &self.authority_id
     }
 
+    /// (S4.12b part (b), nv-stx7's R1') The highest revocation sequence this session has seen, read only. Known limit:
+    /// it moves only on `HELLO_ACK` and on lease grants (this client does not yet consume revocation notices), so an
+    /// unchanged value is the best this session can say, never a proof that nothing was revoked.
+    #[must_use]
+    pub const fn highest_revocation_seq(&self) -> u64 {
+        self.highest_revocation_seq
+    }
+
     fn run_hello(&mut self) -> Result<(), ClientError> {
         let h = &self.hello;
         let (profile_id, profile_version) = REQUIRED_PROFILE
@@ -450,6 +461,10 @@ impl KmsSession {
         self.filter
             .check(req.domain.purpose(), req.ops)
             .map_err(filter_refusal)?;
+        // a mode-1 grant carries a working key: only acquire_working_key reads it into a locked slot
+        if req.mode == ReleaseMode::LeasedWorkingKey {
+            return Err(ClientError::Key(KeyError::ModeNotSupported));
+        }
         if !self.usable {
             return Err(ClientError::Unusable);
         }
@@ -459,6 +474,65 @@ impl KmsSession {
             close(&mut self.tls);
         }
         r
+    }
+
+    /// `AcquireLease` in mode 1 (`leased-working-key`, SEAM-15 §3.13): the lease and its working key, landed in a
+    /// locked slot of exactly the purpose's length taken before the request is sent. The answer is the only
+    /// `AcquireLease` answer read as a `SECRET_BODY` frame. The deadline is anchored as for [`KmsSession::acquire`];
+    /// the key is the caller's to drop when the lease ends.
+    ///
+    /// # Errors
+    /// Before any frame: the role filter's refusal; [`KeyError::ModeNotSupported`] for a request in another mode;
+    /// [`KeyError::SecretMemory`] when no locked slot can be had (the session stays usable). After: a refusal
+    /// ([`ClientError::Refused`]: `MODE_NOT_PERMITTED` when export is not permitted, `KEY_REVOKED` for a revoked
+    /// version), a grant that does not answer `req` or carries no working key of the right length, a stale
+    /// authority, or a failed session; each leaves the session unusable.
+    pub fn acquire_working_key(
+        &mut self,
+        req: &mut LeaseRequest,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+    ) -> Result<(Lease, WorkingKey), ClientError> {
+        // SEAM-15 INV-KEY-09: the role filter first; a refused request never reaches the wire
+        self.filter
+            .check(req.domain.purpose(), req.ops)
+            .map_err(filter_refusal)?;
+        if req.mode != ReleaseMode::LeasedWorkingKey {
+            return Err(ClientError::Key(KeyError::ModeNotSupported));
+        }
+        let len = working_key_len(req.domain.purpose())
+            .ok_or(ClientError::Key(KeyError::ModeNotSupported))?;
+        // SEAM-15 INV-KEY-12: the key's locked slot exists before the request leaves
+        let slot = working_key_slot(len).map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
+        let body = wire::request::Body::AcquireLease(wire::AcquireLease::new(
+            &req.domain,
+            &req.selector,
+            req.ops,
+            req.mode,
+            req.requested_ttl_ms,
+            "",
+        ));
+        self.guarded(|s| {
+            let request_id = req.request_id.as_bytes().to_vec();
+            let (mut resp, anchor) = s.call_secret(
+                Method::AcquireLease,
+                request_id,
+                body,
+                trace_context,
+                Some((&mut *req, clock)),
+            )?;
+            let anchor = anchor.ok_or(ClientError::Unexpected("anchor"))?;
+            let g = resp
+                .lease_grant_mut()
+                .ok_or(ClientError::Unexpected("LeaseGrant"))?;
+            let facts = s.check_grant(req, g, true)?;
+            let key = g
+                .take_working_key()
+                .ok_or(ClientError::Unexpected("grant.material"))?;
+            let key = land_working_key(slot, &key)
+                .ok_or(ClientError::Unexpected("grant.material.length"))?;
+            Ok((Lease::from_grant(facts, req.requested_ttl_ms, anchor), key))
+        })
     }
 
     fn acquire_once(
@@ -841,7 +915,7 @@ impl KmsSession {
     }
 
     /// The grant answers `req` on this session, and is not stale. Material is accepted only where the call carries it
-    /// (`material_ok`: the `IssueDekBatch` answer).
+    /// (`material_ok`: the `IssueDekBatch` and `acquire_working_key` answers).
     fn check_grant(
         &mut self,
         req: &LeaseRequest,

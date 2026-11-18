@@ -39,6 +39,12 @@ pub const MAX_DIFF_BYTES: usize = 4 * 1024;
 pub const MAX_PERMISSIONS_BYTES: usize = 1024;
 /// Largest `reason` (field 22).
 pub const MAX_REASON_BYTES: usize = 512;
+/// Largest SSH/OS evidence body a `dev.os_action.reconciled` event names (`evidence_len`), the bound of the `0x0043`
+/// `ExternalEvidence` record that holds it (S2.12, per SEAM-17 §3.18.7: "stored bounded"): a quarter of the host
+/// journal's 64 KiB frame, so one item's batch stays far inside it and a 16-item import adds at most 256 KiB.
+pub const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
+/// Largest `command` of a `dev.os_action.reconciled` event, as the development-mode text fields (SEAM-17 §3.18.2).
+pub const MAX_EVIDENCE_COMMAND_BYTES: usize = 256;
 /// Largest encoded `AuditRef` (0.15), the bound of SEAM-08 `AuditEvidence.persisted`.
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
 
@@ -305,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
         (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
+        (kinds::TOP_MEMBERSHIP_CHANGED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
@@ -313,8 +320,10 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_PACKAGE_STAGED_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
+        (kinds::EXT_INSTALLATION_INSTALLED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
+        (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -413,6 +422,7 @@ fn member_number(d: &Details) -> u32 {
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
         Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
+        Details::TopMembershipChanged(_) => kinds::TOP_MEMBERSHIP_CHANGED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
@@ -421,8 +431,10 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtPackageStagedRemoved(_) => kinds::EXT_PACKAGE_STAGED_REMOVED,
         Details::ExtInstallationRemoved(_) => kinds::EXT_INSTALLATION_REMOVED,
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
+        Details::ExtInstallationInstalled(_) => kinds::EXT_INSTALLATION_INSTALLED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
+        Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -689,6 +701,21 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
         }
         None => return Err(AuditCodecError::Invalid("source")),
     }
+    // S2.12, per SEAM-17 §3.18.7: an imported SSH/OS action is reconciled from os or ssh at its original time, never live
+    if ev.kind_code == kinds::DEV_OS_ACTION_RECONCILED {
+        ensure(
+            matches!(
+                source.source.as_ref(),
+                Some(Source::Reconciled(r))
+                    if r.original_unix_ns > 0
+                        && matches!(
+                            proto::OriginalSource::try_from(r.original_source),
+                            Ok(proto::OriginalSource::Os | proto::OriginalSource::Ssh)
+                        )
+            ),
+            "source.reconciled",
+        )?;
+    }
     let actor = ev.actor.as_ref().ok_or(Missing("actor"))?;
     match actor.actor.as_ref() {
         Some(ActorForm::Principal(p)) => {
@@ -895,8 +922,8 @@ fn staged_removed_ok(r: &proto::ExtPackageStagedRemoved) -> Result<(), AuditCode
 }
 
 /// `ExtInstallationRemoved` (S2.2 task 5d-a, nv-stx6's details): a 16-byte installation ID that is not all-zero, a
-/// 32-byte digest, a prior state of the `0x8032` state table (not unspecified) and a teardown mode (drain or cancel).
-/// Nothing else is in the member.
+/// 32-byte digest, a prior state of the `0x8032` state table (not unspecified; 6 `installed` since S2.7 3e B1, an
+/// unknown code still refused) and a teardown mode (drain or cancel). Nothing else is in the member.
 fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), AuditCodecError> {
     ensure(id16(&r.installation_id), "details.installation_id")?;
     ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
@@ -907,7 +934,8 @@ fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), Audi
                 | proto::InstallStateCode::Active
                 | proto::InstallStateCode::Failed
                 | proto::InstallStateCode::Removed
-                | proto::InstallStateCode::Revoked)
+                | proto::InstallStateCode::Revoked
+                | proto::InstallStateCode::Installed)
         ),
         "details.prior_state",
     )?;
@@ -941,6 +969,58 @@ fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), Audi
         ),
         "details.mode",
     )
+}
+
+/// `top.membership.changed` (S6.23 M6b; nv-stx3's rulings of 16 November 2026): the status is PROVISIONAL, FINAL or
+/// (S6.23 M9-2) DECLARED (0 and any other value refused). PROVISIONAL and FINAL name the release in full: its cluster
+/// epoch, its TSO and the releasing member, never the member itself (M6b-2: a FINAL is written only over its release's
+/// PROVISIONAL, whose fields it repeats). A PROVISIONAL record carries no FINAL count. A DECLARED record (a cluster
+/// administrator's declare) names the member and the record's cluster epoch only: no releasing member, TSO or count;
+/// so do (S6.23 M9-2b, R28) DRAINING and REMOVED, an administrator's drain and remove.
+fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
+    ensure(id16(&m.member), "details.member")?;
+    let status = proto::TopMembershipStatus::try_from(m.status);
+    ensure(
+        matches!(
+            status,
+            Ok(proto::TopMembershipStatus::Provisional
+                | proto::TopMembershipStatus::Final
+                | proto::TopMembershipStatus::Declared
+                | proto::TopMembershipStatus::Draining
+                | proto::TopMembershipStatus::Removed)
+        ),
+        "details.status",
+    )?;
+    if matches!(
+        status,
+        Ok(proto::TopMembershipStatus::Declared
+            | proto::TopMembershipStatus::Draining
+            | proto::TopMembershipStatus::Removed)
+    ) {
+        // SEAM-18 INV-TEL-54: (S6.23 M9-2; M9-2b, R28: drain and remove too) an administrator's change is no release: it
+        // names the member and the record's epoch only
+        ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
+        ensure(m.released_by.is_empty(), "details.released_by")?;
+        ensure(m.release_tso == 0, "details.release_tso")?;
+        return ensure(
+            m.pending_buckets == 0 && m.late_published == 0 && m.dropped == 0,
+            "details.final_counts",
+        );
+    }
+    ensure(
+        id16(&m.released_by) && m.released_by != m.member,
+        "details.released_by",
+    )?;
+    ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
+    ensure(m.release_tso >= 1, "details.release_tso")?;
+    if status == Ok(proto::TopMembershipStatus::Provisional) {
+        // SEAM-18 INV-TEL-54: a PROVISIONAL record carries no FINAL count
+        ensure(
+            m.late_published == 0 && m.dropped == 0,
+            "details.final_counts",
+        )?;
+    }
+    Ok(())
 }
 
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
@@ -1029,6 +1109,27 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             &m.from_digest,
             &m.to_digest,
         ),
+        // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
+        Details::DevOsActionReconciled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.dev_session), "details.dev_session")?;
+            ensure((1..=2).contains(&m.action), "details.action")?;
+            ensure(
+                (1..=MAX_EVIDENCE_COMMAND_BYTES).contains(&m.command.len())
+                    && m.command.bytes().all(|c| (0x20..=0x7E).contains(&c)),
+                "details.command",
+            )?;
+            ensure(
+                m.exit_code.is_none_or(|x| i32::try_from(x).is_ok()),
+                "details.exit_code",
+            )?;
+            ensure(m.evidence_sha256.len() == 32, "details.evidence_sha256")?;
+            ensure(
+                usize::try_from(m.evidence_len)
+                    .is_ok_and(|n| (1..=MAX_EVIDENCE_BYTES).contains(&n)),
+                "details.evidence_len",
+            )
+        }
         Details::MgtClaimRenewed(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;
@@ -1287,6 +1388,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
+        Details::TopMembershipChanged(m) => membership_changed_ok(m),
         Details::LkWriterLockBroken(b) => {
             ensure(
                 (1..=1024).contains(&b.reason.len())
@@ -1482,7 +1584,9 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&s.commit_id), "details.commit_id")?;
             ensure(error_code_ok(&s.refusal_code), "details.refusal_code")
         }
-        Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
+        Details::ExtInstallationActivating(c)
+        | Details::ExtInstallationActivated(c)
+        | Details::ExtInstallationInstalled(c) => {
             installation_change_ok(c)?;
             ensure(c.code.is_empty(), "details.code")
         }
@@ -1877,6 +1981,45 @@ mod tests {
         assert_eq!(d.bytes(), bytes.as_slice());
         assert_eq!(d.event(), &base());
         assert_eq!(d.kind().to_string(), "mgt.claim.renewed");
+    }
+
+    /// CT-TEL-60 PRESERVE/DENY (S2.7 3e B1): `InstallStateCode` 6 `installed` round-trips as a removal's prior state,
+    /// keeping its bytes; the next code, 7, is still unknown and refused by the decoder (the enum stays closed).
+    #[test]
+    fn ct_tel_60_install_state_installed_decodes_and_7_is_refused() {
+        let removed = |prior_state: i32| {
+            let mut ev = base();
+            ev.kind_code = kinds::EXT_INSTALLATION_REMOVED;
+            ev.details = Some(AuditDetails {
+                details: Some(Details::ExtInstallationRemoved(
+                    proto::ExtInstallationRemoved {
+                        installation_id: vec![0x17; 16],
+                        artifact_digest: vec![0x40; 32],
+                        prior_state,
+                        teardown: proto::ExtTeardownMode::Drain as i32,
+                    },
+                )),
+            });
+            ev
+        };
+        assert_eq!(proto::InstallStateCode::Installed as i32, 6);
+        let ev = removed(proto::InstallStateCode::Installed as i32);
+        let bytes = encode(&ev).unwrap();
+        let d = decode(&bytes).unwrap();
+        assert_eq!(d.bytes(), bytes.as_slice());
+        assert_eq!(d.event(), &ev);
+        assert_eq!(d.kind().to_string(), "ext.installation.removed");
+        // 7 is no InstallStateCode: the encoder and, on bytes written past it, the decoder refuse it
+        assert!(proto::InstallStateCode::try_from(7).is_err());
+        let ev = removed(7);
+        assert_eq!(
+            encode(&ev),
+            Err(AuditCodecError::Invalid("details.prior_state"))
+        );
+        assert_eq!(
+            decode(&ev.encode_to_vec()).map(|_| ()),
+            Err(AuditCodecError::Invalid("details.prior_state"))
+        );
     }
 
     /// CT-TEL-60 DENY/PRESERVE: the encoder refuses an event over 12 KiB, and details over 6 KiB, before any other
