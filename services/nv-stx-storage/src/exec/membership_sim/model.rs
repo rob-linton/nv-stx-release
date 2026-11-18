@@ -693,8 +693,9 @@ impl LeasePort for Port {
         instance: [u8; 16],
         ttl_ms: u32,
         renew_ms: u32,
-        dropped: u64,
+        counts: crate::exec::bench_replay::FinalCounts,
     ) -> Result<LeaseCas, NvStxError> {
+        let dropped = counts.dropped;
         self.write_call(
             Cov::AmbiguousLease,
             |a| matches!(a, LeaseCas::Written { .. }),
@@ -1383,7 +1384,10 @@ impl World {
             self.cov(i, Cov::HoldReplayed);
         } else if fenced.is_empty() {
             // S6.23 M6a: a replay that left nothing unpublished may rejoin over a fenced row (M6b-2: with its FINAL)
-            lease.allow_rejoin(dropped);
+            lease.allow_rejoin(crate::exec::bench_replay::FinalCounts {
+                dropped,
+                ..Default::default()
+            });
         }
         win.hold_replayed(held);
         win.ready();

@@ -309,6 +309,9 @@ pub(crate) fn complete_early(
             // the caller attaches its hold (`SessionExec::complete_one_sync`)
             pending: None,
         }),
+        // S6.24 slice 1: a one-sync Complete serves only an unversioned bucket (an Enabled one's take two-sync,
+        // `BenchAck::puts_only`), so no versioning was decided for it
+        disposition: None,
     };
     EarlyComplete::Acked(
         CompleteOutcome {

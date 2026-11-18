@@ -622,13 +622,13 @@ fn ct_dep_54_deny_role_release_epoch_op_and_unit() {
     std::fs::remove_file(b.dir.join("var/lib/nv-stx/roles/kms/active")).unwrap();
     put(&b, &launch(OP1, "start", Some(&hex)));
     denied(&b, OP1, "has no admitted release");
-    // a role unit outside the compiled set is not controlled
+    // a role unit outside the compiled set is not controlled (the lb has a row since S4.22; the verifier has none)
     let b = bed();
     put(
         &b,
         &request(
             OP1,
-            "nv-stx-lb.service",
+            "nv-stx-verifier.service",
             "start",
             &release(),
             EPOCH,
@@ -744,8 +744,9 @@ fn ct_dep_54_allow_role_stop_never_started_is_idempotent() {
 /// with no systemctl call.
 #[test]
 fn ct_dep_54_deny_role_stop_of_a_unit_outside_the_row() {
+    // the lb has a row since S4.22 (its own Stop is its row's); the verifier has none
     for unit in [
-        "nv-stx-lb.service",
+        "nv-stx-verifier.service",
         "nv-stx-kms@x.service",
         "nv-stx-kms.socket",
     ] {
@@ -1145,8 +1146,8 @@ fn s_generation(b: &Bed, text: &[u8]) {
     mode(&g, 0o444);
 }
 
-/// The compiled rows' activation binding, pinned: kms and storage `Required`, only storage adopting a link, and no
-/// other role row.
+/// The compiled rows' activation binding, pinned: kms, storage and (S4.22) lb `Required`, storage and lb adopting a
+/// link, kms never, and no other role row.
 #[test]
 fn storage_token_rows_pin_kms_and_storage_required() {
     assert_eq!(kms().activation, Activation::Required);
@@ -1171,7 +1172,31 @@ fn storage_token_rows_pin_kms_and_storage_required() {
             ExecutionClass::DataService
         )
     );
-    assert_eq!(ROLE_UNITS.len(), 2);
+    // S4.22: the lb row, spelled out (packaging/lb/systemd/nv-stx-lb.service's User= and ExecStart=)
+    let lb = role_unit("nv-stx-lb.service").unwrap();
+    assert_eq!(lb.activation, Activation::Required);
+    assert!(lb.adopts_link);
+    assert_eq!(
+        (
+            lb.role,
+            lb.entrypoint,
+            lb.account,
+            lb.env_file,
+            lb.service_role,
+            lb.kind,
+            lb.class
+        ),
+        (
+            "lb",
+            "nv-stx-lb",
+            "nvstx-lb",
+            "nv-stx-lb.service.env",
+            ServiceRole::Lb,
+            ArtifactKind::DataService,
+            ExecutionClass::DataService
+        )
+    );
+    assert_eq!(ROLE_UNITS.len(), 3);
 }
 
 /// DENY (pins `Required`): a kms start or restart over a journal with no current `active` `0x0084` record is still
@@ -1461,7 +1486,8 @@ fn storage_token_deny_when_role_eligible_fails() {
 /// naming storage as `Role(Storage)`, and `act()` takes it past the role check to the journal (a journal source
 /// counting every read sees one; it cannot be read, so the activation fails closed and changes nothing under
 /// `roles/storage`). The activation itself is `install_role_tests`' `storage_activation_verb_is_accepted_on_a_storage_card_only`.
-/// DENY pair: the same request rewritten to a role that is still reserved (`lb`) is refused before any journal read.
+/// DENY pair: the same request rewritten to a role that is still reserved (`verifier`) is refused before any journal
+/// read.
 #[test]
 fn storage_activate_generation_passes_the_role_check_and_a_reserved_role_does_not() {
     use nv_stx_config::helper::ActivationTarget;
@@ -1502,10 +1528,11 @@ fn storage_activate_generation_passes_the_role_check_and_a_reserved_role_does_no
             .join("var/lib/nv-stx/roles/storage/generation")
             .exists()
     );
-    // DENY: a reserved role built past the parser is refused before any journal read
+    // DENY: a reserved role built past the parser is refused before any journal read (the lb is activated since
+    // S4.22; the verifier is still reserved)
     let mut reserved = req.clone();
     reserved.action = HelperAction::ActivateGeneration {
-        target: ActivationTarget::Role(ServiceRole::Lb),
+        target: ActivationTarget::Role(ServiceRole::Verifier),
         artifact: release().parse().unwrap(),
         generation: 0,
     };
@@ -1524,4 +1551,183 @@ fn storage_activate_generation_passes_the_role_check_and_a_reserved_role_does_no
     assert_eq!(j.0, 0, "the journal was read for a reserved role");
     assert!(r.calls.is_empty());
     assert_eq!(link(&b), before);
+}
+
+// S4.22 (the XO's option (b); the SEAM-19 co-owner's condition (c)): the lb is an activated role. Its row is
+// `Required`: a start or restart passes only bound to the lb's current `active` `RoleActivation` record, and the token
+// file and drop-in are written only by such a launch. Oracles spelled out here: the unit, file and drop-in names and the
+// account line (packaging/lb/sysusers.d/nv-stx-lb.conf's `u nvstx-lb`).
+
+const LB: &str = "nv-stx-lb.service";
+const L_ENV_FILE: &str = "run/nv-stx/helper/launch/nv-stx-lb.service.env";
+const L_DROPIN_FILE: &str = "run/systemd/system/nv-stx-lb.service.d/60-nv-stx-instance-token.conf";
+const L_DROPIN_TEXT: &str =
+    "[Service]\nEnvironmentFile=/run/nv-stx/helper/launch/nv-stx-lb.service.env\n";
+const LB_PW: &str = "nvstx-lb:x:993:993:nv-stx lb:/var/lib/nv-stx/lb:/usr/sbin/nologin";
+
+/// A bed laid out as an lb card: the release `D` also carries `bin/nv-stx-lb` (0555), `roles/lb/active ->
+/// ../../releases/<D>` (no `generation` file: the hand-laid card the agent's adopt-on-start adopts), and `/etc/passwd`
+/// holds `nvstx-lb`.
+fn lb_bed() -> Bed {
+    let b = bed();
+    let state = b.dir.join("var/lib/nv-stx");
+    let exe = state.join(format!("releases/{D}/bin/nv-stx-lb"));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    std::fs::create_dir_all(state.join("roles/lb")).unwrap();
+    mode(&state.join("roles/lb"), 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), state.join("roles/lb/active"))
+        .unwrap();
+    write_passwd(&b, &[LB_PW]);
+    b
+}
+
+fn lb() -> &'static RoleUnit {
+    role_unit(LB).unwrap()
+}
+
+fn l_rec(b: &Bed) -> Rec {
+    Rec {
+        calls: Vec::new(),
+        fail: None,
+        env: b.dir.join(L_ENV_FILE),
+        dropin: b.dir.join(L_DROPIN_FILE),
+        at_launch: Vec::new(),
+    }
+}
+
+fn l_launch(id: &str, op: &str, token: Option<&str>) -> serde_json::Value {
+    request(id, LB, op, &release(), EPOCH, token)
+}
+
+/// A `RoleActivation` record of the lb role, encoded by the one codec.
+fn l_activation(release: &str, generation: u64, state: ActivationState) -> Vec<u8> {
+    role_activation::encode(&role_activation::RoleActivation {
+        role: ServiceRole::Lb,
+        artifact: release.parse().unwrap(),
+        generation: std::num::NonZeroU64::new(generation).unwrap(),
+        state,
+    })
+    .unwrap()
+}
+
+/// The queued lb request was refused naming `cause` over `journal`: no systemctl call, a `refused` result, and no lb
+/// token file or drop-in.
+fn l_denied_over(b: &Bed, id: &str, journal: Vec<(u64, Vec<u8>)>, cause: &str) {
+    let mut r = l_rec(b);
+    let e = drain_queue(&b.host, &mut r, &mut Journal(journal)).unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED");
+    assert!(
+        e.detail.contains(cause),
+        "{} does not name {cause}",
+        e.detail
+    );
+    assert!(r.calls.is_empty(), "systemctl ran: {:?}", r.calls);
+    assert_eq!(result(b, id)["outcome"], "refused");
+    assert!(!b.dir.join(L_ENV_FILE).exists(), "the lb token file exists");
+    assert!(!b.dir.join(L_DROPIN_FILE).exists(), "the lb drop-in exists");
+}
+
+/// DENY (condition (c)): an lb start or restart with a token, the installed release and the persisted epoch, on an lb
+/// card, is refused with no systemctl call and no token file when the lb is not activated: no record at all, an
+/// `activating` record only, a `failed` record only, and storage's `active` record (another role's record never binds
+/// the lb).
+#[test]
+fn lb_required_deny_start_of_a_non_activated_lb() {
+    use ActivationState::{Activating, Active, Failed};
+    let tok = InstanceToken::generate().unwrap().env_value();
+    for op in ["start", "restart"] {
+        for journal in [
+            Vec::new(),
+            vec![(ACTIVE_SEQ, l_activation(&release(), 1, Activating))],
+            vec![(ACTIVE_SEQ, l_activation(&release(), 1, Failed))],
+            vec![(ACTIVE_SEQ, s_activation(&release(), 1, Active))],
+        ] {
+            let b = lb_bed();
+            put(&b, &l_launch(OP1, op, Some(&tok)));
+            l_denied_over(&b, OP1, journal, "role lb was never activated");
+        }
+    }
+}
+
+/// ALLOW (condition (c)'s pair): the same start and restart bound to the lb's current `active` record (the adopted
+/// link's generation-1 record of the link's release, no `generation` file) launch: the 0600 file holds exactly the
+/// `NVSTX_INSTANCE_TOKEN` line and the drop-in only `EnvironmentFile=`, both in place when systemctl runs
+/// `[daemon-reload, start|restart nv-stx-lb.service]`; the token is in no log.
+#[test]
+fn lb_required_allow_start_bound_to_the_active_record_launches_with_the_dropin() {
+    for (op, call, verb) in [
+        ("start", Call::StartRole(lb()), "start"),
+        ("restart", Call::RestartRole(lb()), "restart"),
+    ] {
+        let b = lb_bed();
+        let hex = InstanceToken::generate().unwrap().env_value();
+        put(&b, &l_launch(OP1, op, Some(&hex)));
+        let mut r = l_rec(&b);
+        let journal = vec![(
+            ACTIVE_SEQ,
+            l_activation(&release(), 1, ActivationState::Active),
+        )];
+        let (out, logs) = captured(|| drain_queue(&b.host, &mut r, &mut Journal(journal)));
+        assert_eq!(out.unwrap(), Done::Executed);
+        assert_eq!(r.calls, [Call::DaemonReload, call]);
+        assert_eq!(
+            argvs(&r),
+            [
+                vec!["/usr/bin/systemctl", "daemon-reload"],
+                vec!["/usr/bin/systemctl", verb, LB]
+            ]
+        );
+        assert_eq!(
+            r.at_launch,
+            [(
+                Some(format!("NVSTX_INSTANCE_TOKEN={hex}\n").into_bytes()),
+                Some(0o600),
+                Some(L_DROPIN_TEXT.to_owned())
+            )]
+        );
+        assert_eq!(result(&b, OP1)["outcome"], "executed");
+        assert!(!logs.contains(&hex), "the token reached a log");
+    }
+}
+
+/// ALLOW: an `ActivateGeneration` naming the lb reads as `Role(Lb)` and passes the role check to the journal (an
+/// unreadable one here, so it fails closed and nothing under `roles/lb` changes). DENY pair: a stop of the lb needs
+/// only the row (no journal), as every role's.
+#[test]
+fn lb_activate_generation_passes_the_role_check() {
+    use nv_stx_config::helper::ActivationTarget;
+    let b = lb_bed();
+    let v = serde_json::json!({"schema": "nv-stx.helper-request.v1", "request_id": OP1, "node_id": ND,
+        "journal_seq": ACTIVE_SEQ, "expected_development_epoch": EPOCH,
+        "action": {"verb": "activate_generation", "target": {"role": "lb"}, "artifact": release(),
+                   "generation": 0}});
+    let req = HelperRequest::parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert!(matches!(
+        req.action,
+        HelperAction::ActivateGeneration {
+            target: ActivationTarget::Role(ServiceRole::Lb),
+            ..
+        }
+    ));
+    let link = |b: &Bed| std::fs::read_link(b.dir.join("var/lib/nv-stx/roles/lb/active")).ok();
+    let before = link(&b);
+    let agent = b.host.agent.clone().unwrap();
+    let mut j = Unreadable(0);
+    let mut r = l_rec(&b);
+    let e = act(
+        &b.host,
+        &agent,
+        &req,
+        &mut r,
+        &mut j,
+        &mut crate::install::NoFailpoints,
+    )
+    .unwrap_err();
+    assert!(!e.detail.contains("is reserved"), "{}", e.detail);
+    assert!(e.detail.contains("cannot be read"), "{}", e.detail);
+    assert!(j.0 > 0, "the lb activation never reached the journal");
+    assert!(r.calls.is_empty());
+    assert_eq!(link(&b), before);
+    assert!(!b.dir.join("var/lib/nv-stx/roles/lb/generation").exists());
 }

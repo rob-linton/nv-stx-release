@@ -121,6 +121,9 @@ pub(crate) mod member_clock;
 pub(crate) mod writer_lease;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod writer_lease_tests;
+// S6.23 (the SEAM-03 owner's md.cleared_at gate): the one stamp-or-not decision of this process's DELETEs
+#[cfg(feature = "data-path")]
+pub(crate) mod cleared_at_gate;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
 // build too, where a node joins only an entry the record already holds (no record created)
 #[cfg(feature = "data-path")]

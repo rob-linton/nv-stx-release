@@ -49,6 +49,9 @@ pub const LK_WRITER_LOCK_ACQUIRE_DENIED: u32 = 0x0003_0006;
 /// `kms.downgrade.rejected` (owner SEAM-22).
 pub const KMS_DOWNGRADE_REJECTED: u32 = 0x0004_0001;
 
+/// `kms.unseal.share_submitted` (owner SEAM-22).
+pub const KMS_UNSEAL_SHARE_SUBMITTED: u32 = 0x0004_0002;
+
 /// `id.recovery.mk_rotated` (owner SEAM-13).
 pub const ID_RECOVERY_MK_ROTATED: u32 = 0x0005_0001;
 
@@ -120,6 +123,9 @@ pub const MGT_NAMESPACE_LIMITS_UPDATED: u32 = 0x0007_0015;
 
 /// `mgt.dev.fault` (owner SEAM-17).
 pub const MGT_DEV_FAULT: u32 = 0x0007_0016;
+
+/// `mgt.tenant.limits_updated` (owner SEAM-17).
+pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
@@ -446,6 +452,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-22",
     },
     KindRow {
+        code: KMS_UNSEAL_SHARE_SUBMITTED,
+        name: "kms.unseal.share_submitted",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#KmsUnsealShareSubmitted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-22",
+    },
+    KindRow {
         code: ID_RECOVERY_MK_ROTATED,
         name: "id.recovery.mk_rotated",
         streams: &[Stream::Node],
@@ -658,6 +673,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#MgtDevFault",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_TENANT_LIMITS_UPDATED,
+        name: "mgt.tenant.limits_updated",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "none",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
     },

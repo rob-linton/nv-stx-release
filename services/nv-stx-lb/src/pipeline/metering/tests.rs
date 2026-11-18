@@ -515,3 +515,301 @@ impl tracing::Subscriber for Capture {
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
+
+// ---- S4.20 slice 1: the appender (`metering.append`) ----------------------------------------------------------------
+
+use super::append::{AppendError, AppendFuture, MeterSink};
+use nv_stx_metadata::lb_adapter::{AppendMeterCheckpoint, AppendMeterCheckpointResult};
+
+/// A scripted sink: answers in order (an empty script fails as a lost session), and records every request it got.
+#[derive(Default)]
+struct Sink {
+    answers: Mutex<std::collections::VecDeque<Result<AppendMeterCheckpointResult, AppendError>>>,
+    seen: Mutex<Vec<AppendMeterCheckpoint>>,
+}
+
+impl Sink {
+    fn new(answers: Vec<Result<AppendMeterCheckpointResult, AppendError>>) -> Arc<Sink> {
+        Arc::new(Sink {
+            answers: Mutex::new(answers.into()),
+            seen: Mutex::default(),
+        })
+    }
+
+    fn seen(&self) -> Vec<AppendMeterCheckpoint> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl MeterSink for Sink {
+    fn append<'a>(&'a self, req: &'a AppendMeterCheckpoint) -> AppendFuture<'a> {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(req.clone());
+            self.answers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .unwrap_or(Err(AppendError::Failed {
+                    class: "lost",
+                    code: None,
+                }))
+        })
+    }
+}
+
+fn runtime(name: &'static str) -> tokio::runtime::Runtime {
+    nv_stx_runtime::service::build_runtime(
+        &nv_stx_runtime::service::RuntimeSpec::new(name)
+            .with_worker_threads(core::num::NonZeroUsize::new(2).expect("2")),
+    )
+    .expect("runtime")
+}
+
+const COMMITTED: Result<AppendMeterCheckpointResult, AppendError> =
+    Ok(AppendMeterCheckpointResult::Committed { commit_order: 5 });
+const DUPLICATE: Result<AppendMeterCheckpointResult, AppendError> =
+    Ok(AppendMeterCheckpointResult::Duplicate { commit_order: 5 });
+
+/// One counted request in `ns`, then one periodic cut.
+fn count_and_cut(m: &LbMetering, ns: [u8; 16]) -> Vec<SealedCheckpoint> {
+    m.count(
+        &facts(ns, 1),
+        Some(S3OperationId::GetObject),
+        Stage::Served,
+        200,
+    );
+    m.cut(false, true)
+}
+
+/// S4.20 (SEAM-25 INV-BIL-31, §3.9 rule 1): with the appender, a sealed checkpoint stays pending until its append
+/// returns `Committed`, or `Duplicate` (a resend whose first answer was lost), and only then is acknowledged. The
+/// request carries the sealed bytes unchanged and the producer's own id, kind 1, index and packed epoch.
+#[test]
+fn s420_append_acknowledges_on_committed_and_on_duplicate() {
+    let d = scratch("ack");
+    let rt = runtime("lb-append-ack");
+    let m = Arc::new(LbMetering::open(assignment(), &d, None).expect("start"));
+    let sink = Sink::new(vec![COMMITTED, DUPLICATE]);
+    assert!(m.attach_manual(sink.clone(), rt.handle().clone()));
+    let ns = NamespaceId::from_bytes(NS).expect("ns");
+    let first = count_and_cut(&m, NS);
+    assert_eq!(m.set().unappended(ns).len(), 1, "pending until appended");
+    let f = rt.block_on(m.flush());
+    assert_eq!((f.committed, f.duplicate, f.kept), (1, 0, 0));
+    assert!(
+        m.set().unappended(ns).is_empty(),
+        "acknowledged on Committed"
+    );
+    let second = count_and_cut(&m, NS);
+    let f = rt.block_on(m.flush());
+    assert_eq!((f.committed, f.duplicate, f.kept), (0, 1, 0));
+    assert!(
+        m.set().unappended(ns).is_empty(),
+        "acknowledged on Duplicate"
+    );
+    let seen = sink.seen();
+    assert_eq!(seen.len(), 2);
+    let p = m.set().producer();
+    for (req, sealed) in seen.iter().zip([&first[0], &second[0]]) {
+        assert_eq!(req.namespace, ns);
+        assert_eq!(req.producer_id, p.id);
+        assert_eq!(
+            (req.producer_kind, req.producer_index),
+            (1, assignment().producer_index)
+        );
+        assert_eq!(req.boot_epoch, pack_epoch(p.epoch));
+        assert_eq!(req.seq, sealed.seq);
+        assert_eq!(req.parts, sealed.parts, "the sealed bytes, unchanged");
+    }
+    assert_eq!((seen[0].seq, seen[1].seq), (1, 2));
+}
+
+/// S4.20 (SEAM-25 INV-BIL-31): a transport failure or a 503-class answer keeps the checkpoint byte for byte, and the
+/// namespace stops there (its later checkpoint is not sent before it); the next flush resends the identical bytes, in
+/// order, and both are acknowledged once committed.
+#[test]
+fn s420_append_keeps_the_checkpoint_on_a_transport_or_503_failure() {
+    let d = scratch("kept");
+    let rt = runtime("lb-append-kept");
+    let m = Arc::new(LbMetering::open(assignment(), &d, None).expect("start"));
+    let sink = Sink::new(vec![
+        Err(AppendError::Failed {
+            class: "lost",
+            code: None,
+        }),
+        Err(AppendError::Failed {
+            class: "peer",
+            code: Some(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE),
+        }),
+        COMMITTED,
+        COMMITTED,
+    ]);
+    assert!(m.attach_manual(sink.clone(), rt.handle().clone()));
+    let ns = NamespaceId::from_bytes(NS).expect("ns");
+    let one = count_and_cut(&m, NS);
+    let two = count_and_cut(&m, NS);
+    let f = rt.block_on(m.flush());
+    assert_eq!((f.committed, f.kept), (0, 1), "transport lost: kept");
+    let f = rt.block_on(m.flush());
+    assert_eq!((f.committed, f.kept), (0, 1), "503: kept");
+    let pending: Vec<_> = m.set().unappended(ns);
+    assert_eq!(pending.len(), 2, "both kept");
+    assert_eq!(pending[0].parts, one[0].parts, "byte for byte");
+    assert_eq!(pending[1].parts, two[0].parts, "byte for byte");
+    let f = rt.block_on(m.flush());
+    assert_eq!((f.committed, f.kept), (2, 0));
+    assert!(m.set().unappended(ns).is_empty());
+    let seqs: Vec<u64> = sink.seen().iter().map(|r| r.seq).collect();
+    assert_eq!(
+        seqs,
+        vec![1, 1, 1, 2],
+        "the namespace stops at its oldest; seq 2 never goes before seq 1"
+    );
+    let resent = sink.seen();
+    assert_eq!(
+        resent[0].parts, resent[2].parts,
+        "a resend is the same bytes"
+    );
+}
+
+/// S4.20 (ruling Q7, SEAM-25 INV-BIL-30): `BIL_EVIDENCE_REJECTED` never succeeds on resend, so the checkpoint is
+/// discarded with an ERROR line (namespace, seq, code) and the next one goes out. DENY: a request over one frame
+/// (OD-RPC-19 (a)) is kept unsent with an ERROR line and stops its namespace, never split; another namespace still
+/// appends.
+#[test]
+fn s420_append_discards_on_evidence_rejected_and_keeps_over_frame() {
+    let d = scratch("rejected");
+    let rt = runtime("lb-append-rejected");
+    let log = Arc::new(Capture::default());
+    let m = Arc::new(LbMetering::open(assignment(), &d, None).expect("start"));
+    let sink = Sink::new(vec![
+        Err(AppendError::Rejected(
+            nv_stx_errors::bil::BIL_EVIDENCE_REJECTED,
+        )),
+        COMMITTED,
+        Err(AppendError::OverFrame),
+        COMMITTED,
+    ]);
+    assert!(m.attach_manual(sink.clone(), rt.handle().clone()));
+    let (ns, ns_b) = (
+        NamespaceId::from_bytes(NS).expect("ns"),
+        NamespaceId::from_bytes(NS_B).expect("ns"),
+    );
+    count_and_cut(&m, NS);
+    count_and_cut(&m, NS);
+    let f = tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        rt.block_on(m.flush())
+    });
+    assert_eq!((f.rejected, f.committed, f.kept), (1, 1, 0));
+    assert!(
+        m.set().unappended(ns).is_empty(),
+        "seq 1 discarded, seq 2 acknowledged"
+    );
+    let lines = log.lines();
+    let rejected: Vec<_> = lines
+        .iter()
+        .filter(|l| l.contains("rejected as evidence"))
+        .collect();
+    assert_eq!(rejected.len(), 1, "{lines:#?}");
+    for want in [
+        "level=ERROR",
+        "seq=1",
+        "BIL_EVIDENCE_REJECTED",
+        &ns.to_text(),
+    ] {
+        assert!(rejected[0].contains(want), "{want}: {}", rejected[0]);
+    }
+    // over one frame: kept, ERROR, the namespace stops; NS_B still appends
+    count_and_cut(&m, NS);
+    count_and_cut(&m, NS_B);
+    let log = Arc::new(Capture::default());
+    let f = tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        rt.block_on(m.flush())
+    });
+    assert_eq!((f.committed, f.kept), (1, 1));
+    assert_eq!(m.set().unappended(ns).len(), 1, "kept unsent, never split");
+    assert!(m.set().unappended(ns_b).is_empty());
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.contains("level=ERROR") && l.contains("exceeds one frame")),
+        "{:#?}",
+        log.lines()
+    );
+}
+
+/// S4.20 (`metering.append = false`, the default): B1 exactly as before: no appender, every sealed checkpoint is
+/// released unappended at its cut, the state stays `Normal`, a flush sends nothing, and the seal line says
+/// `inspected-not-appended`.
+#[test]
+fn s420_append_off_is_b1() {
+    let d = scratch("off");
+    let rt = runtime("lb-append-off");
+    let log = Arc::new(Capture::default());
+    let m = Arc::new(LbMetering::open(assignment(), &d, None).expect("start"));
+    let ns = NamespaceId::from_bytes(NS).expect("ns");
+    tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        assert_eq!(count_and_cut(&m, NS).len(), 1);
+    });
+    assert!(!m.appends());
+    assert!(m.set().unappended(ns).is_empty(), "released unappended");
+    assert_eq!(
+        m.set().state(ns),
+        nv_stx_billing::producer::ProducerMeteringState::Normal
+    );
+    assert_eq!(
+        rt.block_on(m.flush()),
+        super::append::Flushed::default(),
+        "nothing to send"
+    );
+    assert!(
+        log.lines()
+            .iter()
+            .any(|l| l.contains("checkpoint sealed") && l.contains("inspected-not-appended")),
+        "{:#?}",
+        log.lines()
+    );
+}
+
+/// S4.20 (SEAM-25 §3.9 rule 3): the orderly end seals `final` after every connection task, then flushes it within
+/// its bound, so the `final` checkpoint is appended and acknowledged. And a cut kicks a flush by itself (the period
+/// task's path): the sink sees the checkpoint without the test calling `flush`.
+#[test]
+fn s420_the_drain_flush_sends_the_final_checkpoint_and_a_cut_kicks_a_flush() {
+    let d = scratch("drain");
+    let rt = runtime("lb-append-drain");
+    let m = Arc::new(LbMetering::open(assignment(), &d, None).expect("start"));
+    let sink = Sink::new(vec![COMMITTED, COMMITTED]);
+    assert!(m.attach(sink.clone(), rt.handle().clone()));
+    let ns = NamespaceId::from_bytes(NS).expect("ns");
+    count_and_cut(&m, NS);
+    let t = Instant::now();
+    while sink.seen().is_empty() || !m.set().unappended(ns).is_empty() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the kicked flush appended the checkpoint"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let fin = rt.block_on(crate::serve::close(
+        &mut tokio::task::JoinSet::new(),
+        Some(&m),
+    ));
+    assert_eq!(fin.len(), 1);
+    assert!(fin[0].r#final);
+    let seen = sink.seen();
+    assert_eq!(seen.len(), 2, "the period checkpoint, then the final one");
+    assert_eq!(seen[1].seq, fin[0].seq);
+    assert_eq!(seen[1].parts, fin[0].parts);
+    let Some(Body::Counter(c)) = decode(&seen[1].parts[0]).expect("decodes").body else {
+        panic!("not a counter checkpoint");
+    };
+    assert!(c.r#final, "the final checkpoint went out");
+    assert!(m.set().unappended(ns).is_empty(), "final acknowledged");
+}
