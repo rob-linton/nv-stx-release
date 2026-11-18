@@ -32,6 +32,8 @@ use std::fmt::Write as _;
 pub const SPAN_SCHEMA: &str = "nv-stx.span.v1";
 /// The `schema` of an explanation.
 pub const EXPLANATION_SCHEMA: &str = "nv-stx.causal-explanation.v1";
+/// The job explanation's schema name (`schemas/telemetry/job-explanation.v1.schema.json`; S3.7, WP-D2-07 task 2).
+pub const JOB_EXPLANATION_SCHEMA: &str = "nv-stx.job-explanation.v1";
 /// The `parent_span_id` of a root span.
 pub const ROOT_PARENT: &str = "0000000000000000";
 
@@ -644,6 +646,107 @@ fn step_json(o: &mut String, s: &ExplainStep) {
     o.push_str(",\"version_generation\":");
     opt_str(o, s.version_generation.as_deref());
     o.push('}');
+}
+
+/// A processing job's explanation (S3.7, WP-D2-07 task 2, `dev.jobs.explain`'s offline form): every attempt of one
+/// `object.committed` delivery job the storage spool holds, the version it delivered, and the request whose
+/// publication committed that version (the job's origin, joined by [`SpanAttr::VersionGeneration`]: a delivery runs
+/// under no trace of its own).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobExplanation {
+    /// The job (its `jb_` text).
+    pub job_id: String,
+    /// The version the job delivered (hex), when an attempt named one.
+    pub version_generation: Option<String>,
+    /// The origin request and its trace, when the spool still holds its publication line.
+    pub origin: Option<(String, String)>,
+    /// The job's attempts, by start.
+    pub attempts: Vec<ExplainStep>,
+    /// What was read of the storage spool.
+    pub source: SourceRead,
+}
+
+impl JobExplanation {
+    /// The explanation of job `job_id` from `deliveries` (the storage spool's `object.committed` delivery lines; those
+    /// of another job are ignored) and `publications` (its publication lines that name a version, each with the
+    /// request it names; the first naming the job's version is the origin).
+    #[must_use]
+    pub fn new(
+        job_id: &str,
+        deliveries: &[SpanLine],
+        publications: &[(String, SpanLine)],
+        source: SourceRead,
+    ) -> Self {
+        let mut mine: Vec<&SpanLine> = deliveries
+            .iter()
+            .filter(|l| {
+                l.hook
+                    .as_ref()
+                    .is_some_and(|h| h.job_id.as_deref() == Some(job_id))
+            })
+            .collect();
+        mine.sort_by_key(|l| l.start_unix_ns);
+        let version_generation = mine.iter().find_map(|l| l.version_generation.clone());
+        let origin = version_generation.as_deref().and_then(|g| {
+            publications
+                .iter()
+                .filter(|(_, p)| step_kind(&p.op) == Some(StepKind::Publication))
+                .find(|(_, p)| p.version_generation.as_deref() == Some(g))
+                .map(|(rq, p)| (rq.clone(), p.trace_id.clone()))
+        });
+        Self {
+            job_id: job_id.to_owned(),
+            version_generation,
+            origin,
+            attempts: mine.into_iter().map(|l| step_of(l, 0)).collect(),
+            source,
+        }
+    }
+
+    /// The `nv-stx.job-explanation.v1` JSON (one object, no newline): the last attempt's outcome is the job's latest.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut o =
+            String::with_capacity(self.attempts.len().saturating_add(1).saturating_mul(320));
+        o.push_str("{\"schema\":");
+        json_str(&mut o, JOB_EXPLANATION_SCHEMA);
+        o.push_str(",\"job_id\":");
+        json_str(&mut o, &self.job_id);
+        o.push_str(",\"version_generation\":");
+        opt_str(&mut o, self.version_generation.as_deref());
+        o.push_str(",\"origin\":");
+        match &self.origin {
+            None => o.push_str("null"),
+            Some((rq, trace)) => {
+                o.push_str("{\"request_id\":");
+                json_str(&mut o, rq);
+                o.push_str(",\"trace_id\":");
+                json_str(&mut o, trace);
+                o.push('}');
+            }
+        }
+        o.push_str(",\"latest_outcome\":");
+        opt_str(
+            &mut o,
+            self.attempts
+                .last()
+                .and_then(|a| a.hook.as_ref())
+                .map(|h| h.outcome.as_str()),
+        );
+        o.push_str(",\"attempts\":[");
+        for (i, s) in self.attempts.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            step_json(&mut o, s);
+        }
+        let _ = write!(
+            o,
+            "],\"instrumentation\":{{\"sampling\":\"all\",\"sources\":[{{\"svc\":\"storage\",\"state\":\"{}\"}}]}}}}",
+            self.source.name()
+        );
+        o
+    }
 }
 
 fn step_of(l: &SpanLine, depth: u32) -> ExplainStep {

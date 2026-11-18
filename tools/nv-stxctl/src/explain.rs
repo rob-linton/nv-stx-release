@@ -3,7 +3,13 @@
 //!
 //! ```text
 //! sudo nv-stxctl development explain --request <rq_…> --mount <pool mount>
+//! sudo nv-stxctl development explain --job <jb_…> --mount <pool mount>
 //! ```
+//!
+//! - S3.7 (WP-D2-07 task 2, `dev.jobs.explain`'s offline form): `--job` prints `nv-stx.job-explanation.v1`, the job's
+//!   `object.committed` delivery attempts from the storage spool by start (each naming its lease fence and attempt),
+//!   the version it delivered, the origin request whose publication line names that version, and the latest outcome.
+//!   No attempt of the job in the spool is NO DATA (exit 5).
 //!
 //! - Reads `<mount>/nv-stx-spool/{lb,storage}/span.v1.jsonl`, each rotated file (`.1`) first, keeps the
 //!   `nv-stx.span.v1` lines naming the request (its `x-amz-request-id`, the canonical `rq_` text) and prints
@@ -23,8 +29,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use nv_stx_telemetry::explain::{
-    HookRef, InlineChild, ROOT_PARENT, SPAN_LOSS_OP, SPAN_SCHEMA, SourceRead, SpanLine, SpanLoss,
-    SpanService, explain_with_losses,
+    HookRef, InlineChild, JobExplanation, ROOT_PARENT, SPAN_LOSS_OP, SPAN_SCHEMA, SourceRead,
+    SpanLine, SpanLoss, SpanService, explain_with_losses,
 };
 use nv_stx_types::id::JobId;
 use serde_json::Value;
@@ -32,18 +38,27 @@ use serde_json::Value;
 use crate::remote::EXIT_USAGE;
 
 /// The usage line.
-pub(crate) const USAGE: &str =
-    "usage: nv-stxctl development explain --request <rq_…> --mount <pool mount>";
+pub(crate) const USAGE: &str = "usage: nv-stxctl development explain (--request <rq_…> | --job <jb_…>) \
+                                 --mount <pool mount>";
 /// SEAM-20 §3.26 exit 5: not found.
 const EXIT_NOT_FOUND: u8 = 5;
 /// The span file in each service's spool directory.
 pub(crate) const SPAN_FILE: &str = "span.v1.jsonl";
 
+/// What `development explain` explains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// A request (the canonical `rq_` text): its causal explanation.
+    Request(String),
+    /// A processing job (the canonical `jb_` text; S3.7, WP-D2-07 task 2): its attempts and origin.
+    Job(String),
+}
+
 /// A parsed `development explain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Explain {
-    /// The request (the canonical `rq_` text).
-    pub(crate) request: String,
+    /// The request or job.
+    pub(crate) target: Target,
     /// The pool mount holding `nv-stx-spool/`.
     pub(crate) mount: PathBuf,
 }
@@ -70,11 +85,12 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Explain, String> {
     let ["development", "explain", rest @ ..] = argv else {
         return Err("expected `development explain`".to_owned());
     };
-    let (mut request, mut mount) = (None, None);
+    let (mut request, mut job, mut mount) = (None, None, None);
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let slot = match *flag {
             "--request" => &mut request,
+            "--job" => &mut job,
             "--mount" => &mut mount,
             f => return Err(format!("unexpected argument {f:?}")),
         };
@@ -86,14 +102,29 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Explain, String> {
             return Err(format!("{flag} given twice"));
         }
     }
-    let request = request.ok_or_else(|| "--request <rq_…> is required".to_owned())?;
-    if !request_text(&request) {
-        return Err(format!(
-            "--request {request:?} is not a request ID (rq_ and 26 characters)"
-        ));
-    }
+    let target = match (request, job) {
+        (Some(request), None) => {
+            if !request_text(&request) {
+                return Err(format!(
+                    "--request {request:?} is not a request ID (rq_ and 26 characters)"
+                ));
+            }
+            Target::Request(request)
+        }
+        (None, Some(job)) => {
+            // only the canonical text: the spool is searched by string equality
+            if !job.parse::<JobId>().is_ok_and(|id| id.to_text() == job) {
+                return Err(format!(
+                    "--job {job:?} is not a job ID (jb_ and 26 characters)"
+                ));
+            }
+            Target::Job(job)
+        }
+        (Some(_), Some(_)) => return Err("--request and --job are exclusive".to_owned()),
+        (None, None) => return Err("--request <rq_…> or --job <jb_…> is required".to_owned()),
+    };
     let mount = PathBuf::from(mount.ok_or_else(|| "--mount <pool mount> is required".to_owned())?);
-    Ok(Explain { request, mount })
+    Ok(Explain { target, mount })
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -323,15 +354,87 @@ fn read_spool(
 
 /// Runs `e`.
 pub(crate) fn run(e: &Explain, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match &e.target {
+        Target::Request(r) => run_request(r, &e.mount, out, err),
+        Target::Job(j) => run_job(j, &e.mount, out, err),
+    }
+}
+
+/// The publication line `line` is, with the request it names, if it is a well-formed storage line of a publication
+/// class that names a version (S3.7: the origin of a job's version).
+fn parse_publication(line: &str) -> Option<(String, SpanLine)> {
+    // cheap test first: only publication lines name a version under a request
+    if !line.contains("\"version_generation\"") || !line.contains("\"request_id\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let rq = v.get("request_id")?.as_str()?.to_owned();
+    let l = parse_line(line, &rq).ok()??;
+    (l.svc == SpanService::Storage
+        && nv_stx_telemetry::explain::step_kind(&l.op)
+            == Some(nv_stx_telemetry::explain::StepKind::Publication))
+    .then_some((rq, l))
+}
+
+/// `development explain --job`: job `job`'s attempts in the storage spool under `mount`, and its origin request.
+fn run_job(job: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let base = mount
+        .join("nv-stx-spool")
+        .join(SpanService::Storage.name())
+        .join(SPAN_FILE);
+    let (mut deliveries, mut publications, mut found) = (Vec::new(), Vec::new(), false);
+    let mut source = SourceRead::Missing;
+    for p in [base.with_extension("jsonl.1"), base] {
+        let f = match File::open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                source = SourceRead::Unreadable;
+                break;
+            }
+        };
+        found = true;
+        source = SourceRead::Read;
+        for line in BufReader::new(f).lines() {
+            let Ok(line) = line else {
+                source = SourceRead::Unreadable;
+                break;
+            };
+            // only this job's delivery lines are kept (a spool holds many jobs), and every versioned publication
+            match parse_delivery(&line) {
+                Some(d) if d.hook.as_ref().and_then(|h| h.job_id.as_deref()) == Some(job) => {
+                    deliveries.push(d);
+                }
+                Some(_) => {}
+                None => publications.extend(parse_publication(&line)),
+            }
+        }
+    }
+    if deliveries.is_empty() {
+        let _ = writeln!(
+            err,
+            "nv-stxctl: no attempt of {job} under {} (NO DATA){}",
+            mount.join("nv-stx-spool").display(),
+            if found { "" } else { ": no storage spool" }
+        );
+        return EXIT_NOT_FOUND;
+    }
+    let x = JobExplanation::new(job, &deliveries, &publications, source);
+    let _ = writeln!(out, "{}", x.to_json());
+    0
+}
+
+/// `development explain --request`: the causal explanation of `request`.
+fn run_request(request: &str, mount: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let mut lines = Vec::new();
     let mut losses = Vec::new();
     let mut sources = Vec::new();
     let mut deliveries = Vec::new();
     for svc in SpanService::ALL {
         let (read, skipped) = read_spool(
-            &e.mount,
+            mount,
             svc,
-            &e.request,
+            request,
             &mut lines,
             &mut losses,
             &mut deliveries,
@@ -349,12 +452,12 @@ pub(crate) fn run(e: &Explain, out: &mut impl Write, err: &mut impl Write) -> u8
         let _ = writeln!(
             err,
             "nv-stxctl: no span of {} under {} (NO DATA)",
-            e.request,
-            e.mount.join("nv-stx-spool").display()
+            request,
+            mount.join("nv-stx-spool").display()
         );
         return EXIT_NOT_FOUND;
     }
-    let x = explain_with_losses(&e.request, &lines, &losses, &sources).with_deliveries(&deliveries);
+    let x = explain_with_losses(request, &lines, &losses, &sources).with_deliveries(&deliveries);
     let _ = writeln!(out, "{}", x.to_json());
     0
 }
@@ -500,7 +603,7 @@ mod tests {
         assert_eq!(
             parse_argv(&["development", "explain", "--request", RQ, "--mount", "/m"]).unwrap(),
             Explain {
-                request: RQ.into(),
+                target: Target::Request(RQ.into()),
                 mount: "/m".into()
             }
         );
@@ -922,6 +1025,142 @@ mod tests {
         let bad = storage_child("cp019.publish", 1, 0)
             .replace("\"status\"", "\"version_generation\":7,\"status\"");
         assert!(parse_line(&bad, RQ).is_err());
+        let _ = std::fs::remove_dir_all(&m);
+    }
+
+    /// S3.7 (WP-D2-07 task 2): `--job` parses to a job target; `--request` and `--job` are exclusive, one is required,
+    /// and a non-canonical job ID is refused.
+    #[test]
+    fn parse_takes_a_job_target() {
+        assert_eq!(
+            parse_argv(&["development", "explain", "--job", JOB, "--mount", "/m"]).unwrap(),
+            Explain {
+                target: Target::Job(JOB.into()),
+                mount: "/m".into()
+            }
+        );
+        for bad in [
+            vec![
+                "development",
+                "explain",
+                "--job",
+                JOB,
+                "--request",
+                RQ,
+                "--mount",
+                "/m",
+            ],
+            vec!["development", "explain", "--mount", "/m"],
+            vec![
+                "development",
+                "explain",
+                "--job",
+                "jb_short",
+                "--mount",
+                "/m",
+            ],
+            vec![
+                "development",
+                "explain",
+                "--job",
+                "dj_00000000000000000000000001",
+                "--mount",
+                "/m",
+            ],
+        ] {
+            assert!(parse_argv(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// S3.7 (WP-D2-07 task 2): `explain --job` lists the job's attempts by start (another job's line is not one),
+    /// names the version it delivered and the request whose publication committed it, and the latest outcome; a job
+    /// with no attempt in the spool is NO DATA (exit 5) with nothing on stdout.
+    #[test]
+    fn a_job_explanation_names_its_attempts_and_origin_request() {
+        use nv_stx_telemetry::explain::SpanAttr;
+        let attempt = |start: u64, job: &str, n: u32, outcome: &str| {
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"storage\",\"span_id\":\"cccccccccccccccc\",\
+                 \"op\":\"ext.hook\",\"start_unix_ns\":{start},\"duration_ns\":3,\"calls\":1,\"failed\":0,\
+                 \"status\":\"OK\",\"correlation\":\"{c}\",\"version_generation\":\"{v}\",\
+                 \"ext\":{{\"hook\":\"object.committed\",\"package_digest\":\"{d}\",\"binding_generation\":3,\
+                 \"mode\":\"async\",\"outcome\":\"{outcome}\",\"job_id\":\"{job}\",\"lease_fence\":{n},\
+                 \"attempt\":{n}}}}}",
+                c = "31".repeat(16),
+                v = "3c".repeat(16),
+                d = "d7".repeat(32)
+            )
+        };
+        let mut publish = storage_child("cp019.publish", 230, 0);
+        publish.pop();
+        SpanAttr::VersionGeneration([0x3c; 16]).push_json(&mut publish);
+        publish.push('}');
+        let other = "jb_00000000000000000000000002";
+        let m = mount("job");
+        write(
+            &m,
+            "storage",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                storage_dispatch(),
+                publish,
+                attempt(950, JOB, 2, "ack"),
+                attempt(900, JOB, 1, "EXT_PROVIDER_UNAVAILABLE"),
+                attempt(920, other, 1, "ack"),
+            ),
+        );
+        let run_job = |job: &str| {
+            let e = parse_argv(&[
+                "development",
+                "explain",
+                "--job",
+                job,
+                "--mount",
+                m.to_str().unwrap(),
+            ])
+            .unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let rc = run(&e, &mut out, &mut err);
+            (
+                rc,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        let (rc, out, err) = run_job(JOB);
+        assert_eq!(rc, 0, "{err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["schema"], "nv-stx.job-explanation.v1");
+        assert_eq!(v["job_id"], JOB);
+        assert_eq!(v["version_generation"], "3c".repeat(16));
+        assert_eq!(v["origin"]["request_id"], RQ);
+        assert_eq!(v["origin"]["trace_id"], "ab".repeat(16));
+        assert_eq!(v["latest_outcome"], "ack");
+        let attempts: Vec<_> = v["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["start_unix_ns"].clone(),
+                    a["hook"]["attempt"].clone(),
+                    a["hook"]["binding_generation"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                (Value::from(900), Value::from(1), Value::from(3)),
+                (Value::from(950), Value::from(2), Value::from(3))
+            ]
+        );
+        assert_eq!(v["instrumentation"]["sources"][0]["state"], "read");
+        // DENY: a job with no attempt in the spool is NO DATA, never an empty success
+        let (rc, out, err) = run_job("jb_00000000000000000000000009");
+        assert_eq!((rc, out.as_str()), (EXIT_NOT_FOUND, ""));
+        assert!(err.contains("NO DATA"), "{err}");
         let _ = std::fs::remove_dir_all(&m);
     }
 }

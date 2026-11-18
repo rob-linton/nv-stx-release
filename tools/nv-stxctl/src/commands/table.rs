@@ -1033,11 +1033,31 @@ pub(crate) const COMMANDS: &[Command] = &[
         "development.explain",
         &["development", "explain"],
         &[
-            Arg::req("--request", "request_id"),
+            Arg::opt("--request", "request_id").cond(),
+            Arg::opt("--job", "processing_job_id").cond(),
             Arg::req("--mount", "path"),
         ],
-        "A request's causal explanation, read from the local span spools (no route).",
-    ),
+        "A request's causal explanation (--request), or a processing job's attempts and origin request (--job), \
+         read from the local span spools (no route).",
+    )
+    .ex(&[
+        &[
+            "development",
+            "explain",
+            "--request",
+            "rq_0123456789abcdefghijklmnop",
+            "--mount",
+            "/var/tmp/nv-stxctl-example",
+        ],
+        &[
+            "development",
+            "explain",
+            "--job",
+            "jb_00000000000000000000000001",
+            "--mount",
+            "/var/tmp/nv-stxctl-example",
+        ],
+    ]),
     offline(
         "development.traces",
         &["development", "traces"],
@@ -2401,6 +2421,11 @@ pub(crate) const VALUES: &[Value] = &[
         "principal_id",
         "a principal ID (pr_…)",
         "pr_0000000000000000000000000z",
+    ),
+    v(
+        "processing_job_id",
+        "a processing job ID (jb_ and 26 of [0-9a-z]): a hook delivery job",
+        "jb_00000000000000000000000001",
     ),
     v("profile", "a profile name", "lab"),
     v(
