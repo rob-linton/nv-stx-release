@@ -231,7 +231,7 @@ pub(crate) fn held_not_found(
     };
     if crate::exec::held_keys::not_found_held(&b.held, &r.ctx.scope, r.bucket.as_bytes(), &r.key) {
         return Err(ServeMetaError::Failed(
-            NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+            crate::exec::held_keys::held_refusal(),
         ));
     }
     served

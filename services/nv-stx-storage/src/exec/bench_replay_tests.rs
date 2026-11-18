@@ -85,7 +85,7 @@ fn ns(n: u8) -> NamespaceScope {
 }
 
 const NS: u8 = 0xA1;
-const BUCKET: u8 = 0x14;
+pub(crate) const BUCKET: u8 = 0x14;
 const OTHER_BUCKET: u8 = 0x15;
 
 fn principal() -> PrincipalContext {

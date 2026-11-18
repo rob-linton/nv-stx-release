@@ -278,9 +278,9 @@ pub(crate) async fn write_markers<M: nv_stx_metadata::authority::MetadataAuthori
     Ok(written)
 }
 
-/// The retryable refusal of a held key (S3 503).
-fn held_refusal() -> NvStxError {
-    NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()
+/// The retryable refusal of a held key (S3 503 with `Retry-After`, CP-019's held-key refusal).
+pub(crate) fn held_refusal() -> NvStxError {
+    nv_stx_cp_019_tikv_metadata::held_marker::held_refusal()
 }
 
 /// The per-key write gate (module doc): a PUT, DELETE or Complete of a key `keys` holds is refused, retryable; every

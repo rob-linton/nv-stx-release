@@ -971,7 +971,14 @@ mod bench {
         let (mut other, receipt) =
             crate::exec::bench_replay_tests::meta(0x43, b"no/such/key", 1, 100);
         other.commit_id = [0xC7; 16];
-        let ctx = crate::exec::bench_replay_tests::job_of((other.clone(), receipt.clone())).ctx;
+        // a carrier context of the replay's namespace (it scopes only the marker write, which this test makes none of)
+        let ctx = crate::exec::bench_replay_tests::job_of(crate::exec::bench_replay_tests::meta(
+            crate::exec::bench_replay_tests::BUCKET,
+            b"no/such/key",
+            1,
+            100,
+        ))
+        .ctx;
         ack.held.note(&ctx, [0xA7; 16], &other, &receipt);
         assert_eq!(
             code_of(resolve()),

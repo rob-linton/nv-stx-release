@@ -131,10 +131,17 @@ fn unavailable(why: &'static str, e: &MdError) -> NvStxError {
     held_refusal()
 }
 
+/// The `Retry-After` a held key's 503 carries, in milliseconds (SEAM-20 §3.20: the S3 rendering sends `Retry-After`
+/// for `MD_AUTHORITY_UNAVAILABLE` only with a known hint). A returning node resolves its held keys in its background
+/// pass, so a client retrying after a second finds most of them resolved.
+pub const HELD_RETRY_AFTER_MS: u32 = 1_000;
+
 /// The retryable refusal a held key's not-found read answers (S3 503 with `Retry-After`).
 #[must_use]
 pub fn held_refusal() -> NvStxError {
-    NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()
+    NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE)
+        .retry_after(HELD_RETRY_AFTER_MS)
+        .build()
 }
 
 #[cfg(test)]
@@ -292,6 +299,10 @@ mod tests {
     #[test]
     fn s623_majb_a_not_found_read_answers_from_the_marker() {
         let fail = || NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build();
+        // the held refusal is retryable and carries its Retry-After hint (S3 renders 503 + Retry-After)
+        let held = held_refusal();
+        assert_eq!(held.code(), md::MD_AUTHORITY_UNAVAILABLE);
+        assert!(held.retry_after().is_some());
         assert_eq!(
             not_found_answer(Ok(None), Err(fail())).ok(),
             Some(NotFound::Absent)

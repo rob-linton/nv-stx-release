@@ -154,6 +154,18 @@ impl MetaError {
         }
     }
 
+    /// (S6.23 MAJOR-B) The `Retry-After` hint, in milliseconds, of a peer's refusal whose code `c` the lb passes to the
+    /// client as is (CP-019's held-key 503, `MD_AUTHORITY_UNAVAILABLE`, carries one). `None` for any other answer, and
+    /// for a peer code the lb rewrote, so a hint never rides on a code it was not sent with.
+    pub(crate) fn retry_after_for(&self, c: ErrorCode) -> Option<u32> {
+        match self {
+            MetaError::Peer { error, .. } if error.code == c => {
+                error.retry_after.map(|r| r.as_millis())
+            }
+            _ => None,
+        }
+    }
+
     /// The answer is `ResolveRead`'s concealed refusal of a key with no current version (SEAM-03 §3.16 item (f): an
     /// absent head, or one whose `current` is empty after a DELETE).
     pub(crate) fn is_not_found(&self) -> bool {

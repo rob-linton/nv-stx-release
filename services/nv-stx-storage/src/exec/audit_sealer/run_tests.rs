@@ -238,6 +238,11 @@ pub(crate) struct Mem {
     /// every read and guard of the transaction, so G3 is decided first): a commit whose write set is not withdraw-only
     /// (`fence_exemption::withdraw_only`) answers `MD_INSTANCE_FENCED` with nothing written. `false`: no fence.
     pub(crate) fenced: std::sync::atomic::AtomicBool,
+    /// S6.23 MAJOR-B: the process's verified `(node, instance)` as CP-019 knows them (its membership fence's node, the
+    /// instance `bind_member_instance` bound): a `HeldKeyMarker` scope's commit is checked by CP-019's own
+    /// `held_marker::marker_only` against them (refused `MD_SCOPE_VIOLATION` otherwise, fenced or not), and such a set
+    /// alone passes the fence. `None`: nothing bound, every marker write refused.
+    pub(crate) marker_holder: Mutex<Option<([u8; 16], [u8; 16])>>,
     /// S6.23 (XO ruling on Q4): every transaction's start timestamp (a DELETE's order stamp); 0 answers 1, as before.
     pub(crate) start_ts: std::sync::atomic::AtomicU64,
     /// S6.23 (the md.cleared_at gate, C1): the ClusterMembership record revision a transaction reads
@@ -968,8 +973,45 @@ impl MemTxn<'_> {
                     m.body().encode_body(&mut body)?;
                     set.push((m.key().encode(&self.scope)?, Some(body), true));
                 }
-                // S6.23 (XO design B): the membership fence, as CP-019's commit checks it, with its one exemption
-                if self.mem.fenced.load(Ordering::SeqCst) {
+                // S6.23 MAJOR-B: a HeldKeyMarker scope commits only this process's markers, as CP-019 checks them
+                let markers_only = if self.scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::HeldKeyMarker
+                {
+                    use nv_stx_cp_019_tikv_metadata::held_marker::{MarkerWrite, marker_only};
+                    let holder = *self.mem.marker_holder.lock().unwrap();
+                    let ns = (
+                        self.scope
+                            .tenant_id()
+                            .map(|t| *t.as_bytes())
+                            .unwrap_or_default(),
+                        self.scope
+                            .namespace_id()
+                            .map(|n| *n.as_bytes())
+                            .unwrap_or_default(),
+                    );
+                    if marker_only(
+                        set.iter().map(|(k, v, _)| MarkerWrite {
+                            key: k,
+                            put: v.as_deref(),
+                        }),
+                        ns,
+                        holder.map(|h| h.0),
+                        holder.map(|h| h.1),
+                    )
+                    .is_err()
+                    {
+                        return Err(nv_stx_errors::NvStxError::builder(
+                            nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                        )
+                        .build());
+                    }
+                    true
+                } else {
+                    false
+                };
+                // S6.23 (XO design B): the membership fence, as CP-019's commit checks it, with its one exemption (and
+                // S6.23 MAJOR-B's: the process's own markers)
+                if self.mem.fenced.load(Ordering::SeqCst) && !markers_only {
                     use nv_stx_cp_019_tikv_metadata::fence_exemption::{
                         FencedWrite, withdraw_only,
                     };

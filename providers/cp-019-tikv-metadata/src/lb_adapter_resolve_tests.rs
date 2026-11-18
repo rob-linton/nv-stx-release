@@ -1489,6 +1489,9 @@ fn s623_majb_a_held_key_reads_503_its_neighbours_and_absent_keys_404() {
                 created_on_empty: false,
                 members: vec![Member {
                     state: s as i32,
+                    instance_generation: 3,
+                    protocol: 1,
+                    fenced_at_generation: if s == MemberState::Fenced { 3 } else { 0 },
                     ..Member::seeded(holder)
                 }],
             };

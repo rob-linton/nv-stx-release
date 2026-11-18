@@ -1399,9 +1399,11 @@ fn s623_m6b2_a_real_withdraw_only_batch_passes_the_fence_exemption() {
     use nv_stx_cp_019_tikv_metadata::fence_exemption::{FencedWrite, withdraw_only};
     let mem = Mem::default();
     let job = job_of(meta(BUCKET, b"k1", 1, 100));
+    // the released start's reconcile (its FINAL not written yet: still fenced), as `MdReplay` runs it
     let released = Proc {
         lock: Some(nv_stx_errors::md::MD_INSTANCE_FENCED),
         withdraws: true,
+        rc: first_pass(),
         ..Proc::new(&mem)
     };
     ReplayPort::withdraw_superseded(&released, &job).unwrap();
@@ -2632,13 +2634,88 @@ mod majb {
             Err(e) => s3_of(&e).1,
         }
     }
+
+    /// X's process instance (its MemberLease `instance`).
+    pub(super) const X_INSTANCE: [u8; 16] = [0x2B; 16];
+
+    /// X as the marker writer: its node, its instance, its lease row's generation.
+    pub(super) fn x_holder() -> crate::exec::held_keys::Holder {
+        crate::exec::held_keys::Holder {
+            node: X,
+            instance: X_INSTANCE,
+            generation: 3,
+        }
+    }
+
+    /// X binds its node and instance to CP-019's fence (the double's `marker_holder`, as `bind_member_instance`).
+    pub(super) fn bind_x(mem: &Mem) {
+        *mem.marker_holder.lock().unwrap() = Some((X, X_INSTANCE));
+    }
+
+    /// X writes its held keys' HeldKeyMarker rows (the product `write_markers` over the store).
+    pub(super) fn write_markers(
+        mem: &Mem,
+        keys: &HeldKeys,
+        holder: crate::exec::held_keys::Holder,
+    ) -> Result<usize, NvStxError> {
+        block_on(crate::exec::held_keys::write_markers(mem, keys, holder))
+    }
+
+    /// The HeldKeyMarker of `key` in the namespace of `job`'s context, as a reader reads it.
+    pub(super) fn marker_of(
+        mem: &Mem,
+        job: &Job,
+        key: &[u8],
+    ) -> Option<nv_stx_metadata::records::held_key_marker::HeldKeyMarker> {
+        let scope = MetadataScope::from_verified(&job.ctx, ScopePurpose::ObjectIo).unwrap();
+        mem.get::<nv_stx_metadata::records::held_key_marker::HeldKeyMarker>(
+            &scope,
+            &nv_stx_metadata::authority::HeldKeyMarkerKey {
+                bucket: tid(BUCKET),
+                key: ObjectKey::from_wire_bytes(key).unwrap(),
+            },
+        )
+    }
+
+    /// How many HeldKeyMarker rows the store holds (any namespace).
+    pub(super) fn marker_rows(mem: &Mem) -> usize {
+        mem.rows
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| {
+                nv_stx_metadata::key::read_header(k).is_ok_and(|(h, _)| {
+                    h.family == nv_stx_metadata::authority::FAMILY_HELD_KEY_MARKER
+                })
+            })
+            .count()
+    }
+
+    /// Y's GET of `key` (a node that holds nothing itself): 200 when a version is published, else what CP-019's
+    /// not-found path answers from the key's marker (`held_marker::not_found_answer`, the record listing X as not
+    /// Removed): 503 for a held key, 404 for any other.
+    pub(super) fn y_reads(mem: &Mem, job: &Job, key: &[u8]) -> u16 {
+        use nv_stx_cp_019_tikv_metadata::held_marker::{NotFound, not_found_answer};
+        if object_of(mem, job, key).is_some() {
+            return 200;
+        }
+        match not_found_answer(Ok(marker_of(mem, job, key)), Ok(None)) {
+            Ok(NotFound::Held) => {
+                s3_of(&nv_stx_cp_019_tikv_metadata::held_marker::held_refusal()).1
+            }
+            Ok(NotFound::Absent | NotFound::RemovedHolder) => 404,
+            Err(e) => s3_of(&e).1,
+        }
+    }
 }
 
 /// S6.23 MAJOR-B (a): X answered k1 and k2 one-sync, was killed and released, and returns. Its fenced first pass holds
 /// both. The rejoin does not commit within the cap (`wait_rejoin` bound runs out): the write gate opens, and meanwhile
 /// a ResolveRead of k1 answers 503 on X (its own held set), never 404. The rejoin then commits: the background pass
 /// replays ONLY the held carriers in memory (`Reconcile::background`), both publish, each key's gate opens, and k1 reads
-/// 200 with X's bytes. (Y's half: the HeldKeyMarker read, H2 ruled (A).)
+/// 200 with X's bytes. Y's half (H2 ruled (A)): X wrote both keys' HeldKeyMarker rows under its fence before the
+/// rejoin, so Y reads both 503 (never 404) and an unheld key 404; each marker goes with its key's publication, and Y
+/// then reads 200.
 #[test]
 fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_then_200_once_resolved_in_the_background() {
     use majb::*;
@@ -2655,6 +2732,10 @@ fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_then_200_once_resolved_in
     let counts = final_of(&first, &r);
     assert_eq!((r.held, counts.late_published), (2, 2));
     assert_eq!(keys.count(), 2, "both held keys noted");
+    // before the rejoin, still fenced: X writes its held keys' markers (the narrow exemption)
+    bind_x(&mem);
+    assert_eq!(write_markers(&mem, &keys, x_holder()).unwrap(), 2);
+    assert_eq!(marker_rows(&mem), 2);
     // the cap: the rejoin has not committed (a new process's lease, not yet acquired)
     let lease = crate::exec::writer_lease::WriterLease::new(
         true,
@@ -2671,8 +2752,14 @@ fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_then_200_once_resolved_in
     let scope = live().scope;
     for key in [&b"k1"[..], b"k2"] {
         assert_eq!(reads(&keys, &scope, key), 503, "on X");
+        assert_eq!(y_reads(&mem, &reader, key), 503, "on Y, never 404");
     }
     assert_eq!(reads(&keys, &scope, b"k3"), 404, "a key X does not hold");
+    assert_eq!(
+        y_reads(&mem, &reader, b"k3"),
+        404,
+        "Y: a key X does not hold"
+    );
     assert_eq!(
         object_of(&mem, &reader, b"k1"),
         None,
@@ -2703,14 +2790,22 @@ fn s623_majb_a_after_the_cap_a_held_key_reads_503_on_x_then_200_once_resolved_in
             "{g}: 200 with its bytes"
         );
         assert_eq!(reads(&keys, &scope, key), 404, "X: no longer held");
+        assert_eq!(y_reads(&mem, &reader, key), 200, "{g}: Y reads it");
+        assert!(marker_of(&mem, &reader, key).is_none(), "{g}: marker gone");
     }
+    assert_eq!(
+        marker_rows(&mem),
+        0,
+        "each marker went with its publication"
+    );
     assert_eq!(keys.counters().1, 2, "every 503 counted");
 }
 
 /// S6.23 MAJOR-B (b), the fail-safe MAJOR-A case: X leaves, Y is added with no capabilities row (the md.cleared_at gate
 /// closed), X returns: its brand-new key k (absent head) cannot be ordered, so it is held_unresolved in the first pass
-/// AND in the second; it reads 503 (never 404) on X, counted (WARN), and stays held (the gate never opens it). (Y's
-/// half: the HeldKeyMarker read, H2 ruled (A).)
+/// AND in the second; it reads 503 (never 404) on X, counted (WARN), and stays held (the gate never opens it). Y's
+/// half (H2 ruled (A)): k's marker, written before the rejoin, stays (nothing resolved k), so Y reads k 503 and its
+/// neighbours 404.
 #[test]
 fn s623_majb_b_a_held_unresolved_new_key_reads_503_not_404() {
     use majb::*;
@@ -2732,6 +2827,9 @@ fn s623_majb_b_a_held_unresolved_new_key_reads_503_not_404() {
     let r1 = replay(&first, &live(), carriers(), 10);
     let counts = final_of(&first, &r1);
     assert_eq!(counts.held_unresolved, 1);
+    // before the rejoin, still fenced: X writes k's marker
+    bind_x(&mem);
+    assert_eq!(write_markers(&mem, &keys, x_holder()).unwrap(), 1);
     mem.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
     let second = Proc {
         keys: Some(Arc::clone(&keys)),
@@ -2752,6 +2850,181 @@ fn s623_majb_b_a_held_unresolved_new_key_reads_503_not_404() {
     assert_eq!(reads(&keys, &scope, b"k"), 503, "on X, never 404");
     assert_eq!(reads(&keys, &scope, b"k2"), 404, "its neighbour");
     assert_eq!(keys.counters().1, 1, "counted");
+    // Y: the held_unresolved key alone reads 503 (its marker stays: nothing resolved it); its neighbours 404
+    assert_eq!(y_reads(&mem, &reader, b"k"), 503, "on Y, never 404");
+    for key in [&b"k2"[..], b"j", b"k/"] {
+        assert_eq!(y_reads(&mem, &reader, key), 404, "Y: a neighbour");
+    }
+    assert_eq!(marker_rows(&mem), 1);
+}
+
+/// S6.23 MAJOR-B (H2 ruled (A); nv-stx5's yes, item 2), the narrow fence exemption, security-relevant. X is released
+/// (its fence refuses every commit but the withdraw-only batch) and its first pass holds k1 and k2. DENY: with no
+/// instance bound, a marker of another node, or another instance, the marker write is refused (`MD_SCOPE_VIOLATION`)
+/// with nothing written; a write of another family (ObjectHead `0x10`) under the `HeldKeyMarker` scope is refused by the
+/// scope gate. ALLOW: its own markers are written under the fence, then the rejoin (the fence lifts) and the background
+/// pass resolve both keys: k1's publication deletes k1's marker IN THE SAME TRANSACTION as its head; k2, superseded by
+/// Y's newer PUT meanwhile, is withdrawn and its marker goes with the withdrawal.
+#[test]
+fn s623_majb_exemption_a_fenced_x_writes_only_its_own_markers_then_rejoins() {
+    use majb::*;
+    use nv_stx_metadata::authority::{GuardedTxn, MetadataAuthority, TxnOptions};
+    let mem = Mem::default();
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    let keys = Arc::new(crate::exec::held_keys::HeldKeys::default());
+    mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = Proc {
+        keys: Some(Arc::clone(&keys)),
+        ..released(&mem, first_pass())
+    };
+    let r = replay(
+        &first,
+        &live(),
+        vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 110)],
+        10,
+    );
+    assert_eq!(r.held, 2);
+    let refused = |r: Result<usize, NvStxError>, what: &str| {
+        assert_eq!(
+            r.expect_err(what).code(),
+            nv_stx_errors::md::MD_SCOPE_VIOLATION,
+            "{what}"
+        );
+        assert_eq!(marker_rows(&mem), 0, "{what}: nothing written");
+    };
+    // DENY: nothing bound; another node; another instance
+    refused(write_markers(&mem, &keys, x_holder()), "no bound instance");
+    bind_x(&mem);
+    let mut other = x_holder();
+    other.node = Y;
+    refused(write_markers(&mem, &keys, other), "a marker naming Y");
+    let mut other = x_holder();
+    other.instance = [0x3C; 16];
+    refused(
+        write_markers(&mem, &keys, other),
+        "a marker naming another instance",
+    );
+    // DENY: another family under the marker scope (the scope gate, before the store)
+    let scope = MetadataScope::for_held_key_marker(&reader.ctx, tid(0xE1));
+    let mut t = block_on(mem.begin(&scope, TxnOptions::publication(scope.deadline()))).unwrap();
+    let head = ObjectHeadKey {
+        bucket: tid(BUCKET),
+        key: ObjectKey::from_wire_bytes(b"k1").unwrap(),
+    };
+    assert_eq!(
+        t.put::<ObjectHead>(&head, &ObjectHead::default())
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION,
+        "an ObjectHead put under the marker scope"
+    );
+    drop(t);
+    assert_eq!(marker_rows(&mem), 0);
+    // ALLOW: X's own markers, through the fence
+    assert_eq!(write_markers(&mem, &keys, x_holder()).unwrap(), 2);
+    let m = marker_of(&mem, &reader, b"k1").expect("k1's marker");
+    assert_eq!(
+        (m.node.as_slice(), m.instance.as_slice(), m.generation),
+        (&X[..], &X_INSTANCE[..], 3)
+    );
+    assert!(m.at_tso != 0 && m.carrier.len() == 16);
+    // the rejoin: the fence lifts; Y's newer PUT of k2 lands before the background pass
+    mem.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        // a client PUT on Y (the live arm: it never touches a marker)
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        crate::exec::bench_ack::publish_settled(
+            &Proc::new(&mem),
+            rt.handle(),
+            &job_of(meta(BUCKET, b"k2", 9, 200)),
+        )
+        .unwrap();
+    }
+    assert!(
+        marker_of(&mem, &reader, b"k2").is_some(),
+        "Y's PUT leaves X's marker"
+    );
+    let bg = Proc {
+        keys: Some(Arc::clone(&keys)),
+        ..released(
+            &mem,
+            Reconcile {
+                background: true,
+                ..second_pass()
+            },
+        )
+    };
+    let only_k1 = keys
+        .metas_of(&HELD_ALLOCATION)
+        .into_iter()
+        .filter(|(m, _)| m.key == b"k1")
+        .collect();
+    let r = replay(&bg, &live(), only_k1, 20);
+    assert_eq!(r.published, 1);
+    // k1's marker was deleted in the very transaction that published its head
+    let marker_family = nv_stx_metadata::authority::FAMILY_HELD_KEY_MARKER;
+    let family = |k: &[u8]| nv_stx_metadata::key::read_header(k).map(|(h, _)| h.family);
+    let last = mem.last_writes.lock().unwrap().clone();
+    assert!(
+        last.iter()
+            .any(|(k, v, _)| v.is_none() && family(k) == Ok(marker_family)),
+        "the marker delete is in the publication's write set"
+    );
+    assert!(
+        last.iter().any(|(k, v, _)| v.is_some()
+            && family(k) == Ok(nv_stx_metadata::authority::FAMILY_OBJECT_HEAD)),
+        "with its head"
+    );
+    assert!(marker_of(&mem, &reader, b"k1").is_none());
+    // k2: superseded by Y's version, withdrawn, its marker gone with the withdrawal
+    let rest = keys.metas_of(&HELD_ALLOCATION);
+    let r = replay(&bg, &live(), rest, 30);
+    assert_eq!(r.reconciled_superseded, 1, "{r:?}");
+    assert!(
+        marker_of(&mem, &reader, b"k2").is_none(),
+        "k2's marker gone"
+    );
+    assert_eq!(marker_rows(&mem), 0);
+    assert!(keys.is_empty());
+}
+
+/// S6.23 MAJOR-B (nv-stx5's yes, item 3): a restart that re-holds the same key upserts its one marker. Process 1 holds
+/// k1 and writes its marker, and dies before its rejoin; process 2 (another instance) holds k1 again and writes it
+/// again: exactly ONE marker row, now naming process 2's instance.
+#[test]
+fn s623_majb_a_restart_re_holding_the_same_key_leaves_one_marker() {
+    use majb::*;
+    let mem = Mem::default();
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let start = |instance: [u8; 16]| {
+        let keys = Arc::new(crate::exec::held_keys::HeldKeys::default());
+        let p = Proc {
+            keys: Some(Arc::clone(&keys)),
+            ..released(&mem, first_pass())
+        };
+        let r = replay(&p, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 10);
+        assert_eq!(r.held, 1);
+        *mem.marker_holder.lock().unwrap() = Some((X, instance));
+        let holder = crate::exec::held_keys::Holder {
+            instance,
+            ..x_holder()
+        };
+        assert_eq!(write_markers(&mem, &keys, holder).unwrap(), 1);
+    };
+    start(X_INSTANCE);
+    assert_eq!(marker_rows(&mem), 1);
+    start([0x4D; 16]);
+    assert_eq!(marker_rows(&mem), 1, "a re-hold upserts the same row");
+    assert_eq!(
+        marker_of(&mem, &reader, b"k1").unwrap().instance,
+        vec![0x4D; 16],
+        "the restart's instance"
+    );
+    assert_eq!(y_reads(&mem, &reader, b"k1"), 503);
 }
 
 /// S6.23 MAJOR-B (c): after the cap, X's own PUT, DELETE and Complete of a held key answer 503 (retryable) until it
