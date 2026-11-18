@@ -206,7 +206,7 @@ pub(crate) fn system_admin_check(
     }
 }
 
-fn detailed(c: nv_stx_errors::ErrorCode, detail: String) -> MdError {
+pub(crate) fn detailed(c: nv_stx_errors::ErrorCode, detail: String) -> MdError {
     NvStxError::builder(c)
         .source(MembershipDetail(detail))
         .build()
@@ -489,13 +489,27 @@ impl TikvAuthority {
             },
             d,
         );
-        let (outcome, writes) = match applied {
+        let (outcome, mut writes) = match applied {
             Ok(a) => a,
             Err(e) => {
                 let _ = txn.rollback().await;
                 return Err(e);
             }
         };
+        // S6.23 (b2): a declare that adds the node's entry is an add under the S6.23 floor: the joiner's capabilities
+        // row is checked (and its added_tso written) in this transaction, or nothing is written
+        if op == AdminOp::Declare && outcome.changed && !outcome.replayed {
+            let tso = txn.start_timestamp().version();
+            match TikvAuthority::join_floor_writes(&mut txn, &[d.node.as_bytes().to_vec()], tso)
+                .await
+            {
+                Ok(w) => writes.extend(w),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            }
+        }
         if writes.is_empty() {
             let _ = txn.rollback().await;
             return Ok(outcome);

@@ -209,6 +209,7 @@ pub fn route(
     }
     // SEAM-14 INV-AUZ-62: the production pre-check; the owner decision is CP-019's (security_profile module docs)
     let answer = match request.operation.as_str() {
+        // SEAM-14 INV-AUZ-62: the production pre-check; the owner decision is CP-019's (security_profile module docs)
         security_profile::OPERATION => {
             security_profile::update(&request, &TenantHomePrecheck, forward)
         }
@@ -221,6 +222,12 @@ pub fn route(
         // (S4.2-C) the System super-admin grant: a system-home pre-check, then CP-019's in-transaction decision
         crate::system_role_bindings::OPERATION => {
             crate::system_role_bindings::create(&request, forward)
+        }
+        // S2.7 task 3 slice 1: the bucket owner's binding create (owner decision CP-019's, plugin_binding module docs)
+        crate::plugin_binding::OPERATION => crate::plugin_binding::create(&request, forward),
+        // S2.7 task 3 slice 1: the tenant root's installation create (decided by CP-019, tenant_installation docs)
+        crate::tenant_installation::OPERATION => {
+            crate::tenant_installation::create(&request, forward)
         }
         _ => return handle(family, method, body),
     };

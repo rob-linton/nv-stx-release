@@ -8,7 +8,8 @@
 //! unhealthy probe (`runner::stop_reason`, the window stop rule). `run-host --plan <p> --ssh-config <cfg>
 //! --host-alias <a>` runs one generic-host plan on an EC2 bed over one SSH hop with a pinned host key (D35 phase 1,
 //! SEAM-01 §3.22): a read-only preflight observes the bed's write cache, instance type and virtualization first, and a
-//! bed that differs from the plan runs nothing. Scenarios are never `#[test]` functions, so
+//! bed that differs from the plan runs nothing. `publish-out --dir <out>/<run_id>` publishes a run an earlier `--out`
+//! wrote, through the same `publish` scan and checks as `--publish`. Scenarios are never `#[test]` functions, so
 //! `cargo test --workspace` cannot report a vacuous pass for a missing card.
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
@@ -368,6 +369,72 @@ fn write_out(dir: &std::path::Path, record_json: &str, blobs: &[Blob]) -> std::i
     Ok(())
 }
 
+/// `publish-out`: publishes, under `root`, a run an earlier `run`/`run-host --out` wrote with `write_out`. The record is
+/// `<dir>/run-record.unpublished.json` and its `run_id` must be the directory's name; every other entry is one blob named
+/// by its file name, byte-exact. A missing or unparsable record, a name mismatch, or a subdirectory, symlink or other
+/// non-regular entry is refused before anything is written; the rest is `publish`'s (scan, `raw_results`,
+/// `secrets_removed`, validate, never rewrite).
+fn publish_out(root: &std::path::Path, dir: &std::path::Path) -> Result<PathBuf, Vec<String>> {
+    const RECORD: &str = "run-record.unpublished.json";
+    let rec_path = dir.join(RECORD);
+    let text = std::fs::read_to_string(&rec_path)
+        .map_err(|e| vec![format!("{}: {e}", rec_path.display())])?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| vec![format!("{}: not JSON: {e}", rec_path.display())])?;
+    let rec = nv_stx_testkit::evidence::parse(&value)
+        .map_err(|e| vec![format!("{}: {e}", rec_path.display())])?;
+    if dir.file_name().and_then(|n| n.to_str()) != Some(rec.run_id.as_str()) {
+        return Err(vec![format!(
+            "run_id `{}` is not the directory name of {}",
+            rec.run_id,
+            dir.display()
+        )]);
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| vec![format!("{}: {e}", dir.display())])?;
+    let (mut blobs, mut errs) = (Vec::new(), Vec::new());
+    for ent in entries {
+        let ent = match ent {
+            Ok(x) => x,
+            Err(e) => {
+                errs.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let path = ent.path();
+        // `DirEntry::file_type` does not follow symlinks: a link is refused, never read through.
+        match ent.file_type() {
+            Ok(ft) if ft.is_file() => {}
+            Ok(_) => {
+                errs.push(format!(
+                    "{}: not a regular file (subdirectory, symlink or special file)",
+                    path.display()
+                ));
+                continue;
+            }
+            Err(e) => {
+                errs.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        }
+        let Some(name) = ent.file_name().to_str().map(str::to_owned) else {
+            errs.push(format!("{}: file name is not UTF-8", path.display()));
+            continue;
+        };
+        if name == RECORD {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => blobs.push(Blob { name, bytes }),
+            Err(e) => errs.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    blobs.sort_by(|a, b| a.name.cmp(&b.name));
+    publish(root, rec, &blobs)
+}
+
 /// The published name of a fetched or bound file: raw JSON becomes `<name>.json.raw` (SEAM-01 0.65), so `cargo xtask
 /// evidence validate` never reads a guard result, provenance block or bound build record as a record.
 fn blob_name(n: &str) -> String {
@@ -376,6 +443,60 @@ fn blob_name(n: &str) -> String {
     } else {
         n.to_owned()
     }
+}
+
+/// `scenario run`'s flags that take a value (the next argument).
+const SCENARIO_VALUE_FLAGS: &[&str] = &[
+    "--endpoint",
+    "--host",
+    "--ca",
+    "--creds",
+    "--bucket",
+    "--out",
+    "--region",
+    "--level",
+    "--dev-limitation",
+    "--source-revision",
+    "--step-timeout-s",
+    "--actor",
+    "--mgmt",
+    "--mgmt-actor",
+    "--var",
+    "--probes",
+    "--fault-controller",
+    "--nvstxctl",
+    // taken out with its value before this check (`scenario_cmd`): its value is nv-stxctl's, never this command's
+    "--nvstxctl-arg",
+];
+/// `scenario run`'s flags that take no value.
+const SCENARIO_SWITCHES: &[&str] = &["--dry-run-faults"];
+
+/// Why `scenario run`'s arguments after `<scenario.toml>` are refused, if they are: an argument that is not a known
+/// flag, a value flag without its value, or a switch given a value. Nothing has run when this refuses.
+fn scenario_args_refusal(rest: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if SCENARIO_SWITCHES.contains(&a) {
+            i += 1;
+        } else if SCENARIO_VALUE_FLAGS.contains(&a) {
+            if rest.get(i + 1).is_none() {
+                return Some(format!("{a} needs a value"));
+            }
+            i += 2;
+        } else if a.starts_with("--") && a.len() <= 64 {
+            return Some(format!(
+                "unknown flag `{a}`: refused, nothing ran (a fault-injection driver fails closed)"
+            ));
+        } else {
+            // a stray value is not echoed: it could be a credential typed in the wrong place
+            return Some(format!(
+                "unexpected argument at position {} after <scenario.toml>: refused, nothing ran",
+                i + 1
+            ));
+        }
+    }
+    None
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -651,7 +772,15 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      [--mgmt-actor <name>=<https://host[:port]>,<0600 token file>]... (with [[actor]]), under the same --ca, and \
      [--var <name>=<value>]...\n       \
      [--probes <probes.toml>] runs the standard health probes (the `probes run` config: thermal guard, clock offset, \
-     ...) before and after the scenario; any that is not healthy makes the run NoData";
+     ...) before and after the scenario; any that is not healthy makes the run NoData\n       \
+     fault steps (class = \"tier-b\") need --fault-controller <path>: the external lab fault controller, run as \
+     `<path> status|<action> <controller> <target>` (argv, no shell, bounded by --step-timeout-s); \
+     [--dry-run-faults] runs every precheck and fires nothing (the run is then HarnessFailure, never Pass, and its \
+     record is labelled fault-dry-run)\n       \
+     ctl steps (class = \"tier-b\") need --nvstxctl <path> and take [--nvstxctl-arg <arg>]... (nv-stxctl's target \
+     and session, e.g. --nvstxctl-arg --profile --nvstxctl-arg <name>), run as `<path> <words> <nvstxctl-args> \
+     <step args>` (argv, no shell, stdin closed, bounded by --step-timeout-s; arguments never recorded)\n       \
+     any other argument is refused before anything runs (exit 2)";
 
 /// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
 /// `steps.json.raw` into `--out`. Exit 0 Pass, 1 ProductFailure, 2 usage, 3 NoData or HarnessFailure, 4 Unsupported;
@@ -661,7 +790,13 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
 /// task 3) under the shared `--ca`; the bound set must be exactly the declared one. `mgmt` steps (S2.9 part A) go to
 /// the management endpoint of `--mgmt <url>,<token file>` or, per actor, `--mgmt-actor <name>=<url>,<token file>`,
 /// under the same `--ca`; the session token comes only from its 0600 file (`mgmt::read_secret_file`) and is never
-/// printed. `--var <name>=<value>` seeds a placeholder.
+/// printed. `--var <name>=<value>` seeds a placeholder. A tier-B scenario's `fault` steps (WP-D4-02 task 3) go to the
+/// external lab fault controller of `--fault-controller <path>`, required when the scenario has a fault step and
+/// refused when it has none; `--dry-run-faults` (only with it) runs the prechecks and fires nothing, and such a run
+/// exits 3, never 0 (`scenario::run` module docs). Its `ctl` steps run the nv-stxctl of `--nvstxctl <path>`, required
+/// when the scenario has a ctl step and refused when it has none, with every `--nvstxctl-arg <arg>` (only with it):
+/// those pairs are taken out of the argv before any other flag is read, so a bound `--endpoint` or `--ca` is never
+/// read as this command's own.
 fn scenario_cmd(args: &[String]) -> ExitCode {
     use nv_stx_scenarios::mgmt;
     use nv_stx_scenarios::s3load::tls;
@@ -672,12 +807,33 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
         eprintln!("nv-stx-scenarios scenario: {e}\nusage: {SCENARIO_USAGE}");
         ExitCode::from(2)
     };
+    // WP-D4-02 task 3: nv-stxctl's bound arguments, out of the argv first (their values may be this command's flags)
+    let mut nvstxctl_args = Vec::new();
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--nvstxctl-arg" {
+            match it.next() {
+                Some(v) => nvstxctl_args.push(v.clone()),
+                None => return usage("--nvstxctl-arg needs a value"),
+            }
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let args = &rest[..];
     let (Some("run"), Some(path)) = (
         args.get(2).map(String::as_str),
         args.get(3).filter(|p| !p.starts_with("--")),
     ) else {
         return usage("expected `scenario run <scenario.toml>`");
     };
+    // XO 17 Nov 2026 (#2902 M2, MAJOR): a fault-injection driver fails closed on an argument it does not know (a
+    // mistyped `--dry-run-faults` must never let real faults fire); checked before the scenario is read or anything
+    // is sent
+    if let Some(e) = scenario_args_refusal(&args[4..]) {
+        return usage(&e);
+    }
     /// The single endpoint, or one per declared `[[actor]]`.
     enum Bound {
         Single(run::Endpoint),
@@ -868,6 +1024,73 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                 Some(nv_stx_scenarios::probes::host_probes(text)?)
             }
         };
+        // WP-D4-02 task 3: the external lab fault controller, bound only where the scenario has fault steps
+        let has_faults = sc
+            .steps
+            .iter()
+            .any(|s| s.op == nv_stx_scenarios::scenario::Op::Fault);
+        let dry_run_faults = args.iter().any(|a| a == "--dry-run-faults");
+        let fault_controller = match arg(args, "--fault-controller") {
+            None if has_faults => {
+                return Err(
+                    "the scenario has fault steps: bind the lab fault controller with --fault-controller <path>"
+                        .to_owned(),
+                );
+            }
+            None if dry_run_faults => {
+                return Err("--dry-run-faults needs --fault-controller <path>".to_owned());
+            }
+            None => None,
+            Some(_) if !has_faults => {
+                return Err(
+                    "--fault-controller: the scenario has no fault step (class = \"tier-b\" only)"
+                        .to_owned(),
+                );
+            }
+            Some(p) => {
+                use std::os::unix::fs::PermissionsExt;
+                let p = PathBuf::from(p);
+                let meta = std::fs::metadata(&p)
+                    .map_err(|e| format!("--fault-controller {}: {e}", p.display()))?;
+                if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                    return Err(format!(
+                        "--fault-controller {}: not an executable file",
+                        p.display()
+                    ));
+                }
+                Some(p)
+            }
+        };
+        // WP-D4-02 task 3: nv-stxctl, bound only where the scenario has ctl steps
+        let has_ctl = sc
+            .steps
+            .iter()
+            .any(|s| s.op == nv_stx_scenarios::scenario::Op::Ctl);
+        let nvstxctl = match arg(args, "--nvstxctl") {
+            None if has_ctl => {
+                return Err(
+                    "the scenario has ctl steps: bind nv-stxctl with --nvstxctl <path>".to_owned(),
+                );
+            }
+            None if !nvstxctl_args.is_empty() => {
+                return Err("--nvstxctl-arg needs --nvstxctl <path>".to_owned());
+            }
+            None => None,
+            Some(_) if !has_ctl => {
+                return Err(
+                    "--nvstxctl: the scenario has no ctl step (class = \"tier-b\" only)".to_owned(),
+                );
+            }
+            Some(p) => {
+                use std::os::unix::fs::PermissionsExt;
+                let p = PathBuf::from(p);
+                let meta = std::fs::metadata(&p).map_err(|e| format!("--nvstxctl: {e}"))?;
+                if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                    return Err("--nvstxctl: not an executable file".to_owned());
+                }
+                Some(p)
+            }
+        };
         let opts = run::Options {
             level,
             source_revision,
@@ -876,6 +1099,10 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             vars,
             mgmt: mgmt_bound,
             host_probes,
+            fault_controller,
+            dry_run_faults,
+            nvstxctl,
+            nvstxctl_args: nvstxctl_args.clone(),
         };
         let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
         Ok((sc, bound, opts, out))
@@ -960,6 +1187,7 @@ fn main() -> ExitCode {
             "usage: nv-stx-scenarios run --plan <plan.json> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>] [--publish]\n       \
              nv-stx-scenarios run-set --set <file> --ssh-config <cfg> [--nvme-t2-idle-rate <s/s>] [--out <dir>]\n       \
              nv-stx-scenarios run-host --plan <plan.json> --ssh-config <cfg> --host-alias <alias> [--out <dir>] [--publish]\n       \
+             nv-stx-scenarios publish-out --dir <out-dir>/<run_id>\n       \
              nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
              nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>\n       \
@@ -1038,6 +1266,21 @@ fn main() -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
+    }
+    if sub == Some("publish-out") {
+        let Some(dir) = arg(&args, "--dir") else {
+            return usage();
+        };
+        return match publish_out(std::path::Path::new("."), std::path::Path::new(&dir)) {
+            Ok(published) => {
+                println!("published {}", published.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("nv-stx-scenarios: not published: {}", e.join("; "));
+                ExitCode::from(1)
+            }
+        };
     }
     if args.get(1).map(String::as_str) == Some("publish-bundle") {
         let Some(name) = arg(&args, "--name") else {
@@ -1144,17 +1387,45 @@ fn run_host_cmd(args: &[String]) -> ExitCode {
         "run-host: {}",
         String::from_utf8_lossy(&window.bytes).trim()
     );
-    match host_preflight(&mut plan, &mut t) {
-        Ok(f) => eprintln!(
-            "run-host: {alias}: write_cache {}, instance type {:?}, virtualization {}",
-            f.write_cache, f.instance_type, f.virtualization
-        ),
+    let facts = match host_preflight(&mut plan, &mut t) {
+        Ok(f) => {
+            eprintln!(
+                "run-host: {alias}: write_cache {}, instance type {:?}, virtualization {}",
+                f.write_cache, f.instance_type, f.virtualization
+            );
+            f
+        }
         Err(e) => {
             eprintln!("nv-stx-scenarios: run-host {alias}: {e}; nothing was run");
             return ExitCode::from(2);
         }
+    };
+    if let Err(e) = cloud_instance_limitation(&plan, facts.instance_type.as_deref()) {
+        eprintln!("nv-stx-scenarios: run-host {alias}: {e}; nothing was run");
+        return ExitCode::from(2);
     }
     run_and_report(&plan, &mut t, args, vec![window])
+}
+
+/// The dev limitation every cloud-instance record must carry (D35.4; SEAM-01 INV-WS-54).
+const CRASH_CONSISTENCY_ONLY: &str = "crash-consistency-only";
+
+/// D35.4 before any run: on a bed that reports a cloud instance type, the plan must carry `crash-consistency-only`,
+/// or its record could never be published. This mirrors `evidence::generic_host_errors` (evidence.rs:722), which keys
+/// on the record's `target.instance_type`; the preflight has already refused a bed whose type differs from the plan's,
+/// and the runner never adds this label (`evidence::required_dev_limitations`), so the plan's list is the record's.
+fn cloud_instance_limitation(plan: &RunPlan, instance_type: Option<&str>) -> Result<(), String> {
+    if instance_type.is_some()
+        && !plan
+            .dev_limitations
+            .iter()
+            .any(|d| d == CRASH_CONSISTENCY_ONLY)
+    {
+        return Err(format!(
+            "plan lacks dev_limitation {CRASH_CONSISTENCY_ONLY} (D35.4: a cloud-instance record must carry it)"
+        ));
+    }
+    Ok(())
 }
 
 /// Applies `--guard-device` (when given) and re-validates the plan, before any connection. Returns the
@@ -1829,6 +2100,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The SEAM-01 valid run-record fixture as an unpublished `--out` record named `run_id`.
+    fn out_record(run_id: &str) -> String {
+        use nv_stx_testkit::evidence::parse;
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/evidence/fixtures/run-record.valid.json");
+        let mut r =
+            parse(&serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+        r.run_id = run_id.to_owned();
+        r.raw_results.clear();
+        r.secrets_removed = false;
+        serde_json::to_string_pretty(&r).unwrap()
+    }
+
+    fn out_blobs() -> [Blob; 2] {
+        [
+            Blob {
+                name: "samples.jsonl".into(),
+                bytes: b"{\"t\":1}\n{\"t\":2}\n".to_vec(),
+            },
+            Blob {
+                name: "result.json.raw".into(),
+                bytes: b"{\"end\":1}".to_vec(),
+            },
+        ]
+    }
+
+    fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("nvstx-publish-out-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (out, root) = (base.join("out"), base.join("root"));
+        std::fs::create_dir_all(&root).unwrap();
+        (out, root)
+    }
+
+    /// ALLOW: a run written with `--out` publishes; the record validates, names every blob in `raw_results` with its
+    /// digest, and `secrets_removed` is true; the blobs land byte-exact and the source stays as it was.
+    #[test]
+    fn publish_out_publishes_a_run_written_with_out() {
+        use nv_stx_testkit::evidence::{parse, validate};
+        let (out, root) = scratch("allow");
+        let blobs = out_blobs();
+        let src = out.join("fx-publish-out");
+        write_out(&src, &out_record("fx-publish-out"), &blobs).unwrap();
+        let dir = publish_out(&root, &src).unwrap();
+        assert_eq!(dir, root.join("evidence/runs/fx-publish-out"));
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("run-record.json")).unwrap())
+                .unwrap();
+        let rec = parse(&v).unwrap();
+        let verdict = validate(&rec);
+        assert!(verdict.is_valid(), "{:?}", verdict.errors);
+        assert!(rec.secrets_removed);
+        let mut paths: Vec<&str> = rec.raw_results.iter().map(|r| r.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "evidence/runs/fx-publish-out/result.json.raw",
+                "evidence/runs/fx-publish-out/samples.jsonl"
+            ]
+        );
+        for b in &blobs {
+            assert_eq!(std::fs::read(dir.join(&b.name)).unwrap(), b.bytes);
+            let r = rec.raw_results.iter().find(|r| r.path.ends_with(&b.name));
+            assert_eq!(r.unwrap().bytes, b.bytes.len() as u64);
+        }
+        assert!(!dir.join("run-record.unpublished.json").exists());
+        assert!(src.join("run-record.unpublished.json").is_file());
+        // DENY: a second publish of the same run never rewrites it.
+        assert!(publish_out(&root, &src).is_err());
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+    }
+
+    /// DENY: a record whose run_id is not the directory's name, a subdirectory, a symlink or a missing record is
+    /// refused, and nothing is created under the root.
+    #[test]
+    fn publish_out_refuses_mismatch_subdir_symlink_and_missing_record() {
+        let (out, root) = scratch("deny");
+        let mismatch = out.join("other-name");
+        write_out(&mismatch, &out_record("fx-publish-out"), &out_blobs()).unwrap();
+        let e = publish_out(&root, &mismatch).unwrap_err();
+        assert!(e[0].contains("is not the directory name"), "{e:?}");
+
+        let subdir = out.join("fx-subdir");
+        write_out(&subdir, &out_record("fx-subdir"), &out_blobs()).unwrap();
+        std::fs::create_dir(subdir.join("lfs")).unwrap();
+        let e = publish_out(&root, &subdir).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("not a regular file")), "{e:?}");
+
+        let link = out.join("fx-link");
+        write_out(&link, &out_record("fx-link"), &out_blobs()).unwrap();
+        std::os::unix::fs::symlink(link.join("samples.jsonl"), link.join("alias")).unwrap();
+        let e = publish_out(&root, &link).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("not a regular file")), "{e:?}");
+
+        let missing = out.join("fx-missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        assert!(publish_out(&root, &missing).is_err());
+
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing written"
+        );
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+    }
+
     /// SEAM-01 0.65: the runner never emits a bare `.json` blob; the guard result, bound build records and the
     /// provenance block are published as `.json.raw`, byte-exact, and other names are unchanged.
     #[test]
@@ -2056,6 +2435,91 @@ mod tests {
                 "{arch}: not the T1-37 storage type"
             );
         }
+    }
+
+    /// D35.4 before any run: the S1.19 `-2` probe plan on its i7ie.2xlarge bed. DENY: without `crash-consistency-only`
+    /// the check refuses after the read-only preflight, the only bed call (the run itself never starts). ALLOW: the
+    /// committed plan, which carries it, passes; a bed that reports no instance type does not need it.
+    #[test]
+    fn run_host_refuses_a_cloud_instance_plan_without_crash_consistency_only() {
+        assert!(
+            nv_stx_testkit::evidence::DEV_LIMITATIONS.contains(&CRASH_CONSISTENCY_ONLY),
+            "the label is the registered one"
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../benchmarks/dev0/runs/dev0-wp-d0-03-probe-generic-x86_64-2.plan.json");
+        let mut g = read_plan(path.to_str().unwrap()).unwrap();
+        interim_provenance(&mut g);
+        apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+        let it = g.target.as_ref().unwrap().instance_type.clone().unwrap();
+        let out: &'static str = Box::leak(
+            format!("write_cache=write back\nmodel={IS_RAW}\nproduct_name={it}\nvirt=amazon\n")
+                .into_boxed_str(),
+        );
+        // DENY
+        let mut lacking = g.clone();
+        lacking
+            .dev_limitations
+            .retain(|d| d != CRASH_CONSISTENCY_ONLY);
+        let mut bed = Bed {
+            out,
+            status: Some(0),
+            calls: 0,
+        };
+        let facts = host_preflight(&mut lacking, &mut bed).unwrap();
+        assert_eq!(facts.instance_type.as_deref(), Some(it.as_str()));
+        let e = cloud_instance_limitation(&lacking, facts.instance_type.as_deref()).unwrap_err();
+        assert_eq!(
+            e,
+            "plan lacks dev_limitation crash-consistency-only (D35.4: a cloud-instance record must carry it)"
+        );
+        assert_eq!(bed.calls, 1, "only the read-only preflight reached the bed");
+        // ALLOW
+        let mut carrying = g.clone();
+        let mut bed = Bed {
+            out,
+            status: Some(0),
+            calls: 0,
+        };
+        let facts = host_preflight(&mut carrying, &mut bed).unwrap();
+        assert_eq!(
+            cloud_instance_limitation(&carrying, facts.instance_type.as_deref()),
+            Ok(())
+        );
+        assert_eq!(cloud_instance_limitation(&lacking, None), Ok(()));
+    }
+
+    /// D35.4: every committed dev0 generic plan runs on a cloud instance and carries `crash-consistency-only`, so a
+    /// new or regenerated plan cannot drop it (S1.19 stage 0's records were unpublishable without it, 18 Nov 2026).
+    #[test]
+    fn dev0_generic_plans_carry_crash_consistency_only() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/dev0/runs");
+        let mut seen = 0;
+        for ent in std::fs::read_dir(&dir).unwrap() {
+            let name = ent.unwrap().file_name().into_string().unwrap();
+            if !(name.contains("generic") && name.ends_with(".plan.json")) {
+                continue;
+            }
+            let plan = read_plan(dir.join(&name).to_str().unwrap()).unwrap();
+            assert!(
+                plan.target
+                    .as_ref()
+                    .and_then(|t| t.instance_type.as_ref())
+                    .is_some(),
+                "{name}: a dev0 generic plan targets a cloud instance type"
+            );
+            assert!(
+                plan.dev_limitations
+                    .iter()
+                    .any(|d| d == CRASH_CONSISTENCY_ONLY),
+                "{name}: lacks dev_limitation crash-consistency-only (D35.4)"
+            );
+            seen += 1;
+        }
+        assert!(
+            seen >= 4,
+            "found {seen} dev0 generic plans, expected at least 4"
+        );
     }
 
     /// WP-D0-03's real-target check on the S1.19 generic EC2 node (lane nv-stx2, 15 November 2026). The T1-37 plans pin

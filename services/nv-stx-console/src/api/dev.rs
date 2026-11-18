@@ -87,7 +87,16 @@
 //!   at create), so a delegation narrowed after create never starts.
 //! - `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` ([`capabilities`], WP-D1-01 T6c): the card's
 //!   `dev.capabilities.get` over its live `nvcc/1` session, for the session's owner, only for a card the active
-//!   session pinned; a read, not audited. `…/cards/{node_id}/state` (T6d) is the same for `dev.state.snapshot`.
+//!   session pinned; a read, not audited. `…/cards/{node_id}/state` (T6d) is the same for `dev.state.snapshot`, and
+//!   `…/cards/{node_id}/processes` (S2.11 WP-D1-11) for `dev.processes.list` (the card's hosted provider processes;
+//!   providers only in this build, plugin workers are not listed).
+//!   `GET …/cards/{node_id}/dumps` (S2.11 slice 2, WP-D1-11) for `dev.dumps.list` (the card's controlled dumps, from
+//!   their capture labels).
+//! - `POST /dev/v1/sessions/{ds}/cards/{node_id}/dumps` ([`capture_dump`], S2.11 slice 2, WP-D1-11):
+//!   `{"installation_id": "in_…"}`, relayed under the same checks as the card reads to the card's `dev.dumps.capture`
+//!   (a mutation, with a fresh operation key and a 300 s TTL); the card writes the core file and decides, and its
+//!   refusal passes through with its code. The console stores no record of a capture; its console audit record is
+//!   owed until an audit code is assigned.
 //! - Epoch fencing ([`fence`], SEAM-23 §3.20.1): on every accepted HELLO, every `active` session pinning that card at
 //!   another epoch, or whose card's HELLO is out of `Development`, becomes `invalidated`, with one
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
@@ -126,15 +135,18 @@ use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err, mgt};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::{BucketId, DeploymentJobId, DevSessionId, NamespaceId, NodeId};
+use nv_stx_types::id::{
+    BucketId, DeploymentJobId, DevSessionId, IdEntropy, InstallationId, NamespaceId, NodeId,
+};
 use nv_stx_types::{ArtifactDigest, ArtifactKind, DomainError};
 use serde::{Deserialize, Serialize};
 
 use nv_stx_console_proto::envelope::{
-    self as wire, DEV_CAPABILITIES_GET_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP,
-    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
-    DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevStateSnapshot, DevWorkspaceReset,
-    DevWorkspaceResult, FaultDisarmState,
+    self as wire, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_LIST_OP,
+    DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP, DEV_STATE_SNAPSHOT_OP,
+    DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities, DevDumpCapture,
+    DevDumpCaptured, DevDumps, DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevProcesses,
+    DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult, FaultDisarmState,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_telemetry::audit::kinds::{
@@ -1312,13 +1324,17 @@ pub(crate) fn readiness(ds: &str, session: &VerifiedSession, console: &Console) 
     )
 }
 
-/// A card read of a development session (WP-D1-01 T6c, T6d).
+/// A card read of a development session (WP-D1-01 T6c, T6d; S2.11 WP-D1-11 and slice 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CardRead {
     /// `D/cards/{node_id}/capabilities`: `dev.capabilities.get`.
     Capabilities,
     /// `D/cards/{node_id}/state`: `dev.state.snapshot`.
     State,
+    /// `D/cards/{node_id}/processes`: `dev.processes.list` (providers only in this build).
+    Processes,
+    /// `GET D/cards/{node_id}/dumps`: `dev.dumps.list` (the same path's `POST` is [`capture_dump`]).
+    Dumps,
 }
 
 impl CardRead {
@@ -1326,15 +1342,21 @@ impl CardRead {
         match self {
             CardRead::Capabilities => DEV_CAPABILITIES_GET_OP,
             CardRead::State => DEV_STATE_SNAPSHOT_OP,
+            CardRead::Processes => DEV_PROCESSES_LIST_OP,
+            CardRead::Dumps => DEV_DUMPS_LIST_OP,
         }
     }
 }
 
-/// `…/{ds}/cards/{node_id}/capabilities` or `…/state`: `(ds, node_id, read)`.
+/// `…/{ds}/cards/{node_id}/capabilities`, `…/state`, `…/processes` or `…/dumps`: `(ds, node_id, read)`.
 pub(crate) fn card_read_path(target: &str) -> Option<(&str, &str, CardRead)> {
     let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
     let (rest, what) = if let Some(r) = rest.strip_suffix(CAPABILITIES_SUFFIX) {
         (r, CardRead::Capabilities)
+    } else if let Some(r) = rest.strip_suffix(PROCESSES_SUFFIX) {
+        (r, CardRead::Processes)
+    } else if let Some(r) = rest.strip_suffix(DUMPS_SUFFIX) {
+        (r, CardRead::Dumps)
     } else {
         (rest.strip_suffix(STATE_SUFFIX)?, CardRead::State)
     };
@@ -1349,8 +1371,17 @@ const CARDS_SEGMENT: &str = "/cards/";
 const CAPABILITIES_SUFFIX: &str = "/capabilities";
 /// The suffix of `GET D/cards/{node_id}/state`.
 const STATE_SUFFIX: &str = "/state";
+/// The suffix of `GET D/cards/{node_id}/processes`.
+const PROCESSES_SUFFIX: &str = "/processes";
+/// The suffix of `GET` and `POST D/cards/{node_id}/dumps`.
+const DUMPS_SUFFIX: &str = "/dumps";
 /// The TTL of a console `dev.*` read (keys 12 and 14.7), well inside the HTTP deadline.
 const DEV_READ_TTL_MS: u64 = 5_000;
+/// The TTL of a `dev.dumps.capture` (keys 12 and 14.7): inside the console's 10 s HTTP deadline
+/// (`super::REQUEST_DEADLINE`) and nv-stxctl's 10 s read timeout, with the wait's 1 s margin. The card waits for its
+/// helper only within it; a dump that takes longer is answered `ERR_OUTCOME_UNKNOWN` by the card and still completes
+/// (it shows in `GET …/dumps`). A longer capture needs a longer route deadline, which this slice does not change.
+const DEV_DUMP_TTL_MS: u64 = 8_500;
 
 /// The JSON of a card's `dev.capabilities.get` answer (nv-stx3's ruling: the CBOR members' names).
 #[derive(Debug, Serialize)]
@@ -1372,6 +1403,60 @@ struct StateView {
     development_epoch: String,
     journal_high_seq: String,
     loaded_core: Option<String>,
+}
+
+/// The JSON of a card's `dev.processes.list` answer: its hosted provider processes in instance order (providers only in
+/// this build).
+#[derive(Debug, Serialize)]
+struct ProcessesView {
+    processes: Vec<ProcessView>,
+}
+
+/// One process of a [`ProcessesView`]: `running_release` `sha256:<hex>` or `null`, `up_for_s` a decimal string (u64)
+/// or `null`, both `null` while the instance has no session up.
+#[derive(Debug, Serialize)]
+struct ProcessView {
+    instance: String,
+    state: String,
+    running_release: Option<String>,
+    up_for_s: Option<String>,
+}
+
+/// The JSON of a card's `dev.dumps.list` answer: its controlled dumps in capture-ID order, and how many labels the
+/// card's bound left out (a u64 decimal string).
+#[derive(Debug, Serialize)]
+struct DumpsView {
+    dumps: Vec<DumpView>,
+    omitted: String,
+}
+
+/// One dump of a [`DumpsView`]: the IDs in their text forms, every u64 a decimal string.
+#[derive(Debug, Serialize)]
+struct DumpView {
+    capture_id: String,
+    installation_id: String,
+    instance: String,
+    size: String,
+    truncated_bytes: String,
+    unreadable_segments: String,
+    development_epoch: String,
+}
+
+/// The body of `POST D/cards/{node_id}/dumps`: the installation whose provider process the card dumps.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DumpCaptureRequest {
+    installation_id: String,
+}
+
+/// The JSON of a card's `dev.dumps.capture` answer: the capture ID's text form, the core file's size and SHA-256
+/// (64 lowercase hex digits, no prefix) and the readable bytes the size cap left out (u64s as decimal strings).
+#[derive(Debug, Serialize)]
+struct DumpCapturedView {
+    capture_id: String,
+    size: String,
+    sha256: String,
+    truncated_bytes: String,
 }
 
 /// The SEAM-19 §3.21 `NodeMode` name of a HELLO mode code (the same codes; `nv_stx_config::devmode::NodeMode`'s
@@ -1416,10 +1501,51 @@ fn card_view(what: CardRead, b: &[u8]) -> Option<Answer> {
                 },
             )
         }
+        CardRead::Processes => {
+            let x = DevProcesses::decode(b).ok()?;
+            json(
+                200,
+                &ProcessesView {
+                    processes: x
+                        .processes
+                        .into_iter()
+                        .map(|p| ProcessView {
+                            instance: p.instance,
+                            state: p.state,
+                            running_release: p.running_release.map(|d| d.to_string()),
+                            up_for_s: p.up_for_s.map(|s| s.to_string()),
+                        })
+                        .collect(),
+                },
+            )
+        }
+        CardRead::Dumps => {
+            let x = DevDumps::decode(b).ok()?;
+            json(
+                200,
+                &DumpsView {
+                    dumps: x
+                        .dumps
+                        .into_iter()
+                        .map(|d| DumpView {
+                            capture_id: d.capture_id.to_text(),
+                            installation_id: d.installation_id.to_text(),
+                            instance: d.instance,
+                            size: d.size.to_string(),
+                            truncated_bytes: d.truncated_bytes.to_string(),
+                            unreadable_segments: d.unreadable_segments.to_string(),
+                            development_epoch: d.development_epoch.to_string(),
+                        })
+                        .collect(),
+                    omitted: x.omitted.to_string(),
+                },
+            )
+        }
     })
 }
 
-/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` and `…/state` (WP-D1-01 T6c, T6d; nv-stx3's rulings): in
+/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities`, `…/state`, `…/processes` and `…/dumps` (WP-D1-01 T6c,
+/// T6d; S2.11 WP-D1-11 and slice 2; nv-stx3's rulings): in
 /// order, the caller owns the live session (else the concealed 404, as for a dead one), it is `active` and pins the
 /// card (else the concealed 404), and the card has a live channel (`CON_CHANNEL_DISCONNECTED`). The console then
 /// sends the read's op with key 14 = {the card, its binding generation, the caller, the session, its pinned epoch, no
@@ -1492,6 +1618,125 @@ pub(crate) async fn card_read(
         }
         Err(code) => Answer::Problem(code, None),
     }
+}
+
+/// `POST /dev/v1/sessions/{ds}/cards/{node_id}/dumps` (S2.11 slice 2, WP-D1-11): relays one controlled dump to the
+/// card's `dev.dumps.capture`; the card decides (its §3.12 checks, its mode and epoch, whether the installation is one
+/// its binding created and has a provider process up) and writes the core file.
+///
+/// 1. The checks of [`card_read`], in its order: the caller owns the live `active` session that pinned the card (else
+///    the concealed 404).
+/// 2. The body is `{"installation_id": "in_…"}` and nothing else (else `ERR_MALFORMED_MESSAGE`, nothing sent).
+/// 3. `dev.dumps.capture` over the card's live session at the pinned epoch, with a fresh operation key
+///    `con-dev-dump-{ds}-{32 hex}` (each request is a new capture) and [`DEV_DUMP_TTL_MS`].
+/// 4. The card's 200 is answered 200 as [`DumpCapturedView`]; its refusal is answered with its code unchanged; no live
+///    channel is `CON_CHANNEL_DISCONNECTED`, a lost answer `CON_REQUEST_EXPIRED` or `CON_CHANNEL_DISCONNECTED`.
+///
+/// The console stores no record of a capture: the card's capture labels (`GET …/dumps`) are the record. The session's
+/// `permitted_operations` do not apply; the `dev.session` action gate does.
+///
+/// Known limit, reported to the lane: the console's HTTP/1.1 connection deadline (`api::REQUEST_DEADLINE`, 10 s from
+/// accept, handshake to answer) is far shorter than this route's wait, so a capture the card takes longer than that
+/// to answer is cut off at the deadline with no answer to the caller, while the card still writes the dump.
+pub(crate) async fn capture_dump(
+    ds: &str,
+    node: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Console,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    };
+    let by = session.principal_id.to_text();
+    let now = now_ms();
+    let pinned = console.store.read(|e| {
+        e.session(ds)
+            .filter(|x| live(x, now) && x.created_by == by && x.state == DevSessionState::Active)
+            .and_then(|x| pinned_epoch(x, node))
+    });
+    let epoch = match pinned {
+        Ok(Some(p)) => p,
+        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let Some(req) = parse::<DumpCaptureRequest>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let Ok(installation) = InstallationId::parse_text(&req.installation_id) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let Ok(wire_body) = (DevDumpCapture {
+        installation_id: installation,
+        critical_keys: Vec::new(),
+    })
+    .encode() else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let mut token = [0u8; 16];
+    if IdEntropy::fill(&mut entropy(), &mut token).is_err() {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    }
+    let call = super::channel::DevCall {
+        op: DEV_DUMPS_CAPTURE_OP,
+        principal: session.principal_id,
+        dev_session_id: id,
+        development_epoch: epoch,
+        ttl_ms: DEV_DUMP_TTL_MS,
+        body: Some(wire_body),
+        operation_key: Some(format!("con-dev-dump-{ds}-{}", hex(&token))),
+    };
+    let rx = match console.channels.send_dev(node, call) {
+        Ok(rx) => rx,
+        Err(code) => return Answer::Problem(code, None),
+    };
+    // the session answers CON_REQUEST_EXPIRED at the TTL; the margin covers its timer, never a second wait
+    let wait = std::time::Duration::from_millis(DEV_DUMP_TTL_MS + 1_000);
+    let answer = match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(a)) => a,
+        // the session ended before the card answered
+        Ok(Err(_)) => Err(con::CON_CHANNEL_DISCONNECTED),
+        Err(_) => Err(con::CON_REQUEST_EXPIRED),
+    };
+    let b = match answer {
+        Ok(b) => b,
+        Err(code) => {
+            tracing::info!(
+                f.dev_session_id = %ds,
+                f.node_id = %node,
+                f.installation_id = %req.installation_id,
+                f.code = code.get(),
+                "console: development dump not captured, the card's answer relayed"
+            );
+            return Answer::Problem(code, None);
+        }
+    };
+    let Ok(x) = DevDumpCaptured::decode(&b) else {
+        tracing::warn!(f.node_id = %node, f.op = DEV_DUMPS_CAPTURE_OP, "console: the card's answer does not decode");
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let capture_id = x.capture_id.to_text();
+    // the console audit record of a capture is owed until an audit code is assigned for it
+    tracing::info!(
+        f.dev_session_id = %ds,
+        f.node_id = %node,
+        f.installation_id = %req.installation_id,
+        f.capture_id = %capture_id,
+        f.principal_id = %session.principal_id.to_text(),
+        "console: development dump captured by the card"
+    );
+    json(
+        200,
+        &DumpCapturedView {
+            capture_id,
+            size: x.size.to_string(),
+            sha256: hex(&x.sha256),
+            truncated_bytes: x.truncated_bytes.to_string(),
+        },
+    )
 }
 
 /// SEAM-23 §3.20.1 epoch fencing on an accepted HELLO of `node` at (`mode`, `epoch`): every `active` session pinning

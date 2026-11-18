@@ -1085,7 +1085,8 @@ fn the_core_upgrade_record_at_a_journal_seq_is_read_whole() {
 /// S2.2 5d-b-1 DENY: a hostable unit that is not the instance of the record at `journal_seq` (cp-020 against cp-023's
 /// record, with a cp-020 record in the journal so the journal decides cp-020), for Start and Stop. cp-020 has a
 /// compiled unit row (its management socket), so its unit passes the unit rule and is refused by the record binding,
-/// the expectation from before the merge with #1808. cp-006, hostable with no row, is still refused by the unit rule.
+/// the expectation from before the merge with #1808. cp-005, hostable with no row, is still refused by the unit rule
+/// (S4.22 gave cp-006 a row).
 #[test]
 fn s22_5db1_deny_a_unit_that_is_not_the_records_instance() {
     for op in ["start", "stop"] {
@@ -1121,7 +1122,7 @@ fn s22_5db1_deny_a_unit_that_is_not_the_records_instance() {
         put(
             &b,
             &request(
-                "nv-stx-provider@cp-006.socket",
+                "nv-stx-provider@cp-005.socket",
                 op,
                 &b.digest.to_string(),
                 EPOCH,
@@ -2081,10 +2082,10 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
     // even with an account named as %i would format it
     accounts(
         &b.dir,
-        "nvstx-cp006:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
-        "nvstx-cp006:x:988:\n",
+        "nvstx-cp005:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
+        "nvstx-cp005:x:988:\n",
     );
-    for instance in ["cp-006", "cp-0230", "CP-023", "cp-023 ", ""] {
+    for instance in ["cp-005", "cp-0230", "CP-023", "cp-023 ", ""] {
         let e = service_account(&b.host.root, uid, instance).unwrap_err();
         assert!(
             e.detail
@@ -2102,9 +2103,13 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
         nv_stx_config::bootstrap::interim_provider_service_account("cp-020"),
         Some(("nvstx-cp020", "nvstx-cp020"))
     );
-    // S4.22 S2a: cp-006 is hostable but its unit drop-ins are packaging (out of the slice), so it has none either
+    // S4.22: cp-006's row (its packaging slice) has its §3.2 account; cp-005, hostable with no row, has none
     assert_eq!(
         nv_stx_config::bootstrap::interim_provider_service_account("cp-006"),
+        Some(("nvstx-cp006", "nvstx-cp006"))
+    );
+    assert_eq!(
+        nv_stx_config::bootstrap::interim_provider_service_account("cp-005"),
         None
     );
 }

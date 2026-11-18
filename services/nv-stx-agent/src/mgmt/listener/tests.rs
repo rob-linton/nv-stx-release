@@ -75,7 +75,7 @@ async fn listen_on(
 ) -> SocketAddr {
     let l = bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
     let addr = l.local_addr().unwrap();
-    let cfg = tls_config(Arc::clone(&id.certified)).unwrap();
+    let cfg = tls_config(Arc::clone(&id.leaf)).unwrap();
     tokio::spawn(serve(vec![l], cfg, host, authority));
     addr
 }
@@ -292,7 +292,7 @@ fn the_cluster_listener_refuses_node_credentials_and_agent_mgmt_still_logs_in() 
 fn the_cluster_listener_accepts_no_0rtt_and_issues_no_ticket() {
     let d = tmp("zrtt");
     let a = node(&d);
-    let server = tls_config(Arc::clone(&a.certified)).unwrap();
+    let server = tls_config(Arc::clone(&a.leaf)).unwrap();
     assert_eq!(server.max_early_data_size, 0);
     assert_eq!(server.send_tls13_tickets, 0);
     rt().block_on(async {
