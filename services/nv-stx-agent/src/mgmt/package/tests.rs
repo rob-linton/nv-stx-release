@@ -111,20 +111,18 @@ fn host(d: &Path, facts: PlatformFacts) -> Arc<ClaimHost> {
 }
 
 /// [`host`] whose packages store starts at wall clock `wall_ms`. Both share one host journal under `d`, so opening
-/// over a `d` an earlier host used, once every `Arc` of that host is dropped, is a restart of the agent. Chunk
-/// progress is journalled at every chunk that grows the ranges (stride 1).
+/// over a `d` an earlier host used, once every `Arc` of that host is dropped, is a restart of the agent.
 fn host_at(d: &Path, facts: PlatformFacts, wall_ms: u64) -> Arc<ClaimHost> {
-    host_with(d, facts, wall_ms, BUDGETS, 1).0
+    host_with(d, facts, wall_ms, BUDGETS).0
 }
 
-/// [`host_at`] with the journal's shares `budgets` and the progress stride `stride`; also returns the journal, which a
-/// test compacts as the journal's owner would.
+/// [`host_at`] with the journal's shares `budgets`; also returns the journal, which a test compacts as the journal's
+/// owner would.
 fn host_with(
     d: &Path,
     facts: PlatformFacts,
     wall_ms: u64,
     budgets: Budgets,
-    stride: u64,
 ) -> (Arc<ClaimHost>, Arc<Mutex<Store>>) {
     let store = Arc::new(Mutex::new(
         Store::open_settled_with(&d.join("journal"), *node().as_bytes(), budgets).unwrap(),
@@ -135,7 +133,7 @@ fn host_with(
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let mut p = PackageHost::open(
+    let p = PackageHost::open(
         &packages,
         trust.join("policy.json"),
         facts,
@@ -143,7 +141,6 @@ fn host_with(
         Arc::clone(&j),
     )
     .unwrap();
-    p.progress_stride = stride;
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     (Arc::new(h.with_packages(Some(Arc::new(p)))), store)
 }
@@ -2408,7 +2405,7 @@ fn terminal_states_write_their_audit_record_in_the_same_batch() {
     };
     use nv_stx_telemetry::audit::proto::{actor::Actor as A, audit_outcome::Outcome};
     let d = tmp("audit");
-    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
     let (restricted, admin) = tokens(&h);
     let signed = fixture("valid-signed-fixture.nvx");
     let v = upload(
@@ -2759,7 +2756,7 @@ fn budget_host(d: &Path, configured: u64) -> Arc<ClaimHost> {
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let mut p = PackageHost::open_with_budget(
+    let p = PackageHost::open_with_budget(
         &packages,
         trust.join("policy.json"),
         card_facts(),
@@ -2768,7 +2765,6 @@ fn budget_host(d: &Path, configured: u64) -> Arc<ClaimHost> {
         NonZeroU64::new(configured).unwrap(),
     )
     .unwrap();
-    p.progress_stride = 1;
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     Arc::new(h.with_packages(Some(Arc::new(p))))
 }
@@ -3348,6 +3344,71 @@ fn an_upload_resumes_after_a_restart() {
     assert!(upload_dirs(&d.0).is_empty(), "{:?}", upload_dirs(&d.0));
 }
 
+/// SEAM-17 R42 (nv-stx3, 18 November 2026; INV-MGT-07, §3.14.2 "durable resume after restart"): a chunk answered 200
+/// survives a kill. The EX-D0-04 x86 record of 14 November (`upload-after-kill.json.raw`) had two chunks answered 200,
+/// then kill -9, then the session `open` with `received: []`: chunk progress was journalled only once per 64 MiB of
+/// newly covered bytes. Through the agent API with the production host: three chunks each answered 200, every `Arc` of
+/// the host, its packages store and the journal dropped with no shutdown path (the kill), then a reopen over the same
+/// journal and directory. ALLOW: `received` lists every acknowledged byte; an identical re-send is still 200
+/// (idempotent) and the rest completes the artifact. DENY: different bytes over an acknowledged range are still 409.
+#[test]
+fn an_acknowledged_chunk_survives_a_kill() {
+    let d = tmp("ack-kill");
+    let signed = fixture("valid-signed-fixture.nvx");
+    let q = signed.len() / 4;
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+    let prod = |d: &Path| host(d, card_facts());
+    let id = {
+        let h = prod(&d.0);
+        let (_, admin) = tokens(&h);
+        let id = reserved(&h, &admin, "ik_ack_kill_01234567", &body);
+        for i in 0..3 {
+            let (s, b) = put(&h, &admin, &id, i * q, &signed[i * q..(i + 1) * q], None);
+            assert_eq!(s, 200, "{b}");
+        }
+        id
+    };
+    let h = prod(&d.0);
+    let admin = login(&h);
+    let (s, b) = get(&h, &admin, &id);
+    assert_eq!(s, 200, "{b}");
+    let v = json(&b);
+    assert_eq!(v["state"], "open", "{v}");
+    assert_eq!(
+        v["received"],
+        serde_json::json!([{"start": 0, "end": 3 * q}]),
+        "every acknowledged byte survives the kill"
+    );
+    // DENY: different bytes over an acknowledged range are a conflict
+    let mut changed = signed[q..2 * q].to_vec();
+    changed[0] ^= 1;
+    assert_eq!(
+        detail(&put(&h, &admin, &id, q, &changed, None).1),
+        "MGT_UPLOAD_RANGE_CONFLICT"
+    );
+    // ALLOW: the same bytes again are idempotent, and the rest completes the whole artifact
+    assert_eq!(put(&h, &admin, &id, q, &signed[q..2 * q], None).0, 200);
+    let (s, b) = put(&h, &admin, &id, 3 * q, &signed[3 * q..], None);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        json(&b)["received"],
+        serde_json::json!([{"start": 0, "end": signed.len()}])
+    );
+    let (s, b) = complete(&h, &admin, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled(&h, &admin, &id);
+    if cfg!(feature = "bed-probe-root") {
+        assert_eq!(v["state"], "verified", "{v}");
+    } else {
+        // the fixture policy is dropped in a default build (INV-DEP-52): past the step-4 whole-artifact digest check
+        assert_eq!(
+            (v["state"].as_str(), v["failure"]["step"].as_u64()),
+            (Some("failed"), Some(10)),
+            "{v}"
+        );
+    }
+}
+
 /// S1.7 PR-2b, through the agent API: a verified upload survives a restart. The `pu_` session answers verified with the
 /// same verification, its `0x8030` record is served for the digest, the staged tree is intact, and DELETE forgets the
 /// session while the staged artifact stays. Needs the fixture policy: a `bed-probe-root` build.
@@ -3740,7 +3801,7 @@ fn compact(store: &Arc<Mutex<Store>>, only_when_due: bool) -> u64 {
 fn a_thousand_settled_uploads_keep_the_journal_share_flat() {
     const BOUND: u64 = 64 * 1024;
     let d = tmp("flat");
-    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, PROGRESS_STRIDE);
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
     store.lock().unwrap().set_segment_max(16 * 1024);
     let (_, admin) = tokens(&h);
     let signed = fixture("valid-signed-fixture.nvx");
@@ -3788,7 +3849,7 @@ fn a_resume_after_compaction_keeps_the_session_and_its_ranges() {
     let (q, half) = (signed.len() / 4, signed.len() / 2);
     let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
     let id = {
-        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
         let (_, admin) = tokens(&h);
         let id = reserved(&h, &admin, "ik_compact_resume_01", &body);
         assert_eq!(put(&h, &admin, &id, 0, &signed[..q], None).0, 200);
@@ -3816,12 +3877,12 @@ fn a_resume_after_compaction_keeps_the_session_and_its_ranges() {
     assert_eq!(upload_dirs(&d.0), vec![id]);
 }
 
-/// XO ruling on PR-2a HIGH-1: chunk progress is journalled once per stride of newly covered bytes (here 1,000 B for
-/// the default 64 MiB). GET shows the true ranges while the agent runs; after a restart it shows exactly the last
-/// journalled ranges, the client re-sends the rest, and complete still sees and journals the full ranges.
+/// SEAM-17 R42 (it replaced PR-2a's progress stride): every chunk that grows the received ranges writes one `0x0031`
+/// record before its 200; an identical re-send, which adds no byte, writes none. After a restart GET shows every
+/// acknowledged byte, the client sends the rest, and complete still sees and journals the full ranges.
 #[test]
-fn chunk_progress_is_journalled_once_per_stride() {
-    let d = tmp("stride");
+fn every_acknowledged_chunk_is_journalled_once() {
+    let d = tmp("per-chunk");
     let signed = fixture("valid-signed-fixture.nvx");
     assert!(
         signed.len() > 1600,
@@ -3829,21 +3890,29 @@ fn chunk_progress_is_journalled_once_per_stride() {
     );
     let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
     let id = {
-        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1000);
+        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
         let (_, admin) = tokens(&h);
-        let id = reserved(&h, &admin, "ik_stride_0123456789", &body);
+        let id = reserved(&h, &admin, "ik_perchunk_01234567", &body);
         for at in [0, 400, 800, 1200] {
             assert_eq!(put(&h, &admin, &id, at, &signed[at..at + 400], None).0, 200);
         }
+        // an identical re-send is 200 and adds no record
+        assert_eq!(put(&h, &admin, &id, 400, &signed[400..800], None).0, 200);
         assert_eq!(
             json(&get(&h, &admin, &id).1)["received"],
             serde_json::json!([{"start": 0, "end": 1600}])
         );
-        // reserve, then one record when 1,200 B were covered
+        // reserve, then one record per growing chunk
         let recs = progress_frames(&store);
         assert_eq!(
             recs.iter().map(|r| r.received.clone()).collect::<Vec<_>>(),
-            vec![vec![], vec![(0, 1200)]]
+            vec![
+                vec![],
+                vec![(0, 400)],
+                vec![(0, 800)],
+                vec![(0, 1200)],
+                vec![(0, 1600)]
+            ]
         );
         id
     };
@@ -3851,9 +3920,9 @@ fn chunk_progress_is_journalled_once_per_stride() {
     let admin = login(&h);
     assert_eq!(
         json(&get(&h, &admin, &id).1)["received"],
-        serde_json::json!([{"start": 0, "end": 1200}])
+        serde_json::json!([{"start": 0, "end": 1600}])
     );
-    let (s, b) = put(&h, &admin, &id, 1200, &signed[1200..], None);
+    let (s, b) = put(&h, &admin, &id, 1600, &signed[1600..], None);
     assert_eq!(s, 200, "{b}");
     let (s, b) = complete(&h, &admin, &id);
     assert_eq!(s, 202, "{b}");
@@ -3871,7 +3940,7 @@ fn a_reserve_is_refused_near_the_journal_budget() {
         journal: 512 * 1024,
         ..BUDGETS
     };
-    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, budgets, PROGRESS_STRIDE);
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, budgets);
     let (_, admin) = tokens(&h);
     let body = reservation("core", "0.3.0", SIGNED_DIGEST, 16);
     let id = reserved(&h, &admin, "ik_floor_first_0123", &body);
@@ -3991,7 +4060,7 @@ fn every_crash_state_of_a_whole_group_compaction_reopens() {
     let d = tmp("crash");
     let signed = fixture("valid-signed-fixture.nvx");
     let open_id = {
-        let (h, _store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+        let (h, _store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
         let (_, admin) = tokens(&h);
         let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
         let id = reserved(&h, &admin, "ik_crash_open_012345", &body);
@@ -4192,8 +4261,8 @@ fn dev_pkg_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
     dev_pkg_host_with(d, generic_facts())
 }
 
-/// [`dev_pkg_host`] verifying with `facts`; chunk progress is journalled at every chunk (stride 1), so a reopen over
-/// the same `d` resumes a session with its ranges (a restart of the agent).
+/// [`dev_pkg_host`] verifying with `facts`; every acknowledged chunk is journalled (SEAM-17 R42), so a reopen over the
+/// same `d` resumes a session with its ranges (a restart of the agent).
 fn dev_pkg_host_with(
     d: &Path,
     facts: PlatformFacts,
@@ -4204,7 +4273,7 @@ fn dev_pkg_host_with(
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let mut p = PackageHost::open(
+    let p = PackageHost::open(
         &packages,
         trust.join("policy.json"),
         facts,
@@ -4213,7 +4282,6 @@ fn dev_pkg_host_with(
     )
     .unwrap()
     .with_devmode(Some(Arc::clone(&c.dev)));
-    p.progress_stride = 1;
     let node = NodeId::from_bytes(crate::devmode::tests::NODE).unwrap();
     let h = ClaimHost::open(c.dyn_journal(), node, 1_762_400_000_000)
         .unwrap()

@@ -13,9 +13,9 @@
 //!   `DEP_UPLOAD_UNBOUND`). A verified tree is renamed into `staged/<artifact-digest>/`: inert, nothing installed.
 //!   Anything else leaves nothing staged. The client polls `GET` for `verified` or `failed`.
 //! - **Durable resume (S1.7 PR-2a).** Every durable change of a session is one host-journal `0x0031 UploadProgress`
-//!   record (one batch, one `fdatasync`) written before the 2xx: reserve (`open`), chunk progress once per
-//!   [`PROGRESS_STRIDE`] newly covered bytes (after the chunk's bytes are `fdatasync`ed), complete (`completing`, the
-//!   full ranges) and each terminal state. A failed append answers the persistence error and the in-memory session
+//!   record (one batch, one `fdatasync`) written before the 2xx: reserve (`open`), every chunk that grows the received
+//!   ranges (after the chunk's bytes are `fdatasync`ed: an acknowledged chunk survives a kill, SEAM-17 R42, which
+//!   replaced PR-2a's 64 MiB progress stride), complete (`completing`, the full ranges) and each terminal state. A failed append answers the persistence error and the in-memory session
 //!   does not change. A reserve needs [`JOURNAL_FLOOR`] left in the journal's state share. Compaction folds the
 //!   records under [`UploadProgressFold`]: a settled upload's frames all go. At start the store folds the
 //!   records ([`fold_progress`]): the last record of an upload wins, and only an `open` or `completing` session that has not
@@ -131,9 +131,6 @@ pub(crate) fn effective_staging_budget(configured: NonZeroU64) -> NonZeroU64 {
 const STAGING_FREE_FLOOR: u64 = 1024 * 1024 * 1024;
 /// The artifact's file inside its upload directory.
 const ARTIFACT_FILE: &str = "artifact";
-/// Chunk progress is journalled at most once per this many newly covered bytes (XO ruling on PR-2a HIGH-1); reserve,
-/// complete, abort and the terminal states are always journalled.
-const PROGRESS_STRIDE: u64 = 64 * 1024 * 1024;
 /// A reserve is refused while the journal's state share has less than this left (XO ruling on PR-2a HIGH-1).
 const JOURNAL_FLOOR: u64 = 256 * 1024;
 /// The `0x8030` record's `verifier_version`: the agent that ran SEAM-19 §3.15.
@@ -219,8 +216,6 @@ pub(crate) struct PackageHost {
     wall_origin_ms: u64,
     /// The node's host journal, shared with the claim store; locked after `inner`, never before.
     journal: Arc<Mutex<dyn Journal>>,
-    /// [`PROGRESS_STRIDE`] (a test lowers it).
-    progress_stride: u64,
     /// The effective staging budget ([`effective_staging_budget`]; [`MAX_TOTAL_SIZE`] when opened without one): the
     /// largest `total_size` a reservation may declare, the reserved bytes of open and completing sessions together,
     /// and the unpacked bytes one verification may stage, enforced by [`DirSink`] as each file begins (review H1: the
@@ -1035,7 +1030,6 @@ impl PackageHost {
             origin: Instant::now(),
             wall_origin_ms,
             journal,
-            progress_stride: PROGRESS_STRIDE,
             staging_budget,
             devmode: None,
             journal_trust: Mutex::new(journal_trust),
@@ -3636,11 +3630,11 @@ impl PackageHost {
             Some(u) if u.state == UploadState::Open => {
                 let mut received = u.received.clone();
                 merge(&mut received, range);
-                // progress is journalled once per progress_stride newly covered bytes (the bytes were fdatasynced
-                // first, so a journalled range is never ahead of its bytes); a restart resumes from the last record and
-                // the client re-sends the rest. When due, the range is kept only once its record is durable
+                // SEAM-17 R42 (INV-MGT-07): a chunk that grows the ranges is journalled before its 200, after its bytes
+                // were fdatasynced, so an acknowledged range survives a kill and is never ahead of its bytes; an
+                // identical re-send adds nothing and writes no record. The range is kept only once its record is durable
                 let now = covered(&received);
-                if now.saturating_sub(u.journalled) >= self.progress_stride {
+                if now > u.journalled {
                     if let Err(code) = self.persist(u, ProgressState::Open, &received) {
                         return refuse(Refusal::problem(code));
                     }
