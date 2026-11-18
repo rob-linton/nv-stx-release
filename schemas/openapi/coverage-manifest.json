@@ -285,7 +285,9 @@
         "namespaces.usage.get",
         "tenants.limits.get",
         "tenants.limits.update",
-        "tenants.usage.get"
+        "tenants.usage.get",
+        "tenants.users.limits.get",
+        "tenants.users.limits.update"
       ],
       "requirement_refs": [
         "COV API-B05",

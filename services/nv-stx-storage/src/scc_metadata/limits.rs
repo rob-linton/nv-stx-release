@@ -547,6 +547,7 @@ impl ProductHandler {
             scope.tenant,
             scope.namespace,
             nv_stx_metadata::records::budget_grant::GRANT_KIND_NAMESPACE,
+            None,
             deadline,
         ) {
             Ok(g) => Ok(g),
@@ -1263,6 +1264,9 @@ fn limits_answer(
         }
     }
 }
+
+/// (S4.19 T3 user grant) A tenant user's per-namespace grants.
+pub(super) mod user;
 
 #[cfg(test)]
 mod tests;

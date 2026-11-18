@@ -128,6 +128,9 @@ pub const CODES: &[(u32, &str)] = &[
     // system.membership.members.drain and .remove
     (114, "membership.drain"),
     (115, "membership.remove"),
+    // S4.19 T3 user grant (nv-stx3's SEAM-17 ledger, 18 November 2026): PATCH /v1/tenants/{tenant_id}/users/{user_id}/
+    // limits, its T2 mgt.tenant.limits_updated event's action. 116-125 are held by other lanes.
+    (126, "tenants.users.limits.update"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

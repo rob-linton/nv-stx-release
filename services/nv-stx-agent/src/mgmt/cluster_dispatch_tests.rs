@@ -1839,3 +1839,83 @@ fn s623_m9_2b_only_a_system_principal_drains_or_removes() {
     let (r, _) = membership_run(&sys, "DELETE", &member, Some("\"r7\""), b"", no_ref);
     assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
 }
+
+/// (S4.19 T3 user grant; nv-stx7's ruling 2) ALLOW: `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits` for the
+/// session's home tenant builds the chain `[tenant]` and carries the user as field 6 (`user_id`, canonical text), with
+/// If-Match and field 9. DENY, nothing dispatched: another tenant's path, an unparseable tenant and an unparseable user
+/// are each the ONE concealed not-found; its rendered body is byte for byte the problem document CP-019's concealed
+/// not-found (an unknown or inactive user) arrives as through the dispatch (`dispatch::problem_response`).
+#[test]
+fn s419_t3_a_user_route_acts_on_the_home_tenant_and_conceals_every_other_target_alike() {
+    let user = PrincipalId::from_bytes([0x77; 16]).unwrap();
+    let home = format!(
+        "/v1/tenants/{}/users/{user}/limits",
+        TenantId::from_bytes(TENANT).unwrap()
+    );
+    let (row, params) = nv_stx_mgmt_api::route::resolve("PATCH", &home).unwrap();
+    assert_eq!(row.operation.0, "tenants.users.limits.update");
+    assert_eq!(row.audit_code.map(u32::from), Some(126));
+    let o = outer_request(
+        &session(),
+        &RouteInput {
+            row,
+            path: &home,
+            params: &params,
+            if_match: Ok(Some("\"r1\"")),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"{}",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        (o.target_chain.len(), o.target_chain[0].id.as_slice()),
+        (1, TENANT.as_slice())
+    );
+    assert_eq!(o.path_params.len(), 1);
+    assert_eq!(
+        (
+            o.path_params[0].name.as_str(),
+            o.path_params[0].value.clone()
+        ),
+        ("user_id", user.to_text())
+    );
+    assert!(o.idempotency.is_some());
+    let foreign = format!(
+        "/v1/tenants/{}/users/{user}/limits",
+        TenantId::from_bytes([0x62; 16]).unwrap()
+    );
+    let bad_tenant = format!("/v1/tenants/tn_not-a-tenant/users/{user}/limits");
+    let bad_user = format!(
+        "/v1/tenants/{}/users/pr_not-a-user/limits",
+        TenantId::from_bytes(TENANT).unwrap()
+    );
+    for path in [&foreign, &bad_tenant, &bad_user] {
+        for method in ["GET", "PATCH"] {
+            let (r, h, s) = limits_run(method, path, Some("\"r1\""), Some(KEY), view(), false);
+            assert_eq!(
+                r.unwrap_err(),
+                Refused::Code(err::ERR_CONCEALED_NOT_FOUND),
+                "{method} {path}"
+            );
+            assert_eq!(*h.calls.lock().unwrap(), 0, "{path}: nothing dispatched");
+            assert!(s.forwards.lock().unwrap().is_empty());
+        }
+    }
+    let (status, agent) = crate::mgmt::local::problem_body(
+        err::ERR_CONCEALED_NOT_FOUND,
+        None,
+        None,
+        &rid().to_text(),
+        None,
+    )
+    .unwrap();
+    let cp019 = dispatch::problem_response(err::ERR_CONCEALED_NOT_FOUND, rid().as_bytes()).unwrap();
+    assert_eq!(
+        (status, agent),
+        (u16::try_from(cp019.status).unwrap(), cp019.body),
+        "the agent's concealed 404 is CP-019's, byte for byte"
+    );
+}

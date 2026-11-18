@@ -334,6 +334,11 @@ fn allow_the_root_sets_a_users_grant_with_one_install_one_event_and_one_t2_row()
     assert_eq!(grant(&mem, 2, user()).unwrap().amounts, max(600));
     assert_eq!(written(&mem), (3, 1, 1, 2, 2));
     assert_eq!(events_of(&mem, EventClass::LimitsChanged), 2);
+    // a no-op under a new key: nothing issued, installed or emitted, but the request is recorded (its T2 event)
+    let same = put(&mem, 2, 2, LimitValue::Max(600), 3).unwrap();
+    assert_eq!((same.generation, same.audit.map(|(s, _)| s)), (2, Some(3)));
+    assert_eq!(written(&mem), (3, 1, 1, 2, 3));
+    assert_eq!(events_of(&mem, EventClass::LimitsChanged), 2);
     // the root reads the grant back
     assert_eq!(
         block_on(authorize_user_limits_read(

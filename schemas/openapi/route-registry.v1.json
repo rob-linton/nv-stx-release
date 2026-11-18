@@ -8,6 +8,7 @@
     "challenge_id": { "type": "string", "pattern": "^lt_[0-9a-hjkmnp-tv-z]{26}$" },
     "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
     "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+    "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
     "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -2514,6 +2515,57 @@
       "openapi": {
         "summary": "Change a tenant's configured limits (WP-D3-19; SEAM-21 §3.5; S4.2-B). A system-home super administrator only (mgmt:tenants.limits.update through a System system.super-admin binding; a tenant-home principal, the tenant's root included, is 403): one CP-019 transaction checks the binding it locks, the actor's idempotency record, the LimitsConfig compare-and-set and appends the tenant's T2 administrative audit event (mgt.tenant.limits_updated, SEAM-17 INV-MGT-12). If-Match and Idempotency-Key are required",
         "success": { "status": 200, "description": "The tenant's new configured generation" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.users.limits.get",
+      "method": "GET",
+      "path_template": "/v1/tenants/{tenant_id}/users/{user_id}/limits",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.users.limits.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B05",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "UserLimitsView",
+      "openapi": {
+        "summary": "A tenant user's per-namespace grants (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04; CP-023 forwarding to CP-019 metadata.user_limits.get). Cluster authority only. The tenant's root, or the user itself (its own limits only); another same-tenant caller is 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404. Per namespace: grant_generation, enforced_generation (the grant's once its instance is installed), apply_state \"pending\", the ceilings. Not audited",
+        "success": { "status": 200, "description": "The user's per-namespace grants" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.users.limits.update",
+      "method": "PATCH",
+      "path_template": "/v1/tenants/{tenant_id}/users/{user_id}/limits",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.users.limits.update" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B05",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 126,
+      "request_schema": "UserLimitsPatch",
+      "response_schema": "LimitsWritten",
+      "openapi": {
+        "summary": "Change a tenant user's grant in one namespace (S4.19 T3 user grant; SEAM-21 §3.8 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04). The tenant's root only in this release (mgmt:tenants.users.limits.update, held by tenant.admin; tenant-scope bindings do not resolve yet), never the user itself (INV-AUZ-59); namespace.admin and members are 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404; an unknown, malformed or another tenant's namespace_id is one identical 422 field error. Exactly one namespace entry; a user-level ceiling and any decrease are ERR_FEATURE_PLANNED. One infrastructure transaction keeps the sum of the user's grants within its envelope and the grant within its namespace's grant (ADM_PARENT_LIMIT, never clamped), then the namespace installs it (0x06 shards, limits.changed). If-Match is the revision of the user's grant in that namespace, its generation + 1 (\"r1\" for no grant yet); Idempotency-Key is required. Audited as mgt.tenant.limits_updated (action 126) in the tenant's T2 stream. A grant confers no access",
+        "success": { "status": 200, "description": "The user's grant generation in the namespace" },
         "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
       }
     },

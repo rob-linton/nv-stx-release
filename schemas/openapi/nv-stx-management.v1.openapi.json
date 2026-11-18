@@ -3729,6 +3729,75 @@
         "required": ["scope", "dimensions"],
         "type": "object"
       },
+      "UserLimitsPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02): the user's grant per namespace, keyed by namespace_id, each a LimitsPatch of the grant's ceilings (no guarantee or burst). Exactly one entry in this release (zero, more or a duplicate namespace_id is a 422 field error before anything is read); a user-level limits member (the PrincipalEnvelope's own ceiling) is ERR_FEATURE_PLANNED",
+        "properties": {
+          "namespaces": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "limits": { "$ref": "#/components/schemas/LimitsPatch" },
+                "namespace_id": { "type": "string" }
+              },
+              "required": ["namespace_id", "limits"],
+              "type": "object"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": ["namespaces"],
+        "type": "object"
+      },
+      "UserLimitsView": {
+        "additionalProperties": false,
+        "description": "A tenant user's per-namespace grants (S4.19 T3 user grant): per namespace that holds one, the grant's generation, its enforced generation (the grant's once its instance is installed, else \"0\"), apply_state \"pending\" (nothing charges principal shards yet) and its ceilings. A grant confers no membership, data right or credential",
+        "properties": {
+          "namespaces": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "apply_state": { "enum": ["pending", "applied"], "type": "string" },
+                "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "grant_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                "limits": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "ceiling": {
+                        "properties": { "mode": { "type": "string" }, "value": { "type": "string" } },
+                        "required": ["mode"],
+                        "type": "object"
+                      },
+                      "dimension": { "type": "string" }
+                    },
+                    "required": ["dimension", "ceiling"],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "namespace_id": { "type": "string" }
+              },
+              "required": [
+                "namespace_id",
+                "grant_generation",
+                "enforced_generation",
+                "apply_state",
+                "limits"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "tenant_id": { "type": "string" },
+          "user_id": { "type": "string" }
+        },
+        "required": ["tenant_id", "user_id", "namespaces"],
+        "type": "object"
+      },
       "VerificationResult": {
         "additionalProperties": false,
         "properties": {
@@ -7631,6 +7700,108 @@
           "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/users/{user_id}/limits": {
+      "get": {
+        "operationId": "tenants.users.limits.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UserLimitsView" } }
+            },
+            "description": "The user's per-namespace grants"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A tenant user's per-namespace grants (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04; CP-023 forwarding to CP-019 metadata.user_limits.get). Cluster authority only. The tenant's root, or the user itself (its own limits only); another same-tenant caller is 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404. Per namespace: grant_generation, enforced_generation (the grant's once its instance is installed), apply_state \"pending\", the ceilings. Not audited",
+        "x-nv-stx-action": "mgmt:tenants.users.limits.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "user_id",
+          "required": true,
+          "schema": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "tenants.users.limits.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/UserLimitsPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LimitsWritten" } }
+            },
+            "description": "The user's grant generation in the namespace"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Change a tenant user's grant in one namespace (S4.19 T3 user grant; SEAM-21 §3.8 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04). The tenant's root only in this release (mgmt:tenants.users.limits.update, held by tenant.admin; tenant-scope bindings do not resolve yet), never the user itself (INV-AUZ-59); namespace.admin and members are 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404; an unknown, malformed or another tenant's namespace_id is one identical 422 field error. Exactly one namespace entry; a user-level ceiling and any decrease are ERR_FEATURE_PLANNED. One infrastructure transaction keeps the sum of the user's grants within its envelope and the grant within its namespace's grant (ADM_PARENT_LIMIT, never clamped), then the namespace installs it (0x06 shards, limits.changed). If-Match is the revision of the user's grant in that namespace, its generation + 1 (\"r1\" for no grant yet); Idempotency-Key is required. Audited as mgt.tenant.limits_updated (action 126) in the tenant's T2 stream. A grant confers no access",
+        "x-nv-stx-action": "mgmt:tenants.users.limits.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     }
   },
   "servers": [

@@ -20,13 +20,16 @@
 //! 3. **INSTALL** (the namespace's `LimitsAdmin` scope of the user): the kind-0x02 GrantInstance `0x62`, the user's
 //!    UsageCounterShard `0x61` rows (`scope_kind` 0x06, `S` = 1, shard 0) and one `limits.changed {0x06, user, gen}`.
 //! 4. **ACCEPT** (infrastructure, the same kind-0x02 scope): the grant `Issued` -> `Accepted`.
-//! 5. **RECORD** (the TenantUser writer scope, only when step 2 wrote): the change's T2 administrative event (audit code
-//!    126: actor, root, namespace, user, old and new amounts) and the AdminIdempotency record, in one transaction.
+//! 5. **RECORD** (the TenantUser writer scope): the request's T2 administrative event (audit code 126: actor, root,
+//!    namespace, user, old and new amounts and generations) and the AdminIdempotency record, in one transaction. Every
+//!    first completion of a key records one, a no-op (equal amounts) included, so every 200 carries its T2 `AuditRef`
+//!    and a retry after a crash between steps 2 and 5 still records the request (its old and new are then equal).
 //!
 //! Deviations (listed in the slice report): no LimitsConfig `0x09` document is written for a (namespace, principal)
 //! scope: SEAM-03's frozen 0x09 tuple `(scope_kind, scope_id)` has no key for it, so the grant itself is the record
-//! (configured = enforced while decreases are refused); the T2 event commits after the grant (step 5), so a crash between
-//! steps 2 and 5 leaves only the infrastructure record of the change; one entry per PATCH ([`MAX_USER_LIMITS_ENTRIES`]).
+//! (configured = enforced while decreases are refused); the T2 event commits after the grant (step 5), so until a retry
+//! completes, a crash between steps 2 and 5 leaves only the infrastructure record of the change; one entry per PATCH
+//! ([`MAX_USER_LIMITS_ENTRIES`]).
 //! A grant confers no membership, data right or S3 credential (limits are not access).
 
 use std::collections::BTreeMap;
@@ -195,7 +198,7 @@ pub struct UserGrantChange {
 pub struct UserLimitsWritten {
     /// The grant's generation after the change (its route revision is `generation + 1`), or a replay's first one.
     pub generation: u64,
-    /// The T2 event's seq and event ID, when the change wrote (a no-op writes none).
+    /// The T2 event's seq and event ID (every first completion records one; a replay names the first's).
     pub audit: Option<(u64, [u8; 16])>,
     /// `true`: a replay of a committed request under the same key and digest; nothing was written now.
     pub replayed: bool,
@@ -769,7 +772,7 @@ pub(crate) async fn stage_install_user<T: GuardedTxn>(
 }
 
 /// Applies a user limits change (module docs, steps 1-5). `audit` builds the T2 event of one namespace grant's change
-/// and names its SEAM-18 event ID; it runs only when the change wrote.
+/// and names its SEAM-18 event ID; it runs once per first completion of the key (a no-op included).
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a self-marked TenantUser writer scope whose actor is `idem.actor`, or steps' scopes that
@@ -868,12 +871,9 @@ where
     let r = stage_issue_user(&mut txn, &input).await;
     let issued = settle(txn, r).await?;
     let Some(one) = issued.into_iter().next() else {
-        // nothing granted and nothing to grant (an empty change on no grant)
-        return Ok(UserLimitsWritten {
-            generation: 0,
-            audit: None,
-            replayed: false,
-        });
+        // nothing granted and nothing to grant: a change that only removes a ceiling the user has no grant for (a
+        // removal is a decrease, not offered)
+        return Err(refuse(err::ERR_FEATURE_PLANNED));
     };
     // 3. INSTALL (an Issued grant whose install fails stays pending and counts; the retry completes it)
     let s = enforce.install_scope;
@@ -896,13 +896,6 @@ where
     let key = BudgetGrantKey::principal_grant(tenant, one.namespace, user);
     let r = accept_at(&mut txn, &key, &one.issued).await;
     settle(txn, r).await?;
-    if !one.wrote {
-        return Ok(UserLimitsWritten {
-            generation: one.issued.generation,
-            audit: None,
-            replayed: false,
-        });
-    }
     // 5. RECORD: the change's T2 event and the outcome's record, in one transaction
     let mut txn = authority
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
@@ -972,6 +965,41 @@ where
     .await;
     let _ = txn.rollback().await;
     r
+}
+
+/// The write's decision alone, under the TenantUser writer scope (read-only, rolled back), as step 1 takes it: the
+/// tenant's Active root and never the target itself (`AUZ_DENIED`), then the target (`ERR_CONCEALED_NOT_FOUND`). The
+/// dispatch runs it BEFORE it checks the body's namespace, so a caller who may not write learns nothing of which
+/// namespaces exist (nv-stx7's ruling 2: no namespace-existence oracle).
+///
+/// # Errors
+/// As above; `MD_SCOPE_VIOLATION` for a scope that is not a TenantUser writer.
+pub async fn authorize_user_limits_write<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    principal_state_generation: u64,
+) -> Result<(), MdError>
+where
+    A: MetadataAuthority,
+{
+    let (tenant, user, actor) = writer_of(scope)?;
+    if principal_state_generation == 0 {
+        return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
+    }
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let r = authorize(
+        &mut txn,
+        tenant,
+        actor,
+        principal_state_generation,
+        user,
+        true,
+    )
+    .await;
+    let _ = txn.rollback().await;
+    r.map(drop)
 }
 
 /// One namespace's grant of the scope's user, read under a kind-0x02 `BudgetGrantAdmin` scope of (namespace, user)
