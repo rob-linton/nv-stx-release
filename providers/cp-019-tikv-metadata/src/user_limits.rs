@@ -54,7 +54,7 @@ use nv_stx_metadata::records::budget_grant::{
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::limits_changed::LimitsChanged;
-use nv_stx_metadata::records::quota::UsageCounterShard;
+use nv_stx_metadata::records::quota::{COVERAGE_UNKNOWN, UsageCounterShard};
 use nv_stx_metadata::records::scope_kind::SCOPE_KIND_PRINCIPAL_IN_NAMESPACE;
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::id::{GrantId, NamespaceId, OutboxEventId, PrincipalId, TenantId};
@@ -738,6 +738,11 @@ pub(crate) async fn stage_install_user<T: GuardedTxn>(
         let (committed, reserved) = shard
             .as_ref()
             .map_or((0, 0), |v| (v.record.committed, v.record.reserved));
+        // (S4.19 PR-A v2 fields, as the namespace's) coverage and the seal are bucket-shard notions: a
+        // principal-in-namespace shard carries what it holds (unknown and unsealed when new), never sets or clears either
+        let (coverage, sealed) = shard.as_ref().map_or((COVERAGE_UNKNOWN, false), |v| {
+            (v.record.coverage, v.record.sealed)
+        });
         // SEAM-21 INV-ADM-03: Σ allowance = the granted amount; usage is carried, never reset
         let body = UsageCounterShard {
             scope_kind: u32::from(SCOPE_KIND_PRINCIPAL_IN_NAMESPACE),
@@ -750,6 +755,8 @@ pub(crate) async fn stage_install_user<T: GuardedTxn>(
             fence: issued.fence,
             constraint_generation: issued.generation,
             updated_tso_ms: now_ms,
+            coverage,
+            sealed,
         };
         txn.put_if_revision(&skey, &body, shard.map(|v| v.revision))?;
     }

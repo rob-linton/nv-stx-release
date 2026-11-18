@@ -297,7 +297,8 @@ fn s419_t3_scope_view_reports_both_generations_and_the_apply_state() {
 fn s419c_usage_view_coverage_is_complete_only_with_no_uncounted_bucket() {
     use nv_stx_admission::scope::{LimitsScope, usage_view};
     let doc = |c, r, u| -> serde_json::Value {
-        serde_json::from_slice(&usage_view(LimitsScope::Namespace, c, r, u, None).unwrap()).unwrap()
+        serde_json::from_slice(&usage_view(LimitsScope::Namespace, c, r, u, None, None).unwrap())
+            .unwrap()
     };
     let partial = doc(100, 5, 2);
     assert_eq!(partial["scope"], "namespace");
@@ -320,7 +321,8 @@ fn s419c_usage_view_coverage_is_complete_only_with_no_uncounted_bucket() {
     // a tenant's view: an unreadable namespace makes it partial even with no uncounted bucket (condition 4); none
     // unreadable and none uncounted is complete
     let tenant = |c, r, u, n| -> serde_json::Value {
-        serde_json::from_slice(&usage_view(LimitsScope::Tenant, c, r, u, Some(n)).unwrap()).unwrap()
+        serde_json::from_slice(&usage_view(LimitsScope::Tenant, c, r, u, Some(n), None).unwrap())
+            .unwrap()
     };
     let unread = tenant(0, 0, 0, 1);
     assert_eq!(unread["scope"], "tenant");
@@ -335,4 +337,51 @@ fn s419c_usage_view_coverage_is_complete_only_with_no_uncounted_bucket() {
         whole["dimensions"][0]["usage"]["unreadable_namespaces"],
         "0"
     );
+}
+
+/// S4.19 PR-A owners[] (SEAM-21 owner nv-stx8's condition (6)): a namespace view lists each owner's sums as string
+/// decimals with its `counted` flag; ALLOW: an owner whose buckets are all counted is `counted: true`; DENY: one with
+/// an uncounted bucket is `counted: false`, never shown as exact. A view with no owners list (the tenant view) has no
+/// `owners` member, and an empty list is an empty array.
+#[test]
+fn s419a_usage_view_lists_owners_with_their_counted_flag() {
+    use nv_stx_admission::scope::{LimitsScope, OwnerLevel, usage_view};
+    let owners = [
+        OwnerLevel {
+            principal_id: "aa".into(),
+            buckets: 2,
+            committed: 300,
+            reserved: 0,
+            counted: true,
+        },
+        OwnerLevel {
+            principal_id: "bb".into(),
+            buckets: 1,
+            committed: 7,
+            reserved: 1,
+            counted: false,
+        },
+    ];
+    let v: serde_json::Value = serde_json::from_slice(
+        &usage_view(LimitsScope::Namespace, 307, 1, 1, None, Some(&owners)).unwrap(),
+    )
+    .unwrap();
+    let os = v["dimensions"][0]["owners"].as_array().unwrap();
+    assert_eq!(os.len(), 2);
+    assert_eq!(os[0]["principal_id"], "aa");
+    assert_eq!(os[0]["buckets"], "2");
+    assert_eq!(os[0]["committed"], "300");
+    assert_eq!(os[0]["counted"], true);
+    assert_eq!(os[1]["committed"], "7");
+    assert_eq!(os[1]["reserved"], "1");
+    assert_eq!(os[1]["counted"], false);
+    let t: serde_json::Value =
+        serde_json::from_slice(&usage_view(LimitsScope::Tenant, 0, 0, 0, Some(0), None).unwrap())
+            .unwrap();
+    assert!(t["dimensions"][0].get("owners").is_none());
+    let e: serde_json::Value = serde_json::from_slice(
+        &usage_view(LimitsScope::Namespace, 0, 0, 0, None, Some(&[])).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(e["dimensions"][0]["owners"], serde_json::json!([]));
 }

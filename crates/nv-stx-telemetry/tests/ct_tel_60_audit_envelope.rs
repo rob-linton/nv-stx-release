@@ -889,6 +889,21 @@ impl Flat {
                     f.u(&format!("{p}revocation_floor"), x.revocation_floor);
                     f.e(&format!("{p}mode"), x.mode);
                 }
+                Some(Details::ExtBindingCreated(x)) => {
+                    let p = f.m("details.ext_binding_created");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.u(&format!("{p}effective_state"), u64::from(x.effective_state));
+                }
+                Some(Details::ExtTenantInstallationCreated(x)) => {
+                    let p = f.m("details.ext_tenant_installation_created");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.b(&format!("{p}schema_digest"), &x.schema_digest);
+                    f.b(&format!("{p}allowed_hooks"), &x.allowed_hooks);
+                    f.u(&format!("{p}generation"), x.generation);
+                }
                 Some(Details::ExtInstallationInstalled(x)) => {
                     let p = f.m("details.ext_installation_installed");
                     f.s(&format!("{p}instance"), &x.instance);

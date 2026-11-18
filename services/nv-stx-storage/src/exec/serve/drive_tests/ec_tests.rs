@@ -1603,12 +1603,13 @@ async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
     .expect("the DELETE commits");
     assert_eq!(generation, gone_req.generation);
-    let unlinked = reclaim_passes(&bed, &md, &reclaim).await;
+    let unlinked = Box::pin(reclaim_passes(&bed, &md, &reclaim)).await;
     let after = on_pools(&bed).await;
     gone(&after, &deleted, "the deleted 4+2 object");
     kept(&after, &live, "the live 4+2 object");
@@ -1647,7 +1648,7 @@ async fn s412_m3_overwriting_an_erasure_coded_object_frees_the_old_parity_record
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     // as the PUT arm does after its commit (serve.rs `put`)
     reclaim.note(&ctx(), CAP);
-    let unlinked = reclaim_passes(&bed, &md, &reclaim).await;
+    let unlinked = Box::pin(reclaim_passes(&bed, &md, &reclaim)).await;
     let after = on_pools(&bed).await;
     gone(&after, &old, "the overwritten 4+2 version");
     kept(&after, &new, "the new 4+2 version");
@@ -2043,6 +2044,7 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2168,6 +2170,7 @@ async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> Mo
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2287,6 +2290,7 @@ async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears()
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2391,7 +2395,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
         source_file,
     } = mostly_dead("s44-planner", &reclaim).await;
     let passes = |n: usize| compaction_passes(&reclaim, &md, &bed, n);
-    let held = passes(4).await;
+    let held = Box::pin(passes(4)).await;
     assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
     assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
     assert!(
@@ -2416,7 +2420,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
         );
     }
     reclaim.set_compaction(CompactionPolicy::default());
-    let taken = passes(4).await;
+    let taken = Box::pin(passes(4)).await;
     assert_eq!(taken.relocated_records, 2, "TAKEN: the two live records");
     assert_eq!(
         taken.unlinked_segments, 1,
@@ -2476,7 +2480,7 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
     flip_record_byte(&m.source_file, &m.objects[3].1[0]);
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(
         control.compact_candidates >= 1,
         "CONTROL: proposed: {control:?}"
@@ -2511,7 +2515,7 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
         "ON: its segment is held"
     );
     reclaim.set_compaction(CompactionPolicy::default());
-    let after = compaction_passes(&reclaim, &m.md, &m.bed, 4).await;
+    let after = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 4)).await;
     assert_eq!(
         (after.compact_candidates, after.relocated_records),
         (0, 0),
@@ -2526,8 +2530,20 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
 
 /// S4.4 slice 3: the S4.3 bed's mostly dead segment, sealed; CONTROL (taken before `damage`): the reclaimer proposes
 /// it. Then `damage` and one ON scrub pass. Returns the run's corrupt records, the counter, whether the segment is held,
-/// and the reclaimer's candidates over one pass under the default policy after.
-async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64, bool, usize) {
+/// and the reclaimer's candidates over one pass under the default policy after. Boxed (clippy `large_futures`: the
+/// bed's future is over 16 KiB).
+fn scrub_after<'a>(tag: &'a str, damage: impl FnOnce(&MostlyDead) + 'a) -> ScrubAfter<'a> {
+    Box::pin(scrub_after_unboxed(tag, damage))
+}
+
+/// [`scrub_after`]'s boxed future: (corrupt records, counter, held, candidates).
+type ScrubAfter<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (usize, u64, bool, usize)> + 'a>>;
+
+async fn scrub_after_unboxed(
+    tag: &str,
+    damage: impl FnOnce(&MostlyDead),
+) -> (usize, u64, bool, usize) {
     use super::super::scrub::Scrubber;
     use crate::exec::reclaim::Reclaimer;
     use nv_stx_cp_017_gc::compaction::CompactionPolicy;
@@ -2540,7 +2556,7 @@ async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64
     for (_, st) in m.bed.set.each() {
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(control.compact_candidates >= 1, "CONTROL: {control:?}");
     damage(&m);
     let on = Scrubber::new(1 << 30, CAP);
@@ -2554,7 +2570,7 @@ async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64
         tokio::task::block_in_place(|| on.run_once(pools, &reclaim, std::time::Instant::now()));
     let held = reclaim.is_held(&m.source.segment_id);
     reclaim.set_compaction(CompactionPolicy::default());
-    let after = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let after = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     (
         run.corrupt,
         on.corrupt_total(),
@@ -2753,10 +2769,10 @@ async fn s44r_a_corrupt_copy_the_scrub_finds_is_repaired_from_another_copy() {
         nv_stx_errors::pf::PF_CHECKSUM_MISMATCH
     );
 
-    let first = s44r_pass(reclaim, &md, &bed).await;
+    let first = Box::pin(s44r_pass(reclaim, &md, &bed)).await;
     assert_eq!(first.scrub_routed, 1, "routed: {first:?}");
     assert_eq!(queue.len(), 1, "queued from another copy");
-    let second = s44r_pass(reclaim, &md, &bed).await;
+    let second = Box::pin(s44r_pass(reclaim, &md, &bed)).await;
     assert_eq!(second.repaired_members, 1, "{second:?}");
     assert!(queue.is_empty());
     let after = entry(&md);
@@ -2835,20 +2851,20 @@ async fn s44r_d_a_full_repair_queue_defers_routing_to_a_later_pass() {
     let s = s44r_scrub(&bed, &reclaim);
     assert_eq!(s.corrupt, 10, "the scrub found all ten: {s:?}");
 
-    let first = s44r_pass(&reclaim, &md, &bed).await;
+    let first = Box::pin(s44r_pass(&reclaim, &md, &bed)).await;
     assert_eq!(
         (first.scrub_routed, queue.len()),
         (REPAIR_QUEUE_CAP, REPAIR_QUEUE_CAP),
         "pass 1 routes up to the queue's room: {first:?}"
     );
-    let second = s44r_pass(&reclaim, &md, &bed).await;
+    let second = Box::pin(s44r_pass(&reclaim, &md, &bed)).await;
     assert_eq!(second.repaired_members, REPAIR_QUEUE_CAP, "{second:?}");
     assert_eq!(
         (second.scrub_routed, queue.len()),
         (2, 2),
         "pass 2 routes the two that waited: {second:?}"
     );
-    let third = s44r_pass(&reclaim, &md, &bed).await;
+    let third = Box::pin(s44r_pass(&reclaim, &md, &bed)).await;
     assert_eq!(third.repaired_members, 2, "{third:?}");
     assert!(queue.is_empty());
     let snapshot = {
@@ -2860,6 +2876,179 @@ async fn s44r_d_a_full_repair_queue_defers_routing_to_a_later_pass() {
     for (req, _, body) in &objects {
         let (got, e) = read(&get, req, None, scopes_without(&bed.pools, &[1, 2])).await;
         assert!(e.is_none() && got == *body, "after the repair: {e:?}");
+    }
+}
+
+/// S4.4 task 5a: a synthetic copy intent of record `rec` whose lost copy is in allocation `alloc`, its record having
+/// `width` copies (the queue's own logic only: nothing is read or written).
+fn s45a_copy(rec: u8, alloc: u8, width: u32) -> nv_stx_object_io::pipeline::repair::CopyIntent {
+    use nv_stx_format::locator::RecordLocatorV1;
+    let loc = |a: u8| RecordLocatorV1 {
+        span_len: 4096,
+        offset: 4096,
+        segment_generation: 1,
+        pool_id: [a; 16],
+        allocation_id: [a; 16],
+        segment_id: [a; 16],
+        prefix_crc: 0,
+    };
+    let ctx = ctx();
+    nv_stx_object_io::pipeline::repair::CopyIntent {
+        bucket: ctx.bucket().unwrap().bucket,
+        ctx,
+        capability: CAP,
+        key: put_req(1, b"s45a").key,
+        record_id: RecordId::from_bytes(id16(0x90, rec)).unwrap(),
+        security_domain: nv_stx_types::id::SecurityDomainId::from_bytes(id16(0x91, 1)).unwrap(),
+        replaces: loc(alloc),
+        source: loc(0xEE),
+        crc: 0,
+        stored_length: 1,
+        group_width: width,
+    }
+}
+
+/// S4.4 task 5a (WP-D3-04 task 5; SEAM-05 §3.26 MT1, least protected first): the repair queue admits by urgency (more
+/// of the group lost, then fewest good members left).
+/// - DENY: a full queue refuses an intent no more urgent than everything queued; nothing is evicted.
+/// - ALLOW: a second lost copy of a queued record (2 lost) evicts the newest single-loss intent of another record, and
+///   a record with fewer copies left (width 2) evicts the next; each evicted one is handed back (`take_evicted`), with
+///   its lost copy's allocation, for the host to route again.
+/// - The drain takes the most urgent first: the doubly-lost record's two copies, then the width-2 one, then the rest in
+///   arrival order.
+#[test]
+fn s45a_a_full_repair_queue_admits_by_urgency_and_hands_back_what_it_evicts() {
+    use nv_stx_object_io::pipeline::repair::{Admit, REPAIR_QUEUE_CAP, RepairQueue};
+    let rid = |r: u8| RecordId::from_bytes(id16(0x90, r)).unwrap();
+    let q = RepairQueue::new();
+    for r in 1..=u8::try_from(REPAIR_QUEUE_CAP).unwrap() {
+        assert_eq!(q.admit_copy(s45a_copy(r, 0xA0, 3)), Admit::Queued);
+    }
+    // DENY: equal urgency (one lost of three) is refused, and a duplicate is a duplicate
+    assert_eq!(q.admit_copy(s45a_copy(9, 0xA0, 3)), Admit::Refused);
+    assert_eq!(q.admit_copy(s45a_copy(1, 0xA0, 3)), Admit::Duplicate);
+    assert_eq!(q.len(), REPAIR_QUEUE_CAP);
+    assert!(q.take_evicted().is_empty(), "nothing evicted");
+    // ALLOW: record 1's second lost copy (2 lost) evicts the newest single loss of another record (record 8)
+    assert_eq!(q.admit_copy(s45a_copy(1, 0xA1, 3)), Admit::Queued);
+    // ALLOW: a record with 2 copies, one lost (1 good left), beats one lost of three (2 good left): record 7 goes
+    assert_eq!(q.admit_copy(s45a_copy(10, 0xA2, 2)), Admit::Queued);
+    assert_eq!(q.len(), REPAIR_QUEUE_CAP);
+    assert_eq!(
+        q.take_evicted(),
+        vec![([0xA0; 16], rid(8)), ([0xA0; 16], rid(7))],
+        "handed back, newest least urgent first"
+    );
+    let order: Vec<RecordId> = q.take_copies().into_iter().map(|c| c.record_id).collect();
+    assert_eq!(
+        order,
+        vec![
+            rid(1),
+            rid(1),
+            rid(10),
+            rid(2),
+            rid(3),
+            rid(4),
+            rid(5),
+            rid(6)
+        ],
+        "most urgent first, then arrival order"
+    );
+}
+
+/// S4.4 task 5a, the XO's durability condition (17 November 2026): an intent evicted for a more urgent one is routed
+/// again by a later pass and repaired, never left to a scrub that skips held segments. Eight one-record objects stored
+/// as 3 copies: objects 0-6 with copy 0 corrupt (pool 0), object 7 with copies 1 and 2 corrupt (pools 1 and 2).
+/// - Pass 1 routes pool 0's seven, then object 7's copy 1 (the queue is full), then object 7's copy 2: two of its copies
+///   lost, so it evicts one single-loss intent (9 routed, 8 queued).
+/// - Pass 2 takes the evicted one back into its suspects, repairs the 8 queued (object 7's first) and routes the evicted
+///   one again; pass 3 repairs it.
+/// - Oracle: objects 0-6 read with pools 1 and 2 lost (their repaired copy 0), object 7 with pools 0 and 2 lost (copy 1)
+///   and with pools 0 and 1 lost (copy 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s45a_b_an_evicted_intent_is_repaired_on_a_later_pass() {
+    use nv_stx_format::locator::decode_locator;
+
+    let bed = bed("s45a-evict");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let mut objects = Vec::new();
+    for i in 0..8u8 {
+        let body: Vec<u8> = body_of(64 << 10).iter().map(|b| b ^ i).collect();
+        let key = format!("s45a-evict-{i}");
+        let (req, records) = put_copied_into(
+            &bed,
+            &md,
+            key.as_bytes(),
+            &body,
+            4 << 20,
+            0xC0 + i,
+            0x60 + i,
+        )
+        .await;
+        assert_eq!(records.len(), 1, "harness: one record");
+        objects.push((req, records[0], body));
+    }
+    let (reclaim, queue) = s44r_reclaimer();
+    let s = s44r_scrub(&bed, &reclaim);
+    assert_eq!(s.corrupt, 0, "intact: {s:?}");
+    let flip = |record: &RecordId, copy: usize| {
+        let e = md
+            .rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.record_id.as_slice() == record.as_bytes().as_slice())
+            .expect("the record's entry");
+        assert_eq!(e.placements.len(), 3, "harness: three copies");
+        let l = decode_locator(&e.placements[copy].locator).unwrap();
+        let path = bed.roots[copy]
+            .0
+            .join(nv_stx_cp_014_xfs_store::lane::segment_path(
+                &l.allocation_id,
+                &l.segment_id,
+            ));
+        flip_record_byte(&path, record);
+    };
+    for (_, record, _) in &objects[..7] {
+        flip(record, 0);
+    }
+    flip(&objects[7].1, 1);
+    flip(&objects[7].1, 2);
+    let s = s44r_scrub(&bed, &reclaim);
+    assert_eq!(s.corrupt, 9, "the scrub found all nine: {s:?}");
+
+    let first = Box::pin(s44r_pass(&reclaim, &md, &bed)).await;
+    assert_eq!(
+        (first.scrub_routed, queue.len()),
+        (9, 8),
+        "one eviction: {first:?}"
+    );
+    let second = Box::pin(s44r_pass(&reclaim, &md, &bed)).await;
+    assert_eq!(second.repaired_members, 8, "{second:?}");
+    assert_eq!(
+        (second.scrub_routed, queue.len()),
+        (1, 1),
+        "the evicted one routed again: {second:?}"
+    );
+    let third = Box::pin(s44r_pass(&reclaim, &md, &bed)).await;
+    assert_eq!(third.repaired_members, 1, "{third:?}");
+    assert!(queue.is_empty());
+    let snapshot = {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let get = engine(&bed, snapshot);
+    for (req, _, body) in &objects[..7] {
+        let (got, e) = read(&get, req, None, scopes_without(&bed.pools, &[1, 2])).await;
+        assert!(e.is_none() && got == *body, "copy 0 repaired: {e:?}");
+    }
+    let (req, _, body) = &objects[7];
+    for lost in [[0, 2], [0, 1]] {
+        let (got, e) = read(&get, req, None, scopes_without(&bed.pools, &lost)).await;
+        assert!(
+            e.is_none() && got == *body,
+            "object 7 with {lost:?} lost: {e:?}"
+        );
     }
 }
 
@@ -2890,10 +3079,10 @@ async fn s44r_b_a_corrupt_ec_member_the_scrub_finds_is_repaired_through_its_stri
     corrupt(&bed.roots[1]);
     let s = s44r_scrub(&bed, &reclaim);
     assert_eq!(s.corrupt, 1, "the scrub found data member 1: {s:?}");
-    let first = s44r_pass(&reclaim, &md, &bed).await;
+    let first = Box::pin(s44r_pass(&reclaim, &md, &bed)).await;
     assert_eq!(first.scrub_routed, 1, "routed to its stripe: {first:?}");
     assert_eq!(queue.len(), 1, "member 1 queued");
-    let second = s44r_pass(&reclaim, &md, &bed).await;
+    let second = Box::pin(s44r_pass(&reclaim, &md, &bed)).await;
     assert_eq!(second.repaired_members, 1, "{second:?}");
     let after = member(&md, 1);
     let (old, new) = (
@@ -2920,7 +3109,7 @@ async fn s44r_c_a_corrupt_single_copy_the_scrub_finds_stays_reported_and_held() 
     assert_eq!(s.corrupt, 1, "reported: {s:?}");
     assert!(reclaim.is_held(&m.source.segment_id), "held");
     for _ in 0..2 {
-        let run = s44r_pass(&reclaim, &m.md, &m.bed).await;
+        let run = Box::pin(s44r_pass(&reclaim, &m.md, &m.bed)).await;
         assert_eq!(
             (run.scrub_routed, run.repaired_members),
             (0, 0),
@@ -2951,7 +3140,7 @@ async fn ct_ext_68_b_a_stale_compaction_proposal_switches_nothing() {
     });
     let m = mostly_dead("ct68-stale", &reclaim).await;
     // one pass retires the deletes' rows; the planner (burst 0) compacts nothing
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(control.compact_candidates >= 1, "harness: {control:?}");
     assert_eq!(control.relocated_records, 0, "harness: {control:?}");
     let ctx = ctx();
@@ -4243,11 +4432,12 @@ async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() 
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
     .expect("the DELETE commits");
-    let unlinked = reclaim_passes(&bed, &md, &reclaim).await;
+    let unlinked = Box::pin(reclaim_passes(&bed, &md, &reclaim)).await;
     let after = on_pools(&bed).await;
     on_exactly(&after, &deleted, &[], "a deleted copied object");
     on_exactly(&after, &live, &[0, 1, 2], "a live copied object");
@@ -5627,6 +5817,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
             release: None,
             versioning: None,
             retention_time: None,
+            metered: false,
         },
     )
     .await
@@ -5777,14 +5968,14 @@ async fn s412_b1_aborting_a_coded_upload_leaves_no_parity_record_and_no_descript
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     // as the exec Abort arm does after its commit (serve.rs)
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 1).await;
     assert_eq!(
         flipped,
         Some(6),
         "the committed part's 4 data and 2 parity rows retire"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(
         &after,
@@ -5907,20 +6098,21 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
     .expect("the DELETE commits");
     // the DELETE hands the upload gate its removed completion (`CompletionRemoved`: the version owns no record), and
     // the product passes stamp the upload `completed_ts`
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 2).await;
     assert_eq!(
         flipped,
         Some(11),
         "both parts' records retire: the coded part's 4 data and 2 parity, and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(&after, &coded.records, "the deleted object's coded part");
     on_exactly(
@@ -6072,7 +6264,7 @@ async fn s412_b1_deny_a_versioned_overwrite_keeps_the_old_versions_descriptor_an
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     // as the PUT arm does after its commit (serve.rs `put`)
     reclaim.note(&ctx(), CAP);
-    reclaim_passes(&bed, &md, &reclaim).await;
+    Box::pin(reclaim_passes(&bed, &md, &reclaim)).await;
     let c = ctx();
     let scope = MetadataScope::for_maintenance(
         &c,
@@ -6165,7 +6357,7 @@ async fn s412_b1_allow_a_get_pinned_before_the_descriptor_drop_rebuilds_after_it
     let reclaim = Reclaimer::new(Duration::from_secs(3600), crate::stamp::tests::ANY);
     // as the PUT arm does after its commit (serve.rs `put`)
     reclaim.note(&ctx(), CAP);
-    let unlinked = reclaim_passes(&bed, &md, &reclaim).await;
+    let unlinked = Box::pin(reclaim_passes(&bed, &md, &reclaim)).await;
     assert_eq!(
         unlinked, 0,
         "harness: the reclamation delay is still running"
@@ -7331,7 +7523,7 @@ async fn s412b_r1d2_a_lost_member_is_marked_under_protected_and_a_repair_restore
     };
 
     degraded_get().await;
-    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, Some(1))).await;
     assert_eq!(
         (run.under_protected, run.unrecoverable, run.repaired_members),
         (1, 0, 0),
@@ -7361,13 +7553,13 @@ async fn s412b_r1d2_a_lost_member_is_marked_under_protected_and_a_repair_restore
 
     // already marked: a no-op
     degraded_get().await;
-    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, Some(1))).await;
     assert_eq!(run.under_protected, 1, "{run:?}");
     assert_eq!(stripe_rows(&md, None), marked, "nothing written");
 
     // the pool is open again: the repair restores Protected
     degraded_get().await;
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(run.repaired_members, 1, "{run:?}");
     let after = stripe_rows(&md, None);
     assert_eq!(
@@ -7409,7 +7601,7 @@ async fn s412b_r1d2_an_under_protected_member_is_retired_with_its_version() {
         assert!(get.set_repair_queue(Arc::clone(&queue)));
         reads_exact(&get, &old_req, &body, &bed.pools, &[]).await;
     }
-    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, Some(1))).await;
     assert_eq!(run.under_protected, 1, "{run:?}");
     assert_eq!(
         stripe_rows(&md, Some(old_stripe))[1].protection_state,
@@ -7421,7 +7613,7 @@ async fn s412b_r1d2_an_under_protected_member_is_retired_with_its_version() {
     let _ = put_into(&bed, &md, key, &new_body, true, 0xEC, 0x54).await;
     // as the PUT arm does after its commit (serve.rs `put`)
     reclaim.note(&ctx(), CAP);
-    let _ = reclaim_passes(&bed, &md, &reclaim).await;
+    let _ = Box::pin(reclaim_passes(&bed, &md, &reclaim)).await;
     let old_rows = stripe_rows(&md, Some(old_stripe));
     let held = |s: i32| {
         s == ProtectionState::Protected as i32 || s == ProtectionState::UnderProtected as i32
@@ -7513,7 +7705,7 @@ async fn s412b_r1d2_more_lost_members_than_parity_is_counted_unrecoverable() {
     assert!(queue.offer(one), "member 1 queued again");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
-    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, Some(1))).await;
     assert_eq!((run.under_protected, run.unrecoverable), (1, 1), "{run:?}");
     let after = stripe_rows(&md, None);
     assert_eq!(
@@ -7957,13 +8149,13 @@ async fn s412b_r1h_a_lost_sealed_parity_member_no_get_reads_is_found_by_the_scru
     refused("before the repair: [0, 1] + corrupt parity 4", &got, e);
 
     let reclaim = r1h_scrubber(&queue, crate::ec::tests::test_coder(), &enc);
-    let first = r1h_pass(&reclaim, &bed, &md).await;
+    let first = Box::pin(r1h_pass(&reclaim, &bed, &md)).await;
     assert_eq!(
         first.scrub_bad, 1,
         "the scrub found sealed parity member 4: {first:?}"
     );
     assert_eq!(queue.len(), 1, "and queued it");
-    let second = r1h_pass(&reclaim, &bed, &md).await;
+    let second = Box::pin(r1h_pass(&reclaim, &bed, &md)).await;
     assert_eq!(second.repaired_members, 1, "{second:?}");
     assert!(queue.is_empty());
     let after = member(&md, 4);
@@ -8052,7 +8244,7 @@ async fn s412b_r1h_deny_a_parity_re_encode_that_misses_its_descriptor_crc_offers
         Arc::new(SkewedEncode(crate::ec::tests::test_coder())),
         &enc,
     );
-    let first = r1h_pass(&reclaim, &bed, &md).await;
+    let first = Box::pin(r1h_pass(&reclaim, &bed, &md)).await;
     assert_eq!(
         first.scrub_bad, 1,
         "the scrub found sealed parity member 4: {first:?}"
@@ -8061,7 +8253,7 @@ async fn s412b_r1h_deny_a_parity_re_encode_that_misses_its_descriptor_crc_offers
         queue.is_empty(),
         "a re-encode that misses the descriptor CRC32C is never offered"
     );
-    let second = r1h_pass(&reclaim, &bed, &md).await;
+    let second = Box::pin(r1h_pass(&reclaim, &bed, &md)).await;
     assert_eq!(second.repaired_members, 0, "{second:?}");
     assert_eq!(
         member(&md, 4),
@@ -8127,13 +8319,13 @@ async fn s412b_r1i_a_sealed_stripe_that_lost_all_parity_is_found_by_the_scrub_an
     );
 
     let reclaim = r1h_scrubber(&queue, crate::ec::tests::test_coder(), &enc);
-    let first = r1h_pass(&reclaim, &bed, &md).await;
+    let first = Box::pin(r1h_pass(&reclaim, &bed, &md)).await;
     assert_eq!(
         first.scrub_bad, 2,
         "the scrub found sealed parity members 4 and 5: {first:?}"
     );
     assert_eq!(queue.len(), 2, "and queued both");
-    let second = r1h_pass(&reclaim, &bed, &md).await;
+    let second = Box::pin(r1h_pass(&reclaim, &bed, &md)).await;
     assert_eq!(second.repaired_members, 2, "{second:?}");
     assert!(queue.is_empty());
     for (i, before) in [(4, &before4), (5, &before5)] {
@@ -8435,10 +8627,10 @@ async fn s412b_r1i_deny_disagreeing_or_unverified_data_headers_derive_no_parity_
 
         let queue = Arc::new(RepairQueue::new());
         let reclaim = r1h_scrubber(&queue, crate::ec::tests::test_coder(), &enc);
-        let first = r1i_pass_on(&reclaim, &bed, &md, &store).await;
+        let first = Box::pin(r1i_pass_on(&reclaim, &bed, &md, &store)).await;
         assert_eq!(first.scrub_bad, bad, "{what}: counted: {first:?}");
         assert!(queue.is_empty(), "{what}: nothing is queued");
-        let second = r1i_pass_on(&reclaim, &bed, &md, &store).await;
+        let second = Box::pin(r1i_pass_on(&reclaim, &bed, &md, &store)).await;
         assert_eq!(second.repaired_members, 0, "{what}: {second:?}");
         assert!(queue.is_empty(), "{what}");
         assert_eq!(
@@ -8742,7 +8934,7 @@ async fn s412b_b_the_scrub_repairs_a_lost_sealed_data_member_with_no_get() {
     let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
 
-    let first = pass_without(&bed, &md, &reclaim, None).await;
+    let first = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(first.scrub_bad, 1, "the scrub found member 1: {first:?}");
     assert_eq!(first.scrub_unverifiable, 0, "{first:?}");
     assert_eq!(queue.len(), 1, "and offered its verified ciphertext");
@@ -8761,7 +8953,7 @@ async fn s412b_b_the_scrub_repairs_a_lost_sealed_data_member_with_no_get() {
         "R1': no DEK alive at the offer"
     );
 
-    let second = pass_without(&bed, &md, &reclaim, None).await;
+    let second = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(second.repaired_members, 1, "{second:?}");
     assert!(queue.is_empty());
     let after = stripe_member(&md, 1);
@@ -8794,12 +8986,12 @@ async fn s412b_b_a_tampered_escrow_gives_no_scrub_offer_and_an_integrity_finding
     let opener = ScrubDouble::new(ScrubAnswer::Tampered);
     let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
-    let first = pass_without(&bed, &md, &reclaim, None).await;
+    let first = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(first.scrub_bad, 1, "an integrity finding: {first:?}");
     assert_eq!(first.scrub_unverifiable, 0, "{first:?}");
     assert_eq!(opener.calls(), 1, "the one open failed");
     assert!(queue.is_empty(), "no offer from an unverified escrow");
-    let second = pass_without(&bed, &md, &reclaim, None).await;
+    let second = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(second.repaired_members, 0, "{second:?}");
     assert_eq!(stripe_member(&md, 1), before, "no row switch");
 }
@@ -8837,7 +9029,7 @@ async fn s412b_b_a_context_for_another_bucket_or_namespace_or_a_tenant_context_n
         let opener = ScrubDouble::new(ScrubAnswer::Never);
         let mint = Arc::new(OpenMint::answering(Some(wrong)));
         let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
-        let run = pass_without(&bed, &md, &reclaim, None).await;
+        let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
         assert_eq!(opener.calls(), 0, "{name}: refused before any open");
         assert!(queue.is_empty(), "{name}: nothing offered");
         assert_eq!(
@@ -8851,7 +9043,7 @@ async fn s412b_b_a_context_for_another_bucket_or_namespace_or_a_tenant_context_n
     let opener = ScrubDouble::new(ScrubAnswer::Open);
     let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
-    pass_without(&bed, &md, &reclaim, None).await;
+    Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!((opener.calls(), queue.len()), (1, 1), "PRESERVE");
 }
 
@@ -8867,7 +9059,7 @@ async fn s412b_b_a_revocation_between_unwrap_and_offer_gives_no_offer() {
     let opener = ScrubDouble::new(ScrubAnswer::RevokedAfterUnwrap);
     let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(opener.calls(), 1);
     assert!(queue.is_empty(), "no offer after the sequence moved");
     assert_eq!(
@@ -8882,7 +9074,7 @@ async fn s412b_b_a_revocation_between_unwrap_and_offer_gives_no_offer() {
     );
     // PRESERVE: the next pass retries and offers
     opener.set(ScrubAnswer::Open);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!((run.scrub_bad, queue.len()), (1, 1), "{run:?}");
 }
 
@@ -8900,7 +9092,7 @@ async fn s412b_b_an_unwrap_refused_as_unavailable_is_unverifiable_never_scrub_ba
     let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
     for _ in 0..2 {
-        let run = pass_without(&bed, &md, &reclaim, None).await;
+        let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
         assert_eq!(
             (run.scrub_bad, run.scrub_unverifiable),
             (0, 1),
@@ -8914,7 +9106,7 @@ async fn s412b_b_an_unwrap_refused_as_unavailable_is_unverifiable_never_scrub_ba
         "a quiet refusal holds nothing: each pass retries"
     );
     opener.set(ScrubAnswer::Open);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!((run.scrub_bad, queue.len()), (1, 1), "PRESERVE: {run:?}");
 }
 
@@ -8932,16 +9124,16 @@ async fn s412b_b_a_busy_kms_answer_holds_the_namespace_until_a_later_pass_and_60
     let opener = ScrubDouble::new(ScrubAnswer::Refused { busy: true });
     let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(opener.calls(), 1, "stopped after the busy answer, no retry");
     assert_eq!((run.scrub_bad, run.scrub_unverifiable), (0, 2), "{run:?}");
     assert!(queue.is_empty());
     opener.set(ScrubAnswer::Open);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(opener.calls(), 1, "the next pass is within 60 s: held");
     assert_eq!((run.scrub_bad, run.scrub_unverifiable), (0, 2), "{run:?}");
     reclaim.set_open_hold(Duration::ZERO);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(opener.calls(), 3, "after the hold, both members open");
     assert_eq!((run.scrub_bad, queue.len()), (2, 2), "{run:?}");
 }
@@ -8961,7 +9153,7 @@ async fn s412b_b_the_openers_guard_refusal_is_scrub_bad_and_holds_nothing() {
     ));
     let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(opener.calls(), 1);
     assert_eq!(
         (run.scrub_bad, run.scrub_unverifiable),
@@ -8969,7 +9161,7 @@ async fn s412b_b_the_openers_guard_refusal_is_scrub_bad_and_holds_nothing() {
         "a guard trip is scrub_bad: {run:?}"
     );
     assert!(queue.is_empty(), "nothing offered");
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(
         opener.calls(),
         2,
@@ -8979,7 +9171,7 @@ async fn s412b_b_the_openers_guard_refusal_is_scrub_bad_and_holds_nothing() {
     assert!(queue.is_empty());
     // PRESERVE
     opener.set(ScrubAnswer::Open);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(
         (opener.calls(), run.scrub_bad, queue.len()),
         (3, 1, 1),
@@ -9004,7 +9196,7 @@ async fn s412b_b_a_non_busy_key_error_is_unverifiable_and_holds_no_other_member(
     ));
     let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(
         opener.calls(),
         2,
@@ -9016,7 +9208,7 @@ async fn s412b_b_a_non_busy_key_error_is_unverifiable_and_holds_no_other_member(
         "the refused member is unverifiable, the other offered: {run:?}"
     );
     assert_eq!(queue.len(), 1, "the other member's verified ciphertext");
-    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(run.repaired_members, 1, "{run:?}");
     assert_eq!(
         opener.calls(),
@@ -9044,9 +9236,9 @@ async fn s412b_b_a_plain_stripes_scrub_repair_makes_zero_opener_calls() {
     let opener = ScrubDouble::new(ScrubAnswer::Never);
     let mint = Arc::new(OpenMint::answering(None));
     let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &ctx());
-    let first = pass_without(&bed, &md, &reclaim, None).await;
+    let first = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!((first.scrub_bad, queue.len()), (1, 1), "{first:?}");
-    let second = pass_without(&bed, &md, &reclaim, None).await;
+    let second = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
     assert_eq!(second.repaired_members, 1, "{second:?}");
     assert_eq!(opener.calls(), 0, "a plain stripe never reaches the opener");
     assert_eq!(

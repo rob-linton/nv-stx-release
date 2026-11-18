@@ -111,6 +111,10 @@ pub const CODES: &[(u32, &str)] = &[
     (104, "system.console_bindings.credentials_renew"),
     // S5.5 (WP-D4-05): the XO's number register, 15 November 2026 (102 went to S4.21)
     (105, "local.development.requalify"),
+    // S2.7 task 3 slice 1 (106 free on main and every open PR head on 15 November 2026; 105 is nv-stx7's
+    // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
+    (106, "tenants.plugin_installations.create"),
+    (107, "namespaces.buckets.plugin_bindings.create"),
     // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
@@ -134,6 +138,10 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S4.19 T3 (nv-stx3 and the XO, 18 November 2026): the issue of a namespace's BudgetGrant, the action of its
+    // adm.budget_grant.issued record (CP-019 `ACTION_BUDGET_GRANT_ISSUE`, a non-route sub-step of
+    // metadata.namespace_limits.update); no route. 117-121, 123-132 and 135 are on open PR branches (18 November 2026)
+    (122, "budget_grant.issue"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

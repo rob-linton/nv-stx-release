@@ -85,6 +85,18 @@
 //! it faults with a later fault step (`start` after `stop`), and a run stopped between the two leaves the target as
 //! the last fired fault left it, recorded in `steps.json.raw`.
 //!
+//! `ctl` steps (`op = "ctl"`, `class = "tier-b"`; WP-D4-02 task 3): one allowlisted nv-stxctl command run by the
+//! program bound with [`Options::nvstxctl`] (`--nvstxctl <path>`), with the run's [`Options::nvstxctl_args`]
+//! (`--nvstxctl-arg`, its target and session, never written in a scenario) after the command words and before the
+//! step's own arguments; judged on its exit code ([`super::ctl`] module docs). Its arguments' placeholders are filled
+//! and checked again before anything runs. No program bound, a placeholder with no value or a filled argument tier B
+//! refuses runs nothing and is `HarnessFailure` ([`StepResult::NotSent`]); nv-stxctl not starting, a usage exit (2),
+//! a kill at the step timeout or a signal is `HarnessFailure` ([`StepResult::CtlFailed`]); exit 13 (transport failure,
+//! nothing done) is `HarnessFailure` ([`StepResult::NotReached`]); exit 9 where another was expected is `Unsupported`;
+//! any other unexpected exit is `ProductFailure`. A ctl step is a positive assertion. Its `steps.json.raw` line keeps
+//! the words as its `key` and carries `ctl` ([`CtlReport`]: the words, the argument counts, the expected and observed
+//! exit and the times), never an argument value, a bound argument, the program's path, stdout or stderr.
+//!
 //! Cleanup: a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
 //! a `put` that answered 2xx until a `delete` of it answers 2xx. A `put` answered 4xx wrote nothing, so its key is not
 //! live: an object already there belongs to someone else. A sent `put` with an ambiguous outcome (5xx, another status,
@@ -94,6 +106,7 @@
 //! for it; the record pins that file in `raw_results`). Cleanup is recorded, never judged: it adds no assertion and
 //! never changes the outcome. A scenario that deletes its keys, run to `Pass`, has an empty `cleanup`.
 
+use super::ctl::CtlReport;
 use super::fault::FaultReport;
 use super::{
     BodyExpect, Class, LockAction, NegativeFalsification, NegativePairing, Op, Probe, Scenario,
@@ -247,6 +260,13 @@ pub struct Options {
     pub fault_controller: Option<PathBuf>,
     /// `--dry-run-faults`: every fault step's precheck runs, no action ever does ([`StepResult::DryRun`]).
     pub dry_run_faults: bool,
+    /// `--nvstxctl <path>` (WP-D4-02 task 3): the nv-stxctl a `ctl` step runs (an argv, never a shell string); `None`
+    /// runs none ([`StepResult::NotSent`]).
+    pub nvstxctl: Option<PathBuf>,
+    /// `--nvstxctl-arg <arg>`, repeatable: nv-stxctl's target and session arguments (`--profile <name>`, or an S3
+    /// command's `--endpoint`, `--sni`, `--ca`, `--credentials`), passed to every `ctl` step after its words and never
+    /// recorded.
+    pub nvstxctl_args: Vec<String>,
 }
 
 /// The future a [`HostProbes`] call returns: the probe records of one pass.
@@ -294,6 +314,9 @@ pub enum StepResult {
     ControllerFailed,
     /// A dry run's `fault` step: prechecked, never fired. It does not stop the run, and the run is never `Pass`.
     DryRun,
+    /// A `ctl` step's nv-stxctl could not be judged (not started, a usage exit, killed at the step timeout, or ended
+    /// by a signal): a harness failure.
+    CtlFailed,
     /// Not run: a probe or an earlier step stopped the run.
     NotRun,
 }
@@ -348,6 +371,9 @@ pub struct StepReport {
     /// A `fault` step's record (its precheck, action, postcheck, `dry_run` and `fired`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fault: Option<FaultReport>,
+    /// A `ctl` step's record (its words, argument counts, exits and times; never an argument value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctl: Option<CtlReport>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -648,9 +674,9 @@ async fn talk(
             Some(l) => ("POST", Some(key), l.query().to_owned()),
             None => return Err("a lock step names no `lock`".to_owned()),
         },
-        // `run_bound` sends a mgmt step through `mgmt_step`, a fault through `fault::fault_step` and sleeps a wait,
-        // never here
-        Op::Mgmt | Op::Wait | Op::Fault => {
+        // `run_bound` sends a mgmt step through `mgmt_step`, a fault through `fault::fault_step`, a ctl step through
+        // `ctl::ctl_step` and sleeps a wait, never here
+        Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => {
             return Err(format!("a {} step is not an S3 request", op.as_str()));
         }
     };
@@ -1204,6 +1230,12 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             key: match s.op {
                 Op::Mgmt => s.path.clone(),
                 Op::Fault => s.target.clone(),
+                // the command's words only: an argument may name an endpoint or a credential source
+                Op::Ctl => s
+                    .ctl
+                    .as_deref()
+                    .and_then(super::ctl::command)
+                    .map(|(w, _)| w.join(" ")),
                 _ => s.key.clone(),
             }
             .unwrap_or_default(),
@@ -1226,6 +1258,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             expected_retry_after: s.expect.as_ref().and_then(|x| x.retry_after),
             observed_retry_after: None,
             fault: None,
+            ctl: None,
         })
         .collect();
     let tier_b = sc.class == Some(Class::TierB);
@@ -1276,6 +1309,22 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     }
                     StepResult::AsExpected => {}
                     _ => break,
+                }
+                continue;
+            }
+            if s.op == Op::Ctl {
+                let (result, detail, report) = super::ctl::ctl_step(
+                    s,
+                    opts.nvstxctl.as_deref(),
+                    &opts.nvstxctl_args,
+                    &vars,
+                    opts.step_timeout,
+                )
+                .await;
+                let r = &mut steps[i];
+                (r.result, r.detail, r.ctl) = (result, detail, report);
+                if result != StepResult::AsExpected {
+                    break;
                 }
                 continue;
             }
@@ -1481,6 +1530,15 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     s.detail.as_deref().unwrap_or("")
                 )),
             ),
+            Some((StepResult::CtlFailed, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} (ctl {}): nv-stxctl: {}",
+                    s.step,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
             Some((StepResult::Unsupported, _)) => (Outcome::Unsupported, None),
             // a negative step whose guard was not shown (another code, none, or no answer): the testkit's NoData
             // reasons (SEAM-01 INV-WS-25), never a product verdict
@@ -1523,6 +1581,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 | StepResult::NotSent
                 | StepResult::PrecheckFailed
                 | StepResult::ControllerFailed
+                | StepResult::CtlFailed
                 | StepResult::DryRun
                 | StepResult::NotRun => {
                     return None;

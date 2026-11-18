@@ -18,7 +18,10 @@ package nvstx.md.v1;
 message NodeMdCapabilities {
   bytes node = 1;                    // the NodeId the row is stored under (SEAM-02 0x0010), 16 B, never all-zero
   bytes instance = 2;                // the writing process's instance ID (its MemberLease `instance`), 16 B, non-zero
-  uint64 generation = 3;             // the MemberLease generation its acquire or rejoin wrote, >= 1
+  uint64 generation = 3;             // the MemberLease generation its acquire or rejoin wrote, >= 1; S6.23 (b2): 0 for
+                                     // the row a (b2) core writes at its start while its node has no MemberLease row
+                                     // ("advertised, no lease"), valid only while no lease row exists; never counted
+                                     // by a gate
   repeated uint32 caps = 4;          // SEAM-02 §3.12 compact codes the binary supports: each 1..=0xFFFF, strictly
                                      // ascending, at most 64
   uint64 written_tso = 5;            // the PD TSO (start_ts) of the writing transaction, non-zero
@@ -28,4 +31,8 @@ message NodeMdCapabilities {
                                      // md.cleared_at, and writes its own written_tso otherwise; non-zero,
                                      // <= written_tso. The md.cleared_at gate's all_capable_since is the max over the
                                      // counted rows (a released node's own row left out for its own carriers)
+  uint64 added_tso = 7;              // S6.23 (b2): the PD TSO (start_ts) of the CP-019 transaction that added the
+                                     // node's ClusterMembership 0x22 entry under the S6.23 floor (DeleteMarkFloor
+                                     // 0x24); 0 = never added under the floor. Kept by every later acquire or rejoin
+  // field 8 is reserved for a sibling change; never reuse a field number
 }

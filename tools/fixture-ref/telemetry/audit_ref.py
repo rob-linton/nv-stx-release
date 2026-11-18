@@ -263,6 +263,10 @@ def id16(b):
     return len(b) == 16 and any(b)
 
 
+def digest32(b):
+    return len(b) == 32 and any(b)
+
+
 def opt_len(b, n):
     return len(b) in (0, n)
 
@@ -785,6 +789,22 @@ def validate_member(name, m):
         need(m.get("prior_state", 0) == STATE_ACTIVE, "details.prior_state")
         need(m.get("revocation_floor", 0) >= 1, "details.revocation_floor")
         need(m.get("mode", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.mode")
+    elif name == "ext_binding_created":
+        # S2.7 task 3: the binding, its installation, the pinned release (not all-zero) and Pending (1) or Active (2)
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
+        need(m.get("effective_state", 0) in (1, 2), "details.effective_state")
+    elif name == "ext_tenant_installation_created":
+        # S2.7 task 3: the installation, its release (not all-zero) and schema digest (32 B), the allowed hook codes
+        # packed one per byte (1..=26 of them, each 1..=27, strictly increasing) and the generation (>= 1)
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
+        need(len(m.get("schema_digest", b"")) == 32, "details.schema_digest")
+        h = m.get("allowed_hooks", b"")
+        need(1 <= len(h) <= 26 and all(1 <= c <= 27 for c in h) and all(a < b for a, b in zip(h, h[1:])),
+             "details.allowed_hooks")
+        need(m.get("generation", 0) >= 1, "details.generation")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
                   "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
@@ -1067,6 +1087,12 @@ K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 # S4.7 slice 5: the tenant root's namespace role-binding create (action 95) and revoke (96); no details message
 K_RB_CREATED, ROLE_BINDINGS_CREATE = 0x00070012, 95
 K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
+# S2.7 task 3 slice 1 (renumbered at the merge of #2382, which holds actions 95 and 96): a bucket owner's plugin binding create (T1,
+# namespace stream, action 107) and a tenant root's tenant installation create (T2, administrative stream, action 106);
+# 94 is dev.faults.disarm_all_at_start's on main
+K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 107
+K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 106
+PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
 # S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
 K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
@@ -1815,6 +1841,33 @@ def goldens():
                   target={"scope": dict(profile_ns), "resource_kind": "role_binding", "resource_id": b"\xb1" * 16},
                   action=action, request_id=REQ)
         g[name] = ev
+    # S2.7 task 3: CP-019 commits a bucket's plugin binding (generation 1, Active: its release staged here) for POST
+    # /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings, its T1 record in outbox partition 0; actor the
+    # bucket owner, target the bucket, action 107; IDs, the digest and the state code only
+    ev = base(86, K_BINDING_CREATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_PLUGIN_BINDINGS_CREATE, request_id=REQ)
+    ev["details"] = {"ext_binding_created": {
+        "binding_id": PLUGIN_BINDING, "installation_id": INSTALLATION, "release_digest": ARTIFACT, "effective_state": 2}}
+    g["kind-ext-binding-created"] = ev
+    # S2.7 task 3: CP-019 commits a tenant installation (0x07) for POST /v1/tenants/{tenant_id}/plugin-installations,
+    # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
+    # target the installation, action 106; allowed hooks put.admit (1) and object.committed (8), a configless release
+    tenant_scope = {"kind": 3, "tenant_id": TENANT}
+    ev = base(87, K_TENANT_INSTALLATION_CREATED)
+    ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(tenant_scope), "resource_kind": "tenant_installation",
+                      "resource_id": INSTALLATION},
+              action=TENANT_PLUGIN_INSTALLATIONS_CREATE, request_id=REQ)
+    ev["details"] = {"ext_tenant_installation_created": {
+        "installation_id": INSTALLATION, "release_digest": ARTIFACT, "schema_digest": bytes(32),
+        "allowed_hooks": bytes([1, 8]), "generation": 1}}
+    g["kind-ext-tenant-installation-created"] = ev
     # S1.6 part 3: a node.admin session applies the node's desired configuration document (generation 1), in the
     # 0x8081 batch; the node's desired_config as the target, no resource ID, no details message
     ev = base(83, K_CONFIG_APPLIED)
@@ -2481,6 +2534,31 @@ def refusals(g):
            lambda e: e["details"][irw].update(mode=0))
     mutate("refuse-installation-revoked-mode-3", irv, "Invalid(details.mode)",
            lambda e: e["details"][irw].update(mode=3))
+    # S2.7 task 3: ExtBindingCreated's IDs, digest and state; ExtTenantInstallationCreated's digests, hooks, generation
+    bcv, bcw = "kind-ext-binding-created", "ext_binding_created"
+    mutate("refuse-binding-created-id-zero", bcv, "Invalid(details.binding_id)",
+           lambda e: e["details"][bcw].update(binding_id=bytes(16)))
+    mutate("refuse-binding-created-installation-15", bcv, "Invalid(details.installation_id)",
+           lambda e: e["details"][bcw].update(installation_id=INSTALLATION[:15]))
+    mutate("refuse-binding-created-release-zero", bcv, "Invalid(details.release_digest)",
+           lambda e: e["details"][bcw].update(release_digest=bytes(32)))
+    mutate("refuse-binding-created-state-disabled", bcv, "Invalid(details.effective_state)",
+           lambda e: e["details"][bcw].update(effective_state=6))
+    tcv, tcw = "kind-ext-tenant-installation-created", "ext_tenant_installation_created"
+    mutate("refuse-tenant-installation-created-id-zero", tcv, "Invalid(details.installation_id)",
+           lambda e: e["details"][tcw].update(installation_id=bytes(16)))
+    mutate("refuse-tenant-installation-created-release-zero", tcv, "Invalid(details.release_digest)",
+           lambda e: e["details"][tcw].update(release_digest=bytes(32)))
+    mutate("refuse-tenant-installation-created-schema-31", tcv, "Invalid(details.schema_digest)",
+           lambda e: e["details"][tcw].update(schema_digest=bytes(31)))
+    mutate("refuse-tenant-installation-created-hooks-empty", tcv, "Invalid(details.allowed_hooks)",
+           lambda e: e["details"][tcw].update(allowed_hooks=b""))
+    mutate("refuse-tenant-installation-created-hooks-unordered", tcv, "Invalid(details.allowed_hooks)",
+           lambda e: e["details"][tcw].update(allowed_hooks=bytes([8, 1])))
+    mutate("refuse-tenant-installation-created-hook-28", tcv, "Invalid(details.allowed_hooks)",
+           lambda e: e["details"][tcw].update(allowed_hooks=bytes([1, 28])))
+    mutate("refuse-tenant-installation-created-generation-zero", tcv, "Invalid(details.generation)",
+           lambda e: e["details"][tcw].update(generation=0))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     # S4.22 S1: the generation never stays or goes back, and the audit sinks are a subset of the sinks

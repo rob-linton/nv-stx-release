@@ -165,3 +165,114 @@ async fn s623_m5a_the_poller_reads_at_once_on_a_session_loss() {
     assert!(v.reads_absent.load(Ordering::Relaxed) >= 2);
     task.abort();
 }
+
+/// S6.23 L1, the XO's ruling Q1 (18 November 2026): a product view. ALLOW: never read, an absent record, Declared-seeded,
+/// Declared-api, a node the record does not name, Joining and Active route everything (as a product lb routed before it
+/// read the record). DENY: Fenced and Removed route nothing; Draining and Drained take no new writes.
+#[test]
+fn s623_l1_a_product_view_bars_only_fenced_and_removed() {
+    let v = MembershipView::product();
+    let d: [u8; 16] = [0xD4; 16];
+    let e: [u8; 16] = [0xE5; 16];
+    let f: [u8; 16] = [0xF6; 16];
+    let g: [u8; 16] = [0x07; 16];
+    let h: [u8; 16] = [0x18; 16];
+    let unnamed: [u8; 16] = [0x29; 16];
+    assert_eq!(v.route(&A), Route::All, "never read");
+    v.apply(Ok(None), Instant::now());
+    assert_eq!(v.route(&A), Route::All, "absent record");
+    v.apply(
+        Ok(record(vec![
+            member(A, MemberState::Active, 2),
+            member(B, MemberState::DeclaredSeeded, 0),
+            member(C, MemberState::DeclaredApi, 0),
+            member(d, MemberState::Joining, 2),
+            member(e, MemberState::Draining, 2),
+            member(f, MemberState::Drained, 2),
+            member(g, MemberState::Fenced, 2),
+            member(h, MemberState::Removed, 2),
+        ])),
+        Instant::now(),
+    );
+    // ALLOW
+    for (n, what) in [
+        (A, "Active"),
+        (B, "Declared-seeded"),
+        (C, "Declared-api"),
+        (d, "Joining"),
+        (unnamed, "not in the record"),
+    ] {
+        assert_eq!(v.route(&n), Route::All, "{what}");
+    }
+    // DENY
+    assert_eq!(v.route(&e), Route::NoNewWrites, "Draining");
+    assert_eq!(v.route(&f), Route::NoNewWrites, "Drained");
+    assert_eq!(v.route(&g), Route::Nothing, "Fenced");
+    assert_eq!(v.route(&h), Route::Nothing, "Removed");
+    // PRESERVE: the bed's view keeps its rule over the same record
+    let bed = MembershipView::default();
+    bed.apply(
+        Ok(record(vec![
+            member(A, MemberState::Active, 2),
+            member(B, MemberState::DeclaredSeeded, 0),
+            member(d, MemberState::Joining, 2),
+        ])),
+        Instant::now(),
+    );
+    assert_eq!(bed.route(&A), Route::All);
+    assert_eq!(bed.route(&B), Route::Nothing, "bed: Declared");
+    assert_eq!(bed.route(&d), Route::Joining, "bed: Joining tier");
+    assert_eq!(
+        bed.route(&unnamed),
+        Route::Nothing,
+        "bed: not in the record"
+    );
+}
+
+/// S6.23 L1 (C3 in a product view), DENY: a node seen Fenced at generation g stays barred at g whatever a later read
+/// says (Joining or Active at g, Declared, an absent record, not in the record, a failed read), and Removed alike.
+/// ALLOW: its entry at g + 1 routes it again.
+#[test]
+fn s623_l1_a_product_view_keeps_a_fenced_node_barred_at_its_generation() {
+    let v = MembershipView::product();
+    let t = Instant::now();
+    v.apply(Ok(record(vec![member(A, MemberState::Active, 5)])), t);
+    assert_eq!(v.route(&A), Route::All);
+    v.apply(Ok(record(vec![member(A, MemberState::Fenced, 5)])), t);
+    assert_eq!(v.route(&A), Route::Nothing, "fenced");
+    for (later, what) in [
+        (
+            record(vec![member(A, MemberState::Joining, 5)]),
+            "Joining at g",
+        ),
+        (
+            record(vec![member(A, MemberState::Active, 5)]),
+            "Active at g",
+        ),
+        (
+            record(vec![member(A, MemberState::DeclaredSeeded, 0)]),
+            "Declared",
+        ),
+        (
+            record(vec![member(B, MemberState::Active, 1)]),
+            "not in the record",
+        ),
+        (None, "absent record"),
+    ] {
+        v.apply(Ok(later), t);
+        assert_eq!(v.route(&A), Route::Nothing, "{what}");
+    }
+    v.apply(Err("timeout"), t);
+    assert_eq!(v.route(&A), Route::Nothing, "a failed read");
+    // ALLOW: the next instance generation is routed, Joining as Active (the product rule)
+    v.apply(Ok(record(vec![member(A, MemberState::Joining, 6)])), t);
+    assert_eq!(v.route(&A), Route::All, "g + 1 Joining");
+    v.apply(Ok(record(vec![member(A, MemberState::Active, 6)])), t);
+    assert_eq!(v.route(&A), Route::All, "g + 1 Active");
+    // Removed bars the same way
+    v.apply(Ok(record(vec![member(A, MemberState::Removed, 6)])), t);
+    v.apply(Ok(record(vec![member(A, MemberState::Active, 6)])), t);
+    assert_eq!(v.route(&A), Route::Nothing, "removed, same generation");
+    v.apply(Ok(record(vec![member(A, MemberState::Active, 7)])), t);
+    assert_eq!(v.route(&A), Route::All, "removed, then g + 1");
+}
