@@ -814,7 +814,7 @@ fn users_path(tenant: &str, user: Option<&str>) -> String {
 }
 
 /// S4.19 task 1 slice 3, ALLOW (tenancy; SEAM-03 owner nv-stx5's C2): the user get and list on the caller's own tenant
-/// target `[the caller's home tenant]`, the tenant from the session; the get's canonical `principal_id` rides as its one
+/// target `[the caller's home tenant]`, the tenant from the session; the get's canonical PrincipalId `user_id` rides as its one
 /// path parameter, the list has none; no If-Match and no idempotency binding (read rows).
 #[test]
 fn s419_t1c_user_reads_target_the_callers_home_tenant_and_the_paths_principal() {
@@ -831,7 +831,7 @@ fn s419_t1c_user_reads_target_the_callers_home_tenant_and_the_paths_principal() 
         assert_eq!(r.principal_state_generation, PSG);
     }
     assert_eq!(g.path_params.len(), 1);
-    assert_eq!(g.path_params[0].name, "principal_id");
+    assert_eq!(g.path_params[0].name, "user_id");
     assert_eq!(g.path_params[0].value, user.to_text());
     assert!(l.path_params.is_empty());
 }

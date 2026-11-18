@@ -1153,7 +1153,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/tenants/{tenant_id}/usage",
         // S4.19 task 1 slice 3: the tenant user list and get (ProductAdmin)
         "GET /v1/tenants/{tenant_id}/users",
-        "GET /v1/tenants/{tenant_id}/users/{principal_id}",
+        "GET /v1/tenants/{tenant_id}/users/{user_id}",
         "PATCH /v1/namespaces/{namespace_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/security-profile",
         "PATCH /v1/tenants/{tenant_id}/limits",

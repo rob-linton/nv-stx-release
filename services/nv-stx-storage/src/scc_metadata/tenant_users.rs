@@ -1,10 +1,10 @@
 //! S4.19 task 1 (WP-D3-19, read-only inventories, slice 3): CP-019's answers to CP-023's forwarded tenant user reads,
-//! `metadata.tenant_users.get` (`GET /v1/tenants/{tenant_id}/users/{principal_id}`) and `metadata.tenant_users.list`
+//! `metadata.tenant_users.get` (`GET /v1/tenants/{tenant_id}/users/{user_id}`) and `metadata.tenant_users.list`
 //! (`GET /v1/tenants/{tenant_id}/users`, the caller's own home tenant), behind the supervisor-channel checks and
 //! allowlist ([`super::allowed`]).
 //!
 //! - **Input.** `target_chain` exactly `[tenant]` (the agent builds it from the session's home tenant), field 4 and
-//!   field 14 (≥ 1); the get's one path parameter `principal_id`, a canonical PrincipalId text, and the list's none; no
+//!   field 14 (≥ 1); the get's one path parameter `user_id`, a canonical PrincipalId text, and the list's none; no
 //!   query, `If-Match` or body. Anything else is malformed.
 //! - **Scope (SEAM-03 owner nv-stx5's yes, purpose 42, C2/C5).** A read-only `TenantInventoryRead` scope of the tenant
 //!   from the kernel's `TenantInventoryReadGrant` ([`super::ProductHandler::inventory_grant`]), naming the dispatch's
@@ -36,7 +36,7 @@ pub(crate) const OP_TENANT_USERS_GET: &str = "metadata.tenant_users.get";
 /// The operation CP-023 names through `metadata.dispatch` for the list route.
 pub(crate) const OP_TENANT_USERS_LIST: &str = "metadata.tenant_users.list";
 /// The get's one path parameter.
-const PARAM_PRINCIPAL_ID: &str = "principal_id";
+const PARAM_USER_ID: &str = "user_id";
 
 /// A checked user read: nothing granted or read yet.
 #[derive(Debug, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub(super) fn read_input(request: &DispatchRequest) -> Result<UserReadInput, Err
     let principal = match (get, request.path_params.as_slice()) {
         (false, []) => None,
         // CP-023 forwards only a canonical ID; anything else is a host defect, never read
-        (true, [p]) if p.name == PARAM_PRINCIPAL_ID => Some(
+        (true, [p]) if p.name == PARAM_USER_ID => Some(
             PrincipalId::parse_text(&p.value)
                 .ok()
                 .filter(|x| x.to_text() == p.value)

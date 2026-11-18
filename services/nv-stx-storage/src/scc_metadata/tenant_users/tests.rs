@@ -28,7 +28,7 @@ fn tenant() -> TenantId {
     TenantId::from_bytes(TENANT).unwrap()
 }
 
-/// A user read as CP-023 forwards it: `[tenant]`, fields 4 and 14, and the get's canonical `principal_id`.
+/// A user read as CP-023 forwards it: `[tenant]`, fields 4 and 14, and the get's canonical `user_id`.
 fn user_read(op: &str) -> DispatchRequest {
     let mut r = profile_request();
     r.operation = op.into();
@@ -38,7 +38,7 @@ fn user_read(op: &str) -> DispatchRequest {
     r.body = Vec::new();
     r.path_params = if op == OP_TENANT_USERS_GET {
         vec![PathParam {
-            name: "principal_id".into(),
+            name: "user_id".into(),
             value: user().to_text(),
         }]
     } else {
@@ -125,13 +125,13 @@ fn s419_t1c_a_user_read_of_another_shape_is_malformed() {
     r.path_params = vec![param("tenant_id", tenant().to_text())];
     cases.push(r);
     let mut r = get();
-    r.path_params = vec![param("principal_id", user().to_text().to_uppercase())];
+    r.path_params = vec![param("user_id", user().to_text().to_uppercase())];
     cases.push(r);
     let mut r = get();
-    r.path_params = vec![param("principal_id", "pr_x".into())];
+    r.path_params = vec![param("user_id", "pr_x".into())];
     cases.push(r);
     let mut r = user_read(OP_TENANT_USERS_LIST);
-    r.path_params = vec![param("principal_id", user().to_text())];
+    r.path_params = vec![param("user_id", user().to_text())];
     cases.push(r);
     for (i, r) in cases.iter().enumerate() {
         assert_eq!(

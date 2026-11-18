@@ -8,6 +8,7 @@
     "challenge_id": { "type": "string", "pattern": "^lt_[0-9a-hjkmnp-tv-z]{26}$" },
     "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
     "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+    "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
     "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -3170,7 +3171,7 @@
     {
       "operation": "tenants.users.get",
       "method": "GET",
-      "path_template": "/v1/tenants/{tenant_id}/users/{principal_id}",
+      "path_template": "/v1/tenants/{tenant_id}/users/{user_id}",
       "authorities": ["cluster"],
       "class": { "kind": "product_dispatch", "role": "product_admin" },
       "action": { "fixed": "mgmt:tenants.users.get" },
@@ -3187,7 +3188,7 @@
       "audit_code": null,
       "response_schema": "UserView",
       "openapi": {
-        "summary": "One user of a tenant (S4.19 task 1 slice 3, WP-D3-19; SEAM-14 §3.3 Principal 0x04; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_users.get in storage under the read-only TenantInventoryRead scope, SEAM-03 purpose 42). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.users.get, held by no role). {principal_id} is a principal ID homed in the tenant. Another tenant's principal, a non-root, a stale session, an unknown or malformed tenant ID, an unknown or malformed principal ID, a principal of another tenant and a system-home principal are the same concealed 404. A system principal is authorized by storage's System evaluate first and its path IDs are never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. The view is exactly principal_id, kind and state: no credential, state generation, role binding, login name or home tenant. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "summary": "One user of a tenant (S4.19 task 1 slice 3, WP-D3-19; SEAM-14 §3.3 Principal 0x04; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_users.get in storage under the read-only TenantInventoryRead scope, SEAM-03 purpose 42). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.users.get, held by no role). {user_id} is the user's principal ID (PrincipalId text form), homed in the tenant; the same parameter name as SEAM-17's /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials. Another tenant's principal, a non-root, a stale session, an unknown or malformed tenant ID, an unknown or malformed principal ID, a principal of another tenant and a system-home principal are the same concealed 404. A system principal is authorized by storage's System evaluate first and its path IDs are never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. The view is exactly principal_id, kind and state: no credential, state generation, role binding, login name or home tenant. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
         "success": { "status": 200, "description": "The user" },
         "problems": [400, 401, 403, 404, 421, 422, 500, 501, 503]
       }

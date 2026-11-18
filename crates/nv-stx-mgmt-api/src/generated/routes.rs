@@ -2271,7 +2271,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
     crate::route::RouteSpec {
         operation: crate::route::OperationName("tenants.users.get"),
         method: crate::route::Method::Get,
-        path_template: "/v1/tenants/{tenant_id}/users/{principal_id}",
+        path_template: "/v1/tenants/{tenant_id}/users/{user_id}",
         authorities: crate::route::AuthoritySet { node: false, cluster: true },
         class: crate::route::RouteClass::ProductDispatch { role: crate::discovery::ProviderRole::ProductAdmin },
         action: crate::route::ActionSelector::Fixed(crate::route::ActionName("mgmt:tenants.users.get")),

@@ -433,7 +433,7 @@ pub enum ScopePurpose {
     /// marker, other family, other scope or staging key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Which bindings
     /// are `Active` is the reader's question, not the gate's.
     RoleBindingRead = 25,
-    /// (S4.19 T1 slice 3, `GET /v1/tenants/{tenant_id}/users[/{principal_id}]`; SEAM-03 owner nv-stx5's yes of 18
+    /// (S4.19 T1 slice 3, `GET /v1/tenants/{tenant_id}/users[/{user_id}]`; SEAM-03 owner nv-stx5's yes of 18
     /// November 2026, purpose 42, C1-C5; 35-41 are allocated to other queued changes) One forwarded
     /// `metadata.tenant_users.get` / `.list` dispatch's read-only tenant inventory read under a kernel-minted
     /// [`TenantInventoryReadGrant`] ([`MetadataScope::for_tenant_inventory_read`]): an Administrative scope of the

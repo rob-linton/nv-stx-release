@@ -43,7 +43,7 @@ fn request(op: &str, home: Option<[u8; 16]>, tenant: [u8; 16]) -> DispatchReques
         }],
         path_params: if op == GET_OPERATION {
             vec![dispatch::PathParam {
-                name: PARAM_PRINCIPAL_ID.into(),
+                name: PARAM_USER_ID.into(),
                 value: user_text(),
             }]
         } else {
@@ -103,7 +103,7 @@ fn shown(r: &DispatchResponse) -> (u32, Vec<u8>) {
 }
 
 /// ALLOW (tenancy): the home tenant's caller is forwarded once for the get and for the list (the inner operation, the
-/// chain, fields 4 and 14 as sent, no field 3, the get's canonical `principal_id` and no list parameter), and CP-019's
+/// chain, fields 4 and 14 as sent, no field 3, the get's canonical `user_id` and no list parameter), and CP-019's
 /// 200 passes through as it is.
 #[test]
 fn s419_t1c_the_home_callers_user_read_is_forwarded_and_its_200_passes_through() {

@@ -1,5 +1,5 @@
 //! S4.19 task 1 (WP-D3-19, read-only inventories, slice 3): CP-023's handler for the tenant user reads, SEAM-17
-//! `GET /v1/tenants/{tenant_id}/users/{principal_id}` (`tenants.users.get`) and `GET /v1/tenants/{tenant_id}/users`
+//! `GET /v1/tenants/{tenant_id}/users/{user_id}` (`tenants.users.get`) and `GET /v1/tenants/{tenant_id}/users`
 //! (`tenants.users.list`), cluster authority. The read and the decision are CP-019's (storage's
 //! `scc_metadata::tenant_users`): CP-023 pre-checks and forwards the inner `metadata.tenant_users.get` / `.list` through
 //! the agent (SEAM-16 host method 0x0101 `metadata.dispatch`).
@@ -12,7 +12,7 @@
 //!    here, so one reaching CP-023 carries no `ALLOW` CP-023 can see.
 //! 3. A tenant principal of another tenant than the chain's: the concealed not-found on the get and on the list, the
 //!    answer a missing tenant gets (the tenant is in the path; SEAM-03 owner nv-stx5's C2: refused before any read).
-//! 4. Any query is `MGT_FIELD_INVALID` (the routes take none). The get's one path parameter is `principal_id`; text that
+//! 4. Any query is `MGT_FIELD_INVALID` (the routes take none). The get's one path parameter is `user_id`; text that
 //!    is not a canonical `PrincipalId` is the concealed not-found too, as an unknown user. The list takes none.
 //! 5. The inner request carries the same `request_id`, chain, principal, deadline and field 14, and the get's ID in its
 //!    canonical text. CP-019's answer is passed through as it is; a forward that sent nothing or got no answer is
@@ -25,7 +25,7 @@ use nv_stx_types::principal::PrincipalHome;
 use crate::security_profile::{Forwarded, MetadataForward, refuse};
 use crate::tenant_installation::{reader_of, target_of};
 
-/// `GET /v1/tenants/{tenant_id}/users/{principal_id}` (SEAM-17 registry row).
+/// `GET /v1/tenants/{tenant_id}/users/{user_id}` (SEAM-17 registry row).
 pub const GET_OPERATION: &str = "tenants.users.get";
 /// `GET /v1/tenants/{tenant_id}/users` (SEAM-17 registry row).
 pub const LIST_OPERATION: &str = "tenants.users.list";
@@ -33,7 +33,7 @@ pub const LIST_OPERATION: &str = "tenants.users.list";
 pub const INNER_GET: &str = "metadata.tenant_users.get";
 pub const INNER_LIST: &str = "metadata.tenant_users.list";
 /// The get's one path parameter.
-pub const PARAM_PRINCIPAL_ID: &str = "principal_id";
+pub const PARAM_USER_ID: &str = "user_id";
 
 /// Handles one user get or list (the order above). `request` is the route's dispatch as the agent sent it.
 pub fn read(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
@@ -75,7 +75,7 @@ pub fn read(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispatc
     }
     let path_params = match (get, request.path_params.as_slice()) {
         (false, []) => Vec::new(),
-        (true, [p]) if p.name == PARAM_PRINCIPAL_ID => {
+        (true, [p]) if p.name == PARAM_USER_ID => {
             // an unparseable or non-canonical ID answers exactly as an unknown user does, nothing sent
             let Some(user) = nv_stx_types::id::PrincipalId::parse_text(&p.value)
                 .ok()
@@ -84,7 +84,7 @@ pub fn read(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispatc
                 return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
             };
             vec![dispatch::PathParam {
-                name: PARAM_PRINCIPAL_ID.to_owned(),
+                name: PARAM_USER_ID.to_owned(),
                 value: user.to_text(),
             }]
         }

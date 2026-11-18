@@ -875,7 +875,7 @@ const CONCEALED_TENANT_READS: [&str; 5] = [
 /// `GET /v1/namespaces/{namespace_id}/buckets` take the same system path (the system-scope bucket scan does not exist
 /// either); a tenant principal's target is `[its home tenant, namespace]` (and the bucket), and a namespace of another
 /// tenant, an unknown one and a malformed ID are the concealed not-found (storage's kernel grant refuses the first two).
-/// (S4.19 task 1 slice 3) The tenant user reads `GET /v1/tenants/{tenant_id}/users/{principal_id}` and
+/// (S4.19 task 1 slice 3) The tenant user reads `GET /v1/tenants/{tenant_id}/users/{user_id}` and
 /// `GET /v1/tenants/{tenant_id}/users` take the same system path (no system-scope user scan exists); a tenant
 /// principal's target is `[its home tenant]`, and another tenant's, an unknown or a malformed tenant ID and a malformed
 /// principal ID are the concealed not-found.
@@ -978,9 +978,9 @@ fn tenant_target(
                 Some(("installation_id", install.to_text())),
             )
         }
-        // (S4.19 task 1 slice 3) one tenant user: [tenant] as above, its `{principal_id}` riding as field 6; another
+        // (S4.19 task 1 slice 3) one tenant user: [tenant] as above, its `{user_id}` (a PrincipalId) riding as field 6; another
         // tenant and an ID that is not a canonical PrincipalId are the concealed not-found, like an unknown user
-        [("tenant_id", t), ("principal_id", p)] => {
+        [("tenant_id", t), ("user_id", p)] => {
             if TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
                 return Err(Refused::Code(refusal));
@@ -994,7 +994,7 @@ fn tenant_target(
                     kind: ScopeKind::Tenant as i32,
                     id: tenant.as_bytes().to_vec(),
                 }],
-                Some(("principal_id", user.to_text())),
+                Some(("user_id", user.to_text())),
             )
         }
         [("namespace_id", ns)] => (namespace_chain(ns)?, None),
