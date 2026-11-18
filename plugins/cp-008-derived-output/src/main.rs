@@ -10,11 +10,15 @@
 //! The summary is RFC 8785 canonical JSON. It summarises what the event carries: bucket, key, length, content type,
 //! the CP-007 `schema-version` user metadata when present, and the committed version's kind and ordinal
 //! ([`CommittedEvent::version`]). Each version gets its own output key (`<key>/v<seq>.summary.json`, slice 2), so an
-//! overwrite never replaces an older version's summary and two versions delivered out of order never collide. The
-//! source bytes' SHA-256 and the top-level JSON keys need `source.read`: a later slice.
+//! overwrite never replaces an older version's summary and two versions delivered out of order never collide. Slice 3
+//! adds the source bytes' SHA-256 (`sha256`, lower-case hex), read sequentially through `read_range` (`source.read`):
+//! the host reads exactly the committed version the event names. Without a source handle, or on any read refusal, the
+//! job answers an author error and writes nothing: a summary never lacks its hash. The top-level JSON keys are a
+//! later slice.
 #![forbid(unsafe_code)]
 
 use nv_stx_plugin_sdk::digest::{Sha256, sha256};
+use nv_stx_plugin_sdk::host::READ_MAX_LEN;
 use nv_stx_plugin_sdk::prelude::*;
 
 /// The generated prefix every derived output key starts with (SEAM-16 §3.15; `DerivedOutput::check`).
@@ -25,8 +29,9 @@ const OUTPUT_DIR: &str = "cp-008/";
 const OUTPUT_SUFFIX: &str = ".summary.json";
 /// The output's content type.
 const CONTENT_TYPE: &str = "application/json";
-/// The summary format, written into every summary so a reader can tell formats apart (v2 adds the version members).
-const FORMAT: &str = "cp-008.summary.v2";
+/// The summary format, written into every summary so a reader can tell formats apart (v2 adds the version members, v3
+/// the source bytes' `sha256`).
+const FORMAT: &str = "cp-008.summary.v3";
 /// The CP-007 user metadata key whose value the summary records when present.
 const SCHEMA_VERSION_KEY: &str = "schema-version";
 
@@ -47,7 +52,9 @@ fn derive_on_commit(ev: &CommittedEvent) -> Result<(), Reason> {
             "the event names no committed version: no per-version output key",
         ));
     };
-    let body = summary(ev, seq, kind);
+    // slice 3: the source bytes' hash first; no handle or a refused read writes nothing
+    let digest = source_sha256(ev)?;
+    let body = summary(ev, seq, kind, &digest);
     let key = output_key(ev.key(), seq);
     let mut idem = Sha256::new();
     idem.update(FORMAT.as_bytes());
@@ -72,6 +79,51 @@ fn refused(e: HostError) -> Reason {
     Reason::new(&format!("output refused: {}", e.code()))
 }
 
+/// (Slice 3) The SHA-256 of the committed object's bytes, read from offset 0 to the end in [`READ_MAX_LEN`] chunks
+/// through the event's Source handle (the host reads the committed version the event names). No handle (the binding
+/// lacks `source.read`), a refused read, a read that makes no progress before the end, or a length other than the
+/// event's is an author error carrying only the host's code.
+fn source_sha256(ev: &CommittedEvent) -> Result<[u8; 32], Reason> {
+    let Some(src) = ev.source() else {
+        return Err(Reason::new(
+            "no source handle: the summary's sha256 needs source.read",
+        ));
+    };
+    let mut hash = Sha256::new();
+    let mut offset = 0u64;
+    loop {
+        let chunk = ev
+            .read_range(src, offset, READ_MAX_LEN)
+            .map_err(|e| Reason::new(&format!("source read refused: {}", e.code())))?;
+        hash.update(&chunk.bytes);
+        let n = u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX);
+        offset = offset.saturating_add(n);
+        if chunk.eof {
+            break;
+        }
+        if n == 0 {
+            return Err(Reason::new("source read made no progress before the end"));
+        }
+    }
+    if offset != ev.size() {
+        return Err(Reason::new(
+            "source read ended at another length than the event's",
+        ));
+    }
+    Ok(hash.finish())
+}
+
+/// `bytes` as lower-case hex.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
 /// The output key of version `seq` of the source `key`: `.nvstx-derived/cp-008/<key>/v<seq>.summary.json`.
 fn output_key(key: &str, seq: u64) -> Vec<u8> {
     format!("{GENERATED_PREFIX}{OUTPUT_DIR}{key}/v{seq}{OUTPUT_SUFFIX}").into_bytes()
@@ -79,8 +131,8 @@ fn output_key(key: &str, seq: u64) -> Vec<u8> {
 
 /// The summary of version `seq` (kind `kind`) of `ev` as RFC 8785 canonical JSON: members sorted by key (all ASCII
 /// here, so byte order is the UTF-16 order JCS asks for), strings escaped as JCS does, the length and ordinal integers
-/// (exact as an IEEE double up to 2^53).
-fn summary(ev: &CommittedEvent, seq: u64, kind: VersionKind) -> String {
+/// (exact as an IEEE double up to 2^53); (slice 3) `digest` is the source bytes' SHA-256, written as lower-case hex.
+fn summary(ev: &CommittedEvent, seq: u64, kind: VersionKind, digest: &[u8; 32]) -> String {
     let mut out = String::with_capacity(256);
     out.push('{');
     out.push_str("\"bucket\":");
@@ -95,6 +147,8 @@ fn summary(ev: &CommittedEvent, seq: u64, kind: VersionKind) -> String {
         out.push_str(",\"schema_version\":");
         push_string(&mut out, v);
     }
+    out.push_str(",\"sha256\":");
+    push_string(&mut out, &hex(digest));
     out.push_str(",\"size\":");
     out.push_str(&ev.size().to_string());
     out.push_str(",\"version_kind\":");
@@ -141,29 +195,42 @@ mod author_unit_tests {
         CommittedEvent::new("b1", key, size, md, content_type)
     }
 
-    /// The golden expected output (`tests/golden/summary-v2.json`, no trailing newline): the summary of version 7
+    /// The golden expected output (`tests/golden/summary-v3.json`, no trailing newline): the summary of version 7
     /// (versioned) of a 4096-byte `application/json` object `data/2026/report.json` of bucket `b1` with CP-007
-    /// `schema-version` `3`.
+    /// `schema-version` `3`, whose bytes are 4096 zeros (the golden's `sha256` was computed by coreutils
+    /// `head -c 4096 /dev/zero | sha256sum`, not by this SDK).
     #[test]
     fn unit_summary_matches_the_golden_output() {
-        let golden = include_str!("../tests/golden/summary-v2.json");
+        let golden = include_str!("../tests/golden/summary-v3.json");
         let e = ev(
             "data/2026/report.json",
             4096,
             &[("schema-version", "3"), ("owner", "team-a")],
             "application/json",
         );
-        assert_eq!(summary(&e, 7, VersionKind::Versioned), golden);
+        let digest = sha256(&[0u8; 4096]);
+        assert_eq!(summary(&e, 7, VersionKind::Versioned, &digest), golden);
     }
 
-    /// Without `schema-version` the member is absent (never `null`), and the members stay sorted.
+    /// Without `schema-version` the member is absent (never `null`), and the members stay sorted (`sha256` between
+    /// `key` and `size`). The empty object's hash is SHA-256 of no bytes (FIPS 180-4's well-known value).
     #[test]
     fn unit_summary_without_a_schema_version() {
         let e = ev("k", 0, &[], "");
         assert_eq!(
-            summary(&e, 1, VersionKind::Null),
-            r#"{"bucket":"b1","content_type":"","format":"cp-008.summary.v2","key":"k","size":0,"version_kind":"null","version_seq":1}"#
+            summary(&e, 1, VersionKind::Null, &sha256(b"")),
+            r#"{"bucket":"b1","content_type":"","format":"cp-008.summary.v3","key":"k","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":0,"version_kind":"null","version_seq":1}"#
         );
+    }
+
+    /// The hash is written as lower-case hex, every byte two digits: SHA-256("abc") is FIPS 180-4's example B.1.
+    #[test]
+    fn unit_sha256_is_lower_case_hex() {
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(hex(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
     }
 
     /// JCS string escaping: quote, backslash, the short C0 forms, other C0 as lower-case `\u00xx`, and non-ASCII and

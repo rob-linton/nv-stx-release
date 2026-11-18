@@ -1113,6 +1113,33 @@ fn admit_job(
     Ok(ctx)
 }
 
+/// (S3.9 slice 3) The context a job reads its source version under, minted as [`admit_job`] mints a publication's: the
+/// kernel's job context from `source`'s tenant, namespace and epoch only and a fresh read of the event's `bucket`
+/// (refused unless that bucket is `source`'s namespace's own and Active), under the extension's own principal, then
+/// the key admit. Never `source` itself, which may name another bucket of the namespace. Nothing is written.
+///
+/// # Errors
+/// As [`admit_job`]; a failed fresh read is retried (`MD_AUTHORITY_UNAVAILABLE`).
+pub(crate) async fn job_read_context<S: PolicyStateStore, G: GuardStandIns>(
+    reads: &ExecReads<S, G>,
+    service: &LocalService,
+    ext: &ExtensionRef,
+    keys: &KeyProviderHandle,
+    source: &RequestContext,
+    bucket: BucketId,
+) -> Result<Arc<RequestContext>, PublishFailure> {
+    let scope = *source.scope();
+    // no output and no invoker: the facts only (no product or folder decision is asked for a read)
+    let (facts, _, _) = reads
+        .job_facts(None, &scope, bucket, None)
+        .await
+        .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
+    let fresh = authority_read(&scope, bucket, facts)?;
+    let mint = |e: DomainError| PublishFailure::Retry(NvStxError::from(e).code());
+    let request_id = ids::mint::<Storage, RequestKind>(&mut OsEntropy::new()).map_err(mint)?;
+    admit_job(service, source, ext, keys, fresh, request_id)
+}
+
 /// SEAM-21 INV-ADM-02: a derived output's limits read fails closed. A retryable failure is retried and any other refuses
 /// the output; neither publishes it uncounted (`Ok(None)` is only an unlimited bucket's answer).
 fn quota_decision(

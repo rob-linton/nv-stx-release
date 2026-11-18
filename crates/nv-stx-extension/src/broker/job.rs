@@ -66,4 +66,16 @@ pub trait JobLease: Send + Sync {
         let _ = out;
         Err(ExtError::Unsupported)
     }
+
+    /// (S3.9 slice 3) `len` bytes at `offset` of the committed source version this job was enqueued for: the exact
+    /// generation its event names, in the event's own bucket, read under a context the host mints for this job, never
+    /// the key's current version (SEAM-16 INV-EXT-32/33). The broker asks only after its own `read_range` checks passed
+    /// (`source.read` in the invocation's allowlist, the invocation's own Source handle, the sequential offset and
+    /// `offset + len` within the object's length), and refuses any answer other than exactly `len` bytes
+    /// (`EXT_DEPENDENCY_UNAVAILABLE`). A host that cannot read a source answers `EXT_UNSUPPORTED` (the default), and
+    /// the broker then reads the session's own source bytes, if any (local development).
+    fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
+        let _ = (offset, len);
+        Err(ExtError::Unsupported)
+    }
 }

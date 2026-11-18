@@ -124,8 +124,9 @@ fn cp008_runs_new_dev_test_and_pack_check() {
     assert_eq!(j["outcome"], "Pass", "{j}");
     let host = &j["suites"][0];
     assert_eq!(host["assertions"]["build"], "passed", "{j}");
-    // CP-008's five unit tests (golden summary, no schema-version, JCS escaping, output key, no job)
-    assert_eq!(host["tests_passed"], 5, "{j}");
+    // CP-008's six unit tests (golden summary, no schema-version, JCS escaping, output key, no job; S3.9 slice 3: the
+    // hash's lower-case hex)
+    assert_eq!(host["tests_passed"], 6, "{j}");
 
     // 4. pack --check: the extension manifest derives, with the observer as an optional async hook
     let (code, out, err) = tool(&["pack", "--dir", CP008, "--check"]);

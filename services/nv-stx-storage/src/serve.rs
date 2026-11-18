@@ -1606,8 +1606,9 @@ async fn start_and_serve(
                         // decision both resolve through the admitted providers of the broker's search
                         authz,
                     );
+                    // (S3.9 slice 3) the gate's deliveries are not jobs, so its observer reads no source bytes
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
-                        Some(d) => host.with_committed(Box::new(d), Some(sink)),
+                        Some(d) => host.with_committed(Box::new(d), Some(sink), None),
                         None => host,
                     }
                 }
@@ -1653,6 +1654,17 @@ async fn start_and_serve(
                         // output_grant`, the job's one staged derived output is published through a sink built exactly
                         // as the dev-gate host's (the grant rechecked in each publication); without it, no sink and no
                         // output, as before
+                        let ext = crate::exec::derived::ExtensionRef {
+                            release_digest: w.release_digest,
+                            // the account the worker runs as: its slot's uid under the systemd unit route (`User=<slot
+                            // uid>`), else the local-development launch's, which is this process's real uid (the broker
+                            // requires that peer uid of the worker)
+                            provider_uid: w.slot.map_or_else(
+                                || rustix::process::getuid().as_raw(),
+                                nv_stx_config::worker_slots::SlotUid::get,
+                            ),
+                            binding: [0u8; 16],
+                        };
                         let sink = w.output_grant.map(|grant| {
                             // SEAM-14 INV-AUZ-62: as the dev-gate host's sink (above), the evaluator only from the
                             // admitted cp-018 release, and the folder window from the bed's qualified time
@@ -1664,17 +1676,7 @@ async fn start_and_serve(
                             let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> =
                                 host.derived_sink(
                                     Some(grant),
-                                    crate::exec::derived::ExtensionRef {
-                                        release_digest: w.release_digest,
-                                        // the account the worker runs as: its slot's uid under the systemd unit
-                                        // route (`User=<slot uid>`), else the local-development launch's, which is
-                                        // this process's real uid (the broker requires that peer uid of the worker)
-                                        provider_uid: w.slot.map_or_else(
-                                            || rustix::process::getuid().as_raw(),
-                                            nv_stx_config::worker_slots::SlotUid::get,
-                                        ),
-                                        binding: [0u8; 16],
-                                    },
+                                    ext,
                                     // no lineage: `[dev_gate] lineage` has no `[dev_worker]` counterpart yet
                                     None,
                                     Arc::new(move || {
@@ -1695,7 +1697,15 @@ async fn start_and_serve(
                             w.release_digest,
                         ) {
                             Some(d) if w.committed => {
-                                host.with_committed(Box::new(d.with_output(output)), sink)
+                                // (S3.9 slice 3) a job's read_range reads the committed generation its event names,
+                                // as the job's own kernel-minted context; the broker serves it only to a worker whose
+                                // grant holds `source.read`
+                                let source = host.source_reader(ext);
+                                host.with_committed(
+                                    Box::new(d.with_output(output)),
+                                    sink,
+                                    Some(source),
+                                )
                             }
                             _ => host,
                         }
