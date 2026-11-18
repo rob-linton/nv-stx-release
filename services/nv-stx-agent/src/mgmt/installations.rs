@@ -1179,7 +1179,7 @@ pub(crate) fn created_by(frames: &[Frame], principal: PrincipalId, id: &Installa
 /// Every installation `principal` created, by [`created_by`]'s one rule: its own `plugin_installation` operation's
 /// first record, batched right after that installation's `activating` record and targeting its path. The list reads a
 /// delegate's whole set in one pass of the journal ([`list`]); the item routes ask for one ID ([`created_by`]).
-fn created_ids(
+pub(crate) fn created_ids(
     frames: &[Frame],
     principal: PrincipalId,
 ) -> impl Iterator<Item = InstallationId> + '_ {

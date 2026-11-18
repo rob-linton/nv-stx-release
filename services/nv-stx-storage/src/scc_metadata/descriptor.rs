@@ -1,0 +1,161 @@
+//! S2.7 task 3 slice 2: the staged release's packed configuration descriptor (`config/descriptor.json`, as
+//! `nv-stx-plugin pack` writes it), and a binding create's settings checked against it (SEAM-17 §3.16.6 step 7).
+//!
+//! - The descriptor comes from `[dev_gate] descriptor` (a bed `dev-gate` build; S3.6's registered releases replace
+//!   it). It is read once at start and admitted as the verifier admits a package's (SEAM-16 §3.6 V9): the lint
+//!   subset, then its `schema_digest` against the SHA-256 of the canonical (JCS) bytes of its `scopes`. A descriptor
+//!   that fails either is a start error, never a configless fallback.
+//! - An installation of the staged release pins that `schema_digest`; with no descriptor configured it pins the
+//!   all-zero digest of a configless release, as slice 1 did.
+//! - A binding's settings are the `bucket_binding` scope's values: validated by `validate_settings` and stored as
+//!   canonical JSON (SEAM-03 field 32). Under a configless schema, or one without that scope, a binding carries none
+//!   and a request that sends some is refused.
+//!
+//! Canonical bytes: the lint admits property names `[a-z][a-z0-9_]{0,63}` only, numbers as integers or exact-number
+//! strings, and this workspace's `serde_json` keeps object keys sorted (no `preserve_order`), so `serde_json::to_vec`
+//! of a validated value is its JCS form. MD checks that form again on write (`binding_settings::check_settings`).
+
+use nv_stx_errors::ErrorCode;
+use nv_stx_mgmt_api::pcfg::settings::FieldError;
+use serde_json::Value;
+
+/// The scope whose values a bucket binding carries (SEAM-17 §3.16.2).
+const BINDING_SCOPE: &str = "bucket_binding";
+
+/// The staged release's admitted descriptor.
+#[derive(Debug)]
+pub(crate) struct StagedDescriptor {
+    value: Value,
+    byte_len: usize,
+    package: String,
+    schema_digest: [u8; 32],
+}
+
+/// SHA-256 of `bytes`.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+impl StagedDescriptor {
+    /// Admits `bytes` as a packed descriptor (module doc).
+    ///
+    /// # Errors
+    /// Why it is refused: not JSON, the lint's refusal, or a `schema_digest` that is not its scopes' digest.
+    // its one caller is the start of a `dev-gate` build (`[dev_gate] descriptor`)
+    #[cfg_attr(not(any(feature = "dev-gate", test)), allow(dead_code))]
+    pub(crate) fn admit(bytes: &[u8]) -> Result<Self, String> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
+        // the packed form names no manifest here: a present package_id is compared with itself, never skipped
+        let package = value
+            .get("package_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let declared = value
+            .get("schema_digest")
+            .and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix("sha256:"))
+            .unwrap_or_default()
+            .to_owned();
+        // SEAM-16 INV-EXT-08: the lint subset, then the digest over the canonical scopes; any refusal stops the start
+        nv_stx_mgmt_api::pcfg::admit_packed_descriptor(
+            bytes.len(),
+            &value,
+            &package,
+            &declared,
+            |scopes| serde_json::to_vec(scopes).ok().map(|b| sha256(&b)),
+        )
+        .map_err(|r| format!("{}: {}", r.subcode(), r.detail()))?;
+        let schema_digest = super::plugin_binding::sha256_text(&format!("sha256:{declared}"))
+            .ok_or_else(|| "schema_digest: not sha256: and 64 lowercase hex".to_owned())?;
+        Ok(Self {
+            value,
+            byte_len: bytes.len(),
+            package,
+            schema_digest,
+        })
+    }
+
+    /// The `schema_digest` an installation of the staged release pins.
+    pub(crate) fn schema_digest(&self) -> [u8; 32] {
+        self.schema_digest
+    }
+
+    /// Whether a binding under this descriptor carries settings: a schema with settings that declares the
+    /// `bucket_binding` scope.
+    fn has_binding_settings(&self) -> bool {
+        !nv_stx_metadata::records::binding_settings::is_configless(&self.schema_digest)
+            && self.value.get("configless").and_then(Value::as_bool) == Some(false)
+            && self
+                .linted()
+                .is_some_and(|l| l.scope_schema(BINDING_SCOPE).is_some())
+    }
+
+    fn linted(&self) -> Option<nv_stx_mgmt_api::pcfg::LintedDescriptor<'_>> {
+        nv_stx_mgmt_api::pcfg::linted_descriptor(self.byte_len, &self.value, &self.package).ok()
+    }
+}
+
+/// The SEAM-17 code a field refusal renders as.
+fn field_code(errors: &[FieldError]) -> ErrorCode {
+    let not_integer = errors
+        .first()
+        .is_some_and(|e| e.reason.code() == "MGT_FIELD_NOT_INTEGER");
+    if not_integer {
+        nv_stx_errors::mgt::MGT_FIELD_NOT_INTEGER
+    } else {
+        nv_stx_errors::mgt::MGT_FIELD_INVALID
+    }
+}
+
+/// A binding create's settings under `descriptor` (`None`: no descriptor configured, a configless release): the
+/// schema digest the binding must pin and the canonical settings it stores.
+///
+/// - Settings that pass `validate_settings` under the `bucket_binding` scope: stored canonical. Absent settings are
+///   the empty object, validated the same way (a schema with a required field refuses them).
+/// - A configless descriptor, or one without that scope: no settings; sent ones are refused.
+///
+/// # Errors
+/// `MGT_FIELD_INVALID` (settings where none are taken, or a refused field), `MGT_FIELD_NOT_INTEGER` (the first
+/// refused field needs an integer), `MGT_VALIDATION_UNAVAILABLE` (the release declares a `validate` callback for the
+/// scope, which this broker cannot run yet; 503, retry with backoff). The problem never echoes a value (SEAM-17 §3.8).
+pub(crate) fn binding_settings(
+    descriptor: Option<&StagedDescriptor>,
+    settings: Option<Value>,
+) -> Result<([u8; 32], Option<Vec<u8>>), ErrorCode> {
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    let Some(d) = descriptor.filter(|d| d.has_binding_settings()) else {
+        let digest = descriptor.map_or([0; 32], StagedDescriptor::schema_digest);
+        return match settings {
+            None => Ok((digest, None)),
+            Some(_) => Err(invalid),
+        };
+    };
+    let candidate = settings.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let linted = d.linted().ok_or(invalid)?;
+    // SEAM-17 INV-MGT-39: a declared validate callback must run before any value is accepted; this broker cannot run
+    // one yet, so the write is refused (dependency_unavailable) and nothing is stored, never accepted unchecked
+    if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
+        tracing::info!(
+            scope = BINDING_SCOPE,
+            callback,
+            "binding create: the release declares a validate callback this broker cannot run; settings refused"
+        );
+        return Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE);
+    }
+    linted
+        .validate_settings(BINDING_SCOPE, &candidate)
+        .map_err(|errors| {
+            let pointers: Vec<&str> = errors.iter().map(|e| e.pointer.as_str()).collect();
+            tracing::info!(fields = ?pointers, "binding create: settings refused by the descriptor");
+            field_code(&errors)
+        })?;
+    let bytes = serde_json::to_vec(&candidate).map_err(|_| invalid)?;
+    Ok((d.schema_digest, Some(bytes)))
+}
+
+#[cfg(test)]
+mod tests;
