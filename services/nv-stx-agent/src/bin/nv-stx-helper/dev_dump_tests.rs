@@ -908,3 +908,21 @@ fn s211_the_writer_dumps_its_own_process() {
     let o = usize::try_from(seg.offset + (addr - seg.vaddr)).unwrap();
     assert_eq!(&core[o..o + 64], &PATTERN);
 }
+
+/// The writer's root refusal reads the EFFECTIVE uid through `nv_stx_net::proc_ids::current()` (no rustix `process`;
+/// the backstop's x86 helper dist build of 18 Nov 2026 has no such feature). DENY: effective uid 0, and an unread uid,
+/// read as root, so the writer refuses. ALLOW: a non-root effective uid, and this test process's own (not root).
+#[test]
+fn the_writer_refuses_an_effective_root_uid_and_fails_closed() {
+    use super::effective_uid_is_root as root;
+    // DENY
+    assert!(root(Some(0)));
+    assert!(root(None));
+    // ALLOW
+    assert!(!root(Some(998)));
+    let own = nv_stx_net::proc_ids::current().ok().map(|ids| ids.euid);
+    assert!(own.is_some(), "this test reads its own process ids");
+    if own != Some(0) {
+        assert!(!root(own), "this test's own effective uid reads as root");
+    }
+}
