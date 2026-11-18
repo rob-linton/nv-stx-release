@@ -514,8 +514,17 @@ fn guard_meta(
     }
 }
 
-/// The `StoreValueContext` of a value of `R` at `key` in `authority`'s store.
+/// The `StoreValueContext` of a value of `R` at `key` in `authority`'s store, as this binary writes it.
 fn value_context<R: Record>(authority: &KeyAuthorityId, key: &[u8]) -> StoreValueContext {
+    value_context_at::<R>(authority, key, R::SCHEMA_VERSION)
+}
+
+/// The `StoreValueContext` of a value of `R` at `key` written under schema version `schema`.
+pub(crate) fn value_context_at<R: Record>(
+    authority: &KeyAuthorityId,
+    key: &[u8],
+    schema: u16,
+) -> StoreValueContext {
     let mut storage_key_sha256 = [0u8; 32];
     storage_key_sha256.copy_from_slice(digest::digest(&digest::SHA256, key).as_ref());
     StoreValueContext {
@@ -523,12 +532,12 @@ fn value_context<R: Record>(authority: &KeyAuthorityId, key: &[u8]) -> StoreValu
         family: R::FAMILY.code(),
         storage_key_sha256,
         record_struct_code: R::STRUCT_CODE,
-        record_schema_version: R::SCHEMA_VERSION,
+        record_schema_version: schema,
     }
 }
 
 /// Opens and decodes one stored value of `R` at `key`.
-fn open_value_with<R: Record>(
+pub(crate) fn open_value_with<R: Record>(
     authority: &KeyAuthorityId,
     keys: &dyn SekSource,
     key: &[u8],
@@ -536,19 +545,36 @@ fn open_value_with<R: Record>(
 ) -> Result<R, StoreError> {
     let family = R::FAMILY.code();
     let plain = if R::FAMILY.sealed() {
-        let ctx = value_context::<R>(authority, key);
-        // the generation is read (with store_open's own version and length checks) before the SEK is lent
-        store_value_generation(value)
-            .and_then(|g| {
-                with_sek_generation(keys, g, |sek| store_open(|_| Some(sek), &ctx, value))
-                    .unwrap_or(Err(StoreGcmError::UnknownSekGeneration(g)))
-            })
-            .map_err(|e| match e {
-                StoreGcmError::UnknownVersion(_) => {
-                    StoreError::Quarantine(FormatRefusal::RecordRefused { family })
+        // a value authenticates under the context of the schema it was written with: each schema this binary reads is
+        // tried, newest first, and the decoded header must name the schema that authenticated it
+        let mut opened = Err(StoreError::Corrupt { family });
+        for &schema in R::READ_SCHEMA_VERSIONS.iter().rev() {
+            let ctx = value_context_at::<R>(authority, key, schema);
+            // the generation is read (with store_open's own version and length checks) before the SEK is lent
+            let attempt = store_value_generation(value)
+                .and_then(|g| {
+                    with_sek_generation(keys, g, |sek| store_open(|_| Some(sek), &ctx, value))
+                        .unwrap_or(Err(StoreGcmError::UnknownSekGeneration(g)))
+                })
+                .map_err(|e| match e {
+                    StoreGcmError::UnknownVersion(_) => {
+                        StoreError::Quarantine(FormatRefusal::RecordRefused { family })
+                    }
+                    _ => StoreError::Corrupt { family },
+                });
+            match attempt {
+                Ok(plain) => {
+                    if plain.get(2..4) != Some(&schema.to_be_bytes()[..]) {
+                        return Err(StoreError::Corrupt { family });
+                    }
+                    opened = Ok(plain);
+                    break;
                 }
-                _ => StoreError::Corrupt { family },
-            })?
+                Err(e @ StoreError::Quarantine(_)) => return Err(e),
+                Err(e) => opened = Err(e),
+            }
+        }
+        opened?
     } else {
         Zeroizing::new(value.to_vec())
     };
@@ -2011,6 +2037,15 @@ impl Store {
                 }
                 // SEAM-22 INV-KMS-20: rotation keeps the old version readable (DecryptOnly).
                 p.state = KeyVersionState::DecryptOnly;
+                // S4.3 C1 (SEAM-22 owner ruling, 16 Nov 2026): the stop time is the entry's qualified time, written
+                // with the transition and kept if one is already recorded (the earliest stop wins)
+                if p.decrypt_only_since_ms.is_none() {
+                    let since = u64::try_from(e.now.upper().as_millis())
+                        .ok()
+                        .filter(|&ms| ms != 0)
+                        .ok_or(StoreError::Invalid("qualified time"))?;
+                    p.decrypt_only_since_ms = Some(since);
+                }
                 p.state_generation = p
                     .state_generation
                     .checked_add(1)
@@ -2031,6 +2066,7 @@ impl Store {
                 export_permitted: c.export_permitted,
                 backup_coverage: None,
                 destroy: None,
+                decrypt_only_since_ms: None,
             };
             self.put_version(txn, &mut vt, scope, key_id, v.get(), &rec, true)?;
             lineage.current_active = Some(v);
@@ -2096,6 +2132,59 @@ impl Store {
             self.put_admin_nonce(txn, nonce)
                 .map_err(|_| NonceWriteFailed)?;
             Ok(seq)
+        })
+    }
+
+    /// `RetireKey` through `KmsAdmin` (SEAM-22 §3.7 "Retire", op 0x0223): [`Store::transition_version`] to `Retired`
+    /// and the admitted assertion's `nonce`, in one write transaction. Only a `DecryptOnly` version retires (the
+    /// transition table refuses every other source); it is read only under `scope`.
+    ///
+    /// # Errors
+    /// [`Store::transition_version`]'s; [`NonceWriteFailed`] when the nonce cannot be written, and then nothing
+    /// commits. On any `Err` nothing is written.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retire_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        nonce: &AdmittedNonce,
+        quiet: impl FnOnce(Option<u64>) -> bool,
+        not_quiet: E,
+    ) -> Result<(), E> {
+        self.write_or(e, |txn| {
+            // only DecryptOnly retires: the table also takes DestroyPending -> Retired (a cancelled destruction)
+            let (from, since) = {
+                let vt = Self::open_table(txn, Family::Version)?;
+                let rec: KeyVersionRecord = self
+                    .get_in(&vt, &version_key(scope, key_id, version.get()))?
+                    .ok_or(StoreError::NotFound("version"))?;
+                (rec.state, rec.decrypt_only_since_ms)
+            };
+            if from != KeyVersionState::DecryptOnly {
+                return Err(StoreError::IllegalTransition {
+                    from,
+                    to: KeyVersionState::Retired,
+                }
+                .into());
+            }
+            // S4.3 C1: the caller's census must post-date every seal the version could still make
+            if !quiet(since) {
+                return Err(not_quiet);
+            }
+            self.transition_in(
+                txn,
+                e,
+                scope,
+                key_id,
+                version,
+                KeyVersionState::Retired,
+                None,
+            )?;
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok(())
         })
     }
 

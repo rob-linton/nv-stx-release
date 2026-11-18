@@ -60,6 +60,7 @@ fn config(dir: &Path, capabilities: &[&str], key_mode: u32, pem: &[u8]) -> DevWo
         release_digest: [0x5a; 32],
         slot: None,
         committed: true,
+        output_grant: None,
         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
         webhooks: Some(DevWebhooks {
             trust_anchors: dir.join("ca.pem"),

@@ -58,9 +58,9 @@ fn standing() -> Option<ClusterStanding> {
 fn verify(
     presented: &str,
     now: Option<u64>,
-    found: Result<Option<ResolvedSession>, StoreError>,
+    found: Result<Option<ResolvedSession>, ResolveFailure>,
     cluster: ClusterId,
-) -> (Result<VerifiedClusterSession, AuthError>, u32) {
+) -> (Result<VerifiedClusterSession, ClusterRefusal>, u32) {
     let calls = Cell::new(0);
     let mut answer = Some(found);
     let mut resolve = |_: &TokenHash| {
@@ -74,7 +74,7 @@ fn verify(
     (r, calls.get())
 }
 
-fn ok(rec: ClusterSessionView) -> Result<Option<ResolvedSession>, StoreError> {
+fn ok(rec: ClusterSessionView) -> Result<Option<ResolvedSession>, ResolveFailure> {
     Ok(Some(ResolvedSession {
         record: rec,
         standing: standing(),
@@ -114,14 +114,19 @@ fn deny_untrusted_time_refuses_whatever_the_answer_found() {
     expired.access_expires_at_ms = T0;
     for found in [ok(record(&tok)), Ok(None), ok(expired)] {
         let (r, calls) = verify(tok.text(), None, found, cluster(9));
-        assert_eq!(r.unwrap_err(), AuthError::TimeUntrusted);
+        assert_eq!(r.unwrap_err(), ClusterRefusal::TimeUntrusted);
         assert_eq!(calls, 1, "the one lookup brought no time");
     }
-    let (r, _) = verify(tok.text(), None, Err(StoreError::Unavailable), cluster(9));
-    assert_eq!(r.unwrap_err(), AuthError::DependencyUnavailable);
+    let (r, _) = verify(
+        tok.text(),
+        None,
+        Err(ResolveFailure::Unavailable),
+        cluster(9),
+    );
+    assert_eq!(r.unwrap_err(), ClusterRefusal::DependencyUnavailable);
     // a malformed token is refused first, as an unknown one, with no lookup
     let (r, calls) = verify("nvx1a_short", None, ok(record(&tok)), cluster(9));
-    assert_eq!(r.unwrap_err(), AuthError::TokenInvalid);
+    assert_eq!(r.unwrap_err(), ClusterRefusal::TokenInvalid);
     assert_eq!(calls, 0);
     assert!(
         verify(tok.text(), Some(NOW), ok(record(&tok)), cluster(9))
@@ -141,20 +146,20 @@ fn deny_expired_access_idle_and_absolute() {
         ok(record(&tok)),
         cluster(9),
     );
-    assert_eq!(r.unwrap_err(), AuthError::TokenExpired);
+    assert_eq!(r.unwrap_err(), ClusterRefusal::TokenExpired);
     // idle: an access token that would still be valid, but the idle deadline is now
     let mut rec = record(&tok);
     rec.access_expires_at_ms = T0 + 59 * MINUTE_MS;
     rec.idle_expires_at_ms = T0 + 30 * MINUTE_MS;
     let (r, _) = verify(tok.text(), Some(T0 + 30 * MINUTE_MS), ok(rec), cluster(9));
-    assert_eq!(r.unwrap_err(), AuthError::TokenExpired);
+    assert_eq!(r.unwrap_err(), ClusterRefusal::TokenExpired);
     // absolute: a session refreshed near its end, idle and access ahead of now, absolute reached
     let mut rec = record(&tok);
     let end = T0 + 12 * HOUR_MS;
     rec.access_expires_at_ms = end;
     rec.idle_expires_at_ms = end;
     let (r, _) = verify(tok.text(), Some(end), ok(rec.clone()), cluster(9));
-    assert_eq!(r.unwrap_err(), AuthError::TokenExpired);
+    assert_eq!(r.unwrap_err(), ClusterRefusal::TokenExpired);
     // PRESERVE: the same record one millisecond earlier verifies
     assert!(
         verify(tok.text(), Some(end - 1), ok(rec), cluster(9))
@@ -170,7 +175,7 @@ fn deny_wrong_audience_cluster_authority_or_hash() {
     let tok = token::issue(TokenKind::Access).unwrap();
     // storage reports cluster 8: a cluster-9 session is another cluster's
     let (r, _) = verify(tok.text(), Some(NOW), ok(record(&tok)), cluster(8));
-    assert_eq!(r.unwrap_err(), AuthError::TokenInvalid);
+    assert_eq!(r.unwrap_err(), ClusterRefusal::TokenInvalid);
     let node = NodeId::from_bytes([0x31; 16]).unwrap();
     let edits: [fn(&mut ClusterSessionView, NodeId); 4] = [
         |r, n| r.audience = Audience::NodeMgmt(n),
@@ -182,12 +187,12 @@ fn deny_wrong_audience_cluster_authority_or_hash() {
         let mut rec = record(&tok);
         edit(&mut rec, node);
         let (r, _) = verify(tok.text(), Some(NOW), ok(rec), cluster(9));
-        assert_eq!(r.unwrap_err(), AuthError::TokenInvalid, "edit {i}");
+        assert_eq!(r.unwrap_err(), ClusterRefusal::TokenInvalid, "edit {i}");
     }
     // a refresh token is never an access token
     let refresh = token::issue(TokenKind::Refresh).unwrap();
     let (r, calls) = verify(refresh.text(), Some(NOW), ok(record(&tok)), cluster(9));
-    assert_eq!(r.unwrap_err(), AuthError::TokenInvalid);
+    assert_eq!(r.unwrap_err(), ClusterRefusal::TokenInvalid);
     assert_eq!(calls, 0);
 }
 
@@ -207,7 +212,7 @@ fn deny_a_record_over_the_cluster_maxima() {
         let mut rec = record(&tok);
         edit(&mut rec);
         let (r, _) = verify(tok.text(), Some(NOW), ok(rec), cluster(9));
-        assert_eq!(r.unwrap_err(), AuthError::TokenInvalid, "edit {i}");
+        assert_eq!(r.unwrap_err(), ClusterRefusal::TokenInvalid, "edit {i}");
     }
     // PRESERVE: exactly at each maximum verifies
     let mut rec = record(&tok);
@@ -233,7 +238,7 @@ fn deny_revoked_session_and_disabled_or_moved_principal() {
         verify(tok.text(), Some(NOW), ok(rec), cluster(9))
             .0
             .unwrap_err(),
-        AuthError::SessionRevoked
+        ClusterRefusal::SessionRevoked
     );
     let mut rec = record(&tok);
     rec.state = SessionState::Expired;
@@ -241,13 +246,13 @@ fn deny_revoked_session_and_disabled_or_moved_principal() {
         verify(tok.text(), Some(NOW), ok(rec), cluster(9))
             .0
             .unwrap_err(),
-        AuthError::TokenExpired
+        ClusterRefusal::TokenExpired
     );
     // the oracle: what an unknown token answers
     let unknown = verify(tok.text(), Some(NOW), Ok(None), cluster(9))
         .0
         .unwrap_err();
-    assert_eq!(unknown, AuthError::TokenInvalid);
+    assert_eq!(unknown, ClusterRefusal::TokenInvalid);
     for (why, s) in [
         ("suspended", None),
         ("deleted", None),
@@ -283,13 +288,94 @@ fn deny_revoked_session_and_disabled_or_moved_principal() {
 fn deny_unknown_token_and_unreadable_store() {
     let tok = token::issue(TokenKind::Access).unwrap();
     let (r, calls) = verify(tok.text(), Some(NOW), Ok(None), cluster(9));
-    assert_eq!(r.unwrap_err(), AuthError::TokenInvalid);
+    assert_eq!(r.unwrap_err(), ClusterRefusal::TokenInvalid);
     assert_eq!(calls, 1);
     let (r, _) = verify(
         tok.text(),
         Some(NOW),
-        Err(StoreError::Unavailable),
+        Err(ResolveFailure::Unavailable),
         cluster(9),
     );
-    assert_eq!(r.unwrap_err(), AuthError::DependencyUnavailable);
+    assert_eq!(r.unwrap_err(), ClusterRefusal::DependencyUnavailable);
+}
+
+/// SEAM-14 §6 "Metadata quorum loss"; SEAM-20 OD-ERR-18, CT-ERR-09 (unit half). DENY: a lookup the caller classified
+/// as quorum loss is `MD_QUORUM_UNAVAILABLE`, never an AUZ code, and any other failure stays
+/// `AUZ_DEPENDENCY_UNAVAILABLE`: two distinct refusals, both without a session. Each is decided before anything
+/// token-specific: a valid token, a revoked session's, an unknown one and a well-formed random one get the same
+/// refusal after one lookup. PRESERVE: the valid token verifies against a store that answers.
+#[test]
+fn quorum_loss_stays_md_quorum_unavailable_and_any_other_failure_is_dependency_unavailable() {
+    let tok = token::issue(TokenKind::Access).unwrap();
+    let revoked = token::issue(TokenKind::Access).unwrap();
+    let unknown = token::issue(TokenKind::Access).unwrap();
+    let random = token::issue(TokenKind::Access).unwrap();
+    for (failure, want) in [
+        (
+            ResolveFailure::QuorumUnavailable,
+            ClusterRefusal::QuorumUnavailable,
+        ),
+        (
+            ResolveFailure::Unavailable,
+            ClusterRefusal::DependencyUnavailable,
+        ),
+    ] {
+        for presented in [&tok, &revoked, &unknown, &random] {
+            let (r, calls) = verify(presented.text(), Some(NOW), Err(failure), cluster(9));
+            assert_eq!(r.unwrap_err(), want, "{failure:?}");
+            assert_eq!(calls, 1);
+        }
+    }
+    assert_eq!(
+        ClusterRefusal::QuorumUnavailable.code(),
+        "MD_QUORUM_UNAVAILABLE"
+    );
+    assert_ne!(
+        ClusterRefusal::QuorumUnavailable.code(),
+        ClusterRefusal::DependencyUnavailable.code()
+    );
+    assert!(
+        verify(tok.text(), Some(NOW), ok(record(&tok)), cluster(9))
+            .0
+            .is_ok()
+    );
+}
+
+/// Every refusal names a code the SEAM-20 registry holds (the generated tables from `schemas/errors/`, an independent
+/// source), at the kind SEAM-14 §6 gives it, and the six codes are distinct: quorum loss is SEAM-03's
+/// `quorum_unavailable` code, the dependency failure AUZ's `dependency_unavailable` one, and the three token answers
+/// keep their AUZ codes unchanged.
+#[test]
+fn every_refusal_is_a_registered_code_of_its_kind() {
+    use nv_stx_errors::ErrorKind as K;
+    let rows = [
+        (ClusterRefusal::TokenInvalid, "AUZ_TOKEN_INVALID", None),
+        (
+            ClusterRefusal::DependencyUnavailable,
+            "AUZ_DEPENDENCY_UNAVAILABLE",
+            Some(K::DependencyUnavailable),
+        ),
+        (
+            ClusterRefusal::QuorumUnavailable,
+            "MD_QUORUM_UNAVAILABLE",
+            Some(K::QuorumUnavailable),
+        ),
+        (ClusterRefusal::TimeUntrusted, "AUZ_TIME_UNTRUSTED", None),
+        (ClusterRefusal::TokenExpired, "AUZ_TOKEN_EXPIRED", None),
+        (ClusterRefusal::SessionRevoked, "AUZ_SESSION_REVOKED", None),
+    ];
+    let mut codes = Vec::new();
+    for (refusal, name, kind) in rows {
+        assert_eq!(refusal.code(), name);
+        assert_eq!(refusal.to_string(), name);
+        let entry = nv_stx_errors::registry::lookup_name(name)
+            .unwrap_or_else(|| panic!("{name} is not registered"));
+        if let Some(k) = kind {
+            assert_eq!(entry.kind(), k, "{name}");
+        }
+        codes.push(name);
+    }
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes.len(), 6);
 }

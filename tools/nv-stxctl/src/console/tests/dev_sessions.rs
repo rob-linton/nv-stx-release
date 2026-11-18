@@ -31,6 +31,8 @@ const CAPABILITIES: &str =
     r#"{"ops":["dev.capabilities.get","dev.state.snapshot"],"debug":[1,2],"faults":["io.write"]}"#;
 /// A `D/cards/{nd}/state` answer (the console's `StateView`).
 const CARD_STATE: &str = r#"{"binding_generation":"3","credential_generation":"1","delegation_revision":"2","key_epoch":"1","mode":"development","development_epoch":"7","journal_high_seq":"41","loaded_core":null}"#;
+/// A `D/cards/{nd}/processes` answer (the console's `ProcessesView`): one running provider, one not installed.
+const CARD_PROCESSES: &str = r#"{"processes":[{"instance":"cp-005","state":"not_installed","running_release":null,"up_for_s":null},{"instance":"cp-023","state":"running","running_release":"sha256:abababababababababababababababababababababababababababababababab","up_for_s":"90"}]}"#;
 /// A `D/reset` answer: the next workspace generation, the card side pending.
 const RESET: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","workspace_generation":"2","workspace_reset":{"kind":"reset","requested_at":"2026-11-09T01:00:00.000Z","card_state":"pending"},"permitted_operations":["builds"],"external_test_endpoints":[],"state":"active","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
 /// `ERR_CONCEALED_NOT_FOUND` as the console renders it: no `detail_code` (SEAM-20 INV-ERR-06).
@@ -262,6 +264,12 @@ fn dev_sessions_list_show_and_stop_send_their_routes() {
             CARD_STATE,
         ),
         (
+            vec!["console", "dev", "sessions", "processes", DS, ND2],
+            format!("GET /dev/v1/sessions/{DS}/cards/{ND2}/processes HTTP/1.1"),
+            "",
+            CARD_PROCESSES,
+        ),
+        (
             vec!["console", "dev", "sessions", "reset", DS],
             format!("POST /dev/v1/sessions/{DS}/reset HTTP/1.1"),
             "{}",
@@ -302,13 +310,22 @@ fn dev_session_refusals_exit_by_their_problem() {
     let start = ["console", "dev", "sessions", "start", DS];
     let caps = ["console", "dev", "sessions", "capabilities", DS, ND1];
     let state = ["console", "dev", "sessions", "state", DS, ND1];
+    let processes = ["console", "dev", "sessions", "processes", DS, ND1];
     for (verb, status, problem, exit, needle) in [
         // a card read of another administrator's session, or one not active or not pinning the card
         (&caps[..], 404, CONCEALED, 5, "not_found"),
         (&state[..], 404, CONCEALED, 5, "not_found"),
+        (&processes[..], 404, CONCEALED, 5, "not_found"),
         // the card's own refusal passes through
         (
             &state[..],
+            403,
+            NOT_DELEGATED,
+            4,
+            "CON_ACTION_NOT_DELEGATED",
+        ),
+        (
+            &processes[..],
             403,
             NOT_DELEGATED,
             4,
@@ -380,6 +397,11 @@ fn a_lost_answer_to_create_or_stop_is_outcome_unknown() {
         ),
         (
             &["console", "dev", "sessions", "state", DS, ND1][..],
+            13,
+            None,
+        ),
+        (
+            &["console", "dev", "sessions", "processes", DS, ND1][..],
             13,
             None,
         ),
@@ -605,6 +627,10 @@ fn dev_session_arguments_are_checked_before_any_connection() {
         ],
         vec!["console", "dev", "sessions", "state", DS, "../cards"],
         vec!["console", "dev", "sessions", "state", DS, ND1, "x"],
+        vec!["console", "dev", "sessions", "processes", DS],
+        vec!["console", "dev", "sessions", "processes", ND1, DS],
+        vec!["console", "dev", "sessions", "processes", DS, "../cards"],
+        vec!["console", "dev", "sessions", "processes", DS, ND1, "x"],
         vec![
             "console",
             "dev",

@@ -746,7 +746,8 @@ fn serve_committed(
         Err(ExtError::HookError) => Ok(dev_gate::encode_committed_reply(Err(
             "the observer answered an error",
         ))),
-        // no correlation to send: nothing was sent, and the worker is not at fault
+        // no correlation to send (nothing was sent), or (S4.23 piece C) a webhook the worker sent was not delivered:
+        // no event was delivered, and the worker is not at fault
         Err(ExtError::DependencyUnavailable) => Err(Served::BadRequest),
         Err(e) => Err(worker_failed(&e)),
     }

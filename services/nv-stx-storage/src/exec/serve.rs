@@ -50,8 +50,8 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
-    DeleteOutcome, DeleteRequest, WithdrawActor, WithdrawRequest, WithdrawalIds, delete_current,
-    withdraw_given_up_only, withdraw_reconciled, written_marker,
+    DeleteOutcome, DeleteRequest, OrderStamp, WithdrawActor, WithdrawRequest, WithdrawalIds,
+    delete_current_ordered, withdraw_given_up_only, withdraw_reconciled, written_marker,
 };
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
@@ -761,6 +761,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.23 restart replay: the buckets of answered PUTs the start's replay left unpublished for a later start, emptied
     /// at each attempt; a cluster node's window rows keep them listed ([`super::bench_replay::LeftUnpublished`]).
     left_unpublished: Arc<super::bench_replay::LeftUnpublished>,
+    /// S6.23 (the SEAM-03 owner's md.cleared_at gate): the cached gate of this process's DELETE order stamps
+    /// ([`ExecHost::order_stamp`]).
+    stamp_gate: Arc<super::cleared_at_gate::StampGate>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -1084,6 +1087,7 @@ impl<S: ExecSource> ExecHost<S> {
             bench: None,
             given_up: Arc::default(),
             left_unpublished: Arc::default(),
+            stamp_gate: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
@@ -1250,6 +1254,14 @@ impl<S: ExecSource> ExecHost<S> {
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
+    }
+
+    /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
+    /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
+    /// after [`Self::with_config_limits`].
+    #[cfg(feature = "dev-worker")]
+    pub(crate) fn inline_max(&self) -> u64 {
+        self.limits.inline_max
     }
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
@@ -1513,7 +1525,7 @@ impl<S: ExecSource> ExecHost<S> {
             bench,
             node.ok(),
             &[],
-            (left.is_empty() && !fenced).then(|| self.left_unpublished.dropped()),
+            (left.is_empty() && !fenced).then(|| self.left_unpublished.counts()),
             true,
         );
     }
@@ -1532,17 +1544,17 @@ impl<S: ExecSource> ExecHost<S> {
         // S6.23 C1: the writer lease first, before the window and before any PUT is served (the exec server refuses
         // every PUT until the replay gate opens, after this): on a bed (S6.23 M1: any number of nodes) no one-sync
         // write is admitted or acked until this process holds it and its own membership entry is Joining (M2)
-        // S6.23 M6a: a released node rejoins only when its replay left nothing unpublished (a record the membership
-        // fence refused included: a rejoin unfences the row, and a later start would publish it). S6.23 M6b-2: its
-        // replay withdrew those (option R-a), so a record is left fenced only by a failed withdrawal; the rejoin writes
-        // the FINAL record with what the replay dropped
+        // S6.23 M6a: a released node rejoins only when its replay left nothing unpublished. S6.23 (XO design B): a
+        // record the membership fence refused is HELD, not left: it does not stop the rejoin (the second pass publishes
+        // it after it); a record is left fenced only by a failed superseded withdrawal. The rejoin writes the FINAL
+        // record with the replay's four counts
         let left = self.left_unpublished.take();
         let fenced = self.left_unpublished.fenced();
         self.start_lease(
             bench,
             node.as_ref().ok().copied(),
             &namespaces,
-            (left.is_empty() && !fenced).then(|| self.left_unpublished.dropped()),
+            (left.is_empty() && !fenced).then(|| self.left_unpublished.counts()),
             true,
         );
         let Ok(node) = node else {
@@ -1578,7 +1590,7 @@ impl<S: ExecSource> ExecHost<S> {
     /// (`super::membership`, seeded from the bed source's `holders[]`; the record is `created_on_empty` when
     /// `namespaces`, the bed source's, is empty). S6.23 M6a: the release observer reads and settles window rows in
     /// `namespaces`; `rejoin`: the start replay left nothing unpublished, so a row its release fenced is re-acquired
-    /// (S6.23 M6b-2: with the FINAL record, whose `dropped` is the count it carries).
+    /// (S6.23 XO design B: with the FINAL record, carrying these counts).
     /// With no node identity, an instance ID that cannot be minted or a thread that cannot start, the lease stays
     /// installed and never held: every one-sync write of this process takes two-sync (fail closed), with one ERROR line.
     /// S6.23 M9-1: a product start ([`Self::product_membership`]) passes no namespaces, seeds nothing (it joins only the
@@ -1588,7 +1600,7 @@ impl<S: ExecSource> ExecHost<S> {
         bench: &Arc<super::bench_ack::BenchAck>,
         node: Option<nv_stx_types::id::NodeId>,
         namespaces: &[NamespaceScope],
-        rejoin: Option<u64>,
+        rejoin: Option<super::bench_replay::FinalCounts>,
         required: bool,
     ) {
         use super::membership::{Join, MdMembership};
@@ -1622,8 +1634,8 @@ impl<S: ExecSource> ExecHost<S> {
             return;
         };
         let lease = WriterLease::new(required, node, instance, ttl_ms, renew_ms).require_join();
-        if let Some(dropped) = rejoin {
-            lease.allow_rejoin(dropped);
+        if let Some(counts) = rejoin {
+            lease.allow_rejoin(counts);
         }
         let lease = Arc::new(lease);
         bench.set_lease(Arc::clone(&lease));
@@ -1636,6 +1648,7 @@ impl<S: ExecSource> ExecHost<S> {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
                 namespaces: namespaces.to_vec(),
+                floor: std::sync::OnceLock::new(),
             }),
             holders,
             empty: namespaces.is_empty(),
@@ -1722,6 +1735,225 @@ impl<S: ExecSource> ExecHost<S> {
         }
     }
 
+    /// S6.23 (XO design B, reconcile on return): this start's [`super::bench_replay::Reconcile`] from this node's last
+    /// release (CP-019 `last_release_of`): its TSO bounds the release-era carriers (M1: the strict guard at every start),
+    /// and while its FINAL is not written this start reconciles (withdraws superseded release-era carriers and counts
+    /// them for the FINAL its rejoin writes).
+    ///
+    /// # Errors
+    /// The read's (the attempt fails and is retried: never a reconcile on an unread stream).
+    fn reconcile_of(&self) -> Result<super::bench_replay::Reconcile, NvStxError> {
+        let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+            .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+        let (last, done) = self
+            .rt
+            .block_on(self.meta.authority().last_release_of(node))?;
+        let Some(r) = last else {
+            return Ok(super::bench_replay::Reconcile::default());
+        };
+        // S6.23 (the SEAM-03 owner's md.cleared_at gate, ruling (c)): an absent head lets a release-era carrier publish
+        // only above all_capable_since + the gate's cache bound; read here, BEFORE this start's rejoin, so this node is
+        // judged at its last generation, and the second pass reuses it (its first-pass classification stands). A failed
+        // read is a closed gate (every such carrier held, never published over a DELETE it cannot order)
+        // the SEAM-03 owner's ruling: for this node's OWN carriers its own row's capable_since is left out (its row must
+        // still be current and list the capability): its own DELETE of a key whose one-sync ack is unsettled waits for
+        // that ack (`bench_ack::fence_key_writer`, INV-IO-45), and it admits no write before its second pass ends
+        // S6.23 (b2), the SEAM-03 owner's X bound: the same gate at one snapshot with the S6.23 floor, a member added
+        // under the floor left out for a carrier answered before its add (CP-019 `md_absent_bound`)
+        let (absent_after_ns, late) = match self.rt.block_on(self.meta.authority().md_absent_bound(
+            nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
+            Some(node),
+        )) {
+            Ok(bound) => super::bench_replay::bound_of(&bound, self.member_lease.2),
+            Err(e) => {
+                tracing::warn!(
+                    code = %e.code(),
+                    "S6.23: the md.cleared_at gate could not be read at the start; a released node's answered PUTs on \
+                     absent heads are held"
+                );
+                (i64::MAX, std::sync::Arc::from(Vec::new()))
+            }
+        };
+        Ok(super::bench_replay::Reconcile {
+            release_ns: super::route_put::tso_ns(r.release_tso),
+            withdraw: !done,
+            pending_final: !done,
+            absent_after_ns,
+            late,
+            // S6.23 (b2): the mark window is this node's renewal interval, the one its DELETEs rate-limit by
+            mark_window_ns: i64::from(self.member_lease.2).saturating_mul(1_000_000),
+        })
+    }
+
+    /// S6.23 (the SEAM-03 owner's md.cleared_at gate): THE stamp-or-not decision of this process's DELETEs
+    /// ([`super::cleared_at_gate::StampGate::order_stamp`]): the cached gate, keyed by this process's lease generation and
+    /// the ClusterMembership revision its lease thread read last, re-read at most every renewal interval (CP-019
+    /// `md_capability_gate`, `md.cleared_at`). To stamp unconditionally, this would answer `OrderStamp::Gated` of the
+    /// current revision; never without the gate (old readers).
+    ///
+    /// # Errors
+    /// `MD_AUTHORITY_UNAVAILABLE` (retryable) when the gate could not be read (never a closed gate, HIGH-1).
+    fn order_stamp(&self) -> Result<OrderStamp, NvStxError> {
+        let (key, renew) = self.stamp_gate_key();
+        self.stamp_gate
+            .order_stamp(key, std::time::Instant::now(), renew, || {
+                self.read_stamp_gate()
+            })
+    }
+
+    /// S6.23 HIGH-1: [`Self::order_stamp`] over a gate read now (the cached one dropped), for a DELETE whose stamping
+    /// transaction met another membership revision.
+    ///
+    /// # Errors
+    /// As [`Self::order_stamp`]'s.
+    fn fresh_order_stamp(&self) -> Result<OrderStamp, NvStxError> {
+        let (key, _) = self.stamp_gate_key();
+        self.stamp_gate
+            .fresh_stamp(key, std::time::Instant::now(), || self.read_stamp_gate())
+    }
+
+    /// The stamp gate's cache key and renewal interval.
+    fn stamp_gate_key(&self) -> (super::cleared_at_gate::GateKey, std::time::Duration) {
+        let lease = self.bench.as_ref().and_then(|b| b.lease());
+        let key = super::cleared_at_gate::GateKey {
+            lease_generation: lease.as_ref().map_or(0, |l| l.generation()),
+            membership_revision: lease.as_ref().map_or(0, |l| l.membership_revision()),
+        };
+        let renew = lease.as_ref().map_or_else(
+            || std::time::Duration::from_millis(u64::from(self.member_lease.2)),
+            |l| l.renew_interval(),
+        );
+        (key, renew)
+    }
+
+    /// One read of the md.cleared_at gate (CP-019 `md_capability_gate`).
+    fn read_stamp_gate(
+        &self,
+    ) -> Result<nv_stx_metadata::records::node_md_capabilities::CapabilityGate, NvStxError> {
+        self.rt.block_on(self.meta.authority().md_capability_gate(
+            nv_stx_metadata::records::binding_settings::CLEARED_AT_CAP,
+            None,
+        ))
+    }
+
+    /// The start replay of every pool (`bench_replay`), each against its own allocations' floors (S6.27, the SEAM-04
+    /// owner's Q2: one per pool, never one for the set), under `reconcile`. Answers the namespaces replayed.
+    ///
+    /// # Errors
+    /// The first pool's failure ([`Self::bench_replay`]).
+    fn replay_pools(
+        &self,
+        drives: &DriveSet<OpenPool>,
+        pools: &[PoolData],
+        upto: Option<u64>,
+        quarantine: &super::bench_replay::Quarantine,
+        reconcile: super::bench_replay::Reconcile,
+    ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
+        let mut scopes: Vec<NamespaceScope> = Vec::new();
+        // q79 slice 4: a v5 carrier's earlier records may sit on any of the node's pools
+        let node: Vec<_> = drives
+            .each()
+            .zip(pools)
+            .map(|((_, open), p)| (open.store(), &p.allocations[..]))
+            .collect();
+        for ((_, open), p) in drives.each().zip(pools) {
+            for s in self.bench_replay(
+                open.store(),
+                &p.allocations,
+                &node,
+                upto,
+                quarantine,
+                reconcile.clone(),
+            )? {
+                if !scopes.contains(&s) {
+                    scopes.push(s);
+                }
+            }
+        }
+        Ok(scopes)
+    }
+
+    /// S6.23 (XO design B, reconcile on return): the second pass of a returning released node's start. It waits, at most
+    /// [`REJOIN_WAIT`] (or three renewals), for the lease thread's rejoin (`WriterLease::acquired`: the row re-acquired
+    /// at a new generation, unfenced, with its FINAL), then replays the pools once more with withdrawal on and no FINAL
+    /// pending: the held carriers (their own segments are all the floor left unsettled) publish as ordinary
+    /// publications under the new generation, a carrier superseded since the FINAL is withdrawn (WARN: its FINAL counted
+    /// it late_published, an over-count by that race, never an under-count), and one still unorderable stays held. A
+    /// lease that was not re-acquired, or a pass that fails, leaves every held record kept (its segments off the floor,
+    /// its records held from the sweep), never withdrawn or dropped: the next start publishes it in its ordinary replay
+    /// (one ERROR line).
+    fn second_pass(
+        &self,
+        drives: &DriveSet<OpenPool>,
+        pools: &[PoolData],
+        upto: Option<u64>,
+        reconcile: super::bench_replay::Reconcile,
+    ) {
+        let Some(lease) = self.bench.as_ref().and_then(|b| b.lease()) else {
+            tracing::error!(
+                "S6.23: a released node's held answered PUTs have no lease to rejoin with; kept for the next start"
+            );
+            return;
+        };
+        let bound = REJOIN_WAIT.max(lease.renew_interval().saturating_mul(3));
+        let started = std::time::Instant::now();
+        loop {
+            match lease.acquired() {
+                Some(true) => break,
+                Some(false) => {
+                    tracing::error!(
+                        "S6.23: this released node did not rejoin (its lease was refused); its held answered PUTs are \
+                         kept (never dropped) for the next start"
+                    );
+                    return;
+                }
+                None if started.elapsed() >= bound => {
+                    tracing::error!(
+                        bound_ms = bound.as_millis(),
+                        "S6.23: this released node's rejoin did not commit within its bound; its held answered PUTs \
+                         are kept (never dropped) for the next start"
+                    );
+                    return;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        // the first pass's gate (`absent_after_ns`, read before the rejoin) is kept: each held record is decided here as
+        // its first pass classified it for the FINAL
+        let pass = super::bench_replay::Reconcile {
+            withdraw: true,
+            pending_final: false,
+            ..reconcile
+        };
+        let quarantine = super::bench_replay::Quarantine::new();
+        let before = self.left_unpublished.counts();
+        self.left_unpublished.clear();
+        // its own thread, as the first pass: this one is inside the runtime, where `block_on` panics
+        let done = std::thread::scope(|s| {
+            s.spawn(|| self.replay_pools(drives, pools, upto, &quarantine, pass))
+                .join()
+        });
+        let after = self.left_unpublished.counts();
+        self.left_unpublished.clear();
+        match done {
+            Ok(Ok(_)) => tracing::warn!(
+                late_published = before.late_published,
+                still_held = after.late_published,
+                superseded_in_window = after.superseded,
+                held_unresolved = after.held_unresolved,
+                "S6.23: this released node rejoined and its second pass published its held answered PUTs"
+            ),
+            Ok(Err(f)) => tracing::error!(
+                code = %f.error.code(),
+                "S6.23: the second pass after the rejoin failed; its held answered PUTs are kept (never dropped), and \
+                 the next start publishes them"
+            ),
+            Err(_) => tracing::error!(
+                "S6.23: the second pass after the rejoin panicked; its held answered PUTs are kept for the next start"
+            ),
+        }
+    }
+
     /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after
     /// another, on the calling thread (it blocks on the runtime).
     ///
@@ -1738,6 +1970,7 @@ impl<S: ExecSource> ExecHost<S> {
         node: &[(&nv_stx_cp_014_xfs_store::store::XfsStore, &[Allocation])],
         upto: Option<u64>,
         quarantine: &super::bench_replay::Quarantine,
+        reconcile: super::bench_replay::Reconcile,
     ) -> Result<Vec<NamespaceScope>, super::bench_replay::ReplayFailure> {
         use super::bench_replay::{MdReplay, deadline, replay_namespace_quarantining};
         use nv_stx_kernel::ids::{self, Storage};
@@ -1865,6 +2098,8 @@ impl<S: ExecSource> ExecHost<S> {
                 link: Box::new(move |entry, carrier| read_link(node, cap, entry, carrier)),
                 given_up: Arc::clone(&self.given_up),
                 left: Arc::clone(&self.left_unpublished),
+                reconcile: reconcile.clone(),
+                held: super::bench_replay::HeldRecords::default(),
             };
             let found = metas.len();
             let holds = Unpublished::of(&metas);
@@ -1886,13 +2121,35 @@ impl<S: ExecSource> ExecHost<S> {
                 quarantine,
                 &scan_quarantined,
             )?;
-            // S6.23 M6b-2: what this start dropped (withdrawn now, or found withdrawn), the FINAL record's count
-            self.left_unpublished
-                .note_dropped(n.reconciled_dropped.saturating_add(n.withdrawn));
+            // S6.23 (XO design B): this namespace's part of the FINAL record's counts
+            self.left_unpublished.note_counts(&n);
             // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
             // skips them. A refused meta was not published, so its namespace's segments stay off the floor (review M2)
+            // S6.23 (XO design B, per-record holds): a HELD record keeps only its own carrier segment off the floor and
+            // its records from the sweep; every other segment settles, so it never pins the namespace's floor
+            let (held_carriers, held_segments, held_chained) = port.held.take();
             if super::bench_replay::floor_may_advance(&n) {
-                settle_floor(store, &read, &scanned, "start");
+                if held_carriers.is_empty() {
+                    settle_floor(store, &read, &scanned, "start");
+                } else {
+                    let settle = super::bench_replay::floor_segments(&scanned, &held_carriers);
+                    settle_floor(store, &read, &settle, "start");
+                    self.reclaim.hold(held_segments);
+                    if held_chained {
+                        self.reclaim
+                            .hold_orphans(*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+                    }
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        held = n.held,
+                        held_unresolved = n.held_unresolved,
+                        reconciled_superseded = n.reconciled_superseded,
+                        held_segments = held_carriers.len(),
+                        settled_segments = settle.len(),
+                        "BENCH REPLAY: a released node's answered PUTs are held; only their own segments stay off \
+                         the replay floor"
+                    );
+                }
             } else {
                 // their records have no metadata row, so the sweep would take them as orphans: kept
                 holds.hold(&self.reclaim, &scope);
@@ -1900,6 +2157,7 @@ impl<S: ExecSource> ExecHost<S> {
                     namespace = %scope.namespace,
                     refused = n.refused,
                     quarantined = n.quarantined,
+                    kept_versioned = n.kept_versioned,
                     segments = scanned.len(),
                     "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, a bucket not \
                      Active, or a writer lock) or quarantined; their segments stay off the replay floor and every \
@@ -1922,7 +2180,11 @@ impl<S: ExecSource> ExecHost<S> {
                 settled = n.settled,
                 refused = n.refused,
                 withdrawn = n.withdrawn,
+                held = n.held,
+                held_unresolved = n.held_unresolved,
+                reconciled_superseded = n.reconciled_superseded,
                 replay_quarantined = n.quarantined,
+                kept_versioned = n.kept_versioned,
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
@@ -2208,9 +2470,11 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 let fresh_ms = super::membership::self_fence_bound_ms(self.member_lease.1);
                 self.meta.authority().install_member_fence(node, fresh_ms);
             }
+            // S6.23 (XO design B): a fenced member reads its last release at each start attempt (`reconcile_of`)
+            let member = self.meta.authority().member_fence_installed();
             // both run on their own thread: this one is inside the runtime, where `block_on` panics. A failed attempt is
             // retried with backoff until one succeeds (review M3, raised to HIGH): nothing is served meanwhile
-            let (scopes, upto) = super::bench_ack::replay_until_done(
+            let (scopes, upto, reconcile) = super::bench_ack::replay_until_done(
                 |quarantine| {
                     // S6.23: only the attempt that succeeds names the buckets it left unpublished
                     self.left_unpublished.clear();
@@ -2225,29 +2489,21 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                             let upto = Some(super::bench_ack::seed_commit_clock(
                                 self.rt.block_on(self.meta.authority().current_ts()),
                             )?);
-                            // S6.27 (SEAM-04 owner's Q2): every pool is scanned for carriers, each against its own
-                            // allocations' replay floors (one per pool, never one for the set)
-                            let mut scopes: Vec<NamespaceScope> = Vec::new();
-                            // q79 slice 4: a v5 carrier's earlier records may sit on any of the node's pools
-                            let node: Vec<_> = drives
-                                .each()
-                                .zip(&pools)
-                                .map(|((_, open), p)| (open.store(), &p.allocations[..]))
-                                .collect();
-                            for ((_, open), p) in drives.each().zip(&pools) {
-                                for s in self.bench_replay(
-                                    open.store(),
-                                    &p.allocations,
-                                    &node,
-                                    upto,
-                                    quarantine,
-                                )? {
-                                    if !scopes.contains(&s) {
-                                        scopes.push(s);
-                                    }
-                                }
-                            }
-                            Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto))
+                            // S6.23 (XO design B): this node's last release, read at each attempt (fail closed: a
+                            // failed read fails the attempt, retried); a node of no membership reconciles nothing
+                            let reconcile = if member {
+                                self.reconcile_of()?
+                            } else {
+                                super::bench_replay::Reconcile::default()
+                            };
+                            let scopes = self.replay_pools(
+                                &drives,
+                                &pools,
+                                upto,
+                                quarantine,
+                                reconcile.clone(),
+                            )?;
+                            Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto, reconcile))
                         })
                         .join()
                         .unwrap_or_else(|_| {
@@ -2281,6 +2537,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 && let Some((holders, namespaces)) = self.source.product_window()
             {
                 self.start_product_window(b, holders, namespaces);
+            }
+            // S6.23 (XO design B, reconcile on return): the second pass. Its first pass held answered PUTs the membership
+            // fence refused; once the lease thread's rejoin committed (the node unfenced at its new lease generation,
+            // with the FINAL), they are published here as ordinary publications (G3, strict for release-era ones). It
+            // runs BEFORE `replayed` is set below, so no local write of this process (a PUT, a DELETE: every write kind
+            // is refused by `replay_write_gate` until then) is admitted before the second pass ends: a held key's late
+            // publication never races a newer local writer that would not wait for it (the held carriers are not in
+            // the ack state's keys or window rows)
+            if reconcile.pending_final && self.left_unpublished.counts().late_published > 0 {
+                self.second_pass(&drives, &pools, upto, reconcile);
             }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
@@ -2459,6 +2725,20 @@ pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthorit
     Option<nv_stx_metadata::records::publication::ManifestRootRef>,
     Result<DeleteOutcome, NvStxError>,
 ) {
+    delete_steps_ordered(meta, req, fp, OrderStamp::None).await
+}
+
+/// S6.23 (the md.cleared_at gate): [`delete_steps`] whose DELETE writes its order stamp under `stamp`
+/// (`ExecHost::order_stamp`, the one stamp-or-not decision; object-io `delete_current_ordered`).
+pub(super) async fn delete_steps_ordered<M: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &M,
+    req: &DeleteRequest<'_>,
+    fp: Option<W6>,
+    stamp: OrderStamp,
+) -> (
+    Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    Result<DeleteOutcome, NvStxError>,
+) {
     let root_before = match MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo) {
         Ok(scope) => {
             let t = super::spans::Timer::start();
@@ -2474,10 +2754,10 @@ pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthorit
     let t = super::spans::Timer::start();
     let deleted = match fp {
         Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, req.commit_id)),
-        Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
+        Some(p @ W6::AfterCommitBeforeReply) => delete_current_ordered(meta, req, stamp)
             .await
             .and_then(|_| Err(failpoint::ambiguous(p, req.commit_id))),
-        None => delete_current(meta, req).await,
+        None => delete_current_ordered(meta, req, stamp).await,
     };
     t.end("cp019.delete", deleted.is_ok());
     (root_before, deleted)
@@ -2771,6 +3051,11 @@ fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
 
 /// Option (A), S6.20 E5: how often the replay-floor thread looks for segments this process closed.
 pub(crate) const FLOOR_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// S6.23 (XO design B): the least a returning released node's start waits for its lease thread's rejoin before the
+/// second pass (`ExecHost::second_pass`; three renewals when longer). Past it the held answered PUTs are kept for the
+/// next start, never dropped.
+pub(crate) const REJOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Option (A), S6.20 E5: how long one pass waits for the publications answered before it to settle (longer than one
 /// publication's settle budget); past it the pass lists nothing and the next one tries again.
@@ -5642,11 +5927,20 @@ impl<S: ExecSource> SessionExec<S> {
             Some(Some(id)) => Some(id),
             Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
         };
-        // E3b-2 HIGH fix: a DELETE takes no commit time today (`now_ns` is advisory), so an answered one-sync PUT's
-        // head-age guard never compares against it and it needs no key writer fence: a DELETE that commits first leaves
-        // no head, and the answered PUT still publishes (pinned by `e3b_a_delete_before_the_publication_keeps_its_audit`).
-        // Once S6.23's `Deleted{order_ts}` tombstone gives it a commit time, it calls `bench_ack::fence_key_writer`
-        // before taking it, as the normal-path PUT and the Complete do.
+        // E3b-2 HIGH fix, as planned for S6.23's DELETE order stamp (XO ruling on Q4): an unversioned DELETE now takes
+        // an order time (its transaction's TSO, `ObjectHead.cleared_at_tso`) that an answered one-sync PUT's head-age
+        // guard compares against, so it is a key writer: it fences the key first (`bench_ack::fence_key_writer`: every
+        // answered PUT of the key on this node settles before it, and none is answered early until it ends), as the
+        // normal-path PUT and the Complete do. SEAM-05 INV-IO-45
+        let fence = match super::bench_ack::fence_key_writer(
+            self.host.bench.as_ref(),
+            bucket,
+            key.as_bytes(),
+            a.ctx.deadline(),
+        ) {
+            Ok(f) => f,
+            Err(e) => return failure(RpcStatus::AuthorityUnavailable, &e),
+        };
         // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
         let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
         // S6.23 D2-2: each withdrawal's `io.object.withdrawn` record IDs, kernel-minted before the transaction
@@ -5696,7 +5990,12 @@ impl<S: ExecSource> SessionExec<S> {
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
-        let done = delete_commit(
+        // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above. A gate
+        // that could not be read writes no stamp here: a removed version leaves an emptied head with no stamp, which a
+        // late publication holds on (`held_unresolved`); a key with no current version goes on to `stamp_cleared`,
+        // which refuses the DELETE retryable instead (HIGH-1)
+        let stamp = self.host.order_stamp().unwrap_or(OrderStamp::None);
+        let done = delete_commit_ordered(
             self.host.meta.authority(),
             &self.host.rt,
             self.host.failpoints.at(&a.ctx, bucket, &key),
@@ -5704,6 +6003,7 @@ impl<S: ExecSource> SessionExec<S> {
             &self.host.sealer,
             cap,
             &req,
+            stamp,
         );
         match done {
             Ok((deleted, _root, marker)) => {
@@ -5750,6 +6050,16 @@ impl<S: ExecSource> SessionExec<S> {
                 }))
             }
             Err(e) => {
+                // S6.23 (XO ruling on Q4): no current version to remove (a concurrent DELETE won): the 204 still orders
+                // this DELETE after an answered PUT a released node may publish late (its order stamp); a stamp that
+                // fails answers its error, never the 204
+                if e.code() == io::IO_NOT_FOUND
+                    && let Err(s) = self.stamp_cleared(a, bucket, &key)
+                {
+                    tracing::info!(code = %s.code(), "exec: DELETE order stamp refused");
+                    return failure(engine_status(&s), &s);
+                }
+                drop(fence);
                 let status = if e.code() == err::ERR_UNSUPPORTED {
                     RpcStatus::MethodUnsupported
                 } else {
@@ -5763,6 +6073,66 @@ impl<S: ExecSource> SessionExec<S> {
                 failure(status, &e)
             }
         }
+    }
+
+    /// S6.23 (XO ruling on Q4; the SEAM-03 owner's ObjectHead field 10 and Q-B): the order stamp of a DELETE of `key`
+    /// that found no current version (object-io `stamp_cleared`: on an unversioned bucket only, while the md.cleared_at
+    /// gate is open, [`ExecHost::order_stamp`]; a versioned bucket answers no one-sync PUT), so an answered one-sync PUT a released node publishes late is ordered
+    /// against this DELETE instead of resurrecting the key. Under the key writer fence the caller holds. Answers whether
+    /// a stamp was written.
+    ///
+    /// S6.23 HIGH-1 (nv-stx5's C1 ruling: a join between the gate and the stamp aborts): only a gate actually read
+    /// closed skips the stamp. A gate that moved under the stamping transaction is dropped, re-read once and the stamp
+    /// retried once; a gate that cannot be read, or moves again, refuses the DELETE retryable. Never `Ok` with an open
+    /// gate and no stamp: the absent-head bound would let a late publication resurrect the key.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` on an entropy failure; `MD_AUTHORITY_UNAVAILABLE` (retryable, S3 503) when the gate cannot be
+    /// read or moved twice; the stamp transaction's.
+    fn stamp_cleared(
+        &self,
+        a: &Admitted,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<bool, NvStxError> {
+        // S6.23 (the md.cleared_at gate): the one stamp-or-not decision; each attempt mints a fresh CommitId and
+        // marker generation (SEAM-05 INV-IO-03; a moved attempt wrote nothing)
+        super::cleared_at_gate::clear_ordered(
+            || self.host.order_stamp(),
+            || self.host.fresh_order_stamp(),
+            |stamp| self.stamp_cleared_once(a, bucket, key, stamp),
+        )
+    }
+
+    /// One stamping transaction of [`Self::stamp_cleared`] under `stamp`, with a freshly minted commit identity.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` on an entropy failure; the stamp transaction's.
+    fn stamp_cleared_once(
+        &self,
+        a: &Admitted,
+        bucket: BucketId,
+        key: &ObjectKey,
+        stamp: OrderStamp,
+    ) -> Result<nv_stx_object_io::pipeline::delete::ClearOutcome, NvStxError> {
+        use nv_stx_object_io::pipeline::delete::{ClearRequest, stamp_cleared};
+        let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let commit_id =
+            ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()).map_err(|_| internal())?;
+        let marker_generation = ids::mint::<Storage, InternalGenerationKind>(&mut OsEntropy::new())
+            .map_err(|_| internal())?;
+        self.host.rt.block_on(stamp_cleared(
+            self.host.meta.authority(),
+            &ClearRequest {
+                ctx: &a.ctx,
+                bucket,
+                key,
+                commit_id,
+                marker_generation,
+                stamp,
+            },
+        ))
     }
 
     /// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker, admitted under an
@@ -5781,10 +6151,32 @@ impl<S: ExecSource> SessionExec<S> {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
         let gone = NvStxError::builder(io::IO_NOT_FOUND).build();
+        // S6.23 (XO ruling on Q4): a key writer, as the key DELETE (its order stamp below)
+        let fence = match super::bench_ack::fence_key_writer(
+            self.host.bench.as_ref(),
+            bucket,
+            key.as_bytes(),
+            a.ctx.deadline(),
+        ) {
+            Ok(f) => f,
+            Err(e) => return failure(RpcStatus::AuthorityUnavailable, &e),
+        };
+        // S6.23 (XO ruling on Q4; the SEAM-03 owner's Q-B): the DELETE of a key with no current version writes its order
+        // stamp, so an answered one-sync PUT a released node publishes late never resurrects the key over it; a stamp
+        // that fails answers its error, never the 204
+        let stamped = |s: &Self| match s.stamp_cleared(a, bucket, &key) {
+            Ok(_) => failure(engine_status(&gone), &gone),
+            Err(e) => {
+                tracing::info!(code = %e.code(), "exec: blind DELETE order stamp refused");
+                failure(engine_status(&e), &e)
+            }
+        };
         let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
-        // nothing given up: no transaction at all
+        // nothing given up: no withdrawal transaction, only the stamp
         if withdraw.is_empty() {
-            return failure(engine_status(&gone), &gone);
+            let answer = stamped(self);
+            drop(fence);
+            return answer;
         }
         // S6.23 D2-2: each withdrawal's audit record, minted once here, so a settling re-run writes the same records
         let uploads = self.host.given_up.uploads_of(bucket, &key, &withdraw);
@@ -5826,7 +6218,9 @@ impl<S: ExecSource> SessionExec<S> {
                 }
                 // every listed commit is settled now (withdrawn here or before), so none is offered again
                 self.host.given_up.withdrawn(bucket, &key, &withdraw);
-                failure(engine_status(&gone), &gone)
+                let answer = stamped(self);
+                drop(fence);
+                answer
             }
             Err(e) => {
                 let status = engine_status(&e);
@@ -6519,19 +6913,38 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
     sealer: &AuditSealer,
     cap: [u8; 16],
     req: &DeleteRequest<'_>,
-) -> Result<
-    (
-        InternalGenerationId,
-        Option<nv_stx_metadata::records::publication::ManifestRootRef>,
-        Option<nv_stx_object_io::pipeline::delete::WrittenMarker>,
-    ),
-    NvStxError,
-> {
+) -> Result<DeleteCommitted, NvStxError> {
+    delete_commit_ordered(meta, rt, fp, reclaim, sealer, cap, req, OrderStamp::None)
+}
+
+/// What [`delete_commit`] answers: the removed generation, the version's root and the delete marker written.
+pub(crate) type DeleteCommitted = (
+    InternalGenerationId,
+    Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    Option<nv_stx_object_io::pipeline::delete::WrittenMarker>,
+);
+
+/// S6.23 (the md.cleared_at gate): [`delete_commit`] whose DELETE writes its order stamp under `stamp`
+/// ([`delete_steps_ordered`]).
+///
+/// # Errors
+/// As [`delete_commit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delete_commit_ordered<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    fp: Option<W6>,
+    reclaim: &Reclaimer,
+    sealer: &AuditSealer,
+    cap: [u8; 16],
+    req: &DeleteRequest<'_>,
+    stamp: OrderStamp,
+) -> Result<DeleteCommitted, NvStxError> {
     let (ctx, bucket, key, generation, commit_id) =
         (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
     let done = rt.block_on(async {
         // the version's root read, then the DELETE's transaction, each its own span class (`delete_steps`)
-        let (root_before, deleted) = delete_steps(meta, req, fp).await;
+        let (root_before, deleted) = delete_steps_ordered(meta, req, fp, stamp).await;
         match deleted {
             // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
             Err(e) if e.effect() == Effect::Unknown => {
@@ -6678,6 +7091,12 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.reclaim.live().has_remote()
                 && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
         ) {
+            ack.fell_back();
+            return two_sync();
+        }
+        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // one-sync Complete names no version); decided before anything is written
+        if ack.puts_only(bucket) {
             ack.fell_back();
             return two_sync();
         }

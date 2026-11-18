@@ -356,13 +356,13 @@ fn b0_allow_a_crash_between_link_and_generation_is_finished_by_a_rerun() {
     active_at(&b, &d2, 3);
 }
 
-/// DENY: every role target but kms and storage (activated since the XO's q134; its own tests below) is reserved and
-/// refused by the request parser, before any journal read or write.
+/// DENY: every role target but kms, storage (activated since the XO's q134; its own tests below) and lb (since S4.22)
+/// is reserved and refused by the request parser, before any journal read or write.
 #[test]
 fn b0_deny_every_other_role_target_as_reserved() {
     let b = kms_bed();
     let d = kms_release(&b, b"{}");
-    for (n, role) in ["lb", "agent", "console", "verifier", "frontend"]
+    for (n, role) in ["plugin-worker", "agent", "console", "verifier", "frontend"]
         .into_iter()
         .enumerate()
     {
