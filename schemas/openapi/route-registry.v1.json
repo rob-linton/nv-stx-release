@@ -2427,6 +2427,32 @@
       }
     },
     {
+      "operation": "system.role_bindings.create",
+      "method": "POST",
+      "path_template": "/v1/system/role-bindings",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.role_bindings.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 119,
+      "request_schema": "SystemRoleBindingCreate",
+      "response_schema": "RoleBindingView",
+      "openapi": {
+        "summary": "Grant a system-home principal the built-in system.super-admin role at System scope (S4.2-C; SEAM-14 §3.9 row 1; SEAM-03 RoleBinding 0x06; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, a tenant's root included, is 403. Who may call it is decided inside the write's one CP-019 transaction on the System rows it locks: a super administrator (an Active System-scope system.super-admin binding; no self-grant, SEAM-14 may_grant), or the system root once, for the first super administrator, while the single-use first-grant marker is absent (403 after it; the losing one of two concurrent first grants is 409 AUZ_POLICY_CHANGED). The first grant carries no not_after. The principal must be an Active system-home principal other than the caller (404 otherwise). The binding and its T2 administrative audit event (mgt.system.role_binding_created) commit together. Idempotency-Key is required",
+        "success": { "status": 201, "description": "The binding as recorded: its ID, state active and revision 1" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
       "operation": "namespaces.jobs.create",
       "method": "POST",
       "path_template": "/v1/namespaces/{namespace_id}/jobs",
