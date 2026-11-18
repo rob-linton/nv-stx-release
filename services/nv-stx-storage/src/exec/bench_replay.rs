@@ -2446,6 +2446,10 @@ impl ReplayPort for MdReplay<'_> {
         // SEAM-18 INV-TEL-03: B5-18, the T1 sealer learns the namespace from the same kernel-minted context, so the
         // events the crash left unsealed are sealed on its next tick, not at the namespace's next PUT
         self.publisher.sealer.resume(ctx, bucket);
+        // S6.23 MAJOR-B (the sweep): the namespace's HeldKeyMarker rows of this node are swept after the rejoin
+        if let Some((keys, _)) = &self.keys {
+            keys.note_namespace(ctx);
+        }
     }
 
     fn current_generations(

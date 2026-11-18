@@ -49,6 +49,9 @@ struct Inner {
     /// a carrier's context: their HeldKeyMarker rows are deleted after the rejoin ([`clear_markers`]) unless the
     /// resolving write already did. Kept across [`HeldKeys::clear`] (the rows outlive a retried start attempt).
     to_clear: BTreeMap<(NamespaceScope, [u8; 16], Vec<u8>), Arc<RequestContext>>,
+    /// (pilot review HIGH-1, the sweep) One kernel-minted context of each namespace this start replayed a carrier of
+    /// (held or not): the namespaces whose HeldKeyMarker rows [`sweep_markers`] reads. Kept across [`HeldKeys::clear`].
+    contexts: BTreeMap<NamespaceScope, Arc<RequestContext>>,
 }
 
 /// This process's held carriers (module doc).
@@ -90,6 +93,9 @@ impl HeldKeys {
             },
         );
         *h.keys.entry((m.bucket, m.key.clone())).or_insert(0) += 1;
+        h.contexts
+            .entry(*ctx.scope())
+            .or_insert_with(|| Arc::clone(ctx));
         // held again: its marker is written again before the rejoin, and cleared only once it resolves again
         h.to_clear.remove(&(*ctx.scope(), m.bucket, m.key.clone()));
     }
@@ -111,6 +117,20 @@ impl HeldKeys {
             }
         }
         true
+    }
+
+    /// (the sweep) This start replayed a carrier in `ctx`'s namespace: its HeldKeyMarker rows are swept after the rejoin
+    /// ([`sweep_markers`]). The first context of a namespace is kept.
+    pub(crate) fn note_namespace(&self, ctx: &RequestContext) {
+        let mut h = self.inner();
+        if !h.contexts.contains_key(ctx.scope()) {
+            h.contexts.insert(*ctx.scope(), Arc::new(ctx.clone()));
+        }
+    }
+
+    /// One context of each namespace [`HeldKeys::note_namespace`] or a held carrier named.
+    fn namespaces(&self) -> Vec<Arc<RequestContext>> {
+        self.inner().contexts.values().cloned().collect()
     }
 
     /// Forgets every carrier (a start attempt that is retried fills it again).
@@ -379,6 +399,91 @@ pub(crate) async fn clear_markers<M: nv_stx_metadata::authority::MetadataAuthori
         tracing::info!(
             markers = deleted,
             "S6.23 MAJOR-B: this rejoined node deleted the HeldKeyMarker rows of its held keys that resolved"
+        );
+    }
+    Ok(deleted)
+}
+
+/// S6.23 MAJOR-B (pilot review HIGH-1, the sweep): after this start's own markers are written and its rejoin is done
+/// (unfenced), reads every HeldKeyMarker `0x1D` row of each namespace this start replayed a carrier of
+/// ([`HeldKeys::note_namespace`]), page by page ([`MAX_SCAN_READ`](nv_stx_metadata::authority::MAX_SCAN_READ) rows,
+/// a full page always followed by the next: never a short answer taken as the end), and deletes each row that names
+/// this `node` (any instance: an earlier one is dead) for a key this start does NOT hold. So a marker an earlier
+/// instance of this node left (it crashed after its rejoin, before its clean-up; this start found the key current or
+/// superseded and never held it) is removed. A row of a key this start holds is its own current upsert and is kept;
+/// rows naming another node are kept. Each page is its own transaction under
+/// [`MetadataScope::for_held_key_marker_clear`] with a fresh deadline; a candidate is re-read locked before its delete,
+/// so a row another node rewrote meanwhile is never deleted. Answers the number of rows deleted.
+///
+/// # Errors
+/// The first failing transaction's (the rows left are fail safe: their keys answer a retryable 503 until a later sweep);
+/// `ERR_INTERNAL` on an entropy failure.
+pub(crate) async fn sweep_markers<M: nv_stx_metadata::authority::MetadataAuthority>(
+    md: &M,
+    keys: &HeldKeys,
+    node: [u8; 16],
+) -> Result<usize, NvStxError> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_metadata::authority::{
+        GuardedTxn, HeldKeyMarkerKey, MAX_SCAN_READ, MetadataScope, ScopedRange, TxnOptions,
+    };
+    use nv_stx_types::id::CommitKind;
+    let internal = || NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build();
+    let mut deleted = 0usize;
+    for ctx in keys.namespaces() {
+        let mut after: Option<HeldKeyMarkerKey> = None;
+        loop {
+            let commit = ids::mint::<Storage, CommitKind>(&mut super::entropy::OsEntropy::new())
+                .map_err(|_| internal())?;
+            let deadline = super::bench_replay::deadline();
+            // SEAM-03 INV-MD-02: the scope comes from a replayed carrier's kernel-minted context
+            let scope = MetadataScope::for_held_key_marker_clear(&ctx, deadline, commit);
+            let mut t = md.begin(&scope, TxnOptions::publication(deadline)).await?;
+            let range = match after.take() {
+                Some(a) => ScopedRange::<HeldKeyMarker>::family().after(a),
+                None => ScopedRange::<HeldKeyMarker>::family(),
+            };
+            let page = match t.scan(&range, MAX_SCAN_READ).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = t.rollback().await;
+                    return Err(e);
+                }
+            };
+            let mut n = 0usize;
+            for (k, v) in &page {
+                if v.record.node != node || keys.holds(k.bucket.as_bytes(), k.key.as_bytes()) {
+                    continue;
+                }
+                // re-read locked: only a row that still names this node is deleted
+                let still = match t.get_for_update::<HeldKeyMarker>(k).await {
+                    Ok(r) => r.is_some_and(|r| r.record.node == node),
+                    Err(e) => {
+                        let _ = t.rollback().await;
+                        return Err(e);
+                    }
+                };
+                if still {
+                    if let Err(e) = t.delete::<HeldKeyMarker>(k) {
+                        let _ = t.rollback().await;
+                        return Err(e);
+                    }
+                    n += 1;
+                }
+            }
+            t.commit(None).await?;
+            deleted = deleted.saturating_add(n);
+            // a full page may have more after it; only a short one ends the namespace's range
+            if page.len() < usize::try_from(MAX_SCAN_READ).unwrap_or(usize::MAX) {
+                break;
+            }
+            after = page.last().map(|(k, _)| k.clone());
+        }
+    }
+    if deleted > 0 {
+        tracing::info!(
+            markers = deleted,
+            "S6.23 MAJOR-B: this node's sweep deleted HeldKeyMarker rows of its own that name no key it holds"
         );
     }
     Ok(deleted)

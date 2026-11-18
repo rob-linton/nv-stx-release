@@ -212,6 +212,13 @@ impl ReplayPort for Proc<'_> {
         }
     }
 
+    fn seen(&self, ctx: &RequestContext, _bucket: BucketId, _key: &ObjectKey) {
+        // as `MdReplay`: the namespace's HeldKeyMarker rows are swept after the rejoin
+        if let Some(k) = &self.keys {
+            k.note_namespace(ctx);
+        }
+    }
+
     #[cfg(feature = "bed-config-source")]
     fn withdraw_superseded(&self, job: &Job) -> Result<(), NvStxError> {
         if !self.withdraws {
@@ -3091,6 +3098,121 @@ fn s623_majb_high1_a_key_resolved_with_no_write_loses_its_marker_after_the_rejoi
     // a second run deletes nothing more
     assert_eq!(
         block_on(crate::exec::held_keys::clear_markers(&mem, &keys, X)).unwrap(),
+        0
+    );
+}
+
+/// S6.23 MAJOR-B (pilot review HIGH-1, the sweep): a later start after the FINAL clears the markers an earlier
+/// instance of its node left. Instance 1 of X held k1 and k2, wrote both markers and crashed after its rejoin, before
+/// its clean-up; Y holds a marker of k3. k1's publication had committed. The restart (a later start: no FINAL pending)
+/// finds k1 current and never holds it, re-holds k2 and upserts k2's marker under its own instance. ALLOW: the sweep
+/// deletes k1's row (X's, a key this start does not hold), and k1 DELETEd reads 404, not 503. DENY: k2's row (this
+/// start holds k2) and Y's row of k3 survive.
+#[test]
+fn s623_majb_sweep_a_later_start_clears_an_earlier_instances_marker_of_a_key_it_does_not_hold() {
+    use majb::*;
+    use nv_stx_metadata::authority::{GuardedTxn, MetadataAuthority, TxnOptions};
+    let mem = Mem::default();
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    const OLD: [u8; 16] = [0x4D; 16];
+    // instance 1: fenced, holds k1 and k2, writes both markers
+    mem.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let old_keys = Arc::new(crate::exec::held_keys::HeldKeys::default());
+    let first = Proc {
+        keys: Some(Arc::clone(&old_keys)),
+        ..released(&mem, first_pass())
+    };
+    let r = replay(
+        &first,
+        &live(),
+        vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 110)],
+        10,
+    );
+    assert_eq!(r.held, 2);
+    *mem.marker_holder.lock().unwrap() = Some((X, OLD));
+    let old = crate::exec::held_keys::Holder {
+        instance: OLD,
+        ..x_holder()
+    };
+    assert_eq!(write_markers(&mem, &old_keys, old).unwrap(), 2);
+    // its rejoin: unfenced; k1's publication committed; then it crashed. Y holds a marker of k3
+    mem.fenced.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        crate::exec::bench_ack::publish_settled(
+            &Proc::new(&mem),
+            rt.handle(),
+            &job_of(meta(BUCKET, b"k1", 1, 100)),
+        )
+        .unwrap();
+    }
+    {
+        let sc = MetadataScope::for_held_key_marker_clear(
+            &reader.ctx,
+            crate::exec::bench_replay::deadline(),
+            tid(0xE3),
+        );
+        let mut t = block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline()))).unwrap();
+        let mut y = marker_of(&mem, &reader, b"k2").unwrap();
+        y.node = Y.to_vec();
+        y.key = b"k3".to_vec();
+        t.put(
+            &nv_stx_metadata::authority::HeldKeyMarkerKey {
+                bucket: tid(BUCKET),
+                key: ObjectKey::from_wire_bytes(b"k3").unwrap(),
+            },
+            &y,
+        )
+        .unwrap();
+        block_on(t.commit(None)).unwrap();
+    }
+    assert_eq!(marker_rows(&mem), 3);
+    // the restart (instance 2), a later start: k1 found current, never held
+    let keys = Arc::new(crate::exec::held_keys::HeldKeys::default());
+    let next = Proc {
+        keys: Some(Arc::clone(&keys)),
+        ..released(&mem, later_start())
+    };
+    let r = replay(&next, &live(), vec![meta(BUCKET, b"k1", 1, 100)], 20);
+    assert_eq!(r.current, 1, "{r:?}");
+    assert!(keys.is_empty());
+    // it re-holds k2 and upserts k2's marker under its own instance
+    let (m2, receipt2) = meta(BUCKET, b"k2", 2, 110);
+    keys.note(
+        &job_of(meta(BUCKET, b"k2", 2, 110)).ctx,
+        HELD_ALLOCATION,
+        &m2,
+        &receipt2,
+    );
+    bind_x(&mem);
+    assert_eq!(write_markers(&mem, &keys, x_holder()).unwrap(), 1);
+    // the sweep
+    assert_eq!(
+        block_on(crate::exec::held_keys::sweep_markers(&mem, &keys, X)).unwrap(),
+        1
+    );
+    assert!(
+        marker_of(&mem, &reader, b"k1").is_none(),
+        "the earlier instance's row of k1 is gone"
+    );
+    assert_eq!(
+        marker_of(&mem, &reader, b"k2").map(|m| m.instance),
+        Some(X_INSTANCE.to_vec()),
+        "k2's row (held by this start) is kept"
+    );
+    assert_eq!(
+        marker_of(&mem, &reader, b"k3").map(|m| m.node),
+        Some(Y.to_vec()),
+        "Y's row is kept"
+    );
+    unstamped_delete(&mem, &reader.ctx, b"k1", 9);
+    assert_eq!(y_reads(&mem, &reader, b"k1"), 404);
+    // a second sweep deletes nothing
+    assert_eq!(
+        block_on(crate::exec::held_keys::sweep_markers(&mem, &keys, X)).unwrap(),
         0
     );
 }

@@ -1937,6 +1937,22 @@ impl<S: ExecSource> ExecHost<S> {
         }
     }
 
+    /// S6.23 MAJOR-B (the sweep): [`Self::held_markers_cleared`] on a thread of its own, so the start is not delayed by
+    /// its retries.
+    fn spawn_marker_sweep(self: &Arc<Self>) {
+        let host = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("s623-markers".into())
+            .spawn(move || host.held_markers_cleared());
+        if let Err(e) = spawned {
+            tracing::warn!(
+                error = %e,
+                "S6.23 MAJOR-B: no thread for the HeldKeyMarker sweep; rows of this node it would delete answer a \
+                 retryable 503 until a later start sweeps them (fail safe)"
+            );
+        }
+    }
+
     /// The second pass itself (after the rejoin): the reconcile with withdrawal on and no FINAL pending.
     fn run_second_pass(
         &self,
@@ -2006,24 +2022,23 @@ impl<S: ExecSource> ExecHost<S> {
         self.held_markers_cleared();
     }
 
-    /// S6.23 MAJOR-B (pilot review HIGH-1): after the rejoin, deletes this node's HeldKeyMarker rows of the held keys
-    /// that resolved ([`super::held_keys::clear_markers`]), on its own thread (this caller may be inside the runtime),
-    /// up to [`HELD_MARKER_ATTEMPTS`] attempts, each transaction with a fresh deadline. A row left is fail safe (its key
-    /// answers a retryable 503 until a later pass clears it): one WARN line with the number of keys left.
+    /// S6.23 MAJOR-B (pilot review HIGH-1): after this start's own markers are written and its rejoin is done
+    /// (unfenced), deletes this node's HeldKeyMarker rows that name no key it still holds: first those of the held keys
+    /// that resolved ([`super::held_keys::clear_markers`]), then a sweep of every such row of each namespace this start
+    /// replayed ([`super::held_keys::sweep_markers`]: an earlier instance's rows this start never held). On its own
+    /// thread (this caller may be inside the runtime), up to [`HELD_MARKER_ATTEMPTS`] attempts, each transaction with a
+    /// fresh deadline. A row left is fail safe (its key answers a retryable 503 until a later pass deletes it): one WARN
+    /// line with the number of resolved keys left.
     fn held_markers_cleared(&self) {
         let Some(b) = self.bench.as_ref() else {
             return;
         };
-        if b.held.uncleared() == 0 {
-            return;
-        }
         let node = *self.service.issuer.node.as_bytes();
         let clear = || {
-            self.rt.block_on(super::held_keys::clear_markers(
-                self.meta.authority(),
-                &b.held,
-                node,
-            ))
+            self.rt.block_on(async {
+                super::held_keys::clear_markers(self.meta.authority(), &b.held, node).await?;
+                super::held_keys::sweep_markers(self.meta.authority(), &b.held, node).await
+            })
         };
         let mut last = None;
         for attempt in 0..HELD_MARKER_ATTEMPTS {
@@ -2038,8 +2053,8 @@ impl<S: ExecSource> ExecHost<S> {
         }
         tracing::warn!(
             code = ?last,
-            keys = b.held.uncleared(),
-            "S6.23 MAJOR-B: this rejoined node could not delete the HeldKeyMarker rows of its resolved held keys; each \
+            resolved_keys_left = b.held.uncleared(),
+            "S6.23 MAJOR-B: this node could not delete its HeldKeyMarker rows of keys it no longer holds; each \
              answers a retryable 503 until a later pass deletes it (fail safe)"
         );
     }
@@ -2731,6 +2746,12 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // S6.23 MAJOR-B: past the cap, the held keys resolve on their own thread
             if held_pass == Some(SecondPass::Background) {
                 self.spawn_held(&drives, &pools, upto, reconcile);
+            }
+            // S6.23 MAJOR-B (pilot review HIGH-1, the sweep): a start with no second pass and no FINAL pending (a later
+            // start after the FINAL, or no release) is unfenced, and its own markers are written (`start_lease`):
+            // its node's HeldKeyMarker rows an earlier instance left for keys this start does not hold go
+            if held_pass.is_none() && !reconcile.pending_final {
+                self.spawn_marker_sweep();
             }
             // S6.25 (F): every replayed namespace is handed to the committed feed, which grants and probes it on its
             // next pass, so an undelivered event no PUT will note again is delivered with no new commit
