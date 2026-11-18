@@ -271,9 +271,10 @@ async fn halves(t: &real_tikv::RealTikv) -> Result<Vec<String>, Failure> {
         cert: t.client_cert.clone(),
         key: t.client_key.clone(),
     };
+    let link = MetaLink::Mtls(tls);
     let connect = TikvAuthority::connect(
         vec![t.pd_addr.to_string()],
-        &MetaLink::Mtls(tls),
+        &link,
         Duration::from_secs(10),
         1,
     );
