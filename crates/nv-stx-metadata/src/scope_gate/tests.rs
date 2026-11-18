@@ -1312,6 +1312,7 @@ every_purpose! {
     ParityScrub,
     PrincipalAdmin,
     Restore,
+    RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
 }
@@ -1777,6 +1778,10 @@ mod cluster_revoke;
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
+
+// (S4.3 PR-C C1) the RetireCensus scope (purpose 37) and its read snapshots
+#[path = "tests_retire_census.rs"]
+mod retire_census;
 
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
