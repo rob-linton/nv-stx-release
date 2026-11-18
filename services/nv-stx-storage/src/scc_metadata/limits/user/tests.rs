@@ -543,6 +543,12 @@ fn s419_t3_the_2xx_reports_each_namespace_entry() {
             &serde_json::json!("pending")
         )
     );
+    // each entry says plainly whether its install happened (apply_state alone does not tell them apart)
+    assert_eq!(
+        (&n[0]["installed"], &n[1]["installed"]),
+        (&serde_json::json!(true), &serde_json::json!(false))
+    );
+    assert_eq!(n[0].as_object().unwrap().len(), 5);
     let r = user_limits_answer(
         Ok(w),
         TenantId::from_bytes(TENANT).unwrap(),

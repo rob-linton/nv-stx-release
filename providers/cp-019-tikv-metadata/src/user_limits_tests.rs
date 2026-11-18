@@ -938,6 +938,162 @@ fn a_failed_install_stays_pending_while_the_others_install() {
     assert_eq!(written(&mem), (7, 3, 3, 3, 6));
 }
 
+/// A test-only subscriber recording the fields of every WARN event (one `name=value;` line per event).
+#[derive(Default)]
+struct WarnLog(std::sync::Mutex<Vec<String>>);
+
+struct WarnFields(String);
+
+impl tracing::field::Visit for WarnFields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+        self.0.push_str(&format!("{}={v:?};", f.name()));
+    }
+}
+
+impl tracing::Subscriber for WarnLog {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() <= tracing::Level::WARN
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::WARN)
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        if *e.metadata().level() == tracing::Level::WARN {
+            let mut f = WarnFields(String::new());
+            e.record(&mut f);
+            self.0.lock().unwrap().push(f.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The user's `0x06` shard of logical_total_bytes in namespace `ns`, read under its install scope.
+fn shard(mem: &Mem, ns: u8) -> UsageCounterShard {
+    mem.get::<UsageCounterShard>(
+        Steps::of(ns, actor(), user()).install(),
+        &UsageCounterShardKey::principal_in_namespace(user(), 4, 0),
+    )
+    .unwrap()
+    .record
+}
+
+/// (nv-stx8's condition on review M2) A failed install keeps the namespace's PREVIOUSLY ENFORCED cap: no widening, no
+/// cap silently dropped. The user holds 100 in namespace 2 and in namespace 3, installed (instances generation 1
+/// Active, shards allowance 100). A raise to 200 in namespace 2 and 150 in namespace 3, with the store failing namespace
+/// 2's install commit (the injection is asserted to have fired, and ONE warn names namespace 2's id, grant id,
+/// generation and the code): namespace 2's generation-1 instance stays Active with
+/// its 100, its shard keeps allowance 100 at constraint generation 1, no new instance and no `limits.changed` appear for
+/// it, and its 0x02 grant is Issued at 200 generation 2 (over-reserving the envelope until installed); the response
+/// reports it not installed; namespace 3 installs normally. A fresh-key PATCH of the same amounts then installs
+/// namespace 2 (instance generation 2, shard 200, its own `limits.changed`, Accepted) and nothing new for namespace 3.
+#[test]
+fn failed_install_keeps_the_previously_enforced_cap() {
+    let mem = store();
+    ns_grant(&mem, 3, 1000);
+    put_many(&mem, &[(2, 100), (3, 100)], 0, 100).unwrap();
+    for (ns, i) in [(2u8, 0u8), (3, 1)] {
+        let inst = instance(&mem, ns, i).unwrap();
+        assert_eq!(
+            (inst.grant_generation, inst.state, inst.amounts),
+            (1, INSTANCE_STATE_ACTIVE, max(100))
+        );
+        let s = shard(&mem, ns);
+        assert_eq!((s.allowance, s.constraint_generation), (100, 1));
+        assert_eq!(limits_changed_in(&mem, ns), 1, "namespace {ns}");
+    }
+    // begins: 1 PRE, 2 ISSUE, 3 the install of namespace 2 (the first entry)
+    let base = mem.begins();
+    mem.on_begin(base + 3, |m| {
+        m.fail_next_commit(err::ERR_DEPENDENCY_UNAVAILABLE);
+    });
+    let log = std::sync::Arc::new(WarnLog::default());
+    let w = tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        put_many(&mem, &[(2, 200), (3, 150)], 1, 101)
+    })
+    .unwrap();
+    // the injection fired: armed at namespace 2's install, consumed by its commit, and that entry did not install
+    assert!(mem.begins() >= base + 3);
+    assert!(!mem.fail_commit_armed());
+    // ONE warn, naming namespace 2, its grant and generation and the injected code (namespace 3 installed: no warn)
+    let warns: Vec<String> = log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("stays Issued (pending)"))
+        .cloned()
+        .collect();
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    for needle in [
+        format!("namespace_id={};", namespace(2).to_text()),
+        format!("grant_id={};", grant_id(0).to_text()),
+        "grant_generation=2;".to_owned(),
+        format!("code={};", err::ERR_DEPENDENCY_UNAVAILABLE),
+    ] {
+        assert!(warns[0].contains(&needle), "{needle} in {}", warns[0]);
+    }
+    assert!(!warns[0].contains(&namespace(3).to_text()));
+    assert_eq!(
+        w.entries
+            .iter()
+            .map(|e| (e.namespace, e.generation, e.installed))
+            .collect::<Vec<_>>(),
+        vec![(namespace(2), 2, false), (namespace(3), 2, true)]
+    );
+    // namespace 2 still enforces its previous cap: the generation-1 instance Active at 100, the shard at 100
+    let inst = instance(&mem, 2, 0).unwrap();
+    assert_eq!(
+        (inst.grant_generation, inst.state, inst.amounts),
+        (1, INSTANCE_STATE_ACTIVE, max(100))
+    );
+    let s = shard(&mem, 2);
+    assert_eq!((s.allowance, s.constraint_generation), (100, 1));
+    assert_eq!(limits_changed_in(&mem, 2), 1);
+    // its grant is Issued at 200 (pending: it counts against the envelope at 200 until installed)
+    let g = grant(&mem, 2, user()).unwrap();
+    assert_eq!(
+        (g.state, g.grant_generation, g.amounts),
+        (GRANT_STATE_ISSUED, 2, max(200))
+    );
+    // namespace 3 installed its raise
+    let inst3 = instance(&mem, 3, 1).unwrap();
+    assert_eq!(
+        (inst3.grant_generation, inst3.state, inst3.amounts),
+        (2, INSTANCE_STATE_ACTIVE, max(150))
+    );
+    assert_eq!(shard(&mem, 3).allowance, 150);
+    assert_eq!(limits_changed_in(&mem, 3), 2);
+    // no new instance or shard: still one each per namespace
+    assert_eq!(
+        (
+            mem.count_rows(DomainClass::Namespace, 0x62),
+            mem.count_rows(DomainClass::Namespace, 0x61)
+        ),
+        (2, 2)
+    );
+    // a fresh-key retry of the same amounts installs namespace 2 and touches nothing new in namespace 3
+    let r = put_many(&mem, &[(2, 200), (3, 150)], 2, 102).unwrap();
+    assert!(!r.replayed);
+    assert!(r.entries.iter().all(|e| e.installed && e.generation == 2));
+    let inst = instance(&mem, 2, 0).unwrap();
+    assert_eq!(
+        (inst.grant_generation, inst.state, inst.amounts),
+        (2, INSTANCE_STATE_ACTIVE, max(200))
+    );
+    let s = shard(&mem, 2);
+    assert_eq!((s.allowance, s.constraint_generation), (200, 2));
+    assert_eq!(grant(&mem, 2, user()).unwrap().state, GRANT_STATE_ACCEPTED);
+    assert_eq!(limits_changed_in(&mem, 2), 2);
+    assert_eq!(limits_changed_in(&mem, 3), 2);
+}
+
 /// The pending (Issued) grant of a failed install still counts against the user's envelope (Σ over Issued and
 /// Accepted): with an envelope of 350 and namespace 3's 200 left pending, a raise of namespace 2 from 100 to 200 is
 /// over (200 + 200 > 350) and refused; a raise to 150 (150 + 200 = 350) is allowed.

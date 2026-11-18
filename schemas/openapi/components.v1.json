@@ -2601,7 +2601,7 @@
       "UserLimitsWritten": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet). A failed install is reported here, never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
+        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet), and installed (whether its install completed). A failed install is reported here (installed false), never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
         "required": ["configured_generation", "enforced_generation", "apply_state", "etag", "namespaces"],
         "properties": {
           "configured_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
@@ -2614,12 +2614,13 @@
             "items": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state"],
+              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state", "installed"],
               "properties": {
                 "namespace_id": { "type": "string" },
                 "grant_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
                 "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
-                "apply_state": { "type": "string", "enum": ["pending", "applied"] }
+                "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+                "installed": { "type": "boolean", "description": "Whether this request's install of the entry's grant completed (false: the grant stays Issued, pending, and the namespace keeps its previously enforced limits until a later PATCH installs it)" }
               }
             }
           }

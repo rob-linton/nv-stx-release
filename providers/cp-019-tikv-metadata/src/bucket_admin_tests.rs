@@ -123,6 +123,10 @@ impl Mem {
     pub(crate) fn fail_next_commit(&self, code: ErrorCode) {
         *self.fail_commit.lock().unwrap() = Some(code);
     }
+    /// (S4.19 T3) Whether a [`Mem::fail_next_commit`] is still armed (`false` once a commit has consumed it).
+    pub(crate) fn fail_commit_armed(&self) -> bool {
+        self.fail_commit.lock().unwrap().is_some()
+    }
     /// (S4.19 T3) How many stored rows are of `domain` and (record) `family`.
     pub(crate) fn count_rows(
         &self,

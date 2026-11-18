@@ -18,8 +18,8 @@
 //!   kernel-minted: one kind-0x02 `BudgetGrantAdminGrant` per namespace, all joined into ONE batch issue scope (one
 //!   issue transaction, all or nothing), and per entry a kind-0x02 accept scope and the install's namespace
 //!   `LimitsAdminGrant` of the user. The 2xx carries the changed grants' generation as its ETag, per entry its
-//!   `grant_generation`, `enforced_generation` (the grant's once installed, `"0"` while its install is pending) and
-//!   `apply_state`, and the T2 `AuditRef` of the last of its `mgt.tenant.limits_updated` events (action 126, one per
+//!   `grant_generation`, `enforced_generation` (the grant's once installed, `"0"` while its install is pending),
+//!   `apply_state` and `installed` (whether its install completed), and the T2 `AuditRef` of the last of its `mgt.tenant.limits_updated` events (action 126, one per
 //!   namespace entry: actor, root, namespace, user, old and new amounts). A no-op entry (equal amounts) issues and
 //!   installs nothing new but still has its T2 event (old = new), as a one-entry no-op always has.
 //! - `metadata.user_limits.get`: the tenant's root, or the user itself; each of the tenant's namespaces (the verified
@@ -335,7 +335,8 @@ fn enforced_of(generation: u64, installed: bool) -> (String, &'static str) {
 }
 
 /// The 2xx body of a committed (or replayed) change: `LimitsWritten`'s fields for the changed grants' generation (CP-023
-/// sets `etag` to the route revision) and, per entry, its grant's generation, `enforced_generation` and `apply_state`.
+/// sets `etag` to the route revision) and, per entry, its grant's generation, `enforced_generation`, `apply_state` and
+/// `installed` (whether this request's install of that grant completed; `false`: it stays Issued, pending).
 pub(super) fn user_written_body(w: &UserLimitsWritten) -> Vec<u8> {
     let namespaces: Vec<serde_json::Value> = w
         .entries
@@ -347,6 +348,7 @@ pub(super) fn user_written_body(w: &UserLimitsWritten) -> Vec<u8> {
                 "grant_generation": e.generation.to_string(),
                 "enforced_generation": enforced,
                 "apply_state": apply_state,
+                "installed": e.installed,
             })
         })
         .collect();

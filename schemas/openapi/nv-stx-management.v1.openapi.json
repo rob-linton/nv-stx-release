@@ -3834,7 +3834,7 @@
       },
       "UserLimitsWritten": {
         "additionalProperties": false,
-        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet). A failed install is reported here, never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
+        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet), and installed (whether its install completed). A failed install is reported here (installed false), never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
         "properties": {
           "apply_state": { "enum": ["pending", "applied"], "type": "string" },
           "configured_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
@@ -3847,9 +3847,19 @@
                 "apply_state": { "enum": ["pending", "applied"], "type": "string" },
                 "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
                 "grant_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                "installed": {
+                  "description": "Whether this request's install of the entry's grant completed (false: the grant stays Issued, pending, and the namespace keeps its previously enforced limits until a later PATCH installs it)",
+                  "type": "boolean"
+                },
                 "namespace_id": { "type": "string" }
               },
-              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state"],
+              "required": [
+                "namespace_id",
+                "grant_generation",
+                "enforced_generation",
+                "apply_state",
+                "installed"
+              ],
               "type": "object"
             },
             "maxItems": 64,

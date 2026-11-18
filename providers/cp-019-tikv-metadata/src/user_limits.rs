@@ -1021,8 +1021,11 @@ where
         let installed = match install_and_accept(authority, tenant, user, one, step).await {
             Ok(()) => true,
             Err(e) => {
+                // ids, generation and the error code only: no amounts and no secret
                 tracing::warn!(
                     code = %e.code(),
+                    namespace_id = %one.namespace.to_text(),
+                    grant_id = %one.issued.grant_id.to_text(),
                     grant_generation = one.issued.generation,
                     "user limits: a namespace grant's install or acceptance did not complete; it stays Issued (pending)"
                 );
