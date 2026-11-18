@@ -205,6 +205,33 @@ fn t2b_policy_state_keys_follow_the_registry() {
     tail.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
     assert_eq!(sh, with(0x61, &tail));
     assert_eq!(validate_key(&sh).unwrap().1.name, "UsageCounterShard");
+    // (S4.19 PR-A) a bucket's shards are one range, `0x04 ‖ bucket_id`, and each key reads back as its tuple
+    {
+        use crate::records::quota::UsageCounterShard;
+        let range = ScopedRange::<UsageCounterShard>::bucket_shards(&bucket)
+            .bounds(&s)
+            .unwrap();
+        let mut prefix = vec![0x04];
+        prefix.extend_from_slice(&[0x30; 16]);
+        assert_eq!(range.start, with(0x61, &prefix));
+        assert!(range.start <= sh && sh < range.end);
+        let s7 = UsageCounterShardKey {
+            bucket,
+            dimension: 0x0004,
+            shard: 7,
+        };
+        let k7 = s7.encode(&s).unwrap();
+        assert!(k7 < range.end);
+        assert_eq!(UsageCounterShardKey::decode_under(&s, &k7).unwrap(), s7);
+        let other = UsageCounterShardKey {
+            bucket: id::<BucketId>(0x31),
+            dimension: 0x0004,
+            shard: 0,
+        }
+        .encode(&s)
+        .unwrap();
+        assert!(other >= range.end, "another bucket's shard lies outside");
+    }
     // R14's name bound holds for the key: an empty or 64-byte name never forms a key
     for bad in [Vec::new(), vec![b'n'; 64]] {
         assert!(BucketNameKey { name: bad }.encode(&s).is_err());
@@ -3391,6 +3418,25 @@ fn pin_record_and_a_retire_on_the_same_entry_never_both_commit() {
     }
 }
 
+/// S2.7 (nv-stx3's L1), DENY: an InstallationAdmin scope with no tenant (only a test can build one) gets no gate, so
+/// it never takes the system audit header; ALLOW: the same purpose for one tenant gets its gate.
+#[test]
+fn s27_a_tenantless_installation_admin_scope_gets_no_gate() {
+    let commit = CommitId::from_bytes([0xC7; 16]).unwrap();
+    let d = Deadline::after(Instant::now(), Duration::from_secs(5));
+    let tenantless = MetadataScope::admin_audit(ScopePurpose::InstallationAdmin, None, commit, d);
+    let e = crate::scope_gate::ScopeGate::new(&tenantless).unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION);
+    let tenant = TenantId::from_bytes([0x61; 16]).unwrap();
+    let own = MetadataScope::for_test_installation_admin(
+        tenant,
+        commit,
+        d,
+        PrincipalId::from_bytes([0x71; 16]).unwrap(),
+    );
+    assert!(crate::scope_gate::ScopeGate::new(&own).is_ok());
+}
+
 // ---- S4.3 PR-B: the SupersedingEnvelope `0x26` codec (SEAM-03 §3.6.3 L817; SEAM-04 OD-PF-18 (b))
 
 use crate::records::record_directory::SupersedingEnvelope;
@@ -3526,5 +3572,12 @@ fn a_snapshot_without_a_range_read_refuses_scan() {
     let record = RecordId::from_bytes([0x31; 16]).unwrap();
     let e = block_on(snap.scan::<SupersedingEnvelope>(&ScopedRange::of_record(&record), 1))
         .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+    // (S4.3 PR-C C1) the census reads' defaults refuse too, never an empty page in place of a read (INV-MD-19)
+    for part in [CensusPart::Plain, CensusPart::Grouped] {
+        let e = block_on(snap.scan_directory_census(part, None, 1)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+    }
+    let e = block_on(snap.scan_staging_leases(None, 1)).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
 }

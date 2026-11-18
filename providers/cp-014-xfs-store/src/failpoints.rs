@@ -12,6 +12,12 @@
 //!
 //! Either way the lane poisons itself and every writer of the group is refused (SEAM-04 §3.15 step 8). The points
 //! test that rule; they never change it.
+//!
+//! S4.4 slice 3 (scrub, read path only; never the write path or replay):
+//! - [`Failpoint::ScrubReadEio`] (`pf.scrub.read_eio`): armed for one segment ID (in the pool ID's place) with `n`
+//!   hits, the scrub's `n`-th payload read of that segment fails with `EIO` ([`last_hit`]).
+//! - [`before_scrub_recheck`]: a hook run once just before the scrub re-checks a segment file's identity, so a test can
+//!   replace the file in the window a recycle or reclaim would.
 
 use std::sync::Mutex;
 
@@ -22,11 +28,17 @@ pub enum Failpoint {
     TornTail,
     /// `pf.lane.fdatasync`: the lane's next shared `fdatasync` fails.
     Fdatasync,
+    /// `pf.scrub.read_eio`: the scrub's armed payload read of one segment fails with `EIO`.
+    ScrubReadEio,
 }
 
 impl Failpoint {
     /// Every point, in name order.
-    pub const ALL: [Failpoint; 2] = [Failpoint::Fdatasync, Failpoint::TornTail];
+    pub const ALL: [Failpoint; 3] = [
+        Failpoint::Fdatasync,
+        Failpoint::TornTail,
+        Failpoint::ScrubReadEio,
+    ];
 
     /// The stable name.
     #[must_use]
@@ -34,6 +46,7 @@ impl Failpoint {
         match self {
             Failpoint::TornTail => "pf.lane.torn_tail",
             Failpoint::Fdatasync => "pf.lane.fdatasync",
+            Failpoint::ScrubReadEio => "pf.scrub.read_eio",
         }
     }
 
@@ -94,6 +107,36 @@ pub(crate) fn hit(pool: &[u8; 16], point: Failpoint) -> bool {
         }
     }
     true
+}
+
+/// A countdown: spends one hit of `point` on `key` and fires only on the last one.
+#[cfg(feature = "object-meta")]
+pub(crate) fn last_hit(key: &[u8; 16], point: Failpoint) -> bool {
+    let left = remaining(*key, point);
+    left > 0 && hit(key, point) && left == 1
+}
+
+type RecheckHook = Box<dyn FnOnce() + Send>;
+/// Hooks run once before the scrub's identity re-check: (segment ID, hook).
+static RECHECK: Mutex<Vec<([u8; 16], RecheckHook)>> = Mutex::new(Vec::new());
+
+/// Runs `f` once, just before the next scrub of `segment` re-checks the file's identity (after its walk found damage).
+pub fn before_scrub_recheck(segment: [u8; 16], f: impl FnOnce() + Send + 'static) {
+    if let Ok(mut r) = RECHECK.lock() {
+        r.push((segment, Box::new(f)));
+    }
+}
+
+/// The scrub's call: runs (outside the lock) and drops `segment`'s hook, if one is set.
+#[cfg(feature = "object-meta")]
+pub(crate) fn run_before_scrub_recheck(segment: &[u8; 16]) {
+    let f = RECHECK.lock().ok().and_then(|mut r| {
+        let i = r.iter().position(|(s, _)| s == segment)?;
+        Some(r.swap_remove(i).1)
+    });
+    if let Some(f) = f {
+        f();
+    }
 }
 
 #[cfg(test)]

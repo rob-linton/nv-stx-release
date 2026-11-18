@@ -655,6 +655,211 @@ fn dev_state_snapshot_round_trips_and_refuses_zero_generations_and_unknown_modes
     }
 }
 
+/// S2.11 WP-D1-11, the `dev.processes.list` answer. ALLOW: the op carries group `dev`; a running entry (digest and
+/// uptime) and a `not_installed` one (both `null`) round-trip byte-exactly against an encoding built here from
+/// nv-stx-dcbor values (never the body encoder), as does the empty list; an unlisted top-level key and an entry key
+/// above 4 are ignored (R-C1). DENY: an unknown critical key is `UnknownCriticalKey`; key 0 or a text key in an entry
+/// is `UnknownKey`; a missing key 3, entries out of order or repeated, a 31-byte digest, a text uptime, a bad instance
+/// and more than `MAX_DEV_PROCESSES` entries are `Rule`, on decode and on encode alike.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_processes_round_trip_and_refuse_unknown_keys_and_disorder() {
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_PROCESSES_LIST_OP, DevProcess, DevProcesses, MAX_DEV_PROCESSES, console_op_group,
+    };
+    use nv_stx_types::ArtifactDigest;
+    assert_eq!(DEV_PROCESSES_LIST_OP, "dev.processes.list");
+    assert_eq!(
+        console_op_group(DEV_PROCESSES_LIST_OP),
+        Some(ActionGroup::Dev)
+    );
+    let t = |s: &str| DValue::Text(s.to_owned());
+    let u = DValue::Uint;
+    let entry = |kv: Vec<(DValue, DValue)>| DValue::Map(kv);
+    let good_entry = |instance: &str| {
+        entry(vec![
+            (u(1), t(instance)),
+            (u(2), t("not_installed")),
+            (u(3), DValue::Null),
+            (u(4), DValue::Null),
+        ])
+    };
+    let top = |entries: Vec<DValue>, extra: Vec<(DValue, DValue)>| {
+        let mut m = vec![(u(1), DValue::Array(entries))];
+        m.extend(extra);
+        nv_stx_dcbor::encode(&DValue::Map(m)).unwrap()
+    };
+
+    // ALLOW: byte-exact against the hand-built encoding
+    let x = DevProcesses {
+        processes: vec![
+            DevProcess {
+                instance: "cp-005".to_owned(),
+                state: "not_installed".to_owned(),
+                running_release: None,
+                up_for_s: None,
+            },
+            DevProcess {
+                instance: "cp-023".to_owned(),
+                state: "running".to_owned(),
+                running_release: Some(ArtifactDigest([0xab; 32])),
+                up_for_s: Some(90),
+            },
+        ],
+        critical_keys: Vec::new(),
+    };
+    let want = top(
+        vec![
+            good_entry("cp-005"),
+            entry(vec![
+                (u(1), t("cp-023")),
+                (u(2), t("running")),
+                (u(3), DValue::Bytes(vec![0xab; 32])),
+                (u(4), u(90)),
+            ]),
+        ],
+        vec![],
+    );
+    assert_eq!(x.encode().unwrap(), want);
+    assert_eq!(DevProcesses::decode(&want).unwrap(), x);
+    let empty = DevProcesses::default();
+    assert_eq!(empty.encode().unwrap(), top(vec![], vec![]));
+    assert_eq!(DevProcesses::decode(&top(vec![], vec![])).unwrap(), empty);
+    // ALLOW: an unlisted top-level key and an entry key above 4 are ignored
+    let mut wide = vec![
+        (u(1), t("cp-023")),
+        (u(2), t("not_installed")),
+        (u(3), DValue::Null),
+        (u(4), DValue::Null),
+    ];
+    wide.push((u(5), u(1)));
+    let ignored = top(vec![entry(wide)], vec![(u(9), u(1))]);
+    assert_eq!(
+        DevProcesses::decode(&ignored).unwrap().processes[0].instance,
+        "cp-023"
+    );
+
+    // DENY: an unknown critical key
+    let crit = top(
+        vec![good_entry("cp-023")],
+        vec![(u(0), DValue::Array(vec![u(2)]))],
+    );
+    assert_eq!(
+        DevProcesses::decode(&crit).unwrap_err(),
+        BodyError::UnknownCriticalKey(2)
+    );
+    let mut bad_crit = x.clone();
+    bad_crit.critical_keys = vec![2];
+    assert_eq!(
+        bad_crit.encode().unwrap_err(),
+        BodyError::UnknownCriticalKey(2)
+    );
+    // DENY: key 0, or a key that is not an unsigned integer, inside an entry
+    for k in [u(0), t("x")] {
+        let e = entry(vec![
+            (u(1), t("cp-023")),
+            (u(2), t("running")),
+            (u(3), DValue::Null),
+            (u(4), DValue::Null),
+            (k.clone(), u(1)),
+        ]);
+        assert_eq!(
+            DevProcesses::decode(&top(vec![e], vec![])).unwrap_err(),
+            BodyError::UnknownKey,
+            "{k:?}"
+        );
+    }
+    // DENY (Rule) on decode: a missing key, a wrong form, disorder, a repeat, too many entries
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "no key 1",
+            nv_stx_dcbor::encode(&DValue::Map(vec![])).unwrap(),
+        ),
+        (
+            "no key 3",
+            top(
+                vec![entry(vec![
+                    (u(1), t("cp-023")),
+                    (u(2), t("running")),
+                    (u(4), DValue::Null),
+                ])],
+                vec![],
+            ),
+        ),
+        (
+            "31-byte digest",
+            top(
+                vec![entry(vec![
+                    (u(1), t("cp-023")),
+                    (u(2), t("running")),
+                    (u(3), DValue::Bytes(vec![1; 31])),
+                    (u(4), u(1)),
+                ])],
+                vec![],
+            ),
+        ),
+        (
+            "text uptime",
+            top(
+                vec![entry(vec![
+                    (u(1), t("cp-023")),
+                    (u(2), t("running")),
+                    (u(3), DValue::Null),
+                    (u(4), t("1")),
+                ])],
+                vec![],
+            ),
+        ),
+        (
+            "out of order",
+            top(vec![good_entry("cp-023"), good_entry("cp-005")], vec![]),
+        ),
+        (
+            "repeated",
+            top(vec![good_entry("cp-023"), good_entry("cp-023")], vec![]),
+        ),
+        ("bad instance", top(vec![good_entry("CP-023")], vec![])),
+        (
+            "too many",
+            top(
+                (0..=MAX_DEV_PROCESSES)
+                    .map(|i| good_entry(&format!("p{i:03}")))
+                    .collect(),
+                vec![],
+            ),
+        ),
+    ];
+    for (what, b) in cases {
+        assert_eq!(
+            DevProcesses::decode(&b).unwrap_err().class(),
+            "Rule",
+            "{what}"
+        );
+    }
+    // DENY (Rule) on encode: what the decoder refuses is never written
+    let p = |i: &str| DevProcess {
+        instance: i.to_owned(),
+        state: "running".to_owned(),
+        running_release: None,
+        up_for_s: None,
+    };
+    for bad in [
+        vec![p("cp-023"), p("cp-005")],
+        vec![p("cp-023"), p("cp-023")],
+        vec![p("")],
+        (0..=MAX_DEV_PROCESSES)
+            .map(|i| p(&format!("p{i:03}")))
+            .collect(),
+    ] {
+        let d = DevProcesses {
+            processes: bad,
+            critical_keys: Vec::new(),
+        };
+        assert_eq!(d.encode().unwrap_err().class(), "Rule", "{d:?}");
+    }
+}
+
 // ---- WP-D1-11: dev.faults.arm
 
 mod fault_arm {
@@ -1277,5 +1482,380 @@ mod fault_disarm {
             .encode()
             .is_err()
         );
+    }
+}
+
+// ---- S2.11 slice 2, WP-D1-11: dev.dumps.capture and dev.dumps.list
+
+mod dumps {
+    use std::num::NonZeroU64;
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::cbor::BodyError;
+    use nv_stx_console_proto::envelope::{
+        DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_LIST_OP, DevDump, DevDumpCapture, DevDumpCaptured,
+        DevDumps, MAX_DEV_DUMPS, console_op_group,
+    };
+    use nv_stx_dcbor::DValue;
+    use nv_stx_types::id::{CaptureId, InstallationId};
+
+    fn u(n: u64) -> DValue {
+        DValue::Uint(n)
+    }
+
+    fn t(s: &str) -> DValue {
+        DValue::Text(s.to_owned())
+    }
+
+    fn b(x: &[u8]) -> DValue {
+        DValue::Bytes(x.to_vec())
+    }
+
+    fn map(e: Vec<(u64, DValue)>) -> DValue {
+        DValue::Map(e.into_iter().map(|(k, v)| (u(k), v)).collect())
+    }
+
+    fn enc(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&map(e)).unwrap()
+    }
+
+    /// A capture ID whose last byte is `n` (never all-zero for `n` >= 1).
+    fn cp(n: u8) -> [u8; 16] {
+        let mut x = [0x0c; 16];
+        x[15] = n;
+        x
+    }
+
+    fn dump(n: u8) -> DevDump {
+        DevDump {
+            capture_id: CaptureId::from_bytes(cp(n)).unwrap(),
+            installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+            instance: "cp-023".to_owned(),
+            size: 4096,
+            truncated_bytes: 0,
+            unreadable_segments: 2,
+            development_epoch: NonZeroU64::new(5).unwrap(),
+        }
+    }
+
+    /// The reference map of [`dump`], written from the section comment's key table (never through the body encoder).
+    fn dump_value(n: u8) -> Vec<(u64, DValue)> {
+        vec![
+            (1, b(&cp(n))),
+            (2, b(&[0x1a; 16])),
+            (3, t("cp-023")),
+            (4, u(4096)),
+            (5, u(0)),
+            (6, u(2)),
+            (7, u(5)),
+        ]
+    }
+
+    /// One dump entry with key `k` replaced by `v` (or dropped for `None`).
+    fn dump_with(n: u8, k: u64, v: Option<DValue>) -> DValue {
+        map(dump_value(n)
+            .into_iter()
+            .filter_map(|(i, x)| {
+                if i == k {
+                    v.clone().map(|v| (i, v))
+                } else {
+                    Some((i, x))
+                }
+            })
+            .collect())
+    }
+
+    fn list(entries: Vec<DValue>, omitted: u64, extra: Vec<(u64, DValue)>) -> Vec<u8> {
+        let mut m = vec![(1, DValue::Array(entries)), (2, u(omitted))];
+        m.extend(extra);
+        enc(m)
+    }
+
+    /// ALLOW: both ops carry group `dev`; the capture request and its answer encode to the reference map byte for byte
+    /// (written from the key table, never through the encoder) and round trip, at the u64 bounds.
+    #[test]
+    fn dump_capture_bodies_encode_to_the_reference_and_round_trip() {
+        assert_eq!(DEV_DUMPS_CAPTURE_OP, "dev.dumps.capture");
+        assert_eq!(DEV_DUMPS_LIST_OP, "dev.dumps.list");
+        for op in [DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_LIST_OP] {
+            assert_eq!(console_op_group(op), Some(ActionGroup::Dev), "{op}");
+        }
+        let req = DevDumpCapture {
+            installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+            critical_keys: Vec::new(),
+        };
+        let want = enc(vec![(1, b(&[0x1a; 16]))]);
+        assert_eq!(req.encode().unwrap(), want);
+        assert_eq!(DevDumpCapture::decode(&want).unwrap(), req);
+        for (size, truncated) in [(0, 0), (u64::MAX, u64::MAX), (1 << 30, 7)] {
+            let a = DevDumpCaptured {
+                capture_id: CaptureId::from_bytes(cp(1)).unwrap(),
+                size,
+                sha256: [0xe3; 32],
+                truncated_bytes: truncated,
+                critical_keys: Vec::new(),
+            };
+            let want = enc(vec![
+                (1, b(&cp(1))),
+                (2, u(size)),
+                (3, b(&[0xe3; 32])),
+                (4, u(truncated)),
+            ]);
+            assert_eq!(a.encode().unwrap(), want, "{size} {truncated}");
+            assert_eq!(DevDumpCaptured::decode(&want).unwrap(), a);
+        }
+        // ALLOW: an unlisted top-level key is ignored
+        let wide = enc(vec![(1, b(&[0x1a; 16])), (5, u(1))]);
+        assert_eq!(DevDumpCapture::decode(&wide).unwrap(), req);
+    }
+
+    /// DENY: a capture request with an unknown critical key, a 15-byte or all-zero installation ID, a text ID or no
+    /// key 1; an answer with a 15-byte or all-zero capture ID, a 31-byte digest, a text size or a missing key. An
+    /// unknown critical key is refused on encode as well.
+    #[test]
+    fn dump_capture_bodies_out_of_form_are_refused() {
+        let crit = enc(vec![(0, DValue::Array(vec![u(2)])), (1, b(&[0x1a; 16]))]);
+        assert_eq!(
+            DevDumpCapture::decode(&crit).unwrap_err(),
+            BodyError::UnknownCriticalKey(2)
+        );
+        for bad in [
+            enc(vec![(1, b(&[0x1a; 15]))]),
+            enc(vec![(1, b(&[0; 16]))]),
+            enc(vec![(1, t("in_x"))]),
+            enc(vec![]),
+        ] {
+            assert_eq!(
+                DevDumpCapture::decode(&bad).unwrap_err().class(),
+                "Rule",
+                "{bad:02x?}"
+            );
+        }
+        assert_eq!(
+            DevDumpCapture {
+                installation_id: InstallationId::from_bytes([0x1a; 16]).unwrap(),
+                critical_keys: vec![2],
+            }
+            .encode()
+            .unwrap_err(),
+            BodyError::UnknownCriticalKey(2)
+        );
+        let good = || vec![(1, b(&cp(1))), (2, u(1)), (3, b(&[0xe3; 32])), (4, u(0))];
+        let with = |k: u64, v: Option<DValue>| {
+            enc(good()
+                .into_iter()
+                .filter_map(|(i, x)| {
+                    if i == k {
+                        v.clone().map(|v| (i, v))
+                    } else {
+                        Some((i, x))
+                    }
+                })
+                .collect())
+        };
+        assert!(DevDumpCaptured::decode(&with(0, None)).is_ok());
+        for (k, v) in [
+            (1, Some(b(&[0x0c; 15]))),
+            (1, Some(b(&[0; 16]))),
+            (3, Some(b(&[0xe3; 31]))),
+            (2, Some(t("1"))),
+            (4, Some(t("0"))),
+            (1, None),
+            (2, None),
+            (3, None),
+            (4, None),
+        ] {
+            assert_eq!(
+                DevDumpCaptured::decode(&with(k, v.clone()))
+                    .unwrap_err()
+                    .class(),
+                "Rule",
+                "key {k} = {v:?}"
+            );
+        }
+        let mut crit = good();
+        crit.insert(0, (0, DValue::Array(vec![u(9)])));
+        assert_eq!(
+            DevDumpCaptured::decode(&enc(crit)).unwrap_err(),
+            BodyError::UnknownCriticalKey(9)
+        );
+    }
+
+    /// ALLOW: a two-entry list and the empty one encode to the reference map byte for byte and round trip; an
+    /// unlisted top-level key and an entry key above 7 are ignored (R-C1).
+    #[test]
+    fn dev_dumps_round_trip_byte_exactly() {
+        let x = DevDumps {
+            dumps: vec![
+                dump(1),
+                DevDump {
+                    instance: "cp-005".to_owned(),
+                    size: u64::MAX,
+                    truncated_bytes: 9,
+                    unreadable_segments: 0,
+                    development_epoch: NonZeroU64::new(u64::MAX).unwrap(),
+                    ..dump(2)
+                },
+            ],
+            omitted: 3,
+            critical_keys: Vec::new(),
+        };
+        let want = list(
+            vec![
+                map(dump_value(1)),
+                map(vec![
+                    (1, b(&cp(2))),
+                    (2, b(&[0x1a; 16])),
+                    (3, t("cp-005")),
+                    (4, u(u64::MAX)),
+                    (5, u(9)),
+                    (6, u(0)),
+                    (7, u(u64::MAX)),
+                ]),
+            ],
+            3,
+            vec![],
+        );
+        assert_eq!(x.encode().unwrap(), want);
+        assert_eq!(DevDumps::decode(&want).unwrap(), x);
+        let empty = DevDumps::default();
+        assert_eq!(empty.encode().unwrap(), list(vec![], 0, vec![]));
+        assert_eq!(DevDumps::decode(&list(vec![], 0, vec![])).unwrap(), empty);
+        let mut wide = dump_value(1);
+        wide.push((8, u(1)));
+        let ignored = list(vec![map(wide)], 0, vec![(9, u(1))]);
+        assert_eq!(DevDumps::decode(&ignored).unwrap().dumps, vec![dump(1)]);
+        // the bound itself is accepted
+        let full: Vec<DValue> = (1..=MAX_DEV_DUMPS)
+            .map(|i| map(dump_value(u8::try_from(i).unwrap())))
+            .collect();
+        assert_eq!(
+            DevDumps::decode(&list(full, 0, vec![]))
+                .unwrap()
+                .dumps
+                .len(),
+            MAX_DEV_DUMPS
+        );
+    }
+
+    /// DENY: an unknown critical key (`UnknownCriticalKey`, on decode and on encode); key 0 or a text key in an entry
+    /// (`UnknownKey`); a missing key, entries out of order or repeated, more than `MAX_DEV_DUMPS` entries, a bad
+    /// instance, a 15-byte or all-zero ID, a development epoch of 0 (`Rule`, on decode and, where the struct can
+    /// express it, on encode).
+    #[test]
+    fn dev_dumps_out_of_form_are_refused() {
+        let crit = list(
+            vec![map(dump_value(1))],
+            0,
+            vec![(0, DValue::Array(vec![u(3)]))],
+        );
+        assert_eq!(
+            DevDumps::decode(&crit).unwrap_err(),
+            BodyError::UnknownCriticalKey(3)
+        );
+        let bad_crit = DevDumps {
+            dumps: vec![dump(1)],
+            omitted: 0,
+            critical_keys: vec![3],
+        };
+        assert_eq!(
+            bad_crit.encode().unwrap_err(),
+            BodyError::UnknownCriticalKey(3)
+        );
+        for k in [u(0), t("x")] {
+            let mut e: Vec<(DValue, DValue)> =
+                dump_value(1).into_iter().map(|(i, v)| (u(i), v)).collect();
+            e.push((k.clone(), u(1)));
+            assert_eq!(
+                DevDumps::decode(&list(vec![DValue::Map(e)], 0, vec![])).unwrap_err(),
+                BodyError::UnknownKey,
+                "{k:?}"
+            );
+        }
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("no key 1", enc(vec![(2, u(0))])),
+            ("no key 2", enc(vec![(1, DValue::Array(vec![]))])),
+            ("no instance", list(vec![dump_with(1, 3, None)], 0, vec![])),
+            (
+                "no development_epoch",
+                list(vec![dump_with(1, 7, None)], 0, vec![]),
+            ),
+            (
+                "15-byte capture_id",
+                list(vec![dump_with(1, 1, Some(b(&[0x0c; 15])))], 0, vec![]),
+            ),
+            (
+                "all-zero capture_id",
+                list(vec![dump_with(1, 1, Some(b(&[0; 16])))], 0, vec![]),
+            ),
+            (
+                "15-byte installation_id",
+                list(vec![dump_with(1, 2, Some(b(&[0x1a; 15])))], 0, vec![]),
+            ),
+            (
+                "all-zero installation_id",
+                list(vec![dump_with(1, 2, Some(b(&[0; 16])))], 0, vec![]),
+            ),
+            (
+                "bad instance",
+                list(vec![dump_with(1, 3, Some(t("CP-023")))], 0, vec![]),
+            ),
+            (
+                "empty instance",
+                list(vec![dump_with(1, 3, Some(t("")))], 0, vec![]),
+            ),
+            (
+                "text size",
+                list(vec![dump_with(1, 4, Some(t("1")))], 0, vec![]),
+            ),
+            (
+                "epoch 0",
+                list(vec![dump_with(1, 7, Some(u(0)))], 0, vec![]),
+            ),
+            (
+                "out of order",
+                list(vec![map(dump_value(2)), map(dump_value(1))], 0, vec![]),
+            ),
+            (
+                "repeated",
+                list(vec![map(dump_value(1)), map(dump_value(1))], 0, vec![]),
+            ),
+            (
+                "too many",
+                list(
+                    (1..=MAX_DEV_DUMPS + 1)
+                        .map(|i| map(dump_value(u8::try_from(i).unwrap())))
+                        .collect(),
+                    0,
+                    vec![],
+                ),
+            ),
+        ];
+        for (what, raw) in cases {
+            assert_eq!(
+                DevDumps::decode(&raw).unwrap_err().class(),
+                "Rule",
+                "{what}"
+            );
+        }
+        let bad_instance = DevDump {
+            instance: "CP-023".to_owned(),
+            ..dump(1)
+        };
+        for bad in [
+            vec![dump(2), dump(1)],
+            vec![dump(1), dump(1)],
+            vec![bad_instance],
+            (1..=MAX_DEV_DUMPS + 1)
+                .map(|i| dump(u8::try_from(i).unwrap()))
+                .collect(),
+        ] {
+            let d = DevDumps {
+                dumps: bad,
+                omitted: 0,
+                critical_keys: Vec::new(),
+            };
+            assert_eq!(d.encode().unwrap_err().class(), "Rule", "{d:?}");
+        }
     }
 }

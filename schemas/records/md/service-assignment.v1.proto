@@ -1,0 +1,21 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S4.21 task 5, slice 5a): the infrastructure ServiceAssignment `0x0E` row (`schema_id`
+// 0x0343, a pilot allocation in MD's 0x03xx range; `schema_version` 1), tuple `tenant_id:id128`, `namespace_id:id128`,
+// `role:u16`, `member_id:id128`: key `01 10 0E <tenant_id> <namespace_id> <role> <member_id>`. One row per (namespace,
+// role, member): the member (a SEAM-11 node, its 16-byte NodeId) holds the role (the SEAM-11 §3.8 DeploymentRole `u8`
+// code, widened to `u16` in the key; 0 and unlisted codes refused) for that namespace. The key carries every identity
+// field; the body carries only the row's revision and state. Written by CP-019's `put_service_assignment` (a revision
+// compare-and-set, one transaction); read by the adapter's assignment cache (`RecordAcceptance`), which counts only
+// ACTIVE rows. Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. The value header's owner is
+// all-zero (infrastructure, INV-MD-05) and its `record_revision` equals `revision`. Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0343, infrastructure family 0x0E.
+message ServiceAssignment {
+  uint64 revision = 1;               // the row's revision, >= 1: 1 when created, + 1 per write (the writer's CAS)
+  uint32 state = 2;                  // 1 ACTIVE, 2 DRAINING; 0 and any other code refused
+}

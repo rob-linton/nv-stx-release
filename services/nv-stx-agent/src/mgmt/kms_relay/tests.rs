@@ -170,10 +170,8 @@ impl Bed {
         );
         claim(&host).await;
         let tls = match host.kms_relay.as_ref().and_then(|r| r.client_verifier()) {
-            Some(v) => {
-                listener::tls_config_with_clients(Arc::clone(&self.id.certified), v).unwrap()
-            }
-            None => listener::tls_config(Arc::clone(&self.id.certified)).unwrap(),
+            Some(v) => listener::tls_config_with_clients(Arc::clone(&self.id.leaf), v).unwrap(),
+            None => listener::tls_config(Arc::clone(&self.id.leaf)).unwrap(),
         };
         let l = listener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
         let addr = l.local_addr().unwrap();

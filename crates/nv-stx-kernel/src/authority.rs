@@ -48,6 +48,7 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 // One name per `pub use`, so that two changes re-exporting a new grant touch different lines.
 pub use nv_stx_types::context::BackupPolicyGrant;
+pub use nv_stx_types::context::BucketBindingGrant;
 pub use nv_stx_types::context::ClusterAccountLookupGrant;
 pub use nv_stx_types::context::ClusterSessionIssueGrant;
 pub use nv_stx_types::context::ClusterSessionReadGrant;
@@ -59,7 +60,9 @@ pub use nv_stx_types::context::NamespaceAuthzReadGrant;
 pub use nv_stx_types::context::NamespaceProfileGrant;
 pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
+pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
+pub use nv_stx_types::context::TenantInstallationGrant;
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
 // SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
@@ -1469,7 +1472,10 @@ pub fn mint_scrub_open_context(
     feature = "namespace-profile-mint",
     feature = "cluster-session-mint",
     feature = "backup-policy-mint",
-    feature = "backup-read-mint"
+    feature = "backup-read-mint",
+    feature = "bucket-binding-mint",
+    feature = "installation-admin-mint",
+    feature = "retire-census-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
@@ -1604,6 +1610,93 @@ pub fn mint_backup_policy_grant(
         &SEAL,
         scope,
         ns.namespace_epoch,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// The longest a [`BucketBindingGrant`] lives, whatever deadline its dispatch carries (SEAM-02 owner nv-stx's ruling of
+/// 14 November 2026): [`mint_bucket_binding_grant`] cuts a later deadline to this.
+#[cfg(feature = "bucket-binding-mint")]
+pub const BUCKET_BINDING_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// S2.7 task 3 (SEAM-02 owner nv-stx's and SEAM-03 owner nv-stx5's rulings of 14 November 2026; kernel feature
+/// `bucket-binding-mint`, enabled only by nv-stx-storage's CP-019 build): the [`BucketBindingGrant`] one forwarded
+/// `metadata.plugin_bindings.*` dispatch writes its bucket's PluginBinding `0x80` rows under
+/// (`MetadataScope::for_binding_admin`). Its caller, storage's supervisor endpoint, mints only after the peer is the
+/// agent, the dispatch's origin is the cp-023 provider under host method 0x0101, and the operation is on CP-019's
+/// allowlist. The tenant, namespace and epoch come from the live view; the bucket is the dispatch's claim, which CP-019
+/// resolves under the namespace with the owner check. The deadline is the dispatch's own (never later). The grant names
+/// no principal.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view, owned by another tenant or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else (nv-stx's ruling)
+#[cfg(feature = "bucket-binding-mint")]
+pub fn mint_bucket_binding_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    bucket: BucketId,
+    deadline: Deadline,
+) -> Result<BucketBindingGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than BUCKET_BINDING_GRANT_MAX,
+    // whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, BUCKET_BINDING_GRANT_MAX));
+    Ok(BucketBindingGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        bucket,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// The longest a [`TenantInstallationGrant`] lives, whatever deadline its dispatch carries: [`mint_tenant_installation_grant`]
+/// cuts a later deadline to this.
+#[cfg(feature = "installation-admin-mint")]
+pub const TENANT_INSTALLATION_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// S2.7 task 3 slice 1 (SEAM-03 owner nv-stx5's ruling of 14 November 2026; kernel feature `installation-admin-mint`,
+/// enabled only by nv-stx-storage's CP-019 build): the [`TenantInstallationGrant`] one forwarded
+/// `metadata.tenant_plugin_installations.create` dispatch writes its tenant's TenantInstallation `0x07` row under
+/// (`MetadataScope::for_installation_admin`). Its caller, storage's supervisor endpoint, mints only after the peer is the
+/// agent, the origin is the cp-023 provider under host method 0x0101 and the operation is on CP-019's allowlist. The
+/// tenant is the dispatch's claim, which CP-019's owner check proves in the write transaction (the tenant Active, the
+/// actor its Active root) or refuses, concealed. The deadline is the dispatch's own (never later). The grant names no
+/// principal.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, or it holds no
+///   live admission.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; the tenant's root is CP-019's check, never the caller's word
+#[cfg(feature = "installation-admin-mint")]
+pub fn mint_tenant_installation_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    tenant: TenantId,
+    deadline: Deadline,
+) -> Result<TenantInstallationGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, TENANT_INSTALLATION_GRANT_MAX));
+    Ok(TenantInstallationGrant::mint(
+        &SEAL,
+        tenant,
         local.issuer,
         deadline,
     ))
@@ -1814,6 +1907,51 @@ pub fn mint_namespace_authz_read_grant(
         &SEAL,
         scope,
         subject,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// The longest a [`RetireCensusGrant`] lives, whatever deadline its caller passes: the read-snapshot hold bound
+/// (SEAM-03 §3.7b `MAX_SNAPSHOT_HOLD`, 300 s), so one grant serves at most one snapshot's worth of census pages and a
+/// longer census mints again (at the namespace's then-current epoch and policy generation).
+#[cfg(feature = "retire-census-mint")]
+pub const RETIRE_CENSUS_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// S4.3 PR-C slice C1 (SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026; kernel feature
+/// `retire-census-mint`, granted to nv-stx-storage alone): the read-only [`RetireCensusGrant`] a key-retirement census
+/// reads one namespace's RecordDirectory `0x22`, StagingLease `0x24` and SupersedingEnvelope `0x26` rows under
+/// (`MetadataScope::for_retire_census`). Shaped like [`mint_outbox_scan_grant`]: every value comes from the live view,
+/// never from the caller; the caller only names the namespace. The grant names no principal; its actor is this storage
+/// instance.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else (R-S43C1)
+#[cfg(feature = "retire-census-mint")]
+pub fn mint_retire_census_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<RetireCensusGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the caller's deadline, and never more than
+    // RETIRE_CENSUS_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, RETIRE_CENSUS_GRANT_MAX));
+    Ok(RetireCensusGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        ns.policy_generation,
         local.issuer,
         deadline,
     ))
@@ -3088,7 +3226,10 @@ mod tests {
             feature = "recovery-mint",
             feature = "outbox-scan-mint",
             feature = "backup-policy-mint",
-            feature = "scrub-open-mint"
+            feature = "bucket-binding-mint",
+            feature = "installation-admin-mint",
+            feature = "scrub-open-mint",
+            feature = "retire-census-mint"
         ))]
         fn storage_live() -> Live {
             let mut l = live();
@@ -3798,6 +3939,75 @@ mod tests {
             assert!(shown.contains("namespace") && !shown.contains("minted_by"));
         }
 
+        /// S2.7 task 3 (nv-stx's SEAM-02/01 ruling). DENY: an lb instance, a storage instance not admitted now, a stale
+        /// admission, an unknown namespace, another tenant's namespace and a spent deadline are each refused. ALLOW: an
+        /// admitted storage instance mints a grant carrying the live epoch and the named bucket, with no principal, its
+        /// deadline cut to BUCKET_BINDING_GRANT_MAX and a deadline inside the cap kept unchanged.
+        #[cfg(feature = "bucket-binding-mint")]
+        #[test]
+        fn s27_a_bucket_binding_grant_is_minted_only_by_an_admitted_storage_instance() {
+            let bk = BucketId::from_bytes([5; 16]).unwrap();
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let refused = |live: &Live, local: &LocalService, scope, d| {
+                mint_bucket_binding_grant(live, local, scope, bk, d).unwrap_err()
+            };
+            assert_eq!(
+                refused(&lb_admitted, &lb(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&live(), &local(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                refused(&stale, &local(), ns(2), deadline()),
+                DomainError::StaleGeneration
+            );
+            assert_eq!(
+                refused(&l, &local(), ns(9), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([7; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            assert_eq!(
+                refused(&l, &local(), other_tenant, deadline()),
+                DomainError::ScopeMismatch
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                refused(&l, &local(), ns(2), spent),
+                DomainError::StaleGeneration
+            );
+            // ALLOW on the same fixtures
+            let before = Instant::now();
+            let far = Deadline::after(before, Duration::from_secs(60));
+            let g = mint_bucket_binding_grant(&l, &local(), ns(2), bk, far).unwrap();
+            let after = Instant::now();
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(g.bucket_named(), bk);
+            assert_eq!(
+                g.namespace_epoch(),
+                l.namespaces.get(&ns(2)).unwrap().namespace_epoch
+            );
+            assert_eq!(g.minted_by(), local().issuer);
+            assert!(g.deadline().expired(after + BUCKET_BINDING_GRANT_MAX));
+            assert!(!g.deadline().expired(before + BUCKET_BINDING_GRANT_MAX / 2));
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_bucket_binding_grant(&l, &local(), ns(2), bk, near).unwrap();
+            assert_eq!(g.deadline(), near);
+            let shown = format!("{g:?}");
+            assert!(shown.contains("namespace") && !shown.contains("minted_by"));
+        }
+
         /// WP-D3-19 task 2 ALLOW: an admitted storage instance mints a limits grant for an Active namespace of the
         /// named tenant and for the tenant's own document; the minter is this instance and the deadline is capped.
         /// DENY: a non-storage role, an instance not admitted now, a stale admission, an unknown namespace, another
@@ -4004,6 +4214,57 @@ mod tests {
             assert_eq!(g.minted_by(), local().issuer);
             assert_eq!(g.scope(), ns(2));
             assert_eq!(g.subject(), subject);
+        }
+
+        /// S4.3 PR-C C1 (R-S43C1). DENY: an lb instance (admitted), a storage instance with no live admission, one at
+        /// a stale admission, a namespace the live view does not answer (unknown or not Active) and a spent deadline
+        /// are each refused; a deadline an hour away is cut to RETIRE_CENSUS_GRANT_MAX. ALLOW: an admitted storage
+        /// instance mints a grant for the Active namespace at its live epoch and policy generation, actor itself.
+        #[cfg(feature = "retire-census-mint")]
+        #[test]
+        fn s43c1_a_retire_census_grant_is_minted_only_by_an_admitted_storage_instance() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, n, d, want) in [
+                (
+                    &lb_admitted,
+                    lb(),
+                    2,
+                    deadline(),
+                    DomainError::ScopeMismatch,
+                ),
+                (&live(), local(), 2, deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), 2, deadline(), DomainError::StaleGeneration),
+                (&l, local(), 3, deadline(), DomainError::ScopeMismatch),
+                (&l, local(), 2, spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_retire_census_grant(live, &who, ns(n), d).unwrap_err(),
+                    want
+                );
+            }
+            let far = Deadline::after(Instant::now(), Duration::from_secs(3600));
+            let g = mint_retire_census_grant(&l, &local(), ns(2), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + RETIRE_CENSUS_GRANT_MAX)
+            );
+            // PRESERVE on the same fixtures
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_retire_census_grant(&l, &local(), ns(2), near).unwrap();
+            let live_ns = l.namespaces[&ns(2)];
+            assert_eq!(g.deadline(), near);
+            assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
+            assert_eq!(g.policy_generation(), live_ns.policy_generation);
         }
 
         /// S5.8 slice 1 (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3 (a)). ALLOW: CP-023's forwarded dispatch

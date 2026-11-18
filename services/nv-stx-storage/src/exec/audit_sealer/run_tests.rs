@@ -199,6 +199,7 @@ fn scrub_live(
             namespace_epoch: base.fencing().namespace_epoch,
         }),
         buckets: buckets.iter().map(|b| (b.bucket, b.clone())).collect(),
+        versioned: Default::default(),
     };
     (local, live)
 }
