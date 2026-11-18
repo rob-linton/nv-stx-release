@@ -160,7 +160,8 @@ async fn owner_check<T: GuardedTxn + Send>(
 
 /// [`owner_check`] for `actor` at `principal_state_generation` (the reads have no idempotency binding). `locked`: the
 /// create's locking reads; a get or list reads plainly, in the transaction's one snapshot (nv-stx5's condition C3).
-async fn owner_check_as<T: GuardedTxn + Send>(
+/// (S4.19 task 1) The tenant reads ([`crate::tenants`]) run it too, under their `LimitsAdmin` scope.
+pub(crate) async fn owner_check_as<T: GuardedTxn + Send>(
     txn: &mut T,
     scope: &MetadataScope,
     actor_id: PrincipalId,
@@ -212,7 +213,10 @@ async fn owner_check_as<T: GuardedTxn + Send>(
     if root {
         Ok(())
     } else {
-        tracing::info!("tenant installation refused: the caller is not this tenant's active root");
+        tracing::info!(
+            purpose = ?scope.purpose(),
+            "tenant root check refused: the caller is not this tenant's active root"
+        );
         Err(concealed())
     }
 }

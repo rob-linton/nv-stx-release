@@ -369,6 +369,12 @@ impl ClusterDispatch {
         {
             return self.run_system_on_tenant(session, reresolve, input, request);
         }
+        // (S4.19 task 1, nv-stx7's condition 5) a system principal's tenant read is decided by storage's evaluate
+        if TENANT_READS.contains(&input.row.operation.0)
+            && session.principal_home == PrincipalHome::System
+        {
+            return Err(self.system_tenant_read(session, reresolve, input, request));
+        }
         let outer = outer_request(session, input, request, self.development_epoch())?;
         self.send(session, input.row, &outer)
     }
@@ -847,10 +853,22 @@ fn system_tenant_target(
 
 /// (S3.6 task 1; SEAM-14 owner nv-stx7's condition 1) The tenant reads whose resource another tenant's caller or a
 /// system principal must see as absent (the concealed not-found an unknown installation gets), never as forbidden.
-const CONCEALED_TENANT_READS: [&str; 2] = [
+/// (S4.19 task 1, nv-stx7's conditions 1 and 5) The tenant get joins them for another tenant's caller only: a system
+/// principal never reaches [`tenant_target`] on it ([`TENANT_READS`]).
+const CONCEALED_TENANT_READS: [&str; 3] = [
     "tenants.plugin_installations.get",
     "tenants.plugin_installations.list",
+    "tenants.get",
 ];
+
+/// (S4.19 task 1; SEAM-14 owner nv-stx7's condition 5) The tenant reads `GET /v1/tenants/{tenant_id}` and
+/// `GET /v1/tenants`. A system principal on either is authorized by storage's System evaluate for the row's action
+/// first ([`system`]): an `ALLOW` (the §3.22 super administrator, once SEAM-14 grants it) is `ERR_FEATURE_PLANNED`, since
+/// the system-scope tenant scan does not exist; anything else is the system deny `AUZ_DENIED`. Never the concealed
+/// not-found: a super administrator is never told a real tenant is missing. A tenant principal's get targets its own
+/// home tenant only (another's, an unknown and a malformed ID are the concealed not-found); its list is `[its home
+/// tenant]`, the one tenant it is admitted to.
+pub(crate) const TENANT_READS: [&str; 2] = ["tenants.get", "tenants.list"];
 
 /// A tenant or namespace row's target chain (module docs): `[home tenant, namespace]` or `[home tenant]`, and the
 /// path parameters outside the chain (S4.18 B3a: the verify row's `policy_id`, field 6).
@@ -876,6 +894,10 @@ fn tenant_target(
     };
     let PrincipalHome::Tenant(tenant) = session.principal_home else {
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
+        // (S4.19 task 1, nv-stx7's condition 5) the tenant reads' system deny is never the concealed not-found
+        if TENANT_READS.contains(&input.row.operation.0) {
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
         return Err(Refused::Code(refusal));
     };
     // the chain is the namespace's; (S4.18 B3a, B5) the verify and get rows' `{policy_id}` rides as field 6: a text that is no
@@ -895,6 +917,14 @@ fn tenant_target(
         ])
     };
     let (target_chain, rest) = match input.params {
+        // (S4.19 task 1) the tenant list: [the caller's home tenant], from the session, never from the request
+        [] if input.row.operation.0 == "tenants.list" => (
+            vec![ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.as_bytes().to_vec(),
+            }],
+            None,
+        ),
         // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
         // malformed or not, is never a hint that it exists: a create route answers the concealed not-found, and (WP-D3-19
         // task 2, SEAM-03 INV-MD-02) the limits and usage rows the same AUZ_DENIED as a system principal gets

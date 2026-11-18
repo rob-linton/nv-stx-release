@@ -113,6 +113,9 @@ pub mod system_authz;
 /// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
 /// InstallationAdmin grant scope.
 pub mod tenant_installation;
+/// S4.19 task 1: one tenant's TenantRecord `0x01`, read for its Active root under the kernel-minted LimitsAdmin grant
+/// scope of a tenant target, in one transaction that writes nothing.
+pub mod tenants;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

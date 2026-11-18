@@ -279,14 +279,21 @@
         "GET /v1/tenants/{tenant_id}/usage (metadata.tenant_usage.get): owner check at the tenant first, then the sum of the catalog's namespaces of the tenant (at most 64), each read in its own transaction (not one snapshot across namespaces);",
         "a record fault, or a namespace that is not active (e.g.",
         "being deleted), is counted in unreadable_namespaces, never skipped;",
-        "any other failed namespace read refuses the whole read (conditions 3 and 4)."
+        "any other failed namespace read refuses the whole read (conditions 3 and 4).",
+        "S4.19 task 1 (read-only inventories, slice 1): GET /v1/tenants/{tenant_id} (tenants.get) and GET /v1/tenants (tenants.list), cluster authority, no audit, forwarded to CP-019 metadata.tenants.get/.list under the tenant limits read's LimitsAdmin scope (no gate change; SEAM-03 owner's yes of 18 November 2026): one transaction, the owner check and the TenantRecord 0x01 get in its snapshot, rolled back, never committed.",
+        "The tenant's Active root only (its implicit, role-less mgmt: actions): the view is exactly tenant_id, name, state, root_principal and state_generation, ETag the state generation; the list is exactly the caller's own home tenant, no count, no continuation.",
+        "On the get, another tenant's principal, a non-root, a stale session, an unknown and a malformed tenant ID are the one concealed 404; on the list a non-root or stale caller is 403 AUZ_DENIED, never an empty list.",
+        "A system principal is decided by storage's System evaluate: holding the action, 501 ERR_FEATURE_PLANNED on both (the super administrator's system-scope tenant scan does not exist yet, SEAM-14 §3.22), never a 404; otherwise 403 AUZ_DENIED.",
+        "No System role holds the Tenant-scope actions today."
       ],
       "operations": [
         "namespaces.limits.get",
         "namespaces.limits.update",
         "namespaces.usage.get",
+        "tenants.get",
         "tenants.limits.get",
         "tenants.limits.update",
+        "tenants.list",
         "tenants.usage.get"
       ],
       "requirement_refs": [
@@ -311,6 +318,14 @@
         "s419a_over_the_bucket_bound_is_refused_never_truncated",
         "s419a_usage_sums_every_shard_and_lists_owners_with_coverage",
         "s419a_usage_view_lists_owners_with_their_counted_flag",
+        "s419_t1_a_tenant_read_leaves_the_store_byte_identical",
+        "s419_t1_an_authorized_system_principal_gets_planned_never_a_404",
+        "s419_t1_an_unauthorized_system_principal_gets_the_system_deny",
+        "s419_t1_another_tenants_caller_is_concealed_and_a_system_caller_denied",
+        "s419_t1_b_on_as_tenant_is_exactly_a_missing_tenant",
+        "s419_t1_deny_every_caller_but_the_active_root_exactly_as_a_missing_tenant",
+        "s419_t1_the_root_reads_its_own_tenant_and_its_one_item_list",
+        "s419_t1_the_tenant_view_is_exactly_five_fields",
         "s419b_a_configured_tenant_or_namespace_limit_changes_no_w1_decision",
         "s419b_a_namespace_change_is_checked_before_any_grant",
         "s419b_a_tenant_read_acts_on_the_home_tenant_only_and_passes_its_200_through",

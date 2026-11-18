@@ -30,7 +30,7 @@ pub const INNER_OPERATION: &str = "metadata.tenant_plugin_installations.create";
 pub const OPERATION: &str = "tenants.plugin_installations.create";
 
 /// The tenant a `[tenant]` chain names, or `None` for any other chain.
-fn target_of(chain: &[dispatch::ScopeRef]) -> Option<[u8; 16]> {
+pub(crate) fn target_of(chain: &[dispatch::ScopeRef]) -> Option<[u8; 16]> {
     let [t] = chain else { return None };
     if t.kind != ScopeKind::Tenant as i32 {
         return None;
@@ -135,8 +135,11 @@ pub const INNER_LIST: &str = "metadata.tenant_plugin_installations.list";
 /// The get's one path parameter.
 pub const PARAM_INSTALLATION_ID: &str = "installation_id";
 
-/// The read's caller (fields 3, 4 and 14), or `None` when they are absent or disagree (a host defect).
-fn reader_of(request: &DispatchRequest) -> Option<nv_stx_types::principal::PrincipalContext> {
+/// The read's caller (fields 3, 4 and 14), or `None` when they are absent or disagree (a host defect). (S4.19 task 1)
+/// The tenant reads ([`crate::tenants`]) take theirs the same way.
+pub(crate) fn reader_of(
+    request: &DispatchRequest,
+) -> Option<nv_stx_types::principal::PrincipalContext> {
     use nv_stx_types::principal::AuthorityScope;
     let authority = request.authority.as_ref()?.to_domain()?;
     let principal = request.principal.as_ref()?.to_domain()?;

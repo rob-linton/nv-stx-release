@@ -172,6 +172,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_USAGE_GET,
         ),
+        // S4.19 task 1: the tenant root's own tenant, get and list (read-only, owner-checked by CP-019 under the tenant
+        // limits read's scope; nv-stx5's yes of 18 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenants::OP_TENANTS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenants::OP_TENANTS_LIST,
+        ),
         // S5.8 slice 1 part E: one ingress group's read (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3; the
         // kernel mints its grant for CP-023 only)
         (
@@ -1673,6 +1685,7 @@ impl MetadataHandler for ProductHandler {
             limits::OP_TENANT_LIMITS_UPDATE => self.tenant_limits_update(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
+            tenants::OP_TENANTS_GET | tenants::OP_TENANTS_LIST => self.tenant_read(&id, request),
             // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
             ingress_groups::OP_INGRESS_GROUP_GET => {
                 ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
@@ -1863,6 +1876,8 @@ mod tenant_installation;
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S4.19 task 1: the tenant root's own tenant, get and list
+mod tenants;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare

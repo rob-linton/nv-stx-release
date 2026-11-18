@@ -302,7 +302,8 @@ fn s36_the_tenant_root_holds_exactly_the_installation_reads_and_no_role_does() {
             "{id} is held by no JSON role"
         );
     }
-    assert_eq!(catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.len(), 2);
+    // (S4.19 task 1) the set is these two and the tenant reads, exactly (pinned by name in the S4.19 test below)
+    assert_eq!(catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.len(), 4);
     for not in [
         "mgmt:tenants.plugin_installations.create",
         "mgmt:system.ingress_groups.read",
@@ -311,6 +312,87 @@ fn s36_the_tenant_root_holds_exactly_the_installation_reads_and_no_role_does() {
         "mgmt:tenants.plugin_installations.get.x",
         "mgmt:Tenants.plugin_installations.get",
         "",
+    ] {
+        assert!(!catalogue::tenant_root_holds(not), "{not}");
+    }
+}
+
+/// S4.19 task 1 (SEAM-14 owner nv-stx7's conditions 2 and 5). ALLOW: the two tenant reads, spelled here from their
+/// SEAM-17 operation names, are Tenant-scope, non-system-only rows of both catalogues, and the tenant root holds each
+/// implicitly; its closed set is exactly the S3.6 reads and these. DENY: no built-in role, in Rust or JSON, holds
+/// either; neighbours (`tenants.limits.get`, a prefix, a case variant, a create) are not held; and no system principal
+/// holds them today, the system root included (`system_permission` takes System-scope actions only), so a system
+/// caller's evaluate is the system deny.
+#[test]
+fn s419_t1_the_tenant_root_holds_exactly_the_tenant_reads_and_no_role_or_system_caller_does() {
+    use nv_stx_auth::rbac::{Permission, system_permission};
+    use nv_stx_types::id::PrincipalId;
+    use nv_stx_types::principal::PrincipalHome;
+    let reads = [
+        format!("mgmt:{}", "tenants.get"),
+        format!("mgmt:{}", "tenants.list"),
+    ];
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    for id in &reads {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .expect("the read is in actions.v1.json");
+        assert_eq!(row["scope_kind"], "tenant", "{id}");
+        assert_eq!(row["system_only"], false, "{id}");
+        let rust = catalogue::action(id).expect("the read is in the Rust catalogue");
+        assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
+        assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
+        assert!(catalogue::tenant_root_holds(id), "{id}");
+        assert!(
+            catalogue::BUILTIN_ROLES.iter().all(|r| !r.allows(id)),
+            "{id} is held by no role"
+        );
+        assert!(
+            roles["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a != id.as_str())),
+            "{id} is held by no JSON role"
+        );
+        let action: ActionId = id.parse().unwrap();
+        let root = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+        for system_root in [true, false] {
+            assert!(
+                matches!(
+                    system_permission(root, PrincipalHome::System, system_root, &action, &[], 0),
+                    Permission::Deny(_)
+                ),
+                "{id}: no system principal holds it (root {system_root})"
+            );
+        }
+    }
+    let mut set: Vec<&str> = catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.to_vec();
+    set.sort_unstable();
+    assert_eq!(
+        set,
+        [
+            "mgmt:tenants.get",
+            "mgmt:tenants.list",
+            "mgmt:tenants.plugin_installations.get",
+            "mgmt:tenants.plugin_installations.list",
+        ]
+    );
+    for not in [
+        "mgmt:tenants.limits.get",
+        "mgmt:tenants.create",
+        "mgmt:tenants",
+        "mgmt:tenants.get.x",
+        "mgmt:Tenants.get",
+        "mgmt:tenants.LIST",
     ] {
         assert!(!catalogue::tenant_root_holds(not), "{not}");
     }

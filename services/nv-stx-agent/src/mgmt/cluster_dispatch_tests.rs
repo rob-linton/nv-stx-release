@@ -670,6 +670,55 @@ fn s36_installation_reads_conceal_other_tenants_like_a_missing_one() {
     );
 }
 
+/// S4.19 task 1, ALLOW (tenancy; SEAM-03 owner nv-stx5's C2): the tenant get on the caller's own tenant and the list
+/// target `[the caller's home tenant]` from the session, the tenant never a path parameter, with no If-Match and no
+/// idempotency binding (read rows).
+#[test]
+fn s419_t1_tenant_reads_target_the_callers_own_tenant() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_text();
+    let g = read_outer(&session(), &format!("/v1/tenants/{t}")).unwrap();
+    let l = read_outer(&session(), "/v1/tenants").unwrap();
+    for (r, op) in [(&g, "tenants.get"), (&l, "tenants.list")] {
+        assert_eq!(r.operation, op);
+        assert_eq!(r.target_chain.len(), 1, "{op}");
+        assert_eq!(r.target_chain[0].kind, ScopeKind::Tenant as i32);
+        assert_eq!(r.target_chain[0].id, TENANT.to_vec());
+        assert!(r.path_params.is_empty(), "{op}");
+        assert!(r.if_match.is_none() && r.idempotency.is_none() && r.body.is_empty());
+        assert_eq!(r.principal_state_generation, PSG);
+    }
+}
+
+/// S4.19 task 1, DENY (tenancy; nv-stx7's conditions 1 and 5; nv-stx5's C2): B's get on A's tenant ID answers exactly
+/// what a tenant ID that names no tenant answers, and so does a malformed one: the concealed not-found, before anything
+/// is built or sent. A system principal reaching the tenant target directly is the system deny, never that 404 (its
+/// own path asks storage's evaluate first, `cluster_dispatch_system_tests`).
+#[test]
+fn s419_t1_b_on_as_tenant_is_exactly_a_missing_tenant() {
+    let missing_tenant = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    let missing = read_outer(&session(), &format!("/v1/tenants/{missing_tenant}")).unwrap_err();
+    assert_eq!(missing, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+    let a = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
+    assert_eq!(
+        read_outer(&session(), &format!("/v1/tenants/{a}")).unwrap_err(),
+        missing,
+        "B on A's path"
+    );
+    assert_eq!(
+        read_outer(&session(), "/v1/tenants/tn_zzzzzzzzzzzzzzzzzzzzzzzzzz").unwrap_err(),
+        missing,
+        "a malformed tenant ID"
+    );
+    let own = TenantId::from_bytes(TENANT).unwrap().to_text();
+    for path in [format!("/v1/tenants/{own}"), "/v1/tenants".to_owned()] {
+        assert_eq!(
+            read_outer(&system_session(), &path).unwrap_err(),
+            Refused::Code(auz::AUZ_DENIED),
+            "{path}"
+        );
+    }
+}
+
 /// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
 /// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
 /// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.

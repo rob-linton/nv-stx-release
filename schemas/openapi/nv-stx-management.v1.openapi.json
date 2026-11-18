@@ -3579,6 +3579,38 @@
         ],
         "type": "object"
       },
+      "TenantList": {
+        "additionalProperties": false,
+        "description": "The tenants the caller is admitted to (S4.19 task 1, WP-D3-19): for a tenant caller exactly one, its own home tenant, as a TenantView. Carries nothing of another tenant: no count, no continuation. A super administrator's list of all tenants is planned (501 ERR_FEATURE_PLANNED)",
+        "properties": {
+          "tenants": {
+            "items": { "$ref": "#/components/schemas/TenantView" },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": ["tenants"],
+        "type": "object"
+      },
+      "TenantView": {
+        "additionalProperties": false,
+        "description": "One tenant as its Active root reads it (S4.19 task 1, WP-D3-19; SEAM-14 §3.3 TenantRecord 0x01): exactly the tenant's ID, its canonical name (SEAM-02 §3.3 TenantName), its state by name, its root principal's ID and its state generation (a JSON decimal string). No other principal, secret reference, limit or usage",
+        "properties": {
+          "name": {
+            "maxLength": 63,
+            "minLength": 1,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+            "type": "string"
+          },
+          "root_principal": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["active", "suspended", "deleted"], "type": "string" },
+          "state_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["tenant_id", "name", "state", "root_principal", "state_generation"],
+        "type": "object"
+      },
       "TrustPolicyDocument": {
         "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)",
         "type": "object"
@@ -7890,6 +7922,85 @@
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
+    },
+    "/v1/tenants": {
+      "get": {
+        "operationId": "tenants.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantList" } }
+            },
+            "description": "The caller's own tenant"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The tenants the caller is admitted to (S4.19 task 1, WP-D3-19; SEAM-14 §3.22; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenants.list in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A tenant's Active root, at its session's principal state generation (the tenant root's implicit mgmt:tenants.list, held by no role), gets exactly one item, its own home tenant as a TenantView, and nothing of another tenant: no count, no continuation. Any other tenant principal (a non-root, a stale session) is 403 AUZ_DENIED, never an empty list. A system principal is authorized by storage's System evaluate first: one holding the action gets 501 ERR_FEATURE_PLANNED (the super administrator's list of all tenants needs a system-scope tenant scan that does not exist yet), any other the system deny, 403 AUZ_DENIED. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "x-nv-stx-action": "mgmt:tenants.list",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}": {
+      "get": {
+        "operationId": "tenants.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantView" } }
+            },
+            "description": "The tenant",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<state_generation>\"`, the tenant's state generation",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One tenant (S4.19 task 1, WP-D3-19; SEAM-14 §3.3 TenantRecord 0x01, §3.22; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenants.get in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.get, held by no role): another tenant's principal, a non-root, a stale session, an unknown tenant ID and a malformed one are the same concealed 404. A system principal is authorized by storage's System evaluate first and its path ID is never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. The view is exactly tenant_id, name, state, root_principal and state_generation. No query parameters (any query is 422 MGT_FIELD_INVALID). The ETag is the tenant's state generation, \"r<state_generation>\"",
+        "x-nv-stx-action": "mgmt:tenants.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/tenants/{tenant_id}/limits": {
       "get": {

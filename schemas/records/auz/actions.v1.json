@@ -85,6 +85,26 @@
       "data_access": false
     },
     {
+      "id": "mgmt:tenants.get",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:tenants.list",
+      "plane": "mgmt",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:namespaces.observability.metrics.get",
       "plane": "mgmt",
       "scope_kind": "namespace",

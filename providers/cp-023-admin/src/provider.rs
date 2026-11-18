@@ -229,6 +229,10 @@ pub fn route(
         crate::tenant_installation::GET_OPERATION | crate::tenant_installation::LIST_OPERATION => {
             crate::tenant_installation::read(&request, forward)
         }
+        // S4.19 task 1: the tenant root's own tenant, get and list (decided by CP-019, tenants module docs)
+        crate::tenants::GET_OPERATION | crate::tenants::LIST_OPERATION => {
+            crate::tenants::read(&request, forward)
+        }
         _ => return handle(family, method, body),
     };
     Ok(prost::Message::encode_to_vec(&answer))

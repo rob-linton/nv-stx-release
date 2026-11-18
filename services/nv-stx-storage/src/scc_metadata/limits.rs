@@ -66,7 +66,7 @@ const TENANT_LIMITS_OPERATION: &str = "tenants.limits.update";
 const TENANT_LIMITS_ACTION: u32 = 100;
 
 /// The `[tenant]` a request's `target_chain` names, or `None` for any other chain.
-fn tenant_of(chain: &[dispatch::ScopeRef]) -> Option<nv_stx_types::id::TenantId> {
+pub(super) fn tenant_of(chain: &[dispatch::ScopeRef]) -> Option<nv_stx_types::id::TenantId> {
     use nv_stx_mgmt_api::dispatch::ScopeKind;
     let [t] = chain else { return None };
     if t.kind != ScopeKind::Tenant as i32 {
@@ -136,7 +136,7 @@ fn mint_grant(
     }
 }
 
-fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+pub(super) fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id)
         .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
         .unwrap_or(DispatchResponse {
@@ -147,8 +147,9 @@ fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
         })
 }
 
-/// A storage-kernel CommitId (SEAM-02 kind 0x0013): a limits scope's reconcile identity, also for a read.
-fn mint_commit() -> Result<nv_stx_types::id::CommitId, ErrorCode> {
+/// A storage-kernel CommitId (SEAM-02 kind 0x0013): a limits scope's reconcile identity, also for a read (and for the
+/// S4.19 task 1 tenant reads, [`super::tenants`]).
+pub(super) fn mint_commit() -> Result<nv_stx_types::id::CommitId, ErrorCode> {
     let mut entropy = crate::exec::entropy::OsEntropy::new();
     nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::CommitKind>(
         &mut entropy,
@@ -164,8 +165,9 @@ impl ProductHandler {
         Ok(self.own.admitted_now().ok())
     }
 
-    /// The grant for a read or a write of `tenant`'s document (`namespace` `None`) or a namespace's.
-    fn limits_grant(
+    /// The grant for a read or a write of `tenant`'s document (`namespace` `None`) or a namespace's. (S4.19 task 1) The
+    /// tenant reads ([`super::tenants`]) take the tenant target's.
+    pub(super) fn limits_grant(
         &self,
         tenant: nv_stx_types::id::TenantId,
         namespace: Option<nv_stx_types::id::NamespaceId>,

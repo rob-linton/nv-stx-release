@@ -20,5 +20,7 @@ pub mod provider;
 pub mod role_bindings;
 pub mod security_profile;
 pub mod tenant_installation;
+/// S4.19 task 1: the tenant reads (`tenants.get`, `tenants.list`), decided by CP-019.
+pub mod tenants;
 
 pub use provider::serve_listener;

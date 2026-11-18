@@ -55,14 +55,26 @@ pub const ACTION_TENANT_LIMITS_UPDATE: &str = "mgmt:tenants.limits.update";
 pub const ACTION_TENANT_PLUGIN_INSTALLATIONS_GET: &str = "mgmt:tenants.plugin_installations.get";
 /// (S3.6 task 1) The tenant installation list: `mgmt:` + SEAM-17 `tenants.plugin_installations.list`, as the get.
 pub const ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST: &str = "mgmt:tenants.plugin_installations.list";
+/// (S4.19 task 1; SEAM-14 owner nv-stx7's yes, conditions 1-7) One tenant's own record: `mgmt:` + SEAM-17
+/// `tenants.get`. Scope Tenant, not system-only, held by no role: only the tenant's Active root holds it, implicitly
+/// ([`TENANT_ROOT_IMPLICIT_ACTIONS`]). No System role holds it either (none of the §3.22 super administrator's or
+/// `system.read-only`'s rows is in [`BUILTIN_ROLES`] yet, and [`crate::rbac::system_permission`] takes System-scope
+/// actions only), so a system principal's evaluate is the system deny until SEAM-14 grants one.
+pub const ACTION_TENANTS_GET: &str = "mgmt:tenants.get";
+/// (S4.19 task 1) The tenant list: `mgmt:` + SEAM-17 `tenants.list`, as the get (a tenant caller's list is its own
+/// home tenant only).
+pub const ACTION_TENANTS_LIST: &str = "mgmt:tenants.list";
 
 /// (S3.6 task 1; nv-stx7's condition 2) The tenant root's closed implicit set, the tenant-scope twin of the system root's
 /// implicit `system.infrastructure-admin` set: the actions the tenant's Active root holds with no binding, and the only
 /// ones. Matched exactly ([`tenant_root_holds`]); no role holds them. The decision that the caller IS that root is
 /// CP-019's owner check (the TenantRecord's `root_principal`, at the session's generation), never this table's.
+/// (S4.19 task 1) Plus the tenant reads.
 pub static TENANT_ROOT_IMPLICIT_ACTIONS: &[&str] = &[
     ACTION_TENANT_PLUGIN_INSTALLATIONS_GET,
     ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST,
+    ACTION_TENANTS_GET,
+    ACTION_TENANTS_LIST,
 ];
 
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
@@ -182,6 +194,24 @@ pub static ACTIONS: &[ActionRow] = &[
     },
     ActionRow {
         id: ACTION_TENANT_PLUGIN_INSTALLATIONS_LIST,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANTS_GET,
+        scope_kind: ScopeKind::Tenant,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANTS_LIST,
         scope_kind: ScopeKind::Tenant,
         system_only: false,
         requires_reason: false,

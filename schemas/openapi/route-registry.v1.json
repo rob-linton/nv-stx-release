@@ -3033,6 +3033,60 @@
         },
         "problems": [400, 401, 404, 421, 422, 500, 503]
       }
+    },
+    {
+      "operation": "tenants.list",
+      "method": "GET",
+      "path_template": "/v1/tenants",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.list" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B05",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "TenantList",
+      "openapi": {
+        "summary": "The tenants the caller is admitted to (S4.19 task 1, WP-D3-19; SEAM-14 §3.22; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenants.list in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A tenant's Active root, at its session's principal state generation (the tenant root's implicit mgmt:tenants.list, held by no role), gets exactly one item, its own home tenant as a TenantView, and nothing of another tenant: no count, no continuation. Any other tenant principal (a non-root, a stale session) is 403 AUZ_DENIED, never an empty list. A system principal is authorized by storage's System evaluate first: one holding the action gets 501 ERR_FEATURE_PLANNED (the super administrator's list of all tenants needs a system-scope tenant scan that does not exist yet), any other the system deny, 403 AUZ_DENIED. No query parameters (any query is 422 MGT_FIELD_INVALID). No ETag",
+        "success": { "status": 200, "description": "The caller's own tenant" },
+        "problems": [400, 401, 403, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.get",
+      "method": "GET",
+      "path_template": "/v1/tenants/{tenant_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B05",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "TenantView",
+      "openapi": {
+        "summary": "One tenant (S4.19 task 1, WP-D3-19; SEAM-14 §3.3 TenantRecord 0x01, §3.22; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenants.get in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The tenant's Active root only, at its session's principal state generation (the tenant root's implicit mgmt:tenants.get, held by no role): another tenant's principal, a non-root, a stale session, an unknown tenant ID and a malformed one are the same concealed 404. A system principal is authorized by storage's System evaluate first and its path ID is never read: one holding the action gets 501 ERR_FEATURE_PLANNED (never a 404), any other the system deny, 403 AUZ_DENIED. The view is exactly tenant_id, name, state, root_principal and state_generation. No query parameters (any query is 422 MGT_FIELD_INVALID). The ETag is the tenant's state generation, \"r<state_generation>\"",
+        "success": {
+          "status": 200,
+          "description": "The tenant",
+          "headers": [{ "name": "ETag", "description": "`\"r<state_generation>\"`, the tenant's state generation" }]
+        },
+        "problems": [400, 401, 403, 404, 421, 422, 500, 501, 503]
+      }
     }
   ]
 }

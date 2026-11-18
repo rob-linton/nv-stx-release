@@ -1015,3 +1015,80 @@ fn s42b_deny_a_system_principal_on_every_other_tenant_or_namespace_row() {
         assert!(h.seen.lock().unwrap().is_empty());
     }
 }
+
+/// S4.19 task 1: the tenant get's path for `tenant` and the list's (`None`).
+fn tenants_path(tenant: Option<&str>) -> String {
+    tenant.map_or_else(|| "/v1/tenants".to_owned(), |t| format!("/v1/tenants/{t}"))
+}
+
+/// S4.19 task 1, DENY (SEAM-14 owner nv-stx7's condition 5): a system principal that HOLDS the action (storage's
+/// System evaluate answers `ALLOW`) gets `ERR_FEATURE_PLANNED` (501) on both the get and the list, after exactly one
+/// evaluate for the row's own action, and never the concealed not-found: on the get of a tenant ID that names no tenant
+/// and of a malformed one alike, the path's ID is never read. Nothing is sent to CP-023.
+#[test]
+fn s419_t1_an_authorized_system_principal_gets_planned_never_a_404() {
+    let real = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    let unknown = TenantId::from_bytes([0x7E; 16]).unwrap().to_text();
+    for (tenant, action) in [
+        (Some(real.as_str()), "mgmt:tenants.get"),
+        (Some(unknown.as_str()), "mgmt:tenants.get"),
+        (Some("tn_zzzzzzzzzzzzzzzzzzzzzzzzzz"), "mgmt:tenants.get"),
+        (None, "mgmt:tenants.list"),
+    ] {
+        let path = tenants_path(tenant);
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(err::ERR_FEATURE_PLANNED), "{path}");
+        assert_ne!(refused, Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(rendered(err::ERR_FEATURE_PLANNED).0, 501);
+        assert_eq!(s.asks(), 1, "{path}");
+        assert_eq!(s.asked.lock().unwrap()[0].1.action.as_str(), action);
+        assert!(h.seen.lock().unwrap().is_empty(), "nothing sent to CP-023");
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1, DENY (nv-stx7's condition 5): a system principal WITHOUT the action (storage answers `CONCEALED`, as it
+/// does for every system principal today: no System role holds a Tenant-scope action) gets the system deny, the
+/// `AUZ_DENIED` 403 problem byte for byte, on both routes; never a 404. Nothing is sent to CP-023.
+#[test]
+fn s419_t1_an_unauthorized_system_principal_gets_the_system_deny() {
+    let real = TenantId::from_bytes([0x61; 16]).unwrap().to_text();
+    for tenant in [Some(real.as_str()), None] {
+        let path = tenants_path(tenant);
+        let (_, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+        let i = input(&path, &params, None);
+        let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Concealed], never);
+        let refused = r.unwrap_err();
+        assert_eq!(refused, Refused::Code(auz::AUZ_DENIED), "{path}");
+        let shown = rendered(auz::AUZ_DENIED);
+        assert_eq!(shown.0, 403);
+        assert_ne!(shown, rendered(err::ERR_CONCEALED_NOT_FOUND));
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// S4.19 task 1, ALLOW (tenancy): a tenant caller's list asks storage no System evaluate and dispatches to CP-023 the
+/// list of exactly `[its own home tenant]`, the one tenant it is admitted to, with no path parameter, no key and no
+/// If-Match; CP-023's answer comes back.
+#[test]
+fn s419_t1_a_tenant_callers_list_is_its_own_home_tenant_only() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let path = tenants_path(None);
+    let i = input(&path, &[], None);
+    let (r, h, s) = run(&tenant, &i, vec![], never);
+    assert!(matches!(r.unwrap(), Routed::Ok(200, _, _)));
+    assert_eq!(s.asks(), 0, "no System evaluate for a tenant caller");
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "tenants.list");
+    assert_eq!(seen[0].target_chain.len(), 1);
+    assert_eq!(seen[0].target_chain[0].kind, ScopeKind::Tenant as i32);
+    assert_eq!(seen[0].target_chain[0].id, [0x61; 16].to_vec());
+    assert!(seen[0].path_params.is_empty() && seen[0].idempotency.is_none());
+    assert!(seen[0].if_match.is_none());
+}

@@ -333,6 +333,88 @@ impl ClusterDispatch {
     }
 }
 
+impl ClusterDispatch {
+    /// (S4.19 task 1; SEAM-14 owner nv-stx7's condition 5) A system principal's `tenants.get` or `tenants.list`
+    /// ([`super::TENANT_READS`]): storage's System evaluate for the row's action, then the answer; nothing is ever sent
+    /// to CP-023 and the path's tenant ID is never read (so nothing says whether it exists).
+    ///
+    /// - Storage's explicit `ALLOW` (the §3.22 super administrator, or `system.read-only`, once SEAM-14 grants either
+    ///   the action): `ERR_FEATURE_PLANNED` (501), since the system-scope tenant scan does not exist yet. Today no System
+    ///   role holds a Tenant-scope action (`rbac::system_permission`), so storage answers every system principal
+    ///   `CONCEALED`.
+    /// - `CONCEALED`: the system deny `AUZ_DENIED`, the same 403 a refused System row gets; never the concealed
+    ///   not-found. `STALE` and `UNAVAILABLE` as [`Self::run_system`] answers them.
+    /// - Several `If-Match` tags (412), a session of another audience and a restricted session (`AUZ_DENIED`) are refused
+    ///   before storage is asked.
+    pub(super) fn system_tenant_read(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Refused {
+        // SEAM-17 INV-MGT-11: several tags are 412 on every row; the row has no revision rule
+        if input.if_match.is_err() {
+            return Refused::Code(err::ERR_REVISION_CONFLICT);
+        }
+        let Audience::ClusterMgmt(cluster) = session.audience else {
+            return Refused::Code(auz::AUZ_DENIED);
+        };
+        // nv-stx7's R6 (SEAM-14 §3.8 check 6): a restricted session's restriction never admits a product row
+        if session.restriction != Restriction::None {
+            return Refused::Code(auz::AUZ_DENIED);
+        }
+        let action = match input.row.operation.0 {
+            "tenants.get" => nv_stx_auth::catalogue::ACTION_TENANTS_GET,
+            "tenants.list" => nv_stx_auth::catalogue::ACTION_TENANTS_LIST,
+            _ => return Refused::Code(err::ERR_INTERNAL),
+        };
+        let Ok(action) = action.parse::<ActionId>() else {
+            return Refused::Code(err::ERR_INTERNAL);
+        };
+        // SEAM-14 INV-AUZ-22: only storage's explicit ALLOW, its echo checked, is permission
+        match evaluate::authorize_system(
+            &*self.storage,
+            request,
+            session,
+            reresolve,
+            &action,
+            cluster,
+        ) {
+            Ok(_) => {
+                // SEAM-17 INV-MGT-34: (nv-stx7's condition 5) the super administrator's answer is planned, never a 404
+                tracing::info!(
+                    action = %action.as_str(),
+                    code = %err::ERR_FEATURE_PLANNED,
+                    "cluster dispatch: an authorized system principal's tenant read; the system-scope scan is planned"
+                );
+                Refused::Code(err::ERR_FEATURE_PLANNED)
+            }
+            Err(SystemRefused::Concealed) => {
+                tracing::info!(
+                    cause = "evaluate_concealed",
+                    action = %action.as_str(),
+                    code = %auz::AUZ_DENIED,
+                    "cluster dispatch: storage refused a system principal's tenant read; answered as the system deny"
+                );
+                Refused::Code(auz::AUZ_DENIED)
+            }
+            Err(SystemRefused::Stale) => {
+                // a second STALE on a read: the session's 401, as the system reads' system_permit answers it
+                tracing::info!(
+                    action = %action.as_str(),
+                    "cluster dispatch: the principal moved twice during a system principal's tenant read"
+                );
+                Refused::Unauthenticated(auz::AUZ_TOKEN_INVALID)
+            }
+            Err(SystemRefused::Code(code)) if is_session_refusal(code) => {
+                Refused::Unauthenticated(code)
+            }
+            Err(SystemRefused::Code(code)) => Refused::Code(code),
+        }
+    }
+}
+
 /// A re-resolve's refusal of the session, or a second `STALE`: the 401 of its code, as the session check's own.
 fn is_session_refusal(code: ErrorCode) -> bool {
     [

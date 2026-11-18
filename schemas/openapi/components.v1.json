@@ -2579,6 +2579,33 @@
           }
         }
       },
+      "TenantView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One tenant as its Active root reads it (S4.19 task 1, WP-D3-19; SEAM-14 §3.3 TenantRecord 0x01): exactly the tenant's ID, its canonical name (SEAM-02 §3.3 TenantName), its state by name, its root principal's ID and its state generation (a JSON decimal string). No other principal, secret reference, limit or usage",
+        "required": ["tenant_id", "name", "state", "root_principal", "state_generation"],
+        "properties": {
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" },
+          "state": { "type": "string", "enum": ["active", "suspended", "deleted"] },
+          "root_principal": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "TenantList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The tenants the caller is admitted to (S4.19 task 1, WP-D3-19): for a tenant caller exactly one, its own home tenant, as a TenantView. Carries nothing of another tenant: no count, no continuation. A super administrator's list of all tenants is planned (501 ERR_FEATURE_PLANNED)",
+        "required": ["tenants"],
+        "properties": {
+          "tenants": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": { "$ref": "#/components/schemas/TenantView" }
+          }
+        }
+      },
       "LimitsPatch": {
         "type": "object",
         "additionalProperties": false,
