@@ -575,6 +575,9 @@ impl Node {
             link: Box::new(|e, c| super::super::read_link(&node, CAP, e, c)),
             given_up: Arc::default(),
             left: Arc::default(),
+            // a node never released (#2968's design B: no release-era carrier, the gate unread)
+            reconcile: crate::exec::bench_replay::Reconcile::default(),
+            held: crate::exec::bench_replay::HeldRecords::default(),
         };
         let mut n = 0u16;
         let case = self.case;
