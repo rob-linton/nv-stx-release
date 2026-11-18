@@ -346,6 +346,7 @@ message AuditDetails {
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
+    KmsUnsealShareSubmitted kms_unseal_share_submitted = 262146;      // 0x00040002, SEAM-22 (WP-D3-14 task 5)
   }
 }
 
@@ -495,6 +496,21 @@ message MgtDevFault {
   uint64 max_hits = 10;                         // arm: 1-1000000, else 0
   bytes request_id = 11;                        // 16 B, the nvcc/1 request, or empty (disarm_all)
   uint32 removed = 12;                          // disarm_all: the arms storage removed (>= 1), else 0
+}
+
+// kms.unseal.share_submitted (WP-D3-14 task 5; SEAM-22 §3.14): an officer unseal share submitted to this card's KMS at
+// node authority, written by the agent after the KMS answered or could not be reached. Never a share byte, the share's
+// length or anything derived from it. outcome 1-7 is the KMS's answer (held, threshold and seal_state as it answered;
+// an unsealed KMS holds no share, so held is 0); 8 and 9 had no readable answer (held, threshold, seal_state 0).
+message KmsUnsealShareSubmitted {
+  MgtCommon common = 1;                         // required
+  uint32 outcome = 2;                           // 1 accepted, 2 malformed_share, 3 not_an_officer, 4 already_submitted,
+                                                // 5 commitment_mismatch, 6 already_unsealed, 7 unseal_failed,
+                                                // 8 dependency_unavailable (no answer), 9 answer_invalid (unreadable)
+  uint32 held = 3;                              // outcome 1-7: 0..=threshold, distinct shares the KMS holds; else 0
+  uint32 threshold = 4;                         // outcome 1-7: 1-16, the manifest's k; else 0
+  uint32 seal_state = 5;                        // outcome 1-7: 1 sealed, 2 unsealed (held 0); else 0
+  bytes member_id = 6;                          // 16 B, the KMS member when known; else empty
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
@@ -899,13 +915,14 @@ enum TopMembershipStatus {
 // partition 0), written by CP-019 in the transaction that makes the change. Counts only: never a bucket, object key or
 // ack. Field rules by status:
 // - PROVISIONAL (another member released it): member, cluster_epoch >= 1, release_tso >= 1, released_by (never
-//   member) and pending_buckets; late_published and dropped are 0.
+//   member) and pending_buckets; late_published, dropped, superseded and held_unresolved are 0.
 // - FINAL (the member's return): member, the release's cluster_epoch, release_tso and released_by, plus
-//   late_published and dropped; a FINAL without a PROVISIONAL may omit the release's fields (M6b-2).
+//   late_published, dropped, superseded and held_unresolved: each covered ack is counted exactly once, in one of
+//   the four; a FINAL without a PROVISIONAL may omit the release's fields (M6b-2).
 // - DECLARED (S6.23 M9-2, a cluster administrator's declare): member and the cluster_epoch it was written at (>= 1).
 //   It names no release, so the release-only fields mean nothing here and stay unset: released_by is empty, and
-//   release_tso, pending_buckets, late_published and dropped are 0. A decoder refuses a DECLARED record that carries
-//   any of them.
+//   release_tso, pending_buckets, late_published, dropped, superseded and held_unresolved are 0. A decoder refuses a
+//   DECLARED record that carries any of them.
 // - DRAINING and REMOVED (S6.23 M9-2b, nv-stx3's R28: a cluster administrator's drain or remove): as DECLARED, the
 //   member and the record's cluster_epoch after the change (>= 1), every release field unset and every count 0. The
 //   member's own Draining -> Drained change writes no record.
@@ -920,6 +937,11 @@ message TopMembershipChanged {
   bytes released_by = 8;                        // 16 B, the releasing member's NodeId, never member; required in
                                                 // PROVISIONAL (a FINAL without a PROVISIONAL may omit the release's
                                                 // fields, M6b-2)
+  uint32 superseded = 9;                        // FINAL only: covered acks withdrawn because a newer committed version
+                                                // superseded them (CP-019 commit order); else 0
+  uint32 held_unresolved = 10;                  // FINAL only: covered acks held unpublished because their key's head
+                                                // was emptied by a DELETE with no order stamp (an older binary's), so
+                                                // they cannot be ordered against it; else 0
 }
 
 // --- SEAM-16 members ---

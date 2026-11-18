@@ -1,0 +1,60 @@
+# DEVELOPMENT ONLY (D24): fsp01 as a single-node topology with single-member probes, for
+# `nv-stx-scenarios probes run --config <this file>` or `scenario run --probes <this file>` (WP-D4-02 task 2).
+# One member is never multi-card evidence: a quorum of one proves nothing about quorum (SEAM-01 §3.20).
+#
+# Replace every <...> before use. Commands are argv lists, never shell strings; a card read goes through the
+# caller's ssh. The token files must be 0600 and are read, never printed. Tests parse this file
+# (probes::tests::the_fsp01_example_parses_and_runs), so keep it valid TOML for the probes config.
+
+timeout_ms = 10000
+
+# The card's PD serves only its loopback: add PD's TLS flags to the curl argv when the bed's PD serves TLS.
+not_applicable = [
+    "kms-quorum",       # no KMS quorum status command on fsp01 yet; format: {"up": <voters up>, "leader": "<id>"|null}
+    "verifier-feed",    # no verifier feed on fsp01 yet; format: the feed age in seconds, one number on stdout
+    "haproxy-backends", # no HAProxy in front of fsp01; format: `show stat` CSV, `backends = [...]` must be UP
+    "switch-links",     # no switch: port-to-port loopback; format: `ip -br link show`, `ports = [...]` must be UP
+]
+
+# The top-level [mgmt] serves the console-channel probe.
+[mgmt]
+url = "https://<fsp01-bf3 management address>:<port>"
+ca = "<path to the management CA PEM>"
+token_file = "<path to a 0600 session token file>"
+
+[driver_host]
+argv = ["ssh", "-F", "<ssh config>", "-O", "check", "fsp01"]
+
+[console_channel]
+binding_id = "cb_replace_me"
+
+[tikv_pd]
+members_argv = ["ssh", "-F", "<ssh config>", "fsp01-bf3", "curl", "-sf", "-m", "5", "http://127.0.0.1:2379/pd/api/v1/members"]
+stores_argv = ["ssh", "-F", "<ssh config>", "fsp01-bf3", "curl", "-sf", "-m", "5", "http://127.0.0.1:2379/pd/api/v1/stores"]
+
+[data_disk]
+argv = ["ssh", "-F", "<ssh config>", "fsp01-bf3", "findmnt", "-n", "-o", "SOURCE,FSTYPE,TARGET", "/mnt/kingston1tb"]
+
+# The one required member. Its readiness, thermal guard and clock offset are recorded as
+# agent-readiness@fsp01-bf3, thermal-guard@fsp01-bf3 and clock-offset@fsp01-bf3.
+[[member]]
+name = "fsp01-bf3"
+require_data = false
+
+[member.mgmt]
+url = "https://<fsp01-bf3 management address>:<port>"
+ca = "<path to the management CA PEM>"
+token_file = "<path to a 0600 session token file>"
+
+[member.thermal_guard]
+argv = ["ssh", "-F", "<ssh config>", "fsp01-bf3", "<scratch dir>/card-guard", "probe", "--def", "<scratch dir>/guard-def.json"]
+
+[member.clock_offset]
+argv = ["ssh", "-F", "<ssh config>", "fsp01-bf3", "date", "+%s.%N"]
+
+# expected_pd and expected_tikv default to the member count (1 here): healthy with the one PD member and the one
+# TiKV store up.
+[tikv_pd_quorum]
+members_argv = ["ssh", "-F", "<ssh config>", "fsp01-bf3", "curl", "-sf", "-m", "5", "http://127.0.0.1:2379/pd/api/v1/members"]
+health_argv = ["ssh", "-F", "<ssh config>", "fsp01-bf3", "curl", "-sf", "-m", "5", "http://127.0.0.1:2379/pd/api/v1/health"]
+stores_argv = ["ssh", "-F", "<ssh config>", "fsp01-bf3", "curl", "-sf", "-m", "5", "http://127.0.0.1:2379/pd/api/v1/stores"]

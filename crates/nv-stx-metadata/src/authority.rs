@@ -476,6 +476,14 @@ pub const OP_DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
 /// only the maintenance scope ([`MetadataScope::for_maintenance`]): [`MetadataScope::from_verified`] refuses it, so it
 /// never publishes, deletes or reads as a request.
 pub const OP_PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
+/// (S4.12b part (b), SEAM-14/SEAM-15 owner nv-stx7's yes of 17 November 2026, condition 1, pilot allocation; 0x7F02 is
+/// held by #2873) `ScrubOpen` (0x7F03): internal, no `S3OperationId`; the operation of the kernel's storage-minted
+/// scrub-open context (`mint_scrub_open_context`), under which the parity scrub opens one sealed stripe member to verify
+/// it before repair. Equal to the kernel's `op::SCRUB_OPEN`; the SEAM-07 §3.9 row is owed in the daily docs PR. Like
+/// [`OP_PARITY_SCRUB`] it opens only [`ScopePurpose::ParityScrub`] ([`MetadataScope::for_maintenance`]), which stays
+/// read-only but for a repair's switch; [`MetadataScope::from_verified`] refuses it, and the gate pairs the purpose
+/// with these two operations both ways.
+pub const OP_SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
 /// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
 pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
     OP_PUT_FOLDER_SECURITY,
@@ -580,11 +588,12 @@ impl MetadataScope {
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (`BucketAdmin` is built only by
     /// [`MetadataScope::for_bucket_admin`]; the other purposes are deferred, §3.7a), and for a scrub context
-    /// ([`OP_PARITY_SCRUB`]), which opens only the maintenance scope.
+    /// ([`OP_PARITY_SCRUB`]) or a scrub-open context ([`OP_SCRUB_OPEN`]), each of which opens only the maintenance scope.
     pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's condition 2, 16 November 2026) the scrub context is read-only by enforcement: it never
         // opens a request scope, so no publication, delete or write guard runs under it
-        if ctx.operation() == OP_PARITY_SCRUB {
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context opens no request scope either
+        if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
@@ -704,12 +713,39 @@ impl MetadataScope {
         // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's rulings M1 and L2, 16 November 2026) the scrub context is told
         // apart by its operation alone; that is sound because only the kernel's `mint_scrub_context` mints a context
         // of `OP_PARITY_SCRUB` (every other kernel mint refuses it, L2), so no request context reaches this purpose
-        let purpose = if ctx.operation() == OP_PARITY_SCRUB {
+        // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) a scrub-open context, minted only by
+        // `mint_scrub_open_context`, opens ParityScrub too and nothing else
+        let purpose = if ctx.operation() == OP_PARITY_SCRUB || ctx.operation() == OP_SCRUB_OPEN {
             ScopePurpose::ParityScrub
         } else {
             ScopePurpose::GcPlanning
         };
         Self::build(parts, purpose, Some(ctx.operation()))
+    }
+
+    /// (S4.12b part (b)) A test scope of `purpose` carrying `operation`, in `tenant`'s `namespace`: the gate's tests pair
+    /// `ParityScrub` with each operation and each scrub operation with another purpose, which no product constructor
+    /// builds. Never a product path and never evidence of authority.
+    #[cfg(test)]
+    pub(crate) fn for_test_operation(
+        purpose: ScopePurpose,
+        operation: Option<OperationCode>,
+        tenant: TenantId,
+        namespace: NamespaceId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            purpose,
+            operation,
+        )
     }
 
     /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,
@@ -1471,7 +1507,9 @@ impl MetadataScope {
     /// the authenticated peer's node, kind and index (never the request's own field, unchecked), `commit` its reconcile
     /// identity (self-marked: the idempotency record names it). The store admits under it only what
     /// [`ScopePurpose::LbAdapter`] names ([`crate::scope_gate`]): outbox partition 0 (event insert-if-absent, head get
-    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent) and the NsPolicy stripe 0 get.
+    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent; and (S4.21 task 5) the retention
+    /// bound's guarded point delete of one such meter row read in the same transaction, beside its own insert) and the
+    /// NsPolicy stripe 0 get.
     ///
     /// **Sealed door.** Compiled only with the `mint-lb-meter` feature, which `layers.toml` `[mint]` grants to CP-019
     /// alone (`check-layers`, SEAM-01 INV-WS-40); CP-019 calls it only inside its adapter's meter path, after the §3.16
@@ -2427,7 +2465,26 @@ macro_rules! publication_record {
     };
 }
 
-publication_record!(ObjectHead, ObjectHeadKey, FAMILY_OBJECT_HEAD);
+impl Record for ObjectHead {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_OBJECT_HEAD;
+    const SCHEMA_ID: u16 = <ObjectHead as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = bodies::SCHEMA_VERSION;
+    type Key = ObjectHeadKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, bodies::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn required_caps(&self) -> Vec<u16> {
+        // SEAM-03 INV-MD-39: S6.23, md.cleared_at travels with a non-zero field 10, so a reader that predates the stamp
+        // refuses the head naming the capability it lacks; an unstamped head's header is unchanged
+        ObjectHead::required_caps(self)
+    }
+}
 impl Record for ObjectVersion {
     const DOMAIN: DomainClass = DomainClass::Namespace;
     const FAMILY: u8 = FAMILY_OBJECT_VERSION;
@@ -5408,6 +5465,39 @@ pub fn consumer_read_classes(
     Ok(requested.to_vec())
 }
 
+/// SEAM-03 §3.12 the registration rule of [`GuardedTxn::register_outbox_consumer`], shared with CP-019's start-time
+/// pass: over `stored` (the consumer's OutboxConsumer `0x72` row in one partition, `None` when absent), the row to
+/// write, or `None` when a registration of the same classes is already stored (it is kept: its cursor and fence stay).
+/// A new row has `acked_order` 0, fence 1 and the class names sorted without duplicates.
+///
+/// # Errors
+/// `MD_CONFLICT` for a stored registration of other classes (a consumer's classes never change in place).
+pub fn consumer_registration(
+    consumer_id: &str,
+    stored: Option<&outbox::OutboxConsumer>,
+    mandatory: bool,
+    classes: &[EventClass],
+    updated_ns: i64,
+) -> Result<Option<outbox::OutboxConsumer>, MdError> {
+    let mut class_filter: Vec<String> = classes.iter().map(|c| c.as_str().to_string()).collect();
+    class_filter.sort_unstable();
+    class_filter.dedup();
+    match stored {
+        Some(row) if row.class_filter == class_filter => Ok(None),
+        Some(_) => Err(conflict()),
+        None => Ok(Some(outbox::OutboxConsumer {
+            consumer_id: consumer_id.to_string(),
+            mandatory,
+            class_filter,
+            max_evidence_version: 0,
+            acked_order: 0,
+            consumer_fence: 1,
+            updated_ns,
+            bytes_acked: None,
+        })),
+    }
+}
+
 /// The most rows one [`GuardedTxn::scan`] returns (the §3.23 batch size; a longer read pages with
 /// [`ScopedRange::after`]).
 pub const MAX_SCAN_READ: u32 = 256;
@@ -6237,6 +6327,18 @@ pub trait GuardedTxn: Send {
         let _ = m;
         Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
     }
+    /// S6.23 (the SEAM-03 owner's condition C1 on the md.cleared_at gate): the record revision of the infrastructure
+    /// ClusterMembership `0x22` row, one plain get in this transaction (at its start timestamp, never locked, so no
+    /// DELETE serialises on the one row). `None`: no record, or an implementor that cannot read it; a DELETE then
+    /// writes no order stamp (fail safe for older readers). Never a body: the revision only.
+    ///
+    /// # Errors
+    /// A stored row that does not decode; the read's.
+    fn cluster_membership_revision(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<u64>, MdError>> + Send {
+        async { Ok(None) }
+    }
     /// Adds a guard; its key enters the write set (INV-MD-16).
     fn guard(&mut self, g: Guard) -> impl Future<Output = Result<(), MdError>> + Send;
     /// Reads `k` and evaluates [`Guard::NamespaceEpoch`] `{ expected }` from one snapshot read of both keys, so the
@@ -6515,36 +6617,22 @@ pub trait GuardedTxn: Send {
         classes: &[EventClass],
         updated_ns: i64,
     ) -> impl Future<Output = Result<bool, MdError>> + Send {
-        let mut class_filter: Vec<String> =
-            classes.iter().map(|c| c.as_str().to_string()).collect();
-        class_filter.sort_unstable();
-        class_filter.dedup();
         async move {
             // SEAM-03 INV-MD-16: the row is locked before it is written
-            if let Some(row) = self
+            let stored = self
                 .get_for_update::<outbox::OutboxConsumer>(consumer)
-                .await?
-            {
-                return if row.record.class_filter == class_filter {
-                    Ok(false)
-                } else {
-                    Err(conflict())
-                };
-            }
-            self.put_if_revision(
-                consumer,
-                &outbox::OutboxConsumer {
-                    consumer_id: consumer.consumer_id.clone(),
-                    mandatory,
-                    class_filter,
-                    max_evidence_version: 0,
-                    acked_order: 0,
-                    consumer_fence: 1,
-                    updated_ns,
-                    bytes_acked: None,
-                },
-                None,
-            )?;
+                .await?;
+            let Some(row) = consumer_registration(
+                &consumer.consumer_id,
+                stored.as_ref().map(|r| &r.record),
+                mandatory,
+                classes,
+                updated_ns,
+            )?
+            else {
+                return Ok(false);
+            };
+            self.put_if_revision(consumer, &row, None)?;
             Ok(true)
         }
     }

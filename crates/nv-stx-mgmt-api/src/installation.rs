@@ -444,6 +444,25 @@ pub struct InstallationView {
     pub reason: Option<String>,
 }
 
+/// `GET /v1/system/plugin-installations`'s operation name (SEAM-17 §3.14.3 "GET lists/reads").
+pub const LIST_OPERATION: &str = "system.plugin_installations.list";
+
+/// The domain string the list cursor's binding hashes first: the audit list's cursor form (`page_size` and `cursor`,
+/// [`crate::audit::PARAMS`]) under this list's own domain, so another list's cursor never resolves here.
+pub const LIST_CURSOR_DOMAIN: &[u8] = b"nv-stx.installations-cursor.v1";
+
+/// One page of `GET /v1/system/plugin-installations` (`system.plugin_installations.list`, SEAM-17 §3.14.3 and §3.5):
+/// the installations the caller may read, each the [`InstallationView`] its own `GET …/{installation_id}` answers,
+/// ordered by `target_instance` (ascending bytes), then `generation` descending, then `installation_id` ascending.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationList {
+    /// The page, in the list's order.
+    pub items: Vec<InstallationView>,
+    /// The cursor of the next page; `null` when nothing followed at the time of reading.
+    pub next_cursor: Option<String>,
+}
+
 /// SEAM-17 §3.9's plugin-change warning (`code` and `text`; the `Warning` component carries no `change`/`subject`
 /// yet).
 #[must_use]
@@ -716,5 +735,36 @@ mod tests {
         ] {
             assert!(p(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// The list's wire form: exactly `items` (each an [`InstallationView`]) and `next_cursor`, which the server writes
+    /// as `null` on the last page, never leaving it out. DENY: no `items`, an unknown member, an item that is not a
+    /// view.
+    #[test]
+    fn the_list_carries_items_and_a_nullable_next_cursor() {
+        let own = InstallationId::from_bytes([0x5a; 16]).unwrap().to_text();
+        let item = format!(
+            r#"{{"installation_id":"{own}","target_instance":"cp-023","artifact_digest":"{D}","generation":"1","state":"active","desired_state":"enabled","current":true,"revision":"1"}}"#
+        );
+        let p = |s: &str| serde_json::from_str::<InstallationList>(s);
+        let last = p(&format!(r#"{{"items":[{item}],"next_cursor":null}}"#)).unwrap();
+        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.next_cursor, None);
+        let out = serde_json::to_value(&last).unwrap();
+        assert_eq!(
+            out.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["items", "next_cursor"]
+        );
+        assert!(out["next_cursor"].is_null());
+        let more = p(r#"{"items":[],"next_cursor":"01ab"}"#).unwrap();
+        assert_eq!(more.next_cursor.as_deref(), Some("01ab"));
+        for bad in [
+            r#"{"next_cursor":null}"#,
+            r#"{"items":[],"next_cursor":null,"total":0}"#,
+            r#"{"items":[{}],"next_cursor":null}"#,
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        assert_ne!(LIST_CURSOR_DOMAIN, crate::audit::CURSOR_DOMAIN);
     }
 }
