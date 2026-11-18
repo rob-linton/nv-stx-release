@@ -317,7 +317,7 @@ fn s419_t3_kind_0x02_writes_its_grant_and_its_envelope_only() {
     );
     // and kind 0x01 writes no user key
     let s1 = kind1();
-    let g1 = ScopeGate::new(&s1).unwrap();
+    let mut g1 = ScopeGate::new(&s1).unwrap();
     scope_violation(
         g1.put(&grant, &v, Some(None)),
         "kind 0x01 writing a 0x02 grant",

@@ -211,7 +211,7 @@ fn amounts_of(configured: &BTreeMap<DimensionCode, LimitTerms>) -> Vec<GrantAmou
         .collect()
 }
 
-fn value_of(a: &GrantAmount) -> Result<LimitValue, MdError> {
+pub(crate) fn value_of(a: &GrantAmount) -> Result<LimitValue, MdError> {
     LimitValue::decode(&a.amount)
         .map_err(|_| MdCodecError::ValueMalformed("grant amount is not a LimitValue").into())
 }
@@ -221,7 +221,7 @@ fn find(amounts: &[GrantAmount], dimension: u32) -> Option<&GrantAmount> {
 }
 
 /// Whether `new` lowers any of `old`'s amounts: a dimension leaving the grant, a lower `Max`, or `Unlimited` -> `Max`.
-fn decreases(old: &[GrantAmount], new: &[GrantAmount]) -> Result<bool, MdError> {
+pub(crate) fn decreases(old: &[GrantAmount], new: &[GrantAmount]) -> Result<bool, MdError> {
     for o in old {
         let Some(n) = find(new, o.dimension) else {
             return Ok(true);
@@ -248,7 +248,7 @@ fn counted(v: LimitValue, envelope: u64) -> u64 {
 }
 
 /// SEAM-21 INV-ADM-04: `Σ` the other namespaces' grants + `new` <= the envelope, per dimension of `new`.
-fn fits(
+pub(crate) fn fits(
     envelope: &BudgetGrant,
     others: &[BudgetGrant],
     new: &[GrantAmount],
@@ -307,7 +307,7 @@ fn envelope_amounts(
 
 /// SEAM-14 INV-AUZ-62 OD-AUZ-30: the owner check's root predicate (the Active tenant's root, Active at the session's
 /// generation, homed in the tenant).
-fn is_root(
+pub(crate) fn is_root(
     t: &TenantRecord,
     p: &PrincipalRecord,
     tenant: TenantId,
@@ -324,7 +324,10 @@ fn is_root(
 }
 
 /// Commits `txn` when the stage wrote something, lets it go when it wrote nothing, rolls it back on a refusal.
-async fn settle<T: GuardedTxn, X>(txn: T, r: Result<(X, bool), MdError>) -> Result<X, MdError> {
+pub(crate) async fn settle<T: GuardedTxn, X>(
+    txn: T,
+    r: Result<(X, bool), MdError>,
+) -> Result<X, MdError> {
     match r {
         // the commit is self-marked (the step's own CommitId): no marker row
         Ok((x, true)) => txn.commit(None).await.map(|_| x),
@@ -761,7 +764,22 @@ pub(crate) async fn stage_accept<T: GuardedTxn>(
     namespace: NamespaceId,
     issued: &Issued,
 ) -> Result<((), bool), MdError> {
-    let key = BudgetGrantKey::namespace_grant(tenant, namespace);
+    accept_at(
+        txn,
+        &BudgetGrantKey::namespace_grant(tenant, namespace),
+        issued,
+    )
+    .await
+}
+
+/// (S4.19 T3 user grant) Step 4 at `key` (a NamespaceGrant's or a PrincipalNamespaceGrant's): the grant `Issued` ->
+/// `Accepted` at the installed generation and fence. The `bool` is whether anything was queued.
+pub(crate) async fn accept_at<T: GuardedTxn>(
+    txn: &mut T,
+    key: &BudgetGrantKey,
+    issued: &Issued,
+) -> Result<((), bool), MdError> {
+    let key = *key;
     let Some(Versioned {
         record: g,
         revision,

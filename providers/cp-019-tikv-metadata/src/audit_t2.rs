@@ -21,7 +21,7 @@
 use nv_stx_errors::{NvStxError, md, tel};
 use nv_stx_metadata::admin_audit::{
     AdminAuditBatchKey, AdminAuditEventKey, AdminAuditHeadKey, T2_PARTITION, admin_scope_of,
-    is_tenant_limits_admin,
+    is_tenant_limits_admin, is_tenant_user_limits_admin,
 };
 use nv_stx_metadata::authority::{GuardedTxn, MdError, MetadataScope, ScopePurpose};
 use nv_stx_metadata::error::MdCodecError;
@@ -165,7 +165,11 @@ pub async fn append_admin_audit<T: GuardedTxn>(
     // namespace-free scope (a tenant's or the system's): the purpose on a namespace scope is refused too. (S4.2-B,
     // WP-D3-02 task 5) A tenant target's LimitsAdmin scope also appends, its tenant's change's T2 event in the change's
     // own transaction; a namespace target's LimitsAdmin scope (T1) and every other purpose stay refused
-    if scope.purpose() != ScopePurpose::AdminAudit && !is_tenant_limits_admin(scope) {
+    // (S4.19 T3 user grant) and a tenant user target's (TenantUser), its user grant's T2 event (audit code 126)
+    if scope.purpose() != ScopePurpose::AdminAudit
+        && !is_tenant_limits_admin(scope)
+        && !is_tenant_user_limits_admin(scope)
+    {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
     admin_scope_of(scope)?;

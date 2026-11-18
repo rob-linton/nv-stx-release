@@ -117,6 +117,9 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+/// S4.19 T3 user grant: a tenant user's per-namespace grants (SEAM-21 PrincipalNamespaceGrant 0x02 under its
+/// PrincipalEnvelope 0x04), `/v1/tenants/{tenant_id}/users/{user_id}/limits`.
+pub mod user_limits;
 /// S4.15 MV-c: metadata-value sealing of a namespace that selected it (SEAM-03 §3.22; OD-KEY-14 interim construction).
 pub mod value_seal;
 
