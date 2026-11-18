@@ -7819,7 +7819,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Change a tenant's configured limits (WP-D3-19; SEAM-21 §3.5). PLANNED: answers 501 ERR_FEATURE_PLANNED in this release, because no transactional tenant audit stream exists yet and no mutation is acknowledged without its audit in the same commit (SEAM-17 INV-MGT-12; XO ruling of 14 November 2026). Super administrator only once served; If-Match and Idempotency-Key are required",
+        "summary": "Change a tenant's configured limits (WP-D3-19; SEAM-21 §3.5; S4.2-B). A system-home super administrator only (mgmt:tenants.limits.update through a System system.super-admin binding; a tenant-home principal, the tenant's root included, is 403): one CP-019 transaction checks the binding it locks, the actor's idempotency record, the LimitsConfig compare-and-set and appends the tenant's T2 administrative audit event (mgt.tenant.limits_updated, SEAM-17 INV-MGT-12). If-Match and Idempotency-Key are required",
         "x-nv-stx-action": "mgmt:tenants.limits.update",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
