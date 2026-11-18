@@ -237,6 +237,7 @@ fn the_committed_ex_d0_03_card_half_counts_the_claim_and_login_and_stays_partial
         counted,
         [
             "evidence/runs/ex07-20261107-02-claim/run-record.json",
+            "evidence/runs/ex07r2-20261107-01-upgrade/run-record.json",
             "evidence/runs/ex07r2-20261107-02-login/run-record.json"
         ]
     );
