@@ -76,8 +76,9 @@ base release declares none of them.
 |---|---|---|
 | `cp-023/sysusers.d/nv-stx-provider.conf` | `data/sysusers.d/nv-stx-provider.conf` in the cp-023 `.nvx` | §3.4: `nvstx-cp023`, member of `nvstx-mdadmin` |
 | `authn-reference/sysusers.d/nv-stx-provider.conf` | the same path in the authn-reference `.nvx` | §3.4: `nvstx-authnreference`, no other group |
+| `cp-006/sysusers.d/nv-stx-provider.conf` | the same path in the cp-006 `.nvx` | §3.4: `nvstx-cp006`, no other group |
 
-`cargo xtask package-provider` packs the file (0444) for those two instances. `nv-stx-helper`'s InstallRelease checks it
+`cargo xtask package-provider` packs the file (0444) for those three instances. `nv-stx-helper`'s InstallRelease checks it
 against the account the verified manifest's entrypoint names (`core_layout::parse_release_sysusers`: one `u` line, no
 pinned id, no home, `m` lines only into the groups §3.4 allows that account, no `g` line). It then runs
 `systemd-sysusers` on the installed file. cp-020's release carries none, and a helper refuses one: an older helper has
