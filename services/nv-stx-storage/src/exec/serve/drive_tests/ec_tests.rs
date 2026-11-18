@@ -2526,8 +2526,20 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
 
 /// S4.4 slice 3: the S4.3 bed's mostly dead segment, sealed; CONTROL (taken before `damage`): the reclaimer proposes
 /// it. Then `damage` and one ON scrub pass. Returns the run's corrupt records, the counter, whether the segment is held,
-/// and the reclaimer's candidates over one pass under the default policy after.
-async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64, bool, usize) {
+/// and the reclaimer's candidates over one pass under the default policy after. Boxed (clippy `large_futures`: the
+/// bed's future is over 16 KiB).
+fn scrub_after<'a>(tag: &'a str, damage: impl FnOnce(&MostlyDead) + 'a) -> ScrubAfter<'a> {
+    Box::pin(scrub_after_unboxed(tag, damage))
+}
+
+/// [`scrub_after`]'s boxed future: (corrupt records, counter, held, candidates).
+type ScrubAfter<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (usize, u64, bool, usize)> + 'a>>;
+
+async fn scrub_after_unboxed(
+    tag: &str,
+    damage: impl FnOnce(&MostlyDead),
+) -> (usize, u64, bool, usize) {
     use super::super::scrub::Scrubber;
     use crate::exec::reclaim::Reclaimer;
     use nv_stx_cp_017_gc::compaction::CompactionPolicy;
