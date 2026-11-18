@@ -5547,6 +5547,7 @@ mod put_admit_gate {
                     Some((None, &mem)),
                     |f| block_on(f),
                     &put_ctx_for(key),
+                    1,
                     &t,
                     || arms.set(arms.get() + 1),
                 )
