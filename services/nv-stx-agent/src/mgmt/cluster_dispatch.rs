@@ -64,7 +64,7 @@ use nv_stx_mgmt_api::scc::{
 };
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
-use nv_stx_types::id::{NamespaceId, RequestId};
+use nv_stx_types::id::{BucketId, NamespaceId, RequestId, TenantId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -606,10 +606,16 @@ pub(crate) fn outer_request_acting(
     }
     // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind; several tags are 412
     // on every row; (S4.7 slice 5, WP-D3-19 task 2) a row with no revision rule carries none, whatever single tag the
-    // request sent (the registry decides, never the method)
+    // request sent (the registry decides, never the method); (S2.7 task 3; SEAM-17 owners, 14 November 2026) a create
+    // has no revision yet: an If-Match sent names a revision no resource has, so it fails as a stale one would (412),
+    // never ignored; the required Idempotency-Key below makes the retry safe instead
     let if_match_text = match (row.revision, input.if_match) {
         (_, Err(())) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
         (RevisionRule::None, Ok(_)) => None,
+        (RevisionRule::Create, Ok(None)) => None,
+        (RevisionRule::Create, Ok(Some(_))) => {
+            return Err(Refused::Code(err::ERR_REVISION_CONFLICT));
+        }
         (RevisionRule::IfMatchRequired, Ok(Some(t))) => Some(t),
         (RevisionRule::IfMatchRequired, Ok(None)) => {
             return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED));
@@ -845,6 +851,10 @@ fn system_tenant_target(
 /// # Errors
 /// `AUZ_DENIED` for a system principal (it has no tenant to act in) and for a foreign tenant; the concealed not-found for
 /// a namespace or policy ID that does not parse; `ERR_FEATURE_PLANNED` for any other target.
+/// (S4.19 T3, XO ruling (a)) The bucket ownership transfer's operation: its `[namespace_id, bucket_id]` row keeps the
+/// namespace's chain with `{bucket_id}` as field 6, where every other bucket row's chain ends in the bucket.
+const OP_BUCKET_OWNERSHIP_TRANSFER: &str = "namespaces.buckets.ownership.transfer";
+
 fn tenant_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
@@ -852,7 +862,15 @@ fn tenant_target(
     // the target chain: a system principal has no tenant to act in (never inferred from the target)
     let PrincipalHome::Tenant(tenant) = session.principal_home else {
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
-        return Err(Refused::Code(auz::AUZ_DENIED));
+        // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal
+        // sees it as absent, never as a forbidden one
+        return Err(Refused::Code(
+            if input.row.revision == RevisionRule::Create {
+                err::ERR_CONCEALED_NOT_FOUND
+            } else {
+                auz::AUZ_DENIED
+            },
+        ));
     };
     // the chain is the namespace's; (S4.18 B3a, B5) the verify and get rows' `{policy_id}` rides as field 6: a text that is no
     // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
@@ -871,27 +889,19 @@ fn tenant_target(
         ])
     };
     let (target_chain, rest) = match input.params {
-        [("namespace_id", ns)] => (namespace_chain(ns)?, None),
-        [("namespace_id", ns), ("policy_id", p)] => {
-            let chain = namespace_chain(ns)?;
-            let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            (chain, Some(("policy_id", p.to_text())))
-        }
-        // S4.19 T3: the bucket ownership row's `{bucket_id}` rides as field 6 (no Bucket scope kind on main); a text that
-        // is no BucketId is the concealed not-found here, and another namespace's bucket is CP-019's same answer
-        [("namespace_id", ns), ("bucket_id", b)] => {
-            let chain = namespace_chain(ns)?;
-            let b = nv_stx_types::id::BucketId::parse_text(b)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            (chain, Some(("bucket_id", b.to_text())))
-        }
-        // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a tenant row acts on the session's own home tenant only; a foreign,
-        // unparseable or missing tenant is the same AUZ_DENIED, never a hint of which tenants exist
+        // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
+        // malformed or not, is never a hint that it exists: a create route answers the concealed not-found, and (WP-D3-19
+        // task 2, SEAM-03 INV-MD-02) the limits and usage rows the same AUZ_DENIED as a system principal gets
         [("tenant_id", t)] => {
-            if nv_stx_types::id::TenantId::parse_text(t).ok() != Some(tenant) {
+            if TenantId::parse_text(t).ok() != Some(tenant) {
                 tracing::info!("cluster dispatch: a tenant route for another tenant; refused");
-                return Err(Refused::Code(auz::AUZ_DENIED));
+                return Err(Refused::Code(
+                    if input.row.revision == RevisionRule::Create {
+                        err::ERR_CONCEALED_NOT_FOUND
+                    } else {
+                        auz::AUZ_DENIED
+                    },
+                ));
             }
             (
                 vec![ScopeRef {
@@ -900,6 +910,32 @@ fn tenant_target(
                 }],
                 None,
             )
+        }
+        [("namespace_id", ns)] => (namespace_chain(ns)?, None),
+        [("namespace_id", ns), ("policy_id", p)] => {
+            let chain = namespace_chain(ns)?;
+            let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("policy_id", p.to_text())))
+        }
+        // (S2.7 task 3) a bucket route: [tenant, namespace, bucket], the bucket looked up only under that namespace
+        // (CP-019); a malformed ID is the concealed not-found, as for the namespace. (S4.19 T3, XO ruling (a) of
+        // 19 November 2026) the bucket ownership transfer keeps the namespace's chain and its `{bucket_id}` rides as
+        // field 6, which CP-019 resolves under the namespace (another namespace's bucket is its same not-found);
+        // moving it onto the Bucket chain is deferred
+        [("namespace_id", ns), ("bucket_id", bk)] => {
+            let mut chain = namespace_chain(ns)?;
+            let bk = BucketId::parse_text(bk)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            if input.row.operation.0 == OP_BUCKET_OWNERSHIP_TRANSFER {
+                (chain, Some(("bucket_id", bk.to_text())))
+            } else {
+                chain.push(ScopeRef {
+                    kind: ScopeKind::Bucket as i32,
+                    id: bk.as_bytes().to_vec(),
+                });
+                (chain, None)
+            }
         }
         // SEAM-17 INV-MGT-34: no other cluster target is built yet
         _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),

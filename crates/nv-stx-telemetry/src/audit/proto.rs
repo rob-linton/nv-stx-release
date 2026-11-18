@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458778, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458778, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -609,6 +609,12 @@ pub mod audit_details {
         /// 0x0008000B `ext.installation.revoked` (SEAM-16; the revoke writer).
         #[prost(message, tag = "524299")]
         ExtInstallationRevoked(super::ExtInstallationRevoked),
+        /// 0x0008000C `ext.binding.created` (SEAM-16; S2.7 task 3).
+        #[prost(message, tag = "524300")]
+        ExtBindingCreated(super::ExtBindingCreated),
+        /// 0x0008000D `ext.tenant_installation.created` (SEAM-16; S2.7 task 3).
+        #[prost(message, tag = "524301")]
+        ExtTenantInstallationCreated(super::ExtTenantInstallationCreated),
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
@@ -1982,6 +1988,45 @@ pub struct ExtInstallationRevoked {
     /// [`ExtTeardownMode`]: the revoke's `mode` as asked for (`Drain` or `Cancel`); recorded only, no stop path yet.
     #[prost(enumeration = "ExtTeardownMode", tag = "5")]
     pub mode: i32,
+}
+
+/// `ExtBindingCreated` (SEAM-16; S2.7 task 3 slice 1): the details of `ext.binding.created`, a bucket's plugin binding
+/// created at generation 1. The bucket is the envelope's target, never a details field.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtBindingCreated {
+    /// 16 bytes, the SEAM-02 `BindingId` created, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// 16 bytes, the tenant installation the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the release the installation pins, never all-zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+    /// R22's `EffectiveState` code at create: 1 `Pending` or 2 `Active`.
+    #[prost(uint32, tag = "4")]
+    pub effective_state: u32,
+}
+
+/// `ExtTenantInstallationCreated` (SEAM-16; S2.7 task 3 slice 1): the details of `ext.tenant_installation.created`, a
+/// tenant installation (`0x07`) created; the tenant is the stream's scope.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtTenantInstallationCreated {
+    /// 16 bytes, the SEAM-02 `InstallationId` created, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the admitted release pinned, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub release_digest: Vec<u8>,
+    /// 32 bytes; all-zero only for a configless release.
+    #[prost(bytes = "vec", tag = "3")]
+    pub schema_digest: Vec<u8>,
+    /// 1..=26 bytes, one SEAM-16 hook code (1..=27) each, strictly increasing (packed: §3.5 has no repeated field).
+    #[prost(bytes = "vec", tag = "4")]
+    pub allowed_hooks: Vec<u8>,
+    /// The installation's generation, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

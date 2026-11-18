@@ -1245,6 +1245,11 @@ impl<S: ExecSource> ExecHost<S> {
         if let Some(sink) = sink {
             feed = feed.with_sink(sink);
         }
+        // S3.7 (WP-D2-07 task 3): a bed `dev-failpoints` build arms `ext.outbox.duplicate` from NVSTX_BED_FAILPOINTS
+        #[cfg(all(feature = "dev-failpoints", feature = "bed-config-source"))]
+        {
+            feed = feed.with_duplicates(super::failpoint::outbox_duplicates_from_env());
+        }
         let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
@@ -1366,8 +1371,8 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load).
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load; S6.23 L1: the bed's start
+    /// and the product's).
     pub(crate) fn with_release_after(mut self, ms: u64) -> Self {
         self.release_after_ms = ms;
         self

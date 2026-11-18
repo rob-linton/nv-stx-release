@@ -1,0 +1,30 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S4.21 task 5, slice 5a): the infrastructure TelemetryAssignment `0x11` record (`schema_id`
+// 0x0344, a pilot allocation in MD's 0x03xx range; `schema_version` 1), tuple `site_rack:esc`, `shard_id:id128`: key
+// `01 10 11 esc(<site_rack>) <shard_id>`. One record per (site/rack, shard) (SEAM-18 §3.19, OD-TEL-20 (a): the 16-byte
+// SEAM-02 ShardId, kind 0x00A2). It stores the SEAM-18 §3.18 producer mapping: each expected producer's (node,
+// ProducerKind, index) and the ProducerId the management authority minted for it. Written by CP-019's
+// `put_telemetry_assignment` (an assignment-generation compare-and-set, one transaction); read by the adapter's
+// assignment cache (`RecordAcceptance::producer_of`). Decode rules R1, R2 and R4 (§3.6.11) plus: at most 4096
+// producers; a repeated (node_id, producer_kind, producer_index) or a repeated producer_id is refused (SEAM-18
+// "disjoint"); every refusal is MD_VALUE_MALFORMED. The value header's owner is all-zero (infrastructure, INV-MD-05) and
+// its `record_revision` equals `assignment_generation`. Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0344, infrastructure family 0x11.
+message TelemetryAssignment {
+  uint64 assignment_generation = 1;  // >= 1: 1 when created, + 1 per write (the writer's CAS)
+  repeated Producer producers = 2;   // at most 4096, disjoint (above)
+}
+
+message Producer {
+  bytes node_id = 1;                 // the producer's node (SEAM-02 NodeId 0x0010), 16 B, never all-zero
+  uint32 producer_kind = 2;          // SEAM-18 §3.18 ProducerKind code: 1 LbRelay, 2 StorageWorker, 6 ExtensionHost;
+                                     // 0 and every other code refused
+  uint32 producer_index = 3;         // the producer's index on its node, <= 0xFFFF
+  bytes producer_id = 4;             // the minted SEAM-02 ProducerId (kind 0x00A0, `tp`), 16 B, never all-zero
+}
