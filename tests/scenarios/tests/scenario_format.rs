@@ -828,7 +828,11 @@ fn the_plugin_binding_scenario_uses_registered_post_routes_and_codes() {
         posts.len() > 10,
         "the registry parse found too few POST routes: {posts:?}"
     );
-    let mut codes = std::collections::BTreeSet::new();
+    // the problem document's `code` is the error kind and `detail_code` the registered name (SEAM-20 INV-ERR-06)
+    let (mut kinds, mut names) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
     for f in ["err.v1.toml", "mgt.v1.toml", "ext.v1.toml"] {
         let text = std::fs::read_to_string(format!(
             "{}/../../schemas/errors/{f}",
@@ -836,13 +840,12 @@ fn the_plugin_binding_scenario_uses_registered_post_routes_and_codes() {
         ))
         .unwrap();
         for l in text.lines() {
-            if let Some(v) = l
-                .strip_prefix("name")
-                .map(str::trim_start)
-                .and_then(|r| r.strip_prefix('='))
-            {
-                codes.insert(v.trim().trim_matches('"').to_owned());
-            }
+            let mut kv = l.splitn(2, '=').map(str::trim);
+            match (kv.next(), kv.next()) {
+                (Some("kind"), Some(v)) => kinds.insert(v.trim_matches('"').to_owned()),
+                (Some("name"), Some(v)) => names.insert(v.trim_matches('"').to_owned()),
+                _ => false,
+            };
         }
     }
     let mgmt: Vec<_> = sc.steps.iter().filter(|s| s.op == Op::Mgmt).collect();
@@ -865,18 +868,40 @@ fn the_plugin_binding_scenario_uses_registered_post_routes_and_codes() {
             .as_ref()
             .map(|n| n.guard.clone())
             .or_else(|| e.code.clone());
-        match e.status.unwrap() {
-            201 => assert!(
-                code.is_none() && s.idempotency_key.is_some(),
+        let detail = e.json.get("/detail_code");
+        if e.status.unwrap() == 201 {
+            assert!(
+                code.is_none() && detail.is_none() && s.idempotency_key.is_some(),
                 "step {}",
                 i + 1
+            );
+            continue;
+        }
+        let code = code.unwrap_or_else(|| panic!("step {}: a refusal names its kind", i + 1));
+        assert!(
+            kinds.contains(&code),
+            "step {}: {code} is not a registered error kind",
+            i + 1
+        );
+        match (&s.negative, detail) {
+            // a concealed refusal names no detail code
+            (Some(_), d) => assert!(d.is_none(), "step {}", i + 1),
+            (None, Some(d)) => assert!(
+                names.contains(d),
+                "step {}: {d} is not a registered code",
+                i + 1
             ),
-            _ => {
-                let code =
-                    code.unwrap_or_else(|| panic!("step {}: a refusal names its code", i + 1));
+            (None, None) => panic!("step {}: a refusal names its detail_code", i + 1),
+        }
+        if path.ends_with("/plugin-bindings") {
+            for sub in s.body.as_ref().unwrap()["subscriptions"]
+                .as_array()
+                .unwrap()
+            {
+                let ms = sub["deadline_ms"].as_u64().unwrap_or(0);
                 assert!(
-                    codes.contains(&code),
-                    "step {}: {code} is not a registered error code",
+                    (1..=30_000).contains(&ms),
+                    "step {}: a sync subscription's deadline_ms",
                     i + 1
                 );
             }
@@ -904,9 +929,6 @@ fn the_plugin_binding_scenario_uses_registered_post_routes_and_codes() {
         .collect();
     assert_eq!(
         denied,
-        [
-            ("b", "install", "ERR_CONCEALED_NOT_FOUND"),
-            ("b", "bind", "ERR_CONCEALED_NOT_FOUND")
-        ]
+        [("b", "install", "not_found"), ("b", "bind", "not_found")]
     );
 }

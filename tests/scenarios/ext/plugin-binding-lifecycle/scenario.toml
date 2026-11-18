@@ -8,7 +8,10 @@
 # answer (201, the same ID); the same key with another body is ERR_IDEMPOTENCY_KEY_REUSED (409); an If-Match on a
 # create is ERR_REVISION_CONFLICT (412: a create has no revision, cluster_dispatch.rs); a body storage refuses is
 # MGT_FIELD_INVALID (422; automatic_bucket_activation must be absent or false); another tenant's principal is answered
-# as an absent target, ERR_CONCEALED_NOT_FOUND (404; SEAM-14 owner ruling: tenant root only).
+# as an absent target, ERR_CONCEALED_NOT_FOUND (404; SEAM-14 owner ruling: tenant root only). A problem document's
+# `code` is the error KIND (`expect.code`, a negative's `guard`) and `detail_code` the registered name, which a
+# concealed refusal never carries (mgmt-api dispatch.rs `problem_response`, SEAM-20 INV-ERR-06). A sync subscription
+# needs `deadline_ms` in 1..=30000 (nv-stx-metadata records/plugin_binding.rs `Subscription::check`).
 # Actor `a` is tenant A's admin (its S3 endpoint and bucket, and its cluster session), `b` tenant B's admin.
 # Preconditions on the bed: the release `{release_digest}` is staged on the node (`[dev_gate] release_digest`, else
 # every create is EXT_PROVIDER_MISSING, 503) and keeps the same digest for the whole run (a replay re-checks it);
@@ -42,7 +45,7 @@ op     = "mgmt"
 method = "POST"
 path   = "/v1/tenants/{tenant}/plugin-installations"
 body   = { release_digest = "{release_digest}", allowed_hooks = ["put.admit"] }
-expect = { status = 400, code = "ERR_IDEMPOTENCY_KEY_REQUIRED" }
+expect = { status = 400, code = "invalid_argument", json = { "/detail_code" = "ERR_IDEMPOTENCY_KEY_REQUIRED" } }
 
 [[step]]
 actor           = "a"
@@ -51,7 +54,7 @@ method          = "POST"
 path            = "/v1/tenants/{tenant}/plugin-installations"
 body            = { release_digest = "{release_digest}", allowed_hooks = ["put.admit"], automatic_bucket_activation = true }
 idempotency_key = "ext-install-invalid-{run}"
-expect          = { status = 422, code = "MGT_FIELD_INVALID" }
+expect          = { status = 422, code = "validation_failed", json = { "/detail_code" = "MGT_FIELD_INVALID" } }
 
 [[step]]
 actor           = "a"
@@ -80,7 +83,7 @@ method          = "POST"
 path            = "/v1/tenants/{tenant}/plugin-installations"
 body            = { release_digest = "{release_digest}", allowed_hooks = ["put.admit", "object.committed"] }
 idempotency_key = "ext-install-{run}"
-expect          = { status = 409, code = "ERR_IDEMPOTENCY_KEY_REUSED" }
+expect          = { status = 409, code = "idempotency_conflict", json = { "/detail_code" = "ERR_IDEMPOTENCY_KEY_REUSED" } }
 
 [[step]]
 actor           = "a"
@@ -90,7 +93,7 @@ path            = "/v1/tenants/{tenant}/plugin-installations"
 body            = { release_digest = "{release_digest}", allowed_hooks = ["put.admit"] }
 idempotency_key = "ext-install-if-match-{run}"
 if_match        = '"1"'
-expect          = { status = 412, code = "ERR_REVISION_CONFLICT" }
+expect          = { status = 412, code = "revision_conflict", json = { "/detail_code" = "ERR_REVISION_CONFLICT" } }
 
 [[step]]
 actor           = "b"
@@ -100,7 +103,7 @@ path            = "/v1/tenants/{tenant}/plugin-installations"
 body            = { release_digest = "{release_digest}", allowed_hooks = ["put.admit"] }
 idempotency_key = "ext-install-foreign-{run}"
 expect          = { status = 404 }
-negative        = { paired_positive = "install", pairing = "denied-vs-permitted-same-fixture", guard = "ERR_CONCEALED_NOT_FOUND", falsified_by = "known-invalid" }
+negative        = { paired_positive = "install", pairing = "denied-vs-permitted-same-fixture", guard = "not_found", falsified_by = "known-invalid" }
 
 # --- the bucket binding, on the installation above ---
 
@@ -109,8 +112,8 @@ actor           = "a"
 op              = "mgmt"
 method          = "POST"
 path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
-body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true }] }
-expect          = { status = 400, code = "ERR_IDEMPOTENCY_KEY_REQUIRED" }
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
+expect          = { status = 400, code = "invalid_argument", json = { "/detail_code" = "ERR_IDEMPOTENCY_KEY_REQUIRED" } }
 
 [[step]]
 actor           = "a"
@@ -118,7 +121,7 @@ id              = "bind"
 op              = "mgmt"
 method          = "POST"
 path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
-body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true }] }
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
 idempotency_key = "ext-bind-{run}"
 expect          = { status = 201, json = { "/generation" = "1" } }
 save            = { binding = "/binding_id" }
@@ -128,7 +131,7 @@ actor           = "a"
 op              = "mgmt"
 method          = "POST"
 path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
-body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true }] }
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
 idempotency_key = "ext-bind-{run}"
 expect          = { status = 201, json = { "/binding_id" = "{binding}", "/generation" = "1" } }
 
@@ -137,17 +140,17 @@ actor           = "a"
 op              = "mgmt"
 method          = "POST"
 path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
-body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true }] }
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
 idempotency_key = "ext-bind-if-match-{run}"
 if_match        = '"1"'
-expect          = { status = 412, code = "ERR_REVISION_CONFLICT" }
+expect          = { status = 412, code = "revision_conflict", json = { "/detail_code" = "ERR_REVISION_CONFLICT" } }
 
 [[step]]
 actor           = "b"
 op              = "mgmt"
 method          = "POST"
 path            = "/v1/namespaces/{namespace}/buckets/{bucket_id}/plugin-bindings"
-body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true }] }
+body            = { installation_id = "{installation}", release_digest = "{release_digest}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 5000 }] }
 idempotency_key = "ext-bind-foreign-{run}"
 expect          = { status = 404 }
-negative        = { paired_positive = "bind", pairing = "denied-vs-permitted-same-fixture", guard = "ERR_CONCEALED_NOT_FOUND", falsified_by = "known-invalid" }
+negative        = { paired_positive = "bind", pairing = "denied-vs-permitted-same-fixture", guard = "not_found", falsified_by = "known-invalid" }
