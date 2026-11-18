@@ -134,6 +134,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.7 (WP-D2-07 task 4a; nv-stx3's SEAM-18 ruling R41, 18 November 2026): the action of storage's
     // ext.job.finished audit record (services/nv-stx-storage/src/exec/jobs/audit.rs `ACTION`); no route
     (131, "ext.job.finished"),
+    // S3.7 (WP-D2-07 task 4b; nv-stx3's SEAM-18 ruling, 18 November 2026): the action of the kernel S1 writer's
+    // ext.hook.denied record (crates/nv-stx-kernel/src/resources/audit/writer.rs `HOOK_DENIED_ACTION`); no route
+    (132, "ext.hook.denied"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
