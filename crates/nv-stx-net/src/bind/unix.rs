@@ -171,6 +171,16 @@ impl UnixSeqpacketConn {
         }
         Ok(n)
     }
+
+    /// The kernel's sealed `SO_PEERCRED` view of this connection's peer. On a connection [`connect_unix_seqpacket`]
+    /// dialled it names the process that bound and listens on the socket, so a dialler can judge who it is talking to
+    /// before it writes a byte (the agent's officer unseal-share end requires the KMS unit account, WP-D3-14 task 5).
+    ///
+    /// # Errors
+    /// [`NetError::SocketIo`] when `getsockopt(SO_PEERCRED)` fails.
+    pub fn peer(&self) -> Result<PeerCred, NetError> {
+        seal_peer(self.fd.as_fd())
+    }
 }
 
 impl AsFd for UnixSeqpacketConn {

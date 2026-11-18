@@ -69,7 +69,7 @@ use super::bench_replay::{
 mod committed_once;
 // MASTER_PLAN S6.23: a crashed cluster node's restart replay, over the real publication and the q90 window rows
 #[cfg(feature = "bed-config-source")]
-mod restart_cluster;
+pub(super) mod restart_cluster;
 
 fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
@@ -430,7 +430,7 @@ impl ReplayPort for Md {
         Ok(())
     }
 
-    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+    fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
         if let Some(c) = &job.complete {
             self.completes.borrow_mut().push(c.root_page.clone());
         }
@@ -470,7 +470,7 @@ impl ReplayPort for Md {
         self.contexts
             .borrow_mut()
             .push((*job.ctx.scope(), job.put.bucket, *job.ctx.principal()));
-        Ok(())
+        Ok(crate::exec::bench_ack::Published::Committed)
     }
 
     fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
@@ -625,7 +625,7 @@ impl ReplayPort for OrphanLock<'_> {
         self.locked("head")?;
         self.md.head(ctx, bucket, key)
     }
-    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+    fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
         self.locked("publish")?;
         self.md.publish(job)
     }
@@ -1181,7 +1181,7 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
         ) -> Result<Option<Head>, NvStxError> {
             Ok(None)
         }
-        fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
             self.0.set(Some(Job {
                 tso_ordered: false,
                 ctx: job.ctx.clone(),
@@ -1211,7 +1211,7 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 complete: job.complete.clone(),
                 disposition: job.disposition,
             }));
-            Ok(())
+            Ok(crate::exec::bench_ack::Published::Committed)
         }
         fn marker(&self, _: &Job) -> Result<MarkerState, NvStxError> {
             Ok(MarkerState::Absent)

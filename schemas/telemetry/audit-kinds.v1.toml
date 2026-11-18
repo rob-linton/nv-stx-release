@@ -1323,6 +1323,26 @@ details_schema = "none"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.6.3, §3.6.4 (re-authorization, recovery)"
 
+# WP-D3-14 task 5 (S4.14; the XO's audit ruling on #2723, 16 November 2026): an officer unseal share submitted at node
+# authority (`POST /v1/system/kms/unseal-shares`, SEAM-17 audit code 116 `system.kms.unseal_shares.create`), written by
+# the agent on its J1 node stream through the audit-only door after its KMS answered (or could not be reached) and
+# before the answer. Not SEAM-22's `kms.unseal.share_received`: that is the KMS's own K1 record. Actor the submitting
+# principal with its session (the officer), target the node (the card's KMS member is implied; a member ID is set only
+# when known). Details: the outcome (accepted, the KMS's refusal word, dependency_unavailable or answer_invalid) and the
+# held and threshold counts the KMS answered. The envelope outcome follows the route's answer: succeeded when the KMS
+# answered (its 200; a refusal is the details' word), failed ERR_DEPENDENCY_UNAVAILABLE when it could not be reached,
+# ambiguous when its answer could not be read (it may hold the share). Never a share byte, the share's length or anything derived from it
+# (SEAM-22 §3.14: "audit records only officer ID, ceremony ID, outcome"). 0x00040001 is the only kms row on main and
+# every open branch (16 November 2026), so this is 0x00040002.
+[[kind]]
+code           = 0x00040002
+name           = "kms.unseal.share_submitted"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#KmsUnsealShareSubmitted"
+owner_seam     = "SEAM-22"
+arch_source    = "MVP §10 L678 (officer shares: approval quorum, never audited as bytes); MVP §16 L1097 (key operations audited); SEAM-22 §3.14 (audit records only officer ID, ceremony ID, outcome)"
+
 # S6.23 M6b-1 (nv-stx3's SEAM-18 rulings of 16 November 2026: one kind with a status field): a storage member's entry
 # in the cluster's ClusterMembership record changed by another member. Written by CP-019 on the infrastructure T2
 # stream (families 0x12/0x13, partition 0) inside the release transaction itself, so the release and its record commit

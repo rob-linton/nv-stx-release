@@ -365,6 +365,7 @@ const DETAILS: Shape = Shape {
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
+        (kinds::KMS_UNSEAL_SHARE_SUBMITTED, &MGT_MEMBER),
     ],
 };
 /// `AuditEvent`: 4 stream, 6 clock, 7 source, 8 actor, 9 target, 11 outcome, 16-18 and 20 stubs, 21 mode, 23 details.
@@ -478,6 +479,7 @@ fn member_number(d: &Details) -> u32 {
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
+        Details::KmsUnsealShareSubmitted(_) => kinds::KMS_UNSEAL_SHARE_SUBMITTED,
     }
 }
 
@@ -1003,7 +1005,11 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
         ensure(m.released_by.is_empty(), "details.released_by")?;
         ensure(m.release_tso == 0, "details.release_tso")?;
         return ensure(
-            m.pending_buckets == 0 && m.late_published == 0 && m.dropped == 0,
+            m.pending_buckets == 0
+                && m.late_published == 0
+                && m.dropped == 0
+                && m.superseded == 0
+                && m.held_unresolved == 0,
             "details.final_counts",
         );
     }
@@ -1016,7 +1022,7 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
     if status == Ok(proto::TopMembershipStatus::Provisional) {
         // SEAM-18 INV-TEL-54: a PROVISIONAL record carries no FINAL count
         ensure(
-            m.late_published == 0 && m.dropped == 0,
+            m.late_published == 0 && m.dropped == 0 && m.superseded == 0 && m.held_unresolved == 0,
             "details.final_counts",
         )?;
     }
@@ -1626,7 +1632,31 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(r.folded >= 1, "details.folded")
         }
+        Details::KmsUnsealShareSubmitted(m) => {
+            common_ok(m.common.as_ref())?;
+            unseal_share_ok(m)
+        }
     }
+}
+
+/// `kms.unseal.share_submitted`'s fields after the common block: a KMS answer (outcome 1-7) carries its counts and seal
+/// state, as `UnsealProgress` bounds them (an unsealed KMS holds no share); no answer (8, 9) carries none.
+fn unseal_share_ok(m: &proto::KmsUnsealShareSubmitted) -> Result<(), AuditCodecError> {
+    match m.outcome {
+        1..=7 => {
+            ensure((1..=16).contains(&m.threshold), "details.threshold")?;
+            ensure(m.held <= m.threshold, "details.held")?;
+            ensure(matches!(m.seal_state, 1 | 2), "details.seal_state")?;
+            ensure(m.seal_state == 1 || m.held == 0, "details.held")?;
+        }
+        8 | 9 => {
+            ensure(m.held == 0, "details.held")?;
+            ensure(m.threshold == 0, "details.threshold")?;
+            ensure(m.seal_state == 0, "details.seal_state")?;
+        }
+        _ => return Err(AuditCodecError::Invalid("details.outcome")),
+    }
+    ensure(opt_len(&m.member_id, 16), "details.member_id")
 }
 
 /// `AuditRef`: field 1 is an `AuditStreamRef`; fields 3-8 are the members of one oneof of leaf positions.
