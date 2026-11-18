@@ -1263,7 +1263,7 @@ impl MembershipPort for MdMembership {
                     new.clone(),
                     &ids,
                 ));
-            // SEAM-18 INV-TEL-02 (R38): at the audit reserve's floor nothing is written; this node stays two-sync (it
+            // SEAM-18 INV-TEL-02: (R38) at the audit reserve's floor nothing is written; this node stays two-sync (it
             // is not joined) and the start is never refused
             if let Err(e) = &r
                 && e.code() == tel::TEL_AUDIT_RESERVE_FULL
