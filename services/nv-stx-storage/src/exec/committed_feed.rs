@@ -831,6 +831,7 @@ impl CommittedFeed {
                     outcome,
                     binding_generation: None,
                 },
+                Some(ev.generation),
             ));
         }
         (delivery, outcome, output)
