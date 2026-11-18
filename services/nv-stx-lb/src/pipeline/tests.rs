@@ -12757,6 +12757,107 @@ fn ct_bil_25_requests_are_counted_once_at_the_terminal_response() {
     );
 }
 
+/// S4.20 slice 1, the lb half of `AppendMeterCheckpoint` end to end (XO Q8; the storage half replays the same golden in
+/// nv-stx-storage `meta_host/tests_meter.rs`): a real signed HeadBucket is counted by the producer on the pipeline,
+/// cut, and flushed by the appender over a real session to the in-process storage double, which negotiated bit 14 with
+/// the lb's HELLO (the lb offers it because its producer appends). The double captures the exact method-7 request body
+/// and answers `Committed`; the test asserts the acknowledge, and that the captured body BYTE-EQUALS the pinned golden
+/// `append-meter-checkpoint-lb-capture`, laid by the independent reference `tools/fixture-ref/md_lb_adapter.py` from
+/// the field values alone. Deterministic: producer 0x4D at index 7, epoch (5 << 32) | 0x1234abcd, seq 1, the pinned
+/// clock (1,800,000,000,000 ms qualified at open, one period later at the cut, 60,000 monotonic ms).
+#[test]
+fn s420_the_lb_appends_a_counted_request_as_the_pinned_golden() {
+    let d = Arc::new(world());
+    let (mut c, storage) = case("p-meter-append");
+    c.inputs = c.inputs.with_meter_checkpoint();
+    let mut sc = script(&storage, &d);
+    sc.meter_checkpoint = true;
+    let t0: i64 = 1_800_000_000_000;
+    let pinned: super::metering::Pinned = Arc::new(std::sync::Mutex::new((t0, 1, 0)));
+    let m = Arc::new(
+        super::metering::LbMetering::open_pinned(
+            crate::config::MeteringConfig {
+                producer_id: nv_stx_types::id::ProducerId::from_bytes([0x4D; 16]).unwrap(),
+                producer_index: 7,
+            },
+            nv_stx_billing::producer::ProducerEpoch {
+                boot_seq: 5,
+                boot_nonce: 0x1234_ABCD,
+            },
+            Arc::clone(&pinned),
+        )
+        .expect("producer"),
+    );
+    let mm = Arc::clone(&m);
+    let pin = Arc::clone(&pinned);
+    let ((status, sealed, flushed), _, report) =
+        with_streams(&c, storage, sc, async move |client| {
+            let mut p = pipeline(directory(NAME), true, client);
+            assert!(mm.attach_manual(
+                Arc::new(super::metering::append::MetaSink {
+                    meta: p.meta.clone(),
+                    endpoints: p.endpoints.clone(),
+                    config_generation: p.config_generation,
+                }),
+                tokio::runtime::Handle::current(),
+            ));
+            p.metering = Some(Arc::clone(&mm));
+            let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            let a = Box::pin(p.answer(
+                &facts(NAME),
+                &signed("HEAD", "/own", &[]),
+                Root::unsampled(mint()),
+                deadline,
+                false,
+                &mut conn,
+            ))
+            .await;
+            // one period later on the pinned clock
+            *pin.lock().unwrap() = (t0 + 60_000, 1, 60_000);
+            let sealed = mm.cut(false, true);
+            let flushed = mm.flush().await;
+            (a.response.status, sealed, flushed)
+        });
+    assert_eq!(status, 200, "the HeadBucket is served and counted");
+    assert_eq!(sealed.len(), 1, "one checkpoint, namespace A's");
+    assert_eq!(
+        (flushed.committed, flushed.kept, flushed.rejected),
+        (1, 0, 0)
+    );
+    let ns_a = NamespaceId::from_bytes(A).unwrap();
+    assert!(
+        m.set().unappended(ns_a).is_empty(),
+        "acknowledged after Committed"
+    );
+    let bodies = d.meter_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "one method-7 request");
+    // the envelope bound the checkpoint's own namespace and declared bit 14 required (the acceptor's own decode)
+    let seen: Vec<_> = report.meta.iter().filter(|s| s.method == 7).collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].namespace, A.to_vec());
+    assert_eq!(
+        seen[0].refused, None,
+        "the acceptor's validate_meta_envelope"
+    );
+    assert!(
+        seen[0]
+            .required
+            .is_some_and(|r| r.contains(nv_stx_rpc::features::Feature::META_METER_CHECKPOINT)),
+        "bit 14 declared required"
+    );
+    let golden = double::md_golden("append-meter-checkpoint-lb-capture");
+    assert_eq!(
+        bodies[0],
+        golden,
+        "the lb's captured body is the pinned golden byte for byte; captured hex: {}",
+        bodies[0]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+}
+
 /// B3 (SEAM-25 §3.22.1 row 2, §3.22.4) through `Pipeline::answer`: with namespace A's counter reserve full, the owner's
 /// HeadBucket is still served 200 (never refused while metering is disabled), and namespace A's existing series keep
 /// counting. B2: the same request on a pipeline with no producer is served alike and nothing exists to count it.

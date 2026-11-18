@@ -1381,3 +1381,7 @@ mod racks;
 // S4.21: the racks SSE stream route through the real listeners (beside racks.rs, reusing its doubles)
 #[path = "racks_stream.rs"]
 mod racks_stream;
+// S4.22 task 2 slices 2-3: the namespace metrics route through the real listeners (beside racks.rs, reusing its
+// namespaces and evaluate reader)
+#[path = "ns_metrics.rs"]
+mod ns_metrics;

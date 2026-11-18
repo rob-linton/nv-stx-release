@@ -2,10 +2,13 @@
 //! independent reference `tools/fixture-ref/md_lb_adapter.py`) replayed through the acceptor's `meta_response` into
 //! CP-019's real `LbAdapter` with meter ports, storage's real `StorageMeterLog` (kernel-minted IDs) and the in-memory
 //! `MetadataAuthority` whose transactions run the real `ScopeGate` (`exec::audit_sealer::run_tests::Mem`). The lb half
-//! (a real request counted, cut and captured) is PR2's.
+//! (S4.20 PR2, nv-stx-lb `pipeline/tests.rs` `s420_the_lb_appends_a_counted_request_as_the_pinned_golden`) counts a
+//! real request, cuts and flushes it, and byte-compares the captured method-7 body with the same golden,
+//! `append-meter-checkpoint-lb-capture` (re-pinned in PR2 from what a real lb seals; PR1's hand-built
+//! `append-meter-checkpoint-index-7` differed in seq, time quality, topology generation and series).
 //!
 //! - ALLOW: the one-part golden commits ONE partition-0 `metering.evidence` event whose data decodes, with SEAM-25's
-//!   decoder, to the golden's own CounterCheckpoint (producer 0x4D, LbRelay, index 7, its epoch and seq); the answer is
+//!   decoder, to the golden's own CounterCheckpoint (producer 0x4D, LbRelay, index 7, its epoch, seq 1); the answer is
 //!   `Committed` at order 1, and the resend is `Duplicate` at order 1 with still one row.
 //! - DENY: the same golden without bit 14 negotiated is `REQUIRED_FEATURE_UNKNOWN` (7) and the host never begins a
 //!   transaction; a host whose adapter has no meter ports answers it `ERR_FEATURE_DISABLED`.
@@ -108,7 +111,7 @@ fn s420_the_pinned_method_7_golden_appends_one_metering_evidence_row() {
     let md = md_store();
     let h = metered_host(fx, Arc::clone(&md), &rt);
     assert!(MetaServe::serves_meter(&h), "the host offers bit 14");
-    let body = golden("append-meter-checkpoint-index-7");
+    let body = golden("append-meter-checkpoint-lb-capture");
     let neg = negotiated().with(Feature::META_METER_CHECKPOINT);
     let mut r = call(&h, envelope(7, body.clone()), neg, ASSIGNED);
     assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
@@ -130,7 +133,7 @@ fn s420_the_pinned_method_7_golden_appends_one_metering_evidence_row() {
     };
     assert_eq!(c.producer_id, vec![0x4D; 16]);
     assert_eq!((c.producer_kind, c.producer_index), (1, 7));
-    assert_eq!((c.boot_epoch, c.seq), ((5 << 32) | 0x1234_ABCD, 9));
+    assert_eq!((c.boot_epoch, c.seq), ((5 << 32) | 0x1234_ABCD, 1));
     assert_eq!((c.part, c.parts), (0, 1));
     // the resend (the lb's retry after a lost answer) is a duplicate of the first order, and writes nothing
     let mut r = call(&h, envelope(7, body), neg, ASSIGNED);
@@ -149,7 +152,7 @@ fn s420_deny_method_7_without_bit_14_or_meter_ports() {
     let fx = fixture(ASSIGNED);
     let md = md_store();
     let h = metered_host(fx, Arc::clone(&md), &rt);
-    let body = golden("append-meter-checkpoint-index-7");
+    let body = golden("append-meter-checkpoint-lb-capture");
     let _ = md.counts();
     // bit 14 not negotiated: refused by the envelope rule, before the host runs a transaction
     let r = call(&h, envelope(7, body.clone()), negotiated(), ASSIGNED);
