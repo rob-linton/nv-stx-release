@@ -876,6 +876,43 @@ fn the_lb_offers_the_agreed_features() {
     let _ = fixtures::NOW_MS;
 }
 
+/// S4.20: bit 14 `meta.meter-checkpoint` is offered only by an lb whose producer appends (`metering.append` with a
+/// producer: [`Inputs::with_meter_checkpoint`]), on both session kinds, and never required. DENY: the default offer (no
+/// appender) never carries it.
+#[test]
+fn the_lb_offers_bit_14_only_when_its_producer_appends() {
+    for kind in [SessionKind::Exec, SessionKind::Meta] {
+        let off = local_hello_for(kind, false, false).expect("offer");
+        assert!(
+            !off.offer
+                .supported()
+                .contains(Feature::META_METER_CHECKPOINT)
+        );
+        let on = local_hello_for(kind, false, true).expect("offer");
+        assert!(
+            on.offer
+                .supported()
+                .contains(Feature::META_METER_CHECKPOINT)
+        );
+        assert_eq!(
+            on.offer.required(),
+            FeatureSet::EMPTY.with(Feature::CORE_V1)
+        );
+        assert_eq!(
+            on.offer.supported(),
+            off.offer.supported().with(Feature::META_METER_CHECKPOINT),
+            "bit 14 is the only difference"
+        );
+    }
+    assert!(
+        !local_hello(SessionKind::Meta)
+            .expect("offer")
+            .offer
+            .supported()
+            .contains(Feature::META_METER_CHECKPOINT)
+    );
+}
+
 // --- P5-3d-1: the session as a stream multiplexer ---------------------------------------------------------------------
 
 /// Runs `body` with a [`streams::Client`] on a Ready session that `script`'s acceptor serves, then stops the session
