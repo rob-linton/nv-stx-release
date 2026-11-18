@@ -569,7 +569,7 @@ where
     if stored != req.expected_generation {
         return Err(refuse(err::ERR_REVISION_CONFLICT));
     }
-    // SEAM-21 INV-ADM-17 INV-ADM-19: #2317's validation, as the super administrator the locked rows proved
+    // SEAM-21 INV-ADM-17: #2317's validation (and INV-ADM-19), as the super administrator the locked rows proved
     req.registry
         .check_scope_patch(
             LimitsTarget::Tenant,
