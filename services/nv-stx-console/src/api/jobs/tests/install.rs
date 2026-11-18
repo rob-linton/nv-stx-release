@@ -756,6 +756,117 @@ fn a_plugin_release_installs_by_the_plugin_form_and_a_provider_keeps_its_instanc
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// S2.6 (XO MAJOR M1, 17 Nov): the card serves a plugin at generation 0 only (agent `accept_plugin`, no plugin update
+/// route), so the console must never record a plugin update the card will refuse. DENY: an `update` of a cached plugin
+/// release (plugin form, n = 1) is `ERR_UNSUPPORTED` at create, nothing recorded and nothing sent, also after the
+/// plugin is installed. ALLOW: a provider update on the same card, n = 1, still reaches `active` at generation 2.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_plugin_update_is_refused_at_create_and_a_provider_update_still_runs() {
+    let (d, c, admin) = served("install-plugin-update");
+    let nd = card_with(&c, 0xDA, &ALL);
+    let card = Card::default();
+    let mut plugin = cache(&c, &bytes(41));
+    plugin.kind = "plugin".to_owned();
+    seed(&c, vec![Rec::Cache(plugin.clone())]);
+    card.inst
+        .lock()
+        .unwrap()
+        .plugin_releases
+        .push(plugin.artifact.clone());
+    let plugin_body = |action: &str, expected: &str| {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&install_body(&plugin.artifact, &nd, action, expected)).unwrap();
+        v["create"]
+            .as_object_mut()
+            .unwrap()
+            .remove("target_instance");
+        serde_json::to_vec(&v).unwrap()
+    };
+
+    // DENY: a plugin update, before and after the plugin's install
+    assert_eq!(
+        refused(create(
+            &c,
+            &admin,
+            "ik_plugin_update_000001",
+            &plugin_body("update", "1")
+        )),
+        err::ERR_UNSUPPORTED
+    );
+    assert_eq!(jobs(&c), 0, "nothing recorded");
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000002",
+            &plugin_body("install", "0"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    assert_eq!(rollout(&c, &dj).state, "active");
+    let (recorded, sent) = (jobs(&c), mutations(&card).len());
+    assert_eq!(
+        refused(create(
+            &c,
+            &admin,
+            "ik_plugin_update_000003",
+            &plugin_body("update", "1")
+        )),
+        err::ERR_UNSUPPORTED
+    );
+    pass(&c, &card);
+    assert_eq!(
+        (jobs(&c), mutations(&card).len()),
+        (recorded, sent),
+        "nothing recorded, nothing sent"
+    );
+
+    // ALLOW: a provider install then update, n = 1 → 2, on the same card
+    let first = cache(&c, &bytes(42));
+    let second = cache(&c, &bytes(43));
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000004",
+            &install_body(&first.artifact, &nd, "install", "0"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    assert_eq!(rollout(&c, &dj).state, "active");
+    let v = ok(
+        create(
+            &c,
+            &admin,
+            "ik_plugin_update_000005",
+            &install_body(&second.artifact, &nd, "update", "1"),
+        ),
+        201,
+    );
+    let dj = job_id(&v);
+    pass(&c, &card);
+    pass(&c, &card);
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (
+            r.state.as_str(),
+            r.loaded_digest.as_deref(),
+            r.effective_generation
+        ),
+        ("active", Some(second.artifact.as_str()), Some(2)),
+        "{r:?}"
+    );
+    assert_eq!(card.inst.lock().unwrap().instance().0, 2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// DENY: an administrator without `console:jobs.run` is refused `AUZ_DENIED` for an install and a set_state, with no
 /// job recorded and nothing sent. ALLOW: the same body from an administrator who holds it is recorded.
 #[test]

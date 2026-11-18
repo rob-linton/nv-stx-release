@@ -2,7 +2,7 @@
 //! digests installed on one card in dependency order, nothing auto-installed, through the console client of
 //! [`super`].
 //!
-//! - `console profile deploy --device <nd_…> --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`:
+//! - `console profile deploy --device <nd_…> --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`:
 //!   `POST /v1/system/profile-deployments` `{targets: {devices: [nd_…]}, installs: [{artifact, target_instance}, …]}`
 //!   with an `Idempotency-Key`: the one given, else one the CLI generates (SEAM-17 §3.24.1), printed on stderr with the
 //!   replay line. The installs go in the order given; the console orders them by the manifests' dependencies and
@@ -29,11 +29,11 @@ pub(crate) const PROFILE_DEPLOYMENTS_PATH: &str = "/v1/system/profile-deployment
 /// A profile-deployment command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProfileCommand {
-    /// `profile deploy --device <nd_…> --install <digest>=<instance>… [--idempotency-key <key>]`.
+    /// `profile deploy --device <nd_…> --install <digest>[=<instance>]… [--idempotency-key <key>]`.
     Deploy {
         node_id: String,
-        /// (artifact, target instance), in the order given.
-        installs: Vec<(String, String)>,
+        /// (artifact, target instance; `None` for a plugin), in the order given.
+        installs: Vec<(String, Option<String>)>,
         /// `None`: generated at run time.
         key: Option<String>,
     },
@@ -41,14 +41,16 @@ pub(crate) enum ProfileCommand {
     Show(String),
 }
 
-pub(super) const USAGE: &str = "console profile serves `deploy --device <nd_…> --install <sha256:…>=<instance> [--install …] \
+pub(super) const USAGE: &str = "console profile serves `deploy --device <nd_…> --install <sha256:…>[=<instance>] [--install …] \
                      [--idempotency-key <key>]` and `show <dj_…>`";
 
-/// One `--install <sha256:…>=<instance>`.
-fn install(v: &str) -> Result<(String, String), String> {
-    let (d, i) = v
-        .split_once('=')
-        .ok_or_else(|| format!("--install {v} is not <sha256:…>=<instance>"))?;
+/// One `--install <sha256:…>[=<instance>]`: a provider names its hosted instance; a plugin names none (the card's
+/// plugin form, S2.7 3e B1; S2.6), and its member then carries no `target_instance`.
+fn install(v: &str) -> Result<(String, Option<String>), String> {
+    let (d, i) = match v.split_once('=') {
+        Some((d, i)) => (d, Some(i)),
+        None => (v, None),
+    };
     let digest_ok = d.strip_prefix("sha256:").is_some_and(|h| {
         h.len() == 64
             && h.bytes()
@@ -59,8 +61,13 @@ fn install(v: &str) -> Result<(String, String), String> {
             "--install {d}: not an artifact digest (sha256:<64 lowercase hex>)"
         ));
     }
-    let i = instance(i)
-        .map_err(|_| format!("--install …={i}: not an instance name ([a-z][a-z0-9-]{{0,63}})"))?;
+    let i = i
+        .map(|i| {
+            instance(i).map_err(|_| {
+                format!("--install …={i}: not an instance name ([a-z][a-z0-9-]{{0,63}})")
+            })
+        })
+        .transpose()?;
     Ok((d.to_owned(), i))
 }
 
@@ -84,7 +91,7 @@ pub(crate) fn parse(
                 .ok_or_else(|| format!("{d} is not a node ID (nd_…)"))?;
             if installs.is_empty() {
                 return Err(
-                    "console profile deploy needs at least one --install <sha256:…>=<instance>"
+                    "console profile deploy needs at least one --install <sha256:…>[=<instance>]"
                         .to_owned(),
                 );
             }
@@ -120,10 +127,13 @@ pub(crate) fn parse(
 }
 
 /// The create's body (module doc).
-pub(crate) fn deploy_body(node_id: &str, installs: &[(String, String)]) -> String {
+pub(crate) fn deploy_body(node_id: &str, installs: &[(String, Option<String>)]) -> String {
     let installs: Vec<serde_json::Value> = installs
         .iter()
-        .map(|(a, t)| serde_json::json!({"artifact": a, "target_instance": t}))
+        .map(|(a, t)| match t {
+            Some(t) => serde_json::json!({"artifact": a, "target_instance": t}),
+            None => serde_json::json!({"artifact": a}),
+        })
         .collect();
     serde_json::json!({"targets": {"devices": [node_id]}, "installs": installs}).to_string()
 }
@@ -169,7 +179,10 @@ pub(crate) fn run(
             };
             let flags: String = installs
                 .iter()
-                .map(|(a, t)| format!(" --install {a}={t}"))
+                .map(|(a, t)| match t {
+                    Some(t) => format!(" --install {a}={t}"),
+                    None => format!(" --install {a}"),
+                })
                 .collect();
             let _ = writeln!(
                 err,
