@@ -1,0 +1,292 @@
+//! S6.23 L1: a product cluster drops a dead node. The release observer (`super::membership::release_pass`) in a product
+//! build (built in every `data-path` test build, the product's included): two declared product nodes join their
+//! entries (`Join::create` false), one stops renewing its writer lease, and after T (the product default,
+//! `membership.release_after_ms` = 10 min) on TiKV time the other releases it: Fenced at its lease generation, the
+//! cluster epoch + 1, one PROVISIONAL loss report with N = 0 (a product node has no window rows).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
+use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
+use nv_stx_errors::{NvStxError, md};
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, Member, MemberState, check_own_change, check_release, released_record,
+};
+use nv_stx_metadata::records::member_lease::MemberLease;
+use nv_stx_types::id::NodeId;
+
+use super::member_clock::Boottime;
+use super::membership::{
+    DEFAULT_RELEASE_AFTER_MS, Join, LossReport, MEMBERSHIP_PROTOCOL, MembershipPort, join_once,
+};
+use super::writer_lease::{
+    DEFAULT_RENEW_MS, DEFAULT_TTL_MS, LeaseCas, LeasePort, Renewal, WriterLease, renew_and_join,
+};
+
+const X: [u8; 16] = [0x58; 16];
+const Y: [u8; 16] = [0x59; 16];
+
+fn id(n: [u8; 16]) -> NodeId {
+    NodeId::from_bytes(n).unwrap()
+}
+
+/// The ClusterMembership record, the members' MemberLease rows and the infrastructure audit stream in memory, under
+/// CP-019's rules: the revision CAS and the own-entry rule on a put, and `release_member`'s rule on a release (the same
+/// record and lease row re-read, the per-victim rule, `check_release`), with a fake TiKV clock in ms.
+#[derive(Default)]
+struct Store {
+    rec: Mutex<Option<(ClusterMembership, u64)>>,
+    leases: Mutex<BTreeMap<[u8; 16], MemberLease>>,
+    now_ms: Mutex<u64>,
+    /// One (victim, cluster epoch, N) per committed release; seq = index + 1.
+    audit: Mutex<Vec<(NodeId, u64, usize)>>,
+}
+
+impl Store {
+    fn get(&self) -> (ClusterMembership, u64) {
+        self.rec.lock().unwrap().clone().expect("a record")
+    }
+
+    fn state_of(&self, n: [u8; 16]) -> MemberState {
+        self.get().0.member(&n).unwrap().member_state()
+    }
+
+    /// `node`'s lease row written (acquired at `generation`, or renewed once more) by its holder.
+    fn renew(&self, node: [u8; 16], generation: u64) {
+        let mut rows = self.leases.lock().unwrap();
+        let r = rows.entry(node).or_insert_with(|| MemberLease {
+            node: node.to_vec(),
+            instance: vec![0xB7; 16],
+            generation,
+            renew_seq: 0,
+            ttl_ms: DEFAULT_TTL_MS,
+            renew_ms: DEFAULT_RENEW_MS,
+            fenced_at_generation: 0,
+        });
+        r.renew_seq += 1;
+    }
+}
+
+impl MembershipPort for Store {
+    fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
+        Ok(self.rec.lock().unwrap().clone())
+    }
+
+    fn put(
+        &self,
+        writer: NodeId,
+        expected: Option<u64>,
+        new: &ClusterMembership,
+    ) -> Result<u64, NvStxError> {
+        let mut rec = self.rec.lock().unwrap();
+        if rec.as_ref().map(|(_, r)| *r) != expected {
+            return Err(NvStxError::builder(md::MD_CONFLICT).build());
+        }
+        check_own_change(rec.as_ref().map(|(r, _)| r), new, writer.as_bytes())
+            .map_err(NvStxError::from)?;
+        let revision = expected.unwrap_or(0) + 1;
+        *rec = Some((new.clone(), revision));
+        Ok(revision)
+    }
+
+    fn leases(&self, nodes: &[NodeId]) -> Result<Vec<Option<MemberLease>>, NvStxError> {
+        let rows = self.leases.lock().unwrap();
+        Ok(nodes
+            .iter()
+            .map(|n| rows.get(n.as_bytes()).cloned())
+            .collect())
+    }
+
+    // a lease row's revision is its renew_seq + 1 here (each renewal writes it once); a product node has no window rows
+    fn activity(&self, nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
+        let rows = self.leases.lock().unwrap();
+        let acts = nodes
+            .iter()
+            .map(|n| MemberActivity {
+                lease: rows.get(n.as_bytes()).map(|r| (r.clone(), r.renew_seq + 1)),
+                windows: Vec::new(),
+            })
+            .collect();
+        Ok((*self.now_ms.lock().unwrap(), acts))
+    }
+
+    fn release(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+        _ids: &ReleaseAuditIds,
+    ) -> Result<ReleaseOutcome, NvStxError> {
+        let now = self.activity(&[victim])?.1.remove(0);
+        let mut rec = self.rec.lock().unwrap();
+        let (old, rev) = rec.clone().expect("a record");
+        if rev != expected || now.revisions() != seen.revisions() {
+            return Ok(ReleaseOutcome::Changed);
+        }
+        if !nv_stx_cp_019_tikv_metadata::authority::release_allowed(
+            old.created_on_empty,
+            now.lease.is_some(),
+            now.windows.iter().any(Option::is_some),
+        ) {
+            return Ok(ReleaseOutcome::NotAllowed);
+        }
+        let fenced_at = now.lease.as_ref().map_or(0, |(r, _)| r.generation);
+        let Some(new) = released_record(&old, victim.as_bytes(), fenced_at) else {
+            return Ok(ReleaseOutcome::Changed);
+        };
+        check_release(&old, &new, writer.as_bytes(), victim.as_bytes())
+            .map_err(NvStxError::from)?;
+        *rec = Some((new.clone(), rev + 1));
+        if let Some(r) = self.leases.lock().unwrap().get_mut(victim.as_bytes()) {
+            r.fenced_at_generation = r.generation;
+            r.renew_seq += 1;
+        }
+        let mut audit = self.audit.lock().unwrap();
+        audit.push((victim, new.cluster_epoch, 0));
+        Ok(ReleaseOutcome::Released {
+            cluster_epoch: new.cluster_epoch,
+            pending_buckets: 0,
+            audit_seq: u64::try_from(audit.len()).unwrap(),
+        })
+    }
+}
+
+/// A metadata store that grants every write of X's lease row at `generation`.
+struct Grant(u64);
+
+impl LeasePort for Grant {
+    fn acquire(&self, _: NodeId, _: [u8; 16], _: u32, _: u32) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Written {
+            generation: self.0,
+            revision: 1,
+            took_over: false,
+        })
+    }
+    fn renew(
+        &self,
+        _: NodeId,
+        _: [u8; 16],
+        generation: u64,
+        _: Option<u64>,
+    ) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Written {
+            generation,
+            revision: 2,
+            took_over: false,
+        })
+    }
+}
+
+fn declared(n: [u8; 16]) -> Member {
+    Member {
+        node: n.to_vec(),
+        state: MemberState::DeclaredApi as i32,
+        instance_generation: 0,
+        protocol: 0,
+        fenced_at_generation: 0,
+    }
+}
+
+/// A product start's join: no record built from nothing, T the product default (no `[membership]` in its config).
+fn product_join(store: &Arc<Store>) -> Join {
+    Join {
+        port: Arc::clone(store) as Arc<dyn MembershipPort>,
+        holders: Vec::new(),
+        empty: true,
+        create: false,
+        release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
+        pending: None,
+    }
+}
+
+/// One pass of X's `writer-lease` thread at TiKV time `ms`.
+fn pass_at(store: &Store, lease: &WriterLease, j: &Join, ms: u64) {
+    *store.now_ms.lock().unwrap() = ms;
+    assert_eq!(renew_and_join(lease, &Grant(3), Some(j)), Renewal::Renewed);
+}
+
+/// DENY: while Y renews its lease it is never released, however long it runs (several T); after it stops, nothing
+/// happens at T - 1 ms. ALLOW: at T (the product default, 10 min) X releases it: Fenced at its lease generation, the
+/// cluster epoch + 1, its lease row fenced, one PROVISIONAL loss report with N = 0 naming the release's audit record;
+/// a later pass releases nothing more.
+#[test]
+fn s623_l1_a_product_node_releases_a_dead_peer_after_the_default_t() {
+    let t = DEFAULT_RELEASE_AFTER_MS;
+    assert_eq!(t, 600_000, "the product default is 10 min");
+    let store = Arc::new(Store::default());
+    *store.rec.lock().unwrap() = Some((
+        ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: MEMBERSHIP_PROTOCOL,
+            created_on_empty: false,
+            members: vec![declared(X), declared(Y)],
+        },
+        1,
+    ));
+    let j = product_join(&store);
+    // Y joins its own entry at generation 2 and writes its lease row
+    join_once(&j, id(Y), 2, &Boottime).unwrap();
+    store.renew(Y, 2);
+    assert_eq!(store.state_of(Y), MemberState::Joining);
+    // X's lease (generation 3) joins on its first pass
+    let lease =
+        WriterLease::new(true, id(X), [0xA1; 16], DEFAULT_TTL_MS, DEFAULT_RENEW_MS).require_join();
+    pass_at(&store, &lease, &j, 1_000);
+    assert!(lease.joined(), "X joined its declared entry");
+    assert_ne!(store.state_of(X), MemberState::DeclaredApi);
+    // DENY: Y heartbeats for 3 T
+    let mut ms = 1_000;
+    for k in 0..6 {
+        ms += t / 2 + 1;
+        store.renew(Y, 2);
+        pass_at(&store, &lease, &j, ms);
+        assert_eq!(store.state_of(Y), MemberState::Joining, "DENY at {k}");
+    }
+    assert_eq!(lease.releases().0, 0);
+    // Y dies: its row stops changing after the renewal X last saw at `ms` (T runs from that observation)
+    let died = ms;
+    pass_at(&store, &lease, &j, died + 1);
+    pass_at(&store, &lease, &j, died + t - 1);
+    assert_eq!(
+        store.state_of(Y),
+        MemberState::Joining,
+        "DENY: not before T"
+    );
+    assert_eq!(lease.releases().0, 0);
+    let epoch = store.get().0.cluster_epoch;
+    pass_at(&store, &lease, &j, died + t);
+    let (rec, _) = store.get();
+    let y = rec.member(&Y).unwrap();
+    assert_eq!(
+        (y.member_state(), y.fenced_at_generation, rec.cluster_epoch),
+        (MemberState::Fenced, 2, epoch + 1)
+    );
+    assert_eq!(store.leases.lock().unwrap()[&Y].fenced_at_generation, 2);
+    let (n, report) = lease.releases();
+    assert_eq!(n, 1);
+    let report = report.unwrap();
+    assert_eq!(
+        (
+            report.victim,
+            report.cluster_epoch,
+            report.pending_buckets,
+            report.audit_seq
+        ),
+        (id(Y), epoch + 1, 0, 1)
+    );
+    assert_eq!(LossReport::STATUS, "PROVISIONAL");
+    assert_eq!(store.audit.lock().unwrap().len(), 1);
+    // X itself is not released (Joining or, once its Active check passed, Active), and nothing more is released
+    assert!(matches!(
+        store.state_of(X),
+        MemberState::Joining | MemberState::Active
+    ));
+    pass_at(&store, &lease, &j, died + 3 * t);
+    assert_eq!(lease.releases().0, 1, "no second release");
+    assert_eq!(store.audit.lock().unwrap().len(), 1);
+}

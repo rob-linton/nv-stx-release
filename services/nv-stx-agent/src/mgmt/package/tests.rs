@@ -111,20 +111,18 @@ fn host(d: &Path, facts: PlatformFacts) -> Arc<ClaimHost> {
 }
 
 /// [`host`] whose packages store starts at wall clock `wall_ms`. Both share one host journal under `d`, so opening
-/// over a `d` an earlier host used, once every `Arc` of that host is dropped, is a restart of the agent. Chunk
-/// progress is journalled at every chunk that grows the ranges (stride 1).
+/// over a `d` an earlier host used, once every `Arc` of that host is dropped, is a restart of the agent.
 fn host_at(d: &Path, facts: PlatformFacts, wall_ms: u64) -> Arc<ClaimHost> {
-    host_with(d, facts, wall_ms, BUDGETS, 1).0
+    host_with(d, facts, wall_ms, BUDGETS).0
 }
 
-/// [`host_at`] with the journal's shares `budgets` and the progress stride `stride`; also returns the journal, which a
-/// test compacts as the journal's owner would.
+/// [`host_at`] with the journal's shares `budgets`; also returns the journal, which a test compacts as the journal's
+/// owner would.
 fn host_with(
     d: &Path,
     facts: PlatformFacts,
     wall_ms: u64,
     budgets: Budgets,
-    stride: u64,
 ) -> (Arc<ClaimHost>, Arc<Mutex<Store>>) {
     let store = Arc::new(Mutex::new(
         Store::open_settled_with(&d.join("journal"), *node().as_bytes(), budgets).unwrap(),
@@ -135,7 +133,7 @@ fn host_with(
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let mut p = PackageHost::open(
+    let p = PackageHost::open(
         &packages,
         trust.join("policy.json"),
         facts,
@@ -143,7 +141,6 @@ fn host_with(
         Arc::clone(&j),
     )
     .unwrap();
-    p.progress_stride = stride;
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     (Arc::new(h.with_packages(Some(Arc::new(p)))), store)
 }
@@ -2408,7 +2405,7 @@ fn terminal_states_write_their_audit_record_in_the_same_batch() {
     };
     use nv_stx_telemetry::audit::proto::{actor::Actor as A, audit_outcome::Outcome};
     let d = tmp("audit");
-    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
     let (restricted, admin) = tokens(&h);
     let signed = fixture("valid-signed-fixture.nvx");
     let v = upload(
@@ -2759,7 +2756,7 @@ fn budget_host(d: &Path, configured: u64) -> Arc<ClaimHost> {
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let mut p = PackageHost::open_with_budget(
+    let p = PackageHost::open_with_budget(
         &packages,
         trust.join("policy.json"),
         card_facts(),
@@ -2768,7 +2765,6 @@ fn budget_host(d: &Path, configured: u64) -> Arc<ClaimHost> {
         NonZeroU64::new(configured).unwrap(),
     )
     .unwrap();
-    p.progress_stride = 1;
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     Arc::new(h.with_packages(Some(Arc::new(p))))
 }
@@ -3348,6 +3344,266 @@ fn an_upload_resumes_after_a_restart() {
     assert!(upload_dirs(&d.0).is_empty(), "{:?}", upload_dirs(&d.0));
 }
 
+/// SEAM-17 R42 (nv-stx3, 18 November 2026; INV-MGT-07, §3.14.2 "durable resume after restart"): a chunk answered 200
+/// survives a kill. The EX-D0-04 x86 record of 14 November (`upload-after-kill.json.raw`) had two chunks answered 200,
+/// then kill -9, then the session `open` with `received: []`: chunk progress was journalled only once per 64 MiB of
+/// newly covered bytes. Through the agent API with the production host: three chunks each answered 200, every `Arc` of
+/// the host, its packages store and the journal dropped with no shutdown path (the kill), then a reopen over the same
+/// journal and directory. ALLOW: `received` lists every acknowledged byte; an identical re-send is still 200
+/// (idempotent) and the rest completes the artifact. DENY: different bytes over an acknowledged range are still 409.
+#[test]
+fn an_acknowledged_chunk_survives_a_kill() {
+    let d = tmp("ack-kill");
+    let signed = fixture("valid-signed-fixture.nvx");
+    let q = signed.len() / 4;
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+    let prod = |d: &Path| host(d, card_facts());
+    let id = {
+        let h = prod(&d.0);
+        let (_, admin) = tokens(&h);
+        let id = reserved(&h, &admin, "ik_ack_kill_01234567", &body);
+        for i in 0..3 {
+            let (s, b) = put(&h, &admin, &id, i * q, &signed[i * q..(i + 1) * q], None);
+            assert_eq!(s, 200, "{b}");
+        }
+        id
+    };
+    let h = prod(&d.0);
+    let admin = login(&h);
+    let (s, b) = get(&h, &admin, &id);
+    assert_eq!(s, 200, "{b}");
+    let v = json(&b);
+    assert_eq!(v["state"], "open", "{v}");
+    assert_eq!(
+        v["received"],
+        serde_json::json!([{"start": 0, "end": 3 * q}]),
+        "every acknowledged byte survives the kill"
+    );
+    // DENY: different bytes over an acknowledged range are a conflict
+    let mut changed = signed[q..2 * q].to_vec();
+    changed[0] ^= 1;
+    assert_eq!(
+        detail(&put(&h, &admin, &id, q, &changed, None).1),
+        "MGT_UPLOAD_RANGE_CONFLICT"
+    );
+    // ALLOW: the same bytes again are idempotent, and the rest completes the whole artifact
+    assert_eq!(put(&h, &admin, &id, q, &signed[q..2 * q], None).0, 200);
+    let (s, b) = put(&h, &admin, &id, 3 * q, &signed[3 * q..], None);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        json(&b)["received"],
+        serde_json::json!([{"start": 0, "end": signed.len()}])
+    );
+    let (s, b) = complete(&h, &admin, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled(&h, &admin, &id);
+    if cfg!(feature = "bed-probe-root") {
+        assert_eq!(v["state"], "verified", "{v}");
+    } else {
+        // the fixture policy is dropped in a default build (INV-DEP-52): past the step-4 whole-artifact digest check
+        assert_eq!(
+            (v["state"].as_str(), v["failure"]["step"].as_u64()),
+            (Some("failed"), Some(10)),
+            "{v}"
+        );
+    }
+}
+
+/// The ranges session `id`'s progress file proves now (what a restart reads), unbounded by size.
+fn progress_of(h: &Arc<ClaimHost>, id: &str) -> Vec<(u64, u64)> {
+    let p = h.packages.as_ref().unwrap();
+    let uid = p.lock().sessions[id].upload_id;
+    read_progress(&p.dir_of(id), &uid, u64::MAX, u64::MAX)
+        .unwrap()
+        .iter()
+        .map(|r| (r.start, r.end))
+        .collect()
+}
+
+/// SEAM-17 R43 conditions 2 and 5: a progress file that does not prove its ranges is not used. Two chunks are answered
+/// 200, the agent is killed, and the file is then corrupted (one byte flipped), removed, replaced by another upload's
+/// file, or replaced by a well-formed file of this upload whose range lies past `total_size`. DENY in every case: the
+/// session resumes `open` with the last journalled ranges (none: chunks journal nothing), never the file's. ALLOW: the
+/// client re-sends, the upload completes, and an intact file (the control) is used.
+#[test]
+fn a_progress_file_that_proves_nothing_falls_back_to_the_journal() {
+    let signed = fixture("valid-signed-fixture.nvx");
+    let q = signed.len() / 4;
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+    // (case, what the kill leaves in the upload directory, the ranges a restart resumes with)
+    type Tamper = fn(&Path, &PackageUploadId, &[u8]);
+    let cases: [(&str, Tamper, serde_json::Value); 5] = [
+        (
+            "intact",
+            |_, _, _| {},
+            serde_json::json!([{"start": 0, "end": 2 * q}]),
+        ),
+        (
+            "corrupt",
+            |dir, _, _| {
+                let p = dir.join(PROGRESS_FILE);
+                let mut b = fs::read(&p).unwrap();
+                b[12] ^= 1;
+                fs::write(&p, b).unwrap();
+            },
+            serde_json::json!([]),
+        ),
+        (
+            "absent",
+            |dir, _, _| fs::remove_file(dir.join(PROGRESS_FILE)).unwrap(),
+            serde_json::json!([]),
+        ),
+        (
+            "foreign",
+            |dir, _, other| fs::write(dir.join(PROGRESS_FILE), other).unwrap(),
+            serde_json::json!([]),
+        ),
+        (
+            "past-total",
+            |dir, uid, _| {
+                let r = ByteRange {
+                    start: 0,
+                    end: u64::MAX,
+                };
+                fs::write(dir.join(PROGRESS_FILE), encode_progress(uid, &[r]).unwrap()).unwrap();
+            },
+            serde_json::json!([]),
+        ),
+    ];
+    for (case, tamper, want) in cases {
+        let d = tmp(&format!("progress-{case}"));
+        let (id, uid, dir, other) = {
+            let h = host(&d.0, card_facts());
+            let (_, admin) = tokens(&h);
+            let id = reserved(&h, &admin, "ik_progress_fb_01234", &body);
+            for i in 0..2 {
+                let (s, b) = put(&h, &admin, &id, i * q, &signed[i * q..(i + 1) * q], None);
+                assert_eq!(s, 200, "{case}: {b}");
+            }
+            let p = h.packages.as_ref().unwrap();
+            let uid = p.lock().sessions[&id].upload_id;
+            // a well-formed file of another upload, for the same ranges
+            let other_id =
+                PackageUploadId::generate(&mut OsEntropy(aws_lc_rs::rand::SystemRandom::new()))
+                    .unwrap();
+            assert_ne!(other_id, uid);
+            let other = encode_progress(
+                &other_id,
+                &[ByteRange {
+                    start: 0,
+                    end: 2 * q as u64,
+                }],
+            )
+            .unwrap();
+            (id.clone(), uid, p.dir_of(&id), other)
+        };
+        tamper(&dir, &uid, &other);
+        let h = host(&d.0, card_facts());
+        let admin = login(&h);
+        let (s, b) = get(&h, &admin, &id);
+        assert_eq!(s, 200, "{case}: {b}");
+        let v = json(&b);
+        assert_eq!(v["state"], "open", "{case}: {v}");
+        assert_eq!(v["received"], want, "{case}");
+        // ALLOW: the client re-sends what is missing and the upload completes
+        let (s, b) = put(&h, &admin, &id, 0, &signed, None);
+        assert_eq!(s, 200, "{case}: {b}");
+        assert_eq!(
+            progress_of(&h, &id),
+            vec![(0, signed.len() as u64)],
+            "{case}"
+        );
+        let (s, b) = complete(&h, &admin, &id);
+        assert_eq!(s, 202, "{case}: {b}");
+    }
+}
+
+/// SEAM-17 R43 condition 1 (concurrent chunks never acknowledge an unwritten range): chunk A at `[q, 2q)` is claimed and
+/// half its body sent, then held; chunk B at `[0, q)` is answered 200 meanwhile. DENY: B's answer, GET and the progress
+/// file (what a kill would leave) hold B's range only, never A's unwritten one. ALLOW: once A's body arrives, A's 200
+/// and the file hold both, and a restart resumes with both.
+#[test]
+fn a_chunk_in_flight_is_never_acknowledged_by_another() {
+    let d = tmp("in-flight");
+    let signed = fixture("valid-signed-fixture.nvx");
+    let q = signed.len() / 4;
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+    let id = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        let id = reserved(&h, &admin, "ik_in_flight_0123456", &body);
+        let a = request(
+            "PUT",
+            &format!("{UPLOADS_PATH}/{id}/chunks/{q}"),
+            Some(&admin),
+            &format!(
+                "{CHUNK_SHA256_HEADER}: {}\r\n",
+                hex(&sha256(&signed[q..2 * q]))
+            ),
+            &signed[q..2 * q],
+        );
+        let (first, rest) = a.split_at(a.len() - q / 2);
+        let held = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut client, mut server) = tokio::io::duplex(4 * 1024 * 1024);
+        let ha = Arc::clone(&h);
+        let task = held.spawn(async move {
+            session::respond(
+                &mut server,
+                vec![4, 192, 0, 2, 7],
+                &ha,
+                session::Authority::Node,
+            )
+            .await;
+        });
+        held.block_on(client.write_all(first)).unwrap();
+        // A holds its claim: its range is in flight, its body not yet whole
+        let claimed = || {
+            !h.packages.as_ref().unwrap().lock().sessions[&id]
+                .in_flight
+                .is_empty()
+        };
+        for _ in 0..500 {
+            if claimed() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(claimed(), "chunk A never claimed its range");
+        // DENY: B is acknowledged with its own range only
+        let (s, b) = put(&h, &admin, &id, 0, &signed[..q], None);
+        assert_eq!(s, 200, "{b}");
+        let only_b = serde_json::json!([{"start": 0, "end": q}]);
+        assert_eq!(json(&b)["received"], only_b);
+        assert_eq!(json(&get(&h, &admin, &id).1)["received"], only_b);
+        assert_eq!(progress_of(&h, &id), vec![(0, q as u64)]);
+        // ALLOW: A's body arrives; its 200 and the file hold both ranges
+        let out = held.block_on(async {
+            client.write_all(rest).await.unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            out
+        });
+        held.block_on(task).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        let (_, a_body) = text.split_once("\r\n\r\n").unwrap();
+        let both = serde_json::json!([{"start": 0, "end": 2 * q}]);
+        assert_eq!(json(a_body)["received"], both);
+        assert_eq!(progress_of(&h, &id), vec![(0, 2 * q as u64)]);
+        id
+    };
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(
+        json(&get(&h, &admin, &id).1)["received"],
+        serde_json::json!([{"start": 0, "end": 2 * q}])
+    );
+}
+
 /// S1.7 PR-2b, through the agent API: a verified upload survives a restart. The `pu_` session answers verified with the
 /// same verification, its `0x8030` record is served for the digest, the staged tree is intact, and DELETE forgets the
 /// session while the staged artifact stays. Needs the fixture policy: a `bed-probe-root` build.
@@ -3521,9 +3777,11 @@ fn an_unrecorded_staged_tree_is_removed_at_start() {
     );
 }
 
-/// S1.7 PR-2a fail-closed start: after a restart an expired session, one whose artifact file was removed, one whose
-/// file was truncated below its received bytes, an aborted one (even with its directory put back) and one whose last
-/// record does not decode are all gone (404) with their directories; the valid session in the same journal resumes.
+/// S1.7 PR-2a fail-closed start: after a restart an expired session, one whose artifact file was removed, an aborted one
+/// (even with its directory put back) and one whose last record does not decode are all gone (404) with their
+/// directories; the valid session in the same journal resumes. One whose file was truncated below its acknowledged
+/// bytes never claims them: its progress file is not used (a range past the artifact's length, SEAM-17 R43 condition 2)
+/// and it resumes with the journalled ranges, none, so the client re-sends every byte.
 #[test]
 fn resume_drops_what_it_cannot_prove() {
     let d = tmp("resume-drop");
@@ -3612,10 +3870,18 @@ fn resume_drops_what_it_cannot_prove() {
     // the restart, an hour later on the wall clock: past the 60 s session's expiry, within the others'
     let h = host_at(&d.0, card_facts(), NOW_MS + 3_600_000);
     let admin = login(&h);
-    for id in [&expired, &removed, &truncated, &aborted, &undecodable] {
+    for id in [&expired, &removed, &aborted, &undecodable] {
         let (s, b) = get(&h, &admin, id);
         assert_eq!((s, detail(&b)), (404, "not_found".to_owned()), "{id}");
     }
+    // DENY: the truncated session claims none of the bytes its file lost
+    let (s, b) = get(&h, &admin, &truncated);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        (json(&b)["state"].clone(), json(&b)["received"].clone()),
+        (serde_json::json!("open"), serde_json::json!([]))
+    );
+    assert_eq!(delete(&h, &admin, &truncated), 204);
     // ALLOW: the valid session in the same journal resumes, and its directory is the only one left
     let (s, b) = get(&h, &admin, &valid);
     assert_eq!(s, 200, "{b}");
@@ -3740,7 +4006,7 @@ fn compact(store: &Arc<Mutex<Store>>, only_when_due: bool) -> u64 {
 fn a_thousand_settled_uploads_keep_the_journal_share_flat() {
     const BOUND: u64 = 64 * 1024;
     let d = tmp("flat");
-    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, PROGRESS_STRIDE);
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
     store.lock().unwrap().set_segment_max(16 * 1024);
     let (_, admin) = tokens(&h);
     let signed = fixture("valid-signed-fixture.nvx");
@@ -3780,7 +4046,8 @@ fn a_thousand_settled_uploads_keep_the_journal_share_flat() {
 }
 
 /// XO ruling on PR-2a HIGH-1: after a compaction (a settled neighbour's frames gone, the open session folded to its
-/// last record) a restart still returns the same `pu_` session with its journalled ranges.
+/// last record, its `open` reserve: chunks journal nothing, SEAM-17 R43) a restart still returns the same `pu_` session
+/// with every acknowledged range, from its progress file.
 #[test]
 fn a_resume_after_compaction_keeps_the_session_and_its_ranges() {
     let d = tmp("resume-compact");
@@ -3788,7 +4055,7 @@ fn a_resume_after_compaction_keeps_the_session_and_its_ranges() {
     let (q, half) = (signed.len() / 4, signed.len() / 2);
     let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
     let id = {
-        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
         let (_, admin) = tokens(&h);
         let id = reserved(&h, &admin, "ik_compact_resume_01", &body);
         assert_eq!(put(&h, &admin, &id, 0, &signed[..q], None).0, 200);
@@ -3796,12 +4063,13 @@ fn a_resume_after_compaction_keeps_the_session_and_its_ranges() {
         let other = reservation("core", "0.3.1", SIGNED_DIGEST, signed.len());
         let gone = reserved(&h, &admin, "ik_compact_gone_0123", &other);
         assert_eq!(delete(&h, &admin, &gone), 204);
-        assert_eq!(progress_frames(&store).len(), 5);
+        // two reserves and the neighbour's abort; no chunk record
+        assert_eq!(progress_frames(&store).len(), 3);
         compact(&store, false);
         let left = progress_frames(&store);
         assert_eq!(left.len(), 1, "{left:?}");
         assert_eq!(left[0].upload_id.to_text(), id);
-        assert_eq!(left[0].received, vec![(0, u64::try_from(half).unwrap())]);
+        assert_eq!(left[0].received, Vec::<(u64, u64)>::new());
         id
     };
     let h = host(&d.0, card_facts());
@@ -3816,12 +4084,14 @@ fn a_resume_after_compaction_keeps_the_session_and_its_ranges() {
     assert_eq!(upload_dirs(&d.0), vec![id]);
 }
 
-/// XO ruling on PR-2a HIGH-1: chunk progress is journalled once per stride of newly covered bytes (here 1,000 B for
-/// the default 64 MiB). GET shows the true ranges while the agent runs; after a restart it shows exactly the last
-/// journalled ranges, the client re-sends the rest, and complete still sees and journals the full ranges.
+/// SEAM-17 R43 condition 5 (journal bytes stay flat per upload; it replaced R42's record per chunk and PR-2a's
+/// progress stride): chunks journal nothing. Four growing chunks and an identical re-send leave the journal's used
+/// bytes and its `0x0031` records exactly as the reserve left them (one `open` record, no ranges), while the progress
+/// file holds every acknowledged byte. After a restart GET shows every acknowledged byte, the client sends the rest,
+/// and complete still sees and journals the full ranges (a lifecycle record).
 #[test]
-fn chunk_progress_is_journalled_once_per_stride() {
-    let d = tmp("stride");
+fn chunks_keep_the_journal_flat_and_the_progress_file_holds_every_ack() {
+    let d = tmp("per-chunk");
     let signed = fixture("valid-signed-fixture.nvx");
     assert!(
         signed.len() > 1600,
@@ -3829,21 +4099,27 @@ fn chunk_progress_is_journalled_once_per_stride() {
     );
     let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
     let id = {
-        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1000);
+        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
         let (_, admin) = tokens(&h);
-        let id = reserved(&h, &admin, "ik_stride_0123456789", &body);
+        let id = reserved(&h, &admin, "ik_perchunk_01234567", &body);
+        let used = store.lock().unwrap().usage().journal_used;
+        assert_eq!(progress_of(&h, &id), Vec::<(u64, u64)>::new());
         for at in [0, 400, 800, 1200] {
             assert_eq!(put(&h, &admin, &id, at, &signed[at..at + 400], None).0, 200);
+            assert_eq!(progress_of(&h, &id), vec![(0, at as u64 + 400)]);
         }
+        // an identical re-send is 200 and adds nothing
+        assert_eq!(put(&h, &admin, &id, 400, &signed[400..800], None).0, 200);
         assert_eq!(
             json(&get(&h, &admin, &id).1)["received"],
             serde_json::json!([{"start": 0, "end": 1600}])
         );
-        // reserve, then one record when 1,200 B were covered
+        // the reserve's record only: no chunk wrote a journal byte
+        assert_eq!(store.lock().unwrap().usage().journal_used, used);
         let recs = progress_frames(&store);
         assert_eq!(
             recs.iter().map(|r| r.received.clone()).collect::<Vec<_>>(),
-            vec![vec![], vec![(0, 1200)]]
+            vec![vec![]]
         );
         id
     };
@@ -3851,9 +4127,9 @@ fn chunk_progress_is_journalled_once_per_stride() {
     let admin = login(&h);
     assert_eq!(
         json(&get(&h, &admin, &id).1)["received"],
-        serde_json::json!([{"start": 0, "end": 1200}])
+        serde_json::json!([{"start": 0, "end": 1600}])
     );
-    let (s, b) = put(&h, &admin, &id, 1200, &signed[1200..], None);
+    let (s, b) = put(&h, &admin, &id, 1600, &signed[1600..], None);
     assert_eq!(s, 200, "{b}");
     let (s, b) = complete(&h, &admin, &id);
     assert_eq!(s, 202, "{b}");
@@ -3861,9 +4137,10 @@ fn chunk_progress_is_journalled_once_per_stride() {
     assert!(v["state"] == "verified" || v["state"] == "failed", "{v}");
 }
 
-/// XO ruling on PR-2a HIGH-1: DENY a reserve while less than 256 KiB of the journal's state share is left
-/// (ERR_RESERVE_EXHAUSTED; here a 512 KiB share filled with real frames); ALLOW a reserve with the share free, and the
-/// open session's chunks and a replay of its reservation still pass at the floor.
+/// XO ruling on PR-2a HIGH-1: while less than 256 KiB of the journal's state share is left (here a 512 KiB share
+/// filled with real frames), DENY a reserve (ERR_RESERVE_EXHAUSTED); ALLOW a reserve with the share free, and at the
+/// floor the open session's chunks (they journal nothing, SEAM-17 R43), a replay of its reservation, and the node's
+/// other writes in the floor that is left.
 #[test]
 fn a_reserve_is_refused_near_the_journal_budget() {
     let d = tmp("floor");
@@ -3871,10 +4148,12 @@ fn a_reserve_is_refused_near_the_journal_budget() {
         journal: 512 * 1024,
         ..BUDGETS
     };
-    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, budgets, PROGRESS_STRIDE);
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, budgets);
     let (_, admin) = tokens(&h);
     let body = reservation("core", "0.3.0", SIGNED_DIGEST, 16);
     let id = reserved(&h, &admin, "ik_floor_first_0123", &body);
+    let signed = fixture("valid-signed-fixture.nvx");
+    assert_eq!(put(&h, &admin, &id, 0, &signed[..8], None).0, 200);
     {
         let mut s = store.lock().unwrap();
         while s.usage().journal_used + JOURNAL_FLOOR < s.usage().budgets.journal {
@@ -3885,13 +4164,27 @@ fn a_reserve_is_refused_near_the_journal_budget() {
     }
     let (s, b) = reserve(&h, &admin, "ik_floor_second_012", &body);
     assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
-    let signed = fixture("valid-signed-fixture.nvx");
-    assert_eq!(put(&h, &admin, &id, 0, &signed[..16], None).0, 200);
+    // ALLOW: a chunk that grows the ranges writes no journal record, so the floor does not stop it
+    let used = store.lock().unwrap().usage().journal_used;
+    let (s, b) = put(&h, &admin, &id, 8, &signed[8..16], None);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        json(&b)["received"],
+        serde_json::json!([{"start": 0, "end": 16}])
+    );
+    assert_eq!(store.lock().unwrap().usage().journal_used, used);
+    assert_eq!(put(&h, &admin, &id, 0, &signed[..8], None).0, 200);
     let (s, b) = reserve(&h, &admin, "ik_floor_first_0123", &body);
     assert_eq!(
         (s, json(&b)["upload_id"].as_str()),
         (201, Some(id.as_str()))
     );
+    // ALLOW: the floor stays for the node's other writes
+    store
+        .lock()
+        .unwrap()
+        .append_batch(&[(0x0042, 1, vec![0u8; 1024])])
+        .unwrap();
 }
 
 fn progress_refs(frames: &[Frame]) -> Vec<&Frame> {
@@ -3991,7 +4284,7 @@ fn every_crash_state_of_a_whole_group_compaction_reopens() {
     let d = tmp("crash");
     let signed = fixture("valid-signed-fixture.nvx");
     let open_id = {
-        let (h, _store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+        let (h, _store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS);
         let (_, admin) = tokens(&h);
         let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
         let id = reserved(&h, &admin, "ik_crash_open_012345", &body);
@@ -4192,8 +4485,8 @@ fn dev_pkg_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
     dev_pkg_host_with(d, generic_facts())
 }
 
-/// [`dev_pkg_host`] verifying with `facts`; chunk progress is journalled at every chunk (stride 1), so a reopen over
-/// the same `d` resumes a session with its ranges (a restart of the agent).
+/// [`dev_pkg_host`] verifying with `facts`; every acknowledged chunk is in its session's progress file (SEAM-17 R43),
+/// so a reopen over the same `d` resumes a session with its ranges (a restart of the agent).
 fn dev_pkg_host_with(
     d: &Path,
     facts: PlatformFacts,
@@ -4204,7 +4497,7 @@ fn dev_pkg_host_with(
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let mut p = PackageHost::open(
+    let p = PackageHost::open(
         &packages,
         trust.join("policy.json"),
         facts,
@@ -4213,7 +4506,6 @@ fn dev_pkg_host_with(
     )
     .unwrap()
     .with_devmode(Some(Arc::clone(&c.dev)));
-    p.progress_stride = 1;
     let node = NodeId::from_bytes(crate::devmode::tests::NODE).unwrap();
     let h = ClaimHost::open(c.dyn_journal(), node, 1_762_400_000_000)
         .unwrap()

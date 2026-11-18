@@ -467,3 +467,112 @@ fn a_profile_resumes_after_a_reopen_without_a_second_job_for_a_step() {
     assert_eq!(installs_sent(&card), vec![a, b]);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// S2.6 (XO MAJOR M2, 17 Nov): a plugin member installs by the card's plugin form. P (a cached `plugin`) depends on
+/// the provider A. ALLOW: `[P (no instance), A=cp-023]` is ordered A, P; P's step records and shows no instance, its
+/// job sends a create with no `target_instance`, the card double (the agent's plugin form: 201 `installed`) installs
+/// it, and the profile ends `completed` with P's rollout `active` on P's digest. DENY, nothing recorded (no profile,
+/// no job, no C1 record): P naming an instance, and A naming none.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_profile_installs_a_plugin_member_by_the_plugin_form() {
+    let (d, c, admin) = served("profile-plugin");
+    let nd = card_at(&c, 0xE7);
+    let a = provider(&c, &[]);
+    let p = provider_with(&c, vec![dependency(&a, ArtifactKind::Provider)]);
+    let mut entry = c
+        .store()
+        .read(|e: &Enrollment| e.cache.iter().find(|x| x.artifact == p).cloned())
+        .unwrap()
+        .unwrap();
+    entry.kind = "plugin".to_owned();
+    seed(&c, vec![Rec::Cache(entry)]);
+    let kinds = c
+        .store()
+        .read(|e: &Enrollment| {
+            e.cache
+                .iter()
+                .filter(|x| x.artifact == p)
+                .map(|x| x.kind.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(kinds, ["plugin"], "P's entry is the plugin's");
+    let card = Card::default();
+    card.inst.lock().unwrap().plugin_releases.push(p.clone());
+    let body = |installs: serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!({"targets": {"devices": [nd]}, "installs": installs}))
+            .unwrap()
+    };
+
+    // DENY: the plugin naming an instance, and the provider naming none
+    let before = (jobs(&c), profiles(&c), c1(&c));
+    assert_eq!(
+        code_of(create_profile(
+            &c,
+            &admin,
+            "ik_profile_plugin_000001",
+            &profile_body(&nd, &[(&p, "cp-024"), (&a, "cp-023")]),
+        )),
+        "MGT_FIELD_INVALID"
+    );
+    assert_eq!(
+        code_of(create_profile(
+            &c,
+            &admin,
+            "ik_profile_plugin_000002",
+            &body(serde_json::json!([{"artifact": p}, {"artifact": a}])),
+        )),
+        "MGT_FIELD_INVALID"
+    );
+    assert_eq!((jobs(&c), profiles(&c), c1(&c)), before, "nothing recorded");
+
+    // ALLOW: the plugin form for P, A's instance for A
+    let v = ok(
+        create_profile(
+            &c,
+            &admin,
+            "ik_profile_plugin_000003",
+            &body(
+                serde_json::json!([{"artifact": p}, {"artifact": a, "target_instance": "cp-023"}]),
+            ),
+        ),
+        201,
+    );
+    let id = v["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        (
+            v["steps"][0]["artifact"].as_str(),
+            v["steps"][0]["target_instance"].as_str(),
+            v["steps"][1]["artifact"].as_str(),
+        ),
+        (Some(a.as_str()), Some("cp-023"), Some(p.as_str())),
+        "dependencies first: {v}"
+    );
+    assert!(v["steps"][1].get("target_instance").is_none(), "{v}");
+    let v = run_profile(&c, &card, &id, 12);
+    assert_eq!(v["state"], "completed", "{v}");
+    assert_eq!(installs_sent(&card), vec![a.clone(), p.clone()]);
+    let plugin_create = card
+        .inst
+        .lock()
+        .unwrap()
+        .received
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+        .find(|b| b["release"]["artifact_digest"] == p.as_str())
+        .unwrap();
+    assert!(
+        plugin_create.get("target_instance").is_none(),
+        "the plugin form: {plugin_create}"
+    );
+    let dj = v["steps"][1]["job"].as_str().unwrap().to_owned();
+    let r = rollout(&c, &dj);
+    assert_eq!(
+        (r.state.as_str(), r.loaded_digest.as_deref()),
+        ("active", Some(p.as_str())),
+        "{r:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
