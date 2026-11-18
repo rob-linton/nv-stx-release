@@ -61,8 +61,13 @@ pub const OP_GET: &str = "system.ingress_groups.get";
 /// `GET S/ingress-groups/{ingress_group_id}/frontend-config?frontend=<fe>`.
 pub const OP_FRONTEND_CONFIG: &str = "system.ingress_groups.frontend_config";
 
+/// (S5.8 slice 2) `PUT S/ingress-groups/{ingress_group_id}`.
+pub const OP_UPDATE: &str = "system.ingress_groups.update";
+
 /// The inner operation CP-019 serves for both routes (storage's allowlist row for CP-023).
 const INNER_GET: &str = "metadata.ingress_group.get";
+/// (S5.8 slice 2) The inner operation CP-019 serves for the write (storage's allowlist row for CP-023).
+const INNER_PUT: &str = "metadata.ingress_group.put";
 /// The routes' one path parameter.
 pub const PARAM_INGRESS_GROUP_ID: &str = "ingress_group_id";
 /// `frontend_config`'s one query parameter.
@@ -82,7 +87,7 @@ fn check_policy() -> Option<CheckPolicy> {
 /// Whether `operation` is one of this module's routes.
 #[must_use]
 pub fn serves(operation: &str) -> bool {
-    matches!(operation, OP_GET | OP_FRONTEND_CONFIG)
+    matches!(operation, OP_GET | OP_FRONTEND_CONFIG | OP_UPDATE)
 }
 
 /// A problem document for `code`, or a bare 500 if the registry cannot render one (logged; never a success).
@@ -304,6 +309,18 @@ fn read(
             return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id));
         }
     };
+    decoded(&r, group, id)
+}
+
+/// CP-019's 200 for `group` (a read's, or a write's stored body) checked and converted, with both revisions.
+///
+/// # Errors
+/// `ERR_INTERNAL` for a 200 without a record revision or with a body that does not decode, convert or name `group`.
+fn decoded(
+    r: &DispatchResponse,
+    group: IngressGroupId,
+    id: &[u8; 16],
+) -> Result<Read, DispatchResponse> {
     let Some(revision) = r.etag_revision.filter(|v| *v > 0) else {
         tracing::error!("cp-023: CP-019's ingress group answer has no record revision");
         return Err(refuse(err::ERR_INTERNAL, id));
@@ -407,9 +424,7 @@ fn net_json(g: &IngressGroupNet) -> serde_json::Value {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// S5.8 slice 2 part E (parse half): the PUT body. Slice 2's `PUT S/ingress-groups/{ig}` route uses it; the route and
-// the store operation wait for nv-stx5's (SEAM-03) and nv-stx3's (SEAM-17) rulings, so nothing calls it outside tests
-// yet.
+// S5.8 slice 2 part E (parse half): the PUT body of `PUT S/ingress-groups/{ig}` ([`put`]).
 //
 // The body is the JSON `get` emits ([`net_json`]) without the server-owned `revision` and `etag` (a PUT names the
 // revision it replaces in If-Match, never in the body). Decoding is strict, and every refusal names the JSON field path
@@ -444,7 +459,6 @@ pub(crate) const MAX_PUT_BODY_BYTES: usize = {
 };
 
 /// What is wrong with one field of a PUT body.
-#[allow(dead_code)] // slice 2's PUT route uses it (module section above)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FieldProblem {
     /// A key the shape does not have.
@@ -465,7 +479,6 @@ pub(crate) enum FieldProblem {
 }
 
 /// Why a PUT body is refused; [`PutBodyError::code`] is the registered code. Nothing is stored.
-#[allow(dead_code)] // slice 2's PUT route uses it (module section above)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PutBodyError {
     /// Over [`MAX_PUT_BODY_BYTES`].
@@ -492,7 +505,6 @@ pub(crate) enum PutBodyError {
     Internal,
 }
 
-#[allow(dead_code)] // slice 2's PUT route uses it (module section above)
 impl PutBodyError {
     /// The registered code: a shape or type problem is `MGT_FIELD_INVALID`, an unrenderable group
     /// `NET_FRONTEND_RENDER_INVALID`.
@@ -957,7 +969,6 @@ fn renderable(g: &IngressGroupNet) -> Result<(), PutBodyError> {
 ///
 /// # Errors
 /// A [`PutBodyError`]: `MGT_FIELD_INVALID` naming the field path, or `NET_FRONTEND_RENDER_INVALID`.
-#[allow(dead_code)] // slice 2's PUT route uses it (module section above)
 pub(crate) fn parse_put_body(
     path_ig: &IngressGroupId,
     body: &[u8],
@@ -1075,6 +1086,181 @@ fn frontend_config(
     }
 }
 
+/// `group` as the IngressGroup `0x0B` body CP-019 stores (the inverse of [`to_net`]). Its `revision` is a placeholder
+/// (1): the SEAM-11 IngressRevision is server-owned, set by CP-019 in the write (1 on a create, the stored one + 1 on a
+/// replace).
+fn to_stored(g: &IngressGroupNet) -> IngressGroup {
+    use nv_stx_metadata::records::ingress_group as md;
+    IngressGroup {
+        schema_version: u32::from(g.schema_version),
+        group_id: g.group_id.as_bytes().to_vec(),
+        revision: 1,
+        endpoints: g
+            .endpoints
+            .iter()
+            .map(|e| md::EndpointRoutes {
+                endpoint_id: e.endpoint_id.as_bytes().to_vec(),
+                aliases: e
+                    .aliases
+                    .iter()
+                    .map(|a| md::RouteAlias {
+                        name: a.name.as_str().to_owned(),
+                        virtual_hosted: a.virtual_hosted,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        members: g
+            .members
+            .iter()
+            .map(|m| md::MemberNet {
+                name: m.name.as_str().to_owned(),
+                node_id: m.node_id.as_bytes().to_vec(),
+                s3: m.s3.to_string(),
+                s3_proxied: m.s3_proxied.map(|a| a.to_string()).unwrap_or_default(),
+                readiness_port: u32::from(m.readiness_port),
+                weight: u32::from(m.weight),
+                desired: match m.desired {
+                    MemberDesired::Serve => StoredDesired::Serve,
+                    MemberDesired::Drain => StoredDesired::Drain,
+                    MemberDesired::Remove => StoredDesired::Remove,
+                } as u32,
+            })
+            .collect(),
+        weights: match g.weights {
+            WeightMode::Equal => StoredWeights::Equal,
+            WeightMode::Capacity => StoredWeights::Capacity,
+        } as u32,
+        slow_start_s: u32::from(g.slow_start_s),
+        proxy_protocol: match g.proxy_protocol {
+            ProxyProtocol::Off => StoredProxy::Off,
+            ProxyProtocol::V2 => StoredProxy::V2,
+        } as u32,
+        frontends: g
+            .frontends
+            .iter()
+            .map(|f| md::FrontendSpec {
+                frontend_id: f.frontend_id.as_str().to_owned(),
+                mode: match f.mode {
+                    FrontendMode::Managed => StoredFrontendMode::Managed,
+                    FrontendMode::CustomerManaged => StoredFrontendMode::CustomerManaged,
+                } as u32,
+                vips: f.vips.iter().map(ToString::to_string).collect(),
+            })
+            .collect(),
+        drain_bound_s: g.drain_bound_s,
+    }
+}
+
+/// (S5.8 slice 2) `PUT S/ingress-groups/{ingress_group_id}`: who and the target as the reads ([`target`]), no query,
+/// fields 5, 9 and 14 (the agent fills them on this row; `If-Match` absent is `ERR_PRECONDITION_REQUIRED`, which the
+/// agent answers as 428 first), then the body ([`parse_put_body`]: `MGT_FIELD_INVALID` naming the field's path, never
+/// its value, or `NET_FRONTEND_RENDER_INVALID`), all before anything is sent. The inner `metadata.ingress_group.put`
+/// carries the group as its 0x0340 body and field 5 as sent (`0` expected absent, `n` the record revision); CP-019's
+/// 200 must carry the system stream's T2 head `AuditRef` ([`dispatch::check_system_audit`], SEAM-17 INV-MGT-12) and the
+/// stored body, answered as the GET's JSON with the new ETag; otherwise, and for a forward with no answer, the result
+/// is `ERR_OUTCOME_UNKNOWN` naming the caller's idempotency record (SEAM-20 INV-ERR-13).
+fn put(
+    request: &DispatchRequest,
+    id: &[u8; 16],
+    forward: &dyn MetadataForward,
+) -> DispatchResponse {
+    let group = match target(request) {
+        Ok(g) => g,
+        Err(code) => return refuse(code, id),
+    };
+    if !request.query.is_empty() {
+        return refuse(mgt::MGT_FIELD_INVALID, id);
+    }
+    let Some(fp) = request
+        .idempotency
+        .as_ref()
+        .and_then(dispatch::IdempotencyBinding::fingerprint)
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    };
+    if request.principal_state_generation == 0 {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    }
+    let Some(expected) = request.if_match else {
+        return refuse(err::ERR_PRECONDITION_REQUIRED, id);
+    };
+    let g = match parse_put_body(&group, &request.body) {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::info!(code = %e.code(), field = e.field().unwrap_or(""), "cp-023: an ingress-group body refused");
+            return match e.field() {
+                // the field's path, never its value
+                Some(path) => {
+                    dispatch::problem_response_detailed(e.code(), id, &format!("field {path}"))
+                        .unwrap_or_else(|| refuse(e.code(), id))
+                }
+                None => refuse(e.code(), id),
+            };
+        }
+    };
+    let Ok(body) = nv_stx_metadata::records::publication::encode_body(&to_stored(&g)) else {
+        tracing::error!("cp-023: a parsed ingress group does not encode as its 0x0B body");
+        return refuse(err::ERR_INTERNAL, id);
+    };
+    let inner = DispatchRequest {
+        operation: INNER_PUT.to_owned(),
+        if_match: Some(expected),
+        body,
+        ..inner(request, group)
+    };
+    match forward.forward(&inner) {
+        Forwarded::Answered(r) if r.status == 200 => {
+            // SEAM-17 INV-MGT-12: the write's T2 audit event, in the system stream, committed with it
+            if let Err(why) = dispatch::check_system_audit(&r) {
+                tracing::error!(
+                    ?why,
+                    "cp-023: CP-019's ingress-group 200 has no T2 audit reference"
+                );
+                return unknown(id, &fp);
+            }
+            match decoded(&r, group, id) {
+                Ok(w) => DispatchResponse {
+                    status: 200,
+                    body: group_json(&w).to_string().into_bytes(),
+                    etag_revision: Some(w.record_revision),
+                    audit_ref: r.audit_ref,
+                },
+                Err(_) => {
+                    tracing::error!("cp-023: CP-019's ingress-group 200 has no stored body");
+                    unknown(id, &fp)
+                }
+            }
+        }
+        Forwarded::Answered(r) if outcome_unknown(&r) => unknown(id, &fp),
+        Forwarded::Answered(r) => r,
+        // nothing was sent: nothing was written
+        Forwarded::NotSent => refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id),
+        Forwarded::Unknown => {
+            tracing::warn!("cp-023: ingress-group write forwarded with no answer");
+            unknown(id, &fp)
+        }
+    }
+}
+
+/// An unknown effect (SEAM-20 INV-ERR-13), naming the caller's own idempotency record, never CP-019's commit.
+fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
+    dispatch::problem_response_reconciled(
+        err::ERR_OUTCOME_UNKNOWN,
+        id,
+        Some(nv_stx_errors::map::problem::ProblemReconcile::idempotency(
+            key_fingerprint,
+        )),
+    )
+    .unwrap_or_else(|| refuse(err::ERR_OUTCOME_UNKNOWN, id))
+}
+
+/// Whether `r` is a problem whose effect is unknown.
+fn outcome_unknown(r: &DispatchResponse) -> bool {
+    serde_json::from_slice::<serde_json::Value>(&r.body)
+        .is_ok_and(|p| p.get("effect").and_then(serde_json::Value::as_str) == Some("unknown"))
+}
+
 /// Handles one ingress-group route (module docs); `request.operation` is one [`serves`] names.
 pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
     let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
@@ -1089,6 +1275,7 @@ pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispat
     match request.operation.as_str() {
         OP_GET => get(request, &id, forward),
         OP_FRONTEND_CONFIG => frontend_config(request, &id, forward),
+        OP_UPDATE => put(request, &id, forward),
         _ => refuse(err::ERR_UNSUPPORTED, &id),
     }
 }
