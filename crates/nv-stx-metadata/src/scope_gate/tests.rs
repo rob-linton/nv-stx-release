@@ -34,12 +34,18 @@ const OUTBOX_SCAN_ALLOWS: &[(u8, FamilyOp)] = &[(0x70, Get), (0x70, Scan), (0x72
 /// moves with the job's state, so put and delete), JobIdempotencyIndex 0x86, and BucketRecord 0x03 and ObjectVersion
 /// 0x11 read only, and PluginBinding 0x80 get and range read only (WP-D1-07 task 3 part 2: the event's bucket's binding
 /// plan). PublicationMarker 0x16 is in no list: no typed get, put or delete (the commit's own marker is
-/// `ScopeGate::marker`'s, tested below).
+/// `ScopeGate::marker`'s, tested below). (S3.7 task 4a; SEAM-03, SEAM-14 and SEAM-18 rulings of 18 November 2026)
+/// OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put, for the one `ext.job.finished` audit event of a job
+/// step that ends its job: the family table admits them, and `ScopeGate::put` and `ScopeGate::marker` narrow them to
+/// that event (`tests_feed_audit.rs`).
 const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x03, Get),
     (0x11, Get),
     (0x70, Get),
     (0x70, Scan),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
     (0x72, Get),
     (0x72, Put),
     (0x80, Get),
@@ -1980,6 +1986,10 @@ mod retire_census;
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
+
+// (S3.7 task 4a) the FeedDelivery scope's one outbox write, the ext.job.finished audit event of a job-ending step
+#[path = "tests_feed_audit.rs"]
+mod feed_audit;
 
 // (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
 #[path = "tests_namespace_authz.rs"]

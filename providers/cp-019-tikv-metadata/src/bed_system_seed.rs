@@ -30,6 +30,20 @@
 //!     existing `0x25` is never replaced).
 //!   - `0x05` naming any other principal or home: [`SeedRefusal::LoginTaken`]. Every refusal writes nothing at all:
 //!     the binding and principal rows of the same transaction are not written either.
+//! - **A second tenant's root** (S2.9, XO ruling: a bed needs a second tenant whose root logs in on the agent's cluster
+//!   listener, for the cross-tenant concealment negatives). [`seed_tenant_root`] writes, in one transaction, the five
+//!   rows storage's first-tenant start (T1) writes for its tenant: `nv_stx_metadata::records::tenant_create`'s
+//!   TenantRecord `0x01` (`Tenant(t)`), TenantNameIndex `0x02` (System) and root Principal `0x04` (`Tenant(t)`), keyed
+//!   by the same key types `tenant_create::insert_tenant` uses, then the root's PrincipalByLoginName `0x05` (System,
+//!   naming the root, its credential and home `t`) and LocalCredential `0x25` (`Tenant(t)`), as T1's
+//!   `root_account_rows`. Owner stamps as CP-019's `header_of` under the tenant-rows bootstrap scope: `(t, 0)` for the
+//!   `Tenant(t)` rows, all-zero for the System ones. The realm must already be Active; its `0x03` is never written.
+//!   - The root ID is fresh: no System `0x04` of it and no `0x04` of it under another tenant
+//!     ([`SeedRefusal::PrincipalNotFresh`], with the tenant listing's bound as above).
+//!   - The three tenant rows: all absent, written; all present and equal, a no-op; the name held by another tenant,
+//!     [`SeedRefusal::TenantNameTaken`]; any other row content, or only some of the three, [`SystemSeedOutcome::Differs`].
+//!   - The login rows: the rules of the binding seed's login rows, at the tenant home (the credential the stored `0x05`
+//!     names is reused, so a re-run is a no-op).
 //! - **Twice.** As the TimePolicy seed (`time_state::seed_time_policy`): the same input again writes nothing and
 //!   answers [`SystemSeedOutcome::Unchanged`]. Unlike it, a different body under the same key is never replaced: it
 //!   answers [`SystemSeedOutcome::Differs`] with nothing written, so a seeded row stays at `record_revision` 1 (no
@@ -43,7 +57,8 @@ use core::fmt;
 use nv_stx_auth::local::{LoginName, PasswordPolicy, PhcString, SecretBytes, Verified};
 use nv_stx_errors::{NvStxError, md};
 use nv_stx_metadata::authority::{
-    FAMILY_PRINCIPAL, LocalCredentialKey, LoginNameKey, MdError, ProductRealmKey, Record,
+    FAMILY_PRINCIPAL, LocalCredentialKey, LoginNameKey, MdError, PrincipalKey, ProductRealmKey,
+    Record, TenantNameIndexKey, TenantRecordKey,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{AdminScope, DomainClass, KeyBuf, read_header};
@@ -59,8 +74,12 @@ use nv_stx_metadata::records::role_binding::{
     BindingScope, BindingScopeKind, FAMILY_ROLE_BINDING, RoleBinding, RoleBindingState,
     admin_scope_of, binding_subject::Subject, decode_stored,
 };
+use nv_stx_metadata::records::tenant_create::{TenantCreate, TenantRows, tenant_create_rows};
+use nv_stx_metadata::records::tenant_name_index::TenantNameIndex;
+use nv_stx_metadata::records::tenant_record::TenantRecord;
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
-use nv_stx_types::id::{CredentialId, PrincipalId, RealmId, RoleBindingId};
+use nv_stx_types::id::{CredentialId, PrincipalId, RealmId, RoleBindingId, TenantId};
+use nv_stx_types::name::TenantName;
 
 use crate::bed_source::SeedTxn;
 use crate::record_value::Row;
@@ -78,8 +97,11 @@ const PRINCIPAL_KIND_LOCAL_USER: u32 = 1;
 /// Why a seed refused, with nothing written. The reasons name a rule, never a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedRefusal {
-    /// The principal ID is a tenant-home principal's, or the tenant listing reached [`TENANT_SCAN_LIMIT`].
+    /// The principal ID is a tenant-home principal's (for a tenant root: another tenant's, or a system principal's),
+    /// or the tenant listing reached [`TENANT_SCAN_LIMIT`].
     PrincipalNotFresh,
+    /// The tenant name's TenantNameIndex `0x02` names another tenant.
+    TenantNameTaken,
     /// No Active ProductRealm `0x03` row under the login's realm.
     RealmNotActive,
     /// The login name is held in the realm by another principal, or by this ID at another home.
@@ -97,8 +119,10 @@ impl SeedRefusal {
     pub fn reason(self) -> &'static str {
         match self {
             Self::PrincipalNotFresh => {
-                "the principal ID is a tenant principal's (or the tenant listing is over its bound); draw a fresh one"
+                "the principal ID is a tenant principal's (for a tenant root: another tenant's or a system principal's), \
+                 or the tenant listing is over its bound; draw a fresh one"
             }
+            Self::TenantNameTaken => "the tenant name is held by another tenant",
             Self::RealmNotActive => "the realm has no Active ProductRealm 0x03 row",
             Self::LoginTaken => "the login name is held in the realm by another principal",
             Self::CredentialStands => {
@@ -201,8 +225,9 @@ impl fmt::Display for LoginSeedError {
     }
 }
 
-/// The system principal's local account to seed with its binding: the realm cluster login resolves, the canonical
-/// login name, the credential ID a first seed writes, and the password (zeroized on drop, never printed).
+/// A seeded principal's local account (the system principal's with its binding, or a tenant root's with its tenant):
+/// the realm cluster login resolves, the canonical login name, the credential ID a first seed writes, and the password
+/// (zeroized on drop, never printed).
 pub struct SystemLoginSeed {
     realm: RealmId,
     login: LoginName,
@@ -312,6 +337,17 @@ fn system_key(family: u8, id: &[u8; 16]) -> Result<Vec<u8>, MdError> {
 /// The stored value of the System administrative `body` at `key`: the §3.5 header with an all-zero owner stamp, at
 /// [`SEED_RECORD_REVISION`], read back through CP-019's own decoder.
 fn encode_system<R: Record>(key: &[u8], body: &R) -> Result<Vec<u8>, MdError> {
+    encode_owned(key, body, None)
+}
+
+/// The stored value of the administrative `body` at `key`, owner-stamped `(tenant, 0)` for a `Tenant(t)` row or
+/// all-zero for a System one (`owner`), at [`SEED_RECORD_REVISION`], read back through CP-019's own decoder (which
+/// checks the stamp against the key header).
+fn encode_owned<R: Record>(
+    key: &[u8],
+    body: &R,
+    owner: Option<TenantId>,
+) -> Result<Vec<u8>, MdError> {
     let (kh, _) = validate_key(key)?;
     let mut b = Vec::new();
     body.encode_body(&mut b)?;
@@ -322,7 +358,7 @@ fn encode_system<R: Record>(key: &[u8], body: &R) -> Result<Vec<u8>, MdError> {
         schema_id: R::SCHEMA_ID,
         schema_version: R::SCHEMA_VERSION,
         flags: 0,
-        owner_tenant: [0; 16],
+        owner_tenant: owner.map_or([0; 16], |t| *t.as_bytes()),
         owner_namespace: [0; 16],
         record_revision: SEED_RECORD_REVISION,
         required_caps: body.required_caps(),
@@ -364,16 +400,29 @@ pub fn system_login_rows(
     credential: CredentialId,
     verifier: &PhcString,
 ) -> Result<[Row; 2], MdError> {
+    // SEAM-14 INV-AUZ-13: (nv-stx7's condition 3) the system home; never a tenant's
+    login_rows(principal, None, login, credential, verifier)
+}
+
+/// The login rows of `principal`'s account at `home` (`None` the system home): the System PrincipalByLoginName `0x05`
+/// naming the principal, the credential and the home, then the LocalCredential `0x25` under the home, stamped as its
+/// key (T1's `root_account_rows` for a tenant root).
+fn login_rows(
+    principal: PrincipalId,
+    home: Option<TenantId>,
+    login: &SystemLoginSeed,
+    credential: CredentialId,
+    verifier: &PhcString,
+) -> Result<[Row; 2], MdError> {
     let kn = login.login_key()?;
     let entry = LoginNameEntry {
         principal_id: principal.as_bytes().to_vec(),
         credential_id: credential.as_bytes().to_vec(),
-        // SEAM-14 INV-AUZ-13: (nv-stx7's condition 3) the system home, empty; never a tenant's
-        home_tenant_id: Vec::new(),
+        home_tenant_id: home.map_or_else(Vec::new, |t| t.as_bytes().to_vec()),
     };
     let vn = encode_system(&kn, &entry)?;
     let kc = LocalCredentialKey {
-        home: None,
+        home,
         principal,
         credential,
     }
@@ -387,7 +436,7 @@ pub fn system_login_rows(
         must_change: false,
         state: CREDENTIAL_ACTIVE,
     };
-    let vc = encode_system(&kc, &body)?;
+    let vc = encode_owned(&kc, &body, home)?;
     Ok([(kn, vn), (kc, vc)])
 }
 
@@ -448,16 +497,36 @@ fn tenant_admin_bounds(principal: PrincipalId) -> Result<(Vec<u8>, Vec<u8>), MdE
     Ok((start, end))
 }
 
-/// Whether `key` is a tenant-home Principal `0x04` key of `principal`.
-fn is_tenant_principal_key(key: &[u8], principal: PrincipalId) -> bool {
-    let Ok((h, mut r)) = read_header(key) else {
-        return false;
+/// The tenant whose administrative domain holds `key`, when `key` is a tenant-home Principal `0x04` key of
+/// `principal`.
+fn tenant_principal_home(key: &[u8], principal: PrincipalId) -> Option<[u8; 16]> {
+    let (h, mut r) = read_header(key).ok()?;
+    let Some(AdminScope::Tenant(t)) = h.admin_scope else {
+        return None;
     };
-    h.domain == DomainClass::Administrative
-        && matches!(h.admin_scope, Some(AdminScope::Tenant(_)))
+    (h.domain == DomainClass::Administrative
         && h.family == FAMILY_PRINCIPAL
         && r.id().is_ok_and(|id| id == *principal.as_bytes())
-        && r.finish().is_ok()
+        && r.finish().is_ok())
+    .then_some(t)
+}
+
+/// Whether the tenant administrative listing in `txn` holds a Principal `0x04` of `principal` homed anywhere but
+/// `own` (every tenant when `own` is `None`), or reaches [`TENANT_SCAN_LIMIT`] and so cannot show there is none.
+async fn principal_held_elsewhere<T: SeedScan>(
+    txn: &mut T,
+    principal: PrincipalId,
+    own: Option<TenantId>,
+) -> Result<bool, MdError> {
+    let (start, end) = tenant_admin_bounds(principal)?;
+    let keys = txn.keys_in(&start, &end, TENANT_SCAN_LIMIT).await?;
+    // fail closed: a listing at its bound may have missed a tenant principal
+    let full = !usize::try_from(TENANT_SCAN_LIMIT).is_ok_and(|n| keys.len() < n);
+    Ok(full
+        || keys.iter().any(|k| {
+            tenant_principal_home(k, principal)
+                .is_some_and(|t| own.is_none_or(|o| *o.as_bytes() != t))
+        }))
 }
 
 /// What the login rows need.
@@ -470,12 +539,15 @@ enum LoginPlan {
     Refused(SeedRefusal),
 }
 
-/// The login rows' decision, from the rows read in `txn` (module docs, "The login rows").
+/// The login rows' decision for `principal`'s account at `home` (`None` the system home), from the rows read in `txn`
+/// (module docs, "The login rows").
 async fn plan_login<T: SeedTxn>(
     txn: &mut T,
     principal: PrincipalId,
+    home: Option<TenantId>,
     login: &SystemLoginSeed,
 ) -> Result<LoginPlan, MdError> {
+    let home_bytes: &[u8] = home.as_ref().map_or(&[][..], |t| &t.as_bytes()[..]);
     let realm = *login.realm.as_bytes();
     // SEAM-14 INV-AUZ-07: (nv-stx5's condition 1) the realm cluster login resolves: its 0x03 row stands, Active
     let kr = ProductRealmKey { realm_id: realm }.key_bytes()?;
@@ -496,7 +568,7 @@ async fn plan_login<T: SeedTxn>(
         Some(b) => {
             let e = crate::authority::decode_record::<LoginNameEntry>(&kn, &b)?.record;
             if e.principal_id.as_slice() != principal.as_bytes().as_slice()
-                || !e.home_tenant_id.is_empty()
+                || e.home_tenant_id.as_slice() != home_bytes
             {
                 return Ok(LoginPlan::Refused(SeedRefusal::LoginTaken));
             }
@@ -506,7 +578,7 @@ async fn plan_login<T: SeedTxn>(
     };
     let credential = named.unwrap_or(login.credential);
     let kc = LocalCredentialKey {
-        home: None,
+        home,
         principal,
         credential,
     }
@@ -561,15 +633,7 @@ pub async fn seed_system_principal_in<T: SeedScan>(
     login: Option<&SystemLoginSeed>,
 ) -> Result<SystemSeedOutcome, MdError> {
     // SEAM-14 INV-AUZ-16: (nv-stx7's condition 3) the principal's own fresh ID, never a tenant principal's
-    let (start, end) = tenant_admin_bounds(seed.principal)?;
-    let keys = txn.keys_in(&start, &end, TENANT_SCAN_LIMIT).await?;
-    // fail closed: a listing at its bound may have missed a tenant principal
-    let full = !usize::try_from(TENANT_SCAN_LIMIT).is_ok_and(|n| keys.len() < n);
-    if full
-        || keys
-            .iter()
-            .any(|k| is_tenant_principal_key(k, seed.principal))
-    {
+    if principal_held_elsewhere(txn, seed.principal, None).await? {
         return Ok(SystemSeedOutcome::Refused(SeedRefusal::PrincipalNotFresh));
     }
     let [(kb, vb), (kp, vp)] = system_binding_rows(seed)?;
@@ -601,7 +665,7 @@ pub async fn seed_system_principal_in<T: SeedScan>(
     };
     let login_rows = match login {
         None => None,
-        Some(l) => match plan_login(txn, seed.principal, l).await? {
+        Some(l) => match plan_login(txn, seed.principal, None, l).await? {
             LoginPlan::Refused(r) => return Ok(SystemSeedOutcome::Refused(r)),
             LoginPlan::Stands => None,
             LoginPlan::Write(credential) => Some(system_login_rows(
@@ -621,6 +685,145 @@ pub async fn seed_system_principal_in<T: SeedScan>(
     }
     if let Some([(kn, vn), (kc, vc)]) = login_rows {
         txn.insert(kn, vn).await?;
+        txn.insert(kc, vc).await?;
+    }
+    Ok(if written {
+        SystemSeedOutcome::Written
+    } else {
+        SystemSeedOutcome::Unchanged
+    })
+}
+
+/// A second tenant and its root to seed (every ID and the name chosen by the caller), the root's account given apart
+/// as a [`SystemLoginSeed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantRootSeed {
+    /// The tenant (the `Tenant(t)` administrative domain of its rows).
+    pub tenant: TenantId,
+    /// Its canonical name (the TenantNameIndex `0x02` key and the TenantRecord's `name`).
+    pub name: TenantName,
+    /// Its root principal, homed `Tenant(t)`.
+    pub root: PrincipalId,
+}
+
+impl TenantRootSeed {
+    fn create_rows(&self) -> TenantRows {
+        tenant_create_rows(&TenantCreate {
+            tenant: self.tenant,
+            name: self.name.clone(),
+            root: self.root,
+        })
+    }
+}
+
+/// The tenant's three rows, `tenant_create_rows`'s bodies under the key types `tenant_create::insert_tenant` uses:
+/// TenantRecord `0x01` and the root's Principal `0x04` under `Tenant(t)` (owner `(t, 0)`), TenantNameIndex `0x02` at
+/// System (owner all-zero), in that order.
+///
+/// # Errors
+/// The codecs' refusals.
+pub fn tenant_rows(seed: &TenantRootSeed) -> Result<[Row; 3], MdError> {
+    let rows = seed.create_rows();
+    let home = Some(seed.tenant);
+    let kt = TenantRecordKey {
+        tenant: seed.tenant,
+    }
+    .key_bytes()?;
+    let vt = encode_owned(&kt, &rows.record, home)?;
+    let kn = TenantNameIndexKey {
+        name: seed.name.clone(),
+    }
+    .key_bytes()?;
+    let vn = encode_system(&kn, &rows.name_index)?;
+    let kp = PrincipalKey {
+        home,
+        principal: seed.root,
+    }
+    .key_bytes()?;
+    let vp = encode_owned(&kp, &rows.principal, home)?;
+    Ok([(kt, vt), (kn, vn), (kp, vp)])
+}
+
+/// The five rows of a tenant root seed: [`tenant_rows`], then the root's login rows at the tenant home (the System
+/// `0x05` naming the root, `credential` and home `t`; the `Tenant(t)` `0x25`, generation 1, Active, `verifier`).
+///
+/// # Errors
+/// The codecs' refusals.
+pub fn tenant_root_rows(
+    seed: &TenantRootSeed,
+    login: &SystemLoginSeed,
+    credential: CredentialId,
+    verifier: &PhcString,
+) -> Result<[Row; 5], MdError> {
+    let [t, n, p] = tenant_rows(seed)?;
+    let [l, c] = login_rows(seed.root, Some(seed.tenant), login, credential, verifier)?;
+    Ok([t, n, p, l, c])
+}
+
+/// The tenant root seed's decisions and inserts in `txn`, which the caller commits or rolls back (module docs, "A
+/// second tenant's root"): every row is read and judged before any is inserted, and a refusal or a differing row
+/// inserts nothing.
+///
+/// # Errors
+/// As [`tenant_root_rows`]; a stored value that does not decode; the store's failure class.
+pub async fn seed_tenant_root_in<T: SeedScan>(
+    txn: &mut T,
+    seed: &TenantRootSeed,
+    login: &SystemLoginSeed,
+) -> Result<SystemSeedOutcome, MdError> {
+    // SEAM-14 INV-AUZ-16: the root's own fresh ID: never a system principal's or another tenant's principal's
+    let ks = system_key(FAMILY_PRINCIPAL, seed.root.as_bytes())?;
+    if txn.get(&ks).await?.is_some()
+        || principal_held_elsewhere(txn, seed.root, Some(seed.tenant)).await?
+    {
+        return Ok(SystemSeedOutcome::Refused(SeedRefusal::PrincipalNotFresh));
+    }
+    let want = seed.create_rows();
+    let [(kt, vt), (kn, vn), (kp, vp)] = tenant_rows(seed)?;
+    let stored_n = match txn.get(&kn).await? {
+        None => None,
+        Some(b) => Some(crate::authority::decode_record::<TenantNameIndex>(&kn, &b)?.record),
+    };
+    // SEAM-03 INV-MD-12: a name is unique across tenants
+    if stored_n
+        .as_ref()
+        .is_some_and(|n| n.tenant_id != want.name_index.tenant_id)
+    {
+        return Ok(SystemSeedOutcome::Refused(SeedRefusal::TenantNameTaken));
+    }
+    let stored_t = match txn.get(&kt).await? {
+        None => None,
+        Some(b) => Some(crate::authority::decode_record::<TenantRecord>(&kt, &b)?.record),
+    };
+    let stored_p = match txn.get(&kp).await? {
+        None => None,
+        Some(b) => Some(crate::authority::decode_record::<PrincipalRecord>(&kp, &b)?.record),
+    };
+    // SEAM-03 INV-MD-12: an existing row is never overwritten, and a part of a tenant is never completed here
+    let tenant_needed = match (stored_t, stored_n, stored_p) {
+        (None, None, None) => true,
+        (Some(t), Some(_), Some(p)) if t == want.record && p == want.principal => false,
+        _ => return Ok(SystemSeedOutcome::Differs),
+    };
+    let account = match plan_login(txn, seed.root, Some(seed.tenant), login).await? {
+        LoginPlan::Refused(r) => return Ok(SystemSeedOutcome::Refused(r)),
+        LoginPlan::Stands => None,
+        LoginPlan::Write(credential) => Some(login_rows(
+            seed.root,
+            Some(seed.tenant),
+            login,
+            credential,
+            &product_verifier(&login.password)?,
+        )?),
+    };
+    let written = tenant_needed || account.is_some();
+    if tenant_needed {
+        txn.insert(kt, vt).await?;
+        txn.insert(kn, vn).await?;
+        txn.insert(kp, vp).await?;
+    }
+    if let Some([(kl, vl), (kc, vc)]) = account {
+        txn.insert(kl, vl).await?;
         txn.insert(kc, vc).await?;
     }
     Ok(if written {
@@ -682,6 +885,22 @@ pub async fn seed_system_binding(
 ) -> Result<SystemSeedOutcome, MdError> {
     in_one_txn(client, async |txn| {
         seed_system_principal_in(txn, seed, login).await
+    })
+    .await
+}
+
+/// The bed's second tenant: its three rows and its root's login rows in one TiKV transaction over `client`, deciding
+/// with [`seed_tenant_root_in`].
+///
+/// # Errors
+/// As [`seed_tenant_root_in`], or the store's failure class.
+pub async fn seed_tenant_root(
+    client: &tikv_client::TransactionClient,
+    seed: &TenantRootSeed,
+    login: &SystemLoginSeed,
+) -> Result<SystemSeedOutcome, MdError> {
+    in_one_txn(client, async |txn| {
+        seed_tenant_root_in(txn, seed, login).await
     })
     .await
 }
