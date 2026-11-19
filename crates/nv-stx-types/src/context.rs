@@ -2726,3 +2726,72 @@ impl core::fmt::Debug for RoleBindingReadGrant {
             .finish_non_exhaustive()
     }
 }
+
+/// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026) A storage instance's authority to write, for ONE
+/// `metadata.system_role_binding.create` dispatch that CP-023 forwarded, exactly one System-scope RoleBinding `0x06` of
+/// [`SystemRoleBindingGrant::subject`], with its single-use first-grant marker, its AdminIdempotency record and its T2
+/// audit event. Like [`LimitsAdminGrant`] it is NOT a [`RequestContext`] and grants nothing about the actor: who may grant
+/// is decided inside the write's own CP-019 transaction on the System rows it locks. It binds the write to an admitted
+/// storage instance, now, and to one subject. The fields are private and the one constructor takes the kernel's
+/// [`crate::MintToken`] behind `mint-context` (`nv_stx_kernel::authority::mint_system_role_binding_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::SystemRoleBindingGrant;
+/// let _ = SystemRoleBindingGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::SystemRoleBindingGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::SystemRoleBindingGrant>();
+/// fn by(g: &nv_stx_types::context::SystemRoleBindingGrant) -> nv_stx_types::id::PrincipalId { g.subject() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct SystemRoleBindingGrant {
+    subject: crate::id::PrincipalId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl SystemRoleBindingGrant {
+    /// The kernel's constructor; `deadline` is the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        subject: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            subject,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The one principal the write may bind (its system-home `0x04` the only subject row it reaches).
+    pub fn subject(&self) -> crate::id::PrincipalId {
+        self.subject
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for SystemRoleBindingGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SystemRoleBindingGrant")
+            .finish_non_exhaustive()
+    }
+}
