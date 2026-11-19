@@ -3424,9 +3424,11 @@ pub(crate) async fn run(
         "s22_writer_lock_ahead",
         s22_writer_lock_ahead(auth, raw, &a, bucket).await,
     ));
+    // (S4.19 T3 re-merge) boxed: the fold's grant fields beside main's S5.8 `ingress_write` grew MetadataScope, and this
+    // future with it, past clippy's large_futures bound
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
+        Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
         "s35_distinct_keys_share_one_outbox_head",

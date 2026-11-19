@@ -245,6 +245,10 @@ fn s27_the_owners_create_commits_the_binding_head_events_and_record() {
         .unwrap()
         .record;
     assert_eq!(b2.settings, Some(settings));
+    // (S3.3) its replay answers Pending from the stored record, even on a node that now stages the release
+    let again2 = run(&mem, &s, &r2, &idem(OWNER, 2, 0xD2), true).unwrap();
+    assert!(again2.replayed);
+    assert_eq!(again2.effective, EffectiveState::Pending);
     // the installation was read with a lock (nv-stx5's item 3: a concurrent delete conflicts with this commit)
     let ik = TenantInstallationKey {
         install: InstallationId::from_bytes(INSTALL).unwrap(),
@@ -252,6 +256,37 @@ fn s27_the_owners_create_commits_the_binding_head_events_and_record() {
     .encode(&s)
     .unwrap();
     assert!(mem.read_log().contains(&(ik, true)));
+}
+
+/// The S3.3 x S2.7 merge (#2919 on #2685): a create's replay after an enable stepped the binding to generation 2 answers
+/// the binding's live row (Active), never generation 1's state (Pending, no longer stored) and never a corrupt-record
+/// error, with the create's own first outcome (generation 1) and nothing written.
+#[test]
+fn s33_a_create_replay_after_an_enable_answers_the_live_row() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    let c = run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), false).unwrap();
+    assert_eq!(c.effective, EffectiveState::Pending);
+    let e = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Enable,
+        &idem(OWNER, 2, 0xD2),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert_eq!(e.generation, 2);
+    let after = mem.snapshot();
+    let again = run(&mem, &s, &req(0xB9, &[1]), &idem(OWNER, 1, 0xD1), false).unwrap();
+    assert!(again.replayed);
+    assert_eq!(
+        (again.binding, again.generation, again.effective),
+        (c.binding, 1, EffectiveState::Active)
+    );
+    assert_eq!(mem.snapshot(), after);
 }
 
 /// XO condition 2: a retry with the same key and body answers the first binding and never makes a second; the same
@@ -266,6 +301,9 @@ fn s27_a_replay_answers_the_first_binding_and_writes_nothing() {
     let again = run(&mem, &s, &req(0xB9, &[1]), &idem(OWNER, 7, 0xD1), true).unwrap();
     assert!(again.replayed);
     assert_eq!(again.binding, first.binding);
+    // (S3.3) the replay answers the stored binding's state, Active here, never a constant Pending
+    assert_eq!(first.effective, EffectiveState::Active);
+    assert_eq!(again.effective, EffectiveState::Active);
     assert_eq!(mem.snapshot(), after);
     assert_eq!(
         code(run(&mem, &s, &req(0xB9, &[1]), &idem(OWNER, 7, 0xEE), true)),

@@ -212,6 +212,19 @@ pub enum AppendMeterCheckpointResult {
     Duplicate { commit_order: u64 },
 }
 
+/// (S4.21 5b-2) The answer to `OwnMeterProducer` (C2): the calling lb's own SEAM-18 `LbRelay` producer, as the
+/// TelemetryAssignment `0x11` record holds it for the authenticated peer's node. The request names nothing (an empty
+/// message): the producer is always the peer's own node's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnMeterProducerAnswer {
+    /// SEAM-02 kind 0x00A0, the id the lb stamps on its checkpoints.
+    pub producer_id: ProducerId,
+    /// The producer's index on its node (0 today: one `LbRelay` producer per lb node).
+    pub producer_index: u16,
+    /// The `assignment_generation` of the record that holds the producer when it was answered (≥ 1).
+    pub assignment_generation: NonZeroU64,
+}
+
 /// A `LookupLimits` scope inside the request's namespace (SEAM-21 `QuotaScope` kinds with nv-stx-types IDs only).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuotaScopeRef {

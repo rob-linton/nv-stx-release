@@ -2522,8 +2522,8 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
         source,
         source_file,
     } = mostly_dead("s44-planner", &reclaim).await;
-    let passes = |n: usize| compaction_passes(&reclaim, &md, &bed, n);
-    let held = Box::pin(passes(4)).await;
+    let passes = |n: usize| Box::pin(compaction_passes(&reclaim, &md, &bed, n));
+    let held = passes(4).await;
     assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
     assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
     assert!(
@@ -2548,7 +2548,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
         );
     }
     reclaim.set_compaction(CompactionPolicy::default());
-    let taken = Box::pin(passes(4)).await;
+    let taken = passes(4).await;
     assert_eq!(taken.relocated_records, 2, "TAKEN: the two live records");
     assert_eq!(
         taken.unlinked_segments, 1,
@@ -9285,9 +9285,9 @@ async fn s412b_b_a_member_read_failing_at_the_fd_limit_is_unverifiable_never_scr
             );
         }
     };
-    pass(1, (0, 0, 0, 0), "one hit, absorbed inside the store").await;
-    pass(2, (0, 1, 0, 0), "two hits, the retry failed too").await;
-    pass(0, (0, 0, 0, 0), "the fds freed").await;
+    Box::pin(pass(1, (0, 0, 0, 0), "one hit, absorbed inside the store")).await;
+    Box::pin(pass(2, (0, 1, 0, 0), "two hits, the retry failed too")).await;
+    Box::pin(pass(0, (0, 0, 0, 0), "the fds freed")).await;
 
     let get = engine(&bed, rows_copy(&md));
     assert!(get.set_record_opener(Arc::new(AadXorOpener)));
