@@ -324,13 +324,18 @@ fn ns() -> NamespaceScope {
 #[test]
 fn s623_m2_the_joined_record_is_the_seed_with_only_this_nodes_entry_written() {
     let created = joined_record(None, id(X), 4, &[id(Y), id(X), id(Y)], true).unwrap();
+    // q162 C2 (L2): created at floor 2; the Declared-seeded Y (protocol 0) keeps it below this binary's protocol
     assert_eq!(
         (
             created.cluster_epoch,
             created.protocol_floor,
             created.created_on_empty
         ),
-        (1, MEMBERSHIP_PROTOCOL, true)
+        (
+            1,
+            nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL,
+            true
+        )
     );
     assert_eq!(created.members.len(), 2, "each holder once");
     let y = created.member(&Y).unwrap();
@@ -1385,7 +1390,11 @@ fn windowless_join(store: &Arc<Record>, ack: &Arc<BenchAck>) -> Join {
             weak.upgrade()
                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
         }),
+        list: super::membership::PendingList::default(),
     });
+    // q162 C2: the listing port, as `start_lease` sets it
+    w.list
+        .set_port(Arc::clone(store) as Arc<dyn MembershipPort>);
     ack.set_windowless(Arc::clone(&w));
     let a = Arc::clone(ack);
     Join {
@@ -1438,7 +1447,7 @@ fn skew_only_a_sole_windowless_join_at_floor_2_sets_the_flag() {
         false
     )
     .unwrap()));
-    // windowless: sole -> set; a Declared-api other -> still sole; a seeded or joined other, or floor 1 -> not set
+    // windowless: sole -> set; a Declared-api other -> still sole; a seeded or joined other -> not set
     assert!(own(&joined_record_as(
         None,
         id(X),
@@ -1474,16 +1483,12 @@ fn skew_only_a_sole_windowless_join_at_floor_2_sets_the_flag() {
         true
     )
     .unwrap()));
+    // q162 C2 (L2): a sole join lifts a floor-1 record to this binary's protocol first (no member that may hold an ack
+    // runs below it), so the flag is never set under floor 2: it is set at floor 3
     let low = with(Member::declared_api(Y), 1);
-    assert!(!own(&joined_record_as(
-        Some(&low),
-        id(X),
-        1,
-        &[],
-        false,
-        true
-    )
-    .unwrap()));
+    let raised = joined_record_as(Some(&low), id(X), 1, &[], false, true).unwrap();
+    assert_eq!(raised.protocol_floor, MEMBERSHIP_PROTOCOL);
+    assert!(own(&raised));
 }
 
 /// nv-stx condition 4 and Q3 (pure, `peer_gate_of`, then the gate itself). ALLOW: no other member flagged -> Clear;

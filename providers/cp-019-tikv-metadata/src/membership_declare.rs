@@ -332,6 +332,18 @@ pub(crate) fn admin_apply(
                 "the last Active member".to_owned(),
             ));
         }
+        // q162 C2 (C1 review M2): the default dead-disk policy, `REMOVE_UNBLOCKS_LISTED_FENCED` off
+        AdminStep::StillListed => {
+            tracing::info!(
+                operation,
+                "cluster membership remove: the Fenced node still lists pending buckets (acked writes it may hold \
+                 unpublished); refused, those buckets stay read-refused until it returns"
+            );
+            return Err(detailed(
+                dm::DM_ILLEGAL_TRANSITION,
+                "a Fenced member that still lists pending buckets".to_owned(),
+            ));
+        }
     };
     // SEAM-18 INV-TEL-02: the operation's record in the same writes, or no change at all (R20, D3-b, R28)
     let event = admin_event(

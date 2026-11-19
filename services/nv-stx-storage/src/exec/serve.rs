@@ -1700,14 +1700,19 @@ impl<S: ExecSource> ExecHost<S> {
             meta: self.meta.clone(),
             rt: self.rt.clone(),
         });
+        let membership: Arc<dyn super::membership::MembershipPort> = Arc::new(MdMembership {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+            namespaces: namespaces.to_vec(),
+            product: self.product_membership,
+            floor: std::sync::OnceLock::new(),
+        });
+        // q162 C2: a windowless process lists its buckets through the same port before its one-sync acks
+        if let Some(w) = bench.windowless() {
+            w.list.set_port(Arc::clone(&membership));
+        }
         let join = Join {
-            port: Arc::new(MdMembership {
-                meta: self.meta.clone(),
-                rt: self.rt.clone(),
-                namespaces: namespaces.to_vec(),
-                product: self.product_membership,
-                floor: std::sync::OnceLock::new(),
-            }),
+            port: membership,
             holders,
             empty: namespaces.is_empty(),
             // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
@@ -7486,6 +7491,17 @@ impl<S: ExecSource> SessionExec<S> {
             EarlyComplete::Acked(outcome, mut job) => {
                 if let Some(c) = job.complete.as_mut() {
                     c.pending = Some(pending);
+                }
+                // SEAM-05 INV-IO-01 (q162 C2, condition 2): the flag period this Complete's bucket was listed in ended
+                // before its answer: the full two-sync path, published here before the answer (the session served
+                // meanwhile)
+                if !slot.listed_still() {
+                    let unsent = slot.hold(job);
+                    let publisher = &*bench.publisher;
+                    let rt = &self.host.rt;
+                    let published = serving(io, move || unsent.publish_inline(publisher, rt))
+                        .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    return Some(complete_answer(published.map(|()| outcome)));
                 }
                 let commit_id = job.commit_id;
                 if let Err(unsent) = slot.send(job) {
