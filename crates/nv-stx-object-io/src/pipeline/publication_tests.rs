@@ -4163,3 +4163,7 @@ mod group_tests;
 #[cfg(feature = "ec-provisional")]
 #[path = "publication_ec_tests.rs"]
 mod publication_ec_tests;
+
+// S4.3 C2: the publication guard of SEAM-03 ruling R-S43C1-c (a sealed record's DEK lease deadline + G, D)
+#[path = "lease_guard_tests.rs"]
+pub(crate) mod lease_guard_tests;

@@ -787,7 +787,17 @@ fn unseal_share_deny_the_audit_record_holds_no_byte_of_the_share() {
     let h = host(&d.0, Some(rec as Arc<dyn KmsUnseal>));
     let c = callers(&h);
     let a = share();
-    let b: Vec<u8> = (0..40u8).map(|i| 0x5a ^ i.wrapping_mul(7)).collect();
+    // Every byte of `b` is outside ASCII (0x80..=0xFF): the rendered page is ASCII JSON, so a raw window can match only
+    // a real copy of the share. The earlier `0x5a ^ 7i` held the printable windows "ypkb" and "pkbe", both inside the
+    // typed-ID alphabet, and a random session ID on the page matched one about once per 1,000 runs (arm-main-red
+    // 18729aab3c47; a builder probe caught "cr_0xscfypkb7e8a7jh0qyze48r41": 209 of 409,600 control 4-grams hit).
+    let b: Vec<u8> = (0..40u8)
+        .map(|i| 0x80 | (0x5a ^ i.wrapping_mul(7)))
+        .collect();
+    assert!(
+        a.iter().skip(1).chain(&b).all(|x| *x >= 0x80),
+        "share bytes are outside ASCII, so no ASCII ID can hold a raw window of them"
+    );
     for s in [&a, &b] {
         let (status, _) = ask(&h, &post(Some(&c.admin), s));
         assert_eq!(status, 200);
@@ -812,7 +822,11 @@ fn unseal_share_deny_the_audit_record_holds_no_byte_of_the_share() {
         "the rendered page holds the records"
     );
     for s in [&a, &b] {
-        assert!(!holds_a_share_window(&rendered, s), "rendered page");
+        assert!(
+            !holds_a_share_window(&rendered, s),
+            "rendered page: {:?}",
+            String::from_utf8_lossy(&rendered)
+        );
         assert!(!leaks(&rendered, s));
     }
     let strip = |ev: &nv_stx_telemetry::audit::proto::AuditEvent| {

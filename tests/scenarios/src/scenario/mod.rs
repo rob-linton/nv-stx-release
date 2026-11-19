@@ -132,9 +132,25 @@
 //! extension operations), the management API's `/v1` (`mgmt`) or a pause (`wait`); an unknown op or field is refused
 //! by every class. A `fault` step outside `class = "tier-b"` is refused: its contract (an external lab controller,
 //! never the product) is the tier-B class's, and a development scenario arms faults through `/dev/v1` instead.
-//! There is no `nv-stxctl` step yet: its verbs include `development` and `local` (the root-only admin socket), so a
-//! tier-B `ctl` step needs a verb allow-list reviewed against SEAM-17 first; until then the class reaches the
-//! management API through `mgmt` steps only.
+//!
+//! A tier-B scenario may also run `nv-stxctl` (MASTER_PLAN §9.8.10 WP-D4-02 task 3; XO ruling, 17 November 2026):
+//!
+//! ```toml
+//! [[step]]
+//! id     = "readiness-after"               # optional
+//! op     = "ctl"                           # tier-b only
+//! ctl    = ["node", "show", "{node}"]      # an allowlisted command's words, then its arguments
+//! expect = { exit = 0 }                    # optional; default 0 (SEAM-20 §3.26 exit codes, never 2)
+//! ```
+//!
+//! A `ctl` step's leading words must be exactly one command of the reviewed allowlist [`ctl::ALLOWED`] (node,
+//! cluster and S3 commands only; never a console, local-socket, offline, development or local-admin command, nor
+//! `api call`/`api get`, which take an arbitrary route). Its arguments may hold placeholders and are refused when they
+//! select nv-stxctl's target, transport, session or output (`--profile`, `--endpoint`, `--ca-file`, `--socket`, …:
+//! those are bound at run time only), carry or prompt for a secret, or name a development or local-admin family, a
+//! `/dev/` or `/local/` route, fault arming or a failpoint ([`ctl::arg_refusal`]). A `ctl` step names `ctl` and may
+//! name `id` and `expect.exit`, nothing else (no `actor`: it runs under the run's nv-stxctl binding, and no
+//! `negative`). It is a positive assertion. Its run rules are [`ctl`]'s module docs.
 //!
 //! A `fault` step names `controller`, `target`, `action` and `positive_precheck`, and may name its `id`; nothing else
 //! (no `actor`: a fault acts on the lab, not as a party). `target` is 1-128 of `[A-Za-z0-9._@/+-]`, an alphanumeric
@@ -146,8 +162,21 @@
 //! ([`transition`]): on before off, off before on, up before down, down before up, running before stop, stopped before
 //! start. The driver runs the controller as described in [`run`]'s module docs.
 //!
+//! A scenario with no S3 step (no `put`, `get`, `head`, `list`, `delete` or `lock`: [`Scenario::has_s3_step`]) may
+//! run with no S3 binding at all (WP-D4-02 task 3, the fsp01 tier-B dry run over a card that serves no S3); it then
+//! probes its management endpoints instead:
+//!
+//! ```toml
+//! [health]
+//! probes = ["mgmt-endpoint-reachable"]   # a TCP connect and a verified TLS handshake with each bound mgmt endpoint
+//! ```
+//!
+//! `mgmt-endpoint-reachable` needs a bound management endpoint and `s3-endpoint-reachable` an S3 one; a run that lists
+//! a probe whose endpoint is not bound is refused before anything is sent ([`run::check_probes`]).
+//!
 //! [`run`] executes a scenario against a real S3 endpoint and builds its `nv-stx.evidence.run.v1` record.
 
+pub mod ctl;
 pub mod fault;
 pub mod run;
 
@@ -211,19 +240,24 @@ pub struct Health {
 pub enum Probe {
     /// A TCP connect and a verified TLS handshake with the endpoint ([`run::S3EndpointReachable`]).
     S3EndpointReachable,
+    /// A TCP connect and a verified TLS handshake with each bound management endpoint
+    /// ([`run::MgmtEndpointReachable`]).
+    MgmtEndpointReachable,
 }
 
 /// A scenario's driver class (`class`; WP-D4-02 task 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Class {
-    /// Tier B (DEV-4 §1.2): public S3, the `/v1` management API and the external lab fault controller only; no
-    /// `/dev/v1`, no failpoints ([`Scenario::tier_b_errors`]).
+    /// Tier B (DEV-4 §1.2): public S3, the `/v1` management API, the allowlisted `nv-stxctl` commands
+    /// ([`ctl::ALLOWED`]) and the external lab fault controller only; no `/dev/v1`, no failpoints
+    /// ([`Scenario::tier_b_errors`]).
     TierB,
 }
 
 /// A step's operation: an S3 operation, `lock` (an S3 writer-lock extension operation), `mgmt` (one management-API
-/// request), `wait` (a pause) or `fault` (one action of the external lab fault controller, tier-b only).
+/// request), `wait` (a pause), `fault` (one action of the external lab fault controller, tier-b only) or `ctl` (one
+/// allowlisted `nv-stxctl` command, tier-b only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -236,16 +270,27 @@ pub enum Op {
     Lock,
     Wait,
     Fault,
+    Ctl,
 }
 
 impl Op {
     /// The status a step expects when its `expect` names none: the operation's S3 success status. `mgmt` has none
-    /// (0): a `mgmt` step must name its `expect.status`; `wait` and `fault` send nothing to the product (0).
+    /// (0): a `mgmt` step must name its `expect.status`; `wait` and `fault` send nothing to the product (0), and a
+    /// `ctl` step is judged on its exit code ([`ctl::expected_exit`]), not a status (0).
     pub fn default_status(self) -> u16 {
         match self {
             Op::Delete => 204,
             Op::Put | Op::Get | Op::Head | Op::List | Op::Lock => 200,
-            Op::Mgmt | Op::Wait | Op::Fault => 0,
+            Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => 0,
+        }
+    }
+
+    /// Whether the step is an S3 request (`put`, `get`, `head`, `list`, `delete` or `lock`) and so needs the S3
+    /// binding; `mgmt`, `ctl`, `fault` and `wait` do not.
+    pub fn is_s3(self) -> bool {
+        match self {
+            Op::Put | Op::Get | Op::Head | Op::List | Op::Delete | Op::Lock => true,
+            Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => false,
         }
     }
 
@@ -261,6 +306,7 @@ impl Op {
             Op::Lock => "lock",
             Op::Wait => "wait",
             Op::Fault => "fault",
+            Op::Ctl => "ctl",
         }
     }
 }
@@ -532,6 +578,10 @@ pub struct Step {
     /// `fault` only, and required there.
     #[serde(default)]
     pub positive_precheck: Option<PositivePrecheck>,
+    /// `ctl` only, and required there: an allowlisted nv-stxctl command's words, then its arguments
+    /// ([`ctl::errors`]).
+    #[serde(default)]
+    pub ctl: Option<Vec<String>>,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -582,6 +632,9 @@ pub struct Expect {
     /// S3 steps only: the answer carries a `Retry-After` header (`true`) or none (`false`); absent, not checked.
     #[serde(default)]
     pub retry_after: Option<bool>,
+    /// `ctl` only: nv-stxctl's exit code (a SEAM-20 §3.26 code, never 2); absent means 0.
+    #[serde(default)]
+    pub exit: Option<i32>,
 }
 
 /// What a GET's body must be.
@@ -761,6 +814,11 @@ pub fn fill_json(
 }
 
 impl Scenario {
+    /// Whether any step is an S3 request ([`Op::is_s3`]): only then does a run need the S3 binding.
+    pub fn has_s3_step(&self) -> bool {
+        self.steps.iter().any(|s| s.op.is_s3())
+    }
+
     /// Parses and checks a `scenario.toml`. The `schema` is checked first: a missing or other one is refused before
     /// any other field is read.
     pub fn parse(text: &str) -> Result<Scenario, String> {
@@ -896,6 +954,22 @@ impl Scenario {
                 if !ids.insert(id.as_str()) {
                     e.push(format!("step {n}: id `{id}` is used twice"));
                 }
+            }
+            if s.op == Op::Ctl {
+                ctl_errors(n, s, self.class, &mut e);
+                continue;
+            }
+            if s.ctl.is_some() {
+                e.push(format!(
+                    "step {n}: `ctl` is for ctl steps only, not {}",
+                    s.op.as_str()
+                ));
+            }
+            if s.expect.as_ref().is_some_and(|x| x.exit.is_some()) {
+                e.push(format!(
+                    "step {n}: `expect.exit` is for ctl steps only, not {}",
+                    s.op.as_str()
+                ));
             }
             if s.op == Op::Fault {
                 fault_errors(n, s, &self.steps[..i], self.class, &mut e);
@@ -1303,6 +1377,75 @@ fn fault_errors(n: usize, s: &Step, earlier: &[Step], class: Option<Class>, e: &
             ))
         }
         Some(_) => {}
+    }
+}
+
+/// The rules of a `ctl` step (step `n`, 1-based): tier-b only, `ctl` ([`ctl::errors`]), an `id` and `expect.exit` at
+/// most.
+fn ctl_errors(n: usize, s: &Step, class: Option<Class>, e: &mut Vec<String>) {
+    if class != Some(Class::TierB) {
+        e.push(format!(
+            "step {n}: a ctl step needs class = \"tier-b\" (its allowlist is the tier-B class's)"
+        ));
+    }
+    let expect = s.expect.as_ref();
+    for (field, set) in [
+        ("actor", s.actor.is_some()),
+        ("key", s.key.is_some()),
+        ("size", s.size.is_some()),
+        ("via", s.via.is_some()),
+        ("negative", s.negative.is_some()),
+        ("method", s.method.is_some()),
+        ("path", s.path.is_some()),
+        ("body", s.body.is_some()),
+        ("idempotency_key", s.idempotency_key.is_some()),
+        ("if_match", s.if_match.is_some()),
+        ("save", !s.save.is_empty()),
+        ("lock", s.lock.is_some()),
+        ("lock_token", s.lock_token.is_some()),
+        ("expected_counter", s.expected_counter.is_some()),
+        ("reason", s.reason.is_some()),
+        ("ms", s.ms.is_some()),
+        ("controller", s.controller.is_some()),
+        ("target", s.target.is_some()),
+        ("action", s.action.is_some()),
+        ("positive_precheck", s.positive_precheck.is_some()),
+        ("expect.status", expect.is_some_and(|x| x.status.is_some())),
+        ("expect.body", expect.is_some_and(|x| x.body.is_some())),
+        ("expect.code", expect.is_some_and(|x| x.code.is_some())),
+        (
+            "expect.pointer",
+            expect.is_some_and(|x| x.pointer.is_some()),
+        ),
+        ("expect.json", expect.is_some_and(|x| !x.json.is_empty())),
+        (
+            "expect.retry_after",
+            expect.is_some_and(|x| x.retry_after.is_some()),
+        ),
+    ] {
+        if set {
+            e.push(format!(
+                "step {n}: `{field}` is not for a ctl step (a ctl step names ctl, and may name its id and \
+                 expect.exit)"
+            ));
+        }
+    }
+    if let Some(x) = expect.and_then(|x| x.exit)
+        && (x == ctl::EXIT_USAGE || !ctl::EXIT_CODES.contains(&x))
+    {
+        e.push(format!(
+            "step {n}: expect.exit {x} is not a SEAM-20 §3.26 exit code other than {} (a usage error is never a \
+             verdict)",
+            ctl::EXIT_USAGE
+        ));
+    }
+    match &s.ctl {
+        None => e.push(format!("step {n}: a ctl step needs `ctl`")),
+        Some(argv) => e.extend(
+            ctl::errors(argv)
+                .into_iter()
+                .map(|why| format!("step {n}: {why}")),
+        ),
     }
 }
 
@@ -1995,6 +2138,215 @@ positive_precheck = { step = "get", state = "running" }
         ] {
             assert!(valid_target(target), "{target}");
         }
+    }
+
+    fn ctl_step(argv: &str, more: &str) -> String {
+        format!("[[step]]\nop = \"ctl\"\nctl = {argv}\n{more}")
+    }
+
+    /// ALLOW: allowlisted node, cluster and S3 commands parse in tier-b, with arguments, placeholders, an `id` and an
+    /// `expect.exit`; the exit defaults to 0 and a ctl step is a positive assertion a fault may name as its precheck.
+    #[test]
+    fn a_tier_b_ctl_step_parses() {
+        let sc = tier_b(&format!(
+            "{}{}{}{}",
+            ctl_step("[\"readiness\", \"show\"]", "id = \"ready\"\n"),
+            ctl_step(
+                "[\"node\", \"show\", \"{node}\", \"--wait-timeout-s\", \"5\"]",
+                ""
+            ),
+            ctl_step("[\"backup\", \"status\"]", "expect = { exit = 9 }\n"),
+            ctl_step(
+                "[\"accounts\", \"create\", \"--login\", \"op\", \"--password-file\", \"{pw_file}\"]",
+                ""
+            ),
+        ))
+        .unwrap();
+        let s = &sc.steps;
+        assert_eq!(s[0].op, Op::Ctl);
+        assert_eq!(
+            (ctl::expected_exit(&s[0]), s[0].assertion_id(1)),
+            (0, "ready".to_owned())
+        );
+        assert_eq!(ctl::expected_exit(&s[2]), 9);
+        assert_eq!(s[1].assertion_id(2), "step-2-ctl");
+        for argv in [
+            "[\"search\", \"--tenant\", \"t\"]",
+            "[\"racks\", \"snapshot\"]",
+            "[\"grant\", \"create\", \"--bucket\", \"b\", \"--release\", \"r\"]",
+            "[\"s3\", \"folder-security\", \"get\", \"--bucket\", \"b\"]",
+            "[\"console\", \"bindings\", \"show\"]",
+            "[\"racks\", \"watch\"]",
+        ] {
+            tier_b(&ctl_step(argv, "")).unwrap();
+        }
+        tier_b(&format!(
+            "{}{}",
+            ctl_step("[\"health\", \"show\"]", "id = \"get\"\n"),
+            STOP
+        ))
+        .unwrap();
+    }
+
+    /// DENY: development, local-socket, console, offline and route-taking commands, and unknown ones, are refused at
+    /// load whatever their arguments; PRESERVE: `a_tier_b_ctl_step_parses`.
+    #[test]
+    fn tier_b_refuses_a_ctl_command_off_the_allowlist() {
+        for argv in [
+            "[\"development\", \"enable\"]",
+            "[\"development\", \"status\"]",
+            "[\"local\", \"x\"]",
+            "[\"node\", \"claim\", \"--admin\", \"a\"]",
+            "[\"console\", \"unregister\"]",
+            "[\"console\", \"dev\", \"faults\", \"create\"]",
+            "[\"console\", \"devices\", \"list\"]",
+            "[\"api\", \"call\", \"system.upgrades.list\"]",
+            "[\"api\", \"get\", \"/v1/health\"]",
+            "[\"core\", \"enable\"]",
+            "[\"core\", \"update\"]",
+            "[\"trust\", \"reprovision\"]",
+            "[\"recovery\", \"status\"]",
+            "[\"schema\"]",
+            "[\"profile\", \"list\"]",
+            // console rows too: the bound profile, not the words, picks the authority
+            "[\"login\", \"--username\", \"u\", \"--password-file\", \"/f\"]",
+            "[\"logout\"]",
+            "[\"frobnicate\"]",
+            "[\"health\"]",
+            "[]",
+            "[\"--profile\", \"x\", \"health\", \"show\"]",
+        ] {
+            tier_b_refused(
+                &ctl_step(argv, ""),
+                "is not an allowlisted nv-stxctl command",
+            );
+        }
+        tier_b_refused(
+            &ctl_step("[\"development\", \"enable\"]", ""),
+            "ctl `development enable` is not an allowlisted nv-stxctl command (a development or local-admin family)",
+        );
+    }
+
+    /// DENY: a target or transport flag, an inline or interactive secret, a `/dev/v1` or `/local/` route, fault
+    /// arming, a failpoint, a denied family word or a broken placeholder in a ctl argument; the message never holds
+    /// the argument's value.
+    #[test]
+    fn tier_b_refuses_ctl_arguments() {
+        for flag in ctl::TARGET_FLAGS {
+            for argv in [
+                format!("[\"health\", \"show\", \"{flag}\", \"lab-target-x\"]"),
+                format!("[\"health\", \"show\", \"{flag}=lab-target-x\"]"),
+            ] {
+                let e = tier_b(&ctl_step(&argv, "")).unwrap_err();
+                assert!(
+                    e.contains("step 1: ctl argument 1 is refused: it selects nv-stxctl's target"),
+                    "{flag}: {e}"
+                );
+                assert!(!e.contains("lab-target-x"), "{e}");
+            }
+        }
+        for flag in [
+            "--password",
+            "--token",
+            "--secret",
+            "--password-prompt",
+            "--key",
+        ] {
+            let e = tier_b(&ctl_step(
+                &format!(
+                    "[\"accounts\", \"create\", \"--login\", \"op\", \"{flag}\", \"hunter2-value\"]"
+                ),
+                "",
+            ))
+            .unwrap_err();
+            assert!(
+                e.contains("ctl argument 3 is refused: an inline or interactive secret"),
+                "{e}"
+            );
+            assert!(!e.contains("hunter2-value"), "{e}");
+        }
+        for (arg, why) in [
+            ("/dev/v1/sessions/ds1/faults", "`/dev/` or `/local/` route"),
+            ("https://card/dev/v1/sessions", "`/dev/` or `/local/` route"),
+            ("/local/v1/development/enable", "`/dev/` or `/local/` route"),
+            ("faults", "`/dev/` or `/local/` route or fault arming"),
+            ("io.w6.before_commit", "names a failpoint"),
+            ("--failpoint", "names a failpoint"),
+            ("development", "development or local-admin command family"),
+            ("-v", "a short option"),
+            ("--", "a bare `--`"),
+        ] {
+            let e = tier_b(&ctl_step(&format!("[\"node\", \"show\", \"{arg}\"]"), "")).unwrap_err();
+            assert!(
+                e.contains("step 1: ctl argument 1 is refused: ") && e.contains(why),
+                "{arg}: {e}"
+            );
+        }
+        tier_b_refused(
+            &ctl_step("[\"node\", \"show\", \"{node\"]", ""),
+            "step 1: ctl argument 1: a `{` opens no closed placeholder",
+        );
+    }
+
+    /// DENY: a ctl step outside tier-b, without `ctl`, with another step kind's field, a status or a non-table exit
+    /// (2 included), or `negative`; `ctl` and `expect.exit` on another op.
+    #[test]
+    fn ctl_step_rules() {
+        let e = parse(&ctl_step("[\"health\", \"show\"]", "")).unwrap_err();
+        assert!(
+            e.contains("step 1: a ctl step needs class = \"tier-b\""),
+            "{e}"
+        );
+        tier_b_refused("[[step]]\nop = \"ctl\"\n", "step 1: a ctl step needs `ctl`");
+        for (field, value) in [
+            ("key", "\"k\""),
+            ("path", "\"/v1/x\""),
+            ("ms", "1"),
+            ("target", "\"t\""),
+            ("expect", "{ status = 200 }"),
+            ("expect", "{ exit = 0, json = { \"/a\" = \"b\" } }"),
+        ] {
+            tier_b_refused(
+                &ctl_step("[\"health\", \"show\"]", &format!("{field} = {value}\n")),
+                "is not for a ctl step",
+            );
+        }
+        tier_b_refused(
+            &format!(
+                "[[actor]]\nname = \"a\"\n{}",
+                ctl_step("[\"health\", \"show\"]", "actor = \"a\"\n")
+            ),
+            "step 1: `actor` is not for a ctl step",
+        );
+        tier_b_refused(
+            &format!(
+                "{PRE}{}",
+                ctl_step(
+                    "[\"health\", \"show\"]",
+                    "expect = { exit = 4 }\nnegative = { paired_positive = \"get\", pairing = \
+                     \"denied-vs-permitted-same-fixture\", guard = \"permission_denied\", falsified_by = \
+                     \"known-invalid\" }\n"
+                )
+            ),
+            "step 3: `negative` is not for a ctl step",
+        );
+        for x in [2, 16, 99, -1] {
+            tier_b_refused(
+                &ctl_step(
+                    "[\"health\", \"show\"]",
+                    &format!("expect = {{ exit = {x} }}\n"),
+                ),
+                &format!("step 1: expect.exit {x} is not a SEAM-20 §3.26 exit code"),
+            );
+        }
+        tier_b_refused(
+            "[[step]]\nop = \"get\"\nkey = \"k\"\nctl = [\"health\", \"show\"]\n",
+            "step 1: `ctl` is for ctl steps only, not get",
+        );
+        tier_b_refused(
+            "[[step]]\nop = \"get\"\nkey = \"k\"\nexpect = { exit = 0 }\n",
+            "step 1: `expect.exit` is for ctl steps only, not get",
+        );
     }
 
     /// Every failpoint the registry names (`schemas/records/mgmt/failpoints.v1.json`, an oracle independent of

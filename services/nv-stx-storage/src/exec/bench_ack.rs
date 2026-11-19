@@ -157,6 +157,40 @@ struct State {
     /// S6.23: the (tenant, namespace) of every answered PUT whose live publication a writer lock refused in this
     /// process ([`BenchAck::floor_holds`]): their closed segments never join the replay floor until a restart.
     floor_held: BTreeSet<([u8; 16], [u8; 16])>,
+    /// S4.3 C2 (SEAM-03 ruling R-S43C1-b): the keys of each answered, unfinished ticket's sealed records, noted when
+    /// its job is handed over ([`Slot::send`], [`Slot::hold`]) and dropped when it finishes; the retirement census reads
+    /// it ([`BenchAck::pending_sealed_under`]). A ticket whose records are all raw has no entry.
+    sealed: HashMap<u64, PendingSeal>,
+}
+
+/// S4.3 C2: what one answered publication's sealed records are under (never logged: key bytes stay in process).
+#[derive(Debug, Clone)]
+struct PendingSeal {
+    /// The namespace the PUT writes into (a key is of one namespace's domain).
+    namespace: NamespaceScope,
+    /// The `KeyRef v1` of each sealed record whose key the sealer reported.
+    keys: Vec<[u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN]>,
+    /// A sealed record names no key (it could be under any version of its namespace's keys).
+    unknown: bool,
+}
+
+impl PendingSeal {
+    /// `job`'s entry: its records' keys, and whether a sealed one (by its receipt's representation) names none; `None`
+    /// when every record is raw.
+    fn of(job: &Job) -> Option<Self> {
+        let refs = job.ready.key_refs();
+        let unknown = job.ready.receipts().iter().any(|r| {
+            u32::from(r.representation.encryption.code)
+                != u32::from(nv_stx_format::record::ENCRYPTION_NONE)
+                && !refs.iter().any(|(id, _)| *id == r.record_id)
+        });
+        let keys: Vec<_> = refs.iter().map(|(_, k)| *k).collect();
+        (unknown || !keys.is_empty()).then(|| Self {
+            namespace: *job.ctx.scope(),
+            keys,
+            unknown,
+        })
+    }
 }
 
 /// S6.23 (q81, eventual cross-node visibility): the publication lag, from a one-sync PUT's answer to its background
@@ -318,6 +352,9 @@ pub(crate) struct BenchAck {
     /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
     /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
     lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
+    /// SKEW-STALE-READ: a windowless (product) process's read gate and settled check ([`Self::set_windowless`]);
+    /// unset on a bed (every node keeps a window), where reads are never gated on it.
+    windowless: std::sync::OnceLock<Arc<super::membership::Windowless>>,
     /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
     no_lease_two_sync: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
@@ -870,6 +907,22 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, bed: bool) -> Option<Arc<B
     Some(ack)
 }
 
+/// SKEW-STALE-READ (pilot review HIGH-2): a product start with one-sync off has no `BenchAck` ([`object_meta_gate`]
+/// answers `None`), so it would run no membership and no read gate: it would never add itself (no lone one-sync node
+/// would demote for it) and would read past such a node's unpublished acks. It gets a reader-only one instead, as the
+/// bed's [`reader_only`]: every PUT of the process takes two-sync (no place), and the start sets its gate and runs
+/// membership with the flag never set. A `BenchAck` already present is left as is.
+pub(crate) fn product_reader_only(ack: Option<Arc<BenchAck>>) -> Option<Arc<BenchAck>> {
+    if ack.is_some() {
+        return ack;
+    }
+    let ack = Arc::new(BenchAck::default());
+    ack.two_sync_process(
+        "one-sync is off on a product node: its PUTs take two-sync and its reads wait on the cluster membership gate",
+    );
+    Some(ack)
+}
+
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
@@ -1169,9 +1222,29 @@ impl BenchAck {
     }
 
     /// S6.23 M9-2b: this node's own membership entry is Draining or Drained
-    /// ([`super::writer_lease::WriterLease::draining`]); never when no lease is set.
+    /// ([`super::writer_lease::WriterLease::draining`]); SKEW-STALE-READ: or this windowless node is not (or no longer)
+    /// the cluster's only member ([`super::writer_lease::WriterLease::one_sync_off`]); never when no lease is set.
     fn draining(&self) -> bool {
-        self.lease.get().is_some_and(|l| l.draining())
+        self.lease
+            .get()
+            .is_some_and(|l| l.draining() || l.one_sync_off())
+    }
+
+    /// SKEW-STALE-READ: sets this windowless process's gate and settled check (once; a second call is ignored). Set at
+    /// a product start, before any META read is served.
+    pub(crate) fn set_windowless(&self, w: Arc<super::membership::Windowless>) {
+        let _ = self.windowless.set(w);
+    }
+
+    /// SKEW-STALE-READ: whether no other member may hold one-sync acks this node's barriers cannot see: always when no
+    /// gate is set (a bed, whose every node keeps a window), else the gate's Clear.
+    pub(crate) fn peers_clear(&self) -> bool {
+        self.windowless.get().is_none_or(|w| w.gate.clear())
+    }
+
+    /// SKEW-STALE-READ: this windowless process's gate and settled check, once set.
+    pub(crate) fn windowless(&self) -> Option<Arc<super::membership::Windowless>> {
+        self.windowless.get().cloned()
     }
 
     /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT
@@ -1335,6 +1408,7 @@ impl BenchAck {
             s.keys.remove(&k);
         }
         s.stamps.remove(&t.seq);
+        s.sealed.remove(&t.seq);
         let zero = s.buckets.get_mut(&t.bucket).is_some_and(|q| {
             q.remove(&t.seq);
             q.is_empty()
@@ -1438,6 +1512,69 @@ impl BenchAck {
         self.lock().buckets.values().fold(0u64, |n, q| {
             n.saturating_add(u64::try_from(q.len()).unwrap_or(u64::MAX))
         })
+    }
+
+    /// S4.3 C2 (R-S43C1-b): notes the sealed records of `job`, answered under `ticket`, until the ticket finishes.
+    fn note_sealed(&self, ticket: &Ticket, job: &Job) {
+        if let Some(p) = PendingSeal::of(job) {
+            self.lock().sealed.insert(ticket.seq, p);
+        }
+    }
+
+    /// TEST ONLY: notes `ticket`'s sealed records as [`Slot::send`] would for a job of them (a live job's keys come only
+    /// from an object-io sealed session, which a census test cannot build).
+    #[cfg(test)]
+    pub(crate) fn note_sealed_for_test(
+        &self,
+        ticket: &Ticket,
+        namespace: NamespaceScope,
+        keys: Vec<[u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN]>,
+        unknown: bool,
+    ) {
+        self.lock().sealed.insert(
+            ticket.seq,
+            PendingSeal {
+                namespace,
+                keys,
+                unknown,
+            },
+        );
+    }
+
+    /// S4.3 C2 (SEAM-03 ruling R-S43C1-b), the retirement census's read: whether this node's acknowledged, unpublished
+    /// one-sync writes may hold a record sealed under the key version whose `KeyRef v1` is `key` (of `namespace`): a
+    /// live answered publication with a record under it, or with a sealed record of `namespace` that names no key.
+    /// Unknown counts as under it: while the start's crash replay has not settled the answered writes on disk (after a
+    /// restart their keys are not known), or while any answered write is kept unpublished for a later start
+    /// ([`super::bench_replay::GivenUp`], which records no key). Read only.
+    pub(crate) fn pending_sealed_under(&self, key: &[u8], namespace: &NamespaceScope) -> bool {
+        if self.replay_pending() {
+            tracing::warn!(
+                "storage: retirement census: the start's one-sync replay has not finished; pending keys unknown"
+            );
+            return true;
+        }
+        if self.given_up.get().is_some_and(|g| !g.is_empty()) {
+            tracing::warn!(
+                "storage: retirement census: an answered one-sync write is kept for a later start; its key is unknown"
+            );
+            return true;
+        }
+        let s = self.lock();
+        let (under, unknown) = s.sealed.values().fold((0u64, 0u64), |(u, n), p| {
+            (
+                u + u64::from(p.keys.iter().any(|k| k.as_slice() == key)),
+                n + u64::from(p.unknown && p.namespace == *namespace),
+            )
+        });
+        if under + unknown > 0 {
+            tracing::warn!(
+                under,
+                unknown,
+                "storage: retirement census: answered one-sync writes under the key are not published yet"
+            );
+        }
+        under + unknown > 0
     }
 
     /// S6.20 E3b-3: sets the T1 audit sealer whose reserve one-sync PUTs read (once; a second call is ignored).
@@ -1830,6 +1967,9 @@ impl BenchAck {
         match meta_read(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             Some(_) if self.replay_pending() => false,
+            // SKEW-STALE-READ: another member may hold one-sync acks no window lists (or this node's membership is not
+            // judged yet): refused as the replay's (retryable), never a stale answer
+            Some(_) if !self.peers_clear() => false,
             Some(r) => {
                 let bound = bound.min(READ_BARRIER);
                 // S6.25 (q77): this node's pending publications of the keys the read names, never the whole bucket
@@ -2316,6 +2456,12 @@ pub(crate) fn cross_node_barrier_within(
     bucket: BucketId,
     bound: Duration,
 ) -> bool {
+    // SKEW-STALE-READ (pilot review HIGH-1): a windowless product node's peer gate: while another member may hold
+    // one-sync acks no window lists (or this node's membership is not judged), every Dispatch barrier refuses (a read,
+    // a DELETE, a Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's
+    if !ack.peers_clear() {
+        return false;
+    }
     #[cfg(feature = "bed-config-source")]
     {
         ack.window
@@ -3429,6 +3575,9 @@ fn answered_chunks(job: &Job) -> Option<AnsweredChunks> {
 /// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
 fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
     PublishRequest {
+        // S4.3 C2 (R-S43C1-c): an answered PUT is never refused for its lease (`answered` below); the census blocks on
+        // it instead while it is pending ([`BenchAck::pending_sealed_under`])
+        lease_guard: None,
         ctx: &job.ctx,
         put,
         verdict: &job.verdict,
@@ -3522,6 +3671,8 @@ impl Slot {
     /// publishes it itself ([`Unsent::publish_inline`]).
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
         let Self { jobs, place } = self;
+        // S4.3 C2 (R-S43C1-b): from its answer on, the census sees the job's sealed records until its ticket finishes
+        place.ack.note_sealed(&place.ticket, &job);
         #[cfg(test)]
         let jobs = thread_gone(jobs);
         jobs.send((Instant::now(), job, place))
@@ -3532,6 +3683,7 @@ impl Slot {
     /// publishes it before the answer ([`Unsent::publish_inline`]): the T1 reserve turned Unknown between the place
     /// and the answer, and an Unknown reserve never answers one-sync.
     pub(crate) fn hold(self, job: Box<Job>) -> Unsent {
+        self.place.ack.note_sealed(&self.place.ticket, &job);
         Unsent {
             job,
             place: self.place,
@@ -3658,7 +3810,10 @@ impl BenchPut {
                         "cp019.publish"
                     };
                     let took = u64::try_from(span_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    s.record(op, start, took, published.is_ok());
+                    // S3.7: the committed version, the join to its object.committed deliveries (a part's commit
+                    // publishes no version)
+                    let version = job.part.is_none().then(|| *job.put.generation.as_bytes());
+                    s.record(op, start, took, published.is_ok(), version);
                 }
                 match published {
                     Ok(()) => {
