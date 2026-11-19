@@ -33,8 +33,8 @@ use nv_stx_package::assemble::{
 use nv_stx_package::digest::hex;
 use nv_stx_package::extension::ceilings::class_name;
 use nv_stx_package::extension::manifest::{
-    CompatibleProfiles, ExtensionClass, ExtensionManifest, FfiDecl, Hosting, HostingModeKind,
-    ProcessingProperties, ProductServiceKind, UnsafeInventory,
+    CapabilityRequest, CompatibleProfiles, ExtensionClass, ExtensionManifest, FfiDecl, Hosting,
+    HostingModeKind, ProcessingProperties, ProductServiceKind, TICK_CAPABILITIES, UnsafeInventory,
 };
 use nv_stx_package::extension::privileges_projection;
 use nv_stx_package::manifest::FileMode;
@@ -44,6 +44,9 @@ use nv_stx_package::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+/// (S4.20 P1b-3b2) cp-023's `tick_s`: the host ticks its intake every 30 s (SEAM-16 nv-stx6's (1)d: 5..=3600).
+pub const CP023_TICK_S: u32 = 30;
 
 /// How an [`Instance`] names its provider crate (nv-stx3's rule, S4.7): a crate with a `[package.metadata.nv-stx] cp`
 /// key is matched only by a [`Selector::Cp`] row with that value; a crate without one only by a [`Selector::Package`]
@@ -424,9 +427,19 @@ pub fn extension(inst: &Instance, bin: &str, inventory: &[u8]) -> Result<Extensi
         upgrade_guidance: None,
         // a product service emits no plugin metrics (WP-D2-02 slice 7's `metrics[]` is for plugins)
         metrics: None,
-        // S4.20 P1b-2b: no provider release declares a host tick yet (CP-023's is P1b-3)
-        tick_s: None,
-        tick_capabilities: None,
+        // S4.20 P1b-3b2: cp-023 declares its host tick, every 30 s, and the five intake operations it calls inside it;
+        // no other release is ticked (SEAM-16 nv-stx6's (1)a: provider releases only)
+        tick_s: (inst.name == "cp-023").then_some(CP023_TICK_S),
+        tick_capabilities: (inst.name == "cp-023").then(|| {
+            TICK_CAPABILITIES
+                .iter()
+                .map(|n| CapabilityRequest {
+                    name: (*n).to_owned(),
+                    version: "1".to_owned(),
+                    reason: format!("the host tick's intake calls {n}"),
+                })
+                .collect()
+        }),
         extensions: None,
     };
     // the shape V3 checks at step 3, so a field change here that breaks the schema fails at packaging
