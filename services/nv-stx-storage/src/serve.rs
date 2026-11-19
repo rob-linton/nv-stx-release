@@ -1008,7 +1008,7 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
-                // S4.19: with `[billing] metering_enabled` on (absent: off until CP-023's intake), CP-023's mandatory
+                // S4.19: with `[billing] metering_enabled` on (absent: on since S4.20's intake), CP-023's mandatory
                 // consumer in every namespace of the signed catalog, before anything is served, so the evidence this
                 // node's PUTs write is retained for CP-023's intake; a failure or a timeout refuses the start
                 if cfg.metering_enabled {

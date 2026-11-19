@@ -252,8 +252,8 @@ fn s419_metering_on_registers_the_consumer_or_refuses_the_start() {
     );
 }
 
-/// S4.19: the product start registers `cp023.metering` only when `metering_enabled` is on (absent: off, the XO's
-/// ruling of 19 November 2026), and before it builds the exec host, so nothing is served before the hold; the `?`
+/// S4.19: the product start registers `cp023.metering` only when `metering_enabled` is on (absent: on in a product
+/// build since S4.20, the XO's ruling of 19 November 2026), and before it builds the exec host, so nothing is served before the hold; the `?`
 /// refuses the start on a failure. Reads the start's source (the product start needs a live PD to run).
 #[test]
 fn s419_the_product_start_registers_only_with_metering_on_and_before_the_exec_host() {

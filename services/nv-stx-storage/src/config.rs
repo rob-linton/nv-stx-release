@@ -368,8 +368,8 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BillingValues {
-    /// SEAM-25 §3.22.4 `metering_enabled`: absent takes [`metering_enabled_default`] (off in every build until CP-023's
-    /// intake lands). `true` writes lifecycle evidence, retained for the registered `cp023.metering` consumer until CP-023's
+    /// SEAM-25 §3.22.4 `metering_enabled`: absent takes [`metering_enabled_default`] (on in a product build since
+    /// S4.20's intake, off in a bed build). `true` writes lifecycle evidence, retained for the registered `cp023.metering` consumer until CP-023's
     /// intake reads it (one WARN at start).
     #[serde(default = "metering_enabled_default")]
     metering_enabled: bool,
@@ -384,13 +384,14 @@ impl Default for BillingValues {
     }
 }
 
-/// (S4.19) The metering switch when `[billing] metering_enabled` is absent: off in every build. The XO's ruling of
-/// 19 November 2026: until CP-023's intake reads the evidence, the registered `cp023.metering` consumer holds each
-/// outbox partition's trim at its first unread event, so a default-on node's outbox would grow without bound. Plan
-/// #2861's default on lands with that intake (S4.20).
+/// (S4.19, S4.20) The metering switch when `[billing] metering_enabled` is absent: ON in a product build, off in a bed
+/// build (`bed-config-source`, whose default S6.25 set). S4.20 (the XO's ruling of 19 November 2026, plan #2861
+/// "metering default on"): CP-023's intake now reads and acks `metering.evidence`, so the registered `cp023.metering`
+/// consumer's cursor advances and the outbox trim releases the evidence behind it; until S4.20 the default was off in
+/// every build, because an unread registration held each partition's trim at its first unread event.
 #[cfg(feature = "data-path")]
 const fn metering_enabled_default() -> bool {
-    false
+    !cfg!(feature = "bed-config-source")
 }
 
 /// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
@@ -2084,7 +2085,7 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "data-path")]
     pub(crate) kms: Option<KmsConfig>,
     /// S6.25 item 1(b), S4.19: `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` writes no metering
-    /// evidence. Absent: off in every build ([`metering_enabled_default`]).
+    /// evidence. Absent: on in a product build, off in a bed build ([`metering_enabled_default`]).
     #[cfg(feature = "data-path")]
     pub(crate) metering_enabled: bool,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
