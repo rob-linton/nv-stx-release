@@ -74,6 +74,38 @@ def none_v1_mvp(code):
     return none_v1() + field_present_varint(MVP_FIELD, code)
 
 
+# S4.8 task 3: NamespaceDefaults field 2 compression (CompressionDefault: 1 kind, 2 provider, 3 codec_code, 4
+# codec_version). The selected value is the one a shipped build admits: nv-stx-types BUILTIN_CP010_PROVIDER (copied
+# here by hand from its bytes) with lz4 (0x0102) version 3.
+BUILTIN_CP010_PACKAGE = bytes.fromhex("12175cfe4af009804ae4158d6bc969e8")
+BUILTIN_CP010_RELEASE = bytes.fromhex("3f3708e30ac0d052bef043a3b18acc87")
+BUILTIN_CP010_DIGEST = bytes.fromhex("7cd3a79e7da2adf14926672954b0ab3c2d859addd77540d991cae217d4538f64")
+LZ4 = 0x0102
+LZ4_FRAME_CHECKSUMS = 3
+
+
+def compression_builtin():
+    provider = (field_bytes(1, BUILTIN_CP010_PACKAGE) + field_bytes(2, BUILTIN_CP010_RELEASE)
+                + field_bytes(3, BUILTIN_CP010_DIGEST))
+    return field_varint(1, 2) + field_msg(2, provider) + field_varint(3, LZ4) + field_varint(4, LZ4_FRAME_CHECKSUMS)
+
+
+def enc_none():
+    return field_varint(1, 1)
+
+
+def compression_v2():
+    # profile version 2: encryption none, compression the built-in, protection none (field 16 = 1)
+    return (field_varint(3, 2) + field_msg(12, field_msg(1, enc_none()) + field_msg(2, compression_builtin()))
+            + field_present_varint(MVP_FIELD, 0x01))
+
+
+def update_compression_builtin():
+    # the forwarded `metadata.namespace_security_profile.update` body naming a compression default: NamespaceDefaults
+    # with both fields present
+    return field_msg(1, enc_none()) + field_msg(2, compression_builtin())
+
+
 FIXTURES = {
     "selected-v2.hex": selected(),
     "none-v1.hex": none_v1(),
@@ -81,6 +113,8 @@ FIXTURES = {
     "mvp-sealed-v1.hex": none_v1_mvp(0x02),
     "mvp-zero-v1.hex": none_v1_mvp(0x00),
     "mvp-unknown-v1.hex": none_v1_mvp(0x03),
+    "compression-builtin-v2.hex": compression_v2(),
+    "update-compression-builtin.hex": update_compression_builtin(),
 }
 
 

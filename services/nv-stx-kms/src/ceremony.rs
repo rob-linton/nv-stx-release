@@ -1,7 +1,7 @@
 //! The member-local officer ceremony (SEAM-22 §3.14 U2), the KMS role's end: shares arrive one per
 //! `SubmitUnsealShare` over the supervisor socket ([`crate::supervisor`]), are held in locked arena memory, and when k
 //! distinct valid ones are held the same unseal path as the `--share-fd` start runs
-//! ([`crate::serve::open_authority`]: the manifest, `Store::verify_sealed`, `combine_verified` into ARR's locked slot,
+//! ([`crate::serve::open_authority_keep`]: the manifest, `Store::verify_sealed`, `combine_verified` into ARR's locked slot,
 //! the SEK escrows, the sealed AuSK, `Store::open`, `verify_records`). Only after it all succeeds is the opened
 //! authority published into [`crate::serve::Service::authority`] (a `OnceLock`): that single store is the switch from
 //! SEALED to UNSEALED, so a `kms.local` session sees either no authority (refused) or a fully opened one, never a
@@ -29,7 +29,10 @@ use nv_stx_kms_core::secret_memory::{SecretArena, SecretSlot};
 use nv_stx_kms_proto::admin::{AdminRequest, SealState, UnsealProgress, UnsealRefusal};
 use nv_stx_kms_proto::lease_types::Separation;
 
-use crate::serve::{OpenRefusal, Service, open_authority_classified};
+use nv_stx_kms_core::seal::unseal::HeldArr;
+
+use crate::serve::{OpenRefusal, Service, open_authority_keep};
+use crate::session::Authority;
 
 /// The ceremony window: held shares expire this long after the first one was accepted (SEAM-22 §3.14, 30 min).
 pub(crate) const CEREMONY_WINDOW: Duration = Duration::from_secs(30 * 60);
@@ -44,6 +47,9 @@ pub(crate) struct Unsealer {
     pub(crate) separation: Separation,
     /// The `share_x` of every officer in the manifest.
     pub(crate) officers: Vec<u8>,
+    /// Policy `peer_unseal` (SEAM-22 OD-KMS-05 (a)): true keeps ARR after unseal ([`crate::serve::open_authority_keep`])
+    /// so this member can answer a U1 `UNSEAL_REQUEST`; false drops it, as before.
+    pub(crate) peer_unseal: bool,
 }
 
 /// The ceremony state (behind `Service::ceremony`).
@@ -254,30 +260,27 @@ fn unseal(svc: &Service, c: &mut Ceremony) -> UnsealRefusal {
         .map(|(_, slot)| slot.expose(|b| Share::decode(b).ok()).flatten().ok_or(()))
         .collect();
     let outcome = match (shares, c.unsealer.as_ref()) {
-        (Ok(shares), Some(u)) => {
-            open_authority_classified(&u.state_dir, &u.ausk_public, &shares, u.separation)
-                .map_err(Some)
-        }
+        (Ok(shares), Some(u)) => open_authority_keep(
+            &u.state_dir,
+            &u.ausk_public,
+            &shares,
+            u.separation,
+            u.peer_unseal,
+        )
+        .map_err(Some),
         _ => Err(None),
     };
     // SEAM-22 INV-KMS-13: the held shares are zeroized on completion and on refusal alike
     c.clear();
     match outcome {
-        Ok(authority) => {
-            // the switch: one store into the OnceLock, after the store opened and verified (nothing half-open)
-            if svc.authority.set(authority).is_err() {
-                tracing::error!("unseal: the authority was already published");
+        Ok((authority, held)) => {
+            if !publish(svc, c, authority, held) {
                 return UnsealRefusal::AlreadyUnsealed;
             }
-            c.unsealer = None;
-            c.arena = None;
             tracing::info!(
                 k = c.k,
                 "unsealed by the officer ceremony: key operations are served"
             );
-            if let Err(e) = svc.notifier.status(UNSEALED_STATUS) {
-                tracing::warn!(error = %e, "STATUS cannot be sent");
-            }
             UnsealRefusal::None
         }
         Err(Some(OpenRefusal::Shares(why))) => {
@@ -292,6 +295,59 @@ fn unseal(svc: &Service, c: &mut Ceremony) -> UnsealRefusal {
             tracing::error!("unseal refused: a held share could not be read back; still sealed");
             UnsealRefusal::UnsealFailed
         }
+    }
+}
+
+/// The switch to unsealed (module docs), under the ceremony lock the caller holds: ARR first when the policy kept it
+/// (so a peer session that sees the authority also sees it), then the authority, one store each; the ceremony's
+/// officer inputs are dropped and `STATUS=` says unsealed. False when the authority was already published (then
+/// `authority` and `held` drop here, zeroized).
+fn publish(svc: &Service, c: &mut Ceremony, authority: Authority, held: Option<HeldArr>) -> bool {
+    if svc.authority.get().is_some() {
+        tracing::error!("unseal: the authority was already published");
+        return false;
+    }
+    if let Some(h) = held {
+        // SEAM-22 OD-KMS-05: held only under peer_unseal = true (the open kept it only then)
+        if svc.held_arr.set(h).is_err() {
+            tracing::error!("unseal: ARR was already held");
+            return false;
+        }
+    }
+    // the switch: one store into the OnceLock, after the store opened and verified (nothing half-open)
+    if svc.authority.set(authority).is_err() {
+        tracing::error!("unseal: the authority was already published");
+        return false;
+    }
+    c.unsealer = None;
+    c.arena = None;
+    if let Err(e) = svc.notifier.status(UNSEALED_STATUS) {
+        tracing::warn!(error = %e, "STATUS cannot be sent");
+    }
+    true
+}
+
+/// U1 peer unseal, the receiving side's switch (SEAM-22 §3.14 U1; [`crate::peer`]): under the ceremony lock, while
+/// still sealed, `open` opens the store with an admitted giver's transfer, then the same switch as the officer ceremony
+/// ([`publish`]); any officer share held so far is zeroized. Nothing is opened when the member is already unsealed.
+///
+/// # Errors
+/// The member is already unsealed, or `open` refused (it stays sealed; the officer ceremony is still possible).
+pub(crate) fn unseal_from_peer(
+    svc: &Service,
+    open: impl FnOnce() -> Result<(Authority, Option<HeldArr>), String>,
+) -> Result<(), String> {
+    let mut c = lock(svc);
+    if svc.authority.get().is_some() {
+        return Err("already unsealed".to_owned());
+    }
+    let (authority, held) = open()?;
+    // SEAM-22 INV-KMS-13: officer shares are no longer needed once unsealed
+    c.clear();
+    if publish(svc, &mut c, authority, held) {
+        Ok(())
+    } else {
+        Err("the authority was already published".to_owned())
     }
 }
 

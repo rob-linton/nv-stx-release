@@ -390,3 +390,1072 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
     assert_eq!(mem.snapshot(), planted);
     assert_ne!(planted, before);
 }
+
+// S2.7 task 3 slice 3: the owner's enable and disable (`change_binding`).
+
+use crate::plugin_binding::{
+    BindingChange, BindingChangeDone, Change, ChangeAudit, Target, change_binding, next_binding,
+};
+use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode};
+use std::sync::Arc;
+
+/// What a change's audit closure was given: (from, to, binding generation, binding-set generation).
+type Seen = Arc<Mutex<Vec<(EffectiveState, EffectiveState, u64, u64)>>>;
+
+fn change_events(seen: &Seen) -> CreateEvents<impl FnOnce(&ChangeAudit<'_>) -> Draft + Send> {
+    let seen = Arc::clone(seen);
+    CreateEvents {
+        changed_id: OutboxEventId::from_bytes([0xC2; 16]).unwrap(),
+        time_ns: 2,
+        policy_generation: 4,
+        audit: move |a: &ChangeAudit<'_>| {
+            seen.lock().unwrap().push((
+                a.from,
+                a.to,
+                a.binding.generation,
+                a.binding_set_generation,
+            ));
+            Ok((
+                OutboxEventDraft {
+                    event_id: OutboxEventId::from_bytes([0xE2; 16]).unwrap(),
+                    class: EventClass::AuditRequired,
+                    partition: 0,
+                    time_ns: 2,
+                    commit_id: Some(commit(0x77)),
+                    policy_generation: 4,
+                    trace_id: None,
+                    data: b"binding changed".to_vec(),
+                },
+                [0xAF; 16],
+            ))
+        },
+    }
+}
+
+fn change(
+    mem: &Mem,
+    s: &MetadataScope,
+    binding: u8,
+    c: Change,
+    i: &CreateIdempotency,
+    staged: bool,
+    seen: &Seen,
+) -> Result<BindingChangeDone, MdError> {
+    let req = BindingChange {
+        binding: BindingId::from_bytes([binding; 16]).unwrap(),
+        change: c,
+    };
+    if staged {
+        block_on(change_binding(
+            mem,
+            s,
+            req,
+            i,
+            &StagedRelease(RELEASE),
+            change_events(seen),
+        ))
+    } else {
+        block_on(change_binding(
+            mem,
+            s,
+            req,
+            i,
+            &NothingStaged,
+            change_events(seen),
+        ))
+    }
+}
+
+/// The bucket's binding rows (head row excluded), decoded, in key order.
+fn bindings_of(mem: &Mem) -> Vec<PluginBinding> {
+    mem.snapshot()
+        .iter()
+        .filter(|(k, _)| {
+            nv_stx_metadata::key::read_header(k)
+                .is_ok_and(|(h, _)| h.family == nv_stx_metadata::authority::FAMILY_PLUGIN_BINDING)
+        })
+        .filter_map(|(k, v)| crate::authority::decode_record::<PluginBinding>(k, v).ok())
+        .map(|v| v.record)
+        .collect()
+}
+
+/// CP-019's own R22/R23 write-set rule (`check_plugin_binding_coupling`, which the double's commit does not run) over
+/// the `0x80` rows that differ between `before` and `after`: the change's write set as the real store would check it.
+fn coupling_of(before: &BTreeMap<Vec<u8>, Vec<u8>>, after: &BTreeMap<Vec<u8>, Vec<u8>>) {
+    let fam = |k: &Vec<u8>| {
+        nv_stx_metadata::key::read_header(k)
+            .is_ok_and(|(h, _)| h.family == nv_stx_metadata::authority::FAMILY_PLUGIN_BINDING)
+    };
+    let mut keys: Vec<&Vec<u8>> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|k| fam(k))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let mut puts = Vec::new();
+    let mut writes = Vec::new();
+    for k in keys {
+        match (before.get(k), after.get(k)) {
+            (b, Some(a)) if b != Some(a) => {
+                let (kh, _) = validate_key(k).unwrap();
+                let v = decode_value(&kh, a, &[]).unwrap();
+                puts.push((
+                    k.clone(),
+                    v.header.schema_id,
+                    v.header.schema_version,
+                    v.body,
+                ));
+            }
+            (Some(_), None) => writes.push(k.clone()),
+            _ => {}
+        }
+    }
+    let mut set: Vec<crate::authority::BindingWrite<'_>> = puts
+        .iter()
+        .map(|(k, s, v, b)| crate::authority::BindingWrite {
+            key: k,
+            put: Some((*s, *v, b.as_slice())),
+        })
+        .collect();
+    set.extend(
+        writes
+            .iter()
+            .map(|k| crate::authority::BindingWrite { key: k, put: None }),
+    );
+    crate::authority::check_plugin_binding_coupling(set).unwrap();
+}
+
+/// ALLOW (S2.7 slice 3): a binding created Pending (its release not staged) is enabled to Active once the release is
+/// staged (generation 2, head 2, a new row in place of the old one, `binding.changed` and the audit event); a second
+/// enable changes nothing (generation and head stay, no `binding.changed`: one audit event and its record only); a
+/// disable moves it to Disabled with DEV-1's drain (generation 3, head 3); a second disable changes nothing. The bucket
+/// keeps one live row of the binding throughout, and each change's write set passes CP-019's R22/R23 rule.
+#[test]
+fn s27c_generations_advance_once_per_effective_change() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    let c = run(&mem, &s, &req(0xB1, &[1, 8]), &idem(OWNER, 1, 0xD1), false).unwrap();
+    assert_eq!(c.effective, EffectiveState::Pending);
+    let events = |mem: &Mem| rows_of(mem, 0x70);
+    // enable, now staged: Pending -> Active at generation 2
+    let (before, e0) = (mem.snapshot(), events(&mem));
+    let e = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Enable,
+        &idem(OWNER, 2, 0xD2),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(e.changed && !e.replayed);
+    assert_eq!((e.generation, e.binding_set_generation), (2, 2));
+    assert_eq!(
+        e.states,
+        Some((EffectiveState::Pending, EffectiveState::Active))
+    );
+    assert_eq!(events(&mem), e0 + 2, "binding.changed and the audit event");
+    coupling_of(&before, &mem.snapshot());
+    let rows = bindings_of(&mem);
+    assert_eq!(rows.len(), 1, "one live row per binding");
+    assert_eq!(
+        (
+            rows[0].generation,
+            rows[0].effective_state,
+            rows[0].desired_state
+        ),
+        (
+            2,
+            EffectiveState::Active as i32,
+            DesiredState::Enabled as i32
+        )
+    );
+    let rec = mem
+        .get::<IdempotencyRecord>(
+            &s,
+            &IdempotencyRecordKey {
+                actor_id: [OWNER; 16],
+                idem_key: idem_key_of(&2u64.to_be_bytes()),
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!((rec.status, rec.etag_revision), (200, Some(2)));
+    assert_eq!(rec.resource_id, vec![0xB1; 16]);
+    // enable again: no change, no generation, no head move, no binding.changed; its audit event and record only
+    let e0 = events(&mem);
+    let again = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Enable,
+        &idem(OWNER, 3, 0xD3),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(!again.changed && !again.replayed);
+    assert_eq!((again.generation, again.binding_set_generation), (2, 2));
+    assert_eq!(events(&mem), e0 + 1, "the audit event only");
+    assert_eq!(bindings_of(&mem), rows);
+    // disable: Active -> Disabled (drain) at generation 3
+    let before = mem.snapshot();
+    let d = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 4, 0xD4),
+        false,
+        &seen,
+    )
+    .unwrap();
+    assert!(d.changed);
+    assert_eq!((d.generation, d.binding_set_generation), (3, 3));
+    assert_eq!(
+        d.states,
+        Some((EffectiveState::Active, EffectiveState::Disabled))
+    );
+    coupling_of(&before, &mem.snapshot());
+    let rows = bindings_of(&mem);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].generation,
+            rows[0].desired_state,
+            rows[0].disable_mode,
+            rows[0].effective_state
+        ),
+        (
+            3,
+            DesiredState::Disabled as i32,
+            DisableMode::Drain as i32,
+            EffectiveState::Disabled as i32
+        )
+    );
+    let head = mem
+        .get::<BindingSetHead>(&s, &PluginBindingKey::head(bucket(BK)))
+        .unwrap();
+    assert_eq!(head.record.binding_set_generation, 3);
+    // disable again: no change
+    let dd = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 5, 0xD5),
+        false,
+        &seen,
+    )
+    .unwrap();
+    assert!(!dd.changed);
+    assert_eq!((dd.generation, dd.binding_set_generation), (3, 3));
+    // the audit closure saw every answer, the unchanged ones from and to the same state
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (EffectiveState::Pending, EffectiveState::Active, 2, 2),
+            (EffectiveState::Active, EffectiveState::Active, 2, 2),
+            (EffectiveState::Active, EffectiveState::Disabled, 3, 3),
+            (EffectiveState::Disabled, EffectiveState::Disabled, 3, 3),
+        ]
+    );
+    // re-enable from Disabled while the release is not staged: Pending at generation 4
+    let r = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Enable,
+        &idem(OWNER, 6, 0xD6),
+        false,
+        &seen,
+    )
+    .unwrap();
+    assert_eq!(r.generation, 4);
+    assert_eq!(
+        r.states,
+        Some((EffectiveState::Disabled, EffectiveState::Pending))
+    );
+}
+
+// The owner's read of one binding (`read_binding`; ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026).
+
+use crate::plugin_binding::read_binding;
+use nv_stx_metadata::authority::TxnMode;
+
+fn read(mem: &Mem, s: &MetadataScope, who: u8, binding: u8) -> Result<PluginBinding, MdError> {
+    block_on(read_binding(
+        mem,
+        s,
+        &actor(who),
+        BindingId::from_bytes([binding; 16]).unwrap(),
+    ))
+}
+
+/// What one read did to `mem`: exactly one transaction, optimistic with no mutation or write budget, every point read
+/// unlocked (at least the owner check's), and no row changed.
+fn one_unlocked_read<T>(mem: &Mem, f: impl FnOnce() -> T) -> T {
+    let (begins, logged, rows) = (mem.begins(), mem.read_log().len(), mem.snapshot());
+    let out = f();
+    assert_eq!(mem.begins(), begins + 1, "one transaction");
+    let o = *mem.opened().last().unwrap();
+    assert_eq!(
+        (o.mode, o.max_mutations, o.max_write_bytes),
+        (TxnMode::Optimistic, 0, 0),
+        "read-only options"
+    );
+    let reads = &mem.read_log()[logged..];
+    assert!(!reads.is_empty(), "the owner check read the bucket");
+    assert!(reads.iter().all(|(_, locked)| !locked), "no lock taken");
+    assert_eq!(mem.snapshot(), rows, "nothing written");
+    out
+}
+
+/// ALLOW (S2.7 binding read): the bucket owner reads its binding in one unlocked read-only transaction: `Pending` at
+/// generation 1 right after a create whose release is not staged, with the desired state, release and subscriptions
+/// as created; `Active` at generation 2 after the enable once staged, the enable's own generation; desired and
+/// effective `Disabled` at generation 3 after a disable. Through a store running the real `ScopeGate` too (the
+/// `BindingAdmin` gate admits every read the read makes).
+#[test]
+fn s27g_the_owner_reads_its_binding_pending_then_active_then_disabled() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    let created = req(0xB1, &[1, 8]);
+    let c = run(&mem, &s, &created, &idem(OWNER, 1, 0xD1), false).unwrap();
+    assert_eq!(c.effective, EffectiveState::Pending);
+    let b = one_unlocked_read(&mem, || read(&mem, &s, OWNER, 0xB1)).unwrap();
+    assert_eq!(
+        (b.generation, b.desired().unwrap(), b.effective().unwrap()),
+        (1, DesiredState::Enabled, EffectiveState::Pending)
+    );
+    assert_eq!(b.binding_id, vec![0xB1; 16]);
+    assert_eq!(b.bucket_id, vec![BK; 16]);
+    assert_eq!(b.release().unwrap(), RELEASE);
+    assert_eq!(b.subscriptions, created.subscriptions);
+    // enable, now staged: Active, and the read's generation is the enable's
+    let e = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Enable,
+        &idem(OWNER, 2, 0xD2),
+        true,
+        &seen,
+    )
+    .unwrap();
+    let b = one_unlocked_read(&mem, || read(&mem, &s, OWNER, 0xB1)).unwrap();
+    assert_eq!(
+        (b.generation, b.desired().unwrap(), b.effective().unwrap()),
+        (e.generation, DesiredState::Enabled, EffectiveState::Active)
+    );
+    assert_eq!(b.generation, 2);
+    // disable: desired and effective Disabled at generation 3
+    let d = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 3, 0xD3),
+        false,
+        &seen,
+    )
+    .unwrap();
+    let b = one_unlocked_read(&mem, || read(&mem, &s, OWNER, 0xB1)).unwrap();
+    assert_eq!(
+        (b.generation, b.desired().unwrap(), b.effective().unwrap()),
+        (
+            d.generation,
+            DesiredState::Disabled,
+            EffectiveState::Disabled
+        )
+    );
+    assert_eq!(b.generation, 3);
+    // the same read through the real BindingAdmin gate
+    let gated = Mem::gated();
+    for (k, v) in mem.snapshot() {
+        gated.insert_value(k, v);
+    }
+    let g = one_unlocked_read(&gated, || read(&gated, &s, OWNER, 0xB1)).unwrap();
+    assert_eq!(g, b);
+}
+
+/// Plants `b` at generation `b.generation` under bucket `key_bucket`'s key in namespace [`A`], its value header stamped
+/// for `owner_namespace` (a row no CP-019 writer would store when the two disagree).
+fn plant_binding(mem: &Mem, key_bucket: u8, owner_namespace: u8, b: &PluginBinding) {
+    let key_in = |ns: u8| {
+        PluginBindingKey::binding(bucket(key_bucket), b.binding().unwrap(), b.generation)
+            .unwrap()
+            .encode(&MetadataScope::for_test_binding_admin(
+                TenantId::from_bytes([1; 16]).unwrap(),
+                NamespaceId::from_bytes([ns; 16]).unwrap(),
+                bucket(key_bucket),
+                commit(0x77),
+                Deadline::after(Instant::now(), Duration::from_secs(5)),
+                actor(OWNER),
+            ))
+            .unwrap()
+    };
+    // the value is encoded under the key of the namespace its header names (the encoder refuses any other), then
+    // stored under namespace A's key
+    let (stamped_key, key) = (key_in(owner_namespace), key_in(A));
+    let mut body = Vec::new();
+    <PluginBinding as Record>::encode_body(b, &mut body).unwrap();
+    let header = ValueHeader {
+        domain: PluginBinding::DOMAIN,
+        family: PluginBinding::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <PluginBinding as Record>::SCHEMA_ID,
+        schema_version: PluginBinding::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [owner_namespace; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&stamped_key).unwrap();
+    let bytes = encode_value(&kh, &header, &body).unwrap();
+    if owner_namespace != A {
+        // the planted row really is one the broker's decode refuses as another namespace's (INV-MD-05)
+        assert_eq!(
+            code(crate::authority::decode_record::<PluginBinding>(
+                &key, &bytes
+            )),
+            md::MD_OWNERSHIP_MISMATCH
+        );
+    }
+    mem.insert_value(key, bytes);
+}
+
+/// DENY (tenancy; nv-stx5's conditions 2 and 4): every read that is not the owner's own binding in its own bucket is the
+/// one concealed 404, the answer an unknown binding gets, with nothing written: another principal of the tenant,
+/// another tenant's scope, another namespace's scope (whose same-ID bucket the owner also owns), a binding of another
+/// bucket read through this bucket's scope, an unknown binding, a bucket that does not exist; in the record, a row under
+/// this bucket's key whose body names another bucket, and a row whose value header is stamped for another namespace. A
+/// scope whose actor is not the reader, and a scope of another purpose, are refused before any read. ALLOW pair: the
+/// owner reads its own binding from the same store.
+#[test]
+fn s27g_a_foreign_or_unknown_binding_reads_as_the_same_concealed_404() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    // a second bucket of the same owner, with a binding of its own
+    let s0 = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&s0, 0x31, b"scans", 0x51))).unwrap();
+    let other_bucket = MetadataScope::for_test_binding_admin(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        bucket(0x31),
+        commit(0x78),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(OWNER),
+    );
+    run(
+        &mem,
+        &other_bucket,
+        &req(0xB2, &[1]),
+        &idem(OWNER, 2, 0xD2),
+        true,
+    )
+    .unwrap();
+    // the same bucket ID in namespace B, also the owner's, with no binding
+    let sb = scope(B, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&sb, BK, b"photos", 0x52))).unwrap();
+    let other_namespace = MetadataScope::for_test_binding_admin(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([B; 16]).unwrap(),
+        bucket(BK),
+        commit(0x79),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(OWNER),
+    );
+    // in the record: under this bucket's key, a body naming the other bucket, and a header stamped for namespace B
+    let own = read(&mem, &s, OWNER, 0xB1).unwrap();
+    let elsewhere = PluginBinding {
+        binding_id: vec![0xB8; 16],
+        bucket_id: vec![0x31; 16],
+        ..own.clone()
+    };
+    plant_binding(&mem, BK, A, &elsewhere);
+    // (its ID sorts before 0xB1's, so only its own read's range reaches it: a row that fails its read fails the scan)
+    let stamped = PluginBinding {
+        binding_id: vec![0xA9; 16],
+        ..own.clone()
+    };
+    plant_binding(&mem, BK, B, &stamped);
+    let before = mem.snapshot();
+    let concealed = err::ERR_CONCEALED_NOT_FOUND;
+    let cases: [(&MetadataScope, u8, u8, &Mem); 8] = [
+        (&bscope([1; 16], 9), 9, 0xB1, &mem),
+        (&bscope([2; 16], OWNER), OWNER, 0xB1, &mem),
+        (&other_namespace, OWNER, 0xB1, &mem),
+        (&s, OWNER, 0xB2, &mem),
+        (&s, OWNER, 0xB7, &mem),
+        (&s, OWNER, 0xB1, &Mem::default()),
+        (&s, OWNER, 0xB8, &mem),
+        (&s, OWNER, 0xA9, &mem),
+    ];
+    for (i, (scope, who, binding, store)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            code(one_unlocked_read(store, || read(
+                store, scope, who, binding
+            ))),
+            concealed,
+            "case {i}"
+        );
+    }
+    // refused before any read: the scope's actor is not the reader; a scope of another purpose
+    let begins = mem.begins();
+    assert_eq!(code(read(&mem, &s, 9, 0xB1)), md::MD_SCOPE_VIOLATION);
+    assert_eq!(
+        code(read(&mem, &scope(A, OWNER, None), OWNER, 0xB1)),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(mem.begins(), begins);
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW pair: the owner's own binding, from the same store
+    assert_eq!(read(&mem, &s, OWNER, 0xB1).unwrap(), own);
+}
+
+/// ALLOW (XO condition 2): a retry under the same key and digest answers the first outcome (its generation) and writes
+/// nothing, even after the binding changed again; the same key with another digest is `ERR_IDEMPOTENCY_KEY_REUSED`,
+/// and a create's key never answers a change (its digest differs).
+#[test]
+fn s27c_a_replay_answers_the_first_change_and_writes_nothing() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    let first = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 2, 0xD2),
+        true,
+        &seen,
+    )
+    .unwrap();
+    change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Enable,
+        &idem(OWNER, 3, 0xD3),
+        true,
+        &seen,
+    )
+    .unwrap();
+    let after = mem.snapshot();
+    let again = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 2, 0xD2),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(again.replayed && !again.changed);
+    assert_eq!(
+        (
+            again.binding,
+            again.generation,
+            again.audit,
+            again.audit_event_id
+        ),
+        (first.binding, 2, first.audit, first.audit_event_id)
+    );
+    assert_eq!(mem.snapshot(), after);
+    for (fp, d) in [(2, 0xEE), (1, 0xD9)] {
+        assert_eq!(
+            code(change(
+                &mem,
+                &s,
+                0xB1,
+                Change::Disable,
+                &idem(OWNER, fp, d),
+                true,
+                &seen
+            )),
+            err::ERR_IDEMPOTENCY_KEY_REUSED
+        );
+    }
+    assert_eq!(mem.snapshot(), after);
+}
+
+/// DENY (tenancy, SEAM-14 owner-only): a non-owner of the bucket, a binding the bucket does not have (an unknown ID,
+/// or another bucket's binding through this bucket's scope), a bucket that does not exist and another tenant's scope
+/// are each the concealed 404, the same answer, with nothing written; a scope whose actor is not the request's is
+/// refused before any read. ALLOW pair: the owner's own disable of the same binding commits.
+#[test]
+fn s27c_a_non_owner_or_a_foreign_binding_is_concealed_and_nothing_is_written() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    // a second bucket of the same owner, with a binding of its own
+    let s0 = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&s0, 0x31, b"scans", 0x51))).unwrap();
+    let other_bucket = MetadataScope::for_test_binding_admin(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        bucket(0x31),
+        commit(0x78),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(OWNER),
+    );
+    run(
+        &mem,
+        &other_bucket,
+        &req(0xB2, &[1]),
+        &idem(OWNER, 2, 0xD2),
+        true,
+    )
+    .unwrap();
+    let before = mem.snapshot();
+    let concealed = err::ERR_CONCEALED_NOT_FOUND;
+    for c in [Change::Enable, Change::Disable] {
+        // another principal of the tenant
+        assert_eq!(
+            code(change(
+                &mem,
+                &bscope([1; 16], 9),
+                0xB1,
+                c,
+                &idem(9, 9, 0xD9),
+                true,
+                &seen
+            )),
+            concealed
+        );
+        // an unknown binding, and the other bucket's binding through this bucket's scope
+        assert_eq!(
+            code(change(
+                &mem,
+                &s,
+                0xB7,
+                c,
+                &idem(OWNER, 9, 0xD9),
+                true,
+                &seen
+            )),
+            concealed
+        );
+        assert_eq!(
+            code(change(
+                &mem,
+                &s,
+                0xB2,
+                c,
+                &idem(OWNER, 9, 0xD9),
+                true,
+                &seen
+            )),
+            concealed
+        );
+        // another tenant's scope naming the same namespace, bucket and binding
+        assert_eq!(
+            code(change(
+                &mem,
+                &bscope([2; 16], OWNER),
+                0xB1,
+                c,
+                &idem(OWNER, 9, 0xD9),
+                true,
+                &seen
+            )),
+            concealed
+        );
+        // a store with no such bucket
+        assert_eq!(
+            code(change(
+                &Mem::default(),
+                &s,
+                0xB1,
+                c,
+                &idem(OWNER, 9, 0xD9),
+                true,
+                &seen
+            )),
+            concealed
+        );
+        // the scope's actor is not the request's
+        assert_eq!(
+            code(change(&mem, &s, 0xB1, c, &idem(9, 9, 0xD9), true, &seen)),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    assert_eq!(mem.snapshot(), before);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no refusal reached the audit closure"
+    );
+    // ALLOW: the owner's disable of the same binding
+    let d = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 9, 0xD9),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(d.changed);
+}
+
+/// SEAM-16 INV-EXT-13 and §3.7.3 (configuration requiring an unavailable selected handler never succeeds): an enable
+/// whose pinned installation is now Disabled, floored, of another release or no longer allowing a subscribed hook is
+/// refused `MGT_FIELD_INVALID`, and one whose installation was removed is concealed, each with nothing written. ALLOW
+/// pair (INV-EXT-12): a disable of the same binding commits without the installation.
+#[test]
+fn s27c_an_enable_repins_and_a_disable_needs_no_installation() {
+    let cases: Vec<(Option<TenantInstallation>, nv_stx_errors::ErrorCode)> = vec![
+        (
+            Some(TenantInstallation {
+                desired_state: 2,
+                effective_state: 6,
+                ..installation()
+            }),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+        ),
+        (
+            Some(TenantInstallation {
+                revocation_floor: 3,
+                ..installation()
+            }),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+        ),
+        (
+            Some(TenantInstallation {
+                release_digest: vec![0xEE; 32],
+                ..installation()
+            }),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+        ),
+        (
+            Some(TenantInstallation {
+                allowed_hooks: vec![8],
+                ..installation()
+            }),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+        ),
+        (None, err::ERR_CONCEALED_NOT_FOUND),
+    ];
+    for (i, (inst, want)) in cases.into_iter().enumerate() {
+        let mem = store();
+        let s = bscope([1; 16], OWNER);
+        let seen: Seen = Arc::default();
+        run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), false).unwrap();
+        let ik = TenantInstallationKey {
+            install: InstallationId::from_bytes(INSTALL).unwrap(),
+        }
+        .encode(&s)
+        .unwrap();
+        match &inst {
+            Some(t) => install(&mem, [1; 16], t),
+            None => {
+                mem.rows.lock().unwrap().remove(&ik);
+            }
+        }
+        let before = mem.snapshot();
+        assert_eq!(
+            code(change(
+                &mem,
+                &s,
+                0xB1,
+                Change::Enable,
+                &idem(OWNER, 2, 0xD2),
+                true,
+                &seen
+            )),
+            want,
+            "case {i}"
+        );
+        assert_eq!(mem.snapshot(), before, "case {i}");
+        // the pin was read with a lock (a concurrent delete conflicts with the commit)
+        assert!(mem.read_log().contains(&(ik.clone(), true)), "case {i}");
+        let d = change(
+            &mem,
+            &s,
+            0xB1,
+            Change::Disable,
+            &idem(OWNER, 3, 0xD3),
+            true,
+            &seen,
+        )
+        .unwrap();
+        assert!(d.changed, "case {i}");
+        assert_eq!(
+            d.states,
+            Some((EffectiveState::Pending, EffectiveState::Disabled)),
+            "case {i}"
+        );
+    }
+}
+
+/// DENY (lost update): a change that read the binding's row before another change committed fails `MD_CONFLICT` at
+/// its locked re-read, with nothing written by it.
+#[test]
+fn s27c_a_change_of_a_row_changed_under_it_conflicts() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    // unlocked reads see the store as it is now; a concurrent disable then commits
+    mem.freeze();
+    change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 2, 0xD2),
+        true,
+        &seen,
+    )
+    .unwrap();
+    let after = mem.snapshot();
+    assert_eq!(
+        code(change(
+            &mem,
+            &s,
+            0xB1,
+            Change::Enable,
+            &idem(OWNER, 3, 0xD3),
+            true,
+            &seen
+        )),
+        md::MD_CONFLICT
+    );
+    mem.thaw();
+    assert_eq!(mem.snapshot(), after);
+}
+
+/// DENY (review MED of S2.7 task 3 slice 3): an owner's enable never clears the host's reason of a `Suspended` binding
+/// (every reason, at either effective target): `EXT_BINDING_SUSPENDED`, and nothing to write. A disable of the same
+/// suspended binding is served but keeps it `Suspended` with its reason (#2685 L1, XO MAJOR), so the enable after it is
+/// refused the same way. ALLOW: the same enable of the binding before it was suspended is served.
+#[test]
+fn s27c_an_enable_never_revives_a_suspended_binding() {
+    use nv_stx_metadata::records::plugin_binding::StateReason;
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    let active = bindings_of(&mem).remove(0);
+    let on = |effective| Target::Enabled {
+        effective,
+        installation_generation: 2,
+    };
+    for reason in [
+        StateReason::ParentRevoked,
+        StateReason::ProfileUnavailable,
+        StateReason::RuntimeUnavailable,
+        StateReason::FeedGap,
+        StateReason::Restored,
+    ] {
+        let suspended = PluginBinding {
+            effective_state: EffectiveState::Suspended as i32,
+            reason: reason as i32,
+            ..active.clone()
+        };
+        for to in [EffectiveState::Active, EffectiveState::Pending] {
+            assert_eq!(
+                next_binding(&suspended, on(to)).unwrap_err().code(),
+                nv_stx_errors::ext::EXT_BINDING_SUSPENDED,
+                "{reason:?} {to:?}"
+            );
+        }
+        let off = next_binding(&suspended, Target::Disabled).unwrap().unwrap();
+        assert_eq!(
+            (off.desired_state, off.effective_state, off.reason),
+            (
+                DesiredState::Disabled as i32,
+                EffectiveState::Suspended as i32,
+                reason as i32
+            ),
+            "{reason:?}"
+        );
+        for to in [EffectiveState::Active, EffectiveState::Pending] {
+            assert_eq!(
+                next_binding(&off, on(to)).unwrap_err().code(),
+                nv_stx_errors::ext::EXT_BINDING_SUSPENDED,
+                "disabled then enabled: {reason:?} {to:?}"
+            );
+        }
+    }
+    assert!(
+        next_binding(&active, on(EffectiveState::Active))
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// The bucket's live row of `binding`, rewritten in place as the host's suspension with `reason` (S3.6's writer does
+/// not exist yet).
+fn suspend(
+    mem: &Mem,
+    s: &MetadataScope,
+    binding: u8,
+    reason: nv_stx_metadata::records::plugin_binding::StateReason,
+) {
+    let live = bindings_of(mem)
+        .into_iter()
+        .find(|b| b.binding_id == vec![binding; 16])
+        .unwrap();
+    let key = PluginBindingKey::binding(
+        bucket(BK),
+        BindingId::from_bytes([binding; 16]).unwrap(),
+        live.generation,
+    )
+    .unwrap();
+    let cur = mem.get::<PluginBinding>(s, &key).unwrap();
+    let mut txn = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();
+    txn.put_if_revision(
+        &key,
+        &PluginBinding {
+            effective_state: EffectiveState::Suspended as i32,
+            reason: reason as i32,
+            ..cur.record
+        },
+        Some(cur.revision),
+    )
+    .unwrap();
+    block_on(txn.commit(None)).unwrap();
+}
+
+/// DENY (#2685 L1, XO MAJOR): through the owner's routes, a disable then an enable of a `Suspended` binding never
+/// revives it. The disable is served and keeps the suspension and its reason; the enable is `EXT_BINDING_SUSPENDED`
+/// and writes nothing. ALLOW: the same disable then enable of a binding that is not suspended ends `Active`.
+#[test]
+fn s27c_a_disable_then_enable_never_revives_a_suspended_binding() {
+    use nv_stx_metadata::records::plugin_binding::StateReason;
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    run(&mem, &s, &req(0xB2, &[1]), &idem(OWNER, 2, 0xD2), true).unwrap();
+    suspend(&mem, &s, 0xB1, StateReason::FeedGap);
+    let row = |id: u8| {
+        bindings_of(&mem)
+            .into_iter()
+            .find(|b| b.binding_id == vec![id; 16])
+            .unwrap()
+    };
+    // DENY: disable (served), then enable (refused, nothing written); still Suspended with its reason
+    let off = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 3, 0xD3),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(off.changed);
+    assert_eq!(
+        off.states,
+        Some((EffectiveState::Suspended, EffectiveState::Suspended))
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        code(change(
+            &mem,
+            &s,
+            0xB1,
+            Change::Enable,
+            &idem(OWNER, 4, 0xD4),
+            true,
+            &seen
+        )),
+        nv_stx_errors::ext::EXT_BINDING_SUSPENDED
+    );
+    assert_eq!(mem.snapshot(), before, "a refused enable writes nothing");
+    let b1 = row(0xB1);
+    assert_eq!(
+        (b1.desired_state, b1.effective_state, b1.reason),
+        (
+            DesiredState::Disabled as i32,
+            EffectiveState::Suspended as i32,
+            StateReason::FeedGap as i32
+        )
+    );
+    // ALLOW: the unsuspended binding's disable then enable ends Active
+    for (c, n) in [(Change::Disable, 5), (Change::Enable, 6)] {
+        assert!(
+            change(
+                &mem,
+                &s,
+                0xB2,
+                c,
+                &idem(OWNER, n, 0xD0 + n as u8),
+                true,
+                &seen
+            )
+            .unwrap()
+            .changed
+        );
+    }
+    let b2 = row(0xB2);
+    assert_eq!(
+        (b2.desired_state, b2.effective_state, b2.reason),
+        (
+            DesiredState::Enabled as i32,
+            EffectiveState::Active as i32,
+            0
+        )
+    );
+}
+
+/// `next_binding`'s table: what moves a generation and what does not.
+#[test]
+fn s27c_next_binding_moves_only_on_an_effective_change() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    let active = bindings_of(&mem).remove(0);
+    let on = |effective, g| Target::Enabled {
+        effective,
+        installation_generation: g,
+    };
+    assert_eq!(
+        next_binding(&active, on(EffectiveState::Active, 1)).unwrap(),
+        None
+    );
+    let pending = next_binding(&active, on(EffectiveState::Pending, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (pending.generation, pending.effective_state),
+        (2, EffectiveState::Pending as i32)
+    );
+    // a re-pinned installation generation is a change too
+    let repinned = next_binding(&active, on(EffectiveState::Active, 2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(repinned.installation_generation, 2);
+    let off = next_binding(&active, Target::Disabled).unwrap().unwrap();
+    assert_eq!(off.disable_mode, DisableMode::Drain as i32);
+    assert_eq!(next_binding(&off, Target::Disabled).unwrap(), None);
+    // everything but the state fields is the current binding's
+    assert_eq!(
+        (
+            off.binding_id.clone(),
+            off.subscriptions.clone(),
+            off.release_digest.clone(),
+            off.order
+        ),
+        (
+            active.binding_id.clone(),
+            active.subscriptions.clone(),
+            active.release_digest.clone(),
+            active.order
+        )
+    );
+}
