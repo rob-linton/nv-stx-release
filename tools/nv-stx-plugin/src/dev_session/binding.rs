@@ -16,9 +16,9 @@
 //!   body goes in a private 0600 file (`api call --file` reads bodies only from such a file), removed after the call.
 //! - **Enable** (`namespaces.buckets.plugin_bindings.enable`): no body.
 //! - **Read** (`namespaces.buckets.plugin_bindings.get`, ADMIN §5 L167's `GET /plugin-bindings/{binding_id}`): the
-//!   binding's `effective_state`, read until `active` or `--wait` has passed since the enable. That row is not in the
-//!   compiled registry yet: until it is, `nv-stxctl` refuses the read before sending anything (its usage exit), and the
-//!   step ends at once as outcome unknown with the re-read command, never as success.
+//!   binding's `effective_state` (`PluginBindingView`), read until `active` or `--wait` has passed since the enable.
+//!   An `nv-stxctl` that predates the route refuses the read before sending anything (its usage exit); the step then
+//!   ends at once as outcome unknown with the re-read command, never as success.
 //!
 //! Both writes carry an `Idempotency-Key` derived from the run's key (`<key>.bind-create`, `<key>.bind-enable`), so a
 //! replay of the whole command with `--idempotency-key` answers the same binding instead of creating a second one.
