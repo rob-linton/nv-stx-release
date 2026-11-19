@@ -1362,6 +1362,7 @@ fn windowless_join(store: &Arc<Record>, ack: &Arc<BenchAck>) -> Join {
             weak.upgrade()
                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
         }),
+        demote: super::bench_ack::demote_hook(ack),
     });
     ack.set_windowless(Arc::clone(&w));
     let a = Arc::clone(ack);

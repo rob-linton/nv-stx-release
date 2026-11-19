@@ -868,6 +868,16 @@ pub(crate) fn renew_and_join(
                         lease.note_one_sync_off("the cluster membership record is gone");
                     }
                 }
+                // S6.24 slice 2 (SEAM-05 owner, V2 (2)): a membership past the start's single holder (another member
+                // that may hold an ack, this node demoted or draining) puts every bucket lifted at run time back on
+                // two-sync until the next start reads it
+                if let Some(w) = j.windowless.as_ref()
+                    && (lease.one_sync_off()
+                        || lease.draining()
+                        || lease.ack_members().is_some_and(|n| n > 1))
+                {
+                    (w.demote)("the cluster membership names more than this node, or demoted it");
+                }
                 // S6.23 (b2): a joined process holding its renewed lease writes the S6.23 floor once every member
                 // advertises md.delete-mark (never above this binary's protocol)
                 if r == Renewal::Renewed

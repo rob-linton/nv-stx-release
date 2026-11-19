@@ -682,6 +682,7 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
                 weak.upgrade()
                     .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
             }),
+            demote: super::bench_ack::demote_hook(&ack),
         });
         ack.set_windowless(Arc::clone(&w));
         let join = Join {
@@ -727,6 +728,79 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
     let _ = renew_and_join(&xl, &xr, Some(&xj));
     let _ = renew_and_join(&yl, &yr, Some(&yj));
     assert!(barrier(&ya), "Y still refuses after X published");
+}
+
+/// S6.24 slice 2 (SEAM-05 owner, V2 (2)), over the real membership pass (`renew_and_join` -> the windowless pass and
+/// the demotion hook, wired as `serve.rs` wires it). X starts as its catalog's single holder and lifts a bucket
+/// changed to Enabled at run time (in a build that answers Enabled one-sync). PRESERVE: X's own passes while alone keep
+/// the lift. DENY: once Y joins the record, X's next pass puts the lifted bucket back on two-sync (listed again, not
+/// only refused by the lease), and no later change lifts until the next start.
+#[test]
+fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
+    use super::bench_ack::{BenchAck, OneSyncFallback, versioning_drain};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let lifts = cfg!(feature = "bed-config-source");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (x, y) = (id(0x51), id(0x52));
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51), declared(0x52)]), 4));
+    let node = |me: NodeId, inst: u8| {
+        let ack = Arc::new(BenchAck::default());
+        let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
+        ack.set_lease(Arc::clone(&lease));
+        let a = Arc::clone(&ack);
+        let weak = Arc::downgrade(&ack);
+        let w = Arc::new(super::membership::Windowless {
+            gate: super::membership::PeerGate::unread(),
+            flaggable: true,
+            settled: Arc::new(move || {
+                weak.upgrade()
+                    .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+            }),
+            demote: super::bench_ack::demote_hook(&ack),
+        });
+        ack.set_windowless(Arc::clone(&w));
+        let join = Join {
+            pending: Some(Arc::new(move || a.pending_all())),
+            windowless: Some(w),
+            create: true,
+            ..product_join(&map)
+        };
+        (ack, lease, join, Rows::default())
+    };
+    let b = nv_stx_types::id::BucketId::from_bytes([0x43; 16]).unwrap();
+    let soon = || nv_stx_errors::Deadline::after(Instant::now(), Duration::from_millis(200));
+    let change = |ack: &Arc<BenchAck>| {
+        rt.block_on(versioning_drain(Some(ack), true, b, soon()))
+            .unwrap()
+            .expect("a change to hold")
+    };
+    // X: a single-holder start (its catalog's fallback), joined alone
+    let (xa, xl, xj, xr) = node(x, 7);
+    OneSyncFallback::default().apply(&xa);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(xl.held_for_ack(), "X holds its lease");
+    // the bucket changed to Enabled at run time, its commit known: lifted
+    assert_eq!(change(&xa).lift(Versioning::Enabled), lifts);
+    assert_eq!(xa.two_sync_listed(b), !lifts);
+    // PRESERVE: X's pass while alone keeps the lift
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert_eq!(xa.two_sync_listed(b), !lifts, "a lone pass demoted");
+    // Y joins; X's next pass reads the record that names Y
+    let (_ya, yl, yj, yr) = node(y, 8);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.joined(), "Y joined");
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    // DENY: the lifted bucket is listed two-sync again, and no later change lifts
+    assert!(xa.two_sync_listed(b), "still lifted after Y joined");
+    assert!(xa.admit(b, b"k").is_none());
+    assert!(
+        !change(&xa).lift(Versioning::Enabled),
+        "a lift after the membership grew"
+    );
 }
 
 /// A valid ResolveRead body for `key` of `bucket` (the context `meta_host::tests`' shape; only the bucket and key
@@ -794,6 +868,7 @@ fn product_node(
             weak.upgrade()
                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
         }),
+        demote: super::bench_ack::demote_hook(&ack),
     });
     ack.set_windowless(Arc::clone(&w));
     let a = Arc::clone(&ack);

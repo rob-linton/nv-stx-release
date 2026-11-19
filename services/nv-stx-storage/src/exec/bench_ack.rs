@@ -138,9 +138,14 @@ struct State {
     /// option (A)'s replay rule serves unversioned buckets only until S6.24).
     two_sync_buckets: HashSet<BucketId>,
     /// S6.24 slice 1 (XO ruling R0, bed builds only): the Enabled buckets whose PUTs keep one-sync at this start
-    /// ([`versioning_split`]); their Completes take two-sync ([`BenchAck::puts_only`]): a one-sync Complete names no
-    /// version.
+    /// ([`versioning_split`]), and (slice 2) those [`VersioningChange::lift`] lifted; their Completes take two-sync
+    /// ([`BenchAck::puts_only`]): a one-sync Complete names no version. A membership demotion lists each two-sync
+    /// again ([`BenchAck::demote_lifted`]).
     puts_only: HashSet<BucketId>,
+    /// S6.24 slice 2: the PutBucketVersioning changes in flight, per bucket ([`VersioningChange`], from
+    /// [`versioning_drain`] until its commit outcome): `(in flight, epoch)`, the epoch moving at every change's start
+    /// and end, so [`VersioningChange::lift`] sees whether any other change of the bucket overlapped its own.
+    versioning_changes: HashMap<BucketId, (usize, u64)>,
     /// E3b-2 HIGH fix: the key writers ([`fence_key_writer`]) in flight, per key; while a key has one, a PUT of it takes
     /// no early place ([`BenchAck::admit`] answers `None`), as E1's [`DeleteFence`] does for a bucket.
     writers: HashMap<KeyRef, usize>,
@@ -327,6 +332,10 @@ pub(crate) struct BenchAck {
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync (more than one storage node, or the
     /// buckets' versioning could not be read at the start), never a refused start.
     process_two_sync: std::sync::atomic::AtomicBool,
+    /// S6.24 slice 2: the start's fallback ([`OneSyncFallback::apply`]) found exactly this node in `holders[]` (or none)
+    /// and no process fallback, so a committed change to Enabled may lift its bucket's two-sync
+    /// ([`VersioningChange::lift`]). `false` until a start applies its fallback (fail-safe: no lift).
+    single_holder: std::sync::atomic::AtomicBool,
     /// Option (A) ([`object_meta_gate`]): 0 off; 2 the 1-sync form (an eligible one-record PUT holds its record and
     /// writes it with its OBJECT_META after the verdict, one fdatasync). 1 (the removed bench 2-sync form) is never set.
     object_meta: std::sync::atomic::AtomicU8,
@@ -929,8 +938,9 @@ pub(crate) fn product_reader_only(ack: Option<Arc<BenchAck>>) -> Option<Arc<Benc
 /// PUTs of every bucket (`(bucket_id, BucketRecord.versioning)`) that is anything but Unversioned take two-sync
 /// ([`BenchAck::two_sync_bucket`]). Returns those buckets; `None` when a bucket ID does not parse (the caller then
 /// turns one-sync off for the whole process, fail-safe). S4.6's PutBucketVersioning drains the bucket's pending
-/// publications and calls [`BenchAck::two_sync_bucket`] before it commits ([`versioning_drain`], S6.25; S6.24 lifts
-/// this).
+/// publications and sends the bucket to two-sync before it commits ([`versioning_drain`], S6.25); S6.24 slice 2 lifts
+/// that after a known commit to Enabled on a single-holder start with no overlapping change, in a build that answers
+/// Enabled one-sync ([`VersioningChange::lift`]).
 pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<BucketId>> {
     versioning_split(buckets).map(|(two_sync, _)| two_sync)
 }
@@ -1083,6 +1093,11 @@ impl OneSyncFallback {
         if let Some(why) = &self.process {
             ack.two_sync_process(why);
         }
+        // S6.24 slice 2 (XO, 17 Nov 2026: single node only): only a single-holder start lifts a bucket at run time
+        ack.single_holder.store(
+            !self.multi_holder && self.process.is_none(),
+            Ordering::Release,
+        );
         for b in &self.buckets {
             ack.two_sync_bucket(*b);
         }
@@ -1465,12 +1480,50 @@ impl BenchAck {
     /// S6.19 (automatic fallback): every PUT of this process takes two-sync from now on (no early place), with one WARN
     /// naming `why`; the start is never refused for it.
     pub(crate) fn two_sync_process(&self, why: &str) {
+        // S6.24 slice 2: no run-time lift outlives a process fallback
+        self.demote_lifted(why);
         if !self.process_two_sync.swap(true, Ordering::AcqRel) {
             tracing::warn!(
                 why,
                 "OPTION (A): one-sync is off for this process; every PUT takes two-sync (automatic, no operator action)"
             );
         }
+    }
+
+    /// S6.24 slice 2 (SEAM-05 owner, V2 (2)): a membership change past the start's single holder (the SKEW membership
+    /// pass: another member that may hold an ack, this node's own entry draining or unflagged, the record gone), or a
+    /// process fallback. This process is no longer single-holder (no further lift) and every bucket lifted at run time
+    /// ([`VersioningChange::lift`]) takes two-sync again until the next start reads it; so does every Enabled bucket
+    /// the start's read kept one-sync ([`Self::puts_only_bucket`]; V3 (a): versioned one-sync only where the
+    /// single-holder rule holds). Idempotent; one WARN when it moves a bucket.
+    pub(crate) fn demote_lifted(&self, why: &str) {
+        let mut s = self.lock();
+        self.single_holder.store(false, Ordering::Release);
+        let State {
+            puts_only,
+            two_sync_buckets,
+            ..
+        } = &mut *s;
+        let demoted: Vec<BucketId> = puts_only
+            .iter()
+            .copied()
+            .filter(|b| two_sync_buckets.insert(*b))
+            .collect();
+        drop(s);
+        if !demoted.is_empty() {
+            tracing::warn!(
+                why,
+                buckets = demoted.len(),
+                "S6.24: the Enabled buckets whose PUTs kept one-sync (read at the start or changed at run time) take \
+                 two-sync again: this node is no longer its start's single holder (automatic, no operator action)"
+            );
+        }
+    }
+
+    /// Whether `bucket` is listed two-sync (tests: the lift and the demotion, apart from the lease's own refusals).
+    #[cfg(test)]
+    pub(crate) fn two_sync_listed(&self, bucket: BucketId) -> bool {
+        self.lock().two_sync_buckets.contains(&bucket)
     }
 
     /// S6.19 (automatic fallback): the PUTs of `bucket` take two-sync from now on (no early place).
@@ -2063,19 +2116,22 @@ pub(crate) async fn policy_drain(
 ///   holds even when the change is then refused (slower, never unsafe), and the next start keeps it from the record;
 /// - every background publication of the bucket answered before this call must finish within `deadline`.
 ///
-/// No background publications (`None`) passes at once.
+/// S6.24 slice 2: a pass returns the change's [`VersioningChange`], taken in the same step as the two-sync above and
+/// held until the commit outcome is known; only [`VersioningChange::lift`] after a committed change to Enabled ends
+/// the two-sync before the next start. Dropping it (a refusal, an error or an unknown outcome) keeps the bucket
+/// two-sync. No background publications (`None`) passes at once, with no change to hold.
 ///
 /// # Errors
 /// `MD_AUTHORITY_UNAVAILABLE` before the replay finished; `MD_DEADLINE` with effect `none` when a publication of the
 /// bucket is still pending at `deadline`: nothing was committed, and the client retries.
 pub(crate) async fn versioning_drain(
-    ack: Option<&BenchAck>,
+    ack: Option<&Arc<BenchAck>>,
     replayed: bool,
     bucket: BucketId,
     deadline: nv_stx_errors::Deadline,
-) -> Result<(), NvStxError> {
+) -> Result<Option<VersioningChange>, NvStxError> {
     let Some(ack) = ack else {
-        return Ok(());
+        return Ok(None);
     };
     if !replayed {
         return Err(
@@ -2084,10 +2140,10 @@ pub(crate) async fn versioning_drain(
                 .build(),
         );
     }
-    ack.two_sync_bucket(bucket);
+    let change = VersioningChange::begin(ack, bucket);
     let bound = deadline.remaining(Instant::now()).unwrap_or(Duration::ZERO);
     if ack.wait_bucket_async(bucket, bound).await {
-        return Ok(());
+        return Ok(Some(change));
     }
     tracing::warn!(
         pending = ack.pending(bucket),
@@ -2097,6 +2153,110 @@ pub(crate) async fn versioning_drain(
     Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE)
         .effect(Effect::None)
         .build())
+}
+
+/// S6.24 slice 2: one PutBucketVersioning's hold on its bucket, from [`versioning_drain`] (which takes it in the same
+/// step as the bucket's two-sync) until its commit outcome is known. Dropped (any refusal, error or unknown outcome),
+/// it only releases the hold: the bucket stays two-sync until the next start reads its record.
+#[derive(Debug)]
+pub(crate) struct VersioningChange {
+    ack: Arc<BenchAck>,
+    bucket: BucketId,
+    /// The bucket's change epoch right after this change began ([`State::versioning_changes`]).
+    epoch: u64,
+    released: bool,
+}
+
+impl VersioningChange {
+    fn begin(ack: &Arc<BenchAck>, bucket: BucketId) -> Self {
+        let mut s = ack.lock();
+        let e = s.versioning_changes.entry(bucket).or_insert((0, 0));
+        e.0 = e.0.saturating_add(1);
+        e.1 = e.1.wrapping_add(1);
+        let epoch = e.1;
+        // under the same lock: no lift can run between this change's start and its two-sync
+        let fresh = s.two_sync_buckets.insert(bucket);
+        drop(s);
+        if fresh {
+            tracing::info!(
+                "OPTION (A): a bucket's PUTs take two-sync (versioned; automatic, no operator action)"
+            );
+        }
+        Self {
+            ack: Arc::clone(ack),
+            bucket,
+            epoch,
+            released: false,
+        }
+    }
+
+    fn release(&mut self, s: &mut State) {
+        if core::mem::replace(&mut self.released, true) {
+            return;
+        }
+        if let Some(e) = s.versioning_changes.get_mut(&self.bucket) {
+            e.0 = e.0.saturating_sub(1);
+            e.1 = e.1.wrapping_add(1);
+            if e.0 == 0 {
+                s.versioning_changes.remove(&self.bucket);
+            }
+        }
+    }
+
+    /// S6.24 slice 2 (XO V2, 19 November 2026): the change committed `to` with a KNOWN outcome (CP-019 answered `Ok`).
+    /// The bucket's PUTs leave two-sync, versioned at their `T` by the permit view's read, only when all hold:
+    /// - `to` is Enabled and this build answers an Enabled bucket's PUTs one-sync ([`enabled_one_sync`]); Suspended
+    ///   stays two-sync;
+    /// - the start was single-holder ([`OneSyncFallback::apply`]) and no membership change has demoted it since
+    ///   ([`BenchAck::demote_lifted`], the writer lease's one-sync off or draining): another node could change the
+    ///   versioning while this one holds an answered version;
+    /// - no other versioning change of the bucket overlapped this one (the epoch did not move): an overlapping
+    ///   Enabled -> Suspended may have committed after this change, and the lift never undoes its two-sync.
+    ///
+    /// A lifted bucket's Completes still take two-sync ([`BenchAck::puts_only_bucket`]: a one-sync Complete names no
+    /// version). Returns whether it lifted. The hold is released either way. An explicit step after the commit returned
+    /// (SEAM-05 owner, V2 (1)): never run from a `Drop`, so a handler cancelled between its commit and this call leaves
+    /// the bucket two-sync. A PUT that takes its place after this reads the bucket's versioning at its `T`.
+    pub(crate) fn lift(mut self, to: nv_stx_metadata::records::policy_state::Versioning) -> bool {
+        let ack = Arc::clone(&self.ack);
+        let mut s = ack.lock();
+        let alone = s
+            .versioning_changes
+            .get(&self.bucket)
+            .is_some_and(|(n, epoch)| *n == 1 && *epoch == self.epoch);
+        // single holder as the START read it (never a run-time guess); a later membership change only demotes
+        let lift = alone
+            && enabled_one_sync(to as i32)
+            && ack.single_holder.load(Ordering::Acquire)
+            && !ack.draining();
+        if lift {
+            s.two_sync_buckets.remove(&self.bucket);
+            s.puts_only.insert(self.bucket);
+        }
+        self.release(&mut s);
+        drop(s);
+        if lift {
+            tracing::info!(
+                "S6.24: a bucket changed to Enabled keeps one-sync for its PUTs (versioned at their T); its Completes take \
+                 two-sync"
+            );
+        } else {
+            tracing::info!(
+                alone,
+                to = to as i32,
+                "S6.24: a committed versioning change leaves its bucket's PUTs on two-sync until the next start"
+            );
+        }
+        lift
+    }
+}
+
+impl Drop for VersioningChange {
+    fn drop(&mut self) {
+        let ack = Arc::clone(&self.ack);
+        let mut s = ack.lock();
+        self.release(&mut s);
+    }
 }
 
 /// E1 (promotion, XO HIGH): the exec server's gate in front of a DeleteBucket. CP-019's emptiness probe reads published
@@ -2639,6 +2799,43 @@ pub(crate) struct JobPart {
 /// as their marker alone, never visible (`PartFate::Orphaned`; `nvstx_multipart_orphaned_parts_total` when SEAM-18
 /// registers it). Process-wide, logged with the counts.
 pub(crate) static ORPHANED_PARTS: AtomicU64 = AtomicU64::new(0);
+
+/// S6.24 V3 (c) (SEAM-05 owner, 19 November 2026): this process's answered versioned PUTs kept unpublished after their
+/// live publication met a newer version ([`versioned_kept_alarm`], the per-`BenchAck` count
+/// `answered_versioned_kept` mirrored), each holding its namespace off the replay floor for the process.
+pub(crate) static ANSWERED_VERSIONED_KEPT: AtomicU64 = AtomicU64::new(0);
+/// S6.24 V3 (c): the versioned carriers this process's start replay kept unpublished (`Replayed::kept_versioned`,
+/// summed over its namespaces), each holding its namespace's replay floor.
+pub(crate) static REPLAY_KEPT_VERSIONED: AtomicU64 = AtomicU64::new(0);
+
+/// S6.24 V3 (c): the `STATUS=` part that shows the operator a replay floor held by a kept version: empty while nothing
+/// is kept, else `; answered_versioned_kept=<n> replay_kept_versioned=<m> replay_floor=held` (counts only, never a key;
+/// display text, it never changes readiness). The fault kit asserts it absent (both counts 0).
+pub(crate) fn kept_floor_status() -> String {
+    kept_floor_part(
+        ANSWERED_VERSIONED_KEPT.load(Ordering::Relaxed),
+        REPLAY_KEPT_VERSIONED.load(Ordering::Relaxed),
+    )
+}
+
+/// S6.24 slice 2: the membership pass's demotion hook for `ack` (`membership::Windowless::demote`): a weak reference,
+/// so the pass never keeps the `BenchAck` alive.
+pub(crate) fn demote_hook(ack: &Arc<BenchAck>) -> Arc<dyn Fn(&str) + Send + Sync> {
+    let weak = Arc::downgrade(ack);
+    Arc::new(move |why: &str| {
+        if let Some(a) = weak.upgrade() {
+            a.demote_lifted(why);
+        }
+    })
+}
+
+/// [`kept_floor_status`]'s text for `live` and `replay` (pure).
+pub(crate) fn kept_floor_part(live: u64, replay: u64) -> String {
+    if live == 0 && replay == 0 {
+        return String::new();
+    }
+    format!("; answered_versioned_kept={live} replay_kept_versioned={replay} replay_floor=held")
+}
 
 /// The publication port as a background thread drives it: blocking on the runtime `rt`.
 pub(crate) trait BgPublish: Send + Sync {
@@ -3393,6 +3590,8 @@ fn versioned_kept_alarm(ack: &BenchAck, job: &Job) {
         .answered_versioned_kept
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
+    // S6.24 V3 (c): on the STATUS line too ([`kept_floor_status`])
+    ANSWERED_VERSIONED_KEPT.fetch_add(1, Ordering::Relaxed);
     tracing::error!(
         code = %io::IO_INTEGRITY_FAILURE,
         bucket = ?job.put.bucket,

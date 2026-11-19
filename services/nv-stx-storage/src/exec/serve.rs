@@ -2148,6 +2148,9 @@ impl<S: ExecSource> ExecHost<S> {
                 v1_audit_ids_reminted = n.v1_audit_ids_reminted,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
+            // S6.24 V3 (c): a kept versioned carrier holds this namespace's replay floor; the STATUS line shows it
+            super::bench_ack::REPLAY_KEPT_VERSIONED
+                .fetch_add(n.kept_versioned, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(scopes)
     }
@@ -5903,18 +5906,22 @@ impl<S: ExecSource> SessionExec<S> {
         };
         // S6.25 slice 1: one-sync PUTs answered while the bucket was unversioned publish before the change commits, and
         // its later PUTs take two-sync, so none is ever superseded and dropped under versioning
-        if let Err(e) = self.host.rt.block_on(super::bench_ack::versioning_drain(
-            self.host.bench.as_deref(),
+        // (S6.24 slice 2: the change's hold, released at its outcome; only a clean commit to Enabled lifts the two-sync)
+        let change = match self.host.rt.block_on(super::bench_ack::versioning_drain(
+            self.host.bench.as_ref(),
             self.host
                 .replayed
                 .load(std::sync::atomic::Ordering::Acquire),
             bucket,
             md_scope.deadline(),
         )) {
-            let status = engine_status(&e);
-            tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
-            return failure(status, &e);
-        }
+            Ok(change) => change,
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
+                return failure(status, &e);
+            }
+        };
         // review M1 (as DeleteBucket's M4): after the drain (a live refusal is noted before its ticket is released), an
         // answered PUT this process keeps unpublished for a later start
         if let Err(e) = kept_versioning_gate(&self.host.given_up, bucket) {
@@ -5952,6 +5959,10 @@ impl<S: ExecSource> SessionExec<S> {
         )) {
             Ok(_) => {
                 tracing::info!("exec: bucket versioning committed");
+                // S6.24 slice 2 (XO V2): a known commit; the lift decides (Enabled, single holder, no overlap)
+                if let Some(change) = change {
+                    change.lift(to);
+                }
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Bucket(px::BucketDone {

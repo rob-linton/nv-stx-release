@@ -266,6 +266,10 @@ pub(crate) struct Windowless {
     /// (`BenchAck::pending_all` 0 and `!replay_pending`); with #2997's held carriers, their HeldKeyMarker rows committed
     /// too (not on main yet). Read only after the demotion took effect.
     pub(crate) settled: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// S6.24 slice 2 (SEAM-05 owner, V2 (2)): called with the reason at every pass that finds the membership past the
+    /// start's single holder (`BenchAck::demote_lifted`, through `bench_ack::demote_hook`): each bucket lifted at run
+    /// time takes two-sync again until the next start.
+    pub(crate) demote: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl core::fmt::Debug for Windowless {
