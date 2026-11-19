@@ -10184,6 +10184,289 @@ mod bed_rerun {
                 assert!(log.contains("INTEGRITY ALARM"), "the old alarm: {log}");
             }
 
+            /// S6.24 slice 3 (XO ruling (B)): a background port over the in-memory store whose publications a writer
+            /// lock refuses (`LK_LOCK_HELD`, nothing written) while `held` is set or `left` refusals remain.
+            struct LockedOutbox<'a> {
+                inner: &'a Outbox,
+                held: std::sync::atomic::AtomicBool,
+                left: std::sync::atomic::AtomicU32,
+                refused: std::sync::atomic::AtomicU32,
+            }
+            impl<'a> LockedOutbox<'a> {
+                fn new(inner: &'a Outbox, held: bool, left: u32) -> Self {
+                    Self {
+                        inner,
+                        held: std::sync::atomic::AtomicBool::new(held),
+                        left: std::sync::atomic::AtomicU32::new(left),
+                        refused: std::sync::atomic::AtomicU32::new(0),
+                    }
+                }
+                fn refuses(&self) -> bool {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let r = self.held.load(SeqCst)
+                        || self
+                            .left
+                            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                            .is_ok();
+                    if r {
+                        self.refused.fetch_add(1, SeqCst);
+                    }
+                    r
+                }
+                fn refused(&self) -> u32 {
+                    self.refused.load(std::sync::atomic::Ordering::SeqCst)
+                }
+            }
+            impl Publish for LockedOutbox<'_> {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    if self.refuses() {
+                        return Err(NvStxError::builder(nv_stx_errors::lk::LK_LOCK_HELD).build());
+                    }
+                    Publish::publish(self.inner, req).await
+                }
+                async fn reconcile(
+                    &self,
+                    ctx: &RequestContext,
+                    put: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    Publish::reconcile(self.inner, ctx, put, commit_id).await
+                }
+                async fn marker(
+                    &self,
+                    ctx: &RequestContext,
+                    put: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    Publish::marker(self.inner, ctx, put, commit_id).await
+                }
+            }
+
+            /// S6.24 slice 3: an answered one-sync PUT `a` of `KEY` (its publication recorded, never landed), and a
+            /// versioned job built from it.
+            fn s624_slice3_answered() -> (Entered, crate::exec::bench_ack::Job) {
+                use nv_stx_object_io::pipeline::versioning::{
+                    PublicVersion, PublishDisposition, Supersede,
+                };
+                #[derive(Default)]
+                struct Recording(Mutex<Vec<Entered>>);
+                impl Publish for Recording {
+                    async fn publish(
+                        &self,
+                        req: &PublishRequest<'_>,
+                    ) -> Result<PublishOutcome, NvStxError> {
+                        self.0.lock().unwrap().push(Entered::of(req));
+                        Err(NvStxError::builder(io::IO_PRECONDITION_FAILED).build())
+                    }
+                    async fn reconcile(
+                        &self,
+                        _: &RequestContext,
+                        _: &PutRequest,
+                        _: CommitId,
+                    ) -> Result<Reconciled, NvStxError> {
+                        panic!("the settling arm never reconciles");
+                    }
+                }
+                let rt = runtime();
+                let port = Arc::new(Recording::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&port) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).expect("answered early");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let a = port.0.lock().unwrap()[0].clone();
+                let versioned = crate::exec::bench_ack::Job {
+                    disposition: Some(PublishDisposition {
+                        version: PublicVersion::Versioned,
+                        supersede: Supersede::Nothing,
+                    }),
+                    ..a.own_job()
+                };
+                assert!(versioned.versioned());
+                (a, versioned)
+            }
+
+            /// S6.24 slice 3 (XO ruling (B)), live path over the REAL publication. Key K's older versioned answer A is
+            /// refused by a writer lock while a newer version B of K and an answer C of another key are queued:
+            /// - ALLOW (in order): A is retried while it holds K's turn and commits once the lock goes; B, behind it,
+            ///   commits after it: both markers Committed, nothing kept, no floor hold, no lock-refused count;
+            /// - per-key only: while A is refused, B is not at K's front, and C (another key) takes its turn and
+            ///   commits.
+            /// - the lock's own operations of K (a heartbeat through `serve::fenced_lock_txn`) pass at once while A's
+            ///   retry is pending; a PUT key writer of K still waits.
+            #[test]
+            fn s624_slice3_a_refused_older_version_commits_before_the_newer_one_and_other_keys_go_on()
+             {
+                use crate::exec::bench_ack::{Job, publish_answered};
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let (a, older) = s624_slice3_answered();
+                let mrt = timed_runtime();
+                let md = Outbox::default();
+                let locked = LockedOutbox::new(&md, true, 0);
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let clock = &crate::exec::route_put::COMMIT_CLOCK;
+                let newer = Job {
+                    disposition: older.disposition,
+                    ..a.writer_job(0x62, clock.issue(a.committed_at_ns))
+                };
+                let other = {
+                    let j = a.writer_job(0x63, clock.issue(a.committed_at_ns));
+                    Job {
+                        put: PutRequest {
+                            key: nv_stx_types::name::ObjectKey::from_wire_bytes(
+                                b"s624-slice3-other",
+                            )
+                            .unwrap(),
+                            ..j.put.clone()
+                        },
+                        ..j
+                    }
+                };
+                let key = older.put.key.as_bytes().to_vec();
+                let ta = ack.admit(older.put.bucket, &key).expect("A's place");
+                let tb = ack.admit(older.put.bucket, &key).expect("B's place");
+                let tc = ack
+                    .admit(other.put.bucket, other.put.key.as_bytes())
+                    .expect("C's place");
+                std::thread::scope(|sc| {
+                    let h = sc.spawn(|| {
+                        ack.wait_turn(&ta);
+                        let out = publish_answered(&locked, mrt.handle(), &older, &ack);
+                        ack.finish(&ta);
+                        out
+                    });
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while locked.refused() < 2 {
+                        assert!(std::time::Instant::now() < deadline, "A was never retried");
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert!(
+                        !ack.is_turn(&tb),
+                        "B waits behind A, which is still refused"
+                    );
+                    assert!(ack.is_turn(&tc), "another key keeps its turn");
+                    // XO MAJOR ruling on #3253: the lock's own operations (heartbeat, release) of K never wait on
+                    // A's retry, while every other key writer of K still does
+                    let soon = || {
+                        nv_stx_errors::Deadline::after(
+                            std::time::Instant::now(),
+                            std::time::Duration::from_secs(2),
+                        )
+                    };
+                    let t0 = std::time::Instant::now();
+                    let hb = crate::exec::serve::fenced_lock_txn(
+                        Some(&ack),
+                        older.put.bucket,
+                        &older.put.key,
+                        soon(),
+                        || Ok(()),
+                    );
+                    assert!(
+                        matches!(hb, Ok(Ok(()))),
+                        "a heartbeat of K's lock passes while A's retry is pending: {hb:?}"
+                    );
+                    assert!(
+                        t0.elapsed() < std::time::Duration::from_millis(500),
+                        "at once, never waiting on the retry"
+                    );
+                    assert!(
+                        crate::exec::bench_ack::fence_key_writer(
+                            Some(&ack),
+                            older.put.bucket,
+                            &key,
+                            nv_stx_errors::Deadline::after(
+                                std::time::Instant::now(),
+                                std::time::Duration::from_millis(200),
+                            ),
+                        )
+                        .is_err(),
+                        "a PUT key writer of K still waits behind A"
+                    );
+                    publish_answered(&md, mrt.handle(), &other, &ack).expect("C commits");
+                    ack.finish(&tc);
+                    assert!(!h.is_finished(), "A is still being retried");
+                    locked
+                        .held
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    h.join().unwrap().expect("A settles");
+                });
+                assert!(ack.is_turn(&tb), "A done: B's turn");
+                publish_answered(&md, mrt.handle(), &newer, &ack).expect("B commits");
+                ack.finish(&tb);
+                for (j, what) in [(&older, "A"), (&newer, "B"), (&other, "C")] {
+                    assert_eq!(
+                        md.marker_on(mrt.handle(), &j.ctx, &j.put, j.commit_id)
+                            .unwrap(),
+                        MarkerState::Committed,
+                        "{what} committed"
+                    );
+                }
+                let scope = *older.ctx.scope();
+                assert_eq!(ack.answered_versioned_kept(), 0, "nothing kept");
+                assert!(!ack.floor_holds(scope.tenant.as_bytes(), scope.namespace.as_bytes()));
+            }
+
+            /// S6.24 slice 3, the bound (XO must-have 1): a lock that never goes. A is retried until the bound is spent,
+            /// then kept as before (fail closed: marker absent, floor held, the lock-refused count and ONE alarm naming
+            /// the in-order bound), and its key is released.
+            #[test]
+            fn s624_slice3_a_lock_held_past_the_bound_falls_back_to_kept_and_releases_the_key() {
+                use crate::exec::bench_ack::publish_answered_within;
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let (_, older) = s624_slice3_answered();
+                let mrt = timed_runtime();
+                let md = Outbox::default();
+                let locked = LockedOutbox::new(&md, true, 0);
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let t = std::time::Instant::now();
+                let (out, log) = crate::exec::tests::captured(|| {
+                    publish_answered_within(
+                        &locked,
+                        mrt.handle(),
+                        &older,
+                        &ack,
+                        std::time::Duration::from_millis(400),
+                    )
+                });
+                out.expect("Ok: the client already has its answer");
+                assert!(t.elapsed() < std::time::Duration::from_secs(10), "bounded");
+                assert!(locked.refused() >= 2, "retried before the fallback");
+                assert_eq!(
+                    md.marker_on(mrt.handle(), &older.ctx, &older.put, older.commit_id)
+                        .unwrap(),
+                    MarkerState::Absent,
+                    "nothing published, nothing withdrawn"
+                );
+                let scope = *older.ctx.scope();
+                assert!(
+                    ack.floor_holds(scope.tenant.as_bytes(), scope.namespace.as_bytes()),
+                    "kept off the replay floor for the next start"
+                );
+                assert_eq!(
+                    log.matches("OPTION (A) INTEGRITY ALARM").count(),
+                    1,
+                    "one alarm, raised at the bound: {log}"
+                );
+                assert!(log.contains("in-order retry bound"), "{log}");
+                let key = older.put.key.as_bytes().to_vec();
+                let next = ack.admit(older.put.bucket, &key).expect("a place");
+                assert!(ack.is_turn(&next), "the key is released to later versions");
+                ack.finish(&next);
+            }
+
             /// E3b-2 HIGH fix, the Complete race pinned (SEAM-05 owner: "pin with a test at least the Complete race"):
             /// the exec Complete arm's key writer step (`serve::complete_commit_time`, the fence and commit time
             /// `SessionExec::complete` takes just before `complete_upload`; the arm itself is concrete over the TiKV
