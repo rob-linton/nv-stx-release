@@ -174,6 +174,13 @@
 //! Its commit is self-marked (no `0x16`); locking ahead, guards, fenced reads, `resolve` and read snapshots are
 //! refused.
 //!
+//! (S4.20 P1b-3a; SEAM-03 owner nv-stx5's YES of 19 November 2026, C1-C6) [`ScopePurpose::ProviderOwnedRead`] (50),
+//! one forwarded provider dispatch's read, reaches the administrative rows of the families its scope's (provider,
+//! origin) row lists, under the scope's own tenant header, and nothing else: a point get of exactly one row whose
+//! `namespace_id` is the scope's own, and a range read inside `[P, strinc(P))`, `P = header ‖ family ‖ lead`, the lead
+//! running through the family's `namespace_id`, the scope's own, and not empty. Every write, delete, marker and
+//! unchecked operation, every unbounded range read and every other domain is refused.
+//!
 //! (S4.20 P1b-2a; SEAM-03 owner nv-stx5's R1 of 19 November 2026) [`ScopePurpose::OutboxConsumerRegister`] (49), the
 //! product start's registration of one statically pinned consumer in one assigned namespace, reaches its own
 //! namespace's OutboxConsumer `0x72` rows of the scope's OWN consumer only: a point get, and an insert-if-absent of a
@@ -308,6 +315,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::OutboxConsumerRegister
             | ScopePurpose::OutboxScan
             | ScopePurpose::ParityScrub
+            | ScopePurpose::ProviderOwnedRead
             | ScopePurpose::ProviderOwnedRecords
             | ScopePurpose::RetireCensus
             | ScopePurpose::RoleBindingAdmin
@@ -544,6 +552,12 @@ pub fn family_admitted(
             ),
             _ => false,
         };
+    }
+    // SEAM-03 INV-MD-02: (S4.20 P1b-3a, nv-stx5's C1, C6) a provider's read: its (provider, origin) row's administrative
+    // families by point get and range read only; `ScopeGate::get` and `scan_range` narrow the family, the key and the
+    // bounds. No write, no delete, nothing in any other domain
+    if purpose == ScopePurpose::ProviderOwnedRead {
+        return domain == DomainClass::Administrative && matches!(op, Get | Scan);
     }
     if purpose == ScopePurpose::ProviderOwnedRecords {
         return match domain {
@@ -1023,16 +1037,17 @@ impl ScopeGate {
         }
         // SEAM-03 INV-MD-02: (S4.20 P1b-1) the provider's rows sit under its scope's own tenant header, in its table's
         // families, naming its own namespace; a scope of any other shape (no product constructor builds one) writes none
+        // (P1b-3a) a provider's read reaches the same rows of its (provider, origin) row's families
         let owned = match (scope.purpose(), t, n) {
-            (ScopePurpose::ProviderOwnedRecords, Some(t), Some(n))
-                if !scope.owned_families().is_empty() =>
-            {
-                Some(Box::new(OwnedRows {
-                    header: admin_header(AdminScope::Tenant(*t.as_bytes()))?,
-                    families: scope.owned_families().to_vec(),
-                    namespace: *n.as_bytes(),
-                }))
-            }
+            (
+                ScopePurpose::ProviderOwnedRecords | ScopePurpose::ProviderOwnedRead,
+                Some(t),
+                Some(n),
+            ) if !scope.owned_families().is_empty() => Some(Box::new(OwnedRows {
+                header: admin_header(AdminScope::Tenant(*t.as_bytes()))?,
+                families: scope.owned_families().to_vec(),
+                namespace: *n.as_bytes(),
+            })),
             _ => None,
         };
         if scope.purpose() == ScopePurpose::RoleBindingRead {
@@ -1400,6 +1415,11 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: a grant scope reads only the ruled families
     pub fn get<R: Record>(&self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
+        // SEAM-03 INV-MD-02: (S4.20 P1b-3a, nv-stx5's C2) exactly one row of its row's families, under its own tenant
+        // header, naming its own namespace
+        if self.purpose == ScopePurpose::ProviderOwnedRead {
+            return self.owned_admin_key(R::FAMILY, key);
+        }
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -1443,6 +1463,39 @@ impl ScopeGate {
             && key.starts_with(o.header.as_slice())
             && key.get(o.header.len()) == Some(&family)
             && crate::families::tuple_id(key, "namespace_id").ok() == Some(Some(o.namespace));
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `ProviderOwnedRead` (S4.20 P1b-3a): `range` reads administrative `family` of its row only, inside
+    /// `[P, strinc(P))` with `P = header ‖ family ‖ lead`, the lead running through the family's `namespace_id`, which
+    /// is the scope's own; the range is not empty (nv-stx5's C2).
+    // SEAM-03 INV-MD-07: (nv-stx5's C2) a provider's range read never leaves its own namespace's rows of one family
+    fn owned_range(&self, family: u8, range: &KeyRange) -> Result<(), MdError> {
+        let Some(o) = self.owned.as_deref() else {
+            return Err(violation());
+        };
+        let Some(lead) = crate::authority::owned_namespace_lead(family) else {
+            return Err(violation());
+        };
+        let fam_len = o.header.len().saturating_add(1);
+        let (Some(ns_at), Some(lead_end)) = (
+            fam_len.checked_add(lead.start),
+            fam_len.checked_add(lead.end),
+        ) else {
+            return Err(violation());
+        };
+        let Some(prefix) = range.start.get(..lead_end) else {
+            return Err(violation());
+        };
+        let Ok(limit) = crate::key::strinc(prefix) else {
+            return Err(violation());
+        };
+        let ok = o.families.contains(&family)
+            && prefix.starts_with(o.header.as_slice())
+            && prefix.get(o.header.len()) == Some(&family)
+            && prefix.get(ns_at..) == Some(o.namespace.as_slice())
+            && range.end.as_slice() <= limit.as_slice()
+            && range.start < range.end;
         if ok { Ok(()) } else { Err(violation()) }
     }
 
@@ -1504,8 +1557,12 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: a grant scope range-reads only the ruled families, through `scan` as through the named reads
     pub fn scan_of<R: Record>(&self) -> Result<(), MdError> {
         // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read needs its bounds checked (`scan_range`); a
-        // transaction that asks without them is refused, never widened to the namespace
-        if self.purpose == ScopePurpose::BindingAdmin {
+        // transaction that asks without them is refused, never widened to the namespace; (S4.20 P1b-3a) as a provider's
+        // read, whose bounds `scan_range` checks against its namespace's lead
+        if matches!(
+            self.purpose,
+            ScopePurpose::BindingAdmin | ScopePurpose::ProviderOwnedRead
+        ) {
             return Err(violation());
         }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
@@ -1546,6 +1603,9 @@ impl ScopeGate {
                 return Err(violation());
             }
             return Ok(());
+        }
+        if self.purpose == ScopePurpose::ProviderOwnedRead {
+            return self.owned_range(R::FAMILY, range);
         }
         // (S4.2-B) a tenant target's LimitsAdmin T2 append reads the newest batch under the same bound
         let t2_append = self.purpose == ScopePurpose::LimitsAdmin
@@ -1903,7 +1963,9 @@ impl ScopeGate {
             | ScopePurpose::IngressGroups
             // (S4.20 P1b-1) a provider's commit is self-marked by its scope's CommitId; (P1b-2a) so is a registration
             | ScopePurpose::ProviderOwnedRecords
-            | ScopePurpose::OutboxConsumerRegister => Err(violation()),
+            | ScopePurpose::OutboxConsumerRegister
+            // (S4.20 P1b-3a, nv-stx5's C6) a provider's read writes nothing
+            | ScopePurpose::ProviderOwnedRead => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

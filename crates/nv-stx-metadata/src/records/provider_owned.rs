@@ -46,9 +46,12 @@ impl<const FAMILY: u8> RecordKey for ProviderOwnedKey<FAMILY> {
         let (Some(tenant), Some(namespace)) = (scope.tenant_id(), scope.namespace_id()) else {
             return Err(violation());
         };
-        if scope.purpose() != ScopePurpose::ProviderOwnedRecords
-            || !scope.owned_families().contains(&FAMILY)
-        {
+        // (S4.20 P1b-3a, nv-stx5's C2) and a ProviderOwnedRead scope whose (provider, origin) row lists it
+        let owned = matches!(
+            scope.purpose(),
+            ScopePurpose::ProviderOwnedRecords | ScopePurpose::ProviderOwnedRead
+        );
+        if !owned || !scope.owned_families().contains(&FAMILY) {
             return Err(violation());
         }
         // SEAM-03 INV-MD-06: the bytes are parsed against the registry, never ad hoc
@@ -63,6 +66,31 @@ impl<const FAMILY: u8> RecordKey for ProviderOwnedKey<FAMILY> {
             return Err(violation());
         }
         Ok(self.key.clone())
+    }
+}
+
+impl<const FAMILY: u8> ProviderOwnedKey<FAMILY> {
+    /// The whole encoded key.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.key
+    }
+}
+
+impl<const FAMILY: u8> crate::authority::ScanKey for ProviderOwnedKey<FAMILY> {
+    const FAMILY: u8 = FAMILY;
+    fn decode_tail(_r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // the key is kept whole: only `decode_under` parses one, against the registry and the scope
+        Err(crate::error::MdCodecError::KeyMalformed("a provider-owned key is parsed whole").into())
+    }
+    fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-06: (S4.20 P1b-3a) a key read back is parsed against the registry and is the scope's own,
+        // exactly as one sent for a point read
+        let k = Self::new(key.to_vec());
+        if k.encode(scope)? != key {
+            return Err(violation());
+        }
+        Ok(k)
     }
 }
 

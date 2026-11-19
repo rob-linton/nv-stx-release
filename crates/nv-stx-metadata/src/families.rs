@@ -412,6 +412,34 @@ pub fn tuple_id(key: &[u8], name: &str) -> Result<Option<[u8; 16]>, MdCodecError
     Err(bad("the family's tuple names no such ID component"))
 }
 
+/// (S4.20 P1b-3a) Where ID component `name` sits in the tuple of [`Shape::Plain`] or [`Shape::IntervalUsage`] family
+/// `f`: its byte offset after the family header, when every component before it has a fixed width. `None` for an
+/// irregular shape, a tuple with no such ID, or a variable-width component (`esc`, `typed_value`) ahead of it. A range
+/// read whose prefix runs through `offset + 16` bytes of the tuple stays inside rows naming that one ID.
+#[must_use]
+pub fn fixed_id_offset(f: &Family, name: &str) -> Option<usize> {
+    if !matches!(f.shape, Shape::Plain | Shape::IntervalUsage) {
+        return None;
+    }
+    let mut at = 0usize;
+    for (n, c) in f.tuple {
+        if *n == name {
+            return (*c == Comp::Id).then_some(at);
+        }
+        at = at.checked_add(match c {
+            Comp::Id => 16,
+            Comp::U8 => 1,
+            Comp::U16 => 2,
+            Comp::U32 => 4,
+            Comp::U64 | Comp::InvU64 => 8,
+            // the algorithm byte, then the SHA-256
+            Comp::Digest => 33,
+            Comp::Esc | Comp::Typed => return None,
+        })?;
+    }
+    None
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {

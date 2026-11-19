@@ -208,6 +208,19 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
         )
         .unwrap();
     }
+    // (S4.20 P1b-3a) a provider's read always names its (provider, origin) row's families, as its product constructor
+    // does
+    if purpose == ScopePurpose::ProviderOwnedRead {
+        return MetadataScope::for_test_provider_owned_read(
+            nv_stx_types::NamespaceScope {
+                tenant: tenant(),
+                namespace: ns(n),
+            },
+            &[0x14, 0x16],
+            deadline(),
+        )
+        .unwrap();
+    }
     // (S4.20 P1b-2a) a registration always names its pinned consumer, as its product constructor does
     if purpose == ScopePurpose::OutboxConsumerRegister {
         return MetadataScope::for_test_outbox_consumer_register(
@@ -1418,6 +1431,7 @@ every_purpose! {
     OutboxScan,
     ParityScrub,
     PrincipalAdmin,
+    ProviderOwnedRead,
     ProviderOwnedRecords,
     Restore,
     RetireCensus,
@@ -1922,6 +1936,10 @@ mod limits_tenant;
 // (S4.20 P1b-1) the ProviderOwnedRecords scope (purpose 47): its families, write kinds, namespace and own cursor
 #[path = "tests_provider_owned.rs"]
 mod provider_owned;
+
+// (S4.20 P1b-3a) the ProviderOwnedRead scope (purpose 50): point gets and lead-bounded range reads of its row's families
+#[path = "tests_provider_owned_read.rs"]
+mod provider_owned_read;
 
 // (S4.20 P1b-2a) the OutboxConsumerRegister scope (purpose 49): insert-if-absent of its own consumer's fresh rows only
 #[path = "tests_consumer_register.rs"]

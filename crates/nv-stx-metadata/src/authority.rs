@@ -32,6 +32,7 @@ use nv_stx_types::context::OperationCode;
 use nv_stx_types::context::OutboxConsumerRegisterGrant;
 use nv_stx_types::context::OutboxScanGrant;
 use nv_stx_types::context::OutboxScanPass;
+use nv_stx_types::context::ProviderOwnedReadGrant;
 use nv_stx_types::context::ProviderOwnedRecordsGrant;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::context::RetireCensusGrant;
@@ -417,6 +418,14 @@ pub enum ScopePurpose {
     ParityScrub = 31,
     /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
     PrincipalAdmin = 11,
+    /// (S4.20 P1b-3a; SEAM-03 owner nv-stx5's YES of 19 November 2026, C1-C6) One forwarded provider dispatch's READ of
+    /// its own rows under a kernel-minted [`ProviderOwnedReadGrant`] ([`MetadataScope::for_provider_owned_read`]): a
+    /// namespace scope (one tenant, one namespace) that point-gets and range-reads only the administrative families the
+    /// storage's static table gives the dispatch's (provider, origin), under its tenant's header; a point get names its
+    /// own namespace, and a range read lies under `header ‖ family ‖ lead`, the lead running through the family's
+    /// `namespace_id`, which must be its own. Every write, delete, marker and other family is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`], C6). 50 is nv-stx5's allocation (the next free is 51); an in-process tag, not a wire value.
+    ProviderOwnedRead = 50,
     /// (S4.20 P1b-1; SEAM-03 owner nv-stx5's ruling B1-B6 of 18 November 2026) One forwarded provider dispatch's write of
     /// its own rows under a kernel-minted [`ProviderOwnedRecordsGrant`] ([`MetadataScope::for_provider_owned_records`]):
     /// a namespace scope (one tenant, one namespace) that writes only the administrative families the storage's static
@@ -1866,8 +1875,71 @@ impl MetadataScope {
         Ok(s)
     }
 
-    /// (S4.20 P1b-1) A `ProviderOwnedRecords` scope's administrative families (its storage's table row); empty for every
-    /// other scope.
+    /// (S4.20 P1b-3a; SEAM-03 owner nv-stx5's C1-C6) The `ProviderOwnedRead` scope (purpose 50) of a kernel-minted
+    /// [`ProviderOwnedReadGrant`] (consumed: one grant, one dispatch): the grant's tenant, namespace, epoch and policy
+    /// generation, no principal (the actor is the grant's minting instance), the grant's deadline. `families` is the
+    /// minting storage's static (provider, origin) table row: the only administrative families the store admits a
+    /// read of ([`crate::scope_gate`]). It writes nothing, so it carries no commit identity.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` when `families` is empty.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant) and the storage's static table, never
+    // from a request field
+    pub fn for_provider_owned_read(
+        grant: ProviderOwnedReadGrant,
+        families: &[u8],
+    ) -> Result<Self, MdError> {
+        let s = grant.scope();
+        Self::provider_owned_read(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: grant.policy_generation(),
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            families,
+        )
+    }
+
+    /// (S4.20 P1b-3a) A test `ProviderOwnedRead` scope that no kernel minted, as
+    /// [`MetadataScope::for_provider_owned_read`] builds one, at the first epoch and policy generation. `test-doubles`
+    /// only.
+    ///
+    /// # Errors
+    /// As [`MetadataScope::for_provider_owned_read`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_provider_owned_read(
+        ns: NamespaceScope,
+        families: &[u8],
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        Self::provider_owned_read(
+            ScopeParts {
+                tenant: ns.tenant,
+                namespace: ns.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            families,
+        )
+    }
+
+    fn provider_owned_read(p: ScopeParts, families: &[u8]) -> Result<Self, MdError> {
+        if families.is_empty() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut s = Self::build(p, ScopePurpose::ProviderOwnedRead, None);
+        s.owned_families = Some(Box::new(OwnedFamilies(families.to_vec())));
+        Ok(s)
+    }
+
+    /// (S4.20 P1b-1) A `ProviderOwnedRecords` scope's administrative families (its storage's table row), and (P1b-3a) a
+    /// `ProviderOwnedRead` scope's; empty for every other scope.
     pub fn owned_families(&self) -> &[u8] {
         self.owned_families
             .as_deref()
@@ -6379,8 +6451,37 @@ pub struct ScopedRange<R: Record> {
     /// (S4.19 PR-A) A 16-byte ID after [`Self::lead_byte`]: the UsageCounterShard `0x61` rows of one bucket
     /// (`0x04 ‖ bucket_id`).
     byte_lead_id: Option<[u8; 16]>,
+    /// (S4.20 P1b-3a) A `ProviderOwnedRead` range's family-relative tuple prefix (key bytes after `header ‖ family`),
+    /// running at least through the family's `namespace_id`, which must be the scope's own ([`Self::bounds`]).
+    owned_prefix: Option<Vec<u8>>,
     after: Option<R::Key>,
     _record: core::marker::PhantomData<fn() -> R>,
+}
+
+impl<const F: u8, const S: u16>
+    ScopedRange<crate::records::provider_owned::ProviderOwnedBody<F, S>>
+{
+    /// (S4.20 P1b-3a; SEAM-03 owner nv-stx5's C2) The rows of provider-owned administrative family `F` under a
+    /// `ProviderOwnedRead` scope whose keys extend `header ‖ F ‖ prefix`: `prefix` is a family-relative tuple prefix,
+    /// never key bytes with a header; [`Self::bounds`] refuses one that does not run through the family's
+    /// `namespace_id` or names another namespace than the scope's.
+    #[must_use]
+    pub fn provider_owned(prefix: Vec<u8>) -> Self {
+        Self {
+            owned_prefix: Some(prefix),
+            ..Self::family()
+        }
+    }
+}
+
+/// (S4.20 P1b-3a) The byte range of the `namespace_id` component inside administrative family `family`'s tuple (after
+/// `header ‖ family`), when the components ahead of it have a fixed width: the lead a `ProviderOwnedRead` range read
+/// must run through (SEAM-03 owner nv-stx5's C2).
+#[must_use]
+pub fn owned_namespace_lead(family: u8) -> Option<core::ops::Range<usize>> {
+    let f = crate::families::lookup(crate::families::Domain::Administrative, family)?;
+    let at = crate::families::fixed_id_offset(f, "namespace_id")?;
+    Some(at..at.checked_add(16)?)
 }
 
 impl ScopedRange<crate::records::quota::UsageCounterShard> {
@@ -6404,6 +6505,7 @@ impl<R: Record> ScopedRange<R> {
             lead: None,
             lead_byte: None,
             byte_lead_id: None,
+            owned_prefix: None,
             after: None,
             _record: core::marker::PhantomData,
         }
@@ -6444,6 +6546,9 @@ impl<R: Record> ScopedRange<R> {
     /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain; `MD_KEY_MALFORMED` for an all-zero `Some` lead or a
     /// resume key outside the range (INV-MD-07: refused, never clamped).
     pub fn bounds(&self, scope: &MetadataScope) -> Result<crate::key::KeyRange, MdError> {
+        if let Some(suffix) = &self.owned_prefix {
+            return self.owned_bounds(scope, suffix);
+        }
         // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named); (S5.8 slice 1,
         // nv-stx5's ruling of 15 November 2026, item 4 (b)) the one administrative range: a RoleBindingRead scope's
         // System RoleBinding 0x06 rows, never a tenant's, with no lead
@@ -6484,6 +6589,52 @@ impl<R: Record> ScopedRange<R> {
                     );
                 }
                 // the least key above `s`: `s` itself is the previous page's last row
+                s.push(0x00);
+                s
+            }
+        };
+        Ok(crate::key::KeyRange { start, end })
+    }
+
+    /// (S4.20 P1b-3a) [`Self::bounds`] of a [`ScopedRange::provider_owned`] range: `[header ‖ F ‖ suffix,
+    /// strinc(header ‖ F ‖ suffix))` under the scope's own tenant header, `start` just past the resume key when one is
+    /// named.
+    // SEAM-03 INV-MD-07: (nv-stx5's C2) the bounds extend the scope's own `header ‖ family ‖ lead`, the lead running
+    // through its own namespace_id; a suffix or resume key leaving it is refused, never clamped
+    fn owned_bounds(
+        &self,
+        scope: &MetadataScope,
+        suffix: &[u8],
+    ) -> Result<crate::key::KeyRange, MdError> {
+        let violation = || NvStxError::builder(md::MD_SCOPE_VIOLATION).build();
+        let (Some(tenant), Some(namespace)) = (scope.tenant_id(), scope.namespace_id()) else {
+            return Err(violation());
+        };
+        if scope.purpose() != ScopePurpose::ProviderOwnedRead
+            || R::DOMAIN != DomainClass::Administrative
+            || !scope.owned_families().contains(&R::FAMILY)
+        {
+            return Err(violation());
+        }
+        let lead = owned_namespace_lead(R::FAMILY).ok_or_else(violation)?;
+        if suffix.get(lead) != Some(namespace.as_bytes().as_slice()) {
+            return Err(violation());
+        }
+        let mut prefix = KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*tenant.as_bytes()),
+            R::FAMILY,
+        )?
+        .as_bytes()
+        .to_vec();
+        prefix.extend_from_slice(suffix);
+        let end = crate::key::strinc(&prefix)?;
+        let start = match &self.after {
+            None => prefix,
+            Some(k) => {
+                let mut s = k.encode(scope)?;
+                if !s.starts_with(&prefix) {
+                    return Err(violation());
+                }
                 s.push(0x00);
                 s
             }
