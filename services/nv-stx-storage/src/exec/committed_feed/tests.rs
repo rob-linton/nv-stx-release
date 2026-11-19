@@ -3341,7 +3341,11 @@ mod s32_output_port {
                 rest.next();
             }
             let done = rest.peek().is_none();
-            Ok(nv_stx_extension::broker::job::CatalogPage { rows: page, done })
+            Ok(nv_stx_extension::broker::job::CatalogPage {
+                rows: page,
+                done,
+                resume: None,
+            })
         }
         fn catalog_close(&self) {
             self.steps.lock().unwrap().push("catalog close".to_owned());

@@ -415,13 +415,25 @@ pub(crate) enum CatalogReadError {
     Retry,
 }
 
+/// (S4.24 slice 2) One catalog page's bounds: at most `limit` rows and `max_bytes` bytes, read under a context that
+/// ends at `until` (the snapshot's own end).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PageBound {
+    pub(crate) limit: u32,
+    pub(crate) max_bytes: usize,
+    pub(crate) until: std::time::Instant,
+}
+
 /// (S4.24 slice 1) Where a job's `catalog_snapshot` reads (SEAM-16 §3.12.4 0x0010; SEAM-03 owner's conditions C1-C6 of
 /// 19 November 2026): one page of the current objects of the job's own bucket `bucket` (the event's), as a context
 /// the host mints for this job from `source` (only its tenant, namespace and epoch carry over), at `at` (`None` on the
 /// first page: a fresh timestamp, which the page answers so later pages pin it; never a fresh one mid-snapshot,
 /// rider (a)). Rows are strictly after `after` (a key an earlier page of this snapshot answered), at most `limit`
 /// rows and `max_bytes` bytes (`CatalogRow::size`); only heads whose current version is an object (no delete
-/// marker, no cleared head); every row decodes with the §3.5 owner check or fails the page (C4).
+/// marker, no cleared head); every row decodes with the §3.5 owner check or fails the page (C4). (S4.24 slice 2) The
+/// job's context is minted to end at `until`, the snapshot's own end, so the first page's timestamp is held exactly as
+/// long as the snapshot the worker was told of (min(SEAM-03's hold, the job's lease)); a page scans at most
+/// `MAX_SCAN_READ` heads and names [`CatalogPage::resume`] when it ended past its last row.
 pub(crate) trait CatalogRead: Send + Sync {
     /// The page, the timestamp it read at and whether it is the last.
     #[allow(clippy::type_complexity)]
@@ -431,8 +443,7 @@ pub(crate) trait CatalogRead: Send + Sync {
         bucket: BucketId,
         at: Option<nv_stx_metadata::authority::ReadTs>,
         after: Option<&'a [u8]>,
-        limit: u32,
-        max_bytes: usize,
+        bound: PageBound,
     ) -> core::pin::Pin<
         Box<
             dyn core::future::Future<
@@ -1511,15 +1522,24 @@ impl CommittedFeed {
                 ev.bucket_id,
                 snap.at,
                 after.as_deref(),
-                limit,
-                max_bytes,
+                PageBound {
+                    limit,
+                    max_bytes,
+                    until: snap.expires,
+                },
             )
             .await;
         match page {
             Ok((at, page)) => {
                 snap.at = Some(at);
-                if let Some(r) = page.rows.last() {
-                    snap.last = Some(r.key.clone());
+                // (S4.24 slice 2) the next page's cursor: the host's resume key when the page ended past its last row
+                // (the broker checks it is after that row), else the last row
+                if let Some(k) = page
+                    .resume
+                    .clone()
+                    .or_else(|| page.rows.last().map(|r| r.key.clone()))
+                {
+                    snap.last = Some(k);
                 }
                 Ok(StepAnswer::Page(page))
             }

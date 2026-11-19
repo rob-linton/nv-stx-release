@@ -1874,7 +1874,24 @@ fn host_catalog(
                 tracing::error!("nvwk/1: a catalog page exceeded its bounds; refused");
                 return Err(ExtError::DependencyUnavailable);
             }
-            if let Some(k) = page.rows.last() {
+            // (S4.24 slice 2) a page that ended past its last row resumes after the host's key: strictly after that
+            // row (or the cursor), so the cursor still only moves forward; the worker never sees or names it
+            let resume = match page.resume {
+                Some(_) if page.done => None,
+                Some(k) => {
+                    if k.len() > job::MAX_CATALOG_KEY || last.is_some_and(|l| k.as_slice() <= l) {
+                        tracing::error!(
+                            "nvwk/1: a catalog page's resume key was not after its last row; refused"
+                        );
+                        return Err(ExtError::DependencyUnavailable);
+                    }
+                    Some(k)
+                }
+                None => None,
+            };
+            if let Some(k) = resume {
+                *after = Some(k);
+            } else if let Some(k) = page.rows.last() {
                 *after = Some(k.key.clone());
             }
             *done = page.done;
@@ -4472,6 +4489,8 @@ mod catalog_tests {
         ttl: Duration,
         refuse_scan: Option<ExtError>,
         disorder: bool,
+        /// (S4.24 slice 2) every page also names this resume key (a host passing over heads it does not answer)
+        resume: Option<&'static str>,
         cursors: Mutex<Vec<Option<Vec<u8>>>>,
         opened: Mutex<u32>,
         closed: Mutex<u32>,
@@ -4484,6 +4503,7 @@ mod catalog_tests {
                 ttl: Duration::from_secs(60),
                 refuse_scan: None,
                 disorder: false,
+                resume: None,
                 cursors: Mutex::new(Vec::new()),
                 opened: Mutex::new(0),
                 closed: Mutex::new(0),
@@ -4534,7 +4554,11 @@ mod catalog_tests {
             }
             let last = rows.last().map(|r| r.key.clone());
             let done = last.is_none_or(|l| self.keys.last().unwrap().as_bytes() == l.as_slice());
-            Ok(CatalogPage { rows, done })
+            Ok(CatalogPage {
+                rows,
+                done,
+                resume: self.resume.map(|k| k.as_bytes().to_vec()),
+            })
         }
 
         fn catalog_close(&self) {
@@ -4874,6 +4898,46 @@ mod catalog_tests {
             run.call(&args(job, CATALOG_SCAN, &h, 3), &mut slot, now)
                 .err(),
             Some(ExtError::DependencyUnavailable)
+        );
+    }
+
+    /// (S4.24 slice 2) A host page that ended past its last row names the key the next page resumes after. ALLOW: a
+    /// resume key after the page's last row becomes the cursor the next scan is asked with (never the worker's bytes).
+    /// DENY: a resume key that is not after the page's last row (the cursor would stand still or go back) is refused.
+    #[test]
+    fn s424_a_resume_key_moves_the_cursor_only_forward() {
+        let (table, inv, job, _) = issued();
+        let lease = Catalog {
+            resume: Some("m"),
+            ..Catalog::new(vec!["a", "b", "x", "z"])
+        };
+        let run = Run {
+            table: &table,
+            inv: &inv,
+            lease: &lease,
+        };
+        let now = Instant::now();
+        let mut slot = SnapshotSlot::Idle;
+        let h = run
+            .call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+            .unwrap()
+            .snapshot_handle;
+        // ALLOW: page 1 is `a` and resumes after `m` (it passed over heads up to `m`)
+        let p = run
+            .call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now)
+            .unwrap();
+        assert_eq!(keys(&p), ["a"]);
+        assert!(!p.done);
+        // DENY: page 2 is asked after `m`, answers `x` and again names `m`, which is not after `x`
+        assert_eq!(
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now)
+                .err(),
+            Some(ExtError::DependencyUnavailable)
+        );
+        assert_eq!(
+            *lease.cursors.lock().unwrap(),
+            [None, Some(b"m".to_vec())],
+            "the second scan was asked after the host's resume key"
         );
     }
 }

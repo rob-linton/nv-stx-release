@@ -90,8 +90,8 @@ pub trait JobLease: Send + Sync {
     }
 
     /// (S4.24 slice 1) The next page of the snapshot [`Self::catalog_open`] pinned: the job's bucket's current objects
-    /// in key order strictly after `after` (`None`: from the first; always a key an earlier page of this snapshot
-    /// answered, which the broker keeps), at most `limit` (1..=[`MAX_CATALOG_ROWS`]) rows and `max_bytes` of rows
+    /// in key order strictly after `after` (`None`: from the first; always the last key an earlier page of this
+    /// snapshot answered, or its [`CatalogPage::resume`], which the broker keeps), at most `limit` (1..=[`MAX_CATALOG_ROWS`]) rows and `max_bytes` of rows
     /// ([`CatalogRow::size`]); `done` when no row follows. The host checks the job's lease and the snapshot's hold
     /// before it reads, and answers `ERR_SNAPSHOT_EXPIRED` past either, never a short or empty page. The default
     /// answers `EXT_UNSUPPORTED`.
@@ -147,4 +147,13 @@ pub struct CatalogPage {
     pub rows: Vec<CatalogRow>,
     /// No row follows this page.
     pub done: bool,
+    /// (S4.24 slice 2) The key the next page resumes strictly after, when this page ended past its last row: the host
+    /// scans at most [`MAX_CATALOG_ROWS`] heads per page, delete markers and cleared heads included, so a page over a
+    /// marker-dense range may end on a head it did not answer (SEAM-03 owner's ruling of 19 November 2026). The broker
+    /// keeps it as the snapshot's cursor (never the worker's bytes) and refuses one that is not strictly after the
+    /// page's last row, or its cursor when it has none. `None`: the next page resumes after the last row.
+    pub resume: Option<Vec<u8>>,
 }
+
+/// (S4.24 slice 2) The longest resume key a host page may carry: an S3 object key's bound.
+pub const MAX_CATALOG_KEY: usize = 1024;

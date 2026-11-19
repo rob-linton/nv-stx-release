@@ -27,8 +27,8 @@ use nv_stx_types::name::ObjectKey;
 
 use super::{DataPath, ExecHost, ExecSource};
 use crate::exec::bed_authority::ExecReads;
-use crate::exec::committed_feed::{CatalogRead, CatalogReadError};
-use crate::exec::derived::{ExtensionRef, job_read_context};
+use crate::exec::committed_feed::{CatalogRead, CatalogReadError, PageBound};
+use crate::exec::derived::{ExtensionRef, job_read_context_until};
 use crate::meta_serve::SharedAuthority;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_extension_api::publication::PublishFailure;
@@ -88,31 +88,35 @@ pub(crate) async fn read_page<M: MetadataAuthority>(
         let key = ObjectKey::from_wire_bytes(k).map_err(|_| CatalogReadError::Refused)?;
         range = range.after(ObjectHeadKey { bucket, key });
     }
+    // (S4.24 slice 2, SEAM-03 owner's ruling of 19 November 2026) one scan of at most MAX_SCAN_READ heads per page,
+    // markers and cleared heads counted as scanned: a marker-dense range pages instead of riding the page's deadline
+    let want = MAX_SCAN_READ;
+    let got = snap.scan(&range, want).await.map_err(snapshot_failure)?;
+    let exhausted = got.len() < want as usize;
     let mut rows = Vec::new();
     let mut bytes = 0usize;
-    loop {
-        let want = MAX_SCAN_READ;
-        let got = snap.scan(&range, want).await.map_err(snapshot_failure)?;
-        let exhausted = got.len() < want as usize;
-        let mut last = None;
-        for (k, v) in got {
-            last = Some(k.clone());
-            // C4: every row passed the store's §3.5 decode and owner check; a marker or cleared head is passed over
-            let Some(row) = catalog_row(&k.key, &v.record) else {
-                continue;
-            };
-            // C5: the page stops at its row limit or byte budget; the next page resumes after its last row
-            if rows.len() >= limit as usize || bytes.saturating_add(row.size()) > max_bytes {
-                return Ok((ts, CatalogPage { rows, done: false }));
-            }
-            bytes = bytes.saturating_add(row.size());
-            rows.push(row);
+    let mut passed = None;
+    for (k, v) in got {
+        // C4: every row passed the store's §3.5 decode and owner check; a marker or cleared head is passed over
+        let Some(row) = catalog_row(&k.key, &v.record) else {
+            passed = Some(k.key);
+            continue;
+        };
+        // C5: the page stops at its row limit or byte budget; the next page resumes after its last row
+        if rows.len() >= limit as usize || bytes.saturating_add(row.size()) > max_bytes {
+            return Ok((ts, page(rows, false, None)));
         }
-        match last {
-            Some(k) if !exhausted => range = ScopedRange::<ObjectHead>::lead(&bucket).after(k),
-            _ => return Ok((ts, CatalogPage { rows, done: true })),
-        }
+        bytes = bytes.saturating_add(row.size());
+        rows.push(row);
+        passed = None;
     }
+    // the scan's bound reached on a head the page did not answer: the next page resumes after that head
+    let resume = passed.filter(|_| !exhausted).map(|k| k.as_bytes().to_vec());
+    Ok((ts, page(rows, exhausted, resume)))
+}
+
+fn page(rows: Vec<CatalogRow>, done: bool, resume: Option<Vec<u8>>) -> CatalogPage {
+    CatalogPage { rows, done, resume }
 }
 
 /// A store refusal as the page's: the hold past (`MD_SNAPSHOT_TOO_OLD`) is the snapshot's end, a malformed row or a
@@ -151,9 +155,13 @@ impl ExecCatalogRead {
         bucket: BucketId,
         at: Option<ReadTs>,
         after: Option<&[u8]>,
-        limit: u32,
-        max_bytes: usize,
+        bound: PageBound,
     ) -> Result<(ReadTs, CatalogPage), CatalogReadError> {
+        let PageBound {
+            limit,
+            max_bytes,
+            until,
+        } = bound;
         let Some(source) = source else {
             tracing::warn!(
                 "exec: a job's catalog page under an outbox grant (no source context); retried"
@@ -163,14 +171,18 @@ impl ExecCatalogRead {
         if self.data.get().is_none() {
             return Err(CatalogReadError::Retry);
         }
+        // (S4.24 slice 2) the context ends with the snapshot, so the first page's timestamp is held exactly that long
+        let now = std::time::Instant::now();
+        let deadline = nv_stx_errors::Deadline::after(now, until.saturating_duration_since(now));
         // SEAM-02 INV-DM-09: the job's own context, kernel-minted for the event's bucket, with the key provider's admit
-        let ctx = job_read_context(
+        let ctx = job_read_context_until(
             &self.reads,
             &self.service,
             &self.ext,
             &self.keys,
             source,
             bucket,
+            deadline,
         )
         .await
         .map_err(|f| match f {
@@ -198,8 +210,7 @@ impl CatalogRead for ExecCatalogRead {
         bucket: BucketId,
         at: Option<ReadTs>,
         after: Option<&'a [u8]>,
-        limit: u32,
-        max_bytes: usize,
+        bound: PageBound,
     ) -> core::pin::Pin<
         Box<
             dyn core::future::Future<Output = Result<(ReadTs, CatalogPage), CatalogReadError>>
@@ -207,7 +218,7 @@ impl CatalogRead for ExecCatalogRead {
                 + 'a,
         >,
     > {
-        Box::pin(self.page_one(source, bucket, at, after, limit, max_bytes))
+        Box::pin(self.page_one(source, bucket, at, after, bound))
     }
 }
 

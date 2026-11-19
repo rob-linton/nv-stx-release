@@ -878,6 +878,57 @@ async fn catalog(
         "DENY catalog: no key of bucket B (inv/x) or namespace B (inv/y) in any page; the job's context names no other bucket -> refused unread"
             .into(),
     );
+    // (S4.24 slice 2) a marker-dense range: 300 delete markers `zz/m000`..`zz/m299` between the objects `zz/a` and
+    // `zz/z`. A page scans at most MAX_SCAN_READ (256) heads: page 1 passes over 249 markers and ends on one, naming it
+    // as its resume key; page 2, after that key, ends the snapshot with `zz/z`
+    let mut dense = vec![
+        head_row(&ns_a(), bucket(), "zz/a", 8, false)?,
+        head_row(&ns_a(), bucket(), "zz/z", 9, false)?,
+    ];
+    for i in 0..300 {
+        dense.push(head_row(
+            &ns_a(),
+            bucket(),
+            &format!("zz/m{i:03}"),
+            10,
+            true,
+        )?);
+    }
+    put_raw_rows(a, dense)
+        .await
+        .map_err(|e| Failure::NoData(format!("seed markers: {:?}", e.code())))?;
+    // the feed's cursor rule: the page's resume key, else its last row
+    let (mut at, mut cursor, mut got, mut pages) = (None, None::<Vec<u8>>, Vec::new(), Vec::new());
+    loop {
+        let (ts, p) = read_page(a, &scope, bucket(), at, cursor.as_deref(), 256, budget)
+            .await
+            .map_err(|e| Failure::Product(format!("catalog dense page: {e:?}")))?;
+        at = Some(ts);
+        pages.push((
+            p.rows.len(),
+            p.resume
+                .as_deref()
+                .map(|k| String::from_utf8_lossy(k).into_owned()),
+            p.done,
+        ));
+        got.extend(keys(&p.rows));
+        if p.done || pages.len() > 4 {
+            break;
+        }
+        cursor = p
+            .resume
+            .clone()
+            .or_else(|| p.rows.last().map(|r| r.key.clone()));
+    }
+    check(
+        got == ["inv/a", "inv/b", "inv/bb", "inv/c", "zz/a", "zz/z"]
+            && pages == [(5, Some("zz/m248".to_owned()), false), (1, None, true)],
+        || format!("catalog dense: {got:?} over pages {pages:?}"),
+    )?;
+    lines.push(
+        "ALLOW catalog dense: 300 markers -> page 1 (256 heads scanned) = 5 rows, resume zz/m248; page 2 = zz/z, done"
+            .into(),
+    );
     Ok(lines)
 }
 
