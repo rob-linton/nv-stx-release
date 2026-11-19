@@ -222,7 +222,22 @@ fn s19_unknown_instance_is_distinct_only_when_the_record_is_otherwise_well_forme
         }),
         ..base.clone()
     };
-    for r in [&base, &disabled, &removal] {
+    // the revoke's floor (key 7) and a removal's prior state (key 24) are kept: the floor still binds this build
+    let revoked = InstallationRecord {
+        state: InstallationState::Revoked,
+        floor: Some(9),
+        reason: Some("CVE-2026-0001".to_owned()),
+        ..base.clone()
+    };
+    let removed_revoked = InstallationRecord {
+        floor: Some(9),
+        removal: Some(Removal {
+            prior: InstallationState::Revoked,
+            ..removal.removal.clone().unwrap()
+        }),
+        ..removal.clone()
+    };
+    for r in [&base, &disabled, &removal, &revoked, &removed_revoked] {
         let v = r.payload_version();
         let known = encode(r).unwrap();
         assert_eq!(
@@ -244,6 +259,8 @@ fn s19_unknown_instance_is_distinct_only_when_the_record_is_otherwise_well_forme
                 artifact: r.artifact,
                 generation: r.generation,
                 state: r.state,
+                floor: r.floor,
+                prior: r.removal.as_ref().map(|m| m.prior),
             })),
             "v{v}"
         );

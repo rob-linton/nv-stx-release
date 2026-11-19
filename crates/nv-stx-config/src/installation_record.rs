@@ -586,6 +586,12 @@ pub struct UnknownInstanceRecord {
     pub generation: u64,
     /// Key 5.
     pub state: InstallationState,
+    /// Key 7: the revocation floor a `revoked` record (or the version-3 removal of one) carries, kept so that a reader
+    /// still applies it (SEAM-16 §3.3 RevocationFloor) to the releases this build can install.
+    pub floor: Option<u64>,
+    /// Key 24 of a version-3 removal record ([`Removal::prior`]): `Some(InstallationState::Revoked)` is the removal of
+    /// a revoked installation, whose floor (key 7) survives the removal.
+    pub prior: Option<InstallationState>,
 }
 
 /// A decoded `0x8032` payload: a record of this build, or one naming a provider it does not host.
@@ -814,6 +820,8 @@ fn decode_inner(
             artifact: record.artifact,
             generation: record.generation,
             state: record.state,
+            floor: record.floor,
+            prior: record.removal.as_ref().map(|m| m.prior),
         }),
     })
 }

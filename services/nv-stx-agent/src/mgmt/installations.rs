@@ -624,13 +624,19 @@ fn first_answer(op: &OperationRecord, state: Option<&str>) -> Option<(Installati
     Some((installation_id, serde_json::to_vec(&body).ok()?))
 }
 
-/// The `0x8032` records in journal order; `Err` when one does not decode (fail closed: no generation is known).
-fn installation_records(frames: &[Frame]) -> Result<Vec<InstallationRecord>, ErrorCode> {
-    Ok(indexed_records(frames)?
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect())
+/// The `0x8032` records in journal order, and apart those naming a provider this core does not host (read for the
+/// revocation floors only: [`revoked_floor`], [`scope_floor`]); `Err` when one does not decode (fail closed: no
+/// generation is known).
+fn installation_records(frames: &[Frame]) -> Result<FloorRecords, ErrorCode> {
+    let (known, unknown) = indexed_records_and_unknown(frames)?;
+    Ok((
+        known.into_iter().map(|(_, r)| r).collect(),
+        unknown.into_iter().map(|(_, u)| u).collect(),
+    ))
 }
+
+/// [`installation_records`]' answer: this core's records, and those naming a provider it does not host.
+type FloorRecords = (Vec<InstallationRecord>, Vec<irec::UnknownInstanceRecord>);
 
 /// The store step of an accepted or replayed create (module doc, steps 1-5).
 fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, ErrorCode> {
@@ -638,7 +644,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     if t.ops.unreadable() {
         return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
     }
-    let records = installation_records(t.journal.frames())?;
+    let (records, unknown) = installation_records(t.journal.frames())?;
     // 1. SEAM-20 §3.17: the key is this principal's on this route; a replay never mints again
     let used = t
         .ops
@@ -679,7 +685,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     // its revoked installation was removed (the v3 record keeps key 7) or not. This refusal is by the revoked record's
     // exact artifact digest, never by the instance generation; key 7 (the revoked release's security_version + 1) is
     // the floor step 4b applies to the other releases of its scope
-    if let Some(floor) = revoked_floor(&records, &a.artifact.0) {
+    if let Some(floor) = revoked_floor(&records, &unknown, &a.artifact.0) {
         tracing::info!(
             f.instance = a.instance.as_str(),
             f.artifact = %a.artifact,
@@ -711,7 +717,7 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     }
     // 4b. SEAM-16 §3.3 RevocationFloor: a release below the highest floor in its node scope (the same instance, or the
     // same package name) never installs; equal to the floor is admitted. No floor in scope reads no version
-    if let Some(floor) = scope_floor(&records, t.staged, a.instance.into(), &rec.name) {
+    if let Some(floor) = scope_floor(&records, &unknown, t.staged, a.instance.into(), &rec.name) {
         let sv = p.release_security_version(&a.artifact);
         if sv.is_none_or(|v| u64::from(v) < floor) {
             tracing::info!(
@@ -904,7 +910,7 @@ fn accept_plugin(
     if t.ops.unreadable() {
         return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
     }
-    let records = installation_records(t.journal.frames())?;
+    let (records, unknown) = installation_records(t.journal.frames())?;
     // 1. SEAM-20 §3.17: the key is this principal's on this route; a replay never mints again
     let used = t
         .ops
@@ -942,7 +948,7 @@ fn accept_plugin(
         return Err(err::ERR_FAILED_PREREQUISITE);
     }
     // 3. SEAM-16 owner ruling: a revoked release never installs again, as a plugin either
-    if revoked_floor(&records, &a.artifact.0).is_some() {
+    if revoked_floor(&records, &unknown, &a.artifact.0).is_some() {
         tracing::info!(f.artifact = %a.artifact, "installations: plugin create refused, the release was revoked");
         return Err(dep::DEP_ARTIFACT_REVOKED);
     }
@@ -964,7 +970,7 @@ fn accept_plugin(
         return Err(kind_refusal(rec.kind).unwrap_or(mgt::MGT_FIELD_INVALID));
     }
     // 6. SEAM-16 §3.3 RevocationFloor: the package name's floor (a plugin record has no instance scope)
-    if let Some(floor) = scope_floor(&records, t.staged, Instance::Plugin, &rec.name) {
+    if let Some(floor) = scope_floor(&records, &unknown, t.staged, Instance::Plugin, &rec.name) {
         let sv = p.release_security_version(&a.artifact);
         if sv.is_none_or(|v| u64::from(v) < floor) {
             tracing::info!(
@@ -1202,20 +1208,24 @@ fn create_record(rec: &InstallationRecord) -> bool {
 }
 
 /// The highest revocation floor (key 7) of the `0x8032` records that revoked release `digest`: a `revoked` record, or
-/// the version-3 removal of one (key 24 `revoked`, its key 7 kept). `None` when the release was never revoked.
-fn revoked_floor(records: &[InstallationRecord], digest: &[u8; 32]) -> Option<u64> {
-    records
+/// the version-3 removal of one (key 24 `revoked`, its key 7 kept), on any instance: one of this core's, or one in
+/// `unknown` (a provider this core does not host). `None` when the release was never revoked.
+fn revoked_floor(
+    records: &[InstallationRecord],
+    unknown: &[irec::UnknownInstanceRecord],
+    digest: &[u8; 32],
+) -> Option<u64> {
+    let known = records
         .iter()
-        .filter(|r| {
-            r.artifact == *digest
-                && (r.state == InstallationState::Revoked
-                    || r.removal
-                        .as_ref()
-                        .is_some_and(|m| m.prior == InstallationState::Revoked))
-        })
+        .filter(|r| r.artifact == *digest && floor_carrying(r))
         // the codec guarantees key 7 in both; a missing one still refuses (fail closed)
-        .map(|r| r.floor.unwrap_or_default())
-        .max()
+        .map(|r| r.floor.unwrap_or_default());
+    let other = unknown
+        .iter()
+        // SEAM-19 INV-DEP-62: a revoke recorded on a provider this core does not host still refuses its release here
+        .filter(|u| u.artifact == *digest && unknown_floor_carrying(u))
+        .map(|u| u.floor.unwrap_or_default());
+    known.chain(other).max()
 }
 
 /// Whether `r` carries a revocation floor (SEAM-16 §3.3): a `revoked` record, or the version-3 removal of one (key 24
@@ -1227,26 +1237,39 @@ fn floor_carrying(r: &InstallationRecord) -> bool {
             .is_some_and(|m| m.prior == InstallationState::Revoked)
 }
 
+/// [`floor_carrying`] for a record naming a provider this core does not host.
+fn unknown_floor_carrying(u: &irec::UnknownInstanceRecord) -> bool {
+    u.state == InstallationState::Revoked || u.prior == Some(InstallationState::Revoked)
+}
+
 /// The highest revocation floor in the node scope of a release named `name` on `instance` (SEAM-16 §3.3, the agreed
 /// fail-closed union): every floor-carrying record whose instance is `instance` (a hosted one: a plugin record has no
 /// instance scope, S2.7 3e B1), or whose release's staged package name is `name` (a record whose release is no longer
-/// staged counts by its instance only). `None` when no floor is in scope. A floor-carrying record without key 7 (the
-/// codec refuses one) counts as `u64::MAX` (fail closed).
+/// staged counts by its instance only; one in `unknown`, naming a provider this core does not host, by its package
+/// name only). `None` when no floor is in scope. A floor-carrying record without key 7 (the codec refuses one) counts
+/// as `u64::MAX` (fail closed).
 fn scope_floor(
     records: &[InstallationRecord],
+    unknown: &[irec::UnknownInstanceRecord],
     staged: &HashMap<[u8; 32], StagedArtifactRecord>,
     instance: Instance,
     name: &str,
 ) -> Option<u64> {
-    records
+    let known = records
         .iter()
         .filter(|r| floor_carrying(r))
         .filter(|r| {
             (!instance.is_plugin() && r.instance == instance)
                 || staged.get(&r.artifact).is_some_and(|s| s.name == name)
         })
-        .map(|r| r.floor.unwrap_or(u64::MAX))
-        .max()
+        .map(|r| r.floor.unwrap_or(u64::MAX));
+    let other = unknown
+        .iter()
+        .filter(|u| unknown_floor_carrying(u))
+        // SEAM-19 INV-DEP-62: a floor recorded on a provider this core does not host still binds its package name
+        .filter(|u| staged.get(&u.artifact).is_some_and(|s| s.name == name))
+        .map(|u| u.floor.unwrap_or(u64::MAX));
+    known.chain(other).max()
 }
 
 /// Whether the batch of the operation frame at `at` is a revoke: its `0x8032` record is `revoked` and the record of
@@ -2617,7 +2640,7 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
     if t.ops.unreadable() {
         return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
     }
-    let records = indexed_records(t.journal.frames())?;
+    let (records, unknown) = indexed_records_and_unknown(t.journal.frames())?;
     let frames = t.journal.frames();
     let target = installation_path(&a.id);
     // 1. SEAM-20 §3.17: the key is this principal's on these routes; a replay never revokes again. Read from the
@@ -2700,7 +2723,9 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         .get(&latest.artifact)
         .map_or("", |r| r.name.as_str());
     let plain: Vec<InstallationRecord> = records.iter().map(|(_, r)| r.clone()).collect();
-    let floor = scope_floor(&plain, t.staged, latest.instance, name).map_or(own, |f| f.max(own));
+    let unknown: Vec<irec::UnknownInstanceRecord> = unknown.into_iter().map(|(_, u)| u).collect();
+    let floor =
+        scope_floor(&plain, &unknown, t.staged, latest.instance, name).map_or(own, |f| f.max(own));
     let node = t
         .journal
         .node_id()

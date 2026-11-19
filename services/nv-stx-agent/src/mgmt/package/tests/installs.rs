@@ -256,16 +256,15 @@ fn installs(h: &Arc<ClaimHost>) -> Vec<InstallationRecord> {
         .collect()
 }
 
-/// Field row 43r3: the `0x8032` payload of installation `[id; 16]` in `state` at `generation` of `artifact`, well formed
-/// in every rule, whose key 2 names `nvi-99`, a provider a newer core hosts and this one does not. Written by encoding
-/// the same record for `cp-023` and renaming the one tstr of the same length, so no codec of this build produces it.
-fn unknown_instance_payload(
+/// The record of installation `[id; 16]` on `cp-023` in `state` at `generation` of `artifact`, desired enabled, with no
+/// floor, removal or reason.
+fn cp023_record(
     id: u8,
     state: InstallationState,
     generation: u64,
     artifact: &ArtifactDigest,
-) -> Vec<u8> {
-    let rec = InstallationRecord {
+) -> InstallationRecord {
+    InstallationRecord {
         installation_id: InstallationId::from_bytes([id; 16]).unwrap(),
         instance: irec::Instance::Hosted("cp-023".parse().unwrap()),
         artifact: artifact.0,
@@ -276,8 +275,13 @@ fn unknown_instance_payload(
         desired: irec::DesiredState::Enabled,
         removal: None,
         reason: None,
-    };
-    let known = irec::encode(&rec).unwrap();
+    }
+}
+
+/// Field row 43r3: `rec` (a `cp-023` record) as a newer core journals it for `nvi-99`, a provider this core does not
+/// host: written by encoding `rec` and renaming the one tstr of the same length, so no codec of this build produces it.
+fn unknown_record_payload(rec: &InstallationRecord) -> Vec<u8> {
+    let known = irec::encode(rec).unwrap();
     let (from, to) = (b"\x66cp-023", b"\x66nvi-99");
     let at: Vec<usize> = known
         .windows(from.len())
@@ -289,25 +293,36 @@ fn unknown_instance_payload(
     let mut out = known;
     out.splice(at[0]..at[0] + to.len(), to.iter().copied());
     assert_eq!(
-        irec::decode(&out, irec::PAYLOAD_VERSION),
+        irec::decode(&out, rec.payload_version()),
         Err(irec::RecordError::UnknownInstance)
     );
     out
 }
 
-/// Appends the [`unknown_instance_payload`]s `(id, state, generation)` of `artifact` to `h`'s journal, one batch.
+/// Appends the [`unknown_record_payload`]s of the [`cp023_record`]s `(id, state, generation)` of `artifact` to `h`'s
+/// journal, one batch.
 fn journal_unknown(
     h: &Arc<ClaimHost>,
     artifact: &ArtifactDigest,
     recs: &[(u8, InstallationState, u64)],
 ) {
+    let recs: Vec<_> = recs
+        .iter()
+        .map(|(id, state, generation)| cp023_record(*id, *state, *generation, artifact))
+        .collect();
+    journal_unknown_records(h, &recs);
+}
+
+/// Appends the [`unknown_record_payload`]s of `recs` (`cp-023` records journalled for `nvi-99`) to `h`'s journal, one
+/// batch.
+fn journal_unknown_records(h: &Arc<ClaimHost>, recs: &[InstallationRecord]) {
     let batch: Vec<_> = recs
         .iter()
-        .map(|(id, state, generation)| {
+        .map(|r| {
             (
                 irec::RECORD_TYPE,
-                irec::PAYLOAD_VERSION,
-                unknown_instance_payload(*id, *state, *generation, artifact),
+                r.payload_version(),
+                unknown_record_payload(r),
             )
         })
         .collect();
