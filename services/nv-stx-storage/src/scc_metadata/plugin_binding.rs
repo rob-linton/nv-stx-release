@@ -365,13 +365,78 @@ pub(super) fn answer(
     }
 }
 
+/// A binding create once admitted: the kernel's grant, the namespace's live policy generation, and the settings that
+/// the staged descriptor and (S2.8) its declared validate callback accepted.
+pub(super) struct CreateAdmitted {
+    pub(super) grant: nv_stx_kernel::authority::BucketBindingGrant,
+    pub(super) policy_generation: u64,
+    pub(super) schema_digest: [u8; 32],
+    pub(super) settings: Option<Vec<u8>>,
+}
+
+/// (S2.8, review H1) A binding create's grant, then its settings, in that order. The live namespace and the kernel's
+/// bucket-binding grant come first, so a caller with no grant on the namespace (unknown, another tenant's or not
+/// Active; or this instance not admitted) is refused before the release's validate callback is ever asked. Only then
+/// are the settings (taken from `input`) checked against `descriptor` (SEAM-17 §3.16.6 step 7) and the declared
+/// callback run (step 8), under the grant's `[tenant, namespace, bucket]` and the live policy generation (§3.16.7).
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` (no live, Active namespace for the scope, or a scope mismatch at the grant),
+/// `ERR_DEPENDENCY_UNAVAILABLE` (any other grant refusal), then [`super::descriptor::binding_settings`]'s.
+pub(super) fn grant_then_settings(
+    live: &super::ProfileLive,
+    local: &nv_stx_kernel::authority::LocalService,
+    input: &mut CreateInput,
+    deadline: nv_stx_errors::Deadline,
+    descriptor: Option<&super::descriptor::StagedDescriptor>,
+    runner: Option<&dyn super::descriptor::SettingsCallback>,
+    release: [u8; 32],
+) -> Result<CreateAdmitted, ErrorCode> {
+    let Some(policy_generation) = live.namespace.as_ref().map(|n| n.policy_generation.get()) else {
+        // an unknown namespace, another tenant's or not Active (the kernel would refuse the grant the same way)
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    };
+    // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
+    let grant = match nv_stx_kernel::authority::mint_bucket_binding_grant(
+        live,
+        local,
+        input.scope,
+        input.bucket,
+        deadline,
+    ) {
+        Ok(g) => g,
+        Err(nv_stx_types::DomainError::ScopeMismatch) => return Err(err::ERR_CONCEALED_NOT_FOUND),
+        Err(e) => {
+            tracing::warn!(refusal = ?e, "SCC binding create: grant refused");
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        }
+    };
+    let (schema_digest, settings) = super::descriptor::binding_settings(
+        descriptor,
+        input.settings.take(),
+        &super::descriptor::CallbackSite {
+            runner,
+            release,
+            scope: input.scope,
+            bucket: *input.bucket.as_bytes(),
+            policy_generation,
+        },
+    )?;
+    Ok(CreateAdmitted {
+        grant,
+        policy_generation,
+        schema_digest,
+        settings,
+    })
+}
+
 impl super::ProductHandler {
     pub(super) fn create_binding(
         &self,
         id: &[u8; 16],
         request: &DispatchRequest,
     ) -> DispatchResponse {
-        let input = match create_input(request) {
+        let mut input = match create_input(request) {
             Ok(i) => i,
             Err(code) => return refuse(code, id),
         };
@@ -406,44 +471,21 @@ impl super::ProductHandler {
             Ok(l) => l,
             Err(code) => return refuse(code, id),
         };
-        let Some(policy_generation) = live.namespace.as_ref().map(|n| n.policy_generation.get())
-        else {
-            // an unknown namespace, another tenant's or not Active (the kernel would refuse the grant the same way)
-            return refuse(err::ERR_CONCEALED_NOT_FOUND, id);
-        };
-        // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
-        let grant = match nv_stx_kernel::authority::mint_bucket_binding_grant(
+        let CreateAdmitted {
+            grant,
+            policy_generation,
+            schema_digest,
+            settings,
+        } = match grant_then_settings(
             &live,
             &self.local,
-            input.scope,
-            input.bucket,
+            &mut input,
             deadline,
-        ) {
-            Ok(g) => g,
-            Err(nv_stx_types::DomainError::ScopeMismatch) => {
-                return refuse(err::ERR_CONCEALED_NOT_FOUND, id);
-            }
-            Err(e) => {
-                tracing::warn!(refusal = ?e, "SCC binding create: grant refused");
-                return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
-            }
-        };
-        // (slice 2) SEAM-17 §3.16.6 steps 7-8: the settings against the staged release's descriptor, then (S2.8) its
-        // declared validate callback, before any binding read or write. Only after the kernel's grant: the callback
-        // runs for a live, Active namespace of the caller's tenant, under the grant's verified scope and the live
-        // policy generation (§3.16.7: the scope from the authorized parent, never from the request alone)
-        let (schema_digest, settings) = match super::descriptor::binding_settings(
             descriptor.as_deref(),
-            input.settings,
-            &super::descriptor::CallbackSite {
-                runner: self.callback.as_deref(),
-                release: staged,
-                scope: input.scope,
-                bucket: *input.bucket.as_bytes(),
-                policy_generation,
-            },
+            self.callback.as_deref(),
+            staged,
         ) {
-            Ok(s) => s,
+            Ok(a) => a,
             Err(code) => return refuse(code, id),
         };
         // BindingId (0x0043), CommitId, AuditEventId and OutboxEventId are the storage kernel's to mint (SEAM-02)

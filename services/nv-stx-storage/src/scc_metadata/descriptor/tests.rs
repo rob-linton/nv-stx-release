@@ -261,6 +261,82 @@ fn s28_a_declared_validate_callback_decides_the_settings_write() {
     assert!(unasked.asked.lock().unwrap().is_empty());
 }
 
+/// S2.8, review H1 (XO ordering test, `plugin_binding::grant_then_settings`, the step `create_binding` runs). DENY:
+/// a create with no grant on its namespace (the live view holds no Active namespace of that scope; another tenant's
+/// scope over a live namespace; this instance not admitted) is refused concealed, `ERR_CONCEALED_NOT_FOUND`, before
+/// the release's validate callback is asked: the runner, the resolver's only way to start a preview worker, is never
+/// called. ALLOW: with the grant, the callback is asked once, for the pinned release in the granted namespace, and
+/// its VALID verdict stores the settings under the grant's scope and the live policy generation.
+#[test]
+fn s28_h1_a_create_without_a_grant_is_refused_before_any_callback_runs() {
+    use crate::scc_metadata::plugin_binding::{create_input, grant_then_settings};
+    use crate::scc_metadata::tests::{
+        admitted_live, binding_body, binding_request, grant_local, grant_scope,
+    };
+    let d = with_callback();
+    let local = grant_local();
+    let body = binding_body(r#"[{"hook":"put.admit","mode":"sync","deadline_ms":5}]"#).replace(
+        r#""subscriptions""#,
+        r#""settings":{"mode":"observe"},"subscriptions""#,
+    );
+    let input = || create_input(&binding_request(&body)).unwrap();
+    assert_eq!(input().scope, grant_scope());
+    let deadline = || {
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), std::time::Duration::from_secs(2))
+    };
+    let runner = Stub::new(Ok(ValidateVerdict::Valid));
+    let run = |live: &crate::scc_metadata::ProfileLive,
+               i: &mut crate::scc_metadata::plugin_binding::CreateInput| {
+        grant_then_settings(
+            live,
+            &local,
+            i,
+            deadline(),
+            Some(&d),
+            Some(&runner),
+            RELEASE,
+        )
+    };
+    // DENY: a namespace the live view does not hold (unknown, another tenant's or not Active)
+    let mut other_ns = input();
+    other_ns.scope.namespace = nv_stx_types::id::NamespaceId::from_bytes([0x82; 16]).unwrap();
+    // DENY: another tenant's scope, over the live namespace (the kernel's grant refuses the mismatch)
+    let mut other_tenant = input();
+    other_tenant.scope.tenant = nv_stx_types::id::TenantId::from_bytes([0x62; 16]).unwrap();
+    let denied = [
+        (admitted_live(other_ns.scope), other_ns),
+        (admitted_live(grant_scope()), other_tenant),
+        (
+            crate::scc_metadata::ProfileLive {
+                admission: None,
+                ..admitted_live(grant_scope())
+            },
+            input(),
+        ),
+    ];
+    for (i, (live, mut create)) in denied.into_iter().enumerate() {
+        assert_eq!(
+            run(&live, &mut create).err(),
+            Some(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+            "case {i}"
+        );
+    }
+    assert!(
+        runner.asked.lock().unwrap().is_empty(),
+        "a callback ran without a grant"
+    );
+    // ALLOW: the granted create asks the callback once and stores its settings
+    let a = run(&admitted_live(grant_scope()), &mut input()).unwrap();
+    assert_eq!(a.grant.scope(), grant_scope());
+    assert_eq!(a.policy_generation, 5);
+    assert_eq!(a.schema_digest, d.schema_digest());
+    assert_eq!(a.settings.as_deref(), Some(&br#"{"mode":"observe"}"#[..]));
+    assert_eq!(
+        *runner.asked.lock().unwrap(),
+        vec![(RELEASE, [0x81; 16], vec!["mode".to_owned()])]
+    );
+}
+
 /// DENY + ALLOW: with no descriptor (a configless release) or a configless one, a binding carries no settings and a
 /// request that sends some is refused.
 #[test]
