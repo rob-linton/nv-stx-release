@@ -28,7 +28,7 @@ use crate::config::{EndpointStore, IdentityStore};
 pub(crate) const NOW_S: u64 = 1_800_000_000;
 pub(crate) const NOW_MS: u64 = NOW_S * 1000;
 const CLUSTER: [u8; 16] = [0x5C; 16];
-const LB_NODE: [u8; 16] = [0x3B; 16];
+pub(crate) const LB_NODE: [u8; 16] = [0x3B; 16];
 const STORAGE_NODE: [u8; 16] = [0x3A; 16];
 const MEMBER_ID: [u8; 16] = [0x4D; 16];
 const TD: &str = "prod";

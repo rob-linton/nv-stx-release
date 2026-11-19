@@ -7,7 +7,9 @@
 //!   any handler ([`super::allowed`]), so no grant is minted and nothing is read. The origin attests who caused the
 //!   dispatch and grants nothing.
 //! - **Request.** `DispatchRequest.body` is one `AuthzEvaluateRequest` (`nv_stx_auth::authz_evaluate`, at most 4 KiB);
-//!   anything that does not decode whole, or whose `request_id` is not the dispatch's own, is `ERR_MALFORMED_MESSAGE`.
+//!   anything that does not decode whole, or whose `request_id` is not the dispatch's own, is `ERR_MALFORMED_MESSAGE`,
+//!   and so is an evaluate dispatch that itself carries `path_params` or `query` (fields 6 and 7 are never evaluate
+//!   inputs). That refusal is the evaluate's own: the product dispatches it authorizes keep their fields 6 and 7.
 //! - **Order** (each step reads nothing after a refusal): the namespace is known to the verified catalog under exactly
 //!   `[tenant, namespace]` (as #2308's grant checks it; else `CONCEALED`, nothing read); the deadline, judged on
 //!   storage's qualified time when there is one and capped at [`MAX_EVALUATE`] either way; this instance's admission and
