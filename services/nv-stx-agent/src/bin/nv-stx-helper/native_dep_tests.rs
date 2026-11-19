@@ -121,6 +121,8 @@ fn ct_dep_40_nd_install_writes_the_native_deps_tree_0644_and_a_rerun_is_idempote
     );
     // nothing went to releases/<hex>: the tree is named only by the manifest's name and release ID
     assert!(!release(&b, &d).exists());
+    // ruling B2 applies to digest-named release trees only: a native-dependency tree carries no manifest.json
+    assert!(!t.join("manifest.json").exists());
     // a re-run is verified in place and Executed, nothing rewritten
     let ino = std::fs::metadata(t.join("lib/libq.so.1")).unwrap().ino();
     executed(&b, &op(2), run(&b, &op(2), &install(&d)));
