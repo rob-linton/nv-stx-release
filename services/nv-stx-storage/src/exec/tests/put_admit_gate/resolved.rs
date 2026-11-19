@@ -444,12 +444,13 @@ fn s37_a_resolver_refusal_is_audited_and_an_admitted_request_is_not() {
         &mem,
         |f| block_on(f),
         &ctx,
+        1,
         &target(true),
-        |pre| pre.is_some(),
+        |g| g.pre_publish.is_some(),
     );
     assert_eq!(admitted, Ok(true));
     assert!(
-        complete_pre_publish_resolved_audited(sink, &r, &mem, |f| block_on(f), &ctx)
+        complete_pre_publish_resolved_audited(sink, &r, &mem, |f| block_on(f), &ctx, 1)
             .unwrap()
             .0
             .is_some()
@@ -462,6 +463,7 @@ fn s37_a_resolver_refusal_is_audited_and_an_admitted_request_is_not() {
         &mem,
         |f| block_on(f),
         &ctx,
+        1,
         &target(false),
         |_| (),
     );
@@ -479,7 +481,7 @@ fn s37_a_resolver_refusal_is_audited_and_an_admitted_request_is_not() {
         &[binding(2, BUCKET, [0x42; 32], &[PRE], true)],
     );
     assert_eq!(
-        complete_pre_publish_resolved_audited(sink, &r, &missing, |f| block_on(f), &ctx)
+        complete_pre_publish_resolved_audited(sink, &r, &missing, |f| block_on(f), &ctx, 1)
             .map(|(g, _)| g.is_some()),
         Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
     );

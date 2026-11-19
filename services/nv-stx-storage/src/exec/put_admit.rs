@@ -365,8 +365,8 @@ pub(crate) fn then_put_resolved_audited<M: MetadataAuthority, R>(
         }
         None => None,
     };
-    let pre_publish = pre_publish_of(resolver, pre, pinned)
-        .map_err(denied(super::hook_denied::PRE_PUBLISH))?;
+    let pre_publish =
+        pre_publish_of(resolver, pre, pinned).map_err(denied(super::hook_denied::PRE_PUBLISH))?;
     Ok(put(ResolvedPut {
         pre_publish,
         put_inspect,
@@ -961,10 +961,13 @@ pub(crate) fn then_put_audited<M: MetadataAuthority, R>(
     bound: Option<(Option<&GateBuckets>, &M)>,
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateAnswer>>) -> GateAnswer,
     ctx: &RequestContext,
+    pinned: u64,
     t: &px::PutTarget,
     put: impl FnOnce() -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    let out = then_put(gate, package, optional, bound, block_on, ctx, t, put);
+    let out = then_put(
+        gate, package, optional, bound, block_on, ctx, pinned, t, put,
+    );
     if let Err((_, c)) = &out {
         super::hook_denied::record(audit, ctx, super::hook_denied::PUT_ADMIT, *c);
     }
