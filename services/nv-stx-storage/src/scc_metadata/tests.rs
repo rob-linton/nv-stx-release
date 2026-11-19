@@ -2185,6 +2185,8 @@ fn stored_binding() -> nv_stx_metadata::records::plugin_binding::PluginBinding {
         ],
         order: 1,
         settings: None,
+        output: None,
+        created_by: None,
     }
 }
 
