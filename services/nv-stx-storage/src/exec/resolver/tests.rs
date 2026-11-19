@@ -441,6 +441,30 @@ fn s3_8_a_bound_worker_is_granted_its_requests_the_operator_grants_only() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// S3.8 (review M1): the grant the product slots install. ALLOW: `state.private` granted is in every launch's host
+/// grant, with no egress. DENY: a name the worker unit does not implement is dropped (`HostGrant::of`), and nothing
+/// granted installs no grant at all.
+#[test]
+fn s3_8_the_product_slots_install_the_granted_capabilities() {
+    let key = WorkerKey {
+        binding: [1; 16],
+        generation: 1,
+        digest: [2; 32],
+        namespace: Some(NS),
+    };
+    let g = grant_of(vec![
+        "state.private".to_owned(),
+        "native.map-window".to_owned(),
+    ])
+    .expect("a grant is installed");
+    let h = g(&key).expect("every launch gets it");
+    assert!(h.capabilities.contains("state.private"));
+    assert!(!h.capabilities.contains("native.map-window"));
+    assert_eq!(h.capabilities.len(), 1);
+    assert!(h.egress.is_none());
+    assert!(grant_of(Vec::new()).is_none());
+}
+
 /// The product resolver's slots are storage's own, at most [`MAX_WORKERS`], from the first slot uid.
 #[test]
 fn s27_3e_the_product_resolver_uses_storage_slots_only() {
