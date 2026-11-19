@@ -343,6 +343,8 @@ pub struct WindowContext<'a> {
     offset: u64,
     eos: bool,
     bytes: &'a [u8],
+    /// (S3.8 slice 8) The binding's settings, as every gate's context carries them.
+    config: Arc<BindingSettings>,
 }
 
 impl<'a> WindowContext<'a> {
@@ -362,6 +364,7 @@ impl<'a> WindowContext<'a> {
             offset,
             eos,
             bytes,
+            config: candidate.config.clone(),
         }
     }
 
@@ -379,6 +382,7 @@ impl<'a> WindowContext<'a> {
             offset: window.offset,
             eos: window.eos,
             bytes,
+            config: rt_config::current(),
         }
     }
 
@@ -421,6 +425,8 @@ impl<'a> WindowContext<'a> {
     pub fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
+
+    config_methods!();
 }
 
 /// What a `multipart.part-ready` gate sees of one UploadPart (SEAM-16 §3.9 0x0004, WP-D2-03 task 3): the upload's

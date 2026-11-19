@@ -9,6 +9,7 @@
 //! `plugin!` generates `main`, which speaks `nvwk/1` to the broker on fd 3.
 #![forbid(unsafe_code)]
 
+mod records;
 mod schema;
 mod state;
 
@@ -205,6 +206,29 @@ fn confirm_and_version(ctx: &CandidateContext) -> Result<PrePublish, Reason> {
     )
 }
 
+/// The optional `inspect-body` feature (WP-D2-08 slice 8): checks the PUT body's records, one flat JSON object per
+/// line, against the same schema, on the first window ([`records`]; M1 bounded inspection). A mismatch is a veto
+/// naming the record's line, the field and the constraint; a body longer than the window, a field the schema does not
+/// declare in `strict` mode, or settings the worker cannot read are Indeterminate. Never a verdict over bytes it was
+/// not shown.
+#[hook("put.inspect")]
+fn inspect_records(ctx: &WindowContext<'_>) -> Decision {
+    let Ok(s) = ctx.config::<Settings>() else {
+        return Decision::indeterminate("the binding's settings cannot be read");
+    };
+    match records::judge(
+        ctx.bytes(),
+        ctx.offset(),
+        ctx.eos(),
+        s.mode.as_deref() == Some("strict"),
+        ctx.user_metadata("record-count"),
+    ) {
+        Verdict::Conforms => Decision::Continue,
+        Verdict::Invalid(why) => Decision::deny(&why),
+        Verdict::Unsupported(why) => Decision::indeterminate(&why),
+    }
+}
+
 /// Restricts a HEAD of a version whose `embargo` user metadata is `"true"`; any other HEAD continues.
 /// `head.admit` returns Continue or a restriction, never a deny (SEAM-16 §3.9 hook catalogue).
 #[hook("head.admit")]
@@ -275,6 +299,7 @@ nv_stx_plugin_sdk::plugin!(
     config = Settings,
     validate_metadata,
     confirm_and_version,
+    inspect_records,
     hide_embargoed,
     deny_unversioned_read,
     audit

@@ -1125,6 +1125,10 @@ struct DevWorkerValues {
     /// required gate: a veto or a failure refuses the GET). Absent or `false`: no get.admit gate runs.
     #[serde(default)]
     get_admit: bool,
+    /// S3.8 slice 8: `true` also runs `put.inspect` on this worker on every whole PutObject's first window, before it
+    /// is staged (a required gate: a veto or a failure refuses the PUT). Absent or `false`: no put.inspect gate runs.
+    #[serde(default)]
+    put_inspect: bool,
 }
 
 /// S4.23 piece B: one webhook destination the operator configures for a namespace. A binding's settings name it; the
@@ -1207,6 +1211,9 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) pre_publish: bool,
     /// S3.8 slice 4: whether this worker also answers `get.admit` on every GET (`[dev_worker] get_admit`).
     pub(crate) get_admit: bool,
+    /// S3.8 slice 8: whether this worker also answers `put.inspect` on every whole PutObject's first window
+    /// (`[dev_worker] put_inspect`).
+    pub(crate) put_inspect: bool,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -1253,6 +1260,7 @@ fn dev_worker(
         webhooks,
         pre_publish: v.pre_publish,
         get_admit: v.get_admit,
+        put_inspect: v.put_inspect,
     }))
 }
 

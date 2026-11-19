@@ -407,7 +407,7 @@ impl LocalDevWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
-            correlation: fresh_correlation()?,
+            correlation: self.correlation()?,
         };
         self.session
             .inspect(hook, context, input, window, bytes, deadline)

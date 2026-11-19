@@ -273,6 +273,16 @@ impl RequestContexts {
         Some(r)
     }
 
+    /// The context of the request `correlation` names, if it has one, left in the set (a hook between the request's
+    /// first and last, such as `put.inspect`).
+    #[must_use]
+    pub fn find(&self, correlation: [u8; CORRELATION_LEN]) -> Option<RequestState> {
+        self.live()
+            .iter()
+            .find(|r| r.correlation == correlation)
+            .cloned()
+    }
+
     /// The context of the request `correlation` names, removed from the set (the request's last hook): the one its
     /// earlier hooks used, or an empty one when they opened none or it was dropped; `None` for an all-zero ID.
     #[must_use]

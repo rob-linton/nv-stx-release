@@ -16259,6 +16259,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: false,
+            put_inspect: false,
             output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
@@ -16335,6 +16336,7 @@ mod cp007_pre_publish {
                 webhooks: None,
                 pre_publish: true,
                 get_admit: false,
+                put_inspect: false,
                 output_grant: None,
             })
             .unwrap_or_else(|e| {
@@ -16440,6 +16442,7 @@ mod cp007_pre_publish {
             webhooks: None,
             pre_publish: true,
             get_admit: true,
+            put_inspect: false,
             output_grant: None,
         })
         .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
@@ -16717,6 +16720,83 @@ mod put_inspect_w2 {
             assert_eq!(state, PutState::Abandoned, "{answer:?}");
             assert_eq!(seen.len(), 1, "{answer:?}");
         }
+    }
+
+    /// S3.8 slice 8 (WP-D2-08 inspect-body): the real CP-007 worker on storage's own `[dev_worker]` route with
+    /// `put_inspect = true`, the supervised gate serve.rs installs as the PUT's put.inspect gate, asked at W2 on a
+    /// whole PutObject's first window before it is staged.
+    /// - ALLOW: a body of records (one flat JSON object per line) that match CP-007's schema stages its window.
+    /// - DENY: a record missing a required field, or of a wrong type, is CP-007's veto (`EXT_HOOK_DENIED`), and the PUT
+    ///   is abandoned before a byte is staged.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[test]
+    fn s3_8_cp007_inspect_body_checks_the_records_on_the_first_window() {
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s3-8-ib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe,
+            scratch: scratch.clone(),
+            release_digest: digest,
+            slot: None,
+            committed: false,
+            capabilities: Vec::new(),
+            webhooks: None,
+            pre_publish: false,
+            get_admit: false,
+            put_inspect: true,
+            output_grant: None,
+        })
+        .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
+        let gate = PrePublishGate {
+            gate: worker,
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        let window = |body: &[u8]| {
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            let mut put = open(&mut fx, &store, body.len() as u64);
+            put.set_put_inspect(Some(gate.clone()));
+            let w = px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: u32::try_from(body.len()).unwrap(),
+                ..px::WindowPosted::default()
+            };
+            let r = block_on(put.window(&fx.s, &w, body, fx.at(2)));
+            (r, put.state())
+        };
+        // ALLOW
+        let good: &[u8] = b"{\"classification\":\"public\",\"dataset-id\":\"ds-7\"}\n{\"classification\":\"internal\",\"dataset-id\":\"ds-8\",\"record-count\":2}\n";
+        let (r, state) = window(good);
+        assert!(
+            r.is_ok(),
+            "a body of valid records was refused: {:?}",
+            r.err().map(|r| r.error.code())
+        );
+        assert_ne!(state, PutState::Abandoned);
+        // DENY
+        for bad in [
+            &b"{\"classification\":\"public\",\"dataset-id\":\"ds-7\"}\n{\"classification\":\"public\"}\n"[..],
+            b"{\"classification\":\"public\",\"dataset-id\":7}\n",
+        ] {
+            let (r, state) = window(bad);
+            let Err(r) = r else {
+                panic!("CP-007 let an invalid record through")
+            };
+            assert_eq!(
+                (r.check, r.status, r.error.code()),
+                (PutCheck::PutInspect, RpcStatus::Failed, ext::EXT_HOOK_DENIED)
+            );
+            assert_eq!(state, PutState::Abandoned);
+        }
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 
     /// DENY (nv-stx6's condition 1): a dispatcher that does not implement put.inspect (any provider but the dev-gate

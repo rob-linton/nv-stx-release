@@ -18,6 +18,9 @@ entry     = "bin/nv-stx-cp-007-validator"
 # WP-D2-08's optional observe-committed feature: it runs after the PUT is acknowledged and never vetoes it (SEAM-16
 # INV-EXT-24).
 "object.committed" = { bundle = "observe-committed", required = false }
+# WP-D2-08's optional inspect-body feature (slice 8): put.inspect checks the body's records on its first window; a
+# binding that selects the feature makes it a required gate, so a body it cannot cover is refused, never passed.
+"put.inspect" = { bundle = "inspect-body", required = true }
 
 # Capabilities gate host methods (SEAM-16 §3.14). The template's hooks read only the context they are
 # given, so they request none; add one only when the code calls the host method it gates.

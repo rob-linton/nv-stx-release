@@ -49,7 +49,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::dispatch::{
-    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome, WindowView,
 };
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -213,6 +213,18 @@ pub trait LiveWorker: Send {
         let _ = (hook, input, deadline);
         Err(ExtError::ProviderUnavailable)
     }
+    /// Runs one `put.inspect` gate on one window of a PUT's body (S3.8 slice 8, M1 bounded inspection: the first
+    /// window). An `Err` is a gate failure, never a pass. A worker whose wire cannot carry it answers
+    /// `EXT_PROVIDER_UNAVAILABLE` (the default), which fails closed.
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let _ = (hook, input, deadline);
+        Err(ExtError::ProviderUnavailable)
+    }
     /// (S3.8 correlated state) Sets, or with `None` clears, the request the next gates are for: they send its
     /// correlation and reach its context on that key (SEAM-16 §3.11). The default ignores it: a worker that cannot
     /// carry it sends no correlation, and its state calls on that key answer as before.
@@ -349,6 +361,28 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         let request = self.requests.take(correlation_of(ctx));
         self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
             in_request(w, request, |w| w.pre_publish(hook, input, d))
+        })
+    }
+
+    /// Runs one `put.inspect` gate on one window of the request `ctx`'s body on the worker for `key` (S3.8 slice 8),
+    /// starting or replacing it first when needed, as [`Self::gate`] does: the same worker that answers the binding's
+    /// `put.admit` (INV-EXT-29). It reaches the request's context, which its `put.admit` opened (its pre-publish takes
+    /// it); it opens none.
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` refuses the PUT, never a pass.
+    pub fn inspect_request(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let request = self.requests.find(correlation_of(ctx));
+        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
+            in_request(w, request, |w| w.inspect(hook, input, d))
         })
     }
 
@@ -818,6 +852,26 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
             deadline,
         )
     }
+
+    // S3.8 slice 8: the bound worker answers put.inspect on a whole PUT's first window, as it answers put.admit; a
+    // worker that cannot carry it, or cannot run, fails closed (INV-EXT-18), never as a pass
+    fn inspect_window(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
+        self.supervisor.inspect_request(
+            &key,
+            &BindingConfigOffer::default(),
+            ctx,
+            hook,
+            input,
+            deadline,
+        )
+    }
 }
 
 /// Runs `call` on `w` for the request `request` (S3.8): set before, cleared after, so no later call, for another request,
@@ -993,6 +1047,19 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
         crate::sandbox::local_dev::LocalDevWorker::set_request(self, request);
     }
 
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let bytes = input.bytes;
+        let (input, window) = inspect_input(input)?;
+        crate::sandbox::local_dev::LocalDevWorker::inspect(
+            self, hook, input, window, bytes, deadline,
+        )
+    }
+
     fn kill(&mut self) {
         self.stop();
     }
@@ -1037,6 +1104,43 @@ fn candidate_input(c: CandidateView<'_>) -> Result<crate::rpc::proto::CandidateI
         // the broker session issues the Source handle (S3.2)
         source_handle: Vec::new(),
     })
+}
+
+/// The wire input of one `put.inspect` window. The window is checked against its SHA-256 before the
+/// worker sees a byte; a mismatch, or text that is not UTF-8, is refused (`EXT_PROVIDER_UNAVAILABLE`), never passed
+/// through altered.
+fn inspect_input(
+    w: WindowView<'_>,
+) -> Result<
+    (
+        crate::rpc::proto::InspectInput,
+        crate::rpc::proto::StreamWindow,
+    ),
+    ExtError,
+> {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, w.bytes);
+    if digest.as_ref() != w.sha256.as_slice() {
+        return Err(ExtError::ProviderUnavailable);
+    }
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+    let mut user_metadata = std::collections::BTreeMap::new();
+    for (k, v) in w.user_metadata {
+        user_metadata.insert(text(k)?, text(v)?);
+    }
+    let input = crate::rpc::proto::InspectInput {
+        bucket: text(w.bucket)?,
+        key: text(w.key)?,
+        size: w.size,
+        content_type: text(w.content_type)?,
+        user_metadata,
+    };
+    let window = crate::rpc::proto::StreamWindow {
+        offset: w.offset,
+        len: u32::try_from(w.bytes.len()).map_err(|_| ExtError::ProviderUnavailable)?,
+        eos: w.eos,
+        extensions: Default::default(),
+    };
+    Ok((input, window))
 }
 
 /// The production worker (SEAM-16 §12.2; SEAM-19 §3.5): an `nvstx-worker@<uid>` unit that storage's launcher
@@ -1092,6 +1196,18 @@ impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
 
     fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
         crate::sandbox::unit_launch::UnitWorker::set_request(self, request);
+    }
+
+    // S3.8 slice 8: the production worker answers put.inspect too, as the local worker does
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let bytes = input.bytes;
+        let (input, window) = inspect_input(input)?;
+        crate::sandbox::unit_launch::UnitWorker::inspect(self, hook, input, window, bytes, deadline)
     }
 
     fn kill(&mut self) {

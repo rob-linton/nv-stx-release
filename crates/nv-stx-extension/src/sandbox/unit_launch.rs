@@ -413,6 +413,34 @@ impl UnitWorker {
         self.session.pre_publish(hook, context, input, deadline)
     }
 
+    /// Runs one `put.inspect` gate on one window within `deadline` (S3.8 slice 8): the window goes to the worker as
+    /// `INVOKE_EVENT` and `DATA` frames (SEAM-16 §3.12), as the local worker's does. The answer maps as a metadata
+    /// gate's.
+    ///
+    /// # Errors
+    /// The session's own: a typed author error, a timeout, a crash or a broken session.
+    pub fn inspect(
+        &mut self,
+        hook: HookId,
+        input: proto::InspectInput,
+        window: proto::StreamWindow,
+        bytes: &[u8],
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            // as `invoke`
+            correlation: self.correlation(),
+        };
+        self.session
+            .inspect(hook, context, input, window, bytes, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
     /// given (the invocation may then heartbeat and checkpoint). `Ok` is the worker's `Ack`; an `Err` never changes the
     /// PUT the event describes (SEAM-16 INV-EXT-24). The correlation is fresh per delivery, as the local worker's is.

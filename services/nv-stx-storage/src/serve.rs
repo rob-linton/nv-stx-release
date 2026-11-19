@@ -1721,6 +1721,13 @@ async fn start_and_serve(
                         } else {
                             host
                         };
+                        // S3.8 slice 8 (`[dev_worker] put_inspect`): the same supervised worker answers put.inspect on a
+                        // whole PutObject's first window, a required gate at W2 before it is staged
+                        let host = if w.put_inspect {
+                            host.with_put_inspect(s.gate.clone(), w.release_digest)
+                        } else {
+                            host
+                        };
                         // S3.8 slice 3 (`[dev_worker] pre_publish`): the same supervised worker answers
                         // object.pre-publish at W5; its answers mint receipts on this node, so no node refuses the start
                         let host = if w.pre_publish {
