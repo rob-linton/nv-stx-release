@@ -439,6 +439,77 @@ fn deny_a_malformed_body() {
     assert_eq!(h.count(), 0);
 }
 
+/// nv-stx3's SEAM-17 ruling of 16 November 2026 (at this inner hop a Param breach is an agent defect). DENY: a dispatch
+/// whose `path_params` or `query` breaks its bounds is refused `ERR_MALFORMED_MESSAGE` like any malformed body, never a
+/// 422, before any handler, with one WARN naming the field and the bound and never the value. PRESERVE: the same
+/// request within bounds reaches the handler.
+#[test]
+fn deny_parameters_out_of_bounds_as_malformed() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl crate::log::LineSink for Buf {
+        fn write_line(&self, line: &[u8]) {
+            if let Ok(mut b) = self.0.lock() {
+                b.extend_from_slice(line);
+            }
+        }
+    }
+    // harness (the lb's R-FLAKE-1): a second dispatcher registered, so the scoped one is asked about each callsite
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    });
+    std::sync::LazyLock::force(&SECOND);
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let secret = "SECRETVALUE";
+    for (field, bound, path_params, query) in [
+        (
+            "path_params",
+            "value_charset",
+            vec![path_param("a", &format!("{secret}/x"))],
+            vec![],
+        ),
+        (
+            "query",
+            "value_length",
+            vec![],
+            vec![path_param("q", &secret.repeat(94))],
+        ),
+    ] {
+        let id = fresh();
+        let mut req = request(OP_PROFILE_UPDATE, id);
+        req.path_params = path_params;
+        req.query = query;
+        let buf = Buf::default();
+        let sub = crate::log::subscriber(buf.clone(), tracing_subscriber::EnvFilter::new("warn"));
+        let r = tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            send(&mut s, id, HandlerRole::Metadata, &cp023(), &req)
+        });
+        assert_ne!(r.status, 422);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+        assert!(!String::from_utf8_lossy(&r.body).contains(secret));
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|r: &serde_json::Value| !r["f"]["bound"].is_null())
+            .collect();
+        assert_eq!(lines.len(), 1, "one breach warn: {text}");
+        assert_eq!(lines[0]["sev"], "WARN", "{text}");
+        assert_eq!(lines[0]["f"]["field"], field, "{text}");
+        assert_eq!(lines[0]["f"]["bound"], bound, "{text}");
+    }
+    assert_eq!(h.count(), 0);
+    let id = fresh();
+    let mut ok = request(OP_PROFILE_UPDATE, id);
+    ok.query = vec![path_param("q", "v")];
+    let r = send(&mut s, id, HandlerRole::Metadata, &cp023(), &ok);
+    assert_eq!(r.status, 200);
+    assert_eq!(h.count(), 1);
+}
+
 #[test]
 fn a_refused_part_fails_only_its_dispatch() {
     let (l, h) = (launch(), Recorder::default());
@@ -1744,6 +1815,322 @@ fn s47_5_a_grant_builds_only_its_own_operations_scope() {
     .unwrap();
     assert_eq!(r.purpose(), ScopePurpose::RoleBindingAdmin);
     assert_eq!(r.binding_subject(), Some(&actor));
+}
+
+/// The text of the binding the change requests name.
+fn bd_text() -> String {
+    nv_stx_types::id::BindingId::from_bytes([0xBD; 16])
+        .unwrap()
+        .to_text()
+}
+
+fn path_param(name: &str, value: &str) -> nv_stx_mgmt_api::dispatch::PathParam {
+    nv_stx_mgmt_api::dispatch::PathParam {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+/// A binding enable or disable as CP-023 forwards it: `[tenant, namespace, bucket]`, the binding as field 6
+/// `plugin_binding_id`, no If-Match, fields 4, 9 and 14 filled, `body` verbatim.
+fn change_request(op: &str, body: &[u8]) -> DispatchRequest {
+    let mut r = binding_request("");
+    r.operation = op.into();
+    r.path_params = vec![path_param(plugin_binding::PLUGIN_BINDING_ID, &bd_text())];
+    r.body = body.to_vec();
+    r
+}
+
+/// S2.7 task 3 slice 3, ALLOW: CP-023's binding enable and disable are on the allowlist (and nobody else's); an enable
+/// with no body and a disable with `{"teardown":"drain"}` are admitted, naming the chain's bucket, field 6's binding
+/// and the caller of fields 4 and 9.
+#[test]
+fn s27c_a_binding_change_is_admitted() {
+    use plugin_binding::{Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, change_input};
+    for op in [OP_BINDING_ENABLE, OP_BINDING_DISABLE] {
+        let cp023 = Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        };
+        assert!(allowed(&cp023, op), "{op}");
+        assert!(!allowed(&Origin::Host, op), "{op}");
+    }
+    let e = change_input(&change_request(OP_BINDING_ENABLE, b""), Change::Enable).unwrap();
+    let d = change_input(
+        &change_request(OP_BINDING_DISABLE, br#"{"teardown":"drain"}"#),
+        Change::Disable,
+    )
+    .unwrap();
+    for i in [e, d] {
+        assert_eq!(i.bucket.as_bytes(), &[0x91; 16]);
+        assert_eq!(i.binding.as_bytes(), &[0xBD; 16]);
+        assert_eq!(i.caller.principal.as_bytes(), &PRINCIPAL);
+    }
+}
+
+/// S2.7 task 3 slice 3, DENY: a chain other than `[tenant, namespace, bucket]` (shorter, or with a fourth scope of the
+/// kind 4, System under nv-stx3's R21), a request without its caller, an If-Match, an enable with a body, and a disable whose body is
+/// absent, unknown or names another teardown are refused before any grant; a field 6 that names no well-formed binding
+/// (missing, another name, another kind's ID, unparseable or non-canonical text, two entries) is the concealed
+/// not-found (nv-stx3's SEAM-17 ruling: storage re-parses it); a `cancel` teardown is S3.6's (`ERR_FEATURE_PLANNED`),
+/// never a silent drain.
+#[test]
+fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
+    use plugin_binding::{
+        Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, PLUGIN_BINDING_ID, change_input,
+    };
+    let drain = &br#"{"teardown":"drain"}"#[..];
+    let upper = bd_text().to_uppercase().replacen("BD_", "bd_", 1);
+    assert_ne!(upper, bd_text());
+    for (op, change, body) in [
+        (OP_BINDING_ENABLE, Change::Enable, &b""[..]),
+        (OP_BINDING_DISABLE, Change::Disable, drain),
+    ] {
+        let mut short = change_request(op, body);
+        short.target_chain.pop();
+        assert_eq!(
+            change_input(&short, change).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE
+        );
+        let mut deep = change_request(op, body);
+        deep.target_chain.push(ScopeRef {
+            kind: 4,
+            id: vec![0xBD; 16],
+        });
+        assert_eq!(
+            change_input(&deep, change).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE
+        );
+        for params in [
+            vec![],
+            vec![path_param("binding_id", &bd_text())],
+            vec![path_param(
+                PLUGIN_BINDING_ID,
+                &bd_text().replacen("bd_", "cb_", 1),
+            )],
+            vec![path_param(
+                PLUGIN_BINDING_ID,
+                "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz",
+            )],
+            vec![path_param(PLUGIN_BINDING_ID, &upper)],
+            vec![
+                path_param(PLUGIN_BINDING_ID, &bd_text()),
+                path_param(PLUGIN_BINDING_ID, &bd_text()),
+            ],
+        ] {
+            let mut r = change_request(op, body);
+            r.path_params = params;
+            assert_eq!(
+                change_input(&r, change).unwrap_err(),
+                err::ERR_CONCEALED_NOT_FOUND,
+                "{:?}",
+                r.path_params
+            );
+        }
+        let mut anon = change_request(op, body);
+        anon.principal = None;
+        assert_eq!(
+            change_input(&anon, change).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE
+        );
+        let mut matched = change_request(op, body);
+        matched.if_match = Some(1);
+        assert_eq!(
+            change_input(&matched, change).unwrap_err(),
+            err::ERR_REVISION_CONFLICT
+        );
+    }
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    assert_eq!(
+        change_input(&change_request(OP_BINDING_ENABLE, b"{}"), Change::Enable).unwrap_err(),
+        invalid
+    );
+    for body in [
+        &b""[..],
+        b"{}",
+        br#"{"teardown":"now"}"#,
+        br#"{"teardown":"drain","force":true}"#,
+    ] {
+        assert_eq!(
+            change_input(&change_request(OP_BINDING_DISABLE, body), Change::Disable).unwrap_err(),
+            invalid,
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+    assert_eq!(
+        change_input(
+            &change_request(OP_BINDING_DISABLE, br#"{"teardown":"cancel"}"#),
+            Change::Disable
+        )
+        .unwrap_err(),
+        err::ERR_FEATURE_PLANNED
+    );
+}
+
+/// S2.7 task 3 slice 3: the enable and disable events pass the SEAM-18 codec (encode, then decode with every field
+/// rule) under their registered kinds, with their route's action and the states and generations as given. (#2685 L1,
+/// review HIGH) A disable of a suspended binding, which stays Suspended, passes too, so its route is served.
+#[test]
+fn s27c_both_change_events_pass_the_audit_codec() {
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::ChangeAudit;
+    use nv_stx_metadata::records::plugin_binding::{EffectiveState, PluginBinding};
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
+    };
+    let common = || plugin_binding::BindingEvent {
+        event_id: [0xAF; 16],
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xC1; 16]).unwrap(),
+        commit: nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+        policy_generation: 4,
+        node: [0x0D; 16],
+        boot_epoch: 2,
+        scope,
+        bucket: nv_stx_types::id::BucketId::from_bytes([0x91; 16]).unwrap(),
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        idempotency_digest: Some([0xA7; 32]),
+    };
+    let binding = PluginBinding {
+        binding_id: vec![0xBD; 16],
+        generation: 3,
+        installation_id: vec![0x42; 16],
+        release_digest: vec![0xD1; 32],
+        ..Default::default()
+    };
+    for (change, from, to, wrong_to, kind, action) in [
+        (
+            plugin_binding::Change::Enable,
+            EffectiveState::Disabled,
+            EffectiveState::Active,
+            EffectiveState::Disabled,
+            nv_stx_telemetry::audit::kinds::EXT_BINDING_ENABLED,
+            108,
+        ),
+        (
+            plugin_binding::Change::Disable,
+            EffectiveState::Active,
+            EffectiveState::Disabled,
+            EffectiveState::Active,
+            nv_stx_telemetry::audit::kinds::EXT_BINDING_DISABLED,
+            109,
+        ),
+        (
+            plugin_binding::Change::Disable,
+            EffectiveState::Suspended,
+            EffectiveState::Suspended,
+            EffectiveState::Active,
+            nv_stx_telemetry::audit::kinds::EXT_BINDING_DISABLED,
+            109,
+        ),
+    ] {
+        let e = plugin_binding::ChangeEvent {
+            change,
+            common: common(),
+        };
+        let a = ChangeAudit {
+            binding: &binding,
+            from,
+            to,
+            binding_set_generation: 5,
+        };
+        let bytes = nv_stx_telemetry::audit::encode(&e.event(&a)).unwrap();
+        let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+        let ev = d.event();
+        assert_eq!((ev.kind_code, ev.action), (kind, action));
+        let got = match ev.details.as_ref().and_then(|x| x.details.as_ref()) {
+            Some(Details::ExtBindingEnabled(x)) => (
+                x.from_state,
+                x.to_state,
+                x.binding_generation,
+                x.binding_set_generation,
+            ),
+            Some(Details::ExtBindingDisabled(x)) => (
+                x.from_state,
+                x.to_state,
+                x.binding_generation,
+                x.binding_set_generation,
+            ),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got, (from as u32, to as u32, 3, 5));
+        // DENY: the other kind's state after is refused by the codec (an enable never lands Disabled, a disable never
+        // lands Active)
+        let wrong = ChangeAudit { to: wrong_to, ..a };
+        assert!(nv_stx_telemetry::audit::encode(&e.event(&wrong)).is_err());
+    }
+}
+
+/// S2.7 task 3 slice 3: a disable makes the bucket's `put.admit` plan empty again, and a re-enable runs the gate again,
+/// read through the plan reader (`exec::binding_gate`) from the binding generation CP-019's change writes
+/// (`next_binding`).
+#[test]
+fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
+    use crate::exec::binding_gate::{Plan, plan_from};
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::{Target, next_binding};
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+    };
+    let release = [0xD1; 32];
+    let active = PluginBinding {
+        binding_id: vec![0xBD; 16],
+        generation: 1,
+        bucket_id: vec![0x91; 16],
+        installation_id: vec![0x42; 16],
+        installation_generation: 1,
+        release_digest: release.to_vec(),
+        schema_digest: vec![0; 32],
+        desired_state: DesiredState::Enabled as i32,
+        disable_mode: 0,
+        effective_state: EffectiveState::Active as i32,
+        reason: 0,
+        subscriptions: vec![Subscription {
+            hook: 1,
+            mode: HookMode::Sync as i32,
+            required: true,
+            deadline_ms: 50,
+        }],
+        order: 1,
+        settings: None,
+    };
+    assert_eq!(
+        plan_from(std::slice::from_ref(&active), Some(release)),
+        Plan::Run
+    );
+    let off = next_binding(&active, Target::Disabled).unwrap().unwrap();
+    assert_eq!(
+        plan_from(std::slice::from_ref(&off), Some(release)),
+        Plan::Empty
+    );
+    let on = next_binding(
+        &off,
+        Target::Enabled {
+            effective: EffectiveState::Active,
+            installation_generation: 1,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(on.generation, 3);
+    assert_eq!(plan_from(&[on], Some(release)), Plan::Run);
+    // a re-enable whose release is not staged here is Pending: its required gate refuses, never runs or passes
+    let pending = next_binding(
+        &off,
+        Target::Enabled {
+            effective: EffectiveState::Pending,
+            installation_generation: 1,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        plan_from(&[pending], Some(release)),
+        Plan::Refuse(_)
+    ));
 }
 
 /// S2.7 3e, the create routes' staging step with no `[dev_gate]` release: an installed plugin tree stages its release

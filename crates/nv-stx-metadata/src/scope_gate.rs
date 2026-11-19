@@ -76,7 +76,8 @@
 //! reads are owner-only too). A namespace target also reaches what the namespace profile update does: its own actor's
 //! `0x0B` rows and outbox partition 0 as `emit` writes it, and (S4.19 slice (c)) reads its own BucketRecord `0x03`
 //! rows (point get and range read) and their UsageCounterShard `0x61` rows (point get; (S4.19 PR-A) and range read,
-//! every shard of a bucket) for `/usage`, and (S4.19 PR-A, owners[]) point gets of Principal `0x04` rows homed in its
+//! every shard of a bucket) and (S4.19 metering-on follow-up) their UsageDelta `0x64` rows (range read only) for
+//! `/usage`, and (S4.19 PR-A, owners[]) point gets of Principal `0x04` rows homed in its
 //! own tenant (prefix `01 20 01 tenant 04` and one ID; never the system home or another tenant). No other scan, no
 //! delete, plain
 //! put, marker, other family or domain; the unchecked operations are refused; its commit is self-marked (the document
@@ -214,6 +215,7 @@ use crate::authority::FAMILY_TENANT_INSTALLATION;
 use crate::authority::FAMILY_TENANT_NAME_INDEX;
 use crate::authority::FAMILY_TENANT_RECORD;
 use crate::authority::FAMILY_USAGE_COUNTER_SHARD;
+use crate::authority::FAMILY_USAGE_DELTA;
 use crate::authority::FAMILY_USAGE_RECONCILIATION;
 use crate::authority::LimitsConfigKey;
 use crate::authority::MarkerPut;
@@ -551,6 +553,9 @@ pub fn family_admitted(
                     | (FAMILY_BUCKET_RECORD, Get | Scan)
                     // (S4.19 PR-A) every shard of a bucket by range read (`ScopedRange::bucket_shards`)
                     | (FAMILY_USAGE_COUNTER_SHARD, Get | Scan)
+                    // (S4.19 metering-on follow-up, C1) and the bucket's unfolded UsageDelta 0x64 rows by range read
+                    // only (`ScopedRange::bucket_deltas`), in the same snapshot; no get, put or delete of them
+                    | (FAMILY_USAGE_DELTA, Scan)
             ),
             _ => false,
         };
