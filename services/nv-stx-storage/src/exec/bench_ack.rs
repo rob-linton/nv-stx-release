@@ -3040,7 +3040,7 @@ pub(crate) fn publish_replayed(
     rt: &tokio::runtime::Handle,
     job: &Job,
 ) -> Result<Published, NvStxError> {
-    match settle_in_order(publisher, rt, job, VERSIONED_ORDER_BUDGET, settle_pause)? {
+    match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause, true)? {
         Settled::Committed => Ok(Published::Committed),
         Settled::Superseded => Ok(Published::Superseded),
         Settled::Unordered => Ok(Published::Unordered),
@@ -3101,14 +3101,15 @@ pub(crate) fn member_fenced(e: &NvStxError) -> bool {
 /// writer lock refused, holding its key's turn, before it falls back to keeping it (the existing settle bound).
 pub(crate) const VERSIONED_ORDER_BUDGET: Duration = SETTLE_BUDGET;
 
-/// S6.24 slice 3 (XO ruling (B)): [`settle_with`] that never lets a newer version of a versioned bucket's key overtake
-/// an older answered one. A versioned job refused by a writer lock ([`Settled::LockRefused`], not the membership fence:
-/// nothing of this node commits then) is re-published after a pause until it settles or `budget` is spent. The live
-/// caller holds its key's turn throughout ([`BenchAck::wait_turn`]; each publication runs on its own thread), so a later
-/// job of the same key waits and other keys go on; the replay runs its records in `(bucket, key, stamp)` order, so its
-/// later records of the key wait too. Once the budget is spent it answers the refusal as today (fail closed: kept off
-/// the replay floor for the next start, with the alarm), and the key is released. Every other outcome, and every
-/// unversioned job, is [`settle_with`]'s first answer.
+/// S6.24 slice 3 (XO ruling (B)): [`settle_with`] for the live publication of an answered PUT, never letting a newer
+/// version of a versioned bucket's key overtake an older answered one. A versioned job refused by a writer lock
+/// ([`Settled::LockRefused`], not the membership fence: nothing of this node commits then) is re-published after a
+/// pause until it settles or `budget` is spent. Its caller holds its key's turn throughout ([`BenchAck::wait_turn`];
+/// each publication runs on its own thread), so a later job of the same key waits and other keys go on. Once the
+/// budget is spent it answers the refusal as today (fail closed: kept off the replay floor for the next start, with
+/// the alarm), and the key is released. Every other outcome, and every unversioned job, is [`settle_with`]'s first
+/// answer. The start replay never retries (lock changes are refused until it ends): it holds a refused key's later
+/// records behind it instead (`bench_replay::replay_one`).
 ///
 /// # Errors
 /// As [`settle_with`].

@@ -10428,41 +10428,6 @@ mod bed_rerun {
                 ack.finish(&next);
             }
 
-            /// S6.24 slice 3, the replay: the start replay's publication of an older versioned record refused once by a
-            /// writer lock is retried in order and commits, then the newer record of the key commits over it: both
-            /// `Committed`, neither `Superseded`. PRESERVE: an unversioned record's refusal is not retried.
-            #[test]
-            fn s624_slice3_the_replay_retries_a_refused_older_version_before_the_newer_one() {
-                use crate::exec::bench_ack::{Job, Published, publish_replayed};
-                let (a, older) = s624_slice3_answered();
-                let mrt = timed_runtime();
-                let md = Outbox::default();
-                let newer = Job {
-                    disposition: older.disposition,
-                    ..a.writer_job(
-                        0x62,
-                        crate::exec::route_put::COMMIT_CLOCK.issue(a.committed_at_ns),
-                    )
-                };
-                let once = LockedOutbox::new(&md, false, 1);
-                assert_eq!(
-                    publish_replayed(&once, mrt.handle(), &older).unwrap(),
-                    Published::Committed
-                );
-                assert_eq!(once.refused(), 1, "refused once, then retried");
-                assert_eq!(
-                    publish_replayed(&md, mrt.handle(), &newer).unwrap(),
-                    Published::Committed,
-                    "the newer version publishes over it, never the other way"
-                );
-                // PRESERVE: unversioned, the refusal is answered at once (no retry), as before
-                let md2 = Outbox::default();
-                let once2 = LockedOutbox::new(&md2, false, 1);
-                let e = publish_replayed(&once2, mrt.handle(), &a.own_job()).unwrap_err();
-                assert_eq!(e.code(), nv_stx_errors::lk::LK_LOCK_HELD);
-                assert_eq!(once2.refused(), 1);
-            }
-
             /// E3b-2 HIGH fix, the Complete race pinned (SEAM-05 owner: "pin with a test at least the Complete race"):
             /// the exec Complete arm's key writer step (`serve::complete_commit_time`, the fence and commit time
             /// `SessionExec::complete` takes just before `complete_upload`; the arm itself is concrete over the TiKV
