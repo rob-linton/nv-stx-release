@@ -283,6 +283,18 @@ fn s58_f_allow_frontend_config_answers_lint_clean_text_and_its_digest() {
     ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
+    // S5.8 slice 5: the readiness check completes against lb.readiness: ALPN, the group's client certificate and
+    // verification against the service-plane CA
+    let pem =
+        nv_stx_net::haproxy::readiness_client_pem(&IngressGroupId::from_bytes(GROUP).unwrap());
+    for needle in [
+        "check-ssl check-alpn http/1.1 ".to_owned(),
+        format!("crt {pem} "),
+        "ca-file /var/lib/nv-stx/keys/frontend/trust/service-ca.pem verify required ".to_owned(),
+    ] {
+        assert!(text.contains(&needle), "{needle}: {text}");
+    }
+    assert!(!text.contains("verify none"), "{text}");
     assert_eq!(fwd.sent(), 1);
 }
 
