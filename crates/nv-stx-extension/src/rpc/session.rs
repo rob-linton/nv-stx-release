@@ -4629,7 +4629,7 @@ mod catalog_tests {
 
     /// A host catalog over `keys`: it answers the rows after the cursor it is given, records each cursor, and plays a
     /// lease of `ttl` (or refuses as `refuse_scan` says).
-    struct Catalog {
+    struct LeaseCatalog {
         keys: Vec<&'static str>,
         ttl: Duration,
         refuse_scan: Option<ExtError>,
@@ -4641,9 +4641,9 @@ mod catalog_tests {
         closed: Mutex<u32>,
     }
 
-    impl Catalog {
-        fn new(keys: Vec<&'static str>) -> Catalog {
-            Catalog {
+    impl LeaseCatalog {
+        fn new(keys: Vec<&'static str>) -> LeaseCatalog {
+            LeaseCatalog {
                 keys,
                 ttl: Duration::from_secs(60),
                 refuse_scan: None,
@@ -4656,7 +4656,7 @@ mod catalog_tests {
         }
     }
 
-    impl JobLease for Catalog {
+    impl JobLease for LeaseCatalog {
         fn heartbeat(&self) -> Result<(), ExtError> {
             Ok(())
         }
@@ -4745,7 +4745,7 @@ mod catalog_tests {
     struct Run<'a> {
         table: &'a HandleTable,
         inv: &'a InFlight,
-        lease: &'a Catalog,
+        lease: &'a LeaseCatalog,
     }
 
     impl Run<'_> {
@@ -4783,7 +4783,7 @@ mod catalog_tests {
     #[test]
     fn s424_a_snapshot_pages_in_key_order_under_the_brokers_cursor() {
         let (table, inv, job, _) = issued();
-        let lease = Catalog::new(vec!["a", "b", "c", "d", "e"]);
+        let lease = LeaseCatalog::new(vec!["a", "b", "c", "d", "e"]);
         let run = Run {
             table: &table,
             inv: &inv,
@@ -4837,7 +4837,7 @@ mod catalog_tests {
     #[test]
     fn s424_deny_a_foreign_or_replayed_handle_reads_nothing() {
         let (table, inv, job, other) = issued();
-        let lease = Catalog::new(vec!["a"]);
+        let lease = LeaseCatalog::new(vec!["a"]);
         let run = Run {
             table: &table,
             inv: &inv,
@@ -4923,9 +4923,9 @@ mod catalog_tests {
     #[test]
     fn s424_a_snapshot_never_outlives_its_lease() {
         let (table, inv, job, _) = issued();
-        let lease = Catalog {
+        let lease = LeaseCatalog {
             ttl: Duration::from_millis(50),
-            ..Catalog::new(vec!["a", "b"])
+            ..LeaseCatalog::new(vec!["a", "b"])
         };
         let run = Run {
             table: &table,
@@ -4964,9 +4964,9 @@ mod catalog_tests {
             "an expired snapshot's handle is never served again"
         );
         // DENY: the host's own bound ended it first (the metadata hold, or the job's lease)
-        let held = Catalog {
+        let held = LeaseCatalog {
             refuse_scan: Some(ExtError::SnapshotExpired),
-            ..Catalog::new(vec!["a"])
+            ..LeaseCatalog::new(vec!["a"])
         };
         let run = Run {
             table: &table,
@@ -4989,9 +4989,9 @@ mod catalog_tests {
             "ERR_SNAPSHOT_EXPIRED"
         );
         // the broker's cap: a host answering a longer lease than the hold is held to 300 s
-        let long = Catalog {
+        let long = LeaseCatalog {
             ttl: Duration::from_secs(3600),
-            ..Catalog::new(vec!["a"])
+            ..LeaseCatalog::new(vec!["a"])
         };
         let run = Run {
             table: &table,
@@ -5024,9 +5024,9 @@ mod catalog_tests {
     #[test]
     fn s424_a_host_page_out_of_order_is_refused() {
         let (table, inv, job, _) = issued();
-        let lease = Catalog {
+        let lease = LeaseCatalog {
             disorder: true,
-            ..Catalog::new(vec!["a", "b", "c"])
+            ..LeaseCatalog::new(vec!["a", "b", "c"])
         };
         let run = Run {
             table: &table,
@@ -5052,9 +5052,9 @@ mod catalog_tests {
     #[test]
     fn s424_a_resume_key_moves_the_cursor_only_forward() {
         let (table, inv, job, _) = issued();
-        let lease = Catalog {
+        let lease = LeaseCatalog {
             resume: Some("m"),
-            ..Catalog::new(vec!["a", "b", "x", "z"])
+            ..LeaseCatalog::new(vec!["a", "b", "x", "z"])
         };
         let run = Run {
             table: &table,
