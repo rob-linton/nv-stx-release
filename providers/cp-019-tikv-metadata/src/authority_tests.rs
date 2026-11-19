@@ -2964,6 +2964,112 @@ fn s35b_binding_output_capability_exactly_when_field_17_on_write_and_read() {
     assert!(KNOWN_CAPS.windows(2).all(|w| w[0] < w[1]), "ascending");
 }
 
+/// PluginBinding field 30 `created_by` (SEAM-03 INV-MD-39; the SEAM-03 owner's ruling, the md.binding-output pattern):
+/// on the store path the header requires `md.binding-created-by` (SEAM-02 §3.12 0x0009) exactly when the body carries
+/// field 30. ALLOW: a binding without a creator and no capability, and one with a creator and the capability, are
+/// written and read back. DENY: the capability without field 30, and field 30 without it (or under md.binding-output
+/// only), are refused on write and on read. An older reader (this broker's known set without 0x0009) answers
+/// `MD_UNKNOWN_REQUIRED_CAPABILITY`, never `MD_VALUE_MALFORMED`, and still reads a binding without a creator.
+#[test]
+fn binding_created_by_capability_exactly_when_field_30_on_write_and_read() {
+    use nv_stx_metadata::authority::PluginBindingKey;
+    use nv_stx_metadata::records::binding_settings::{BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP};
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, EffectiveState, HookMode, Subscription,
+    };
+    let a = scope(1, 2);
+    let key = PluginBindingKey::binding(
+        BucketId::from_bytes([0x42; 16]).unwrap(),
+        nv_stx_types::id::BindingId::from_bytes([0x44; 16]).unwrap(),
+        1,
+    )
+    .unwrap()
+    .encode(&a)
+    .unwrap();
+    let plain = PluginBinding {
+        binding_id: vec![0x44; 16],
+        generation: 1,
+        bucket_id: vec![0x42; 16],
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: vec![0xAB; 32],
+        schema_digest: vec![0xCD; 32],
+        desired_state: DesiredState::Enabled as i32,
+        effective_state: EffectiveState::Active as i32,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        ..Default::default()
+    };
+    let with = PluginBinding {
+        created_by: Some(vec![0x7A; 16]),
+        ..plain.clone()
+    };
+    let stored = |v: &PluginBinding, caps: Vec<u16>| {
+        let header = ValueHeader {
+            required_caps: caps,
+            record_revision: 1,
+            ..header_of::<PluginBinding>(&a).unwrap()
+        };
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        let (kh, _) = validate_key(&key).unwrap();
+        (
+            check_caps_rule(&header, &body),
+            encode_value(&kh, &header, &body).unwrap(),
+        )
+    };
+    // ALLOW: what the writer sets passes both paths
+    assert!(Record::required_caps(&plain).is_empty());
+    assert_eq!(Record::required_caps(&with), vec![BINDING_CREATED_BY_CAP]);
+    for v in [&plain, &with] {
+        let (write, bytes) = stored(v, Record::required_caps(v));
+        write.unwrap();
+        assert_eq!(
+            decode_record::<PluginBinding>(&key, &bytes).unwrap().record,
+            *v
+        );
+    }
+    // DENY: the capability without field 30, and field 30 without it (or under md.binding-output only)
+    for (v, caps) in [
+        (&plain, vec![BINDING_CREATED_BY_CAP]),
+        (&with, vec![]),
+        (&with, vec![BINDING_OUTPUT_CAP]),
+    ] {
+        let (write, bytes) = stored(v, caps.clone());
+        assert_eq!(
+            code(&write.unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "write {caps:?}"
+        );
+        assert_eq!(
+            code(&decode_record::<PluginBinding>(&key, &bytes).unwrap_err()),
+            md::MD_VALUE_MALFORMED,
+            "read {caps:?}"
+        );
+    }
+    // an older reader (the known set before 0x0009) refuses a binding with a creator, naming the capability it lacks
+    let (kh, _) = validate_key(&key).unwrap();
+    let older: Vec<u16> = KNOWN_CAPS
+        .iter()
+        .copied()
+        .filter(|c| *c != BINDING_CREATED_BY_CAP)
+        .collect();
+    let bytes = stored(&with, vec![BINDING_CREATED_BY_CAP]).1;
+    let refused = nv_stx_metadata::value::decode_value(&kh, &bytes, &older).unwrap_err();
+    assert_eq!(
+        code(&MdError::from(refused)),
+        md::MD_UNKNOWN_REQUIRED_CAPABILITY
+    );
+    assert!(nv_stx_metadata::value::decode_value(&kh, &stored(&plain, vec![]).1, &older).is_ok());
+    assert!(KNOWN_CAPS.contains(&BINDING_CREATED_BY_CAP));
+    assert!(KNOWN_CAPS.windows(2).all(|w| w[0] < w[1]), "ascending");
+}
+
 /// S6.23 (SEAM-03 INV-MD-39; the SEAM-03 owner's ruling, the md.lineage pattern): on the store path an ObjectHead's
 /// header requires `md.cleared_at` (SEAM-02 §3.12 0x0006) exactly when its body carries a non-zero field 10
 /// `cleared_at_tso`. ALLOW: the stamp sets the capability (`Record::required_caps`) and a zero stamp does not; both are
