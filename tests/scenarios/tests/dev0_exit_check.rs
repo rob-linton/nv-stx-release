@@ -4,7 +4,8 @@
 //! - a NoData link never counts and is listed separately;
 //! - under ruling A a generic-host Pass closes the row, and the card half is then listed as a deferred re-run;
 //! - a failure counts as superseded only when the map names a linked Pass;
-//! - a record that declares a row the map does not link makes the map stale (NO DATA).
+//! - a record that declares a row the map does not link makes the map stale (NO DATA);
+//! - `--manifest` writes a verification manifest valid against the committed schema, one consumer run per link.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 
 use serde_json::{Value, json};
@@ -81,6 +82,99 @@ fn check(args: &[&Path]) -> (i32, Value, String) {
         rep,
         String::from_utf8_lossy(&o.stderr).into_owned(),
     )
+}
+
+/// Runs the checker on the committed map with `--manifest <path>`; returns (exit code, stdout, stderr).
+fn check_manifest(path: &Path) -> (i32, Vec<u8>, String) {
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg(script())
+        .arg("--manifest")
+        .arg(path)
+        .output()
+        .expect("python3 runs");
+    (
+        o.status.code().unwrap_or(-1),
+        o.stdout,
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+/// The independent oracle: `v` against the committed JSON schema itself, for the keywords that schema uses (type,
+/// const, enum, $ref, required, additionalProperties, properties, items, pattern). A keyword or pattern this walker
+/// does not know fails the test rather than passing unchecked.
+fn schema_valid(v: &Value, s: &Value, root: &Value, at: &str) {
+    if let Some(r) = s.get("$ref") {
+        let name = r.as_str().unwrap().strip_prefix("#/$defs/").unwrap();
+        return schema_valid(v, &root["$defs"][name], root, at);
+    }
+    let known = [
+        "type",
+        "const",
+        "enum",
+        "required",
+        "additionalProperties",
+        "properties",
+        "items",
+        "pattern",
+        // annotations only; `$defs` is reached through `$ref`
+        "description",
+        "title",
+        "$schema",
+        "$id",
+        "$defs",
+    ];
+    for k in s.as_object().unwrap().keys() {
+        assert!(
+            known.contains(&k.as_str()) || k.starts_with("x-nv-stx-"),
+            "{at}: unknown keyword {k}"
+        );
+    }
+    if let Some(c) = s.get("const") {
+        assert_eq!(v, c, "{at}: const");
+    }
+    if let Some(e) = s.get("enum") {
+        assert!(e.as_array().unwrap().contains(v), "{at}: {v} not in {e}");
+    }
+    if let Some(t) = s.get("type") {
+        let ok = match t.as_str() {
+            Some("object") => v.is_object(),
+            Some("array") => v.is_array(),
+            Some("string") => v.is_string(),
+            Some("boolean") => v.is_boolean(),
+            _ => false, // a type this walker does not handle fails too
+        };
+        assert!(ok, "{at}: {v} is not of type {t}");
+    }
+    if let Some(p) = s.get("pattern") {
+        assert_eq!(p, "^SEAM-[0-9]{2}$", "{at}: pattern not handled");
+        let t = v.as_str().unwrap();
+        assert!(
+            t.len() == 7 && t.starts_with("SEAM-") && t[5..].bytes().all(|b| b.is_ascii_digit()),
+            "{at}: {t} does not match {p}"
+        );
+    }
+    if let Some(o) = v.as_object() {
+        for k in s["required"].as_array().into_iter().flatten() {
+            assert!(o.contains_key(k.as_str().unwrap()), "{at}: required {k}");
+        }
+        let props = s.get("properties").and_then(Value::as_object);
+        for (k, x) in o {
+            match props.and_then(|p| p.get(k)) {
+                Some(ps) => schema_valid(x, ps, root, &format!("{at}.{k}")),
+                None => assert_ne!(
+                    s.get("additionalProperties"),
+                    Some(&json!(false)),
+                    "{at}: key {k} is not in the schema"
+                ),
+            }
+        }
+    }
+    if let (Some(a), Some(items)) = (v.as_array(), s.get("items")) {
+        for (i, x) in a.iter().enumerate() {
+            schema_valid(x, items, root, &format!("{at}[{i}]"));
+        }
+    }
 }
 
 fn row<'a>(rep: &'a Value, id: &str) -> &'a Value {
@@ -321,4 +415,108 @@ fn a_record_that_declares_a_row_the_map_does_not_link_makes_the_map_stale() {
     assert_eq!(rc, 3);
     assert!(err.contains("EX-D0-04"), "{err}");
     let _ = q;
+}
+
+#[test]
+fn the_manifest_of_the_committed_map_is_schema_valid_and_lists_every_linked_run() {
+    let d = std::env::temp_dir().join(format!("dev0-exit-manifest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let out = d.join("dev0-exit.json");
+    let (rc, stdout, err) = check_manifest(&out);
+    assert_eq!(rc, 0, "stderr: {err}");
+    // the default output is the same report with or without --manifest
+    let (_, rep, _) = check(&[]);
+    assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), rep);
+    // the committed map reads OPEN: the manifest is written and says so on stderr
+    assert_eq!(rep["verdict"], "OPEN");
+    assert!(
+        err.contains("verdict OPEN: this manifest does not describe a DEV-0 exit"),
+        "{err}"
+    );
+    let man: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let schema: Value = serde_json::from_slice(
+        &std::fs::read(repo().join("schemas/evidence/verification-manifest.v1.schema.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    schema_valid(&man, &schema, &schema, "manifest");
+    // the oracle is not vacuous: an outcome outside the schema's enum, an extra key or a bad seam id is refused
+    for (ptr, bad) in [
+        ("/consumer_runs/0/outcome", json!("Bogus")),
+        ("/harness_health/extra", json!("Healthy")),
+        ("/seams_touched", json!(["SEAM-1"])),
+    ] {
+        let mut m = man.clone();
+        let (parent, key) = ptr.rsplit_once('/').unwrap();
+        m.pointer_mut(parent).unwrap()[key] = bad;
+        let r = std::panic::catch_unwind(|| schema_valid(&m, &schema, &schema, "manifest"));
+        assert!(r.is_err(), "{ptr} was not refused");
+    }
+    assert_eq!(man["change_id"], "dev0-exit");
+    // every (row, half, record) link of the map, read here from the map and the records themselves
+    let map: Value = serde_json::from_slice(
+        &std::fs::read(repo().join("tests/benchmarks/dev0/exit/exit-map.v1.json")).unwrap(),
+    )
+    .unwrap();
+    let mut want = Vec::new();
+    for r in map["rows"].as_array().unwrap() {
+        let sup: Vec<&Value> = r["superseded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| &s["path"])
+            .collect();
+        for h in r["halves"].as_array().unwrap() {
+            for p in h["records"].as_array().unwrap() {
+                let rec: Value = serde_json::from_slice(
+                    &std::fs::read(repo().join(p.as_str().unwrap())).unwrap(),
+                )
+                .unwrap();
+                let mut test = format!(
+                    "{} {}",
+                    r["id"].as_str().unwrap(),
+                    h["name"].as_str().unwrap()
+                );
+                if sup.contains(&p) {
+                    test.push_str(" (superseded)");
+                }
+                want.push(
+                    json!({"test": test, "run_id": rec["run_id"], "outcome": rec["outcome"]}),
+                );
+                assert!(
+                    man["modified_files"].as_array().unwrap().contains(p),
+                    "{p} not in modified_files"
+                );
+            }
+        }
+    }
+    assert!(!want.is_empty());
+    assert_eq!(man["consumer_runs"], Value::Array(want));
+    assert_eq!(
+        man["modified_files"][0],
+        "tests/benchmarks/dev0/exit/exit-map.v1.json"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_unwritable_manifest_path_exits_non_zero_and_writes_nothing() {
+    let d = std::env::temp_dir().join(format!("dev0-exit-manifest-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    // a path under a regular file cannot be created, for root too
+    std::fs::write(d.join("blocker"), b"x").unwrap();
+    let out = d.join("blocker/dev0-exit.json");
+    let (rc, stdout, err) = check_manifest(&out);
+    assert_ne!(rc, 0, "stderr: {err}");
+    assert_eq!(rc, 4, "stderr: {err}");
+    assert!(stdout.is_empty(), "no report is printed");
+    assert!(!out.exists());
+    let left: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["blocker"], "nothing else is written");
+    let _ = std::fs::remove_dir_all(&d);
 }
