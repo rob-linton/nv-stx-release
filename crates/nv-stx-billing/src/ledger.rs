@@ -1,5 +1,6 @@
-//! Ledger integration (SEAM-25 §3.7, §3.11, §3.12.1): the attribution principal, the pure counter-checkpoint position
-//! classifier and the pure intake planner of the §3.11 intake loop.
+//! Ledger integration (SEAM-25 §3.7, §3.11, §3.12): the attribution principal, the pure counter-checkpoint position
+//! classifier, the pure intake planner of the §3.11 intake loop, and the pure closure rules of §3.12.2
+//! ([`close_decision`]) with the exact level integral ([`integrate`]).
 //!
 //! [`checkpoint_position`] is the dedup and gap oracle for one producer's checkpoints in one namespace: given the
 //! producer's cursor (`IntakeCursor` kind 2, §3.24) and a checkpoint's position, it says whether intake applies it,
@@ -41,8 +42,10 @@ use crate::evidence::{
 };
 use crate::family::LEDGER_INTERVAL_MS;
 use crate::meter::MeterOrdinal;
+use crate::money::BilError;
 use crate::quantity::Quantity;
 use crate::records::{CURSOR_KIND_PRODUCER, CursorKey, GapRecord, IntakeCursor, RecordError};
+use crate::records::{IntervalStatus, close_reason, interval_state};
 use crate::records::{UsageBatch, UsageKey, UsageRow, gap_reason};
 
 /// Who a row is attributed to (§3.7). Producers write `Principal` or `Anonymous`; `Deleted` is the ledger's view of a
@@ -336,6 +339,10 @@ pub struct Plan {
     pub batches: Vec<(CursorKey, UsageBatch)>,
     /// The deltas to add to each open `IntervalUsage` row (the namespace is the caller's).
     pub usage: BTreeMap<UsageKey, UsageDelta>,
+    /// Every interval a row of [`Plan::usage`] falls in (its `interval_start_ms`), with `evidence_unqualified`: true when
+    /// some evidence the batch applied to it carries a `time_quality` other than Qualified. Intake writes each one's
+    /// `IntervalStatus` row (§3.12.2).
+    pub intervals: BTreeMap<u64, bool>,
     /// Gaps to append, each under a fresh kernel-drawn `GapRecordId`.
     pub gaps: Vec<GapRecord>,
     /// Reconcile bodies, never applied as a level change: each becomes a `Reconciliation` document (§3.13).
@@ -529,6 +536,18 @@ fn event_rows(plan: &mut Plan, iv: LedgerInterval, ev: &MeteringEvidence) -> Res
     Ok(rows)
 }
 
+/// The `time_quality` of an evidence body (`evidence::decode` admitted only [`evidence::TIME_QUALITY_CODES`]).
+fn body_quality(ev: &MeteringEvidence) -> u32 {
+    match &ev.body {
+        Some(Body::Lifecycle(b)) => b.time_quality,
+        Some(Body::Counter(b)) => b.time_quality,
+        Some(Body::Transfer(b)) => b.time_quality,
+        Some(Body::Boundary(b)) => b.time_quality,
+        Some(Body::Reconcile(b)) => b.time_quality,
+        None => 0,
+    }
+}
+
 /// One checkpoint seq of a producer epoch, gathered from its parts.
 struct Group {
     producer: ProducerId,
@@ -641,13 +660,23 @@ impl<'a> Planner<'a> {
         });
     }
 
-    /// Adds `rows` to the plan and to `cursor`'s batch, or nothing if a sum overflows.
-    fn merge(&mut self, cursor: CursorKey, rows: &Rows) -> Result<(), Why> {
+    /// Adds `rows` (of evidence with `quality`) to the plan and to `cursor`'s batch, or nothing if a sum overflows.
+    fn merge(&mut self, cursor: CursorKey, rows: &Rows, quality: u32) -> Result<(), Why> {
         let own = self.cursor_rows.entry(cursor).or_default();
         let a = summed(&self.plan.usage, rows).ok_or(Why::Overflow)?;
         let b = summed(own, rows).ok_or(Why::Overflow)?;
         own.extend(b);
         self.plan.usage.extend(a);
+        for k in rows.keys() {
+            // SEAM-25 INV-BIL-33: the interval keeps whether any of its evidence was not on qualified time (STOP-1:
+            // evidence::decode admitted only SEAM-06 codes), so closure can label or hold it
+            let u = self
+                .plan
+                .intervals
+                .entry(k.interval_start_ms)
+                .or_insert(false);
+            *u |= quality != time_quality::QUALIFIED;
+        }
         Ok(())
     }
 
@@ -677,7 +706,7 @@ impl<'a> Planner<'a> {
             producer: g.producer,
             boot_epoch: g.boot_epoch,
         };
-        if let Err(why) = self.merge(cursor, &rows) {
+        if let Err(why) = self.merge(cursor, &rows, g.head.time_quality) {
             self.stop(cursor, g.first_order, why);
             self.held
                 .insert((g.producer, g.boot_epoch, g.seq), (g, rows));
@@ -869,8 +898,9 @@ impl<'a> Planner<'a> {
             if matches!(m.body, Some(Body::Counter(_))) && part == 0 {
                 continue;
             }
-            let applied =
-                event_rows(&mut self.plan, self.iv, m).and_then(|rows| self.merge(cursor, &rows));
+            let quality = body_quality(m);
+            let applied = event_rows(&mut self.plan, self.iv, m)
+                .and_then(|rows| self.merge(cursor, &rows, quality));
             if let Err(why) = applied {
                 self.stop(cursor, *order, why);
                 limit = order.saturating_sub(1);
@@ -1064,4 +1094,318 @@ pub fn plan_batch(batch: &Batch, cursors: &Cursors, interval: LedgerInterval) ->
         p.partition(part, batch.reached.get(&part).copied(), &events);
     }
     p.finish()
+}
+
+/// The SEAM-06 `TimeQuality` codes (evidence `time_quality` and the read time's quality).
+pub mod time_quality {
+    /// Trusted time.
+    pub const QUALIFIED: u32 = 1;
+    /// Not trusted.
+    pub const UNQUALIFIED: u32 = 2;
+    /// The development test clock.
+    pub const TEST_CLOCK: u32 = 3;
+}
+
+/// The grace past an interval's end before its barrier counts (§3.12.2 C1); no override.
+pub const CLOSING_GRACE_MS: i64 = 300_000;
+/// How long a production interval waits for a silent producer before it closes with a `producer-silent` gap (§3.12.2 C2).
+pub const MAX_CLOSE_DELAY_MS: i64 = 86_400_000;
+/// [`MAX_CLOSE_DELAY_MS`] of a development run (inside the SEAM-05 §3.28 bound).
+pub const MAX_CLOSE_DELAY_DEVELOPMENT_MS: i64 = 3_600_000;
+
+/// The trusted time the closure read answered with (owner ruling R1: the read-time frontier stands in for
+/// `recovery_barrier`), as CP-023 decoded it from the SEAM-06 `QualifiedNow`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReadTime {
+    /// Lower bound (UTC epoch ms): the only bound closure uses.
+    pub lower_ms: i64,
+    /// Upper bound (UTC epoch ms); never used to close.
+    pub upper_ms: i64,
+    /// [`time_quality`] code.
+    pub quality: u32,
+    /// The node's development epoch is active.
+    pub development: bool,
+}
+
+/// A producer's newest epoch cursor in the namespace (older epochs are covered by the restart gaps intake wrote).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProducerProgress {
+    /// The producer.
+    pub producer: ProducerId,
+    /// `last_interval_end_ms` of its newest epoch.
+    pub last_interval_end_ms: i64,
+    /// That epoch ended with `final`.
+    pub final_seen: bool,
+}
+
+/// What the closer knows about one interval `[t0, t1)`.
+#[derive(Clone, Copy, Debug)]
+pub struct CloseInput<'a> {
+    /// The read's trusted time; `None` when storage had no qualified time (it cannot close now).
+    pub read_time: Option<ReadTime>,
+    /// Interval start (UTC epoch ms, >= 0).
+    pub t0: i64,
+    /// Interval end.
+    pub t1: i64,
+    /// Each producer's newest epoch cursor.
+    pub producers: &'a [ProducerProgress],
+    /// A `GapRecord` overlaps the interval.
+    pub gap_overlaps: bool,
+    /// Some evidence of the interval was not on qualified time ([`Plan::intervals`]).
+    pub evidence_unqualified: bool,
+    /// A development run (development `LEDGER_INTERVAL_MS`); false in production.
+    pub development: bool,
+}
+
+/// `IntervalStatus.state` (§3.12.2).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum IntervalState {
+    /// Before the barrier.
+    Open,
+    /// Barrier applied, a condition still missing.
+    Closing,
+    /// Every condition held, no reason.
+    Closed,
+    /// Closed with at least one reason.
+    ClosedWithGaps,
+}
+
+impl IntervalState {
+    /// The record's code.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Open => interval_state::OPEN,
+            Self::Closing => interval_state::CLOSING,
+            Self::Closed => interval_state::CLOSED,
+            Self::ClosedWithGaps => interval_state::CLOSED_WITH_GAPS,
+        }
+    }
+}
+
+/// `IntervalStatus.reasons` (§3.12.2), in record order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum CloseReason {
+    /// A gap overlaps the interval.
+    Gap,
+    /// A producer stayed silent past the close delay.
+    ProducerSilent,
+    /// Reconciliation and the baseline were not run (owner ruling R2).
+    ReconciliationNotRun,
+    /// Some evidence was not on qualified time.
+    TimeUnqualified,
+}
+
+impl CloseReason {
+    /// The record's code.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Gap => close_reason::GAP,
+            Self::ProducerSilent => close_reason::PRODUCER_SILENT,
+            Self::ReconciliationNotRun => close_reason::RECONCILIATION_NOT_RUN,
+            Self::TimeUnqualified => close_reason::TIME_UNQUALIFIED,
+        }
+    }
+}
+
+/// A closed interval's outcome.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Closure {
+    /// Always [`IntervalState::ClosedWithGaps`] in P2 (owner ruling R2).
+    pub state: IntervalState,
+    /// Ascending, never empty.
+    pub reasons: Vec<CloseReason>,
+    /// The producers that get a `producer-silent` gap, ascending.
+    pub silent_producers: Vec<ProducerId>,
+    /// Closed on the development test clock.
+    pub development_clock: bool,
+    /// A development-run interval.
+    pub development_interval: bool,
+}
+
+/// The closure decision for one interval (§3.12.2).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Decision {
+    /// Not closable yet: no trusted read time, or before `t1 + CLOSING_GRACE_MS`.
+    Open,
+    /// The barrier holds, a condition does not: a producer is incomplete (`time_unqualified` false), or production
+    /// evidence is not on qualified time (`time_unqualified` true, which no later read changes).
+    Closing {
+        /// Held for unqualified evidence time.
+        time_unqualified: bool,
+    },
+    /// Close it.
+    Close(Closure),
+}
+
+impl Decision {
+    /// The rank closure only ever raises: Open 0, Closing 1, Close 2.
+    #[must_use]
+    pub const fn rank(&self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::Closing { .. } => 1,
+            Self::Close(_) => 2,
+        }
+    }
+
+    /// The `IntervalStatus` body for this decision on `input` (the barrier time and closure time are the read time's
+    /// lower bound).
+    #[must_use]
+    pub fn status(&self, input: &CloseInput<'_>) -> IntervalStatus {
+        let rt = input.read_time;
+        let lower = rt.map_or(0, |r| r.lower_ms.max(0));
+        let (state, reasons, development_clock, closed_at_ms) = match self {
+            Self::Open => (interval_state::OPEN, Vec::new(), false, 0),
+            Self::Closing { time_unqualified } => (
+                interval_state::CLOSING,
+                if *time_unqualified {
+                    vec![close_reason::TIME_UNQUALIFIED]
+                } else {
+                    Vec::new()
+                },
+                false,
+                0,
+            ),
+            Self::Close(c) => (
+                c.state.code(),
+                c.reasons.iter().map(|r| r.code()).collect(),
+                c.development_clock,
+                lower,
+            ),
+        };
+        IntervalStatus {
+            state,
+            reasons,
+            barrier_time_ms: lower,
+            time_quality: rt.map_or(0, |r| r.quality),
+            evidence_unqualified: input.evidence_unqualified,
+            development_clock,
+            development_interval: input.development,
+            closed_at_ms,
+        }
+    }
+}
+
+/// A closure input the closer must not act on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloseError {
+    /// The read time's quality is not a SEAM-06 code: refused, never defaulted.
+    TimeQualityUnknown,
+    /// Test-clock time outside an active development epoch.
+    TestClockOutsideDevelopment,
+    /// `t0 < 0`, `t1 <= t0`, or a deadline past i64.
+    Interval,
+}
+
+impl CloseError {
+    /// The SEAM-25 error code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::TimeQualityUnknown | Self::TestClockOutsideDevelopment => "BIL_TIME_UNQUALIFIED",
+            Self::Interval => "BIL_ARITHMETIC_OVERFLOW",
+        }
+    }
+}
+
+/// Decides one interval's closure (§3.12.2 C1-C4 under owner rulings R1, R2 and R3 revised). Pure: no clock, no I/O.
+///
+/// - C1: `read_time.lower_ms >= t1 + CLOSING_GRACE_MS`, never the upper bound; no read time, or an Unqualified one
+///   (storage omits it), is Open.
+/// - C4: production evidence not on qualified time stays Closing `time_unqualified`. Qualified read time closes (a
+///   development run adds only `development_interval`); test-clock time closes with `development_clock` only inside an
+///   active development epoch and is refused outside one.
+/// - C2: every producer's newest epoch reached `t1` or ended `final`; past `t1 + MAX_CLOSE_DELAY_MS` the missing ones
+///   become `silent_producers` and the interval closes.
+/// - C3 (R2): reconciliation is not run, so a close is always ClosedWithGaps `reconciliation-not-run`.
+///
+/// # Errors
+/// [`CloseError`].
+pub fn close_decision(input: &CloseInput<'_>) -> Result<Decision, CloseError> {
+    let (t0, t1) = (input.t0, input.t1);
+    if t0 < 0 || t1 <= t0 {
+        return Err(CloseError::Interval);
+    }
+    let Some(rt) = input.read_time else {
+        // SEAM-25 INV-BIL-33: no trusted time, no barrier: the closer waits, never closes early
+        return Ok(Decision::Open);
+    };
+    // SEAM-25 INV-BIL-33: only Qualified or test-clock time closes; an unknown code is refused, never defaulted
+    let development_clock = match rt.quality {
+        time_quality::QUALIFIED => false,
+        time_quality::UNQUALIFIED => return Ok(Decision::Open),
+        time_quality::TEST_CLOCK if rt.development => true,
+        time_quality::TEST_CLOCK => return Err(CloseError::TestClockOutsideDevelopment),
+        _ => return Err(CloseError::TimeQualityUnknown),
+    };
+    let barrier = t1
+        .checked_add(CLOSING_GRACE_MS)
+        .ok_or(CloseError::Interval)?;
+    if rt.lower_ms < barrier {
+        return Ok(Decision::Open);
+    }
+    let production = !input.development && !development_clock;
+    if production && input.evidence_unqualified {
+        // SEAM-25 INV-BIL-33: production usage on unqualified time is never closed (owner ruling R3)
+        return Ok(Decision::Closing {
+            time_unqualified: true,
+        });
+    }
+    let silent: BTreeSet<ProducerId> = input
+        .producers
+        .iter()
+        .filter(|p| !p.final_seen && p.last_interval_end_ms < t1)
+        .map(|p| p.producer)
+        .collect();
+    if !silent.is_empty() {
+        let delay = if input.development {
+            MAX_CLOSE_DELAY_DEVELOPMENT_MS
+        } else {
+            MAX_CLOSE_DELAY_MS
+        };
+        let deadline = t1.checked_add(delay).ok_or(CloseError::Interval)?;
+        if rt.lower_ms < deadline {
+            return Ok(Decision::Closing {
+                time_unqualified: false,
+            });
+        }
+    }
+    // SEAM-25 INV-BIL-33: a close states every missing condition (INV-BIL-04); R2: never Closed without reconciliation
+    let mut reasons = Vec::new();
+    if input.gap_overlaps {
+        reasons.push(CloseReason::Gap);
+    }
+    if !silent.is_empty() {
+        reasons.push(CloseReason::ProducerSilent);
+    }
+    reasons.push(CloseReason::ReconciliationNotRun);
+    if input.evidence_unqualified {
+        reasons.push(CloseReason::TimeUnqualified);
+    }
+    Ok(Decision::Close(Closure {
+        state: IntervalState::ClosedWithGaps,
+        reasons,
+        silent_producers: silent.into_iter().collect(),
+        development_clock,
+        development_interval: input.development,
+    }))
+}
+
+/// `level_open × (t1 − t0)`: a level series' integral over `[t0, t1)` (§3.12.1), exact and checked.
+///
+/// # Errors
+/// [`BilError::ArithmeticOverflow`] when `t1 < t0` or the product leaves i128.
+pub fn integrate(level_open: i128, t0: i64, t1: i64) -> Result<i128, BilError> {
+    // SEAM-25 INV-BIL-39: exact i128 integration; an overflow is an error, never a wrapped or saturated quantity
+    let duration = i128::from(t1)
+        .checked_sub(i128::from(t0))
+        .ok_or(BilError::ArithmeticOverflow)?;
+    if duration < 0 {
+        return Err(BilError::ArithmeticOverflow);
+    }
+    level_open
+        .checked_mul(duration)
+        .ok_or(BilError::ArithmeticOverflow)
 }
