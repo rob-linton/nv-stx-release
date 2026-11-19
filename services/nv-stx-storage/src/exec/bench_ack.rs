@@ -144,6 +144,10 @@ struct State {
     /// E3b-2 HIGH fix: the key writers ([`fence_key_writer`]) in flight, per key; while a key has one, a PUT of it takes
     /// no early place ([`BenchAck::admit`] answers `None`), as E1's [`DeleteFence`] does for a bucket.
     writers: HashMap<KeyRef, usize>,
+    /// S6.24 slice 3 (XO MAJOR ruling on #3253): the keys whose versioned answered PUT a writer lock refused and
+    /// [`settle_in_order`] is retrying, per key. Lock operations of such a key pass [`fence_lock_op`] (the lock holder's
+    /// heartbeat and release must never wait behind a retry that waits on that lock); every other key writer still waits.
+    parked: HashMap<KeyRef, usize>,
     /// q90 Q2: each unfinished place's bucket and floor (`node_window::floor_now` when it was taken).
     #[cfg(feature = "bed-config-source")]
     floors: HashMap<u64, (BucketId, u64)>,
@@ -2286,6 +2290,34 @@ pub(crate) fn fence_key_writer(
     key: &[u8],
     deadline: nv_stx_errors::Deadline,
 ) -> Result<Option<KeyWriterFence>, NvStxError> {
+    fence_writer(ack, bucket, key, deadline, false)
+}
+
+/// S6.24 slice 3 (XO MAJOR ruling on #3253): [`fence_key_writer`] for a writer-lock transaction of the key
+/// (`serve::fenced_lock_txn`: acquire, heartbeat, release, break). It also passes while the key's pending answered PUTs
+/// include one [`settle_in_order`] is retrying after a writer lock refused it ([`State::parked`]): that retry waits on
+/// the lock, so the holder's heartbeat or release must not wait on the retry (a heartbeat refused for its whole bound
+/// could let the lock be orphaned). A lock change takes no commit time, and the parked publication is re-checked
+/// against the lock in its own transaction, so nothing publishes out of order.
+///
+/// # Errors
+/// As [`fence_key_writer`].
+pub(crate) fn fence_lock_op(
+    ack: Option<&Arc<BenchAck>>,
+    bucket: BucketId,
+    key: &[u8],
+    deadline: nv_stx_errors::Deadline,
+) -> Result<Option<KeyWriterFence>, NvStxError> {
+    fence_writer(ack, bucket, key, deadline, true)
+}
+
+fn fence_writer(
+    ack: Option<&Arc<BenchAck>>,
+    bucket: BucketId,
+    key: &[u8],
+    deadline: nv_stx_errors::Deadline,
+    lock_op: bool,
+) -> Result<Option<KeyWriterFence>, NvStxError> {
     let Some(ack) = ack else {
         return Ok(None);
     };
@@ -2304,7 +2336,9 @@ pub(crate) fn fence_key_writer(
         key: k,
     };
     // SEAM-05 INV-IO-45: the writer's commit time is taken only after every answered PUT of the key settled
-    if ack.wait_until(bound, |s| !s.keys.contains_key(&fence.key)) {
+    if ack.wait_until(bound, |s| {
+        !s.keys.contains_key(&fence.key) || (lock_op && s.parked.contains_key(&fence.key))
+    }) {
         return Ok(Some(fence));
     }
     tracing::warn!(
@@ -3119,12 +3153,15 @@ pub(crate) fn settle_in_order(
     job: &Job,
     budget: Duration,
     pause: fn(u32) -> Duration,
+    ack: &BenchAck,
 ) -> Result<Settled, NvStxError> {
     if !job.versioned() {
         return settle_with(publisher, rt, job, SETTLE_BUDGET, pause, true);
     }
     let started = Instant::now();
     let mut retries = 0u32;
+    // the key is parked from its first refusal until this returns (its lock operations pass `fence_lock_op`)
+    let mut parked: Option<Parked<'_>> = None;
     loop {
         let settled = settle_with(publisher, rt, job, SETTLE_BUDGET, pause, false)?;
         let Settled::LockRefused(code) = settled else {
@@ -3160,6 +3197,12 @@ pub(crate) fn settle_in_order(
             return Ok(settled);
         }
         retries = retries.saturating_add(1);
+        if parked.is_none() {
+            parked = Some(Parked::new(
+                ack,
+                (job.put.bucket, job.put.key.as_bytes().to_vec()),
+            ));
+        }
         if retries == 1 {
             tracing::warn!(
                 code = %code,
@@ -3168,6 +3211,38 @@ pub(crate) fn settle_in_order(
             );
         }
         std::thread::sleep(pause(retries));
+    }
+}
+
+/// S6.24 slice 3: one [`State::parked`] count of a key, released on every exit of [`settle_in_order`].
+struct Parked<'a> {
+    ack: &'a BenchAck,
+    key: KeyRef,
+}
+
+impl<'a> Parked<'a> {
+    fn new(ack: &'a BenchAck, key: KeyRef) -> Self {
+        {
+            let mut s = ack.lock();
+            let n = s.parked.entry(key.clone()).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        // a lock operation waiting in `fence_lock_op` may pass now
+        ack.changed.notify_all();
+        Self { ack, key }
+    }
+}
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        let mut s = self.ack.lock();
+        let gone = s.parked.get_mut(&self.key).is_some_and(|n| {
+            *n = n.saturating_sub(1);
+            *n == 0
+        });
+        if gone {
+            s.parked.remove(&self.key);
+        }
     }
 }
 
@@ -3420,7 +3495,7 @@ pub(crate) fn publish_answered_within(
 ) -> Result<(), NvStxError> {
     // SEAM-05 INV-IO-44: an answer carrying a T1 carried ref is never withdrawn (C1): the marker is only read, never CASed
     if ack.settles().is_some() {
-        return match settle_in_order(publisher, rt, job, order_budget, settle_pause)? {
+        return match settle_in_order(publisher, rt, job, order_budget, settle_pause, ack)? {
             Settled::Committed => Ok(()),
             // SEAM-05 INV-IO-01: S6.24 slice 1 (c), an acked version is never dropped: a versioned job meeting a newer
             // head is kept unpublished for the next start, with an ERROR alarm

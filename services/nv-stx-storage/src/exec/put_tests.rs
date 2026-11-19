@@ -10305,6 +10305,8 @@ mod bed_rerun {
             ///   commits after it: both markers Committed, nothing kept, no floor hold, no lock-refused count;
             /// - per-key only: while A is refused, B is not at K's front, and C (another key) takes its turn and
             ///   commits.
+            /// - the lock's own operations of K (a heartbeat through `serve::fenced_lock_txn`) pass at once while A's
+            ///   retry is pending; a PUT key writer of K still waits.
             #[test]
             fn s624_slice3_a_refused_older_version_commits_before_the_newer_one_and_other_keys_go_on()
              {
@@ -10356,6 +10358,43 @@ mod bed_rerun {
                         "B waits behind A, which is still refused"
                     );
                     assert!(ack.is_turn(&tc), "another key keeps its turn");
+                    // XO MAJOR ruling on #3253: the lock's own operations (heartbeat, release) of K never wait on
+                    // A's retry, while every other key writer of K still does
+                    let soon = || {
+                        nv_stx_errors::Deadline::after(
+                            std::time::Instant::now(),
+                            std::time::Duration::from_secs(2),
+                        )
+                    };
+                    let t0 = std::time::Instant::now();
+                    let hb = crate::exec::serve::fenced_lock_txn(
+                        Some(&ack),
+                        older.put.bucket,
+                        &older.put.key,
+                        soon(),
+                        || Ok(()),
+                    );
+                    assert!(
+                        matches!(hb, Ok(Ok(()))),
+                        "a heartbeat of K's lock passes while A's retry is pending: {hb:?}"
+                    );
+                    assert!(
+                        t0.elapsed() < std::time::Duration::from_millis(500),
+                        "at once, never waiting on the retry"
+                    );
+                    assert!(
+                        crate::exec::bench_ack::fence_key_writer(
+                            Some(&ack),
+                            older.put.bucket,
+                            &key,
+                            nv_stx_errors::Deadline::after(
+                                std::time::Instant::now(),
+                                std::time::Duration::from_millis(200),
+                            ),
+                        )
+                        .is_err(),
+                        "a PUT key writer of K still waits behind A"
+                    );
                     publish_answered(&md, mrt.handle(), &other, &ack).expect("C commits");
                     ack.finish(&tc);
                     assert!(!h.is_finished(), "A is still being retried");
