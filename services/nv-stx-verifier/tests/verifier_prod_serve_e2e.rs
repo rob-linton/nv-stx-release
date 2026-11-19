@@ -19,6 +19,14 @@
 //! or a journal directory readable by group or others (INV-ID-58, 78); a development-domain leaf (INV-ID-17, 78,
 //! `ID_DEVELOPMENT_MODE_FORBIDDEN`). None of them binds (no run file). A product build's refusal of `--dir` is
 //! `tests/serve_refused_without_dev_host_verifier.rs`.
+//!
+//! S5.4 P2 (SEAM-19 INV-DEP-45, CT-DEP-44, unit half; §3.28.1: on a generic host the verifier serves development
+//! admission only). The two tests above run in every build without the `generic` feature (the `bluefield` profile);
+//! there the allow test also refuses the verifier's own card's requests with `ID_SELF_APPROVAL_FORBIDDEN`, ahead of
+//! the production refusal. With `generic` (`--features generic`, `--all-features`) the production serve does not
+//! start at all: `ct_dep_44_a_generic_host_build_refuses_the_production_serve` (DENY, exit 78), so the two run only
+//! where the production serve exists; the generic build's ALLOW half is the development serve
+//! (`tests/verifier_serve_e2e.rs` under `--all-features`).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,6 +34,8 @@
     clippy::indexing_slicing,
     clippy::disallowed_methods
 )]
+// a generic-host build runs only the refusal test, which needs part of the harness
+#![cfg_attr(feature = "generic", allow(dead_code, unused_imports))]
 
 use std::fs;
 use std::net::SocketAddr;
@@ -352,13 +362,20 @@ fn bundle_for(card: &Card, challenge_id: [u8; 16]) -> Message {
     Message::SubmitEvidence(wire.into())
 }
 
+#[cfg(not(feature = "generic"))]
 #[test]
 fn production_serve_keeps_the_feed_across_a_restart_and_refuses_admission() {
     let (base, _tmp) = scratch("allow");
     let card = Card::new(&base.join("card"), [0x21; 16]);
     let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    // (S5.4 P2) the verifier's own card, associated: its requests are refused as its own, not as the ceremony's
+    let own = Card::new(&base.join("own"), *host.as_bytes());
     let pki = provision(&base, &host, PROD);
-    fs::write(base.join("associations"), card.line(1)).unwrap();
+    fs::write(
+        base.join("associations"),
+        format!("{}{}", card.line(1), own.line(1)),
+    )
+    .unwrap();
     let journal = || Some(("--journal-raft", base.join("verifier.raft")));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -409,6 +426,20 @@ fn production_serve_keeps_the_feed_across_a_restart_and_refuses_admission() {
         });
         let r = call(&mut s, 4, &service).await.unwrap();
         assert_eq!(refusal_code(&r), "ID_ADMISSION_MISSING");
+        // DENY (S5.4 P2, SEAM-19 INV-DEP-45): the verifier's own card is refused as its own card first, ahead of the
+        // production refusal, so the rule stays when the ceremony opens admission
+        let mut h = connect(&run, &pki, &own).await.unwrap();
+        let own_open = Message::OpenChallenge(OpenChallengeRequest {
+            node_id: own.node.as_bytes().to_vec(),
+            purpose: 1,
+            formats_supported: vec![EvidenceFormat::DevelopmentNone.code()],
+        });
+        let r = call(&mut h, 1, &own_open).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_SELF_APPROVAL_FORBIDDEN");
+        let r = call(&mut h, 2, &bundle_for(&own, [0x77; 16]))
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&r), "ID_SELF_APPROVAL_FORBIDDEN");
         // still serving the feed on the same session after the refusals
         snapshot(&mut s, 5, &run).await.generation().unwrap()
     });
@@ -540,6 +571,7 @@ struct Refusal {
     stderr: String,
 }
 
+#[cfg(not(feature = "generic"))]
 #[test]
 fn production_serve_refuses_to_start_without_its_safeguards() {
     let (base, _tmp) = scratch("deny");
@@ -664,4 +696,43 @@ fn production_serve_refuses_to_start_without_its_safeguards() {
     let mut server = Server(with_approvals().stderr(Stdio::piped()).spawn().unwrap());
     let run = read_run_file(&run_file, &mut server);
     assert_eq!(run.mode, "production");
+}
+
+/// S5.4 P2, SEAM-19 INV-DEP-45 / CT-DEP-44 (unit half), §3.28.1: a generic-host build (the `generic` feature) never runs
+/// the production serve. DENY: the complete production command line with every safeguard in place (a production leaf
+/// and its private key, `--member-key`, `--journal-raft`) exits 78 naming INV-DEP-45, never binds (no run file), and
+/// is refused before the member key or the journal is touched (neither exists afterwards). ALLOW halves: the same
+/// command line serves in a `bluefield` build (`production_serve_keeps_the_feed_across_a_restart_and_refuses_admission`),
+/// and a generic-host build serves a development trust domain (`tests/verifier_serve_e2e.rs` under `--all-features`).
+#[cfg(feature = "generic")]
+#[test]
+fn ct_dep_44_a_generic_host_build_refuses_the_production_serve() {
+    let (base, _tmp) = scratch("generic");
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    let pki = provision(&base, &host, PROD);
+    fs::write(base.join("associations"), card.line(1)).unwrap();
+    let run_file = base.join("serve.run");
+    let raft = base.join("verifier.raft");
+    let o = refused(
+        production(
+            &base,
+            &pki,
+            &host,
+            &run_file,
+            Some(("--journal-raft", raft.clone())),
+        ),
+        &run_file,
+    );
+    assert_eq!(o.code, Some(EXIT_CONFIG), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("SEAM-19 INV-DEP-45") && o.stderr.contains("generic-host"),
+        "{}",
+        o.stderr
+    );
+    assert!(!raft.exists(), "the journal was opened before the refusal");
+    assert!(
+        !base.join("member.key").exists(),
+        "the member key was drawn before the refusal"
+    );
 }
