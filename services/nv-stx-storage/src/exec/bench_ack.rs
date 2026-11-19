@@ -2294,8 +2294,8 @@ pub(crate) fn fence_key_writer(
 }
 
 /// S6.24 slice 3 (XO MAJOR ruling on #3253): [`fence_key_writer`] for a writer-lock transaction of the key
-/// (`serve::fenced_lock_txn`: acquire, heartbeat, release, break). It also passes while the key's pending answered PUTs
-/// include one [`settle_in_order`] is retrying after a writer lock refused it ([`State::parked`]): that retry waits on
+/// (`serve::fenced_lock_txn`: acquire, heartbeat, release, break). It also passes while one of the key's pending
+/// answered PUTs is one [`settle_in_order`] is retrying after a writer lock refused it ([`State::parked`]): that retry waits on
 /// the lock, so the holder's heartbeat or release must not wait on the retry (a heartbeat refused for its whole bound
 /// could let the lock be orphaned). A lock change takes no commit time, and the parked publication is re-checked
 /// against the lock in its own transaction, so nothing publishes out of order.
