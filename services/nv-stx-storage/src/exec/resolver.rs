@@ -70,17 +70,11 @@ impl SlotLaunch for SystemdSlots {
         exe: PinnedExecutable,
         granted: Vec<String>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
-        use nv_stx_extension::sandbox::unit_launch::HostGrant;
         use nv_stx_extension::sandbox::unit_launch::systemd::{SystemdLauncher, WorkerUnits};
         SystemdLauncher::for_release(WorkerUnits::system(crate::workers::POOL), slot, exe)
-            .map(|l| {
-                // no grant at all when nothing is granted: every host call denied, as before S3.8
-                if granted.is_empty() {
-                    l
-                } else {
-                    // SEAM-16 INV-EXT-15: no egress on this route (no destinations are configured for it)
-                    l.with_grants(Arc::new(move |_| Some(HostGrant::of(&granted, None))))
-                }
+            .map(|l| match grant_of(granted) {
+                Some(g) => l.with_grants(g),
+                None => l,
             })
             .map(|l| Box::new(l) as Box<dyn WorkerLauncher>)
             .map_err(|e| {
@@ -88,6 +82,19 @@ impl SlotLaunch for SystemdSlots {
                 ExtError::ProviderUnavailable
             })
     }
+}
+
+/// (S3.8) The unit's host grant of `granted` (the release's requests the operator grants): `None` when nothing is
+/// granted, so no grant is installed and every host call is denied, as before S3.8.
+pub(crate) fn grant_of(
+    granted: Vec<String>,
+) -> Option<nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver> {
+    use nv_stx_extension::sandbox::unit_launch::HostGrant;
+    if granted.is_empty() {
+        return None;
+    }
+    // SEAM-16 INV-EXT-15: no egress on this route (no destinations are configured for it)
+    Some(Arc::new(move |_| Some(HostGrant::of(&granted, None))))
 }
 
 /// A boxed launcher as the supervisor's launcher type.
