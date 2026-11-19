@@ -1813,7 +1813,16 @@ impl CommittedFeed {
                 "bed failpoint hit: ext.outbox.duplicate delivers a settled object.committed event again"
             );
             let settled = self
-                .deliver_job(md, ctx, scope, bucket, ns, partition, order, (plan, ev))
+                .deliver_job(
+                    md,
+                    (ctx, node),
+                    scope,
+                    bucket,
+                    ns,
+                    partition,
+                    order,
+                    (plan, ev),
+                )
                 .await;
             tracing::info!(
                 ?settled,
