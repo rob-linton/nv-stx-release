@@ -95,6 +95,7 @@ pub mod exec_reads;
 /// (S4.20 slice 1) C2 `AppendMeterCheckpoint`, the adapter's one write, and its meter ports.
 #[path = "lb_adapter_meter.rs"]
 pub mod meter;
+pub use crate::own_producer::{ProducerIssuer, ProducerRegistry, RecordProducers};
 /// (S3.5 key-on item 7) The publication commit's `Guard::PolicyGuards` check, over the same guard reads as the re-checks.
 #[path = "policy_guards.rs"]
 pub(crate) mod policy_guards;
@@ -726,6 +727,10 @@ pub mod method {
     pub const LIST_UPLOADS: u16 = 12;
     /// Pilot multipart listing: one upload's parts.
     pub const LIST_PARTS: u16 = 13;
+    /// (S4.21 5b-2) The calling lb's own SEAM-18 `LbRelay` producer, minted and recorded on its first ask (the next
+    /// free ID after main's 14, S6.23 M5a's bed-only `ReadClusterMembership`, which storage's bed relay serves and this
+    /// adapter does not; SEAM-08 owner nv-stx, 17 November 2026; SEAM-08 feature bit 14, like method 7).
+    pub const OWN_METER_PRODUCER: u16 = 15;
 }
 
 /// Why `serve_meta` gave no answer.
@@ -1228,8 +1233,9 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `ReadTimeState`), and (S4.20) `AppendMeterCheckpoint`
-    ///   on an adapter without meter ports; refused before any read.
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `ReadTimeState`), (S4.20) `AppendMeterCheckpoint`
+    ///   on an adapter without meter ports, and (S4.21 5b-2) `OwnMeterProducer` without meter ports or without their
+    ///   producer registry; refused before any read.
     /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served;
     ///   SEAM-21 slice 1: `LookupLimits` is served for a bucket scope).
     pub async fn serve_meta(
@@ -1281,6 +1287,12 @@ where
             // (S4.20 slice 1) served only with meter ports; ERR_FEATURE_DISABLED without them
             method::APPEND_METER_CHECKPOINT => self
                 .append_meter_checkpoint(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
+            // (S4.21 5b-2) served only with meter ports that carry the producer registry; ERR_FEATURE_DISABLED without
+            method::OWN_METER_PRODUCER => self
+                .own_meter_producer(peer, body)
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
