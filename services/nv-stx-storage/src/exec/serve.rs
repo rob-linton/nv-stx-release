@@ -1226,7 +1226,6 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
     /// background thread delivers the events through `deliver` (its own provider session, never the gate's) at least
     /// once, after their PUTs were answered (SEAM-16 INV-EXT-24, INV-EXT-34).
-    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,

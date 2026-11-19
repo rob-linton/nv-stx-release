@@ -1747,11 +1747,12 @@ fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
         required: true,
         deadline_ms: 1_000,
     };
+    // (S4.23 task 5 slice 1c) object.committed (8) is delivered to the binding's own worker by the committed feed
     assert_eq!(
-        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(9)]),
+        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(8), sub(9)]),
         None
     );
-    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(8)]), Some(8));
+    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(3)]), Some(3));
     assert_eq!(plugin_binding::unresolved_hook(&[sub(2)]), Some(2));
 }
 

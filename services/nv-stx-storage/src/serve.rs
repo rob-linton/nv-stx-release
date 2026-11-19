@@ -1032,9 +1032,29 @@ pub(crate) async fn product_prestart(
                 // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
                 let releases: Arc<dyn crate::releases::ReleaseStore> =
                     Arc::new(crate::releases::ReleaseTree::system());
-                let e = e.with_resolver(Arc::new(crate::exec::resolver::Resolver::product(
+                // S4.23 task 5 slice 1c: the workers' webhook reach (`[webhook_egress]`, its key and anchor files read
+                // now: one that cannot be read stops the start), the slots' units of an earlier run stopped before any
+                // launch, and the committed feed delivering each `object.committed` event to its own binding's worker
+                let reach = match &cfg.webhook_egress {
+                    None => None,
+                    Some(h) => Some(
+                        crate::exec::resolver::webhook_reach(crate::config::WEBHOOK_EGRESS_KEY, h)
+                            .map_err(|e| product_refused(e.to_string()))?,
+                    ),
+                };
+                crate::exec::resolver::stop_slots(crate::exec::resolver::product_slots());
+                let resolver = Arc::new(crate::exec::resolver::Resolver::product(
                     Arc::clone(&releases),
-                )));
+                    crate::exec::resolver::SystemdSlots::new(reach),
+                ));
+                let committed =
+                    crate::exec::committed_feed::ResolverDeliver::new(Arc::clone(&resolver))
+                        .ok_or_else(|| {
+                            product_refused("object.committed: not in the hook catalogue".into())
+                        })?;
+                let e = e
+                    .with_resolver(resolver)
+                    .with_committed(Box::new(committed), None);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
