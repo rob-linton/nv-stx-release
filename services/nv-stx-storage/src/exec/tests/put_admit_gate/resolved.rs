@@ -61,7 +61,8 @@ fn ctx_of(t: u8, n: u8, bucket: u8) -> Arc<RequestContext> {
     mint_request_context(&authority, &lb_service(), parts).unwrap()
 }
 
-/// An active binding `n` of bucket `bucket` pinned to `release`, subscribed to `hooks` (sync), `required` as given.
+/// An active binding `n` of bucket `bucket` pinned to `release`, subscribed to `hooks` (each in its catalogue mode),
+/// `required` as given.
 fn binding(n: u8, bucket: u8, release: [u8; 32], hooks: &[u32], required: bool) -> PluginBinding {
     PluginBinding {
         binding_id: vec![n; 16],
@@ -79,7 +80,12 @@ fn binding(n: u8, bucket: u8, release: [u8; 32], hooks: &[u32], required: bool) 
             .iter()
             .map(|h| Subscription {
                 hook: *h,
-                mode: HookMode::Sync as i32,
+                // the catalogue's mode: put.inspect is streaming only, the metadata gates sync
+                mode: if *h == INSPECT {
+                    HookMode::Streaming
+                } else {
+                    HookMode::Sync
+                } as i32,
                 required,
                 deadline_ms: 2_000,
             })
