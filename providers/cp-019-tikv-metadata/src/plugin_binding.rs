@@ -941,7 +941,10 @@ where
 ///   that fails its read (stamped for another tenant or namespace, not decoding): the answer a non-owner gets.
 /// - `MD_VALUE_MALFORMED`: two live rows of the binding.
 /// - The store's failure class.
-async fn live_binding<T: GuardedTxn + Send>(
+///
+/// (S85) The binding state store's Active check reads the binding through this same function
+/// ([`crate::binding_state`]).
+pub(crate) async fn live_binding<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
     binding: BindingId,
