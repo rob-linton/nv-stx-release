@@ -46,6 +46,9 @@ pub const LK_WRITER_LOCK_BROKEN: u32 = 0x0003_0005;
 /// `lk.writer_lock.acquire_denied` (owner SEAM-06).
 pub const LK_WRITER_LOCK_ACQUIRE_DENIED: u32 = 0x0003_0006;
 
+/// `lk.time_policy.updated` (owner SEAM-06).
+pub const LK_TIME_POLICY_UPDATED: u32 = 0x0003_0007;
+
 /// `kms.downgrade.rejected` (owner SEAM-22).
 pub const KMS_DOWNGRADE_REJECTED: u32 = 0x0004_0001;
 
@@ -472,6 +475,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-06",
+    },
+    KindRow {
+        code: LK_TIME_POLICY_UPDATED,
+        name: "lk.time_policy.updated",
+        streams: &[Stream::Infrastructure],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#LkTimePolicyUpdated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-06",
     },

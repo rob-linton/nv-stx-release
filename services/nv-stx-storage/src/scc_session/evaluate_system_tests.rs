@@ -645,3 +645,446 @@ fn s58w_a_time_limited_binding_seals_only_on_qualified_time_inside_its_window() 
         Ok(SystemAnswer::Concealed)
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// (SEAM-06 §3.15.5) `PATCH S/time-policy`: storage's `metadata.time_policy.put` end to end before CP-019, over this
+// in-memory store (the real evaluate, the real kernel mints) and a recording CP-019. Security-relevant (who moves the
+// trusted-time policy): nv-stx7's ruling (super-admin only; time policy is trust) and nv-stx3's DENY list, each refusal
+// beside the allow on the same fixture, each writing nothing and recording nothing.
+
+mod ttp {
+    use super::*;
+    use crate::scc_metadata::time_policy::{
+        OP_TIME_POLICY_PUT, PolicyEvent, TimePolicyStore, answer_put,
+    };
+    use nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
+    use nv_stx_cp_019_tikv_metadata::time_state::PolicyUpdate;
+    use nv_stx_metadata::records::time_state::{TimePolicy, TimePolicySource, TimeSourceKind};
+    use nv_stx_mgmt_api::dispatch::{PrincipalContext, ScopeKind, ScopeRef};
+
+    /// `system.read-only`'s §3.9 ID: not a built-in role on main, so a binding to it grants nothing.
+    const READ_ONLY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
+
+    /// CP-019 as a recorder: every call's expectation, the scope's writer and the policy; on `Updated`, the record the
+    /// transaction would append (encoded by the handler's own `PolicyEvent`).
+    struct Cp019 {
+        answer: PolicyUpdate,
+        calls: Mutex<Vec<(u64, Option<PrincipalId>, TimePolicy)>>,
+        records: Mutex<Vec<Vec<u8>>>,
+    }
+    impl Cp019 {
+        fn new(answer: PolicyUpdate) -> Self {
+            Self {
+                answer,
+                calls: Mutex::new(Vec::new()),
+                records: Mutex::new(Vec::new()),
+            }
+        }
+        /// (calls, records): both 0 means the store was never asked and nothing was recorded.
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.calls.lock().unwrap().len(),
+                self.records.lock().unwrap().len(),
+            )
+        }
+    }
+    impl TimePolicyStore for Cp019 {
+        fn read_policy(&self) -> Result<Option<TimePolicy>, ErrorCode> {
+            Ok(None)
+        }
+        fn update_policy(
+            &self,
+            scope: MetadataScope,
+            expected_generation: u64,
+            policy: TimePolicy,
+            event: PolicyEvent,
+        ) -> Result<PolicyUpdate, ErrorCode> {
+            self.calls.lock().unwrap().push((
+                expected_generation,
+                scope.time_policy_writer(),
+                policy,
+            ));
+            if let PolicyUpdate::Updated {
+                old_generation,
+                new_generation,
+                ..
+            } = self.answer
+            {
+                let bytes = event
+                    .encode(old_generation, new_generation)
+                    .map_err(|e| e.code())?;
+                self.records.lock().unwrap().push(bytes);
+            }
+            Ok(self.answer)
+        }
+    }
+
+    fn policy(hosts: &[&str]) -> TimePolicy {
+        TimePolicy::with_defaults(
+            hosts
+                .iter()
+                .enumerate()
+                .map(|(i, h)| TimePolicySource {
+                    id: format!("s{i}"),
+                    kind: TimeSourceKind::Nts as i32,
+                    endpoint_ref: format!("{h}:4460"),
+                    trust_anchor_ref: "file:/etc/ssl/certs/ca-certificates.crt".to_owned(),
+                })
+                .collect(),
+        )
+    }
+    fn good() -> TimePolicy {
+        policy(&["time.cloudflare.com", "nts.netnod.se"])
+    }
+
+    /// The change as CP-023 sends it: `[System(cluster)]`, the canonical body, If-Match, fields 4, 9 and 14 (the
+    /// subject at [`GEN`]), the deadline 2 s after the clock.
+    fn put(rid: [u8; 16], body: &TimePolicy, if_match: Option<u64>) -> DispatchRequest {
+        DispatchRequest {
+            request_id: rid.to_vec(),
+            operation: OP_TIME_POLICY_PUT.into(),
+            target_chain: vec![ScopeRef {
+                kind: ScopeKind::System as i32,
+                id: CLUSTER.to_vec(),
+            }],
+            if_match,
+            body: nv_stx_metadata::records::publication::encode_body(body).unwrap(),
+            deadline_unix_ms: T0 + 2_000,
+            principal: Some(PrincipalContext {
+                principal_id: PID.to_vec(),
+                kind: dispatch::PrincipalKind::LocalUser as i32,
+                home_tenant_id: Vec::new(),
+                credential_id: vec![0x6c; 16],
+                credential_generation: 3,
+                authority: Some(dispatch::AuthorityScope {
+                    kind: dispatch::AuthorityKind::Cluster as i32,
+                    id: CLUSTER.to_vec(),
+                }),
+            }),
+            idempotency: Some(dispatch::IdempotencyBinding {
+                key_fingerprint: vec![0xf1; 8],
+                binding_digest: vec![0xd1; 32],
+                actor_key_digest: vec![0xa7; 32],
+            }),
+            principal_state_generation: GEN,
+            ..Default::default()
+        }
+    }
+    fn cp023() -> Origin {
+        Origin::Provider {
+            code: nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        }
+    }
+    fn clock() -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
+        Ok(nv_stx_kernel_clock::KernelClockReading {
+            realtime_ns: i128::from(T0) * 1_000_000,
+            state: 0,
+            status: 0,
+            max_error_us: 0,
+            est_error_us: 0,
+        })
+    }
+    fn send(d: &Deps, cp: &Cp019, r: &DispatchRequest) -> DispatchResponse {
+        let rid = <[u8; 16]>::try_from(r.request_id.as_slice()).unwrap();
+        answer_put(d, cp, &cp023(), &rid, r, clock(), Some(2))
+    }
+    fn refused(code: ErrorCode, rid: [u8; 16]) -> DispatchResponse {
+        dispatch::problem_response(code, &rid).unwrap()
+    }
+    fn updated() -> PolicyUpdate {
+        PolicyUpdate::Updated {
+            old_generation: 0,
+            new_generation: 1,
+            audit_seq: 7,
+        }
+    }
+
+    /// ALLOW: a `system.super-admin` binding's change reaches CP-019 once, at the If-Match generation, under a
+    /// `TimePolicyWrite` scope naming the caller; the 200 carries the new generation as its ETag and the record's
+    /// `AuditRef` on the system stream (the check CP-023 runs), and exactly one `lk.time_policy.updated` record is
+    /// encoded: action 144, the generations and the counts, no source hostname or trust anchor in its bytes.
+    #[test]
+    fn ttp_allow_a_super_admin_change_with_exactly_one_audit_record() {
+        let d = system_deps();
+        d.system_bind(0x51, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+        let cp = Cp019::new(updated());
+        let rid = fresh();
+        let r = send(&d, &cp, &put(rid, &good(), Some(0)));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.etag_revision, Some(1));
+        assert!(dispatch::check_system_audit(&r).is_ok());
+        let stored: TimePolicy =
+            nv_stx_metadata::records::publication::decode_body(&r.body).unwrap();
+        assert_eq!(stored.generation, 1);
+        assert_eq!(cp.counts(), (1, 1), "one change, exactly one record");
+        let (expected, writer, sent) = cp.calls.lock().unwrap()[0].clone();
+        assert_eq!((expected, writer), (0, Some(pid())));
+        assert_eq!(sent.sources, good().sources);
+        let bytes = cp.records.lock().unwrap()[0].clone();
+        let ev = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+        let e = ev.event();
+        assert_eq!(
+            e.kind_code,
+            nv_stx_telemetry::audit::kinds::LK_TIME_POLICY_UPDATED
+        );
+        assert_eq!(e.action, 144);
+        assert_eq!(
+            e.details.as_ref().and_then(|x| x.details.clone()),
+            Some(
+                nv_stx_telemetry::audit::proto::audit_details::Details::LkTimePolicyUpdated(
+                    nv_stx_telemetry::audit::proto::LkTimePolicyUpdated {
+                        old_generation: 0,
+                        new_generation: 1,
+                        source_count: 2,
+                        operator_count: 2,
+                    }
+                )
+            )
+        );
+        for leak in ["cloudflare", "netnod", "ca-certificates"] {
+            assert!(
+                !bytes.windows(leak.len()).any(|w| w == leak.as_bytes()),
+                "{leak}"
+            );
+        }
+        // an unchanged body: 200 at the stored generation, no AuditRef, no record
+        let cp = Cp019::new(PolicyUpdate::Unchanged { generation: 4 });
+        let r = send(&d, &cp, &put(fresh(), &good(), Some(4)));
+        assert_eq!((r.status, r.etag_revision), (200, Some(4)));
+        assert!(r.audit_ref.is_empty());
+        assert_eq!(cp.counts(), (1, 0));
+    }
+
+    /// DENY (nv-stx7's ruling: time policy is trust, not infrastructure): an infrastructure administrator, a principal
+    /// bound to the read-only role, a namespace role at System, a Revoked super-admin binding and no binding at all are
+    /// `AUZ_DENIED` (403); CP-019 is never asked and nothing is recorded. ALLOW beside them: the super-admin binding.
+    #[test]
+    fn ttp_deny_every_principal_but_a_super_admin_and_write_nothing() {
+        let deny = |bind: Option<([u8; 16], RoleBindingState)>| {
+            let d = system_deps();
+            if let Some((role, state)) = bind {
+                d.system_bind(0x52, PID, role, state);
+            }
+            let cp = Cp019::new(updated());
+            let rid = fresh();
+            let r = send(&d, &cp, &put(rid, &good(), Some(0)));
+            (r == refused(auz::AUZ_DENIED, rid), cp.counts())
+        };
+        for (why, bind) in [
+            (
+                "infra-admin",
+                Some((ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, RoleBindingState::Active)),
+            ),
+            ("read-only", Some((READ_ONLY, RoleBindingState::Active))),
+            (
+                "namespace-admin",
+                Some((ROLE_NAMESPACE_ADMIN, RoleBindingState::Active)),
+            ),
+            (
+                "revoked super-admin",
+                Some((ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Revoked)),
+            ),
+            ("unbound", None),
+        ] {
+            assert_eq!(deny(bind), (true, (0, 0)), "{why}");
+        }
+        // the system-home root's implicit grant names no binding: it reads, never changes the policy
+        let d = system_deps();
+        d.make_root();
+        let cp = Cp019::new(updated());
+        let rid = fresh();
+        assert_eq!(
+            send(&d, &cp, &put(rid, &good(), Some(0))),
+            refused(auz::AUZ_DENIED, rid)
+        );
+        assert_eq!(cp.counts(), (0, 0));
+        // PRESERVE
+        let d = system_deps();
+        d.system_bind(0x52, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+        let cp = Cp019::new(updated());
+        assert_eq!(send(&d, &cp, &put(fresh(), &good(), Some(0))).status, 200);
+        assert_eq!(cp.counts(), (1, 1));
+    }
+
+    /// DENY: a tenant principal (tenant-home, holding an Active super-admin System binding) is `AUZ_DENIED`, CP-019
+    /// never asked.
+    #[test]
+    fn ttp_deny_a_tenant_principal() {
+        let d = Deps::new();
+        d.system_subject(Some([0x61; 16]), GEN);
+        d.system_bind(0x53, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+        let cp = Cp019::new(updated());
+        let rid = fresh();
+        assert_eq!(
+            send(&d, &cp, &put(rid, &good(), Some(0))),
+            refused(auz::AUZ_DENIED, rid)
+        );
+        assert_eq!(cp.counts(), (0, 0));
+    }
+
+    /// DENY before any grant, read or write (no admission view, no transaction, CP-019 never asked): no If-Match
+    /// (`ERR_PRECONDITION_REQUIRED`, the 428); a body below the XO's bar, one operator (two hosts of one domain), a
+    /// development test-clock source, `min_agreeing_sources` 1 or an IP literal (422 `MGT_FIELD_INVALID` naming the
+    /// rule). A stale If-Match reaches CP-019's compare-and-swap and its `Precondition` is 412 naming the current
+    /// generation, with no record. ALLOW beside them: the same super-admin with a good body.
+    #[test]
+    fn ttp_deny_no_if_match_a_stale_one_and_a_body_below_the_bar() {
+        let d = system_deps();
+        d.system_bind(0x54, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+        let cp = Cp019::new(updated());
+        let rid = fresh();
+        assert_eq!(
+            send(&d, &cp, &put(rid, &good(), None)),
+            refused(err::ERR_PRECONDITION_REQUIRED, rid)
+        );
+        let mut tc = good();
+        tc.sources.push(TimePolicySource {
+            id: "tc".into(),
+            kind: TimeSourceKind::DevelopmentTestClock as i32,
+            endpoint_ref: String::new(),
+            trust_anchor_ref: String::new(),
+        });
+        let below = [
+            (
+                "one operator",
+                policy(&["ptbtime1.ptb.de", "ptbtime2.ptb.de"]),
+            ),
+            ("test clock", tc),
+            (
+                "min 1",
+                TimePolicy {
+                    min_agreeing_sources: 1,
+                    ..good()
+                },
+            ),
+            ("ip literal", policy(&["192.0.2.1", "nts.netnod.se"])),
+        ];
+        for (why, body) in below {
+            let r = send(&d, &cp, &put(fresh(), &body, Some(0)));
+            assert_eq!(r.status, 422, "{why}");
+            let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(p["detail_code"], "MGT_FIELD_INVALID", "{why}");
+        }
+        assert_eq!(cp.counts(), (0, 0), "nothing asked of CP-019");
+        assert_eq!(
+            d.counts(),
+            (0, 0, 0),
+            "no admission view, no transaction, no read"
+        );
+        // a stale If-Match: CP-019's CAS answers the precondition with the current generation
+        let stale = Cp019::new(PolicyUpdate::Precondition { current: 3 });
+        let r = send(&d, &stale, &put(fresh(), &good(), Some(2)));
+        assert_eq!(r.status, 412);
+        assert!(String::from_utf8_lossy(&r.body).contains("current generation 3"));
+        assert!(r.audit_ref.is_empty());
+        assert_eq!(stale.counts(), (1, 0), "asked once, nothing recorded");
+        // PRESERVE
+        assert_eq!(send(&d, &cp, &put(fresh(), &good(), Some(0))).status, 200);
+        assert_eq!(cp.counts(), (1, 1));
+    }
+
+    /// CP-019's read as a fixed answer.
+    struct Stored(Option<TimePolicy>);
+    impl TimePolicyStore for Stored {
+        fn read_policy(&self) -> Result<Option<TimePolicy>, ErrorCode> {
+            Ok(self.0.clone())
+        }
+        fn update_policy(
+            &self,
+            _: MetadataScope,
+            _: u64,
+            _: TimePolicy,
+            _: PolicyEvent,
+        ) -> Result<PolicyUpdate, ErrorCode> {
+            Err(err::ERR_INTERNAL)
+        }
+    }
+
+    /// The read (`GET S/time-policy`, its decision the agent's): ALLOW CP-023's dispatch, 200 with the stored body and
+    /// its generation as the ETag revision. DENY: no policy stored is the concealed not-found; the host's or another
+    /// provider's dispatch, and another cluster's system scope, are concealed before any read.
+    #[test]
+    fn ttp_the_read_answers_the_stored_policy_and_its_generation() {
+        let d = Deps::new();
+        let at3 = TimePolicy {
+            generation: 3,
+            ..good()
+        };
+        let get = |rid: [u8; 16]| DispatchRequest {
+            operation: crate::scc_metadata::time_policy::OP_TIME_POLICY_GET.into(),
+            body: Vec::new(),
+            if_match: None,
+            principal: None,
+            idempotency: None,
+            principal_state_generation: 0,
+            ..put(rid, &good(), None)
+        };
+        let rid = fresh();
+        let r = crate::scc_metadata::time_policy::answer_get(
+            &d,
+            &Stored(Some(at3.clone())),
+            &cp023(),
+            &rid,
+            &get(rid),
+        );
+        assert_eq!((r.status, r.etag_revision), (200, Some(3)));
+        let body: TimePolicy = nv_stx_metadata::records::publication::decode_body(&r.body).unwrap();
+        assert_eq!(body, at3);
+        let r = crate::scc_metadata::time_policy::answer_get(
+            &d,
+            &Stored(None),
+            &cp023(),
+            &rid,
+            &get(rid),
+        );
+        assert_eq!(r, refused(err::ERR_CONCEALED_NOT_FOUND, rid));
+        let cp018 = Origin::Provider {
+            code: nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-018".into(),
+            release_digest: [0xc2; 32],
+        };
+        for origin in [Origin::Host, cp018] {
+            let r = crate::scc_metadata::time_policy::answer_get(
+                &d,
+                &Stored(Some(at3.clone())),
+                &origin,
+                &rid,
+                &get(rid),
+            );
+            assert_eq!(r, refused(err::ERR_CONCEALED_NOT_FOUND, rid));
+        }
+        let mut other = get(rid);
+        other.target_chain[0].id = vec![0x0a; 16];
+        let r = crate::scc_metadata::time_policy::answer_get(
+            &d,
+            &Stored(Some(at3)),
+            &cp023(),
+            &rid,
+            &other,
+        );
+        assert_eq!(r, refused(err::ERR_CONCEALED_NOT_FOUND, rid));
+    }
+
+    /// DENY: the host's dispatch reaching the handler anyway is refused by the kernel's evaluate read grant (concealed),
+    /// before any read; CP-019 is never asked.
+    #[test]
+    fn ttp_deny_a_dispatch_that_is_not_cp023s() {
+        let d = system_deps();
+        d.system_bind(0x55, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+        let cp = Cp019::new(updated());
+        let rid = fresh();
+        let r = answer_put(
+            &d,
+            &cp,
+            &Origin::Host,
+            &rid,
+            &put(rid, &good(), Some(0)),
+            clock(),
+            Some(2),
+        );
+        assert_eq!(r, refused(err::ERR_CONCEALED_NOT_FOUND, rid));
+        assert_eq!(cp.counts(), (0, 0));
+    }
+}

@@ -469,6 +469,13 @@ impl Flat {
                         x.expected_fencing_counter,
                     );
                 }
+                Some(Details::LkTimePolicyUpdated(x)) => {
+                    let p = f.m("details.lk_time_policy_updated");
+                    f.u(&format!("{p}old_generation"), x.old_generation);
+                    f.u(&format!("{p}new_generation"), x.new_generation);
+                    f.u(&format!("{p}source_count"), u64::from(x.source_count));
+                    f.u(&format!("{p}operator_count"), u64::from(x.operator_count));
+                }
                 Some(Details::ConSourceChanged(x)) => {
                     let p = f.m("details.con_source_changed");
                     f.b(&format!("{p}source_id"), &x.source_id);

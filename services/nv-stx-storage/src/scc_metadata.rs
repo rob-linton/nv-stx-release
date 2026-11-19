@@ -200,6 +200,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             ingress_groups::put::OP_INGRESS_GROUP_PUT,
         ),
+        // (SEAM-06 §3.15.5) the trusted-time policy's read and change (nv-stx5's SEAM-03 ruling of 20 November 2026; the
+        // kernel mints the change's evaluate read grant and its write grant for CP-023 only)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            time_policy::OP_TIME_POLICY_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            time_policy::OP_TIME_POLICY_PUT,
+        ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1752,6 +1764,19 @@ impl MetadataHandler for ProductHandler {
                 nv_stx_kernel_clock::read(),
                 self.boot_epoch,
             ),
+            // (SEAM-06 §3.15.5) admitted for CP-023 only (`allowed`, rechecked by the handler; the change's two kernel mints)
+            time_policy::OP_TIME_POLICY_GET => {
+                time_policy::answer_get(self, self, origin, &id, request)
+            }
+            time_policy::OP_TIME_POLICY_PUT => time_policy::answer_put(
+                self,
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+                self.boot_epoch,
+            ),
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
                 self.membership_declare(AdminOp::Declare, &id, request)
@@ -1954,6 +1979,8 @@ mod ingress_groups;
 mod membership;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard
 mod test_clock_frontier;
+// (SEAM-06 §3.15.5) the trusted-time policy's read and change
+pub(crate) mod time_policy;
 // test-clock slice (c): the development test clock's script set, read and clear (the sampler's tests drive it too)
 pub(crate) mod test_clock_script;
 

@@ -163,13 +163,16 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     id[14] = 0x01;
     id[15] = 0x01;
     assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
-    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant, exactly these two
+    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant; (SEAM-06 §3.15.5, nv-stx7's
+    // ruling of 20 November 2026) and the time policy's read and change, exactly these four
     const GRANT: &str = "mgmt:system.role_bindings.create";
+    const TP_READ: &str = "mgmt:system.time_policy.read";
+    const TP_UPDATE: &str = "mgmt:system.time_policy.update";
     let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
     assert_eq!(rust.name, "system.super-admin");
     assert_eq!(rust.scope_kind.as_str(), "system");
     assert!(rust.system_only);
-    assert_eq!(rust.actions, [LIMITS, GRANT]);
+    assert_eq!(rust.actions, [LIMITS, GRANT, TP_READ, TP_UPDATE]);
     let roles = load("roles-builtin.v1.json");
     let row = roles["roles"]
         .as_array()
@@ -180,7 +183,10 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     assert_eq!(row["id"], "00000000000000000000000000000101");
     assert_eq!(row["scope_kind"], "system");
     assert_eq!(row["system_only"], true);
-    assert_eq!(row["actions"], serde_json::json!([LIMITS, GRANT]));
+    assert_eq!(
+        row["actions"],
+        serde_json::json!([LIMITS, GRANT, TP_READ, TP_UPDATE])
+    );
     assert!(
         !row["actions"]
             .as_array()

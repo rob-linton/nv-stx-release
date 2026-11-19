@@ -311,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
         (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
+        (kinds::LK_TIME_POLICY_UPDATED, &LEAF),
         (kinds::TOP_MEMBERSHIP_CHANGED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
@@ -434,6 +435,7 @@ fn member_number(d: &Details) -> u32 {
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
         Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
+        Details::LkTimePolicyUpdated(_) => kinds::LK_TIME_POLICY_UPDATED,
         Details::TopMembershipChanged(_) => kinds::TOP_MEMBERSHIP_CHANGED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
@@ -1613,6 +1615,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 b.expected_fencing_counter >= 1,
                 "details.expected_fencing_counter",
+            )
+        }
+        Details::LkTimePolicyUpdated(t) => {
+            // SEAM-18 INV-TEL-54: (SEAM-06 §3.15.5, nv-stx3's ruling) the generations and the counts only; one step,
+            // at most 16 sources, and the bar's two independent operators
+            ensure(
+                t.old_generation.checked_add(1) == Some(t.new_generation),
+                "details.new_generation",
+            )?;
+            ensure((1..=16).contains(&t.source_count), "details.source_count")?;
+            ensure(
+                (2..=t.source_count).contains(&t.operator_count),
+                "details.operator_count",
             )
         }
         Details::ConSourceChanged(c) => {

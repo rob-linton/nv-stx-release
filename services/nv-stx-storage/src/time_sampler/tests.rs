@@ -22,7 +22,8 @@ impl MonotonicClock for Clock {
 /// An in-memory store holding a policy and a frontier record; every CAS is checked against the stored bytes as CP-019
 /// checks it (exact bytes), and recorded.
 struct Store {
-    policy: Option<TimePolicy>,
+    /// The stored policy (a test moves it to model an operator's `PATCH S/time-policy`).
+    policy: Mutex<Option<TimePolicy>>,
     frontier: Mutex<Option<(TimeFrontier, u64)>>,
     cas: Mutex<Vec<(Option<Vec<u8>>, TimeFrontier)>>,
     lose_next: Mutex<bool>,
@@ -42,7 +43,7 @@ impl TimeStore for &Store {
         let f = self.frontier.lock().unwrap().clone();
         Ok(TimeStateRead {
             read_ts: 1,
-            policy: self.policy.clone().map(|p| (p, 1)),
+            policy: self.policy.lock().unwrap().clone().map(|p| (p, 1)),
             frontier_raw: f.as_ref().map(bytes),
             frontier: f,
         })
@@ -104,7 +105,7 @@ fn policy() -> TimePolicy {
 
 fn store(policy: Option<TimePolicy>) -> Store {
     Store {
-        policy,
+        policy: Mutex::new(policy),
         frontier: Mutex::new(None),
         cas: Mutex::new(Vec::new()),
         lose_next: Mutex::new(false),
@@ -704,4 +705,57 @@ fn tclk_c_deny_an_ended_epoch_with_an_unreadable_store_is_never_test_clock() {
     let now = time.now();
     assert!(!matches!(now, Ok((_, TimeQuality::TestClock))), "{now:?}");
     assert!(now.is_err(), "{now:?}");
+}
+
+/// SEAM-06 §3.15.3 (`Qualified --> Qualifying: time policy generation changed`; §3.15.5: any change sets every node to
+/// `Qualifying`). ALLOW: two agreeing sources qualify at generation 1. Then an operator's change stores generation 2
+/// naming one of those sources and one unreachable one: at the next tick the evaluator is rebuilt for generation 2 and
+/// is `Qualifying`, not `Qualified`, and the request path's handle refuses time, although source `a`, sampled under
+/// generation 1, still answers (no old sample carries over). PRESERVE: a generation-2 policy whose sources answer
+/// re-qualifies from fresh samples on the following tick.
+#[test]
+fn ttp_a_policy_generation_change_requalifies_from_fresh_samples() {
+    let s = store(Some(policy()));
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let (mut t, status) = sampler(&s, vec!["c"], &clock);
+    let time = t.time();
+    t.tick();
+    assert!(
+        status.text().starts_with("time=qualified policy_gen=1"),
+        "{}",
+        status.text()
+    );
+    assert!(time.now().is_ok());
+    // the operator's change: generation 2, sources a and c (c unreachable)
+    let mut g2 = policy();
+    g2.generation = 2;
+    g2.sources[1].id = "c".into();
+    g2.sources[1].endpoint_ref = "c.example:4460".into();
+    *s.policy.lock().unwrap() = Some(g2);
+    clock.0.store(2_000_000_000, Ordering::SeqCst);
+    t.tick();
+    assert!(
+        status
+            .text()
+            .starts_with("time=qualifying policy_gen=2 sampled=1/2"),
+        "{}",
+        status.text()
+    );
+    assert!(
+        time.now().is_err(),
+        "not Qualified until fresh samples agree"
+    );
+    // PRESERVE: generation 3 back on two answering sources re-qualifies from fresh samples
+    let mut g3 = policy();
+    g3.generation = 3;
+    *s.policy.lock().unwrap() = Some(g3);
+    clock.0.store(3_000_000_000, Ordering::SeqCst);
+    t.tick();
+    assert!(
+        status.text().starts_with("time=qualified policy_gen=3"),
+        "{}",
+        status.text()
+    );
+    assert!(time.now().is_ok());
 }

@@ -12,6 +12,7 @@
 pub mod billing;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
+// (SEAM-06 §3.15.5) the cluster trusted-time policy read and change
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;
@@ -22,5 +23,6 @@ pub mod security_profile;
 /// S4.2-C: `POST /v1/system/role-bindings`, one System `system.super-admin` binding (CP-019 decides and writes it).
 pub mod system_role_bindings;
 pub mod tenant_installation;
+pub mod time_policy;
 
 pub use provider::serve_listener;

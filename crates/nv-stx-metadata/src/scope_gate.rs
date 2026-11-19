@@ -316,6 +316,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::SystemRoleBindingAdmin
+            | ScopePurpose::TimePolicyWrite
     )
 }
 
@@ -367,6 +368,11 @@ pub fn family_admitted(
     use FamilyOp::{Delete, Get, Put, Scan};
     if !restricts(purpose) {
         return true;
+    }
+    if purpose == ScopePurpose::TimePolicyWrite {
+        // SEAM-03 INV-MD-02: (SEAM-06 §3.15.5, nv-stx5's condition 4) the TimePolicy change is CP-019's raw-key
+        // transaction (`time_state::update_time_policy`), never a scoped store path: nothing through the gate
+        return false;
     }
     if purpose == ScopePurpose::ClusterBootstrap {
         // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch (nv-stx5, Q1) and (P9 9b-3, nv-stx5's
@@ -2055,7 +2061,9 @@ impl ScopeGate {
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::IngressGroups
             // (S5.8 slice 2) the write's commit is self-marked (the dispatch's CommitId)
-            | ScopePurpose::IngressGroupsWrite => Err(violation()),
+            | ScopePurpose::IngressGroupsWrite
+            // (SEAM-06 §3.15.5) the TimePolicy change writes nothing through the gate
+            | ScopePurpose::TimePolicyWrite => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

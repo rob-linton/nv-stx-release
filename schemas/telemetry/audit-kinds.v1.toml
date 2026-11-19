@@ -1305,6 +1305,21 @@ details_schema = "none"
 owner_seam     = "SEAM-06"
 arch_source    = "MVP §7 L560 (one owner); SEAM-06 §3.7 (acquire by anyone else), §3.19 (A1, denials included)"
 
+# SEAM-06 §3.15.5 `PATCH S/time-policy` (nv-stx3's SEAM-18 ruling of 20 November 2026: code 0x00030007, ledger row 144):
+# a super administrator replaced the cluster's trusted-time policy. Written by CP-019 on the infrastructure T2 stream
+# (partition 0) inside the policy's own compare-and-swap transaction, so the change and its record commit together or
+# not at all; an unchanged body, and every refused PATCH (403, 412, 422, 428), write none. Actor the request's principal,
+# target the system, `action` 144 (the route's `audit_code`). Details: the generation before and after, and how many
+# sources and distinct operators the stored policy names; never a source's id, endpoint, trust anchor or operator name.
+[[kind]]
+code           = 0x00030007
+name           = "lk.time_policy.updated"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#LkTimePolicyUpdated"
+owner_seam     = "SEAM-06"
+arch_source    = "MVP §7 L552 (trusted time is persisted, quorum-backed policy); ADMIN §9.4 L313 (time policy); SEAM-06 §3.15.5 (PATCH audited), §3.19; SEAM-18 §3.7 T2"
+
 # WP-D3-29 task 2 slice 1 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026; code first, the seam row in the docs PR):
 # an administrator created, updated or deleted a package source (`/v1/system/package-sources`, action 34), written in
 # the console store's batch with the source, before the answer. Replaces the interim legacy 0xC00C string-kind record.

@@ -1127,7 +1127,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
     // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
     // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin), S4.2-C's System super-admin grant
-    // (ProductAdmin) and S2.7's plugin binding create, enable, disable and read (ProductAdmin). By name, one
+    // (ProductAdmin), S2.7's plugin binding create, enable, disable and read (ProductAdmin) and SEAM-06 §3.15.5's time
+    // policy read and change (ProductAdmin). By name, one
     // "METHOD path" per line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
@@ -1142,10 +1143,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
         "GET /v1/system/membership",
+        "GET /v1/system/time-policy",
         "GET /v1/tenants/{tenant_id}/limits",
         "GET /v1/tenants/{tenant_id}/usage",
         "PATCH /v1/namespaces/{namespace_id}/limits",
         "PATCH /v1/namespaces/{namespace_id}/security-profile",
+        "PATCH /v1/system/time-policy",
         "PATCH /v1/tenants/{tenant_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",

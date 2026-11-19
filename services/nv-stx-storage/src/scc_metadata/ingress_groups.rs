@@ -44,7 +44,7 @@ fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 }
 
 /// The origin as the kernel's mint takes it.
-fn origin_ref(origin: &Origin) -> DispatchOriginRef<'_> {
+pub(super) fn origin_ref(origin: &Origin) -> DispatchOriginRef<'_> {
     match origin {
         Origin::Host => DispatchOriginRef::Host,
         Origin::Provider { code, provider, .. } => DispatchOriginRef::Provider {

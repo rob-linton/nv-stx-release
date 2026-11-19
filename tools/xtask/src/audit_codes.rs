@@ -159,6 +159,9 @@ pub const CODES: &[(u32, &str)] = &[
     // /dev/v1/sessions/{ds}/cards/{nd}/test-clock, the action of the card agent's mgt.devmode.test_clock_script_set
     // record. 137-139 are on open PR branches (lane nv-stx8's re-check, 20 November 2026)
     (143, "dev.sessions.cards.test_clock.set"),
+    // (SEAM-06 §3.15.5; nv-stx3's SEAM-18 ruling of 20 November 2026, ledger row 144) PATCH /v1/system/time-policy, the
+    // action of CP-019's lk.time_policy.updated record
+    (144, "system.time_policy.update"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

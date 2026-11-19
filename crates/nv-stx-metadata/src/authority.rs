@@ -37,6 +37,7 @@ use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
 use nv_stx_types::context::SystemRoleBindingGrant;
 use nv_stx_types::context::TenantInstallationGrant;
+use nv_stx_types::context::TimePolicyWriteGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
 use nv_stx_types::id::BucketId;
@@ -375,6 +376,15 @@ pub enum ScopePurpose {
     /// [`MetadataScope::for_admin_audit`], [`GuardedTxn::join_admin_audit`]). Every other family, key, range read,
     /// delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
     IngressGroupsWrite = 46,
+    /// (SEAM-06 §3.15.5 `PATCH S/time-policy`; SEAM-03 owner nv-stx5's ruling of 20 November 2026, condition 4; 54: 47-53
+    /// are held by open branches on 20 November 2026, pending the owner's confirmation) CP-023's TimePolicy change under
+    /// a kernel-minted [`TimePolicyWriteGrant`] ([`MetadataScope::for_time_policy_write`]), minted only on the storage
+    /// path that has already decided `mgmt:system.time_policy.update`. It is the authority of CP-019's
+    /// `time_state::update_time_policy` (a CP-019-internal raw-key transaction on infrastructure `0x0F` and the
+    /// infrastructure audit stream, nv-stx's ruling (b) of 10 November 2026), which refuses every other purpose before any
+    /// transaction. Through the scope gate it reaches nothing: every family, key, range read, write, delete and marker is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    TimePolicyWrite = 54,
     /// (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling of 14 November 2026) A tenant root's tenant installation
     /// create ([`MetadataScope::for_installation_admin`], from a kernel-minted `TenantInstallationGrant`): an
     /// Administrative scope of the grant's tenant that reaches only one TenantInstallation `0x07` row of that tenant
@@ -1703,6 +1713,43 @@ impl MetadataScope {
             ingress_write: Some(facts),
             ..Self::cluster_session_read(deadline)
         }
+    }
+
+    /// (SEAM-06 §3.15.5; nv-stx5's SEAM-03 ruling of 20 November 2026, condition 4) The `TimePolicyWrite` scope of a
+    /// kernel-minted [`TimePolicyWriteGrant`] (consumed: one grant, one dispatch): infrastructure domain, no tenant or
+    /// namespace, the grant's principal as the change's actor ([`MetadataScope::time_policy_writer`]) and the grant's
+    /// deadline. CP-019's `update_time_policy` takes it; the scope gate admits nothing under it.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_time_policy_write(grant: TimePolicyWriteGrant) -> Self {
+        Self::time_policy_write(grant.principal(), grant.deadline())
+    }
+
+    /// A test `TimePolicyWrite` scope that no kernel minted, as [`MetadataScope::for_time_policy_write`] builds one.
+    /// `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_time_policy_write(writer: PrincipalId, deadline: Deadline) -> Self {
+        Self::time_policy_write(writer, deadline)
+    }
+
+    fn time_policy_write(writer: PrincipalId, deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Infrastructure,
+            purpose: ScopePurpose::TimePolicyWrite,
+            binding_subject: Some(writer),
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (SEAM-06 §3.15.5) A `TimePolicyWrite` scope's actor, the principal whose System write was allowed: `Some` only for
+    /// an infrastructure `TimePolicyWrite` scope with no tenant or namespace (every product one); `None` for every other
+    /// scope.
+    pub fn time_policy_writer(&self) -> Option<PrincipalId> {
+        let ok = self.purpose == ScopePurpose::TimePolicyWrite
+            && self.domain == DomainClass::Infrastructure
+            && self.tenant.is_none()
+            && self.namespace.is_none();
+        self.binding_subject.filter(|_| ok)
     }
 
     /// (S5.8 slice 2; nv-stx5's SEAM-03 ruling (B), "the first wired mutator") The product `AdminAudit` scope of the

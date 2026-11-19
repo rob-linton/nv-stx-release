@@ -193,6 +193,13 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroupsWrite {
         return s58_writes::write_scope();
     }
+    // (SEAM-06 §3.15.5) the time policy's change always names its writer, as its product constructor does
+    if purpose == ScopePurpose::TimePolicyWrite {
+        return MetadataScope::for_test_time_policy_write(
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            deadline(),
+        );
+    }
     // (S4.2-C) the System grant's scope, as its product constructor builds it
     if purpose == ScopePurpose::SystemRoleBindingAdmin {
         return MetadataScope::for_test_system_role_binding_admin(
@@ -1495,6 +1502,7 @@ every_purpose! {
     RoleBindingAdmin,
     RoleBindingRead,
     SystemRoleBindingAdmin,
+    TimePolicyWrite,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -2046,4 +2054,36 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     }
     // harness: every other purpose was tried with both operations
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
+}
+
+/// (SEAM-06 §3.15.5; nv-stx5's condition 4) The `TimePolicyWrite` scope reaches nothing through the gate: every family
+/// of every domain, by every operation, is refused, and so is its marker. Its writer is named only by its own purpose:
+/// ALLOW the product-shaped scope's [`MetadataScope::time_policy_writer`]; DENY every other purpose's (`None`).
+#[test]
+fn ttp_the_time_policy_write_scope_reaches_nothing_through_the_gate_and_only_it_names_a_writer() {
+    for domain in DOMAINS {
+        for family in 0u8..=0xFF {
+            for op in OPS {
+                assert!(
+                    !family_admitted(ScopePurpose::TimePolicyWrite, domain, family, op),
+                    "{domain:?} {family:#04x} {op:?}"
+                );
+            }
+        }
+    }
+    let s = scope(ScopePurpose::TimePolicyWrite, 1);
+    assert_eq!(
+        s.time_policy_writer().map(|p| *p.as_bytes()),
+        Some([0xA1; 16])
+    );
+    let mut others = 0usize;
+    for p in EVERY_PURPOSE
+        .into_iter()
+        .filter(|p| *p != ScopePurpose::TimePolicyWrite)
+    {
+        assert!(scope(p, 1).time_policy_writer().is_none(), "{p:?}");
+        others += 1;
+    }
+    // harness: every other purpose was asked
+    assert_eq!(others, EVERY_PURPOSE.len() - 1);
 }

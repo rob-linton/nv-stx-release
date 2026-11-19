@@ -2760,6 +2760,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "FrontendConfigView",
     ),
     ("system.ingress_groups.update", "IngressGroupView"),
+    ("system.time_policy.get", "TimePolicyView"),
+    ("system.time_policy.update", "TimePolicyView"),
     ("system.membership.get", "MembershipView"),
     ("system.membership.members.declare", "MembershipDeclared"),
     ("system.membership.members.drain", "MembershipMemberChanged"),

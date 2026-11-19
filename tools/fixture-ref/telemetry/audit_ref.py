@@ -955,6 +955,10 @@ def validate_member(name, m):
         r = m.get("reason", "").encode()
         need(1 <= len(r) <= 1024 and all(0x20 <= c <= 0x7e for c in r), "details.reason")
         need(m.get("expected_fencing_counter", 0) >= 1, "details.expected_fencing_counter")
+    elif name == "lk_time_policy_updated":  # SEAM-06 §3.15.5 (nv-stx3's ruling): generations and counts only
+        need(m.get("new_generation", 0) == m.get("old_generation", 0) + 1, "details.new_generation")
+        need(1 <= m.get("source_count", 0) <= 16, "details.source_count")
+        need(2 <= m.get("operator_count", 0) <= m.get("source_count", 0), "details.operator_count")
     elif name == "con_source_changed":
         need(id16(m.get("source_id", b"")), "details.source_id")
         need(m.get("change", 0) in (1, 2, 3), "details.change")
@@ -1193,6 +1197,9 @@ K_TEST_CLOCK_FRONTIER_DISCARDED = 0x0007001F
 # test-clock slice (c): the card agent's J1 record of an accepted dev.test_clock.set, after storage's answer and before
 # the route's; action 143 dev.sessions.cards.test_clock.set (SEAM-17 MGT audit_code, the console's PUT D/cards/{nd}/test-clock)
 K_TEST_CLOCK_SCRIPT_SET, DEV_SESSIONS_CARDS_TEST_CLOCK_SET = 0x00070022, 143
+# SEAM-06 §3.15.5: PATCH /v1/system/time-policy's T2 record, CP-019's in the policy's own CAS transaction (the
+# infrastructure stream), action 144 system.time_policy.update (nv-stx3's ruling, 20 November 2026)
+K_TIME_POLICY_UPDATED, SYSTEM_TIME_POLICY_UPDATE = 0x00030007, 144
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
@@ -2140,6 +2147,18 @@ def goldens():
               details={"mgt_devmode_test_clock_script_set": {"node": NODE, "epoch": 3, "step_count": 2,
                                                              "offset_ms": -5}})
     g["kind-mgt-devmode-test-clock-script-set"] = ev
+    # SEAM-06 §3.15.5: CP-019 replaces TimePolicy generation 3 with 4 for a super administrator's PATCH
+    # /v1/system/time-policy, its T2 record appended in the policy's CAS transaction (the infrastructure stream,
+    # partition 0); actor the dispatch's principal, target the system, action 144, the generations and the counts only
+    ev = base(144, K_TIME_POLICY_UPDATED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "time_policy"},
+              action=SYSTEM_TIME_POLICY_UPDATE,
+              details={"lk_time_policy_updated": {"old_generation": 3, "new_generation": 4, "source_count": 3,
+                                                  "operator_count": 2}})
+    g["kind-lk-time-policy-updated"] = ev
     # S5.8 slice 2: CP-019 replaces ingress group record revision 1 with 2 for an infrastructure administrator's PUT
     # /v1/system/ingress-groups/{ingress_group_id}, its T2 record appended in the write's transaction (the system's
     # stream, partition 0); actor the dispatch's principal, target the group, action 136, the revisions in field 16 and
@@ -2868,6 +2887,15 @@ def refusals(g):
                lambda e, reason=reason: e["details"]["lk_writer_lock_broken"].update(reason=reason))
     mutate("refuse-lk-broken-counter-zero", "kind-lk-writer-lock-broken", "Invalid(details.expected_fencing_counter)",
            lambda e: e["details"]["lk_writer_lock_broken"].update(expected_fencing_counter=0))
+    # SEAM-06 §3.15.5: a time-policy record skipping a generation, naming no or 17 sources, or one operator
+    tpu = "lk_time_policy_updated"
+    mutate("refuse-lk-time-policy-generation-skip", "kind-lk-time-policy-updated", "Invalid(details.new_generation)",
+           lambda e: e["details"][tpu].update(new_generation=5))
+    for n, count in (("zero", 0), ("seventeen", 17)):
+        mutate(f"refuse-lk-time-policy-sources-{n}", "kind-lk-time-policy-updated", "Invalid(details.source_count)",
+               lambda e, count=count: e["details"][tpu].update(source_count=count))
+    mutate("refuse-lk-time-policy-one-operator", "kind-lk-time-policy-updated", "Invalid(details.operator_count)",
+           lambda e: e["details"][tpu].update(operator_count=1))
     for n, change in (("zero", 0), ("four", 4)):
         mutate(f"refuse-source-change-{n}", "kind-con-source-changed", "Invalid(details.change)",
                lambda e, change=change: e["details"]["con_source_changed"].update(change=change))
