@@ -310,8 +310,10 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         self.requests.len()
     }
 
-    /// As [`Self::gate_configured`], for the request `ctx` (S3.8 correlated state): the gate is sent the request's
-    /// correlation and reaches its context, opened here when it has none; `ctx`'s object key is the failpoints' key.
+    /// As [`Self::gate_configured`], for the request `ctx` (S3.8 correlated state): a `put.admit` is sent the request's
+    /// correlation and reaches its context, opened here when it has none; any other gate (a GET's `get.admit`, which no
+    /// pre-publish follows) opens none, so it never takes a slot from a PUT in flight. `ctx`'s object key is the
+    /// failpoints' key.
     ///
     /// # Errors
     /// As [`Self::gate`].
@@ -324,7 +326,9 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        let request = self.requests.open(correlation_of(ctx));
+        let request = (hook.name() == "put.admit")
+            .then(|| self.requests.open(correlation_of(ctx)))
+            .flatten();
         self.gate_on(key, config, object_key(ctx), hook, input, deadline, request)
     }
 
