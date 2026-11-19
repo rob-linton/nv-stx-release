@@ -1854,6 +1854,12 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self.path.meters
     }
 
+    /// Diagnostics only (no decision reads it): the GET lease pool's counters and the read path's free stream slots
+    /// now, for the host's log line when a GET is refused [`GetError::Backpressure`].
+    pub fn backpressure_view(&self) -> (nv_stx_kernel::resources::buffers::PoolStats, usize) {
+        (self.pool.stats(), self.path.free_streams())
+    }
+
     /// The engine's health: `Ready` while every read-path stage has a live worker (`pipeline::health`).
     /// nv-stx-storage's readiness bridge (`src/engines.rs`, D9 EXEC E2a) maps it onto the SEAM-19 `DataReady`; since
     /// slice E2b storage hosts this engine over its one open pool (`src/pools.rs`).

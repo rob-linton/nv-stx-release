@@ -144,8 +144,9 @@ allowed-literals = [
 # acceptor tests and nv-stx-lb's bed session and admission tests (#584, P5-3c-2: `admission/fixtures.rs` and
 # `session/tests.rs`, both #[cfg(test)]). Nothing chains to it (`bed-test-pki = ["bed-files"]` points the other way).
 # WP-M0-20 task 4c slice 2d: and nv-stx-agent's #[cfg(test)] KMS relay tests (`mgmt/kms_relay/tests.rs`: CP-023's and
-# other svc leaves presented to agent.mgmt over mutual TLS, SEAM-13 §3.13.1)
-"nv-stx-identity/bed-test-pki" = ["nv-stx-storage", "nv-stx-lb", "nv-stx-agent"]
+# other svc leaves presented to agent.mgmt over mutual TLS, SEAM-13 §3.13.1). S5.4 slice 3: and nv-stx-verifier's
+# integration test of the production serve (`tests/verifier_prod_serve_e2e.rs`: the operator-provisioned leaf files)
+"nv-stx-identity/bed-test-pki" = ["nv-stx-storage", "nv-stx-lb", "nv-stx-agent", "nv-stx-verifier"]
 # 0.58: PlatformProber::bed_probe_root, the agent's prober under an injected root plus the test-only card-facts file
 # (SEAM-19 §3.12, §3.27; WP-D0-04 tasks 1-2). No grantee: the agent is a binary, so the feature is enabled only from
 # the cargo command line for its own tests; `xtask dist` refuses it and the agent refuses it without debug_assertions

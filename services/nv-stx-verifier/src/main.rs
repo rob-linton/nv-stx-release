@@ -2,21 +2,24 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //!
-//! Subcommands (S4.17, WP-D3-17 slice 1): `serve` (`verifier.api` for a development trust domain, module `serve`, feature `dev-host-verifier` only) and
-//! `worker` (the keyless verification child the server starts, [`worker`]; never started by a caller). With no
+//! Subcommands (S4.17, WP-D3-17 slice 1; S5.4 slice 3): `serve` (`verifier.api`, module `serve`) and `worker` (the
+//! keyless verification child the development server starts, [`worker`]; never started by a caller). With no
 //! subcommand it links the providers and exits, as before.
 //!
-//! **The host development verifier is feature-gated (operator ruling q74 (c), 9 November 2026: "The DEV identity
-//! root's private key stays on the card only; no copy is ever placed on the fsp01 host or anywhere else").** `serve`
-//! loads a WP-D0-08 development root from `--dir`, issues its own leaf and service leaves from it, and its self-approval
-//! guard refuses its own node, so it can admit a card only when it runs off that card with a copy of the card's root:
-//! exactly what q74 (c) forbids. The `serve` module is therefore compiled only under the cargo feature
+//! **Two modes of `serve` (S5.4 slice 3, WP-D4-04 task 0).** The *production* mode is in every build: the
+//! operator-provisioned `verifier` leaf and key files, `--member-key`, a required journal (`--journal-raft DIR` or
+//! `--journal FILE`), and the revocation feed served from that journal with the `--associations` approvals (SIGHUP
+//! reload). It refuses every admission request: nothing is admitted before the bootstrap ceremony (WP-D4-04 task 2).
+//! The *development* mode (`serve::dev`) is feature-gated (operator ruling q74 (c), 9 November 2026: "The DEV identity
+//! root's private key stays on the card only; no copy is ever placed on the fsp01 host or anywhere else"): it loads a
+//! WP-D0-08 development root from `--dir`, issues its own leaf and service leaves from it, and admits cards, which off
+//! the card needs a copy of the card's root, exactly what q74 (c) forbids. It is compiled only under the cargo feature
 //! `dev-host-verifier`, which is not in `default` or `generic`, is enabled by no other feature and no dependency edge,
 //! and is a `nv_stx_build::graph::forbidden_feature`, so `xtask dist` refuses it in every artifact (SEAM-01
-//! INV-WS-15). A build without it has no code path that reads a development root or issues a leaf from one: `serve`
-//! refuses at start, before reading any argument, with exit 78 (`CONFIG`) and `ID_DEVELOPMENT_MODE_FORBIDDEN`. The
-//! keyless `worker` and the provider registration are in every build. The on-card agent's own development root
-//! (`nv-stx-agent` `devmode`) stays on its card and is not affected.
+//! INV-WS-15). A build without it has no code path that reads a development root or issues a leaf from one: a
+//! development-only argument makes `serve` exit 78 (`CONFIG`) with `ID_DEVELOPMENT_MODE_FORBIDDEN` before any file
+//! is read. The provider registration is in every build. The on-card agent's own development root (`nv-stx-agent`
+//! `devmode`) stays on its card and is not affected.
 //!
 //! **Attestation providers (SEAM-13 0.25; SEAM-16 §3.19.6).** At start the verifier links the attestation providers
 //! its features select and registers each against SEAM-13's static format table. A refused registration stops it
@@ -26,12 +29,12 @@
 
 use std::process::ExitCode;
 
-// q74 (c): the revocation feed is published only by the feature-gated `serve`; its unit tests run in every test build
-#[cfg(any(test, feature = "dev-host-verifier"))]
-#[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
+// the revocation feed `serve` publishes, in both modes
 mod feed;
-// q74 (c): the development-root path (`DevRoot::load`, `DevRoot::issue_admitted`) exists only in this module
-#[cfg(feature = "dev-host-verifier")]
+// S5.4 (OD-ID-03 (a)): the verifier journal the feed is made durable in; required by the production `serve`
+mod journal;
+// q74 (c): the development-root path (`DevRoot::load`, `DevRoot::issue_admitted`) exists only in its feature-gated
+// submodule `serve::dev`
 mod serve;
 mod types;
 mod worker;
@@ -74,37 +77,22 @@ fn main() -> ExitCode {
     }
 }
 
-/// `serve` in a build without `dev-host-verifier`: refused at start, before any argument is read, so `--dir` is never
-/// opened (operator ruling q74 (c): the development root stays on its card).
-#[cfg(not(feature = "dev-host-verifier"))]
-fn serve_main(_args: &[String]) -> ExitCode {
-    use nv_stx_identity::evidence::IdCode;
-    use nv_stx_runtime::exit;
-    use std::io::Write as _;
-    const REASON: &str =
-        "this build has no host development verifier (cargo feature dev-host-verifier is off)";
-    let code = IdCode::DevelopmentModeForbidden.as_str();
-    tracing::error!(
-        code,
-        reason = REASON,
-        "nv-stx-verifier serve refused: q74: the development root stays on its card"
-    );
-    // the binary installs no tracing subscriber and nv-stx-runtime has no stderr helper, so the operator sees the
-    // code here: one line on stderr, nothing on stdout; a failed write changes nothing (the exit code still refuses)
-    let _ = writeln!(
-        std::io::stderr().lock(),
-        "nv-stx-verifier serve: {code}: q74: the development root stays on its card; {REASON}"
-    );
-    ExitCode::from(exit::CONFIG)
-}
-
-#[cfg(feature = "dev-host-verifier")]
+/// `serve`: the production mode in every build, the development mode only with `dev-host-verifier` (module `serve`).
+/// A development-only argument in a build without that feature is refused before anything else is checked or read,
+/// so `--dir` is never opened (operator ruling q74 (c): the development root stays on its card).
 fn serve_main(args: &[String]) -> ExitCode {
     use nv_stx_runtime::exit;
+    use std::io::Write as _;
     let args = match serve::parse_args(args) {
         Ok(a) => a,
-        Err(e) => {
+        Err(serve::ArgsError::DevelopmentOnly(flag)) => return refuse_development(flag),
+        Err(serve::ArgsError::Usage(e)) => {
             tracing::error!(reason = %e, "nv-stx-verifier serve: usage");
+            // no tracing subscriber is installed, so the reason also goes to stderr, one line
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "nv-stx-verifier serve: usage: {e}"
+            );
             return ExitCode::from(exit::USAGE);
         }
     };
@@ -121,7 +109,6 @@ fn serve_main(args: &[String]) -> ExitCode {
             tracing::error!(reason = %e, "nv-stx-verifier serve stopped");
             // no tracing subscriber is installed (above), so the reason also goes to stderr, one line: a failed bind
             // was otherwise a silent exit 78 (train 050803Z, the kms_relay e2e "exited before binding" with no log)
-            use std::io::Write as _;
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "nv-stx-verifier serve stopped: {e}"
@@ -129,6 +116,30 @@ fn serve_main(args: &[String]) -> ExitCode {
             ExitCode::from(exit::CONFIG)
         }
     }
+}
+
+/// A development-only argument (`flag`) in a build without `dev-host-verifier`: exit 78 (`CONFIG`) with
+/// `ID_DEVELOPMENT_MODE_FORBIDDEN`. Only `serve::parse_args` returns it, before any file is read.
+fn refuse_development(flag: &str) -> ExitCode {
+    use nv_stx_identity::evidence::IdCode;
+    use nv_stx_runtime::exit;
+    use std::io::Write as _;
+    const REASON: &str =
+        "this build has no host development verifier (cargo feature dev-host-verifier is off)";
+    let code = IdCode::DevelopmentModeForbidden.as_str();
+    tracing::error!(
+        code,
+        flag,
+        reason = REASON,
+        "nv-stx-verifier serve refused: q74: the development root stays on its card"
+    );
+    // the binary installs no tracing subscriber and nv-stx-runtime has no stderr helper, so the operator sees the
+    // code here: one line on stderr, nothing on stdout; a failed write changes nothing (the exit code still refuses)
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "nv-stx-verifier serve: {code}: {flag}: q74: the development root stays on its card; {REASON}"
+    );
+    ExitCode::from(exit::CONFIG)
 }
 
 #[cfg(test)]

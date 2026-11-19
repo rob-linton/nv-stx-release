@@ -34,6 +34,13 @@
 //! `via` actor's endpoint (address, SNI/Host, bucket) signed with its own actor's credentials; the probes run once per
 //! distinct endpoint (address and name); cleanup sends each left key's `DELETE` the way its `put` went.
 //!
+//! Probes: `s3-endpoint-reachable` runs once per distinct S3 endpoint ([`S3EndpointReachable`]);
+//! `mgmt-endpoint-reachable` once per management binding ([`MgmtEndpointReachable`]: TCP and a verified TLS
+//! handshake, nothing sent), recorded `mgmt-endpoint-reachable` or `mgmt-endpoint-reachable:<actor>`. A scenario with
+//! no S3 step may run with no S3 binding through [`run_mgmt_only`]: it then lists only `mgmt-endpoint-reachable`
+//! ([`check_probes`]), cleans up nothing (no S3 key exists) and its record's `topology` is `mgmt-endpoint` (card and
+//! role), its raw `endpoint` null.
+//!
 //! Management steps (`op = "mgmt"`): each is one request through [`crate::mgmt::HttpsClient`] to the management
 //! endpoint bound to its actor ([`MgmtBinding`], `--mgmt` or `--mgmt-actor`), on its own connection, with the bearer
 //! token read from a 0600 file. Before anything is sent, its placeholders are filled from `--var` ([`Options::vars`])
@@ -480,27 +487,110 @@ impl HealthProbe for S3EndpointReachable<'_> {
     }
 }
 
-/// Runs every probe against each endpoint in `eps`: (actor name, endpoint), the name `None` for the implicit actor.
-/// An actor's probe is recorded as `<probe>:<actor>`.
+/// [`Probe::MgmtEndpointReachable`]: a TCP connect and a TLS handshake that verifies the management endpoint (the
+/// [`HttpsClient`]'s own connect, under the run's `--ca`), within the timeout. Nothing is sent: no token, no request.
+pub struct MgmtEndpointReachable<'a> {
+    pub client: &'a HttpsClient,
+    pub timeout: Duration,
+}
+
+impl HealthProbe for MgmtEndpointReachable<'_> {
+    fn name(&self) -> &'static str {
+        "mgmt-endpoint-reachable"
+    }
+
+    #[allow(clippy::manual_async_fn)] // the trait's signature is `impl Future + Send`
+    fn probe(&self) -> impl std::future::Future<Output = ProbeResult> + Send {
+        async move {
+            match tokio::time::timeout(self.timeout, self.client.connect()).await {
+                Ok(Ok(mut c)) => {
+                    let _ = c.shutdown().await;
+                    ProbeResult::Healthy {}
+                }
+                Ok(Err(e)) => ProbeResult::Unreachable { transport: e },
+                Err(_) => ProbeResult::Unreachable {
+                    transport: format!("no TLS session within {:?}", self.timeout),
+                },
+            }
+        }
+    }
+}
+
+/// Refuses, before anything is sent, a run whose `[health]` lists a probe with no endpoint bound for it:
+/// `s3-endpoint-reachable` without the S3 binding (`s3_bound`), or `mgmt-endpoint-reachable` without a management
+/// binding (`--mgmt` or `--mgmt-actor`).
+pub fn check_probes(sc: &Scenario, s3_bound: bool, mgmt: &[MgmtBinding]) -> Result<(), String> {
+    for p in &sc.health.probes {
+        match p {
+            Probe::S3EndpointReachable if !s3_bound => {
+                return Err("[health] lists s3-endpoint-reachable but no S3 endpoint is bound \
+                     (--endpoint or --actor); a scenario with no S3 step probes mgmt-endpoint-reachable"
+                    .to_owned());
+            }
+            Probe::MgmtEndpointReachable if mgmt.is_empty() => {
+                return Err(
+                    "[health] lists mgmt-endpoint-reachable but no management endpoint is \
+                     bound (--mgmt or --mgmt-actor)"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Runs every probe: `s3-endpoint-reachable` against each endpoint in `eps` ((actor name, endpoint), the name `None`
+/// for the implicit actor), then `mgmt-endpoint-reachable` against each binding in `mgmt`. An actor's probe is
+/// recorded as `<probe>:<actor>`. A listed probe with nothing bound for it ([`check_probes`] refuses that up front) is
+/// recorded `Unreachable`, never skipped.
 async fn probes(
     sc: &Scenario,
     eps: &[(Option<&str>, &Endpoint)],
+    mgmt: &[MgmtBinding],
     timeout: Duration,
 ) -> Vec<ProbeRecord> {
+    let named = |base: &str, actor: Option<&str>| match actor {
+        None => base.to_owned(),
+        Some(a) => format!("{base}:{a}"),
+    };
+    let unbound = |name: &str, what: &str| ProbeRecord {
+        name: name.to_owned(),
+        result: ProbeResult::Unreachable {
+            transport: format!("no {what} endpoint is bound"),
+        },
+    };
+    let lists = |p: Probe| sc.health.probes.contains(&p);
     let mut out = Vec::new();
+    if lists(Probe::S3EndpointReachable) && eps.is_empty() {
+        out.push(unbound("s3-endpoint-reachable", "S3"));
+    }
     for (actor, ep) in eps {
         for p in &sc.health.probes {
-            let probe = match p {
-                Probe::S3EndpointReachable => S3EndpointReachable {
-                    endpoint: ep,
-                    timeout,
-                },
+            if *p != Probe::S3EndpointReachable {
+                continue;
+            }
+            let probe = S3EndpointReachable {
+                endpoint: ep,
+                timeout,
             };
             out.push(ProbeRecord {
-                name: match actor {
-                    None => probe.name().to_owned(),
-                    Some(a) => format!("{}:{a}", probe.name()),
-                },
+                name: named(probe.name(), *actor),
+                result: probe.probe().await,
+            });
+        }
+    }
+    if lists(Probe::MgmtEndpointReachable) {
+        if mgmt.is_empty() {
+            out.push(unbound("mgmt-endpoint-reachable", "management"));
+        }
+        for m in mgmt {
+            let probe = MgmtEndpointReachable {
+                client: &m.client,
+                timeout,
+            };
+            out.push(ProbeRecord {
+                name: named(probe.name(), m.actor.as_deref()),
                 result: probe.probe().await,
             });
         }
@@ -1182,6 +1272,7 @@ pub async fn run_actors(
 ) -> Result<RunOutput, String> {
     check_actors(sc, actors.iter().map(|a| a.name.as_str()))?;
     check_mgmt(sc, opts.mgmt.iter().map(|m| m.actor.as_deref()))?;
+    check_probes(sc, true, &opts.mgmt)?;
     let bound: Vec<(Option<&str>, Endpoint)> = actors
         .iter()
         .map(|a| (Some(a.name.as_str()), a.endpoint.clone()))
@@ -1189,7 +1280,26 @@ pub async fn run_actors(
     Ok(run_bound(sc, &bound, opts).await)
 }
 
-/// The run over `bound`: (actor name, endpoint), one `(None, ep)` entry for the implicit actor.
+/// Runs `sc`, a scenario with no S3 step ([`Scenario::has_s3_step`]), with no S3 binding: its `mgmt`, `ctl`, `fault`
+/// and `wait` steps only (WP-D4-02 task 3, a card that serves no S3). Refuses, before anything is sent, a scenario
+/// with an S3 step, a `[health]` that lists `s3-endpoint-reachable` or a probe with no endpoint bound
+/// ([`check_probes`]), and management bindings [`check_mgmt`] refuses. There is nothing to clean up (no S3 key), and
+/// the record's topology names the management endpoint (`mgmt-endpoint`), never an S3 endpoint the run never had.
+pub async fn run_mgmt_only(sc: &Scenario, opts: &Options) -> Result<RunOutput, String> {
+    if let Some((i, s)) = sc.steps.iter().enumerate().find(|(_, s)| s.op.is_s3()) {
+        return Err(format!(
+            "step {}: {} is an S3 step: bind the S3 endpoint (--endpoint, --creds, --bucket, or --actor)",
+            i + 1,
+            s.op.as_str()
+        ));
+    }
+    check_mgmt(sc, opts.mgmt.iter().map(|m| m.actor.as_deref()))?;
+    check_probes(sc, false, &opts.mgmt)?;
+    Ok(run_bound(sc, &[], opts).await)
+}
+
+/// The run over `bound`: (actor name, endpoint), one `(None, ep)` entry for the implicit actor, none for a scenario
+/// with no S3 step run without the S3 binding ([`run_mgmt_only`], which refuses an S3 step first).
 async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Options) -> RunOutput {
     // a step's actor's binding; the implicit actor (no name) has the only one
     let idx = |name: Option<&str>| bound.iter().position(|(n, _)| *n == name).unwrap_or(0);
@@ -1212,7 +1322,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     #[allow(clippy::disallowed_methods)]
     // the driver clock of the record (per SEAM-01 §3.20 `driver_clock`)
     let started = SystemTime::now();
-    let mut health_pre = probes(sc, &probed, opts.step_timeout).await;
+    let mut health_pre = probes(sc, &probed, &opts.mgmt, opts.step_timeout).await;
     // WP-D3-01 task 5: the standard probes join the scenario's own, before any step
     if let Some(h) = &opts.host_probes {
         health_pre.extend((h.0)().await);
@@ -1491,7 +1601,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         };
         cleanup.push(report);
     }
-    let mut health_post = probes(sc, &probed, opts.step_timeout).await;
+    let mut health_post = probes(sc, &probed, &opts.mgmt, opts.step_timeout).await;
     // WP-D3-01 task 5: and again after the cleanup
     if let Some(h) = &opts.host_probes {
         health_post.extend((h.0)().await);
@@ -1625,6 +1735,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     let run_id = format!("{}.{}.{}", sc.code, sc.name, amz_date(started));
     // the endpoint by role only: its address or name may be a lab IP, which evidence never carries
     let endpoint_raw = match bound {
+        // no S3 binding (`run_mgmt_only`): no S3 endpoint to describe
+        [] => serde_json::Value::Null,
         [(None, ep)] => serde_json::json!({ "bucket": ep.bucket, "region": ep.region }),
         _ => serde_json::json!({
             "region": bound.first().map(|(_, ep)| ep.region.as_str()),
@@ -1662,6 +1774,11 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     });
     let mut steps_raw = serde_json::to_vec_pretty(&raw).unwrap_or_default();
     steps_raw.push(b'\n');
+    let endpoint_role = if bound.is_empty() {
+        "mgmt-endpoint"
+    } else {
+        "s3-endpoint"
+    };
     let record = RunRecord {
         schema: RUN_RECORD.to_owned(),
         run_id: run_id.clone(),
@@ -1680,9 +1797,11 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         } else {
             Vec::new()
         },
+        // by role only, as the endpoint above; a run with no S3 binding names the management endpoint it did reach,
+        // never an S3 endpoint it never had
         topology: vec![NodeRef {
-            card: "s3-endpoint".to_owned(),
-            role: "s3-endpoint".to_owned(),
+            card: endpoint_role.to_owned(),
+            role: endpoint_role.to_owned(),
             fabric: None,
             ..Default::default()
         }],

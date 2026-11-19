@@ -937,6 +937,16 @@ impl<
         let engine = {
             let _rt = self.read.enter();
             let read = get_read();
+            // the node's served data drives (one per open pool), read by the benchmark kits from this line
+            tracing::info!(
+                pools = n,
+                drives = n,
+                drive_writers = self.drive_writers,
+                get_streams = read.max_streams,
+                get_lease_slots = self.slots.slots,
+                get_lease_slot_bytes = self.slots.slot_bytes,
+                "storage: GET engine hosted over the open data pools (one drive each)"
+            );
             Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, read))
         };
         // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store

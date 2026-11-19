@@ -1081,6 +1081,138 @@ async fn concurrent(
     failed
 }
 
+/// The soft `RLIMIT_NOFILE` the fd-budget child runs under: a quarter of the arm builder's 1,024, the limit the test
+/// binary inherited when the arm main leg hit EMFILE.
+const FD_TEST_LIMIT: u64 = 256;
+
+/// Operator order (Rob, 19 November 2026: "artificially throttling because of a file handle limit is crazy"): the fd
+/// budget of a c32 load, measured. A child copy of this test binary runs under a soft `RLIMIT_NOFILE` of
+/// [`FD_TEST_LIMIT`] (nothing else in it opens files): 32 concurrent 4+2 PUTs on one six-pool bed, then 32 concurrent
+/// GETs of one object (relayed whole in slot mode, then into the engine's leases whole and by ranges). Every PUT and
+/// GET completes with no client-visible error, and the child reports its fd counts (the process at start, with the bed,
+/// and the peak of each phase, sampled every millisecond); the parent prints them to the test log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[allow(clippy::print_stderr)] // a measurement reports its figures to the test log (SEAM-01 §3.11)
+async fn fd_budget_c32_puts_and_gets_complete_under_a_low_nofile_limit() {
+    const CHILD: &str = "NV_STX_FD_BUDGET_CHILD";
+    const NAME: &str = "exec::serve::drive_tests::ec_tests::fd_budget_c32_puts_and_gets_complete_under_a_low_nofile_limit";
+    if std::env::var_os(CHILD).is_some() {
+        return fd_budget_child().await;
+    }
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -Sn {FD_TEST_LIMIT} && exec \"$0\" \"$@\""))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // `--nocapture` prints the test's name first, on the same line
+    let figures = stdout
+        .lines()
+        .find_map(|l| l.find("FD_BUDGET ").map(|at| &l[at..]))
+        .unwrap_or_default();
+    eprintln!("{figures}");
+    assert!(
+        out.status.success() && !figures.is_empty(),
+        "the c32 child failed under a soft limit of {FD_TEST_LIMIT}:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The child half of [`fd_budget_c32_puts_and_gets_complete_under_a_low_nofile_limit`].
+#[allow(clippy::print_stdout)] // the figures go to the parent on stdout (SEAM-01 §3.11)
+async fn fd_budget_child() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let count = || std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count().saturating_sub(1));
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    assert_eq!(
+        limit,
+        Some(FD_TEST_LIMIT),
+        "the child runs under the test limit"
+    );
+    let start = count();
+    let bed = Arc::new(bed("fd-budget"));
+    let with_bed = count();
+    // `bed` raised the soft limit to the hard one (`raise_nofile`, once per process): the load runs under the test
+    // limit again
+    let nofile = rustix::process::Resource::Nofile;
+    let hard = rustix::process::getrlimit(nofile).maximum;
+    rustix::process::setrlimit(
+        nofile,
+        rustix::process::Rlimit {
+            current: Some(FD_TEST_LIMIT),
+            maximum: hard,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rustix::process::getrlimit(nofile).current,
+        Some(FD_TEST_LIMIT),
+        "the c32 load runs under the test limit"
+    );
+    let peak = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (peak, stop) = (Arc::clone(&peak), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                peak.fetch_max(count(), Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        })
+    };
+    // 32 PUTs in flight
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..32u8 {
+        let bed = Arc::clone(&bed);
+        set.spawn(async move {
+            let body = small_body(0x40 + i);
+            let key = format!("fd-budget-{i}");
+            let (md, req) = put(&bed, key.as_bytes(), &body, true).await;
+            (md, req, body)
+        });
+    }
+    let mut objects = Vec::new();
+    while let Some(r) = set.join_next().await {
+        objects.push(r.expect("a PUT completes with no client-visible error"));
+    }
+    let put_peak = peak.swap(0, Ordering::AcqRel);
+    // 32 GETs in flight, each mode
+    let (md, req, body) = objects.swap_remove(0);
+    let body = Arc::new(body);
+    let engine = Arc::new(engine_as_storage(&bed, md));
+    let rs = SMALL / 4;
+    let ranges = [
+        None,
+        Some((rs - 3000, rs + 5000)),
+        Some((3 * rs - 777, SMALL)),
+    ];
+    let mut failed = Vec::new();
+    for slotted in [true, false] {
+        failed.extend(concurrent(&engine, &req, &bed.pools, &body, 32, slotted, &ranges).await);
+    }
+    let get_peak = peak.load(Ordering::Acquire);
+    stop.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    println!(
+        "FD_BUDGET limit={FD_TEST_LIMIT} start={start} with_bed={with_bed} put_c32_peak={put_peak} \
+         get_c32_peak={get_peak} gets_failed={}",
+        failed.len()
+    );
+    assert!(failed.is_empty(), "no GET failed: {failed:?}");
+    assert_eq!(
+        rustix::process::getrlimit(nofile).current,
+        Some(FD_TEST_LIMIT),
+        "nothing raised the limit during the load"
+    );
+    assert!(
+        put_peak.max(get_peak) < FD_TEST_LIMIT as usize,
+        "the c32 peaks stay under the limit"
+    );
+}
+
 /// S4.12 C6 (rehearsal 3: the c32 degraded GET pass answered 501 × 42, 503 × 4 and 124 connection resets, while the
 /// single oracle GET read back). ALLOW: a 16 MiB 4+2 object whose data member's pool has had its segment files
 /// truncated to 0 (the kit's drive fault; nothing heals it) reads back whole and exact under 32 GETs in flight, on a GET
@@ -5969,14 +6101,14 @@ async fn s412_b1_aborting_a_coded_upload_leaves_no_parity_record_and_no_descript
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     // as the exec Abort arm does after its commit (serve.rs)
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 1).await;
     assert_eq!(
         flipped,
         Some(6),
         "the committed part's 4 data and 2 parity rows retire"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(
         &after,
@@ -6108,14 +6240,14 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
     .expect("the DELETE commits");
     // the DELETE hands the upload gate its removed completion (`CompletionRemoved`: the version owns no record), and
     // the product passes stamp the upload `completed_ts`
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 2).await;
     assert_eq!(
         flipped,
         Some(11),
         "both parts' records retire: the coded part's 4 data and 2 parity, and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(&after, &coded.records, "the deleted object's coded part");
     on_exactly(
@@ -9113,6 +9245,91 @@ async fn s412b_b_an_unwrap_refused_as_unavailable_is_unverifiable_never_scrub_ba
     assert_eq!((run.scrub_bad, queue.len()), (1, 1), "PRESERVE: {run:?}");
 }
 
+/// Arm main red, 19 November 2026 (XO MAJOR, the adversary panel's hypothesis), and the operator order of the same day
+/// (Rob: "artificially throttling because of a file handle limit is crazy"). CP-014's `pf.read.open_emfile` fails a
+/// HEALTHY sealed data member's segment open as the process's fd limit would (the arm builder's soft NOFILE was 1,024).
+/// - One hit: CP-014 closes its idle lanes and opens again inside the call, so nothing reaches the caller: the scrub
+///   pass finds nothing and a GET of member 2's bytes reads exact.
+/// - Two hits (the retry fails too): the scrub counts member 2 unverifiable, never `scrub_bad`, offers nothing and
+///   spends no open; a GET fails as a plain internal error (S3 500 `InternalError`, never a `SlowDown` throttle),
+///   rebuilding and offering nothing.
+/// - Either way no drive latches, the node's writes are never stopped, and once the fds free everything reads exact.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_member_read_failing_at_the_fd_limit_is_unverifiable_never_scrub_bad() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, req, enc) = sealed_stripe("sb-emfile", 0xD9).await;
+    let seg = decode_locator(&stripe_member(&md, 2).placements[0].locator)
+        .unwrap()
+        .segment_id;
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Open);
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    let pass = |hits: u32, want: (usize, usize, usize, usize), what: &'static str| {
+        let (bed, md, reclaim, queue, opener) = (&bed, &md, &reclaim, &queue, &opener);
+        async move {
+            failpoints::arm(seg, Failpoint::ReadOpenEmfile, hits);
+            let run = pass_without(bed, md, reclaim, None).await;
+            let left = failpoints::remaining(seg, Failpoint::ReadOpenEmfile);
+            failpoints::disarm(seg);
+            assert_eq!(
+                left, 0,
+                "{what}: the scrub's read of member 2 spent every hit"
+            );
+            assert_eq!(
+                (
+                    run.scrub_bad,
+                    run.scrub_unverifiable,
+                    queue.len(),
+                    opener.calls()
+                ),
+                want,
+                "{what} (scrub_bad, unverifiable, queued, opens); writes stopped: {}; {run:?}",
+                bed.set.writes_stopped()
+            );
+            assert!(
+                !bed.set.writes_stopped(),
+                "{what}: an fd limit fails no drive"
+            );
+        }
+    };
+    pass(1, (0, 0, 0, 0), "one hit, absorbed inside the store").await;
+    pass(2, (0, 1, 0, 0), "two hits, the retry failed too").await;
+    pass(0, (0, 0, 0, 0), "the fds freed").await;
+
+    let get = engine(&bed, rows_copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    let range = (2 * RS + 100, 2 * RS + 200);
+    for hits in [1, 2] {
+        failpoints::arm(seg, Failpoint::ReadOpenEmfile, hits);
+        let (got, e) = read(&get, &req, Some(range), scopes_without(&bed.pools, &[])).await;
+        let left = failpoints::remaining(seg, Failpoint::ReadOpenEmfile);
+        failpoints::disarm(seg);
+        assert_eq!(
+            left, 0,
+            "{hits} hit(s): the GET's read of member 2 spent every hit"
+        );
+        if hits == 1 {
+            assert!(e.is_none(), "one hit is absorbed: {e:?}");
+            assert_eq!(got, body()[range.0..range.1], "and the GET reads exact");
+        } else {
+            let e = e.expect("refused").into_error();
+            assert_eq!(e.code(), nv_stx_errors::err::ERR_INTERNAL, "{e:?}");
+            let s3 = nv_stx_errors::map::s3::to_s3(&e, nv_stx_errors::map::s3::S3Resource::Object);
+            assert_eq!(
+                (s3.code, s3.http),
+                ("InternalError", 500),
+                "never a throttle"
+            );
+        }
+        assert!(!bed.set.writes_stopped());
+    }
+    reads_exact(&get, &req, &body(), &bed.pools, &[]).await;
+}
+
 /// S4.12b part (b), nv-stx7's R2 (and condition 6): sealed data members 1 and 2 are corrupt and the KMS answers the
 /// first unwrap RATE_LIMITED or UNAVAILABLE (busy). The pass stops that namespace's opens at once: one call, member 2 not
 /// tried, both unverifiable, nothing queued, no retry. The next full pass, still within the 60 s hold, opens nothing.
@@ -10396,14 +10613,14 @@ async fn s412b_b2_aborting_an_upload_with_multi_stripe_and_page_crossing_parts_l
     kept(&before, &live, "harness: the live 4+2 object");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 0x23).await;
     assert_eq!(
         flipped,
         Some(12),
         "the upload gate retires part 1's 8 data and 4 parity rows (part 2's 30 retired through its kind-7 handoff)"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(&after, &committed, false, "the aborted 2-stripe part");
     b2_each_stripe(&after, &crossing, false, "the aborted page-crossing part");
@@ -10478,7 +10695,7 @@ async fn s412b_b2_replacing_a_page_crossing_part_reclaims_every_stripes_parity_a
     b2_each_stripe(&before, &new, true, "harness: the replacement");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 4).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 4)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(&after, &old, false, "the replaced 5-stripe part");
     b2_each_stripe(&after, &new, true, "the replacement");
@@ -10621,14 +10838,14 @@ async fn s412b_b2_a_mixed_object_of_one_stripe_multi_stripe_and_copied_parts_rea
         )
     })
     .expect("the DELETE commits");
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 0x25).await;
     assert_eq!(
         flipped,
         Some(23),
         "every part's records retire: 4 + 2, 8 + 4 and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(
         &after,
