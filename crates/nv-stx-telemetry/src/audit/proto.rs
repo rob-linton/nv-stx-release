@@ -1743,6 +1743,13 @@ pub enum TopMembershipStatus {
     Draining = 4,
     /// (S6.23 M9-2b, R28) Written by a cluster administrator's remove of the member: field rules as `Declared`.
     Removed = 5,
+    /// (SKEW-STALE-READ, nv-stx3's R38) Written by a product storage node that found no record and created it from its
+    /// signed catalog's `holders[]` (action 133 `membership.seed`, a system actor, the member the writing node): field
+    /// rules as `Declared`.
+    Seeded = 6,
+    /// (SKEW-STALE-READ, R38) Written by a product storage node that added its own entry to a record that did not name it
+    /// (action 134 `membership.self_add`, a system actor, the member the writing node): field rules as `Declared`.
+    SelfAdded = 7,
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another
