@@ -162,6 +162,7 @@ impl LiveWorker for TestWorker {
         use nv_stx_extension::rpc::callback::{Finding, ValidateVerdict};
         match self.answer {
             Answer::Fail(e) => Err(e),
+            Answer::Output => Ok(ValidateVerdict::Valid),
             Answer::Policy if query.fields().any(|f| f == "mode") => Ok(ValidateVerdict::Valid),
             Answer::Policy => Ok(ValidateVerdict::Invalid(vec![Finding {
                 field_id: "mode".into(),

@@ -454,6 +454,8 @@ impl crate::scc_metadata::descriptor::SettingsCallback for Resolver {
             release,
             settings: None,
             namespace: Some(namespace),
+            // no derived-output grant: a preview worker publishes nothing
+            output: None,
         };
         self.bound(&preview)?.validate(query)
     }
