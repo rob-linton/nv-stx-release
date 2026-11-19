@@ -2657,19 +2657,19 @@ fn readiness_without_a_valid_allowed_sources_list_refuses_the_start() {
     assert!(matches!(refused(v), LbConfigError::Effective(_)));
 }
 
-/// S5.8 slice 8: `[readiness] drain_s` defaults to 10 s and takes 1 and `MAX_DRAIN_BOUND_S`; 0, past the ceiling or a
+/// S5.8 slice 8: `[readiness] drain_s` defaults to 10 s and takes 1 and `DRAIN_S_MAX`; 0, past the ceiling or a
 /// value that is not a non-negative integer refuses the start (exit 78; `readiness.drain_s` for a range refusal).
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
 fn readiness_drain_s_defaults_to_10_and_is_bounded() {
     use std::time::Duration;
-    let max = nv_stx_net::ingress::MAX_DRAIN_BOUND_S;
+    let max = crate::config::DRAIN_S_MAX;
     let c = parse_mapped(&file(with_readiness(values("rdy-drain-def")), ROLE)).expect("valid");
     assert_eq!(
         c.readiness.expect("readiness").drain,
         Duration::from_secs(10)
     );
-    for ok in [1, 30, max] {
+    for ok in [1, 10, max] {
         let mut v = with_readiness(values("rdy-drain-ok"));
         v["readiness"]["drain_s"] = json!(ok);
         let c = parse_mapped(&file(v, ROLE)).expect("valid");
@@ -2678,7 +2678,7 @@ fn readiness_drain_s_defaults_to_10_and_is_bounded() {
             Duration::from_secs(u64::from(ok))
         );
     }
-    for bad in [0, max + 1, u32::MAX] {
+    for bad in [0, max + 1, nv_stx_net::ingress::MAX_DRAIN_BOUND_S, u32::MAX] {
         let mut v = with_readiness(values("rdy-drain-bad"));
         v["readiness"]["drain_s"] = json!(bad);
         let e = refused(v);
@@ -2694,6 +2694,37 @@ fn readiness_drain_s_defaults_to_10_and_is_bounded() {
         v["readiness"]["drain_s"] = bad.clone();
         assert!(matches!(refused(v), LbConfigError::Effective(_)), "{bad}");
     }
+}
+
+/// S5.8 slice 8 (XO MAJOR, 19 Nov): the shipped lb unit's `TimeoutStopSec=` leaves room for the largest drain window
+/// plus the stop budget after it, so systemd never SIGKILLs a configured drain. Read from the unit file itself: a unit
+/// change that breaks the bound turns this red.
+#[test]
+fn the_lb_units_stop_timeout_covers_the_largest_drain_window() {
+    // the stop budget kept after the window: the final flush and the shutdown
+    const STOP_BUDGET_AFTER_DRAIN_S: u32 = 15;
+    let unit = format!(
+        "{}/../../packaging/lb/systemd/nv-stx-lb.service",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&unit).expect("the lb unit file");
+    let values: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("TimeoutStopSec="))
+        .collect();
+    assert_eq!(values.len(), 1, "one TimeoutStopSec= line: {values:?}");
+    let v = values[0].trim();
+    let secs: u32 = v
+        .strip_suffix('s')
+        .unwrap_or(v)
+        .parse()
+        .unwrap_or_else(|e| panic!("TimeoutStopSec={v} is not whole seconds: {e}"));
+    assert!(
+        crate::config::DRAIN_S_MAX + STOP_BUDGET_AFTER_DRAIN_S <= secs,
+        "DRAIN_S_MAX {} + stop budget {} > TimeoutStopSec {secs}",
+        crate::config::DRAIN_S_MAX,
+        STOP_BUDGET_AFTER_DRAIN_S
+    );
 }
 
 /// S5.8 slice 4: a bed build refuses `[readiness]` (no frontend plane to verify a probe under).
