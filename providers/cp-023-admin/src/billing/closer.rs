@@ -165,8 +165,8 @@ fn bil_time(rt: &ReadTime) -> ledger::ReadTime {
     }
 }
 
-/// A gap that overlaps `[t0, t1)` (`to_ms` 0 = open-ended).
-fn overlaps(g: &GapRecord, t0: i64, t1: i64) -> bool {
+/// A gap that overlaps `[t0, t1)` (`to_ms` 0 = open-ended); the usage route counts gaps by the same rule (P2-6).
+pub(super) fn overlaps(g: &GapRecord, t0: i64, t1: i64) -> bool {
     g.from_ms < t1 && (g.to_ms == 0 || g.to_ms > t0 || (g.to_ms == g.from_ms && g.to_ms >= t0))
 }
 

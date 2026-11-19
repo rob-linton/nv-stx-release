@@ -2,7 +2,7 @@
 //! served by a stand-in storage behind the agent's relay: the relay's own checks (the open dispatch's request ID,
 //! fields 4 and 14 and chain, no field 3 or 9), storage's grant (a namespace of another tenant is concealed before any
 //! read), CP-019's owner check on `metadata.namespace_limits.get` (the tenant's Active root only) and `records.read`'s
-//! ROUTE row (0x16 and 0x1A only, prefix reads).
+//! ROUTE row (0x16 and 0x1A by prefix; P2-2: 0x17 by key only, another namespace's key answered as absent).
 //!
 //! - ALLOW: the tenant root reads the intake's IntervalUsage rows and GapRecords; `limit 1` over three rows gives
 //!   exactly three pages.
@@ -52,6 +52,8 @@ struct Store {
     outer: DispatchRequest,
     /// Each nested operation, in order.
     calls: RefCell<Vec<String>>,
+    /// (P2-6) Every 0x17 key suffix a read named.
+    status_keys: RefCell<Vec<Vec<u8>>>,
 }
 
 fn answered(body: Vec<u8>) -> Forwarded {
@@ -106,17 +108,46 @@ impl MetadataForward for Store {
 }
 
 impl Store {
-    /// `records.read` under the ROUTE row: 0x16 and 0x1A only, a prefix read resumed after `after`.
+    /// `records.read` under the ROUTE row: 0x16 and 0x1A by prefix, resumed after `after`; (P2-2) 0x17 by key only, an
+    /// absent key skipped and a key naming another namespace answered exactly as an absent one, unread.
     fn read(&self, t: [u8; 16], n: [u8; 16], r: &DispatchRequest) -> Vec<u8> {
         let b: RecordsRead = serde_json::from_slice(&r.body).unwrap();
-        assert!(matches!(b.family, FAMILY_USAGE | FAMILY_GAP));
+        assert!(matches!(
+            b.family,
+            FAMILY_USAGE | FAMILY_GAP | FAMILY_STATUS
+        ));
         assert_eq!(unhex(&b.namespace_id).unwrap(), n);
-        assert!(b.keys.is_none() && (1..=MAX_LIMIT).contains(&b.limit));
+        assert!((1..=MAX_LIMIT).contains(&b.limit));
         let header = KeyBuf::administrative(AdminScope::Tenant(t), b.family)
             .unwrap()
             .as_bytes()
             .to_vec();
         let whole = |s: &str| [header.clone(), unhex(s).unwrap()].concat();
+        if b.family == FAMILY_STATUS {
+            let keys = b.keys.unwrap();
+            assert!(
+                b.prefix.is_none()
+                    && b.after.is_none()
+                    && keys.len() <= usize::try_from(b.limit).unwrap()
+            );
+            self.status_keys
+                .borrow_mut()
+                .extend(keys.iter().map(|s| unhex(s).unwrap()));
+            let rows: Vec<RecordRow> = keys
+                .iter()
+                .filter(|s| unhex(s).unwrap().starts_with(&n))
+                .filter_map(|s| {
+                    self.rows.get(&whole(s)).map(|(body, rev)| RecordRow {
+                        key: s.clone(),
+                        value: hex(body),
+                        revision: *rev,
+                        absent: false,
+                    })
+                })
+                .collect();
+            return serde_json::to_vec(&RecordsReadAnswer { rows, next: None }).unwrap();
+        }
+        assert!(b.keys.is_none());
         let prefix = whole(&b.prefix.unwrap());
         let after = b.after.map(|a| whole(&a));
         let limit = usize::try_from(b.limit).unwrap();
@@ -233,6 +264,7 @@ fn store(outer: &DispatchRequest) -> Store {
         roots: BTreeSet::from([ROOT]),
         outer: outer.clone(),
         calls: RefCell::new(Vec::new()),
+        status_keys: RefCell::new(Vec::new()),
     }
 }
 
@@ -315,7 +347,8 @@ fn s420c1_allow_the_root_reads_the_intakes_usage_and_gaps() {
         (Some(MINUTE), Some(T0), Some(T0 + 4 * MINUTE))
     );
     assert_eq!(v["provisional"], true);
-    assert!(v.get("next").is_none() && v.get("watermark").is_none());
+    // P2-6: the intake's rows are Open, so no watermark
+    assert!(v.get("next").is_none() && v.get("watermark_ms").is_none());
     let want = stored_usage(&rows, ns);
     assert_eq!(want.len(), 3, "the fixture's three IntervalUsage rows");
     assert_eq!(answered_usage(&v), want);
@@ -402,7 +435,11 @@ fn s420c1_allow_the_root_reads_the_intakes_usage_and_gaps() {
     let (r, s) = run(&req);
     let v = json(&r);
     assert_eq!(answered_usage(&v).len(), 2);
-    assert_eq!(s.reads(), 4 + 1, "one cell per interval, then the gaps");
+    assert_eq!(
+        s.reads(),
+        1 + 1 + 4,
+        "(P2-6) the interval states, the gaps, then one cell per interval"
+    );
 }
 
 /// Paging (ruling 1): `limit 1` over the three rows gives exactly three pages, the rows in the unpaged order, the
@@ -589,4 +626,476 @@ fn s420c1_the_providers_route_table_serves_the_usage_read() {
     assert_eq!(r.status, 200);
     // the product intake's interval, one hour (Intake::new)
     assert_eq!(json(&r)["interval_ms"].as_u64(), Some(3_600_000));
+}
+
+// ---- P2-6: interval state, provisional, labels and the watermark (SEAM-17 co-owner nv-stx's Q9 conditions) ----------
+
+/// The window's interval starts.
+const STARTS: [u64; 4] = [T0, T0 + MINUTE, T0 + 2 * MINUTE, T0 + 3 * MINUTE];
+
+/// The 0x17 whole key of `(tenant, ns, start)`.
+fn status_key(tenant: [u8; 16], ns: [u8; 16], start: u64) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(AdminScope::Tenant(tenant), FAMILY_STATUS).unwrap();
+    k.id(&ns).unwrap().u64(start);
+    k.as_bytes().to_vec()
+}
+
+/// An IntervalStatus of `ns`: closed states carry `closed_at_ms` = `at`; a development-clock one is on the test clock.
+fn status(state: u32, reasons: &[u32], dev_clock: bool, ns: [u8; 16], at: i64) -> IntervalStatus {
+    let closed = matches!(
+        state,
+        interval_state::CLOSED | interval_state::CLOSED_WITH_GAPS
+    );
+    IntervalStatus {
+        state,
+        reasons: reasons.to_vec(),
+        barrier_time_ms: if closed { at } else { 0 },
+        time_quality: match (closed, dev_clock) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 3,
+        },
+        evidence_unqualified: reasons.contains(&close_reason::TIME_UNQUALIFIED),
+        development_clock: dev_clock,
+        development_interval: dev_clock,
+        closed_at_ms: if closed { at } else { 0 },
+        namespace_id: ns.to_vec(),
+    }
+}
+
+/// The P2 production close: ClosedWithGaps `reconciliation-not-run` (owner ruling R2).
+fn closed(ns: [u8; 16]) -> IntervalStatus {
+    status(
+        interval_state::CLOSED_WITH_GAPS,
+        &[close_reason::RECONCILIATION_NOT_RUN],
+        false,
+        ns,
+        i64::try_from(T0 + 10 * MINUTE).unwrap(),
+    )
+}
+
+fn put_status(
+    rows: &mut StoredRows,
+    tenant: [u8; 16],
+    ns: [u8; 16],
+    start: u64,
+    s: &IntervalStatus,
+) {
+    rows.insert(
+        status_key(tenant, ns, start),
+        (records::encode_interval_status(s).unwrap(), 9),
+    );
+}
+
+/// The route over the intake's rows after `edit`.
+fn run_with(
+    req: &DispatchRequest,
+    edit: impl FnOnce(&mut StoredRows),
+) -> (DispatchResponse, Store) {
+    let mut s = store(req);
+    edit(&mut s.rows);
+    let r = route(req, &s, LedgerInterval::DEVELOPMENT);
+    (r, s)
+}
+
+/// Each usage row's `(interval_start_ms, interval_state, provisional)`.
+fn row_states(v: &serde_json::Value) -> Vec<(u64, String, bool)> {
+    v["usage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u["interval_start_ms"].as_u64().unwrap(),
+                u["interval_state"].as_str().unwrap().to_owned(),
+                u["provisional"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The labels of the usage row of `start`.
+fn labels_at(v: &serde_json::Value, start: u64) -> Vec<serde_json::Value> {
+    v["usage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["interval_start_ms"].as_u64() == Some(start))
+        .unwrap()["labels"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Condition 6 (old fields unchanged): with the new fields removed, the answer decodes exactly as a P1 answer (no
+/// other field, the P1 types), and its P1 fields are equal whether the intervals are open or closed, but for the view's
+/// `provisional`, which only closure turns false.
+#[test]
+fn s420p26_p1_answer_fields_are_unchanged_and_the_new_ones_additive() {
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    #[serde(deny_unknown_fields)]
+    struct P1Row {
+        interval_start_ms: u64,
+        meter: String,
+        bucket_id: Option<String>,
+        principal_kind: String,
+        principal_id: Option<String>,
+        quantity: String,
+    }
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    #[serde(deny_unknown_fields)]
+    struct P1View {
+        tenant_id: String,
+        namespace_id: String,
+        interval_ms: u64,
+        from_ms: u64,
+        to_ms: u64,
+        provisional: bool,
+        usage: Vec<P1Row>,
+        gaps: Vec<serde_json::Value>,
+        gaps_truncated: bool,
+        next: Option<String>,
+    }
+    let p1 = |mut v: serde_json::Value| -> P1View {
+        v.as_object_mut().unwrap().remove("watermark_ms");
+        for u in v["usage"].as_array_mut().unwrap() {
+            let u = u.as_object_mut().unwrap();
+            for k in ["interval_state", "provisional", "labels"] {
+                assert!(u.remove(k).is_some(), "{k} on every row");
+            }
+        }
+        serde_json::from_value(v).unwrap()
+    };
+    let (_, tenant, ns) = intake_written();
+    let req = request(tenant, ns, &window(&[]));
+    let (open, _) = run(&req);
+    let (shut, _) = run_with(&req, |rows| {
+        for s in STARTS {
+            put_status(rows, tenant, ns, s, &closed(ns));
+        }
+    });
+    let (open, shut) = (p1(json(&open)), p1(json(&shut)));
+    assert!(open.provisional && !shut.provisional);
+    assert_eq!(open.usage.len(), 3);
+    assert_eq!(
+        P1View {
+            provisional: true,
+            ..shut
+        },
+        open
+    );
+}
+
+/// Conditions 3-5: every interval production-closed → the view and each row are final, the watermark is the window's
+/// end; one Closing or open (absent) interval makes the view provisional and stops the watermark before it; a Closed
+/// row is final too; a closure on unqualified evidence time stays provisional (labelled time-unqualified).
+#[test]
+fn s420p26_all_closed_is_final_and_any_open_or_closing_interval_is_provisional() {
+    let (_, tenant, ns) = intake_written();
+    let req = request(tenant, ns, &window(&[]));
+    let all = |rows: &mut StoredRows| {
+        for s in STARTS {
+            put_status(rows, tenant, ns, s, &closed(ns));
+        }
+    };
+    let (r, _) = run_with(&req, all);
+    let v = json(&r);
+    assert_eq!(r.status, 200);
+    assert_eq!(v["provisional"], false);
+    assert_eq!(v["watermark_ms"].as_u64(), Some(T0 + 4 * MINUTE));
+    for (_, state, prov) in row_states(&v) {
+        assert_eq!((state.as_str(), prov), ("closed_with_gaps", false));
+    }
+    assert_eq!(
+        labels_at(&v, T0),
+        [serde_json::json!({"label": "reconciliation-not-run"})]
+    );
+    // a Closing interval (no usage row of its own) makes the view provisional and stops the watermark before it
+    let (r, _) = run_with(&req, |rows| {
+        all(rows);
+        let closing = status(interval_state::CLOSING, &[], false, ns, 0);
+        put_status(rows, tenant, ns, T0 + 2 * MINUTE, &closing);
+    });
+    let v = json(&r);
+    assert_eq!(v["provisional"], true);
+    assert_eq!(v["watermark_ms"].as_u64(), Some(T0 + 2 * MINUTE));
+    // an absent row reads open; the row in it is open and provisional
+    let (r, _) = run_with(&req, |rows| {
+        all(rows);
+        rows.remove(&status_key(tenant, ns, T0 + MINUTE));
+    });
+    let v = json(&r);
+    assert_eq!(v["provisional"], true);
+    assert_eq!(v["watermark_ms"].as_u64(), Some(T0 + MINUTE));
+    assert_eq!(
+        row_states(&v),
+        [
+            (T0, "closed_with_gaps".to_owned(), false),
+            (T0 + MINUTE, "open".to_owned(), true),
+            (T0 + 3 * MINUTE, "closed_with_gaps".to_owned(), false),
+        ]
+    );
+    assert!(labels_at(&v, T0 + MINUTE).is_empty());
+    // Closed (no reasons) is final
+    let (r, _) = run_with(&req, |rows| {
+        for s in STARTS {
+            let c = status(interval_state::CLOSED, &[], false, ns, 5);
+            put_status(rows, tenant, ns, s, &c);
+        }
+    });
+    let v = json(&r);
+    assert_eq!(v["provisional"], false);
+    assert!(row_states(&v).iter().all(|(_, s, p)| s == "closed" && !p));
+    // a closure on unqualified evidence time is never final, though the closer has passed it
+    let (r, _) = run_with(&req, |rows| {
+        all(rows);
+        let reasons = [
+            close_reason::RECONCILIATION_NOT_RUN,
+            close_reason::TIME_UNQUALIFIED,
+        ];
+        let c = status(interval_state::CLOSED_WITH_GAPS, &reasons, false, ns, 5);
+        put_status(rows, tenant, ns, T0 + MINUTE, &c);
+    });
+    let v = json(&r);
+    assert_eq!(v["provisional"], true);
+    assert_eq!(v["watermark_ms"].as_u64(), Some(T0 + 4 * MINUTE));
+    assert_eq!(
+        row_states(&v)[1],
+        (T0 + MINUTE, "closed_with_gaps".to_owned(), true)
+    );
+    assert_eq!(
+        labels_at(&v, T0 + MINUTE),
+        [
+            serde_json::json!({"label": "reconciliation-not-run"}),
+            serde_json::json!({"label": "time-unqualified"})
+        ]
+    );
+}
+
+/// nv-stx5 (b), route half, and condition 3: a development-clock closure is never served as non-provisional; it is
+/// labelled, the view stays provisional and the watermark (the closer cursor, which such a closure never moves) stops
+/// before it. A window of development-clock closures only has no watermark.
+#[test]
+fn s420p26_a_development_clock_closure_is_never_served_final() {
+    let (_, tenant, ns) = intake_written();
+    let req = request(tenant, ns, &window(&[]));
+    let dev = status(
+        interval_state::CLOSED_WITH_GAPS,
+        &[close_reason::RECONCILIATION_NOT_RUN],
+        true,
+        ns,
+        5,
+    );
+    let (r, _) = run_with(&req, |rows| {
+        for s in STARTS {
+            put_status(rows, tenant, ns, s, &closed(ns));
+        }
+        put_status(rows, tenant, ns, T0 + MINUTE, &dev);
+    });
+    let v = json(&r);
+    assert_eq!(v["provisional"], true);
+    assert_eq!(v["watermark_ms"].as_u64(), Some(T0 + MINUTE));
+    assert_eq!(
+        row_states(&v)[1],
+        (T0 + MINUTE, "closed_with_gaps".to_owned(), true)
+    );
+    assert_eq!(row_states(&v)[2].2, false, "a production closure after it");
+    assert_eq!(
+        labels_at(&v, T0 + MINUTE),
+        [
+            serde_json::json!({"label": "reconciliation-not-run"}),
+            serde_json::json!({"label": "development_clock"})
+        ]
+    );
+    let (r, _) = run_with(&req, |rows| {
+        for s in STARTS {
+            put_status(rows, tenant, ns, s, &dev);
+        }
+    });
+    let v = json(&r);
+    assert_eq!(v["provisional"], true);
+    assert!(v.get("watermark_ms").is_none());
+    assert!(row_states(&v).iter().all(|(_, _, p)| *p));
+}
+
+/// Condition 5: the watermark is the end of the closed rows, never a clock: closure times and a request deadline far
+/// ahead (a fake clock in 2200) give the same value as near ones.
+#[test]
+fn s420p26_the_watermark_comes_from_the_closed_rows_not_a_clock() {
+    const FAR: u64 = 7_258_118_400_000;
+    let (_, tenant, ns) = intake_written();
+    let mut marks = Vec::new();
+    for (at, deadline) in [
+        (T0 + 10 * MINUTE, dispatch::DEADLINE_NO_WALL_CLOCK),
+        (FAR, FAR),
+    ] {
+        let mut req = request(tenant, ns, &window(&[]));
+        req.deadline_unix_ms = deadline;
+        let (r, _) = run_with(&req, |rows| {
+            for s in &STARTS[..2] {
+                let c = status(
+                    interval_state::CLOSED_WITH_GAPS,
+                    &[close_reason::RECONCILIATION_NOT_RUN],
+                    false,
+                    ns,
+                    i64::try_from(at).unwrap(),
+                );
+                put_status(rows, tenant, ns, *s, &c);
+            }
+        });
+        assert_eq!(r.status, 200);
+        marks.push(json(&r)["watermark_ms"].as_u64());
+    }
+    assert_eq!(marks, [Some(T0 + 2 * MINUTE); 2]);
+}
+
+/// Condition 3: a gap-labelled interval carries its count (the GapRecords of that kind overlapping it, by the
+/// closer's rule) on every page, the first and the later ones alike.
+#[test]
+fn s420p26_gap_labels_carry_their_counts_on_every_page() {
+    let (_, tenant, ns) = intake_written();
+    let silence = |rows: &mut StoredRows| {
+        // beside the fixture's restart gaps, a producer-silent gap inside [T0, T0 + 1 min), as the closer writes one
+        let mut k = KeyBuf::administrative(AdminScope::Tenant(tenant), FAMILY_GAP).unwrap();
+        k.id(&ns).unwrap().id(&[0xEE; 16]).unwrap();
+        let g = records::GapRecord {
+            reason: gap_reason::PRODUCER_SILENT,
+            from_ms: i64::try_from(T0 + 30_000).unwrap(),
+            to_ms: i64::try_from(T0 + MINUTE).unwrap(),
+            reset_seen: false,
+            producer_id: vec![0x9D; 16],
+            boot_epoch: 1,
+        };
+        rows.insert(
+            k.as_bytes().to_vec(),
+            (records::encode_gap_record(&g).unwrap(), 3),
+        );
+        let reasons = [
+            close_reason::GAP,
+            close_reason::PRODUCER_SILENT,
+            close_reason::RECONCILIATION_NOT_RUN,
+        ];
+        for s in STARTS {
+            let c = status(interval_state::CLOSED_WITH_GAPS, &reasons, false, ns, 5);
+            put_status(rows, tenant, ns, s, &c);
+        }
+    };
+    // the oracle: the stored GapRecords of ns, decoded straight from the rows
+    let mut probe = store(&request(tenant, ns, &window(&[])));
+    silence(&mut probe.rows);
+    let oracle = |start: u64| -> (u64, u64) {
+        let (t0, t1) = (
+            i64::try_from(start).unwrap(),
+            i64::try_from(start + MINUTE).unwrap(),
+        );
+        let mut c = (0, 0);
+        for (k, (body, _)) in &probe.rows {
+            if validate_key(k).unwrap().0.family != FAMILY_GAP
+                || tuple_id(k, "namespace_id").unwrap() != Some(ns)
+            {
+                continue;
+            }
+            let g = records::decode_gap_record(body).unwrap();
+            if overlaps(&g, t0, t1) {
+                if g.reason == gap_reason::PRODUCER_SILENT {
+                    c.1 += 1;
+                } else {
+                    c.0 += 1;
+                }
+            }
+        }
+        c
+    };
+    assert_eq!(oracle(T0).1, 1, "the silent gap is in the first interval");
+    assert!(
+        STARTS.iter().any(|s| oracle(*s).0 > 0),
+        "the fixture's restart gaps count"
+    );
+    let mut after: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let mut extra = vec![("limit", "1")];
+        if let Some(a) = &after {
+            extra.push(("after", a.as_str()));
+        }
+        let (r, s) = run_with(&request(tenant, ns, &window(&extra)), silence);
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(s.reads() <= MAX_CELL_READS + MAX_GAP_READS);
+        let v = json(&r);
+        pages += 1;
+        for (start, _, prov) in row_states(&v) {
+            assert!(!prov);
+            let (gap, silent) = oracle(start);
+            assert_eq!(
+                labels_at(&v, start),
+                [
+                    serde_json::json!({"label": "gap", "count": gap, "count_complete": true}),
+                    serde_json::json!({"label": "producer-silent", "count": silent, "count_complete": true}),
+                    serde_json::json!({"label": "reconciliation-not-run"}),
+                ],
+                "page {pages}"
+            );
+        }
+        match v.get("next").and_then(serde_json::Value::as_str) {
+            Some(n) => after = Some(n.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+}
+
+/// DENY (no data leak) / ALLOW: another tenant's namespace holding closed 0x17 rows for the same intervals leaks
+/// nothing: the caller's intervals (no rows of their own) read open, with no watermark, and every 0x17 key the route
+/// names is its own namespace's; the caller's own closed rows are still served.
+#[test]
+fn s420p26_another_tenants_interval_status_reads_as_absent() {
+    let (_, tenant, ns) = intake_written();
+    let req = request(tenant, ns, &window(&[]));
+    let (r, s) = run_with(&req, |rows| {
+        for st in STARTS {
+            rows.remove(&status_key(tenant, ns, st));
+            put_status(rows, OTHER_T, OTHER_NS, st, &closed(OTHER_NS));
+            // under the caller's own tenant header too, naming the other namespace
+            put_status(rows, tenant, OTHER_NS, st, &closed(OTHER_NS));
+        }
+    });
+    let v = json(&r);
+    assert_eq!(r.status, 200);
+    assert_eq!(v["provisional"], true);
+    assert!(v.get("watermark_ms").is_none());
+    assert!(row_states(&v).iter().all(|(_, st, p)| st == "open" && *p));
+    let asked = s.status_keys.borrow();
+    assert_eq!(asked.len(), STARTS.len());
+    assert!(asked.iter().all(|k| k.starts_with(&ns)));
+    // ALLOW: the caller's own closed rows
+    let (r, _) = run_with(&req, |rows| {
+        for st in STARTS {
+            put_status(rows, tenant, ns, st, &closed(ns));
+        }
+    });
+    assert_eq!(json(&r)["provisional"], false);
+}
+
+/// Condition 4's empty window: a window with no row at all is provisional with no watermark; the pure rules agree (no
+/// interval: provisional, no watermark; an absent row: open and provisional).
+#[test]
+fn s420p26_an_empty_window_is_provisional() {
+    let (_, tenant, ns) = intake_written();
+    let q = vec![
+        ("from", (T0 + 60 * MINUTE).to_string()),
+        ("to", (T0 + 64 * MINUTE).to_string()),
+    ];
+    let (r, _) = run(&request(tenant, ns, &q));
+    let v = json(&r);
+    assert_eq!(r.status, 200);
+    assert!(v["usage"].as_array().unwrap().is_empty());
+    assert_eq!(v["provisional"], true);
+    assert!(v.get("watermark_ms").is_none());
+    let none = BTreeMap::new();
+    assert!(view_provisional(&none));
+    assert_eq!(watermark(&none, MINUTE), None);
+    let Ok(open) = interval_info(None, (0, 0), true) else {
+        panic!("an absent row is open")
+    };
+    assert_eq!((open.state, open.provisional), ("open", true));
 }

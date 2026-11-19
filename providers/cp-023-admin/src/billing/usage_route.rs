@@ -25,12 +25,27 @@
 //! - **Gaps** (ruling 3). The first page (no cursor) also carries the namespace's 0x1A GapRecords that overlap the
 //!   window, at most [`MAX_GAPS`] (`gaps_truncated` when more exist or the reads ran out), with the record's own fields
 //!   and the key's `gap_id`.
-//! - **Answer** (ruling 4). `provisional: true` (nothing is closed before P2), no watermark. A row that does not decode
-//!   fails the read (`ERR_INTERNAL`, one ERROR line): a row is never skipped (INV-BIL-04).
+//! - **Interval state** (S4.20 P2-6; the SEAM-17 co-owner nv-stx's Q9 conditions 1-6 of 19 November 2026). Each page
+//!   reads the window's 0x17 IntervalStatus rows by key in one `records.read` (at most 24 keys), counted against the
+//!   [`MAX_CELL_READS`] budget. ROUTE reads 0x17 by key only (never 0x14, so not the closer cursor); an absent row, and
+//!   a key storage conceals (another namespace's), reads `open`. Each usage row adds (additively; every P1 field keeps
+//!   its name, type and meaning) its interval's `interval_state` (open, closing, closed, closed_with_gaps; clients
+//!   treat an unknown value as provisional), its `labels` (gap and producer-silent with the count of that kind of
+//!   GapRecord overlapping the interval, reconciliation-not-run, time-unqualified, development_clock) and its
+//!   `provisional`: false only for a closed or closed_with_gaps interval that is not labelled development_clock or
+//!   time-unqualified. A page whose window holds a gap-labelled interval also reads the GapRecords to count them.
+//! - **Answer.** The view's `provisional` is false only when every interval of the window qualifies as above (a window
+//!   of no interval is provisional). `watermark_ms` is the end of the window's leading run of production-closed
+//!   intervals (closed or closed_with_gaps, not development_clock): the closer closes in order and moves its cursor
+//!   only on such closures, so it is the closer cursor as the window sees it, from storage's rows and trusted time,
+//!   never the wall clock; absent when the window's first interval is not production-closed. A row that does not
+//!   decode fails the read (`ERR_INTERNAL`, one ERROR line): a row is never skipped (INV-BIL-04).
+
+use std::collections::BTreeMap;
 
 use nv_stx_billing::ledger::{LedgerInterval, PRINCIPAL_KIND_ANONYMOUS, PRINCIPAL_KIND_PRINCIPAL};
 use nv_stx_billing::meter::{self, CATALOGUE_V1, MeterOrdinal};
-use nv_stx_billing::records::{self, gap_reason};
+use nv_stx_billing::records::{self, IntervalStatus, close_reason, gap_reason, interval_state};
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
@@ -40,6 +55,7 @@ use nv_stx_mgmt_api::provider_records::{
 use nv_stx_types::id::{BucketId, GapRecordId, NamespaceId, PrincipalId, ProducerId, TenantId};
 use serde::Serialize;
 
+use super::closer::overlaps;
 use crate::limits;
 use crate::security_profile::{Forwarded, MetadataForward};
 
@@ -47,8 +63,10 @@ use crate::security_profile::{Forwarded, MetadataForward};
 pub const OPERATION: &str = "tenants.billing.usage.get";
 /// Most ledger intervals one window spans (ruling 1).
 pub const MAX_INTERVALS: u64 = 24;
-/// Most IntervalUsage cell reads one page makes (ruling 1).
+/// Most IntervalUsage cell reads one page makes, its IntervalStatus read included (ruling 1; P2-6).
 pub const MAX_CELL_READS: usize = 64;
+/// The page's IntervalStatus reads, taken from [`MAX_CELL_READS`] (the window's ≤ 24 keys fit one read).
+const STATUS_READS: usize = 1;
 /// Most usage rows a page answers (ruling 1; storage's `records.read` bound).
 pub const MAX_LIMIT: u32 = 256;
 /// The page size when `limit` is absent.
@@ -61,6 +79,8 @@ const MAX_GAP_READS: usize = 4;
 const PLANNED: [&str; 4] = ["bucket_id", "principal_id", "granularity", "state"];
 /// SEAM-25 §3.24 `0x16` IntervalUsage.
 const FAMILY_USAGE: u8 = 0x16;
+/// SEAM-25 §3.24 `0x17` IntervalStatus.
+const FAMILY_STATUS: u8 = 0x17;
 /// SEAM-25 §3.24 `0x1A` GapRecord.
 const FAMILY_GAP: u8 = 0x1A;
 /// The cursor's layout version (its first byte).
@@ -79,6 +99,44 @@ struct UsageItem {
     principal_kind: &'static str,
     principal_id: Option<String>,
     quantity: String,
+    /// (P2-6) The row's interval's state, labels and provisional flag (module docs, "Interval state").
+    interval_state: &'static str,
+    provisional: bool,
+    labels: Vec<Label>,
+}
+
+/// One label of an interval (P2-6): an IntervalStatus reason or its development-clock flag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Label {
+    label: &'static str,
+    /// On `gap` and `producer-silent`: the GapRecords of that kind overlapping the interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<u64>,
+    /// On `gap` and `producer-silent`: false when the namespace holds more GapRecords than a page reads, so `count`
+    /// is a lower bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count_complete: Option<bool>,
+}
+
+/// One interval of the window as its 0x17 row states it (P2-6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IntervalInfo {
+    state: &'static str,
+    labels: Vec<Label>,
+    /// Condition 3: not closed, or labelled development_clock or time-unqualified.
+    provisional: bool,
+    /// Closed or closed_with_gaps and not development_clock: the closer's cursor has passed it (condition 5).
+    production_closed: bool,
+}
+
+/// What a GapRecord scan found: the first page's list and, for each interval of the window, how many overlap it.
+struct GapScan {
+    items: Vec<GapItem>,
+    truncated: bool,
+    /// `interval_start_ms` -> (gaps of any reason but producer-silent, producer-silent gaps).
+    counts: BTreeMap<u64, (u64, u64)>,
+    /// Every GapRecord of the namespace was read.
+    complete: bool,
 }
 
 /// One gap of the answer (ruling 3: the record's own fields plus the key's ID).
@@ -107,6 +165,9 @@ struct View {
     gaps_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<String>,
+    /// (P2-6) Module docs, "Answer".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermark_ms: Option<u64>,
 }
 
 /// The checked query (module docs, "Query").
@@ -313,8 +374,13 @@ impl Run<'_> {
         Ok(whole)
     }
 
-    /// One IntervalUsage row of `cell`.
-    fn usage_item(&self, cell: (u64, MeterOrdinal), row: &RecordRow) -> Result<UsageItem, Stop> {
+    /// One IntervalUsage row of `cell`, in its interval `info`.
+    fn usage_item(
+        &self,
+        cell: (u64, MeterOrdinal),
+        row: &RecordRow,
+        info: &IntervalInfo,
+    ) -> Result<UsageItem, Stop> {
         let whole = self.whole_key(FAMILY_USAGE, row)?;
         let (_, mut r) = read_header(&whole).map_err(|_| broken("an IntervalUsage key"))?;
         let bad = |_| broken("an IntervalUsage key");
@@ -353,6 +419,9 @@ impl Run<'_> {
                 .transpose()
                 .map_err(|_| broken("a principal ID"))?,
             quantity: u.quantity,
+            interval_state: info.state,
+            provisional: info.provisional,
+            labels: info.labels.clone(),
         })
     }
 
@@ -362,11 +431,13 @@ impl Run<'_> {
         cells: &[(u64, MeterOrdinal)],
         start: Position,
         limit: u32,
+        infos: &BTreeMap<u64, IntervalInfo>,
     ) -> Result<(Vec<UsageItem>, Option<Position>), Stop> {
         let want = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut items = Vec::new();
         let mut pos = start;
-        for _ in 0..MAX_CELL_READS {
+        // P2-6: the page's IntervalStatus read comes out of the same budget
+        for _ in 0..MAX_CELL_READS - STATUS_READS {
             let Some(&cell) = cells.get(pos.cell) else {
                 return Ok((items, None));
             };
@@ -393,7 +464,10 @@ impl Run<'_> {
                 if !unhex(&row.key).is_some_and(|k| k.starts_with(&prefix)) {
                     return Err(broken("an IntervalUsage row outside its prefix"));
                 }
-                items.push(self.usage_item(cell, row)?);
+                let info = infos
+                    .get(&cell.0)
+                    .ok_or_else(|| broken("an interval outside the window"))?;
+                items.push(self.usage_item(cell, row, info)?);
             }
             pos = match a.next {
                 Some(n) => Position {
@@ -447,35 +521,191 @@ impl Run<'_> {
         Ok((item, g))
     }
 
-    /// The namespace's GapRecords overlapping `[from, to)`, at most [`MAX_GAPS`], and whether more exist.
-    fn gaps(&self, from: u64, to: u64) -> Result<(Vec<GapItem>, bool), Stop> {
+    /// The namespace's GapRecords overlapping `[from, to)`, at most [`MAX_GAPS`], whether more exist, and (P2-6) how
+    /// many of each kind overlap each interval of `starts` (the closer's overlap rule).
+    fn gaps(&self, from: u64, to: u64, starts: &[u64], interval: u64) -> Result<GapScan, Stop> {
         let (from, to) = (
             i64::try_from(from).unwrap_or(i64::MAX),
             i64::try_from(to).unwrap_or(i64::MAX),
         );
-        let mut out = Vec::new();
+        let ms = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let mut scan = GapScan {
+            items: Vec::new(),
+            truncated: false,
+            counts: BTreeMap::new(),
+            complete: false,
+        };
         let mut after: Option<Vec<u8>> = None;
         for _ in 0..MAX_GAP_READS {
             let a = self.read(FAMILY_GAP, &self.namespace, after.as_deref(), MAX_LIMIT)?;
             for row in &a.rows {
                 let (item, g) = self.gap_item(row)?;
                 if g.from_ms < to && (g.to_ms == 0 || g.to_ms > from) {
-                    if out.len() == MAX_GAPS {
-                        return Ok((out, true));
+                    if scan.items.len() == MAX_GAPS {
+                        scan.truncated = true;
+                    } else {
+                        scan.items.push(item);
                     }
-                    out.push(item);
+                }
+                for s in starts {
+                    if overlaps(&g, ms(*s), ms(s.saturating_add(interval))) {
+                        let c = scan.counts.entry(*s).or_default();
+                        if g.reason == gap_reason::PRODUCER_SILENT {
+                            c.1 += 1;
+                        } else {
+                            c.0 += 1;
+                        }
+                    }
                 }
             }
             match a.next {
                 Some(n) => {
                     after = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?);
                 }
-                None => return Ok((out, false)),
+                None => {
+                    scan.complete = true;
+                    return Ok(scan);
+                }
             }
         }
-        // more GapRecords than the reads reach: say so, never claim the list is whole
-        Ok((out, true))
+        // more GapRecords than the reads reach: say so, never claim the list or a count is whole
+        scan.truncated = true;
+        Ok(scan)
     }
+
+    /// (P2-6) The window's 0x17 IntervalStatus rows, read by key in one `records.read`: an absent row, or one storage
+    /// conceals (a key of another namespace answers as absent under ROUTE), is not in the map.
+    fn statuses(&self, starts: &[u64]) -> Result<BTreeMap<u64, IntervalStatus>, Stop> {
+        let ns = self.namespace;
+        let mut by_suffix = BTreeMap::new();
+        for s in starts {
+            let (header, whole) = self.key(FAMILY_STATUS, |k| {
+                k.id(&ns)
+                    .map_err(|_| Stop::Code(err::ERR_INTERNAL))?
+                    .u64(*s);
+                Ok(())
+            })?;
+            by_suffix.insert(hex(whole.get(header..).unwrap_or_default()), *s);
+        }
+        let body = RecordsRead {
+            family: FAMILY_STATUS,
+            namespace_id: hex(&self.namespace),
+            keys: Some(by_suffix.keys().cloned().collect()),
+            prefix: None,
+            after: None,
+            limit: u32::try_from(by_suffix.len()).map_err(|_| Stop::Code(err::ERR_INTERNAL))?,
+        };
+        let body = serde_json::to_vec(&body).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let r = self.call(OPERATION_RECORDS_READ, body)?;
+        let a: RecordsReadAnswer =
+            serde_json::from_slice(&r.body).map_err(|_| broken("a records.read answer"))?;
+        if a.next.is_some() {
+            return Err(broken("an IntervalStatus point read cut short"));
+        }
+        let mut out = BTreeMap::new();
+        for row in a.rows {
+            let start = *by_suffix
+                .get(&row.key)
+                .ok_or_else(|| broken("an IntervalStatus row of a key not asked"))?;
+            if row.absent {
+                continue;
+            }
+            let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+            let s = records::decode_interval_status(&body)
+                .map_err(|_| broken("an IntervalStatus body"))?;
+            // SEAM-03 INV-MD-05: the value names its key's namespace; another namespace's row is never served
+            if s.namespace_id != self.namespace {
+                return Err(broken("an IntervalStatus of another namespace"));
+            }
+            out.insert(start, s);
+        }
+        Ok(out)
+    }
+}
+
+/// SEAM-17 Q9 condition 2: the closed `interval_state` names (an absent row is `open`).
+fn state_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        interval_state::OPEN => "open",
+        interval_state::CLOSING => "closing",
+        interval_state::CLOSED => "closed",
+        interval_state::CLOSED_WITH_GAPS => "closed_with_gaps",
+        _ => return None,
+    })
+}
+
+/// (P2-6) One interval's state, labels and provisional flag from its 0x17 row (`None`: absent, so open) and the gap
+/// `counts` overlapping it, `complete` when every GapRecord was read.
+fn interval_info(
+    status: Option<&IntervalStatus>,
+    counts: (u64, u64),
+    complete: bool,
+) -> Result<IntervalInfo, Stop> {
+    let Some(s) = status else {
+        return Ok(IntervalInfo {
+            state: "open",
+            labels: Vec::new(),
+            provisional: true,
+            production_closed: false,
+        });
+    };
+    let state = state_name(s.state).ok_or_else(|| broken("an interval state"))?;
+    let counted = |label, count| Label {
+        label,
+        count: Some(count),
+        count_complete: Some(complete),
+    };
+    let plain = |label| Label {
+        label,
+        count: None,
+        count_complete: None,
+    };
+    let mut labels = Vec::new();
+    for r in &s.reasons {
+        labels.push(match *r {
+            // SEAM-25 INV-BIL-04: a gap-labelled interval always carries its count (Q9 condition 3)
+            close_reason::GAP => counted("gap", counts.0),
+            close_reason::PRODUCER_SILENT => counted("producer-silent", counts.1),
+            close_reason::RECONCILIATION_NOT_RUN => plain("reconciliation-not-run"),
+            close_reason::TIME_UNQUALIFIED => plain("time-unqualified"),
+            _ => return Err(broken("a close reason")),
+        });
+    }
+    if s.development_clock {
+        labels.push(plain("development_clock"));
+    }
+    let closed = matches!(
+        s.state,
+        interval_state::CLOSED | interval_state::CLOSED_WITH_GAPS
+    );
+    // SEAM-25 INV-BIL-33: (Q9 condition 3; nv-stx5 (b)) a development-clock closure, or a closure on unqualified time,
+    // is never served as non-provisional
+    let provisional =
+        !closed || s.development_clock || s.reasons.contains(&close_reason::TIME_UNQUALIFIED);
+    Ok(IntervalInfo {
+        state,
+        labels,
+        provisional,
+        production_closed: closed && !s.development_clock,
+    })
+}
+
+/// Q9 condition 4: the view is final only when every interval of the window is; a window of no interval is provisional.
+fn view_provisional(infos: &BTreeMap<u64, IntervalInfo>) -> bool {
+    infos.is_empty() || infos.values().any(|i| i.provisional)
+}
+
+/// Q9 condition 5: the end of the window's leading run of production-closed intervals, from the rows alone (never a
+/// clock); `None` when the first interval is not production-closed.
+fn watermark(infos: &BTreeMap<u64, IntervalInfo>, interval: u64) -> Option<u64> {
+    let mut mark = None;
+    for (start, info) in infos {
+        if !info.production_closed {
+            break;
+        }
+        mark = Some(start.saturating_add(interval));
+    }
+    mark
 }
 
 /// SEAM-25 §3.11's gap reason names.
@@ -503,10 +733,18 @@ fn cells_of(q: &Query, interval: u64) -> Vec<(u64, MeterOrdinal)> {
         None => CATALOGUE_V1.iter().map(|r| r.ordinal).collect(),
     };
     meters.sort_unstable();
+    starts_of(q, interval)
+        .into_iter()
+        .flat_map(|start| meters.iter().map(move |m| (start, *m)))
+        .collect()
+}
+
+/// The window's interval starts, in order.
+fn starts_of(q: &Query, interval: u64) -> Vec<u64> {
     let mut out = Vec::new();
     let mut start = q.from;
     while start < q.to {
-        out.extend(meters.iter().map(|m| (start, *m)));
+        out.push(start);
         start = start.saturating_add(interval);
     }
     out
@@ -614,12 +852,31 @@ fn answer(
         },
     };
     run.owner_check()?;
-    let (usage, next) = run.usage(&cells, start, q.limit)?;
-    // ruling 1: GapRecords on the first page only
-    let (gaps, gaps_truncated) = if q.after.is_none() {
-        run.gaps(q.from, q.to)?
+    // P2-6: the window's interval states, then the GapRecords when the list (first page) or a count needs them
+    let starts = starts_of(&q, interval_ms);
+    let statuses = run.statuses(&starts)?;
+    let counting = statuses.values().any(|s| {
+        s.reasons
+            .iter()
+            .any(|r| matches!(*r, close_reason::GAP | close_reason::PRODUCER_SILENT))
+    });
+    let scan = if q.after.is_none() || counting {
+        Some(run.gaps(q.from, q.to, &starts, interval_ms)?)
     } else {
-        (Vec::new(), false)
+        None
+    };
+    let mut infos = BTreeMap::new();
+    for s in &starts {
+        let (counts, complete) = scan.as_ref().map_or(((0, 0), false), |g| {
+            (g.counts.get(s).copied().unwrap_or_default(), g.complete)
+        });
+        infos.insert(*s, interval_info(statuses.get(s), counts, complete)?);
+    }
+    let (usage, next) = run.usage(&cells, start, q.limit, &infos)?;
+    // ruling 1: GapRecords on the first page only
+    let (gaps, gaps_truncated) = match scan {
+        Some(g) if q.after.is_none() => (g.items, g.truncated),
+        _ => (Vec::new(), false),
     };
     let view = View {
         tenant_id: TenantId::from_bytes(tenant)
@@ -631,12 +888,14 @@ fn answer(
         interval_ms,
         from_ms: q.from,
         to_ms: q.to,
-        // ruling 4: nothing is closed before P2, and no watermark is answered until then
-        provisional: true,
+        // SEAM-25 INV-BIL-33: (Q9 conditions 4 and 5) final only when every interval of the window is; the watermark
+        // comes from the closed rows, never the wall clock
+        provisional: view_provisional(&infos),
         usage,
         gaps,
         gaps_truncated,
         next: next.and_then(|p| encode_cursor(&namespace, &q, &cells, &p)),
+        watermark_ms: watermark(&infos, interval_ms),
     };
     let body = serde_json::to_vec(&view).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
     Ok(DispatchResponse {
