@@ -7,7 +7,7 @@
 //!   role's binary, binding the binary and SBOM by SHA-256 (`provider_nvx::check_release_dist`, shared with
 //!   `package-provider`).
 //! - **The role.** [`ROLES`] names each role this command packages, with its `artifact_kind`, `execution_class` and
-//!   the shipped unit, read byte for byte from `packaging/` (none for the verifier until `packaging/` ships one). The
+//!   the shipped unit, read byte for byte from `packaging/` (the verifier's since S5.4 P2). The
 //!   kms, storage and (S4.22) lb rows match `nv-stx-helper`'s `ROLE_UNITS` (kind, class, entrypoint and unit name), so
 //!   the release the helper's InstallRelease takes is one its role activation accepts; verifier and console follow
 //!   SEAM-19 §3.2's process table and have no helper row yet.
@@ -56,8 +56,8 @@ pub struct Role {
 /// manifest lists; verifier and console are packaged and signed so a production policy can admit their releases, and
 /// have no helper row, so each of their signed releases is admission evidence, not an install. lb is a data-service
 /// release (its role unit; the worker template, slice and polkit rule are a later row), verifier and console management-service
-/// releases (SEAM-19 §3.14 OD-DEP-09). The verifier's `nv-stx-verifier.service` (SEAM-19 §3.2) is not shipped in
-/// `packaging/` yet, so its release carries no unit until it is.
+/// releases (SEAM-19 §3.14 OD-DEP-09). (S5.4 P2) The verifier's release carries `nv-stx-verifier.service` (SEAM-19
+/// §3.2), shipped in `packaging/verifier/`.
 pub const ROLES: [Role; 5] = [
     Role {
         name: "kms",
@@ -98,7 +98,10 @@ pub const ROLES: [Role; 5] = [
         package: "nv-stx-verifier",
         kind: "management-service",
         class: "management-service",
-        unit: None,
+        unit: Some((
+            "nv-stx-verifier.service",
+            include_bytes!("../../../packaging/verifier/systemd/nv-stx-verifier.service"),
+        )),
     },
     Role {
         name: "console",

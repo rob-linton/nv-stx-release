@@ -18,6 +18,12 @@
 //! The own-node refusal on the service path is the signer's (no device decision for the verifier's own node can
 //! exist): `crates/nv-stx-identity/tests/ct_id_06_41_signer.rs`, `ct_id_06_41_signer_refuses_a_service_decision_...`.
 //!
+//! S5.4 P2 (SEAM-19 INV-DEP-45, CT-DEP-44, unit half). DENY: every admission request on a session of the verifier's
+//! own node (its `MK`'s `OpenChallenge` and `SubmitEvidence`, its agent leaf's `RequestServiceAdmission`) answers
+//! `ID_SELF_APPROVAL_FORBIDDEN` before any challenge, bundle or device decision is read. ALLOW: another card is still
+//! challenged and admitted on the same server. Under `--all-features` (which holds `generic`) this file is also the
+//! ALLOW half of the host-profile rule: a generic-host build serves a development trust domain.
+//!
 //! Slice (a) (the revocation feed, SEAM-13 §3.16, WP-D3-17 task 2). ALLOW: the agent session's snapshot verifies under
 //! the published member key and installs in a `RevocationView`; `WatchRevocations` sends a heartbeat, then the delta of
 //! the next admission. DENY: after a second `kms` admission of the same node, `RevocationView::verify_decision` refuses
@@ -391,11 +397,38 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
         );
         assert!(rv.decision.common.generation > v.decision.common.generation);
 
-        // DENY: the verifier's own node is never admitted by its own signer (INV-ID-41), and no decision bytes leave.
+        // DENY (S5.4 P2, SEAM-19 INV-DEP-45, CT-DEP-44; SEAM-13 INV-ID-41): the verifier's own card is never admitted
+        // by it, and the refusal comes first: no challenge is issued for it, a well-formed bundle for it is refused
+        // before the bundle is opened or its challenge looked up (an unknown challenge id would otherwise answer
+        // ID_CHALLENGE_*), and no decision bytes leave.
         let mut h = connect(&run, &root, &host).await.unwrap();
         let hc = call(&mut h, 1, &open(host.node_bytes())).await.unwrap();
-        let hr = call(&mut h, 2, &bundle(&host, &hc)).await.unwrap();
+        assert_eq!(refusal_code(&hc), "ID_SELF_APPROVAL_FORBIDDEN");
+        let hr = call(&mut h, 2, &bundle_for(&host, [0x77; 16]))
+            .await
+            .unwrap();
         assert_eq!(refusal_code(&hr), "ID_SELF_APPROVAL_FORBIDDEN");
+        // DENY: the own card's agent leaf asking service admission is refused first too, before its device decision is
+        // read (an empty one would otherwise answer ID_ADMISSION_MISSING) or the worker checks its proof
+        let mut ha = connect_as(&run, &root, agent_leaf(&root, &host.node))
+            .await
+            .unwrap();
+        let own_service = Message::ServiceAdmission(ServiceAdmissionRequest {
+            service_key: vec![4; 65],
+            pop: vec![5; 64],
+            role: u64::from(ServiceRole::Kms.code()),
+            qualifier: String::new(),
+            device_decision: Vec::new(),
+            config_generation: 1,
+        });
+        let hs = call(&mut ha, 1, &own_service).await.unwrap();
+        assert_eq!(refusal_code(&hs), "ID_SELF_APPROVAL_FORBIDDEN");
+        // ALLOW (same server, after the refusals): another card is still admitted
+        let again = call(&mut s, 7, &open(card.node_bytes())).await.unwrap();
+        assert!(matches!(again, Message::Challenge(_)), "{again:?}");
+        let Message::Decision(_) = call(&mut s, 8, &bundle(&card, &again)).await.unwrap() else {
+            panic!("expected the other card's decision");
+        };
 
         // DENY: an MK with no association gets no session (the server refuses its certificate at the handshake): no
         // call is answered, a challenge or (S4.17) a feed read alike.
@@ -1130,5 +1163,190 @@ fn l2a_a_renewal_of_the_same_key_supersedes_nothing_and_a_new_key_does() {
             );
         }
         verify_in(&view, &third).expect("the new key's decision verifies");
+    });
+}
+
+/// S5.4 slice 1 (WP-D4-04 task 0, OD-ID-03 (a)): `serve --journal` keeps the revocation feed across a restart. A new
+/// service key supersedes the first decision (a feed entry); the verifier is stopped and started again on the same
+/// `--journal` and `--member-key`. DENY: the restarted member's snapshot still revokes the superseded decision (before
+/// the journal, a restart lost it). ALLOW: the decision that superseded it still verifies, and the feed's generation
+/// did not fall.
+#[test]
+fn s54_the_journalled_feed_survives_a_verifier_restart() {
+    journalled_feed_survives_a_restart("--journal", "verifier.journal");
+}
+
+/// S5.4 slice 2 (WP-D4-04 task 0, OD-ID-03 (a)): the same restart with `serve --journal-raft DIR`, the replicated
+/// journal as a one-member group (initialized on the first start, restored on the second). DENY: the superseded
+/// decision stays revoked across the restart. ALLOW: the newer decision verifies and the generation did not fall.
+#[test]
+fn s54_the_raft_journalled_feed_survives_a_verifier_restart() {
+    journalled_feed_survives_a_restart("--journal-raft", "verifier.raft");
+}
+
+/// The restart case of the two journals: `flag` names the journal, `name` its file or directory under the case's
+/// scratch directory (absent before the first start; the server creates it).
+fn journalled_feed_survives_a_restart(flag: &str, name: &str) {
+    let base = std::env::temp_dir().join(format!(
+        "nvstx-verifier-s54-{}-{}",
+        flag.trim_start_matches('-'),
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let _tmp = Tmp(base.clone());
+    let root = DevRoot::create(&base.join("dev-root"), IssueTime(now_s())).unwrap();
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = Card::new(&base.join("host"), [0x11; 16]);
+    let assoc = base.join("associations");
+    fs::write(
+        &assoc,
+        format!(
+            "{} {} 1\n{} {} 1\n",
+            card.node.to_text(),
+            card.pin.fingerprint.display(),
+            host.node.to_text(),
+            host.pin.fingerprint.display(),
+        ),
+    )
+    .unwrap();
+    let start = |run_file: &Path| {
+        Server(
+            Command::new(env!("CARGO_BIN_EXE_nv-stx-verifier"))
+                .arg("serve")
+                .arg("--dir")
+                .arg(base.join("dev-root"))
+                .arg("--node")
+                .arg(host.node.to_text())
+                .arg("--listen")
+                .arg("127.0.0.1:0")
+                .arg("--associations")
+                .arg(&assoc)
+                .arg("--run-file")
+                .arg(run_file)
+                .arg("--member-key")
+                .arg(base.join("member.key"))
+                .arg(flag)
+                .arg(base.join(name))
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run_file = base.join("serve-1.run");
+    let mut server = start(&run_file);
+    let run = read_run_file(&run_file, &mut server);
+    let snapshot = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+    let feed_of = |m: Message| match m {
+        Message::RevocationFeed(f) => f.feed,
+        other => panic!("expected a feed message, got {other:?}"),
+    };
+    let (first, second, generation_before) = rt.block_on(async {
+        let mut s = connect(&run, &root, &card).await.unwrap();
+        let challenge = call(&mut s, 1, &open(card.node_bytes())).await.unwrap();
+        let Message::Decision(d) = call(&mut s, 2, &bundle(&card, &challenge)).await.unwrap()
+        else {
+            panic!("expected a device decision");
+        };
+        let members = [MemberKey {
+            member_id: run.member_id,
+            public_key: &run.member_public,
+        }];
+        let cluster = *dev_cluster(&card.node).unwrap().as_bytes();
+        let device_ctx = VerifyContext {
+            trust_domain: &run.trust_domain,
+            cluster_id: cluster,
+            audience: "svc-issuer",
+            expected_kind: DecisionKind::Device,
+            now_ms: now_s() * 1000,
+            member_keys: &members,
+            require_production: false,
+            is_revoked: &never_revoked,
+            presented_spki_sha256: None,
+        };
+        let device_id = verify_decision(&d.decision, &device_ctx)
+            .unwrap()
+            .decision
+            .common
+            .admission_id;
+        let mut a = connect_as(&run, &root, agent_leaf(&root, &card.node))
+            .await
+            .unwrap();
+        let st = ServiceRole::Storage;
+        let ask = |key: &ServiceKey| {
+            Message::ServiceAdmission(ServiceAdmissionRequest {
+                service_key: key.point(),
+                pop: key.pop(&run.trust_domain, &card.node, st, &device_id, 1),
+                role: u64::from(st.code()),
+                qualifier: String::new(),
+                device_decision: d.decision.clone(),
+                config_generation: 1,
+            })
+        };
+        let admitted = |m: Message| match m {
+            Message::ServiceDecision(sd) => sd,
+            other => panic!("expected a service decision, got {other:?}"),
+        };
+        let first = admitted(call(&mut a, 1, &ask(&ServiceKey::new())).await.unwrap());
+        // a new key for the same (node, role): the first decision is superseded (one journalled feed entry)
+        let second = admitted(call(&mut a, 2, &ask(&ServiceKey::new())).await.unwrap());
+        let mut view = RevocationView::new(&run.trust_domain, run.feed_cluster);
+        view.apply(
+            &feed_of(call(&mut a, 3, &snapshot).await.unwrap()),
+            &members,
+        )
+        .unwrap();
+        assert_eq!(
+            view.entries().len(),
+            1,
+            "the superseding entry is published"
+        );
+        (first, second, view.generation().unwrap())
+    });
+    drop(server);
+    // the restart: same journal, same member key
+    let run_file = base.join("serve-2.run");
+    let mut server = start(&run_file);
+    let run2 = read_run_file(&run_file, &mut server);
+    assert_eq!(run2.member_id, run.member_id, "the same member");
+    rt.block_on(async {
+        let members = [MemberKey {
+            member_id: run2.member_id,
+            public_key: &run2.member_public,
+        }];
+        let mut a = connect_as(&run2, &root, agent_leaf(&root, &card.node))
+            .await
+            .unwrap();
+        let mut view = RevocationView::new(&run2.trust_domain, run2.feed_cluster);
+        view.apply(
+            &feed_of(call(&mut a, 1, &snapshot).await.unwrap()),
+            &members,
+        )
+        .unwrap();
+        assert!(view.generation().unwrap() >= generation_before);
+        let cluster = *dev_cluster(&card.node).unwrap().as_bytes();
+        let verify_in = |sd: &ServiceAdmissionResponse| {
+            let leaf = CertificateDer::from(sd.chain[0].clone());
+            let ctx = VerifyContext {
+                trust_domain: &run2.trust_domain,
+                cluster_id: cluster,
+                audience: "peers",
+                expected_kind: DecisionKind::Service,
+                now_ms: now_s() * 1000,
+                member_keys: &members,
+                require_production: false,
+                is_revoked: &never_revoked,
+                presented_spki_sha256: Some(leaf_spki_sha256(leaf.as_ref()).unwrap()),
+            };
+            view.verify_decision(&sd.decision, &ctx)
+        };
+        // DENY: the superseded decision stays revoked across the restart
+        assert_eq!(verify_in(&first).unwrap_err(), DecisionError::Revoked);
+        // ALLOW: the decision that superseded it still verifies
+        verify_in(&second).expect("the newer decision verifies after the restart");
     });
 }
