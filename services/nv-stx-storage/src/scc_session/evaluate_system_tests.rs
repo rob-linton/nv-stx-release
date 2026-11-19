@@ -505,11 +505,13 @@ fn ask_write(
 
 /// ALLOW: an Active System `system.infrastructure-admin` binding seals an allow naming the write action, this cluster,
 /// the principal at the request's generation, and that binding at the record revision read. DENY on the same subject
-/// (`CONCEALED`): no binding; the system-home root with no binding of its own (its implicit grant still reads: ALLOW
-/// beside it, and names no binding, so it never writes); a `system.super-admin`, a namespace-admin and an unknown
-/// (`system.read-only`'s, not built in) role bound at System; the infra-admin binding Revoked; another principal's.
+/// (`CONCEALED`): no binding; the system-home root with no binding of its own (S4.2-D: no implicit read or write; the
+/// same root through an Active binding writes); a namespace-admin and an unknown (`system.read-only`'s, not
+/// built in) role bound at System; the infra-admin binding Revoked; another principal's. (S5.8 slice 3; SEAM-14
+/// standing rule (a), super-admin ⊇ infra-admin, XO ruling 19 Nov) ALLOW: an Active System `system.super-admin` binding
+/// seals an allow naming that binding.
 #[test]
-fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
+fn s58w_an_infrastructure_or_super_admin_binding_seals_a_write_allow() {
     use nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
     let d = system_deps();
     d.system_bind(
@@ -536,21 +538,39 @@ fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
         ask_write(&d, &r, None).unwrap_err(),
         Ok(SystemAnswer::Concealed)
     );
+    // S4.2-D (#2957, nv-stx7 ruling 18 Nov): the root's implicit set is the first grant only. DENY: the system-home
+    // root with no binding of its own neither reads nor writes; ALLOW: the same root through an Active binding
     d.make_root();
-    assert!(
-        matches!(
-            ask(&d, &srq(fresh(), READ, GEN)),
-            SystemAnswer::Allow { .. }
-        ),
-        "PRESERVE: the root reads implicitly"
+    assert_eq!(
+        ask(&d, &srq(fresh(), READ, GEN)),
+        SystemAnswer::Concealed,
+        "the root reads only through a binding"
     );
     assert_eq!(
         ask_write(&d, &r, None).unwrap_err(),
         Ok(SystemAnswer::Concealed),
-        "the root's implicit grant names no binding"
+        "the root writes only through a binding"
+    );
+    d.system_bind(
+        0x47,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap().binding(),
+        RoleBindingId::from_bytes([0x47; 16]).unwrap()
+    );
+    let d = system_deps();
+    d.system_bind(0x42, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+    let a = ask_write(&d, &r, None).unwrap();
+    assert_eq!(a.action().as_str(), WRITE);
+    assert_eq!(
+        (a.binding(), a.binding_revision()),
+        (RoleBindingId::from_bytes([0x42; 16]).unwrap(), 1)
     );
     let read_only = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
-    for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_NAMESPACE_ADMIN, read_only] {
+    for role in [ROLE_NAMESPACE_ADMIN, read_only] {
         let d = system_deps();
         d.system_bind(0x42, PID, role, RoleBindingState::Active);
         assert_eq!(
