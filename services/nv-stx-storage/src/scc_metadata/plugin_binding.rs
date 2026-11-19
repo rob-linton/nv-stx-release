@@ -36,10 +36,12 @@ const BINDING_OPERATION: &str = "namespaces.buckets.plugin_bindings.create";
 const BINDING_ACTION: u32 = 107;
 
 /// (S2.7 3e) The hooks the binding resolver runs on a product start, by code: `put.admit` (0x0001),
-/// `object.pre-publish` (0x0006) and `get.admit` (0x0009). With no `[dev_gate]` release staged, a binding that
-/// subscribes to any other hook is refused before anything is read.
-pub(crate) const RESOLVED_HOOKS: [u32; 3] = [
+/// (S3.8) `put.inspect` (0x0002, the W2 window gate `put_admit` installs), `object.pre-publish` (0x0006) and
+/// `get.admit` (0x0009). With no `[dev_gate]` release staged, a binding that subscribes to any other hook is refused
+/// before anything is read.
+pub(crate) const RESOLVED_HOOKS: [u32; 4] = [
     crate::exec::binding_gate::PUT_ADMIT,
+    crate::exec::binding_gate::PUT_INSPECT,
     crate::exec::binding_gate::PRE_PUBLISH,
     crate::exec::binding_gate::GET_ADMIT,
 ];
