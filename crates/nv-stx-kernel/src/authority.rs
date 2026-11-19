@@ -58,6 +58,7 @@ pub use nv_stx_types::context::LimitsAdminGrant;
 pub use nv_stx_types::context::NamespaceAdminOp;
 pub use nv_stx_types::context::NamespaceAuthzReadGrant;
 pub use nv_stx_types::context::NamespaceProfileGrant;
+pub use nv_stx_types::context::OutboxConsumerRegisterGrant;
 pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
 pub use nv_stx_types::context::ProviderOwnedRecordsGrant;
@@ -1476,7 +1477,8 @@ pub fn mint_scrub_open_context(
     feature = "backup-read-mint",
     feature = "bucket-binding-mint",
     feature = "installation-admin-mint",
-    feature = "retire-census-mint"
+    feature = "retire-census-mint",
+    feature = "consumer-register-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
@@ -1748,7 +1750,11 @@ pub fn mint_limits_admin_grant(
 /// The longest a [`ClusterSessionReadGrant`] lives, whatever deadline its dispatch carries (nv-stx5's condition 1;
 /// nv-stx7's SEAM-14 bound of at most 5 s for the resolve): [`mint_cluster_session_read_grant`] cuts a later deadline
 /// to this. (S4.20 P1b-1) The provider dispatch grants are cut to it too ([`cluster_grant_deadline`]).
-#[cfg(any(feature = "cluster-session-mint", feature = "namespace-profile-mint"))]
+#[cfg(any(
+    feature = "cluster-session-mint",
+    feature = "namespace-profile-mint",
+    feature = "consumer-register-mint"
+))]
 pub const CLUSTER_SESSION_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// S1.18 cluster session verifier, step 3 (SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4; kernel
@@ -1785,7 +1791,11 @@ pub fn mint_cluster_session_read_grant(
 /// The checks every `cluster-session-mint` grant shares: an admitted storage instance, now, and a deadline not yet
 /// spent, cut to [`CLUSTER_SESSION_GRANT_MAX`] whatever the caller passes. (S4.20 P1b-1) The provider dispatch grants
 /// of `namespace-profile-mint` share it too (nv-stx5's B1: capped by it).
-#[cfg(any(feature = "cluster-session-mint", feature = "namespace-profile-mint"))]
+#[cfg(any(
+    feature = "cluster-session-mint",
+    feature = "namespace-profile-mint",
+    feature = "consumer-register-mint"
+))]
 fn cluster_grant_deadline(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -2130,6 +2140,59 @@ pub fn mint_provider_owned_records_grant(
             namespace_epoch: ns.namespace_epoch,
             policy_generation: ns.policy_generation,
             provider: provider.to_owned(),
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S4.20 P1b-2a, the product start's registration of a pinned outbox consumer (SEAM-03 owner nv-stx5's R1 of 19
+/// November 2026, purpose `OutboxConsumerRegister` 49; the XO's ruling of the same day; SEAM-01 owner nv-stx's YES;
+/// kernel feature `consumer-register-mint`, enabled only by nv-stx-storage's `data-path` feature): the
+/// [`OutboxConsumerRegisterGrant`] ONE registration of `consumer` in ONE namespace writes under
+/// (`MetadataScope::for_outbox_consumer_register`: insert of the consumer's absent rows only). Its caller, storage's product start, mints it per namespace and per attempt, after
+/// its static consumer table pinned `consumer`, and never caches or reuses it. `assigned` is the node's signed catalog
+/// assignment; the namespace must be one of it. The namespace and its values come from the live view; the deadline is
+/// the start's, cut to [`CLUSTER_SESSION_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the namespace is not in `assigned`, `consumer` is not a consumer ID (1..=64 printable
+///   ASCII bytes), this instance is not an admitted storage instance, or the namespace is unknown, another tenant's or
+///   not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view and the signed assignment only
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an assigned Active namespace
+#[cfg(feature = "consumer-register-mint")]
+pub fn mint_outbox_consumer_register_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    assigned: &[NamespaceScope],
+    consumer: &str,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<OutboxConsumerRegisterGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's R1) a namespace of this node's signed catalog assignment only, never a wildcard
+    if !assigned.contains(&scope) {
+        tracing::warn!(
+            "outbox consumer register grant refused: the namespace is not assigned to this node"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    let id_ok =
+        (1..=64).contains(&consumer.len()) && consumer.bytes().all(|b| b.is_ascii_graphic());
+    if !id_ok {
+        tracing::warn!("outbox consumer register grant refused: not a consumer ID");
+        return Err(DomainError::ScopeMismatch);
+    }
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(OutboxConsumerRegisterGrant::mint(
+        &SEAL,
+        nv_stx_types::context::OutboxConsumerRegisterGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            consumer: consumer.to_owned(),
             minted_by: local.issuer,
             deadline,
         },

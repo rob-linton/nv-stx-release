@@ -35,6 +35,12 @@ recovery-mint = []
 # verify it before repair (operation SCRUB_OPEN, scope ParityScrub). Granted to nv-stx-storage alone in SEAM-01
 # `[kernel-features]`, enabled only by its `data-path` feature; check-layers refuses every other enabler (INV-WS-09)
 scrub-open-mint = []
+# S4.20 P1b-2a (SEAM-03 owner nv-stx5's R1 and SEAM-01 owner nv-stx's YES of 19 November 2026):
+# `authority::mint_outbox_consumer_register_grant`, the sealed grant (purpose OutboxConsumerRegister 49) the product start
+# inserts a statically pinned outbox consumer's absent rows under, in the node's assigned namespaces. Granted to
+# nv-stx-storage alone in SEAM-01 `[kernel-features]`, enabled only by its `data-path` feature; check-layers refuses
+# every other enabler (INV-WS-09)
+consumer-register-mint = []
 # the S1 node spool and its after-the-answer writer (`resources::audit`, SEAM-18 §3.7-§3.9). Granted to nv-stx-storage
 # alone in SEAM-01 `[kernel-features]` (0.77; nv-stx's OK of 10 Nov 2026). It carries the kernel's only edges to
 # nv-stx-journal (the NVJ1 codec), rustix (`fs`) and nv-stx-telemetry, all optional and enabled by nothing else, so

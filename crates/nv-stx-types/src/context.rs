@@ -2629,6 +2629,116 @@ impl core::fmt::Debug for ProviderOwnedRecordsGrant {
     }
 }
 
+/// (S4.20 P1b-2a; SEAM-03 owner nv-stx5's R1 of 19 November 2026, purpose 49) The authority of ONE storage start to
+/// register ONE statically pinned outbox consumer in ONE namespace of the node's signed catalog assignment: insert its
+/// OutboxConsumer `0x72` rows where absent, never overwrite one (a stored cursor is kept), and nothing else
+/// (`MetadataScope::for_outbox_consumer_register`). Which consumer is pinned is the minting storage's static table,
+/// checked before the mint. It is NOT a [`RequestContext`] and names no principal; its actor is
+/// [`OutboxConsumerRegisterGrant::minted_by`]. The kernel mints it per namespace and per call; it lives no longer than
+/// the start's deadline (at most 5 s) and is never cached or reused.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it. Its
+/// `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{OutboxConsumerRegisterGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &OutboxConsumerRegisterGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::OutboxConsumerRegisterGrant;
+/// let _ = OutboxConsumerRegisterGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::OutboxConsumerRegisterGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::OutboxConsumerRegisterGrant>();
+/// fn of(g: &nv_stx_types::context::OutboxConsumerRegisterGrant) -> &str { g.consumer() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct OutboxConsumerRegisterGrant {
+    scope: NamespaceScope,
+    namespace_epoch: NamespaceEpoch,
+    policy_generation: PolicyGeneration,
+    consumer: String,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+/// The values of an [`OutboxConsumerRegisterGrant`], for the kernel's constructor. Building one is harmless: only
+/// [`OutboxConsumerRegisterGrant::mint`] (kernel-only) turns it into a grant.
+#[derive(Clone, Debug)]
+pub struct OutboxConsumerRegisterGrantParts {
+    /// The one namespace the registration writes, one of the node's assigned namespaces.
+    pub scope: NamespaceScope,
+    /// The live namespace epoch the grant was minted at.
+    pub namespace_epoch: NamespaceEpoch,
+    /// The live policy generation the grant was minted at.
+    pub policy_generation: PolicyGeneration,
+    /// The pinned consumer, the only one whose rows the grant inserts.
+    pub consumer: String,
+    /// The storage instance that minted it.
+    pub minted_by: ServiceInstanceRef,
+    /// The kernel's deadline, already capped.
+    pub deadline: nv_stx_errors::Deadline,
+}
+
+impl OutboxConsumerRegisterGrant {
+    /// The kernel's constructor. The values are the kernel's live view's and the minting storage's static table's
+    /// (its caller checks them).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(_seal: &crate::MintToken, p: OutboxConsumerRegisterGrantParts) -> Self {
+        Self {
+            scope: p.scope,
+            namespace_epoch: p.namespace_epoch,
+            policy_generation: p.policy_generation,
+            consumer: p.consumer,
+            minted_by: p.minted_by,
+            deadline: p.deadline,
+        }
+    }
+
+    /// The one namespace the registration writes.
+    pub fn scope(&self) -> NamespaceScope {
+        self.scope
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The policy generation the grant was minted at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The pinned consumer whose rows the grant inserts.
+    pub fn consumer(&self) -> &str {
+        &self.consumer
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for OutboxConsumerRegisterGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OutboxConsumerRegisterGrant")
+            .finish_non_exhaustive()
+    }
+}
+
 /// (SEAM-03 owner nv-stx5's ruling of 15 November 2026, item 4; purpose 25) The authority to read, for ONE dispatch,
 /// the System administrative RoleBinding `0x06` rows (exact point gets and one bounded, paged range read of the System
 /// scope's rows; never a tenant's) and the exact Principal `0x04` row of [`RoleBindingReadGrant::subject`] at the system

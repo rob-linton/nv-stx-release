@@ -29,6 +29,7 @@ use nv_stx_types::context::NamespaceAdminOp;
 use nv_stx_types::context::NamespaceAuthzReadGrant;
 use nv_stx_types::context::NamespaceProfileGrant;
 use nv_stx_types::context::OperationCode;
+use nv_stx_types::context::OutboxConsumerRegisterGrant;
 use nv_stx_types::context::OutboxScanGrant;
 use nv_stx_types::context::OutboxScanPass;
 use nv_stx_types::context::ProviderOwnedRecordsGrant;
@@ -395,6 +396,14 @@ pub enum ScopePurpose {
     /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     NamespaceProfileAdmin = 17,
     ObjectIo = 1,
+    /// (S4.20 P1b-2a; SEAM-03 owner nv-stx5's R1 of 19 November 2026) The product start's registration of ONE
+    /// statically pinned outbox consumer in ONE namespace of the node's signed catalog assignment, under a kernel-minted
+    /// [`OutboxConsumerRegisterGrant`] ([`MetadataScope::for_outbox_consumer_register`]): a point get of the scope's own
+    /// consumer's OutboxConsumer `0x72` rows and an insert-if-absent of a fresh row of that consumer (`acked_order` 0);
+    /// a plain put, a compare-and-set (an overwrite, a cursor advance), another consumer's row and every other family
+    /// are `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked. 49 is nv-stx5's allocation; an
+    /// in-process tag, not a wire value.
+    OutboxConsumerRegister = 49,
     /// (S6.25 (F), SEAM-14 ruling of 9 November 2026, item 3) A storage instance's read-only scan of one idle
     /// namespace's outbox under its sealed grant ([`MetadataScope::for_outbox_scan`]): reads of the outbox events and
     /// the cursor rows only; every other family and every write is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
@@ -1863,6 +1872,76 @@ impl MetadataScope {
         self.owned_families
             .as_deref()
             .map_or(&[], |f| f.0.as_slice())
+    }
+
+    /// (S4.20 P1b-2a; SEAM-03 owner nv-stx5's R1) The `OutboxConsumerRegister` scope (purpose 49) of a kernel-minted
+    /// [`OutboxConsumerRegisterGrant`] (consumed: one grant, one registration): the grant's tenant, namespace, epoch and
+    /// policy generation, no principal (the actor is the grant's minting instance), the grant's deadline, `commit` its
+    /// reconcile identity (self-marked), and the grant's pinned consumer, the only one whose absent rows the store
+    /// admits an insert of ([`crate::scope_gate`]).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` when the grant's consumer is not a valid consumer ID (1..=64 printable ASCII bytes).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_outbox_consumer_register(
+        grant: OutboxConsumerRegisterGrant,
+        commit: CommitId,
+    ) -> Result<Self, MdError> {
+        let s = grant.scope();
+        Self::outbox_consumer_register(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: grant.policy_generation(),
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            commit,
+            grant.consumer(),
+        )
+    }
+
+    /// (S4.20 P1b-2a) A test `OutboxConsumerRegister` scope that no kernel minted, as
+    /// [`MetadataScope::for_outbox_consumer_register`] builds one, at the first epoch and policy generation.
+    /// `test-doubles` only.
+    ///
+    /// # Errors
+    /// As [`MetadataScope::for_outbox_consumer_register`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_outbox_consumer_register(
+        ns: NamespaceScope,
+        commit: CommitId,
+        consumer: &str,
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        Self::outbox_consumer_register(
+            ScopeParts {
+                tenant: ns.tenant,
+                namespace: ns.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            commit,
+            consumer,
+        )
+    }
+
+    fn outbox_consumer_register(
+        p: ScopeParts,
+        commit: CommitId,
+        consumer: &str,
+    ) -> Result<Self, MdError> {
+        if !outbox::consumer_id_ok(consumer) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut s = Self::build(p, ScopePurpose::OutboxConsumerRegister, None);
+        s.delivery_consumer = Some(consumer.to_owned());
+        s.self_marked = Some(commit);
+        Ok(s)
     }
 
     /// (WP-D3-19 task 2, S4.19 slice (b)) The `LimitsAdmin` scope of a kernel-minted [`LimitsAdminGrant`] (consumed):

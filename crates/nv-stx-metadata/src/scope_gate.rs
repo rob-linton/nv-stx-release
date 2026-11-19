@@ -173,6 +173,13 @@
 //!
 //! Its commit is self-marked (no `0x16`); locking ahead, guards, fenced reads, `resolve` and read snapshots are
 //! refused.
+//!
+//! (S4.20 P1b-2a; SEAM-03 owner nv-stx5's R1 of 19 November 2026) [`ScopePurpose::OutboxConsumerRegister`] (49), the
+//! product start's registration of one statically pinned consumer in one assigned namespace, reaches its own
+//! namespace's OutboxConsumer `0x72` rows of the scope's OWN consumer only: a point get, and an insert-if-absent of a
+//! fresh row whose value names that consumer at `acked_order` 0. A plain put, a compare-and-set (an overwrite or a
+//! cursor advance), another consumer's row, a delete, a range read and every other family are refused. Its commit is
+//! self-marked (no `0x16`).
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -298,6 +305,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceAuthzRead
             | ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::OutboxConsumerRegister
             | ScopePurpose::OutboxScan
             | ScopePurpose::ParityScrub
             | ScopePurpose::ProviderOwnedRecords
@@ -615,6 +623,11 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S4.20 P1b-2a, nv-stx5's R1) its own consumer's cursor rows, point get and a write that
+        // `ScopeGate::put` narrows to the insert-if-absent of a fresh row; nothing else
+        ScopePurpose::OutboxConsumerRegister => {
+            matches!((family, op), (FAMILY_OUTBOX_CONSUMER, Get | Put))
+        }
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 3 (SEAM-14), outbox partition reads and cursor reads; no write at all
         ScopePurpose::OutboxScan => matches!(
             (family, op),
@@ -728,6 +741,9 @@ pub struct ScopeGate {
     /// families its table row lists and its own namespace; `None` under every other purpose. Boxed behind one pointer,
     /// so every gate (and each transaction future holding one) grows by 8 bytes only (clippy large_futures).
     owned: Option<Box<OwnedRows>>,
+    /// `OutboxConsumerRegister` (S4.20 P1b-2a): the scope's own consumer, the one a registered row's value must name;
+    /// `None` under every other purpose.
+    register_consumer: Option<Box<str>>,
 }
 
 /// `ProviderOwnedRecords` (S4.20 P1b-1): what [`ScopeGate`] checks a provider-owned key against.
@@ -781,8 +797,11 @@ impl ScopeGate {
             return Err(violation());
         }
         let own_cursor = match scope.purpose() {
-            // (S4.20 P1b-1) a provider's commit moves its own consumer's cursors as a feed page does
-            ScopePurpose::FeedDelivery | ScopePurpose::ProviderOwnedRecords => {
+            // (S4.20 P1b-1) a provider's commit moves its own consumer's cursors as a feed page does; (P1b-2a) a
+            // registration inserts its own consumer's absent rows
+            ScopePurpose::FeedDelivery
+            | ScopePurpose::ProviderOwnedRecords
+            | ScopePurpose::OutboxConsumerRegister => {
                 let consumer = scope.delivery_consumer().ok_or_else(violation)?;
                 let mut k = OutboxConsumerKey {
                     consumer_id: consumer.to_owned(),
@@ -1053,6 +1072,9 @@ impl ScopeGate {
             meter_rows: Vec::new(),
             meter_inserted: None,
             owned,
+            register_consumer: (scope.purpose() == ScopePurpose::OutboxConsumerRegister)
+                .then(|| scope.delivery_consumer().map(Box::from))
+                .flatten(),
         })
     }
 
@@ -1381,10 +1403,25 @@ impl ScopeGate {
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
-        if self.moves_own_cursor() && R::FAMILY == FAMILY_OUTBOX_CONSUMER && !self.own_cursor(key) {
+        // (S4.20 P1b-2a) a registration reads its own consumer's rows only
+        let own_only =
+            self.moves_own_cursor() || self.purpose == ScopePurpose::OutboxConsumerRegister;
+        if own_only && R::FAMILY == FAMILY_OUTBOX_CONSUMER && !self.own_cursor(key) {
             return Err(violation());
         }
         Ok(())
+    }
+
+    /// Under `OutboxConsumerRegister` (S4.20 P1b-2a): whether writing `v` at `key` with `expected` is exactly the
+    /// insert-if-absent of a fresh row of the scope's own consumer: its own cursor key, `expected` `Some(None)`, and a
+    /// value naming that consumer at `acked_order` 0.
+    fn registers<R: Record>(&self, key: &[u8], v: &R, expected: Option<Option<u64>>) -> bool {
+        let Some(own) = self.register_consumer.as_deref() else {
+            return false;
+        };
+        expected == Some(None)
+            && self.own_cursor(key)
+            && cursor_of(v).is_some_and(|c| c.consumer_id == own && c.acked_order == 0)
     }
 
     /// Whether the purpose moves its own consumer's cursor forward from the value it read: `FeedDelivery` and (S4.20
@@ -1558,6 +1595,15 @@ impl ScopeGate {
         expected: Option<Option<u64>>,
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
+        // SEAM-03 INV-MD-16: (S4.20 P1b-2a, nv-stx5's R1) a registration inserts its own consumer's absent rows only:
+        // never a plain put, an overwrite or a cursor advance, so a stored cursor is never rewound or reset
+        if self.purpose == ScopePurpose::OutboxConsumerRegister {
+            if !self.registers(key, v, expected) {
+                return Err(violation());
+            }
+            self.wrote = true;
+            return Ok(());
+        }
         if self.purpose == ScopePurpose::ProviderOwnedRecords
             && R::DOMAIN == DomainClass::Administrative
         {
@@ -1855,8 +1901,9 @@ impl ScopeGate {
             // (S5.8 slice 1) both read scopes write nothing
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::IngressGroups
-            // (S4.20 P1b-1) a provider's commit is self-marked by its scope's CommitId
-            | ScopePurpose::ProviderOwnedRecords => Err(violation()),
+            // (S4.20 P1b-1) a provider's commit is self-marked by its scope's CommitId; (P1b-2a) so is a registration
+            | ScopePurpose::ProviderOwnedRecords
+            | ScopePurpose::OutboxConsumerRegister => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

@@ -208,6 +208,19 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
         )
         .unwrap();
     }
+    // (S4.20 P1b-2a) a registration always names its pinned consumer, as its product constructor does
+    if purpose == ScopePurpose::OutboxConsumerRegister {
+        return MetadataScope::for_test_outbox_consumer_register(
+            nv_stx_types::NamespaceScope {
+                tenant: tenant(),
+                namespace: ns(n),
+            },
+            CommitId::from_bytes([0x49; 16]).unwrap(),
+            OWN,
+            deadline(),
+        )
+        .unwrap();
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -1401,6 +1414,7 @@ every_purpose! {
     NamespaceAuthzRead,
     NamespaceProfileAdmin,
     ObjectIo,
+    OutboxConsumerRegister,
     OutboxScan,
     ParityScrub,
     PrincipalAdmin,
@@ -1908,6 +1922,10 @@ mod limits_tenant;
 // (S4.20 P1b-1) the ProviderOwnedRecords scope (purpose 47): its families, write kinds, namespace and own cursor
 #[path = "tests_provider_owned.rs"]
 mod provider_owned;
+
+// (S4.20 P1b-2a) the OutboxConsumerRegister scope (purpose 49): insert-if-absent of its own consumer's fresh rows only
+#[path = "tests_consumer_register.rs"]
+mod consumer_register;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by
