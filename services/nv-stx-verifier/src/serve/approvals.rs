@@ -12,11 +12,14 @@
 //!   applied once through the journal's admission flow (`journal::raft::MemberControl::admit`), with one tracing line
 //!   per outcome (member ID, raft node, code; never key bytes). A file that does not verify is not tried again until it
 //!   changes; one the journal's rules refused, or whose step did not commit, is judged again at the next pass.
+//! * **The administrator key here is a pre-check** (S5.4 P3). After the bootstrap ceremony the journal pins the
+//!   approval key the root-signed artefact names, and every member re-verifies each admission's approval under that key
+//!   when the v2 record applies; an approval that verifies under `--admin-approval-key` but not under the pinned key is
+//!   refused before anything is proposed (`ID_POLICY_UNAUTHORIZED`).
 //! * **Development (one member).** The admission record commits, and the candidate's voter step stays **pending**
-//!   (logged): a one-member group has no peer transport. Until S5.4 P3's v2 admission record, the journal's
-//!   single-member gate refuses every further admission (`ID_POLICY_UNAUTHORIZED`, logged as owed to P3) once the
-//!   registry holds a member besides this one. Multi-card admission and the ceremony across cards are
-//!   release-gate evidence (D24).
+//!   (logged): a one-member group has no peer transport. Before a ceremony, the journal refuses every further admission
+//!   (`ID_POLICY_UNAUTHORIZED`, `NoCeremony`) once the registry holds a member besides this one. Multi-card admission
+//!   and the ceremony across cards are release-gate evidence (D24).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -383,8 +386,8 @@ mod tests {
             !control.registry().current.contains_key(&[0x03; 16]),
             "nothing applied"
         );
-        // private again, the pass runs: the late approval reaches the journal, whose single-member gate (XO ruling on
-        // #3143; member 2 is now in the registry) refuses it until S5.4 P3's v2 record, and it is judged again later
+        // private again, the pass runs: the late approval reaches the journal, which (S5.4 P3; member 2 is now in the
+        // registry and no ceremony pinned an approval key) refuses it with NoCeremony, and it is judged again later
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let p = a.apply(NOW).unwrap();
         assert_eq!((p.refused, p.pending), (1, 0));
