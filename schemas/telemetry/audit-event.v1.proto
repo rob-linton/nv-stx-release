@@ -303,6 +303,7 @@ message AuditDetails {
     BakDestinationGranted bak_destination_granted = 589826;           // 0x00090002, SEAM-24 (S4.18 B4)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
+    MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
     MgtBucketOwnershipTransferred mgt_bucket_ownership_transferred = 458778;  // 0x0007001A, SEAM-14 (S4.19 T3)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
@@ -514,6 +515,17 @@ message KmsUnsealShareSubmitted {
   uint32 threshold = 4;                         // outcome 1-7: 1-16, the manifest's k; else 0
   uint32 seal_state = 5;                        // outcome 1-7: 1 sealed, 2 unsealed (held 0); else 0
   bytes member_id = 6;                          // 16 B, the KMS member when known; else empty
+}
+
+// mgt.system.role_binding_created (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope
+// RoleBinding 0x06 created for a system-home principal, committed by CP-019 in the binding's own transaction (T2). The
+// binding itself is the envelope's target (resource_kind "role_binding", its ID); the actor is the granter.
+message MgtSystemRoleBindingCreated {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 B: the system-home principal granted, never all zero
+  bytes role_id = 3;                            // 16 B: the built-in role bound (system.super-admin), never all zero
+  bool first_grant = 4;                         // true: the system root's single-use first grant
+  uint64 not_after_ns = 5;                      // the binding's expiry, Unix ns on trusted time; 0: none
 }
 
 // mgt.bucket.ownership_transferred (S4.19 T3; nv-stx3 as SEAM-18 owner, 18 November 2026): a bucket's owner moved
@@ -921,6 +933,10 @@ enum TopMembershipStatus {
                                                 // rules as DECLARED
   TOP_MEMBERSHIP_STATUS_REMOVED = 5;            // S6.23 M9-2b (R28): a cluster administrator removed the member; field
                                                 // rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_SEEDED = 6;             // SKEW-STALE-READ (R38): a product node created the record from its
+                                                // catalog's holders[] (action 133, system actor); field rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_SELF_ADDED = 7;         // SKEW-STALE-READ (R38): a product node added its own entry (action
+                                                // 134, system actor); field rules as DECLARED
 }
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for

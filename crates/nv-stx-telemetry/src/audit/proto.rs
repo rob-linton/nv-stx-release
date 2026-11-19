@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458778, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458778, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -675,6 +675,9 @@ pub mod audit_details {
         /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
         #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
+        /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
+        #[prost(message, tag = "458777")]
+        MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
         /// 0x0007001A `mgt.bucket.ownership_transferred` (SEAM-14; S4.19 T3).
         #[prost(message, tag = "458778")]
         MgtBucketOwnershipTransferred(super::MgtBucketOwnershipTransferred),
@@ -1072,6 +1075,28 @@ pub struct KmsUnsealShareSubmitted {
     /// The KMS member (16 bytes) when known; else empty.
     #[prost(bytes = "vec", tag = "6")]
     pub member_id: Vec<u8>,
+}
+
+/// `MgtSystemRoleBindingCreated` (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope
+/// RoleBinding `0x06` created for a system-home principal, committed by CP-019 in the binding's own transaction (T2).
+/// The binding is the envelope's target; the actor is the granter.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtSystemRoleBindingCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the system-home principal granted, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: the built-in role bound, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub role_id: Vec<u8>,
+    /// The system root's single-use first grant.
+    #[prost(bool, tag = "4")]
+    pub first_grant: bool,
+    /// The binding's expiry, Unix ns on trusted time; 0: none.
+    #[prost(uint64, tag = "5")]
+    pub not_after_ns: u64,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
@@ -1740,6 +1765,13 @@ pub enum TopMembershipStatus {
     Draining = 4,
     /// (S6.23 M9-2b, R28) Written by a cluster administrator's remove of the member: field rules as `Declared`.
     Removed = 5,
+    /// (SKEW-STALE-READ, nv-stx3's R38) Written by a product storage node that found no record and created it from its
+    /// signed catalog's `holders[]` (action 133 `membership.seed`, a system actor, the member the writing node): field
+    /// rules as `Declared`.
+    Seeded = 6,
+    /// (SKEW-STALE-READ, R38) Written by a product storage node that added its own entry to a record that did not name it
+    /// (action 134 `membership.self_add`, a system actor, the member the writing node): field rules as `Declared`.
+    SelfAdded = 7,
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another

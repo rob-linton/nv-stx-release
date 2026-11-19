@@ -9780,6 +9780,64 @@ mod tests {
         assert!(only_edges(&cp22, &l).ok());
     }
 
+    /// S5.4 slice 2 (WP-D4-04 task 0; nv-stx's SEAM-01 ruling, condition 1): the verifier's replicated journal copies
+    /// the KMS consensus adapter's pattern (openraft over redb) into its own module and never links the KMS crates.
+    /// DENY: an nv-stx-verifier edge to nv-stx-kms-core fails check-layers (INV-WS-19), directly and through another
+    /// crate, and edges to CP-022 and nv-stx-kms-proto are outside its [artifacts] row. ALLOW: the real verifier
+    /// manifest, openraft and redb included, passes the layer table, its [artifacts] row and every [[forbidden]] row.
+    #[test]
+    fn s54_the_verifier_journal_never_links_the_kms_crates() {
+        let l = layers();
+        let direct = ws(vec![test_pkg(
+            "nv-stx-verifier",
+            meta(None),
+            &["nv-stx-kms-core"],
+        )]);
+        let f = check_forbidden(&direct, &l);
+        assert!(
+            f.has("INV-WS-19: nv-stx-verifier must never depend on nv-stx-kms-core"),
+            "{f:?}"
+        );
+        assert!(!only_edges(&direct, &l).ok());
+        let via = ws(vec![
+            test_pkg("nv-stx-verifier", meta(None), &["nv-stx-identity"]),
+            test_pkg("nv-stx-identity", meta(None), &["nv-stx-kms-core"]),
+        ]);
+        let f = check_forbidden(&via, &l);
+        assert!(
+            f.has(
+                "INV-WS-19: nv-stx-verifier must never depend on nv-stx-kms-core (via nv-stx-identity)"
+            ),
+            "{f:?}"
+        );
+        for to in ["nv-stx-cp-022-kms-adapters", "nv-stx-kms-proto"] {
+            let w = ws(vec![test_pkg("nv-stx-verifier", meta(None), &[to])]);
+            let f = check(&w, &l);
+            assert!(
+                f.has(&format!(
+                    "INV-WS-07: nv-stx-verifier -> {to} is not in its [artifacts] linkage list"
+                )),
+                "{to}: {f:?}"
+            );
+        }
+        // ALLOW: the real manifest
+        let real = service_from_manifest(
+            "nv-stx-verifier",
+            include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
+        );
+        for dep in ["openraft", "redb"] {
+            assert!(real.deps.iter().any(|d| d.name == dep), "{dep}");
+        }
+        let w = ws(vec![real]);
+        let f = only_edges(&w, &l);
+        assert!(f.ok(), "{f:?}");
+        let f = check(&w, &l);
+        assert!(
+            !f.has("INV-WS-19") && !f.has("[artifacts] linkage list"),
+            "{f:?}"
+        );
+    }
+
     #[test]
     fn core_only_closure_rejects_provider_and_kernel_object_feature() {
         let l = layers();
@@ -13852,9 +13910,23 @@ mod tests {
                 "s-net-redfish",
                 &[("src/lib.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
             ),
+            // S4.28 R2 (XO ruling: INV-WS-62 is not widened): a hosting name carrying the token, the BMC adapter's
+            // pre-rename account, is refused in the core crate that holds the hosting tables
+            src_pkg(
+                "nv-stx-config",
+                "s-config-redfish",
+                &[(
+                    "src/bootstrap.rs",
+                    "pub const A: &str = \"nvstx-nvi11redfish\";\n",
+                )],
+            ),
             verifier(product),
         ]);
         assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        assert!(
+            f.has("INV-WS-62: (d) nv-stx-config: src/bootstrap.rs"),
+            "{f:?}"
+        );
         assert!(
             f.has("INV-WS-62: (c) nv-stx-net: src/lib.rs:2: identifier `Redfish`"),
             "{f:?}"
