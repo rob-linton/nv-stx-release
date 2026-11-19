@@ -3803,6 +3803,12 @@ fn send_lost(io: &dyn StreamIo) -> proto::ResponseEnvelope {
     }
 }
 
+/// The GET arm's holder sites on its read stream (`GetSession::mark_holder`, diagnostics only: the engine's stream
+/// holders in the `serve.get_backpressure` WARN). The acquire site is the engine's `get.open_session`.
+const HOLDER_ACCEPTED: &str = "serve.get_accepted";
+const HOLDER_AWAIT_GRANT: &str = "serve.get_await_grant";
+const HOLDER_STREAM_END: &str = "serve.get_stream_end";
+
 /// Where a GET stood when it failed, for its diagnostic line.
 #[derive(Clone, Copy)]
 struct GetSpot {
@@ -3814,7 +3820,8 @@ struct GetSpot {
     /// The next window's sequence number and the bytes sent before it.
     seq: u32,
     sent: u64,
-    /// Windows the GET had in flight in the read path.
+    /// Windows this GET had in flight in the read path: the refused request's own, so always 0 at `open`, never the
+    /// engine's (the `serve.get_backpressure` WARN's `streams_*` fields are engine-wide).
     in_flight: usize,
 }
 
@@ -3862,33 +3869,94 @@ fn get_failed(
         static GATE: super::WarnGate = super::WarnGate::new();
         if let Some((total, suppressed)) = GATE.tick() {
             let (pool, free_streams) = engine.backpressure_view();
+            // s629p: what holds the GET streams, one pass over the read path's slots, only on a logged refusal
+            let holders = engine.stream_holders();
             let relay_occ = io.relay_slots().map(|p| p.stats());
-            tracing::warn!(
-                site = "serve.get_backpressure",
-                err.code = "ERR_RESERVE_EXHAUSTED",
-                status = RpcStatus::Failed.name(),
-                op = "GET",
-                req = %super::req_text(req),
-                phase = spot.phase,
-                relay = spot.relay,
-                slot_mode = spot.slot_mode,
-                window_seq = spot.seq,
-                sent_bytes = spot.sent,
-                in_flight = spot.in_flight,
-                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
-                relay_slots_limit = ?relay_occ.map(|s| s.slots),
+            warn_get_backpressure(&GetRefusal {
+                req,
+                spot,
+                relay_occ,
+                pool,
                 free_streams,
-                lease_slots = pool.slots,
-                lease_in_use = pool.in_use,
-                lease_refusals = pool.refusals,
-                lease_quarantined = pool.quarantined,
-                refused_total = total,
+                holders: &holders,
+                total,
                 suppressed,
-                "exec: GET refused, the GET engine had no room (Backpressure: ERR_RESERVE_EXHAUSTED)"
-            );
+            });
         }
     }
     failure(RpcStatus::Failed, &e.into_error())
+}
+
+/// What one logged GET `Backpressure` refusal saw ([`warn_get_backpressure`]).
+struct GetRefusal<'a> {
+    req: [u8; 16],
+    spot: GetSpot,
+    relay_occ: Option<nv_stx_kernel::resources::buffers::PoolStats>,
+    pool: nv_stx_kernel::resources::buffers::PoolStats,
+    free_streams: usize,
+    holders: &'a nv_stx_object_io::pipeline::read::StreamHolders,
+    total: u64,
+    suppressed: u64,
+}
+
+/// The `serve.get_backpressure` WARN. `in_flight` is the refused request's own windows (always 0 at `open`); the
+/// `streams_*` fields are engine-wide: the read path's stream slots per state (`serving` = `open_idle` + `reading`),
+/// the windows in flight over all of them, the last acquire and release sites with their ages, the oldest held slot
+/// and the held slots per `state@site`. Static site names and counts only: no key, credential or object name.
+///
+/// SEAM-18 §3.4's log encoder keeps at most 32 fields of a record (`nv_stx_telemetry::log::MAX_FIELDS`, `target`
+/// included) and marks the rest `trunc`: this line has exactly 32, so the site-and-age values are packed as text
+/// (`site@<n>ms`; the oldest as `state@site held_ms=<n> site_age_ms=<n>`) and the slot count is the startup INFO's
+/// `get_streams`. A field is added here only in exchange for one taken out.
+fn warn_get_backpressure(r: &GetRefusal<'_>) {
+    let (h, spot) = (r.holders, r.spot);
+    let site_age =
+        |s: nv_stx_object_io::pipeline::read::SiteAge| format!("{}@{}ms", s.site, s.age_ms);
+    let last_acquire = h.last_acquire.map(site_age);
+    let last_release = h.last_release.map(site_age);
+    let oldest = h.oldest.map(|o| {
+        format!(
+            "{}@{} held_ms={} site_age_ms={}",
+            o.state.name(),
+            o.site,
+            o.held_ms,
+            o.site_age_ms
+        )
+    });
+    tracing::warn!(
+        site = "serve.get_backpressure",
+        err.code = "ERR_RESERVE_EXHAUSTED",
+        status = RpcStatus::Failed.name(),
+        op = "GET",
+        req = %super::req_text(r.req),
+        phase = spot.phase,
+        relay = spot.relay,
+        slot_mode = spot.slot_mode,
+        window_seq = spot.seq,
+        sent_bytes = spot.sent,
+        in_flight = spot.in_flight,
+        relay_slots_in_use = ?r.relay_occ.map(|s| s.in_use),
+        relay_slots_limit = ?r.relay_occ.map(|s| s.slots),
+        free_streams = r.free_streams,
+        lease_slots = r.pool.slots,
+        lease_in_use = r.pool.in_use,
+        lease_refusals = r.pool.refusals,
+        lease_quarantined = r.pool.quarantined,
+        streams_serving = h.serving(),
+        streams_open_idle = h.open_idle,
+        streams_reading = h.reading,
+        streams_ended_held = h.ended_held,
+        streams_draining = h.draining,
+        streams_inflight_windows = h.inflight_windows,
+        streams_acquired_total = h.acquired_total,
+        last_acquire = last_acquire.as_deref(),
+        last_release = last_release.as_deref(),
+        oldest_held = oldest.as_deref(),
+        held_by_site = %h.by_site_text(),
+        refused_total = r.total,
+        suppressed = r.suppressed,
+        "exec: GET refused, the GET engine had no room (Backpressure: ERR_RESERVE_EXHAUSTED)"
+    );
 }
 
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
@@ -4337,6 +4405,8 @@ impl<S: ExecSource> SessionExec<S> {
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
+        // s629p (diagnostics only): the stream's holder is past Accepted, streaming
+        get.mark_holder(HOLDER_ACCEPTED);
         let mut seq: u32 = 0;
         let mut offset = meta.range.start();
         let mut sent: u64 = 0;
@@ -4385,6 +4455,8 @@ impl<S: ExecSource> SessionExec<S> {
                 }
                 // nothing can be read until the lb grants another slot: wait for its grant
                 if get.starved() {
+                    // s629p (diagnostics only): the stream's holder waits for the lb's next slot grant
+                    get.mark_holder(HOLDER_AWAIT_GRANT);
                     let waited = std::time::Instant::now();
                     let ev = match io.recv_event() {
                         Ok(ev) => ev,
@@ -4530,6 +4602,8 @@ impl<S: ExecSource> SessionExec<S> {
                 lease.release();
             }
         }
+        // s629p (diagnostics only): the stream's holder sends StreamEnd
+        get.mark_holder(HOLDER_STREAM_END);
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
         }))) {
@@ -8821,6 +8895,138 @@ mod tests {
             send_lost(&lost),
             code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST)
         );
+    }
+
+    /// s629p-lb-reserve-exhausted-503: the `serve.get_backpressure` WARN is one whole `nvstx.log.v1` line that names
+    /// what holds the GET streams (engine-wide per-state counts, the GETs serving, the windows in flight, the last
+    /// acquire and release sites with their ages, the oldest holder, the held slots per `state@site`), beside the
+    /// refused request's own `in_flight` (0 at `open`). No field is written `[redacted]`. The snapshot is the one
+    /// nv-stx-object-io's `s629p_aborted_gets_hold_their_streams_draining_until_their_reads_end` takes at its refusal.
+    #[test]
+    fn the_get_backpressure_warn_names_the_stream_holders() {
+        use nv_stx_kernel::resources::buffers::PoolStats;
+        use nv_stx_object_io::pipeline::get::GET_OPEN_SITE;
+        use nv_stx_object_io::pipeline::read::{
+            HeldStream, SiteAge, StreamHolders, StreamState, sites,
+        };
+        use std::sync::Mutex;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl crate::log::LineSink for Buf {
+            fn write_line(&self, line: &[u8]) {
+                if let Ok(mut b) = self.0.lock() {
+                    b.extend_from_slice(line);
+                }
+            }
+        }
+        // harness (the lb's R-FLAKE-1): a second dispatcher registered, so the scoped one is asked about each callsite
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+        });
+        std::sync::LazyLock::force(&SECOND);
+        let holders = StreamHolders {
+            streams: 2,
+            draining: 2,
+            inflight_windows: 4,
+            acquired_total: 2,
+            last_acquire: Some(SiteAge {
+                site: GET_OPEN_SITE,
+                age_ms: 61,
+            }),
+            oldest: Some(HeldStream {
+                state: StreamState::Draining,
+                site: sites::STREAM_DROP,
+                held_ms: 112,
+                site_age_ms: 3,
+            }),
+            by_site: vec![(StreamState::Draining, sites::STREAM_DROP, 2)],
+            ..StreamHolders::default()
+        };
+        let stats = |slots, in_use| PoolStats {
+            slots,
+            in_use,
+            grants: 0,
+            refusals: 0,
+            stale_refused: 0,
+            quarantined: 0,
+        };
+        let refusal = GetRefusal {
+            req: [0x44; 16],
+            spot: GetSpot {
+                phase: "open",
+                relay: true,
+                slot_mode: false,
+                seq: 0,
+                sent: 0,
+                in_flight: 0,
+            },
+            relay_occ: Some(stats(4, 0)),
+            pool: stats(288, 0),
+            free_streams: 0,
+            holders: &holders,
+            total: 1,
+            suppressed: 0,
+        };
+        // a later refusal, after a slot was freed: every field present
+        let released = StreamHolders {
+            released_total: 1,
+            last_release: Some(SiteAge {
+                site: sites::DRAIN_EMIT,
+                age_ms: 5,
+            }),
+            ..holders.clone()
+        };
+        let later = GetRefusal {
+            holders: &released,
+            total: 2,
+            ..refusal
+        };
+        let buf = Buf::default();
+        let sub = crate::log::subscriber(buf.clone(), tracing_subscriber::EnvFilter::new("info"));
+        tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            warn_get_backpressure(&refusal);
+            warn_get_backpressure(&later);
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let r: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r["sev"], "WARN", "{text}");
+        let f = &r["f"];
+        assert_eq!(f["site"], "serve.get_backpressure", "{text}");
+        assert_eq!(f["in_flight"], 0, "{text}");
+        assert_eq!(f["free_streams"], 0, "{text}");
+        for (name, want) in [
+            ("streams_serving", 0),
+            ("streams_open_idle", 0),
+            ("streams_reading", 0),
+            ("streams_ended_held", 0),
+            ("streams_draining", 2),
+            ("streams_inflight_windows", 4),
+            ("streams_acquired_total", 2),
+            ("refused_total", 1),
+            ("suppressed", 0),
+        ] {
+            assert_eq!(f[name], want, "{name}: {text}");
+        }
+        assert_eq!(f["last_acquire"], "get.open_session@61ms", "{text}");
+        assert_eq!(
+            f["oldest_held"], "draining@read.stream_drop held_ms=112 site_age_ms=3",
+            "{text}"
+        );
+        assert_eq!(f["held_by_site"], "draining@read.stream_drop=2", "{text}");
+        // nothing released yet: the release field is absent, never a made-up value
+        assert!(f.get("last_release").is_none(), "{text}");
+        // the second line carries every field (32, the encoder's most): none dropped, nothing truncated
+        let r: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        let f = r["f"].as_object().unwrap();
+        assert_eq!(f.len(), nv_stx_telemetry::log::MAX_FIELDS, "{text}");
+        assert_eq!(f["last_release"], "read.drain_emit@5ms", "{text}");
+        assert_eq!(f["refused_total"], 2, "{text}");
+        assert_eq!(f["suppressed"], 0, "{text}");
+        assert!(!text.contains("\"trunc\""), "{text}");
+        assert!(!text.contains("[redacted]"), "{text}");
     }
 
     /// (operator q44 R-E) A stream over a relay pool: the lb's grants are queued, the posts recorded.
