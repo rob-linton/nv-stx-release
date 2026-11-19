@@ -40,9 +40,9 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::export::StageSource;
@@ -71,7 +71,8 @@ pub struct ReadConfig {
 /// Why a stream could not be opened or a window not submitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadRefused {
-    /// Every stream slot is in use (the caller answers `TR_BACKPRESSURE` / `overloaded`); nothing was allocated.
+    /// Every stream slot is in use, or the free ones are reserved for [`ReadPath::open_waiting`] callers (the caller
+    /// answers `TR_BACKPRESSURE` / `overloaded`); nothing was allocated.
     Backpressure,
     /// The stream's last window was already submitted.
     AfterLast,
@@ -306,7 +307,10 @@ fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64
         }
         slot.inflight = slot.inflight.saturating_sub(1);
         let wake = end_lost(slot, shared.lost, &shared.board, sites::LOST_WINDOW);
-        (wake, settle(&mut table, index, sites::LOST_WINDOW))
+        (
+            wake,
+            settle(&mut table, &shared.freed, index, sites::LOST_WINDOW),
+        )
     };
     if let Some(credits) = wake {
         credits.add_permits(shared.readahead);
@@ -399,7 +403,10 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
                     }
                     _ => None,
                 };
-                (wake, settle(&mut table, index, sites::EMITTER_DIED))
+                (
+                    wake,
+                    settle(&mut table, &shared.freed, index, sites::EMITTER_DIED),
+                )
             };
             if let Some(credits) = wake {
                 credits.add_permits(shared.readahead);
@@ -493,10 +500,33 @@ struct Table<P, O, E> {
     last_release: Option<(&'static str, Instant)>,
     acquired: u64,
     released: u64,
+    /// [`ReadPath::open_waiting`] callers waiting for a draining slot to settle (at most the draining slots when each
+    /// joined), and the free slots set aside for them: a slot freed while `waiters > reserved` is reserved for a waiter
+    /// and is not offered to a new open. `reserved <= waiters` always (a waiter that leaves gives its reservation back).
+    waiters: usize,
+    reserved: usize,
+}
+
+impl<P, O, E> Table<P, O, E> {
+    /// Free slots a new open may take: the free list less the slots reserved for waiters.
+    fn available(&self) -> usize {
+        self.free.len().saturating_sub(self.reserved)
+    }
+
+    /// Slots whose handle was dropped while windows were still in flight ([`StreamState::Draining`]): each is freed,
+    /// without any holder's action, once its in-flight windows reach the emitter or are lost.
+    fn draining(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| s.in_use && !s.handle_live)
+            .count()
+    }
 }
 
 struct Shared<P, O, E> {
     table: Mutex<Table<P, O, E>>,
+    /// Signalled once per slot reserved for a waiter ([`settle`]), after the table lock is released.
+    freed: Notify,
     readahead: usize,
     emit_meter: Arc<StageMeter>,
     /// The failure a stream ends with when one of its windows was lost (`start_read_path`'s `lost`).
@@ -512,15 +542,45 @@ impl<P, O, E> Shared<P, O, E> {
     }
 }
 
-/// Frees the slot when its handle is gone and nothing is in flight, and returns the pin when it may be dropped (the
-/// stream ended or was cancelled, and nothing is in flight). The caller drops the pin after releasing the lock. A free
-/// is recorded at `site` (diagnostics only).
-fn settle<P, O, E>(table: &mut Table<P, O, E>, index: u32, site: &'static str) -> Option<P> {
-    let slot = table.slots.get_mut(index as usize)?;
-    if slot.inflight > 0 || !(slot.ended || !slot.handle_live) {
-        return None;
+/// What [`settle`] released: the pin to drop and, when the freed slot was reserved for a waiter, the waiter to wake.
+/// The caller drops it after releasing the table lock, so the pin's `Drop` and the wake both run outside the lock (the
+/// wake takes only `Notify`'s own lock, never while the table lock is held: no new lock order).
+struct Released<'n, P> {
+    pin: Option<P>,
+    wake: Option<&'n Notify>,
+}
+
+impl<P> Drop for Released<'_, P> {
+    fn drop(&mut self) {
+        // FIFO: `notify_one` wakes the longest-waiting registered waiter; a notified waiter dropped before it ran passes
+        // the wake on (tokio's `Notified` drop). Never panics, so safe in an unwind (`EmitterGuard`, `Ticket`)
+        if let Some(freed) = self.wake.take() {
+            freed.notify_one();
+        }
     }
-    let pin = slot.pin.take();
+}
+
+/// Frees the slot when its handle is gone and nothing is in flight, and returns the pin when it may be dropped (the
+/// stream ended or was cancelled, and nothing is in flight). The caller drops the result after releasing the lock. A
+/// free is recorded at `site` (diagnostics only). A slot freed while a waiter has no reservation yet is reserved for
+/// one, and the result wakes it.
+fn settle<'n, P, O, E>(
+    table: &mut Table<P, O, E>,
+    freed: &'n Notify,
+    index: u32,
+    site: &'static str,
+) -> Released<'n, P> {
+    let mut out = Released {
+        pin: None,
+        wake: None,
+    };
+    let Some(slot) = table.slots.get_mut(index as usize) else {
+        return out;
+    };
+    if slot.inflight > 0 || !(slot.ended || !slot.handle_live) {
+        return out;
+    }
+    out.pin = slot.pin.take();
     if !slot.handle_live && slot.in_use {
         // the next stream on this slot gets a fresh generation: anything of this one is discarded by generation
         slot.in_use = false;
@@ -534,8 +594,69 @@ fn settle<P, O, E>(table: &mut Table<P, O, E>, index: u32, site: &'static str) -
         table.free.push(index);
         table.last_release = Some((site, now));
         table.released = table.released.saturating_add(1);
+        if table.waiters > table.reserved {
+            table.reserved = table.reserved.saturating_add(1);
+            out.wake = Some(freed);
+        }
     }
-    pin
+    out
+}
+
+/// One [`ReadPath::open_waiting`] caller's place among the table's waiters. Counted only while it waits; dropped while
+/// counted (its GET was cancelled, or it gave up), it leaves the count under the table lock and gives back a
+/// reservation the count no longer covers, so no slot stays set aside for nobody.
+struct Waiter<'s, P, O, E> {
+    shared: &'s Shared<P, O, E>,
+    counted: bool,
+}
+
+impl<P, O, E> Waiter<'_, P, O, E> {
+    /// One look at the table, under its lock: `Some(true)` when this caller may take a free slot now (its
+    /// reservation, or an unreserved one; it has left the waiters), `Some(false)` when it is refused now (nothing
+    /// drains, or as many already wait as slots drain), `None` when it waits on (joining the waiters if it was not one).
+    fn take(&mut self, table: &mut Table<P, O, E>) -> Option<bool> {
+        if self.counted && table.reserved > 0 {
+            table.reserved -= 1;
+            self.leave(table);
+            return Some(true);
+        }
+        if table.available() > 0 {
+            self.leave(table);
+            return Some(true);
+        }
+        let draining = table.draining();
+        if self.counted {
+            if draining == 0 {
+                self.leave(table);
+                return Some(false);
+            }
+            return None;
+        }
+        if draining == 0 || table.waiters >= draining {
+            return Some(false);
+        }
+        table.waiters = table.waiters.saturating_add(1);
+        self.counted = true;
+        None
+    }
+
+    fn leave(&mut self, table: &mut Table<P, O, E>) {
+        if self.counted {
+            self.counted = false;
+            table.waiters = table.waiters.saturating_sub(1);
+            table.reserved = table.reserved.min(table.waiters);
+        }
+    }
+}
+
+impl<P, O, E> Drop for Waiter<'_, P, O, E> {
+    fn drop(&mut self) {
+        if self.counted {
+            let shared = self.shared;
+            let mut table = shared.lock();
+            self.leave(&mut table);
+        }
+    }
 }
 
 /// A running read path. Open streams with [`open`](Self::open).
@@ -634,7 +755,10 @@ where
             last_release: None,
             acquired: 0,
             released: 0,
+            waiters: 0,
+            reserved: 0,
         }),
+        freed: Notify::new(),
         readahead,
         emit_meter: Arc::clone(&meters.emit),
         lost,
@@ -891,7 +1015,7 @@ async fn emit_loop<P, O, E>(
                     }
                 }
             }
-            settle(&mut table, w.slot, sites::DRAIN_EMIT)
+            settle(&mut table, &shared.freed, w.slot, sites::DRAIN_EMIT)
         };
         if let Some(credits) = wake {
             credits.add_permits(shared.readahead);
@@ -909,8 +1033,8 @@ where
     O: Send + 'static,
     E: Send + 'static,
 {
-    /// Opens a stream holding `pin` (the R3 read pin). Refused with [`ReadRefused::Backpressure`] when every slot is in
-    /// use; nothing is allocated either way.
+    /// Opens a stream holding `pin` (the R3 read pin). Refused with [`ReadRefused::Backpressure`] at once when every slot
+    /// is in use or the free ones are reserved for waiters ([`Self::open_waiting`]); nothing is allocated either way.
     ///
     /// # Errors
     /// [`ReadRefused::Backpressure`].
@@ -927,18 +1051,122 @@ where
         pin: P,
         site: &'static str,
     ) -> Result<ReadStream<P, D, O, E>, ReadRefused> {
-        let mut table = self.shared.lock();
-        let Some(index) = table.free.pop() else {
+        let table = self.shared.lock();
+        if table.available() == 0 {
             return Err(ReadRefused::Backpressure);
+        }
+        self.take_free_unlocking(table, pin, site)
+    }
+
+    /// [`Self::open_at`] that, when every slot is taken but at least one is draining (its handle dropped, a store read
+    /// of it still running: s629p), waits up to `bound` for a slot to settle instead of refusing at once. Refused
+    /// [`ReadRefused::Backpressure`] as `open_at` is, at once, when no slot is draining or as many callers already wait
+    /// as slots drain, and after `bound` when no slot came free for this caller by then.
+    ///
+    /// - The wait is async: a slot freed while callers wait is reserved for one of them (it is not offered to a new
+    ///   open) and wakes the longest-waiting one through a [`Notify`] signalled after the table lock is released. Waiters
+    ///   are therefore served in FIFO order ahead of new opens, which keeps a slot that drained for a waiter from being
+    ///   taken by a newcomer and the waiter then refused; a newcomer that finds no unreserved slot queues behind them.
+    /// - Waiters are bounded by the draining slots: a caller joins only while fewer callers wait than slots drain.
+    /// - Cancellation-safe: a caller dropped while it waits leaves the count and gives back a reservation it held (the
+    ///   slot is then offered to any open), and a wake it received is passed on to the next waiter by tokio. No slot is
+    ///   taken until the stream is returned.
+    /// - Needs tokio's time driver only when it waits; the open with a free slot takes no timer and no `Notify`.
+    ///
+    /// # Errors
+    /// [`ReadRefused::Backpressure`].
+    pub async fn open_waiting(
+        &self,
+        pin: P,
+        site: &'static str,
+        bound: Duration,
+    ) -> Result<ReadStream<P, D, O, E>, ReadRefused> {
+        {
+            let table = self.shared.lock();
+            // today's open: a free slot no waiter holds is taken at once, with no timer and no `Notify`
+            if table.available() > 0 {
+                return self.take_free_unlocking(table, pin, site);
+            }
+            // the true reserve-exhausted case: nothing drains (every slot serves or is held), or as many callers
+            // already wait as slots drain; refused at once, as `open_at`
+            if bound.is_zero() || table.waiters >= table.draining() {
+                return Err(ReadRefused::Backpressure);
+            }
+        }
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut waiter = Waiter {
+            shared: &self.shared,
+            counted: false,
+        };
+        loop {
+            // registered before the table is read: a slot reserved for this waiter after the read below wakes it
+            let notified = self.shared.freed.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut table = self.shared.lock();
+                if let Some(taken) = waiter.take(&mut table) {
+                    if taken {
+                        return self.take_free_unlocking(table, pin, site);
+                    }
+                    // no slot for this caller and none will come: as many wait as drain, or nothing drains
+                    return Err(ReadRefused::Backpressure);
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified.as_mut())
+                .await
+                .is_err()
+            {
+                // the bound expired: a slot reserved for this waiter as the timer fired is still taken, else refused
+                let mut table = self.shared.lock();
+                return match waiter.take(&mut table) {
+                    Some(true) => self.take_free_unlocking(table, pin, site),
+                    _ => {
+                        // left here, under this lock, so the waiter's drop has nothing to do
+                        waiter.leave(&mut table);
+                        Err(ReadRefused::Backpressure)
+                    }
+                };
+            }
+            // woken: look again (the reserved slot may have gone to an earlier waiter that woke on its own)
+        }
+    }
+
+    /// [`Self::take_free`], then releases the table lock; a pin refused back is dropped after it.
+    fn take_free_unlocking(
+        &self,
+        mut table: MutexGuard<'_, Table<P, O, E>>,
+        pin: P,
+        site: &'static str,
+    ) -> Result<ReadStream<P, D, O, E>, ReadRefused> {
+        let opened = self.take_free(&mut table, pin, site);
+        drop(table);
+        opened.map_err(|(refused, pin)| {
+            drop(pin);
+            refused
+        })
+    }
+
+    /// Takes a free slot for a new stream holding `pin`; the caller has checked that one may be taken (an unreserved
+    /// slot, or the reservation it gave up). Refused, with the pin given back, only when the free list is empty or a
+    /// free slot lacks its receiver (never expected).
+    fn take_free(
+        &self,
+        table: &mut Table<P, O, E>,
+        pin: P,
+        site: &'static str,
+    ) -> Result<ReadStream<P, D, O, E>, (ReadRefused, P)> {
+        let Some(index) = table.free.pop() else {
+            return Err((ReadRefused::Backpressure, pin));
         };
         let readahead = self.shared.readahead;
         let Some(slot) = table.slots.get_mut(index as usize) else {
-            return Err(ReadRefused::Backpressure);
+            return Err((ReadRefused::Backpressure, pin));
         };
         let Some(mut rx) = slot.rx.take() else {
             // a free slot always holds its receiver; refuse rather than open a stream that cannot receive
             table.free.push(index);
-            return Err(ReadRefused::Backpressure);
+            return Err((ReadRefused::Backpressure, pin));
         };
         // whatever a previous stream on this slot left in the channel is discarded (isolation), and the credits are
         // reset to exactly `readahead`
@@ -1237,7 +1465,12 @@ impl<P, D, O, E> Drop for ReadStream<P, D, O, E> {
                     *entry = None;
                 }
             }
-            settle(&mut table, self.slot, sites::STREAM_DROP)
+            settle(
+                &mut table,
+                &self.shared.freed,
+                self.slot,
+                sites::STREAM_DROP,
+            )
         };
         drop(released);
     }
