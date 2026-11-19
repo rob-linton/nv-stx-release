@@ -51,8 +51,9 @@
 //!   re-reads the row and refuses the whole commit unless it is still production-closed ([`correction_allowed`]:
 //!   production closures are monotonic, so the check-then-write has no race; Open, Closing, a development-clock closure
 //!   and an absent row are refused). Too few lent correction IDs cut the page before the event, as a hold (below).
-//! - A development-clock closure off production time, or a production closure past the tick's lent correction IDs,
-//!   **holds** its interval: the page is cut, as for a gap past the lent IDs, before the first event whose plan touches
+//! - A development-clock closure off production time, a production closure past the tick's lent correction IDs, or
+//!   level-meter evidence for a production closure ([`level_late`]: its carry into later intervals is P3) **holds** its
+//!   interval: the page is cut, as for a gap past the lent IDs, before the first event whose plan touches
 //!   it. Nothing of that interval is applied, the events before it still are, and the cursors and the ack stay below
 //!   it. The event stays durably in the outbox and every later read returns it (XO Q10 condition 1). Each held interval
 //!   gets one WARN per tick, with its start and a count (condition 3), and no closed row is ever written (condition 2,
@@ -71,6 +72,7 @@ use nv_stx_billing::Quantity;
 use nv_stx_billing::ledger::{
     Batch, CheckpointCursor, Cursors, LedgerInterval, OutboxEvent, Plan, plan_batch,
 };
+use nv_stx_billing::meter::{Aggregation, MeterOrdinal, by_ordinal};
 use nv_stx_billing::records::{
     self, CURSOR_KIND_PARTITION, CURSOR_KIND_PRODUCER, CloserCursor, CursorKey,
     GAP_RECORD_SCHEMA_ID, GapRecord, INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID,
@@ -548,8 +550,31 @@ fn corrections_needed(p: &Plan, corrected: &BTreeSet<u64>) -> usize {
     p.batches
         .iter()
         .flat_map(|(_, b)| b.rows.iter())
-        .filter(|r| corrected.contains(&r.interval_start_ms) && nonzero(r))
+        .filter(|r| corrected.contains(&r.interval_start_ms) && nonzero(r) && !level_component(r))
         .count()
+}
+
+/// (S4.20 P2-5 review) Whether batch row `r` carries a level component: any nonzero `level_delta`, or a row that moves
+/// anything of a level meter (`TimeIntegralOfLevel`, the closer's `level_meters` predicate; an ordinal outside the
+/// catalogue counts as one, failing closed).
+fn level_component(r: &records::UsageRow) -> bool {
+    r.level_delta != 0
+        || (nonzero(r)
+            && u16::try_from(r.meter_ordinal)
+                .ok()
+                .and_then(|o| by_ordinal(MeterOrdinal(o)))
+                .is_none_or(|m| m.aggregation == Aggregation::TimeIntegralOfLevel))
+}
+
+/// (S4.20 P2-5 review) The `corrected` (production-closed) intervals that `p` carries a level component for: held, never
+/// corrected (module docs).
+fn level_late(p: &Plan, corrected: &BTreeSet<u64>) -> BTreeSet<u64> {
+    p.batches
+        .iter()
+        .flat_map(|(_, b)| b.rows.iter())
+        .filter(|r| corrected.contains(&r.interval_start_ms) && level_component(r))
+        .map(|r| r.interval_start_ms)
+        .collect()
 }
 
 impl NamespaceRun<'_> {
@@ -995,10 +1020,15 @@ impl NamespaceRun<'_> {
             })
             .map(|(i, _)| *i)
             .collect();
+        // SEAM-25 §3.12.3: late level-meter evidence for a production-closed interval also moves every later closed
+        // interval (δ × LEDGER_INTERVAL_MS each) and the open interval's opening level, which a correction of the closed
+        // interval alone would lose. It stays held (the page cut before its whole event, the cursor and the ack below
+        // it, one WARN per interval) until the carry propagation lands (P3); counter-only evidence is corrected
         let fits = |p: &Plan| {
             p.gaps.len() <= avail
                 && p.reconciliations.is_empty()
                 && p.intervals.keys().all(|i| !closed.contains(i))
+                && level_late(p, &corrected).is_empty()
                 && corrections_needed(p, &corrected) <= avail_corr
         };
         if fits(&full) {
@@ -1046,10 +1076,13 @@ impl NamespaceRun<'_> {
         if !fits(&p) {
             (p, lo) = (Plan::default(), 0);
         }
+        let levels = level_late(&full, &corrected);
         let held: Vec<u64> = full
             .intervals
             .keys()
-            .filter(|i| closed.contains(i) || (short && corrected.contains(i)))
+            .filter(|i| {
+                closed.contains(i) || levels.contains(i) || (short && corrected.contains(i))
+            })
             .copied()
             .collect();
         let held_events = if held.is_empty() {
@@ -1189,7 +1222,7 @@ impl NamespaceRun<'_> {
                 provider = "cp-023",
                 interval_start_ms = *start,
                 held_events = *events,
-                "billing intake: evidence for a closed interval is held at its cursor (no lent UsageCorrection ID left this tick, or a development-clock closure off production time)"
+                "billing intake: evidence for a closed interval is held at its cursor (no lent UsageCorrection ID left this tick, level-meter evidence awaiting its carry propagation, or a development-clock closure off production time)"
             );
         }
     }
@@ -1266,6 +1299,12 @@ impl NamespaceRun<'_> {
                 // series' delta becomes one linked UsageCorrection, in this cursor's group (its CAS's commit)
                 if !nonzero(r) {
                     continue;
+                }
+                // SEAM-25 §3.12.3: defensive; the cut holds level-meter evidence until the carry propagation lands (P3)
+                if level_component(r) {
+                    return Err(Halt::Failed(
+                        "level-meter evidence for a production-closed interval",
+                    ));
                 }
                 // SEAM-02 INV-DM-24: the correction's ID is one the host's kernel lent to this tick, never derived
                 if corr_ids.is_empty() {

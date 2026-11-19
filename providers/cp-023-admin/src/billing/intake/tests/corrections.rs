@@ -396,6 +396,139 @@ fn s420_p2_5_a_development_clock_closure_is_never_corrected() {
     assert_eq!(m.total(STORAGE), 150 * 59_000);
 }
 
+/// P2-5 review HIGH (SEAM-25 §3.12.3): late LEVEL-meter evidence (a nonzero `level_delta`) for a production-closed
+/// interval is held, not corrected, even with correction IDs lent: its carry into later intervals is P3. No 0x1B is
+/// written, the cursor and the ack stop before it (the open-interval counter after it waits too), nothing closed is
+/// edited, the outbox keeps it, and one WARN names the interval and the count, with no tenant data.
+#[test]
+fn s420_p2_5_review_late_level_meter_evidence_for_a_production_close_is_held() {
+    let f = fake_with(&[(TA, NA)]);
+    f.m.borrow_mut().push(NA, 0, lifecycle(100));
+    let mut i = intake();
+    run_lending(&f, &mut i, 1, 16);
+    let (closed, usage_before) = {
+        let mut m = f.m.borrow_mut();
+        m.close(T0, false);
+        m.push(NA, 0, lifecycle(50));
+        m.push(NA, 0, ckpt(E1, 1, 5));
+        (m.status(T0).unwrap(), m.total(STORAGE))
+    };
+    assert_eq!(usage_before, 100 * 59_000);
+    let first = f.m.borrow().commits.len();
+    let (r, log) = crate::provider::tests::captured(|| run_lending(&f, &mut i, 2, 16));
+    assert_eq!((r.held, r.conflicts, r.stopped), (2, 0, 0), "{r:?}");
+    let m = f.m.borrow();
+    assert!(corrections(&m).is_empty(), "no 0x1B for level evidence");
+    assert_eq!(m.cursor(TA, NA, 0), Some(1), "the cursor stops before it");
+    assert_eq!(m.acked.get(&(NA, 0)), Some(&1), "the ack does not pass it");
+    assert_eq!(m.outbox[&(NA, 0)].len(), 3, "the outbox keeps it");
+    assert_eq!(m.status(T0), Some(closed), "no closed row is written");
+    assert_eq!(m.total(STORAGE), usage_before);
+    assert_eq!(m.total(READS), 0, "the later event waits behind it");
+    assert!(
+        m.commits[first..]
+            .iter()
+            .all(|c| c.writes.iter().all(|w| w.family != 0x1B)),
+        "no correction committed"
+    );
+    let warns: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("evidence for a closed interval is held"))
+        .collect();
+    assert_eq!(warns.len(), 1, "{log}");
+    assert!(
+        warns[0].contains(&format!("interval_start_ms={T0}")) && warns[0].contains("held_events=2"),
+        "{log}"
+    );
+    assert!(!warns[0].contains(&hex(&NA)), "no tenant data: {log}");
+}
+
+/// P2-5 review HIGH: a late counter checkpoint and then a late level event for the same production-closed interval:
+/// the counter still becomes its correction and the cursor passes it; the level event is held whole at its cursor.
+#[test]
+fn s420_p2_5_review_counter_late_evidence_is_corrected_and_the_level_event_after_it_held() {
+    let f = fake_with(&[(TA, NA)]);
+    f.m.borrow_mut().push(NA, 0, lifecycle(100));
+    let mut i = intake();
+    run_lending(&f, &mut i, 1, 16);
+    let closed = {
+        let mut m = f.m.borrow_mut();
+        m.close(T0, false);
+        m.push(NA, 0, ckpt_of(P2, E1, 1, T0, 4));
+        m.push(NA, 0, lifecycle(50));
+        m.status(T0).unwrap()
+    };
+    let r = run_lending(&f, &mut i, 2, 16);
+    assert_eq!((r.held, r.conflicts, r.stopped), (1, 0, 0), "{r:?}");
+    let m = f.m.borrow();
+    let all = corrections(&m);
+    assert_eq!(all.len(), 1, "the counter's one correction");
+    assert_eq!(
+        (
+            all[0].1.meter_ordinal,
+            all[0].1.quantity.as_str(),
+            all[0].1.level_delta
+        ),
+        (READS, "4", 0)
+    );
+    assert_eq!(
+        m.cursor(TA, NA, 0),
+        Some(2),
+        "past the counter, before the level event"
+    );
+    assert_eq!(m.acked.get(&(NA, 0)), Some(&2));
+    assert_eq!(m.status(T0), Some(closed));
+    assert_eq!(m.total(STORAGE), 100 * 59_000);
+}
+
+/// P2-5 review HIGH, the predicate the cut uses: a batch mixing a counter row and a level row of a production-closed
+/// interval is held whole (the plan does not fit, so no row of it applies); a level meter's row moving only its
+/// quantity, and any nonzero `level_delta`, count as level; counter-only rows are corrections; an interval that is not
+/// production-closed is not concerned. (One decoded event never mixes the two: evidence::decode refuses a counter meter
+/// in a lifecycle body and a level meter in a checkpoint, and the cut never splits an event.)
+#[test]
+fn s420_p2_5_review_a_mixed_counter_and_level_batch_is_held_whole() {
+    let start = u64::try_from(T0).unwrap();
+    let row = |meter: u32, quantity: &str, level_delta: i64| records::UsageRow {
+        interval_start_ms: start,
+        meter_ordinal: meter,
+        bucket_id: BUCKET.to_vec(),
+        principal_kind: 1,
+        principal_id: ACTOR.to_vec(),
+        quantity: quantity.to_owned(),
+        level_delta,
+    };
+    let plan = |rows: Vec<records::UsageRow>| Plan {
+        batches: vec![(
+            CursorKey::Partition(0),
+            records::UsageBatch {
+                rows,
+                ..records::UsageBatch::default()
+            },
+        )],
+        ..Plan::default()
+    };
+    let closed: BTreeSet<u64> = [start].into_iter().collect();
+    let mixed = plan(vec![row(READS, "4", 0), row(STORAGE, "2950000", 50)]);
+    assert_eq!(level_late(&mixed, &closed), closed, "held whole");
+    assert_eq!(corrections_needed(&mixed, &closed), 1);
+    let counter = plan(vec![row(READS, "4", 0)]);
+    assert!(level_late(&counter, &closed).is_empty(), "counter-only");
+    assert_eq!(corrections_needed(&counter, &closed), 1);
+    assert_eq!(
+        level_late(&plan(vec![row(STORAGE, "1000", 0)]), &closed),
+        closed,
+        "a level meter's quantity alone"
+    );
+    assert_eq!(
+        level_late(&plan(vec![row(READS, "0", 7)]), &closed),
+        closed,
+        "any nonzero level_delta"
+    );
+    assert!(level_late(&plan(vec![row(STORAGE, "0", 0)]), &closed).is_empty());
+    assert!(level_late(&mixed, &BTreeSet::new()).is_empty());
+}
+
 /// nv-stx5's Q4 (1): a source guard over every product source file of cp-023 (each module the crate compiles): the
 /// ADMINISTRATIVE 0x1B is named only by `FAMILY_CORRECTION`; that name builds a key only in `correction_key`, and is
 /// otherwise only a `records.read` family field; `correction_key` is called only by `correction_write`, which is
