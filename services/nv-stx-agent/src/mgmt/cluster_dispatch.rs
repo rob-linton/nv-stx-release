@@ -67,7 +67,7 @@ use nv_stx_mgmt_api::scc::{
 };
 use nv_stx_package::sha256;
 use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
-use nv_stx_types::id::{BucketId, NamespaceId, RequestId, TenantId};
+use nv_stx_types::id::{BindingId, BucketId, NamespaceId, RequestId, TenantId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -92,6 +92,10 @@ pub(crate) fn instance_of(role: ProviderRole) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// (S2.7 task 3 slice 3) The plugin binding routes' path parameter (`route-registry.v1.json` `path_params`), carried
+/// under the same name in field 6.
+pub(crate) const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
 
 /// What became of one dispatch to the product handler.
 #[derive(Debug)]
@@ -904,9 +908,11 @@ fn tenant_target(
     let PrincipalHome::Tenant(tenant) = session.principal_home else {
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
         // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal
-        // sees it as absent, never as a forbidden one
+        // sees it as absent, never as a forbidden one; (slice 3) so is a bucket's resource, a binding's enable and
+        // disable included
+        let bucket_route = input.params.iter().any(|(n, _)| *n == "bucket_id");
         return Err(Refused::Code(
-            if input.row.revision == RevisionRule::Create {
+            if input.row.revision == RevisionRule::Create || bucket_route {
                 err::ERR_CONCEALED_NOT_FOUND
             } else {
                 auz::AUZ_DENIED
@@ -929,6 +935,21 @@ fn tenant_target(
             },
         ])
     };
+    // (S2.7 task 3) a bucket route: [tenant, namespace, bucket], the bucket looked up only under that namespace
+    // (CP-019); a malformed ID is the concealed not-found, as for the namespace
+    let bucket_chain = |ns: &str, bk: &str| {
+        let mut chain = namespace_chain(ns)?;
+        let bk =
+            BucketId::parse_text(bk).map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+        chain.push(ScopeRef {
+            kind: ScopeKind::Bucket as i32,
+            id: bk.as_bytes().to_vec(),
+        });
+        Ok::<_, Refused>(chain)
+    };
+    // (S2.7 task 3 slice 3; nv-stx3's SEAM-17 ruling of 16 November 2026) the path's IDs below the bucket ride as field
+    // 6 too, never in the target chain, which is the authorization resource chain (SEAM-14 INV-AUZ-15) and ends at the
+    // bucket
     let (target_chain, rest) = match input.params {
         // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
         // malformed or not, is never a hint that it exists: a create route answers the concealed not-found, and (WP-D3-19
@@ -959,17 +980,19 @@ fn tenant_target(
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("policy_id", p.to_text())))
         }
-        // (S2.7 task 3) a bucket route: [tenant, namespace, bucket], the bucket looked up only under that namespace
-        // (CP-019); a malformed ID is the concealed not-found, as for the namespace
-        [("namespace_id", ns), ("bucket_id", bk)] => {
-            let mut chain = namespace_chain(ns)?;
-            let bk = BucketId::parse_text(bk)
+        [("namespace_id", ns), ("bucket_id", bk)] => (bucket_chain(ns, bk)?, None),
+        // (S2.7 task 3 slice 3) a plugin binding's route: the chain [tenant, namespace, bucket], and the binding as
+        // path parameter plugin_binding_id in its canonical text, looked up only under that bucket (CP-019); a
+        // malformed ID is the concealed not-found before anything is sent, as for the bucket
+        [
+            ("namespace_id", ns),
+            ("bucket_id", bk),
+            (PLUGIN_BINDING_ID, bd),
+        ] => {
+            let chain = bucket_chain(ns, bk)?;
+            let bd = BindingId::parse_text(bd)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            chain.push(ScopeRef {
-                kind: ScopeKind::Bucket as i32,
-                id: bk.as_bytes().to_vec(),
-            });
-            (chain, None)
+            (chain, Some((PLUGIN_BINDING_ID, bd.to_text())))
         }
         // SEAM-17 INV-MGT-34: no other cluster target is built yet
         _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),

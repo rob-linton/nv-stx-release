@@ -569,6 +569,172 @@ fn s27_create_routes_conceal_other_tenants_and_system_principals() {
     );
 }
 
+/// The plugin binding item path of the slice 3 routes.
+const BINDING_ITEM: &str = "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_01h00000000000000000000035/plugin-bindings";
+
+/// The enable or disable route (`verb`) of binding `binding` (its text): its row, params and a request with
+/// `if_match`, a key and `body`.
+fn change_outer(
+    s: &VerifiedClusterSession,
+    binding: &str,
+    verb: &str,
+    if_match: Option<&'static str>,
+    body: &'static [u8],
+) -> Result<DispatchRequest, Refused> {
+    let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{binding}/{verb}").into_boxed_str());
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(row.revision, RevisionRule::None, "{path}");
+    outer_request(
+        s,
+        &RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(if_match),
+            idempotency_key: Ok(Some(KEY)),
+            body,
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+}
+
+/// S2.7 task 3 slice 3, ALLOW (tenancy; nv-stx3's SEAM-17 ruling of 16 November 2026): the enable and disable routes'
+/// chain is exactly `[home tenant, namespace, bucket]`, the authorization resource chain, and the binding travels only
+/// as field 6 `plugin_binding_id` in its canonical text, with the key's binding and no If-Match (the rows take none: a
+/// tag sent anyway is not carried).
+#[test]
+fn s27c_binding_change_routes_target_the_callers_own_binding() {
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap();
+    for (verb, body, op) in [
+        (
+            "enable",
+            &b""[..],
+            "namespaces.buckets.plugin_bindings.enable",
+        ),
+        (
+            "disable",
+            &br#"{"teardown":"drain"}"#[..],
+            "namespaces.buckets.plugin_bindings.disable",
+        ),
+    ] {
+        let o = change_outer(&session(), &bd.to_text(), verb, Some("\"r1\""), body).unwrap();
+        assert_eq!(o.operation, op);
+        let kinds: Vec<i32> = o.target_chain.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ScopeKind::Tenant as i32,
+                ScopeKind::Namespace as i32,
+                ScopeKind::Bucket as i32,
+            ]
+        );
+        assert_eq!(o.target_chain[0].id, TENANT.to_vec());
+        // no chain entry carries the binding's bytes: it is a sub-resource of the bucket, never a scope
+        assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
+        assert_eq!(
+            o.path_params,
+            [dispatch::PathParam {
+                name: "plugin_binding_id".into(),
+                value: bd.to_text(),
+            }]
+        );
+        assert_eq!(
+            o.path_param("plugin_binding_id"),
+            Some(bd.to_text().as_str())
+        );
+        // field 7 is declared, and the enable and disable routes send none
+        assert!(o.query.is_empty());
+        assert!(o.if_match.is_none() && o.idempotency.is_some());
+        assert_eq!(o.body, body.to_vec());
+        assert!(dispatch::check_request(&o).is_ok(), "{verb}");
+    }
+    // every other cluster route carries no field 6
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", BINDING_ITEM).unwrap();
+    let create = outer_request(
+        &session(),
+        &RouteInput {
+            row,
+            path: BINDING_ITEM,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"{}",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert!(create.path_params.is_empty());
+}
+
+/// S2.7 task 3 slice 3, DENY (tenancy): a malformed binding ID and another kind's ID (a console binding's `cb_`) are the
+/// concealed not-found before anything is dispatched (the agent re-parses the path's text to the typed ID; no route
+/// pattern is trusted for it), and a system principal on either route is the concealed not-found too (as on create),
+/// never a hint that the binding exists. Nothing is built, so nothing is sent.
+#[test]
+fn s27c_binding_change_routes_conceal_malformed_ids_and_system_principals() {
+    let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
+    let bd = BindingId::from_bytes([0xBD; 16]).unwrap().to_text();
+    let cb = bd.replacen("bd_", "cb_", 1);
+    let mut system = session();
+    system.principal_home = PrincipalHome::System;
+    for verb in ["enable", "disable"] {
+        for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str()] {
+            assert_eq!(
+                change_outer(&session(), bad, verb, None, b"").unwrap_err(),
+                concealed,
+                "{verb} {bad}"
+            );
+        }
+        assert_eq!(
+            change_outer(&system, &bd, verb, None, b"").unwrap_err(),
+            concealed,
+            "{verb}"
+        );
+    }
+    // through the whole route: the malformed ID never reaches the handler or storage
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str(), "bd_0"] {
+        let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{bad}/enable").into_boxed_str());
+        let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+        let r = d.run(
+            &session(),
+            no_reresolve,
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body: b"",
+                query: None,
+            },
+            &rid(),
+        );
+        assert_eq!(r.unwrap_err(), concealed, "{bad}");
+    }
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    assert!(s.forwards.lock().unwrap().is_empty());
+}
+
 /// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
 /// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
 /// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.

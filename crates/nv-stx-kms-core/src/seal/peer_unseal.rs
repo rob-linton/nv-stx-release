@@ -26,7 +26,6 @@
 use core::fmt;
 
 use nv_stx_types::id::KmsMemberId;
-use zeroize::Zeroize;
 
 use crate::consensus::peer::PeerSession;
 use crate::hierarchy::KEY_LEN;
@@ -213,6 +212,35 @@ impl TransferBody {
     pub fn expose<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.slot.expose(|b| b.get(..self.len).map(f)).flatten()
     }
+
+    /// A zeroed, locked, non-dumpable body of `len` bytes for a received `UNSEAL_TRANSFER`, which the transport reads
+    /// straight into with [`TransferBody::fill`] and hands to [`receive_transfer`]; `len` is the frame header's,
+    /// already bounded by [`UNSEAL_TRANSFER_MAX`].
+    ///
+    /// # Errors
+    /// [`PeerUnsealError::Malformed`] for a length of zero or over [`UNSEAL_TRANSFER_MAX`];
+    /// [`PeerUnsealError::Arena`] when no locked slot can be had.
+    pub fn locked(len: usize) -> Result<TransferBody, PeerUnsealError> {
+        if len == 0 || len > UNSEAL_TRANSFER_MAX {
+            return Err(PeerUnsealError::Malformed("transfer length"));
+        }
+        // SEAM-22 INV-KMS-31: the received ARR and SEKs land only in a locked, non-dumpable slot
+        let arena = SecretArena::new(len, len).map_err(PeerUnsealError::Arena)?;
+        let slot = arena.alloc().map_err(PeerUnsealError::Arena)?;
+        Ok(TransferBody { slot, len })
+    }
+
+    /// Lends the body's `len` bytes to `f` for writing (the transport's read into locked memory).
+    pub fn fill<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        let len = self.len;
+        self.slot.fill(|b| b.get_mut(..len).map(f)).flatten()
+    }
+
+    /// Test hook: the arena holding the body's slot and the slot's index.
+    #[cfg(test)]
+    pub(crate) fn arena_slot(&self) -> (SecretArena, usize) {
+        (self.slot.arena(), self.slot.index())
+    }
 }
 
 /// Appends into a fixed buffer; `false` once a write would not fit.
@@ -304,20 +332,24 @@ pub fn answer_request(
     Ok(TransferBody { slot, len })
 }
 
-/// Decodes a received `UNSEAL_TRANSFER` body straight into locked slots and wipes `body`, whatever the outcome. The
-/// transfer must echo `expected_nonce`, the nonce of this session's request. The keys are then checked by
+/// Decodes a received `UNSEAL_TRANSFER` body, read into locked memory ([`TransferBody::locked`]), straight into
+/// locked slots, and wipes `body` (its slot zeroizes on drop), whatever the outcome. The transfer must echo
+/// `expected_nonce`, the nonce of this session's request. The keys are then checked by
 /// [`crate::seal::unseal::open_store_from_peer`].
 ///
 /// # Errors
 /// [`PeerUnsealError::Malformed`] (length, count, duplicate generation), [`PeerUnsealError::NonceMismatch`] or
 /// [`PeerUnsealError::Arena`].
 pub fn receive_transfer(
-    body: &mut [u8],
+    body: TransferBody,
     expected_nonce: &[u8; NONCE_LEN],
 ) -> Result<PeerArr, PeerUnsealError> {
-    let r = decode_transfer(body, expected_nonce);
-    // SEAM-22 INV-KMS-31: the received bytes of ARR and the SEKs exist outside the arena only until here
-    body.zeroize();
+    // SEAM-22 INV-KMS-31: the received bytes of ARR and the SEKs are never outside locked memory: the body is a locked
+    // slot and the decode copies each key into its own locked slot
+    let r = body
+        .expose(|b| decode_transfer(b, expected_nonce))
+        .unwrap_or(Err(PeerUnsealError::Malformed("transfer slot")));
+    drop(body);
     r
 }
 
