@@ -3348,6 +3348,25 @@ fn pin_record_and_a_retire_on_the_same_entry_never_both_commit() {
     }
 }
 
+/// S2.7 (nv-stx3's L1), DENY: an InstallationAdmin scope with no tenant (only a test can build one) gets no gate, so
+/// it never takes the system audit header; ALLOW: the same purpose for one tenant gets its gate.
+#[test]
+fn s27_a_tenantless_installation_admin_scope_gets_no_gate() {
+    let commit = CommitId::from_bytes([0xC7; 16]).unwrap();
+    let d = Deadline::after(Instant::now(), Duration::from_secs(5));
+    let tenantless = MetadataScope::admin_audit(ScopePurpose::InstallationAdmin, None, commit, d);
+    let e = crate::scope_gate::ScopeGate::new(&tenantless).unwrap_err();
+    assert_eq!(code(&e), md::MD_SCOPE_VIOLATION);
+    let tenant = TenantId::from_bytes([0x61; 16]).unwrap();
+    let own = MetadataScope::for_test_installation_admin(
+        tenant,
+        commit,
+        d,
+        PrincipalId::from_bytes([0x71; 16]).unwrap(),
+    );
+    assert!(crate::scope_gate::ScopeGate::new(&own).is_ok());
+}
+
 // ---- S4.3 PR-B: the SupersedingEnvelope `0x26` codec (SEAM-03 §3.6.3 L817; SEAM-04 OD-PF-18 (b))
 
 use crate::records::record_directory::SupersedingEnvelope;

@@ -273,16 +273,18 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "one_sync_audit_reserve_default")]
     one_sync_audit_reserve_events: u64,
-    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): only a data-path build
-    /// (`bed-config-source`) accepts `[billing]` (every other build: unknown key, exit 78); absent or `false` is off.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): every `data-path` build accepts
+    /// `[billing]` since S4.19 (every other build: unknown key, exit 78); absent takes [`metering_enabled_default`].
+    #[cfg(feature = "data-path")]
     #[serde(default)]
     billing: BillingValues,
     /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
-    /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing. Only a bed build
-    /// (`bed-config-source`, the only build with cluster one-sync) accepts it (every other build: unknown key, exit 78);
-    /// absent keys take the defaults (20 000 and 5 000 ms).
-    #[cfg(feature = "bed-config-source")]
+    /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing, which only a bed build
+    /// (`bed-config-source`) accepts; absent keys take the defaults (20 000 and 5 000 ms). S6.23 L1 (the XO's ruling Q2,
+    /// 18 November 2026): every `data-path` build accepts `[membership] release_after_ms`
+    /// ([`MEMBERSHIP_RELEASE_AFTER_KEY`], default 10 min, so a product node needs no config); a product build refuses
+    /// the lease keys as unknown (exit 78), and every other build the whole table.
+    #[cfg(feature = "data-path")]
     #[serde(default)]
     membership: MembershipValues,
     /// S4.2 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace authorization selection
@@ -361,31 +363,52 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     Some(p)
 }
 
-/// `[billing]` (bed only, `bed-config-source` builds): SEAM-25's node switches.
-#[cfg(feature = "bed-config-source")]
-#[derive(Debug, Default, Deserialize)]
+/// `[billing]` (`data-path` builds): SEAM-25's node switches.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BillingValues {
-    /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
-    /// development-only lifecycle evidence (retained for the registered `cp023.metering` consumer, which nothing reads
-    /// yet; one WARN at start).
-    #[serde(default)]
+    /// SEAM-25 §3.22.4 `metering_enabled`: absent takes [`metering_enabled_default`] (off in every build until CP-023's
+    /// intake lands). `true` writes lifecycle evidence, retained for the registered `cp023.metering` consumer until CP-023's
+    /// intake reads it (one WARN at start).
+    #[serde(default = "metering_enabled_default")]
     metering_enabled: bool,
 }
 
+#[cfg(feature = "data-path")]
+impl Default for BillingValues {
+    fn default() -> Self {
+        Self {
+            metering_enabled: metering_enabled_default(),
+        }
+    }
+}
+
+/// (S4.19) The metering switch when `[billing] metering_enabled` is absent: off in every build. The XO's ruling of
+/// 19 November 2026: until CP-023's intake reads the evidence, the registered `cp023.metering` consumer holds each
+/// outbox partition's trim at its first unread event, so a default-on node's outbox would grow without bound. Plan
+/// #2861's default on lands with that intake (S4.20).
+#[cfg(feature = "data-path")]
+const fn metering_enabled_default() -> bool {
+    false
+}
+
 /// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
 
-/// `[membership]` (bed only, `bed-config-source` builds): the S6.23 C1 writer lease's timing.
-#[cfg(feature = "bed-config-source")]
+/// `[membership]` (`data-path` builds): T of the release observer in every one (S6.23 L1), and the S6.23 C1 writer
+/// lease's timing in a bed build (`bed-config-source`) only.
+#[cfg(feature = "data-path")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MembershipValues {
-    /// [`MEMBERSHIP_LEASE_TTL_KEY`]: the lease's length in ms (default 20 000).
+    /// [`MEMBERSHIP_LEASE_TTL_KEY`]: the lease's length in ms (default 20 000). Bed only.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default = "lease_ttl_ms_default")]
     lease_ttl_ms: u32,
-    /// [`MEMBERSHIP_LEASE_RENEW_KEY`]: the renewal interval in ms (default 5 000).
+    /// [`MEMBERSHIP_LEASE_RENEW_KEY`]: the renewal interval in ms (default 5 000). Bed only.
+    #[cfg(feature = "bed-config-source")]
     #[serde(default = "lease_renew_ms_default")]
     lease_renew_ms: u32,
     /// [`MEMBERSHIP_RELEASE_AFTER_KEY`]: T, the silence after which a member is released, in ms (default 600 000).
@@ -393,18 +416,20 @@ struct MembershipValues {
     release_after_ms: u64,
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 impl Default for MembershipValues {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "bed-config-source")]
             lease_ttl_ms: lease_ttl_ms_default(),
+            #[cfg(feature = "bed-config-source")]
             lease_renew_ms: lease_renew_ms_default(),
             release_after_ms: release_after_ms_default(),
         }
     }
 }
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 fn release_after_ms_default() -> u64 {
     crate::exec::membership::DEFAULT_RELEASE_AFTER_MS
 }
@@ -430,7 +455,8 @@ pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
 
 /// The key path of T, the release observer's silence bound (S6.23 M6a, R2 q136). Refused at load below 60 000 ms, and
 /// unless above the lease's self-fence bound (TTL - 1 s) plus a 10 s clock margin (SEAM-11 co-owner condition B2).
-#[cfg(feature = "bed-config-source")]
+/// S6.23 L1: every `data-path` build (a product build's TTL is the writer lease's default, 20 s).
+#[cfg(feature = "data-path")]
 pub(crate) const MEMBERSHIP_RELEASE_AFTER_KEY: &str = "membership.release_after_ms";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
@@ -872,6 +898,29 @@ struct DevGateValues {
     /// when this principal may read every source it names. Ignored with lineage off.
     #[serde(default)]
     owner_principal: Option<String>,
+    /// S2.7 task 3 slice 2: the staged release's packed configuration descriptor (`config/descriptor.json` as
+    /// `nv-stx-plugin pack` writes it); absolute. Read and admitted at start (a refused one stops the start): its
+    /// installations pin its `schema_digest` and its bindings' settings are checked against it. Absent: the release is
+    /// configless, as before.
+    #[serde(default)]
+    descriptor: Option<String>,
+}
+
+/// The key path of the staged release's descriptor.
+#[cfg(feature = "dev-gate")]
+pub(crate) const DESCRIPTOR_KEY: &str = "dev_gate.descriptor";
+
+/// The validated `[dev_gate] descriptor`: an absolute path, read at start.
+#[cfg(feature = "dev-gate")]
+fn dev_gate_descriptor(v: Option<&DevGateValues>) -> Result<Option<PathBuf>, StorageConfigError> {
+    let Some(p) = v.and_then(|v| v.descriptor.as_deref()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(p);
+    if !path.is_absolute() {
+        return Err(field(DESCRIPTOR_KEY, "must be an absolute path"));
+    }
+    Ok(Some(path))
 }
 
 /// The key path of the derived-output grant's ID.
@@ -2034,9 +2083,9 @@ pub(crate) struct StorageConfig {
     /// WP-M0-20 task 4c: the data-KMS storage's key provider dials ([`KMS_KEY`]); `None` keeps the provider `Absent`.
     #[cfg(feature = "data-path")]
     pub(crate) kms: Option<KmsConfig>,
-    /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
-    /// metering evidence.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.25 item 1(b), S4.19: `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` writes no metering
+    /// evidence. Absent: off in every build ([`metering_enabled_default`]).
+    #[cfg(feature = "data-path")]
     pub(crate) metering_enabled: bool,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
@@ -2054,6 +2103,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_pre_publish: bool,
+    /// S2.7 task 3 slice 2: `[dev_gate] descriptor`, the staged release's packed descriptor; `None`: configless.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_descriptor: Option<PathBuf>,
     /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_get_admit: bool,
@@ -2079,8 +2131,8 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
-    /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]).
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 M6a: T in ms ([`MEMBERSHIP_RELEASE_AFTER_KEY`]; S6.23 L1: every `data-path` build).
+    #[cfg(feature = "data-path")]
     pub(crate) membership_release_after_ms: u64,
     /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
     #[cfg(feature = "bed-config-source")]
@@ -2604,11 +2656,18 @@ fn parse_inner(
                 return Err(field(MEMBERSHIP_LEASE_RENEW_KEY, rule));
             }
         }
-        // S6.23 M6a (R2, B2): T at least 60 s and above the lease's self-fence bound plus the margin, never clamped
-        if let Err(rule) = crate::exec::membership::check_release_after(
-            v.membership.release_after_ms,
-            v.membership.lease_ttl_ms,
-        ) {
+    }
+    // S6.23 M6a (R2, B2): T at least 60 s and above the lease's self-fence bound plus the margin, never clamped. S6.23
+    // L1: a product build too, against the writer lease's default TTL (its only TTL: the lease keys are bed-only)
+    #[cfg(feature = "data-path")]
+    {
+        #[cfg(feature = "bed-config-source")]
+        let ttl_ms = v.membership.lease_ttl_ms;
+        #[cfg(not(feature = "bed-config-source"))]
+        let ttl_ms = crate::exec::writer_lease::DEFAULT_TTL_MS;
+        if let Err(rule) =
+            crate::exec::membership::check_release_after(v.membership.release_after_ms, ttl_ms)
+        {
             return Err(field(MEMBERSHIP_RELEASE_AFTER_KEY, rule));
         }
     }
@@ -2739,7 +2798,7 @@ fn parse_inner(
         ec_provider,
         #[cfg(feature = "data-path")]
         kms: kms_config(v.kms.as_ref())?,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(feature = "provider-cp-018")]
         cp018_provider,
@@ -2749,6 +2808,8 @@ fn parse_inner(
         dev_gate_lineage: lineage_owner(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_descriptor: dev_gate_descriptor(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
         #[cfg(feature = "dev-gate")]
@@ -2771,7 +2832,7 @@ fn parse_inner(
         catalog,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         membership_release_after_ms: v.membership.release_after_ms,
         #[cfg(feature = "bed-config-source")]
         membership_lease_ttl_ms: v.membership.lease_ttl_ms,

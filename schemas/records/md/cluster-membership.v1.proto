@@ -31,6 +31,9 @@ message Member {
   uint64 instance_generation = 3;    // 0 while DECLARED_*; >= 1 for JOINING, ACTIVE, DRAINING, DRAINED
   uint32 protocol = 4;               // the member binary's membership protocol: 0 while DECLARED_*; >= 1 once written
   uint64 fenced_at_generation = 5;   // FENCED only (<= instance_generation); 0 for every other state
+  bool windowless_acks = 6;          // SKEW-STALE-READ: may hold one-sync acks no NodeWindow row lists; set only by the
+                                     // member's own join as the sole ack-capable member, under protocol_floor >= 2;
+                                     // cleared only by the member itself; never on DECLARED_*. false is omitted (wire)
 }
 
 enum MemberState {

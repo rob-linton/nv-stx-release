@@ -83,8 +83,13 @@ pub const PF_IO: ErrorCode = ErrorCode::registered(DOMAIN, 13);
 /// Source: SEAM-04 §3.18 rewrite_record (S4.12b R1-S; SEAM-04 owner ruling, 16 November 2026: refuse when the replaced copy verifies; INV-PF-20)
 pub const PF_REPAIR_NOT_NEEDED: ErrorCode = ErrorCode::registered(DOMAIN, 14);
 
+/// The storage process is at a local resource limit; nothing was read or written. Retry later. Kind `overloaded`.
+///
+/// Source: SEAM-04 §3.21a open (arm main red, XO MAJOR, 19 November 2026; SEAM-04/SEAM-20 owner ruling: an open's EMFILE/ENFILE is the process's fd limit, never device-class, so no drive latches on it; S3 503 SlowDown by kind)
+pub const PF_BACKPRESSURE: ErrorCode = ErrorCode::registered(DOMAIN, 15);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 14] = [
+pub(crate) static ENTRIES: [CodeEntry; 15] = [
     CodeEntry::new(
         PF_FORMAT_UNSUPPORTED,
         "PF_FORMAT_UNSUPPORTED",
@@ -251,6 +256,18 @@ pub(crate) static ENTRIES: [CodeEntry; 14] = [
         &[],
         "pf.repair_not_needed",
         "The record to be repaired still reads and verifies; nothing was written.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        PF_BACKPRESSURE,
+        "PF_BACKPRESSURE",
+        ErrorKind::Overloaded,
+        RetryClass::Backoff,
+        &[RetryClass::Backoff],
+        Effect::None,
+        &[],
+        "pf.backpressure",
+        "The storage process is at a local resource limit; nothing was read or written. Retry later.",
         CodeStatus::Active,
     ),
 ];
