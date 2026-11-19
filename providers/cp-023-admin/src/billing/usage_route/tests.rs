@@ -1263,13 +1263,16 @@ fn answered_ids(v: &serde_json::Value) -> Vec<String> {
     })
 }
 
+/// One page: its usage rows, its correction IDs and whether `corrections_truncated` was answered.
+type Page = (Vec<(u64, u16, String)>, Vec<String>, bool);
+
 /// Every page of `req`'s window from `store`: each page's usage rows and correction IDs, and its `corrections_truncated`.
 fn all_pages(
     tenant: [u8; 16],
     ns: [u8; 16],
     extra: &[(&str, &str)],
     store: impl Fn(&DispatchRequest) -> Store,
-) -> Vec<(Vec<(u64, u16, String)>, Vec<String>, bool)> {
+) -> Vec<Page> {
     let mut after: Option<String> = None;
     let mut pages = Vec::new();
     loop {
@@ -1478,9 +1481,7 @@ fn s420_p2_5_corrections_ride_the_page_that_enters_their_interval() {
         s.rows.retain(|k, _| !k.starts_with(&header));
         s
     });
-    let usage = |p: &[(Vec<(u64, u16, String)>, Vec<String>, bool)]| {
-        p.iter().map(|(u, _, _)| u.clone()).collect::<Vec<_>>()
-    };
+    let usage = |p: &[Page]| p.iter().map(|(u, _, _)| u.clone()).collect::<Vec<_>>();
     assert_eq!(usage(&with), usage(&without), "the pages of rows unchanged");
     assert!(without.iter().all(|(_, ids, t)| ids.is_empty() && !t));
     let carrying: Vec<_> = with.iter().filter(|(_, ids, _)| !ids.is_empty()).collect();

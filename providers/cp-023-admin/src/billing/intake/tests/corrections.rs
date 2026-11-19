@@ -286,7 +286,8 @@ fn s420_p2_5_a_correction_for_an_interval_not_production_closed_is_refused() {
                 .insert(key, (records::encode_interval_status(&s).unwrap(), rev));
         }
     };
-    let cases: Vec<(&str, Box<dyn Fn(&mut Model)>)> = vec![
+    type Case = Box<dyn Fn(&mut Model)>;
+    let cases: Vec<(&str, Case)> = vec![
         ("open", Box::new(reopen(interval_state::OPEN, false))),
         ("closing", Box::new(reopen(interval_state::CLOSING, false))),
         (
