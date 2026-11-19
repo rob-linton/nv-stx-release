@@ -89,6 +89,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_CREATE,
         ),
+        // S2.7 task 3 slice 3: the bucket owner's binding enable and disable
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_ENABLE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_DISABLE,
+        ),
         // S2.7 task 3 slice 1: the tenant root's installation create
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -133,6 +144,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             limits::OP_TENANT_LIMITS_UPDATE,
+        ),
+        // (S4.2-C) the System super-admin grant: a super administrator's, or the system root's single-use first one
+        // (CP-019 decides it on the locked System rows and the SystemFirstGrant marker), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE,
         ),
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1645,6 +1663,12 @@ impl MetadataHandler for ProductHandler {
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
             plugin_binding::OP_BINDING_CREATE => self.create_binding(&id, request),
+            plugin_binding::OP_BINDING_ENABLE => {
+                self.change_binding(&id, request, plugin_binding::Change::Enable)
+            }
+            plugin_binding::OP_BINDING_DISABLE => {
+                self.change_binding(&id, request, plugin_binding::Change::Disable)
+            }
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
@@ -1658,6 +1682,10 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             // (S4.2-B) admitted for CP-023 only (`allowed`); the super administrator is CP-019's in-transaction decision
             limits::OP_TENANT_LIMITS_UPDATE => self.tenant_limits_update(&id, request),
+            // (S4.2-C) admitted for CP-023 only (`allowed`); the grant is CP-019's in-transaction decision
+            system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE => {
+                self.system_role_binding_create(&id, request)
+            }
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
@@ -1850,6 +1878,8 @@ mod tenant_installation;
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S4.2-C: the System super-admin grant
+mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare
