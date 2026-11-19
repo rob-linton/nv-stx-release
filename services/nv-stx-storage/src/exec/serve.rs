@@ -7465,8 +7465,9 @@ pub(crate) fn fenced_lock_txn<T>(
     deadline: nv_stx_errors::Deadline,
     txn: impl FnOnce() -> Result<T, NvStxError>,
 ) -> Result<Result<T, NvStxError>, NvStxError> {
-    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished
-    let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
+    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished, except one a
+    // writer lock refused and S6.24 slice 3 retries (its lock's heartbeat and release never wait on that retry)
+    let fence = super::bench_ack::fence_lock_op(bench, bucket, key.as_bytes(), deadline)?;
     let done = txn();
     drop(fence);
     Ok(done)
