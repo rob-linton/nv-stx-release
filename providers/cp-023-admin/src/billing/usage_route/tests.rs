@@ -20,11 +20,15 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use nv_stx_billing::records::UsageCorrection;
 use nv_stx_metadata::families::{tuple_id, validate_key};
 use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
+use nv_stx_types::id::UsageCorrectionId;
 
 use super::*;
-use crate::billing::intake::tests::{StoredRows, closer_steps, intake_written};
+use crate::billing::intake::tests::{
+    StoredRows, closer_steps, corrections_written, intake_written,
+};
 
 const RID: [u8; 16] = [0x41; 16];
 const CLUSTER: [u8; 16] = [0x0c; 16];
@@ -54,6 +58,8 @@ struct Store {
     calls: RefCell<Vec<String>>,
     /// (P2-6) Every 0x17 key suffix a read named.
     status_keys: RefCell<Vec<Vec<u8>>>,
+    /// (P2-5) Every 0x1B prefix a read named.
+    correction_prefixes: RefCell<Vec<Vec<u8>>>,
 }
 
 fn answered(body: Vec<u8>) -> Forwarded {
@@ -114,7 +120,7 @@ impl Store {
         let b: RecordsRead = serde_json::from_slice(&r.body).unwrap();
         assert!(matches!(
             b.family,
-            FAMILY_USAGE | FAMILY_GAP | FAMILY_STATUS
+            FAMILY_USAGE | FAMILY_GAP | FAMILY_STATUS | FAMILY_CORRECTION
         ));
         assert_eq!(unhex(&b.namespace_id).unwrap(), n);
         assert!((1..=MAX_LIMIT).contains(&b.limit));
@@ -123,6 +129,21 @@ impl Store {
             .as_bytes()
             .to_vec();
         let whole = |s: &str| [header.clone(), unhex(s).unwrap()].concat();
+        if b.family == FAMILY_CORRECTION {
+            // (P2-5) storage's ROUTE row for 0x1B: the exact namespace ‖ interval prefix only, never keys or a resume;
+            // another namespace's prefix answers empty, unread
+            let prefix = unhex(b.prefix.as_deref().unwrap()).unwrap();
+            assert!(b.keys.is_none() && b.after.is_none());
+            assert_eq!(prefix.len(), UsageCorrectionKey::PREFIX_LEN);
+            self.correction_prefixes.borrow_mut().push(prefix.clone());
+            if !prefix.starts_with(&n) {
+                return serde_json::to_vec(&RecordsReadAnswer {
+                    rows: Vec::new(),
+                    next: None,
+                })
+                .unwrap();
+            }
+        }
         if b.family == FAMILY_STATUS {
             let keys = b.keys.unwrap();
             assert!(
@@ -238,7 +259,14 @@ fn window<'a>(extra: &[(&'a str, &str)]) -> Vec<(&'a str, String)> {
 
 /// The intake's rows behind a stand-in storage, the route's dispatch `outer` open.
 fn store(outer: &DispatchRequest) -> Store {
-    let (rows, tenant, ns) = intake_written();
+    store_over(outer, intake_written())
+}
+
+/// `written`'s rows (and their copy under another tenant's namespace) behind a stand-in storage, `outer` open.
+fn store_over(
+    outer: &DispatchRequest,
+    (rows, tenant, ns): (StoredRows, [u8; 16], [u8; 16]),
+) -> Store {
     // another tenant's namespace holding the same rows, re-keyed under its own tenant
     let mut all = rows.clone();
     for (k, v) in &rows {
@@ -265,6 +293,7 @@ fn store(outer: &DispatchRequest) -> Store {
         outer: outer.clone(),
         calls: RefCell::new(Vec::new()),
         status_keys: RefCell::new(Vec::new()),
+        correction_prefixes: RefCell::new(Vec::new()),
     }
 }
 
@@ -974,6 +1003,7 @@ fn s420p26_watermark_equals_the_closer_cursor() {
                 outer: req.clone(),
                 calls: RefCell::new(Vec::new()),
                 status_keys: RefCell::new(Vec::new()),
+                correction_prefixes: RefCell::new(Vec::new()),
             };
             let r = route(&req, &s, LedgerInterval::DEVELOPMENT);
             assert_eq!(
@@ -1153,4 +1183,368 @@ fn s420p26_an_empty_window_is_provisional() {
         panic!("an absent row is open")
     };
     assert_eq!((open.state, open.provisional), ("open", true));
+}
+
+// ---- P2-5: corrections[] (the SEAM-17 co-owner nv-stx's corrections[] conditions 1-5) --------------------------------
+
+/// The production-closed interval [`corrections_written`]'s one correction links to.
+const CORRECTED: u64 = T0 + MINUTE;
+/// A second namespace of the intake's tenant.
+const NS2: [u8; 16] = [0x4d; 16];
+
+/// The 0x1B whole key of `(tenant, ns, start, id)`.
+fn correction_key(tenant: [u8; 16], ns: [u8; 16], start: u64, id: [u8; 16]) -> Vec<u8> {
+    let k = UsageCorrectionKey {
+        namespace: NamespaceId::from_bytes(ns).unwrap(),
+        interval_start_ms: start,
+        correction_id: UsageCorrectionId::from_bytes(id).unwrap(),
+    };
+    [
+        KeyBuf::administrative(AdminScope::Tenant(tenant), FAMILY_CORRECTION)
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
+        k.to_tuple().to_vec(),
+    ]
+    .concat()
+}
+
+/// The oracle: `(tenant, ns)`'s stored UsageCorrections, decoded straight from the stored bodies, in key order.
+fn stored_corrections(rows: &StoredRows, tenant: [u8; 16], ns: [u8; 16]) -> Vec<UsageCorrection> {
+    let header = KeyBuf::administrative(AdminScope::Tenant(tenant), FAMILY_CORRECTION)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    rows.iter()
+        .filter(|(k, _)| k.starts_with(&header) && k[header.len()..].starts_with(&ns))
+        .map(|(_, (b, _))| records::decode_usage_correction(b).unwrap())
+        .collect()
+}
+
+/// A correction's ID in its SEAM-02 text form.
+fn id_text(c: &UsageCorrection) -> String {
+    UsageCorrectionId::from_bytes(c.correction_id.clone().try_into().unwrap())
+        .unwrap()
+        .to_text()
+}
+
+/// `n` more corrections of `ns`'s interval `start`, each `like` under its own ID (`tag` keeps the sets apart).
+fn add_corrections(
+    rows: &mut StoredRows,
+    tenant: [u8; 16],
+    ns: [u8; 16],
+    start: u64,
+    like: &UsageCorrection,
+    tag: u8,
+    n: usize,
+) {
+    for i in 0..n {
+        let mut id = [tag; 16];
+        id[1..3].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+        let mut c = like.clone();
+        c.namespace_id = ns.to_vec();
+        c.interval_start_ms = start;
+        c.correction_id = id.to_vec();
+        rows.insert(
+            correction_key(tenant, ns, start, id),
+            (records::encode_usage_correction(&c).unwrap(), 9),
+        );
+    }
+}
+
+/// The answer's correction IDs (none when the optional field is absent).
+fn answered_ids(v: &serde_json::Value) -> Vec<String> {
+    v.get("corrections").map_or_else(Vec::new, |c| {
+        c.as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["correction_id"].as_str().unwrap().to_owned())
+            .collect()
+    })
+}
+
+/// Every page of `req`'s window from `store`: each page's usage rows and correction IDs, and its `corrections_truncated`.
+fn all_pages(
+    tenant: [u8; 16],
+    ns: [u8; 16],
+    extra: &[(&str, &str)],
+    store: impl Fn(&DispatchRequest) -> Store,
+) -> Vec<(Vec<(u64, u16, String)>, Vec<String>, bool)> {
+    let mut after: Option<String> = None;
+    let mut pages = Vec::new();
+    loop {
+        let mut words = extra.to_vec();
+        if let Some(a) = &after {
+            words.push(("after", a.as_str()));
+        }
+        let req = request(tenant, ns, &window(&words));
+        let s = store(&req);
+        let r = route(&req, &s, LedgerInterval::DEVELOPMENT);
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(s.reads() <= MAX_CELL_READS + MAX_GAP_READS);
+        let v = json(&r);
+        pages.push((
+            answered_usage(&v),
+            answered_ids(&v),
+            v.get("corrections_truncated").is_some(),
+        ));
+        match v.get("next").and_then(serde_json::Value::as_str) {
+            Some(n) => after = Some(n.to_owned()),
+            None => return pages,
+        }
+        assert!(pages.len() < 20, "the pages end");
+    }
+}
+
+/// ALLOW (conditions 2 and 4; CT-BIL-11 read side): the tenant root reads the correction the intake really wrote for
+/// late evidence after a production close: one item linked to the closed interval, with its stored series, delta and
+/// lent ID in the `uc_` text form, read by one exact `namespace ‖ interval` prefix; the corrected interval's row stays
+/// closed and final with its stored quantity (never edited). The meter filter applies. An interval that is not
+/// production-closed (open, closing, development-clock-closed) has no correction read at all.
+#[test]
+fn s420_p2_5_allow_the_corrected_interval_carries_its_linked_correction_and_stays_closed() {
+    let written = corrections_written();
+    let (rows, tenant, ns) = written.clone();
+    let want = stored_corrections(&rows, tenant, ns);
+    assert_eq!(want.len(), 1, "the intake wrote one correction (harness)");
+    let c = &want[0];
+    let req = request(tenant, ns, &window(&[]));
+    let s = store_over(&req, written.clone());
+    let r = route(&req, &s, LedgerInterval::DEVELOPMENT);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = json(&r);
+    let got = v["corrections"].as_array().unwrap();
+    assert_eq!(got.len(), 1);
+    let g = &got[0];
+    // condition 4: the SEAM-02 text form, never hex
+    let text = id_text(c);
+    assert_eq!(g["correction_id"], text.as_str());
+    assert!(text.starts_with("uc_") && text.len() == 29, "{text}");
+    assert_eq!(
+        UsageCorrectionId::parse_text(&text)
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
+        c.correction_id
+    );
+    let m = meter::by_ordinal(MeterOrdinal(u16::try_from(c.meter_ordinal).unwrap())).unwrap();
+    assert_eq!(g["interval_start_ms"].as_u64(), Some(CORRECTED));
+    assert_eq!(c.interval_start_ms, CORRECTED, "the link (harness)");
+    assert_eq!(g["meter"], m.id.as_str());
+    assert_eq!(
+        g["bucket_id"],
+        BucketId::from_bytes(c.bucket_id.clone().try_into().unwrap())
+            .unwrap()
+            .to_text()
+    );
+    assert_eq!(g["principal_kind"], "principal");
+    assert_eq!(
+        g["principal_id"],
+        PrincipalId::from_bytes(c.principal_id.clone().try_into().unwrap())
+            .unwrap()
+            .to_text()
+    );
+    assert_eq!(g["quantity"], c.quantity.as_str());
+    assert!(v.get("corrections_truncated").is_none());
+    // the corrected interval stays closed and final, its row as stored (the correction is not folded in)
+    assert_eq!(answered_usage(&v), stored_usage(&rows, ns));
+    assert!(
+        row_states(&v)
+            .iter()
+            .any(|(st, state, p)| *st == CORRECTED && state == "closed_with_gaps" && !p)
+    );
+    // one 0x1B read, by the exact prefix of the window's one production-closed interval
+    let nsid = NamespaceId::from_bytes(ns).unwrap();
+    assert_eq!(
+        *s.correction_prefixes.borrow(),
+        vec![UsageCorrectionKey::prefix(&nsid, CORRECTED).to_vec()]
+    );
+    // the meter filter applies to corrections as to rows
+    let other = CATALOGUE_V1
+        .iter()
+        .find(|r| r.ordinal != m.ordinal)
+        .unwrap()
+        .id
+        .as_str();
+    for (filter, n) in [(m.id.as_str(), 1), (other, 0)] {
+        let req = request(tenant, ns, &window(&[("meter", filter)]));
+        let s = store_over(&req, written.clone());
+        let v = json(&route(&req, &s, LedgerInterval::DEVELOPMENT));
+        assert_eq!(answered_ids(&v).len(), n, "{filter}");
+    }
+    // not production-closed: no correction read, the field absent
+    let at = i64::try_from(T0 + 10 * MINUTE).unwrap();
+    let not_closed = [
+        ("open (no row)", None),
+        (
+            "closing",
+            Some(status(interval_state::CLOSING, &[], false, ns, at)),
+        ),
+        (
+            "development_clock",
+            Some(status(
+                interval_state::CLOSED_WITH_GAPS,
+                &[close_reason::RECONCILIATION_NOT_RUN],
+                true,
+                ns,
+                at,
+            )),
+        ),
+    ];
+    for (name, row) in not_closed {
+        let mut s = store_over(&req, written.clone());
+        match row {
+            Some(st) => put_status(&mut s.rows, tenant, ns, CORRECTED, &st),
+            None => {
+                s.rows.remove(&status_key(tenant, ns, CORRECTED));
+            }
+        }
+        let r = route(&req, &s, LedgerInterval::DEVELOPMENT);
+        assert_eq!(r.status, 200, "{name}");
+        let v = json(&r);
+        assert!(v.get("corrections").is_none(), "{name}");
+        assert!(s.correction_prefixes.borrow().is_empty(), "{name}");
+    }
+}
+
+/// DENY (condition 2): another namespace's correction is never returned. A second namespace of the same tenant holds
+/// its own correction of the same interval: each namespace's answer carries its own ID only, never the other's, and
+/// every 0x1B prefix read names the dispatch's namespace; a stored row under this namespace's prefix whose value names
+/// the other namespace fails the read (`ERR_INTERNAL`), never answered. (Another tenant's namespace is the concealed
+/// not-found before any read: `s420c1_deny_another_tenants_namespace_under_your_path_is_concealed`.)
+#[test]
+fn s420_p2_5_deny_another_namespaces_correction_is_never_returned() {
+    let written = corrections_written();
+    let (rows, tenant, ns) = written.clone();
+    let c = stored_corrections(&rows, tenant, ns).remove(0);
+    let theirs_id = {
+        let mut id = [0xEB; 16];
+        id[1..3].copy_from_slice(&[0, 0]);
+        id
+    };
+    let with_ns2 = |s: &mut Store| {
+        s.owner.insert(NS2, tenant);
+        put_status(&mut s.rows, tenant, NS2, CORRECTED, &closed(NS2));
+        add_corrections(&mut s.rows, tenant, NS2, CORRECTED, &c, 0xEB, 1);
+    };
+    let mut theirs = c.clone();
+    theirs.namespace_id = NS2.to_vec();
+    theirs.correction_id = theirs_id.to_vec();
+    for (own, mine, other) in [(ns, &c, &theirs), (NS2, &theirs, &c)] {
+        let req = request(tenant, own, &window(&[]));
+        let mut s = store_over(&req, written.clone());
+        with_ns2(&mut s);
+        let r = route(&req, &s, LedgerInterval::DEVELOPMENT);
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(answered_ids(&json(&r)), vec![id_text(mine)]);
+        assert!(!String::from_utf8_lossy(&r.body).contains(&id_text(other)));
+        assert!(
+            s.correction_prefixes
+                .borrow()
+                .iter()
+                .all(|p| p.starts_with(&own))
+        );
+    }
+    // a row misfiled under this namespace's prefix whose value names the other namespace: refused, never answered
+    let req = request(tenant, ns, &window(&[]));
+    let mut s = store_over(&req, written);
+    with_ns2(&mut s);
+    s.rows.insert(
+        correction_key(tenant, ns, CORRECTED, theirs_id),
+        (records::encode_usage_correction(&theirs).unwrap(), 9),
+    );
+    let r = route(&req, &s, LedgerInterval::DEVELOPMENT);
+    assert_eq!((r.status, detail_code(&r).as_str()), (500, "ERR_INTERNAL"));
+    assert!(!String::from_utf8_lossy(&r.body).contains(&id_text(&theirs)));
+}
+
+/// Condition 1: corrections ride the page that enters their interval, never a page of their own, and paging is
+/// unchanged: `limit 1` gives the same pages of usage rows with and without the correction, the correction comes once,
+/// on the page that carries the corrected interval's row, and no earlier page holds a later interval's row.
+#[test]
+fn s420_p2_5_corrections_ride_the_page_that_enters_their_interval() {
+    let written = corrections_written();
+    let (rows, tenant, ns) = written.clone();
+    let text = id_text(&stored_corrections(&rows, tenant, ns)[0]);
+    let with = all_pages(tenant, ns, &[("limit", "1")], |req| {
+        store_over(req, written.clone())
+    });
+    let without = all_pages(tenant, ns, &[("limit", "1")], |req| {
+        let mut s = store_over(req, written.clone());
+        let header = KeyBuf::administrative(AdminScope::Tenant(tenant), FAMILY_CORRECTION)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        s.rows.retain(|k, _| !k.starts_with(&header));
+        s
+    });
+    let usage = |p: &[(Vec<(u64, u16, String)>, Vec<String>, bool)]| {
+        p.iter().map(|(u, _, _)| u.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(usage(&with), usage(&without), "the pages of rows unchanged");
+    assert!(without.iter().all(|(_, ids, t)| ids.is_empty() && !t));
+    let carrying: Vec<_> = with.iter().filter(|(_, ids, _)| !ids.is_empty()).collect();
+    assert_eq!(carrying.len(), 1, "the correction comes once");
+    assert_eq!(carrying[0].1, vec![text]);
+    assert!(
+        carrying[0].0.iter().any(|(s, _, _)| *s == CORRECTED),
+        "on the page of the corrected interval's row"
+    );
+    assert!(with.iter().all(|(_, _, t)| !t));
+}
+
+/// Condition 3: the per-page bound. One interval holding more than [`MAX_CORRECTIONS`] answers exactly that many,
+/// `corrections_truncated`; exactly the bound answers all, untruncated; two intervals of 200 each: the first page
+/// carries the first interval's whole set and ends before the second, the next page carries the second's: none lost,
+/// none repeated, nothing truncated, and every page within the read budget.
+#[test]
+fn s420_p2_5_corrections_are_bounded_per_page_and_never_split() {
+    let written = corrections_written();
+    let (rows, tenant, ns) = written.clone();
+    let c = stored_corrections(&rows, tenant, ns).remove(0);
+    let req = request(tenant, ns, &window(&[]));
+    for (extra, answered, truncated) in [
+        (MAX_CORRECTIONS, MAX_CORRECTIONS, true),
+        (MAX_CORRECTIONS - 1, MAX_CORRECTIONS, false),
+    ] {
+        let mut s = store_over(&req, written.clone());
+        add_corrections(&mut s.rows, tenant, ns, CORRECTED, &c, 0xD1, extra);
+        let r = route(&req, &s, LedgerInterval::DEVELOPMENT);
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(s.reads() <= MAX_CELL_READS + MAX_GAP_READS);
+        let v = json(&r);
+        let ids = answered_ids(&v);
+        assert_eq!(ids.len(), answered, "{extra}");
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), answered);
+        assert_eq!(
+            v.get("corrections_truncated").is_some(),
+            truncated,
+            "{extra}"
+        );
+    }
+    let second = T0 + 2 * MINUTE;
+    let two = |req: &DispatchRequest| {
+        let mut s = store_over(req, written.clone());
+        add_corrections(&mut s.rows, tenant, ns, CORRECTED, &c, 0xD2, 199);
+        put_status(&mut s.rows, tenant, ns, second, &closed(ns));
+        add_corrections(&mut s.rows, tenant, ns, second, &c, 0xD3, 200);
+        s
+    };
+    let pages = all_pages(tenant, ns, &[], two);
+    assert_eq!(pages.len(), 2, "the second interval's set moves whole");
+    assert_eq!(pages[0].1.len(), 200);
+    assert_eq!(pages[1].1.len(), 200);
+    assert!(pages.iter().all(|(_, _, t)| !t));
+    let stored: BTreeSet<String> = {
+        let s = two(&req);
+        stored_corrections(&s.rows, tenant, ns)
+            .iter()
+            .map(id_text)
+            .collect()
+    };
+    let got: Vec<String> = pages.iter().flat_map(|(_, ids, _)| ids.clone()).collect();
+    assert_eq!(got.len(), 400, "none repeated");
+    assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), stored);
+    let rows_paged: Vec<_> = pages.iter().flat_map(|(u, _, _)| u.clone()).collect();
+    assert_eq!(rows_paged, stored_usage(&rows, ns), "the rows unchanged");
 }

@@ -45,12 +45,29 @@
 //!   cursor, never above it. Its 0x17 read is bounded by the window's interval count (one by-key read of at most
 //!   [`MAX_INTERVALS`] keys), never an unbounded scan. A row that does not decode fails the read (`ERR_INTERNAL`, one
 //!   ERROR line): a row is never skipped (INV-BIL-04).
+//! - **Corrections** (S4.20 P2-5; the SEAM-17 co-owner nv-stx's `corrections[]` conditions 1-5 of 20 November 2026).
+//!   Late evidence for a production-closed interval is a linked 0x1B UsageCorrection (SEAM-25 §3.12.3), never an edit
+//!   of the closed row, which keeps its state, quantity and `provisional`. The answer adds (optionally: absent when the
+//!   page holds none, so every earlier field, the cursor and the paging are unchanged) `corrections`: the page whose
+//!   walk enters a production-closed interval (reads its first cell from the start) also reads that interval's
+//!   corrections, one `records.read` of 0x1B by the exact `namespace ‖ interval` prefix (the only shape storage serves
+//!   ROUTE; another namespace's prefix answers empty), out of the same [`MAX_CELL_READS`] budget, so they ride the page
+//!   of the interval they reference and no other. A page with no room for an interval that holds corrections (already
+//!   `limit` rows, or its corrections would pass [`MAX_CORRECTIONS`]) ends before it and the next page enters it; a
+//!   full page still answers `next` only when a row or a correction follows. They are the dispatch's namespace's only (the
+//!   key's and the value's namespace, checked; the meter filter applies), at most [`MAX_CORRECTIONS`] a page;
+//!   `corrections_truncated` only when one interval holds more. Each carries its series (meter, bucket, principal),
+//!   its delta's `quantity` and its `correction_id` in the SEAM-02 text form `uc_…`.
 
 use std::collections::BTreeMap;
 
-use nv_stx_billing::ledger::{LedgerInterval, PRINCIPAL_KIND_ANONYMOUS, PRINCIPAL_KIND_PRINCIPAL};
+use nv_stx_billing::ledger::{
+    LedgerInterval, PRINCIPAL_KIND_ANONYMOUS, PRINCIPAL_KIND_PRINCIPAL, PrincipalRef,
+};
 use nv_stx_billing::meter::{self, CATALOGUE_V1, MeterOrdinal};
-use nv_stx_billing::records::{self, IntervalStatus, close_reason, gap_reason, interval_state};
+use nv_stx_billing::records::{
+    self, IntervalStatus, UsageCorrectionKey, close_reason, gap_reason, interval_state, row_key,
+};
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
@@ -88,6 +105,10 @@ const FAMILY_USAGE: u8 = 0x16;
 const FAMILY_STATUS: u8 = 0x17;
 /// SEAM-25 §3.24 `0x1A` GapRecord.
 const FAMILY_GAP: u8 = 0x1A;
+/// SEAM-25 §3.24 `0x1B` UsageCorrection (ADMINISTRATIVE; read only, by the exact `namespace ‖ interval` prefix).
+const FAMILY_CORRECTION: u8 = 0x1B;
+/// (P2-5) Most UsageCorrections one page answers (nv-stx's condition 3: the route's per-page bound).
+pub const MAX_CORRECTIONS: usize = 256;
 /// The cursor's layout version (its first byte).
 const CURSOR_VERSION: u8 = 1;
 /// The cursor's fixed part: version, namespace, from, to, meter filter, cell interval, cell meter.
@@ -156,6 +177,26 @@ struct GapItem {
     boot_epoch: Option<String>,
 }
 
+/// (P2-5) One UsageCorrection of the answer: the closed interval it links to, its series, its delta and its lent ID.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct CorrectionItem {
+    /// SEAM-02 text form `uc_…`, never hex (nv-stx's condition 4).
+    correction_id: String,
+    interval_start_ms: u64,
+    meter: &'static str,
+    bucket_id: Option<String>,
+    principal_kind: &'static str,
+    principal_id: Option<String>,
+    quantity: String,
+}
+
+/// (P2-5) The page's corrections so far and whether any were left out.
+#[derive(Debug, Default)]
+struct Corrections {
+    items: Vec<CorrectionItem>,
+    truncated: bool,
+}
+
 /// `BillingUsageView` (components.v1.json).
 #[derive(Debug, Serialize)]
 struct View {
@@ -173,6 +214,11 @@ struct View {
     /// (P2-6) Module docs, "Answer".
     #[serde(skip_serializing_if = "Option::is_none")]
     watermark_ms: Option<u64>,
+    /// (P2-5) Module docs, "Corrections": absent when the page holds none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    corrections: Vec<CorrectionItem>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    corrections_truncated: bool,
 }
 
 /// The checked query (module docs, "Query").
@@ -430,23 +476,94 @@ impl Run<'_> {
         })
     }
 
-    /// The page's usage rows from `start` and where the next page resumes (module docs, "Usage").
+    /// (P2-5) The corrections of the production-closed interval `start` (module docs, "Corrections"), at most
+    /// [`MAX_CORRECTIONS`]: one `records.read` of 0x1B by the exact `namespace ‖ interval` prefix, never resumed
+    /// (storage serves that family to ROUTE by that prefix only), so a `next` means more exist than a page answers.
+    fn corrections_of(&self, start: u64, meter: Option<MeterOrdinal>) -> Result<Corrections, Stop> {
+        let ns = NamespaceId::from_bytes(self.namespace)
+            .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+        let prefix = UsageCorrectionKey::prefix(&ns, start);
+        let body = RecordsRead {
+            family: FAMILY_CORRECTION,
+            namespace_id: hex(&self.namespace),
+            keys: None,
+            prefix: Some(hex(&prefix)),
+            after: None,
+            limit: u32::try_from(MAX_CORRECTIONS)
+                .unwrap_or(MAX_LIMIT)
+                .min(MAX_LIMIT),
+        };
+        let body = serde_json::to_vec(&body).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let r = self.call(OPERATION_RECORDS_READ, body)?;
+        let a: RecordsReadAnswer =
+            serde_json::from_slice(&r.body).map_err(|_| broken("a records.read answer"))?;
+        let mut kept = Vec::new();
+        for row in &a.rows {
+            if row.absent {
+                continue;
+            }
+            let (item, of) = correction_item(row, &prefix, start)?;
+            // the meter filter applies to corrections as to rows
+            if meter.is_none_or(|m| m == of) {
+                kept.push(item);
+            }
+        }
+        // SEAM-25 INV-BIL-04: (nv-stx's condition 3) never more than the page's bound, and a cut list says so
+        let truncated = kept.len() > MAX_CORRECTIONS || a.next.is_some();
+        kept.truncate(MAX_CORRECTIONS);
+        Ok(Corrections {
+            items: kept,
+            truncated,
+        })
+    }
+
+    /// The page's usage rows from `start` and where the next page resumes (module docs, "Usage"), and (P2-5) into
+    /// `corr` the corrections of each production-closed interval the walk enters (module docs, "Corrections").
     fn usage(
         &self,
         cells: &[(u64, MeterOrdinal)],
         start: Position,
         limit: u32,
         infos: &BTreeMap<u64, IntervalInfo>,
+        corr: &mut Corrections,
+        meter: Option<MeterOrdinal>,
     ) -> Result<(Vec<UsageItem>, Option<Position>), Stop> {
         let want = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut items = Vec::new();
         let mut pos = start;
-        // P2-6: the page's IntervalStatus read comes out of the same budget
-        for _ in 0..MAX_CELL_READS - STATUS_READS {
+        // P2-6: the page's IntervalStatus read comes out of the same budget; P2-5: so does each correction read
+        let mut budget = MAX_CELL_READS - STATUS_READS;
+        while budget > 0 {
             let Some(&cell) = cells.get(pos.cell) else {
                 return Ok((items, None));
             };
+            // P2-5: the walk enters an interval at its first cell, read from the start; one page does, exactly once
+            let enters = pos.after.is_none()
+                && pos
+                    .cell
+                    .checked_sub(1)
+                    .and_then(|p| cells.get(p))
+                    .is_none_or(|p| p.0 != cell.0);
+            let correcting = enters && infos.get(&cell.0).is_some_and(|i| i.production_closed);
+            if correcting && budget < 2 {
+                // not enough reads left for the cell and its interval's corrections: the next page enters it
+                break;
+            }
             let full = items.len() >= want;
+            if correcting {
+                budget -= 1;
+                let these = self.corrections_of(cell.0, meter)?;
+                let held = !these.items.is_empty() || these.truncated;
+                let room = MAX_CORRECTIONS.saturating_sub(corr.items.len());
+                if held && (full || these.items.len() > room) {
+                    // P2-5: a page with no room for the interval's rows or corrections does not enter it; the next
+                    // page does, whole (`next` is present: something follows)
+                    return Ok((items, Some(pos)));
+                }
+                corr.items.extend(these.items);
+                corr.truncated |= these.truncated;
+            }
+            budget -= 1;
             // a full page only looks ahead for one more row, so `next` is absent when nothing follows
             let ask = if full {
                 1
@@ -626,6 +743,48 @@ impl Run<'_> {
         }
         Ok(out)
     }
+}
+
+/// (P2-5) One 0x1B row read under `prefix` (the dispatch's namespace and interval `start`) and its meter: its key and
+/// value must name each other and that prefix, or the read fails (INV-BIL-04: a row is never skipped, and another
+/// namespace's is never answered).
+fn correction_item(
+    row: &RecordRow,
+    prefix: &[u8],
+    start: u64,
+) -> Result<(CorrectionItem, MeterOrdinal), Stop> {
+    let key = unhex(&row.key).ok_or_else(|| broken("a key that is not hex"))?;
+    // SEAM-03 INV-MD-05: (nv-stx's condition 2) only the asked namespace ‖ interval
+    if !key.starts_with(prefix) {
+        return Err(broken("a UsageCorrection outside its prefix"));
+    }
+    let k = UsageCorrectionKey::from_tuple(&key).map_err(|_| broken("a UsageCorrection key"))?;
+    let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+    let c =
+        records::decode_usage_correction(&body).map_err(|_| broken("a UsageCorrection body"))?;
+    // SEAM-03 INV-MD-05: the value names its key: its namespace, the interval it corrects and its own ID
+    if c.key().ok() != Some(k) || k.interval_start_ms != start {
+        return Err(broken("a UsageCorrection off its key"));
+    }
+    let series = row_key(&c.usage_row()).map_err(|_| broken("a UsageCorrection series"))?;
+    let (principal_kind, principal_id) = match series.principal {
+        PrincipalRef::Principal(p) => ("principal", Some(p.to_text())),
+        PrincipalRef::Anonymous => ("anonymous", None),
+        PrincipalRef::Deleted(_) => return Err(broken("a UsageCorrection principal")),
+    };
+    let m =
+        meter::by_ordinal(series.meter).ok_or_else(|| broken("a meter outside the catalogue"))?;
+    let item = CorrectionItem {
+        // (nv-stx's condition 4) the lent ID's SEAM-02 text form, never hex
+        correction_id: k.correction_id.to_text(),
+        interval_start_ms: start,
+        meter: m.id.as_str(),
+        bucket_id: series.bucket.map(|b| b.to_text()),
+        principal_kind,
+        principal_id,
+        quantity: c.quantity,
+    };
+    Ok((item, series.meter))
 }
 
 /// SEAM-17 Q9 condition 2: the closed `interval_state` names (an absent row is `open`).
@@ -877,7 +1036,8 @@ fn answer(
         });
         infos.insert(*s, interval_info(statuses.get(s), counts, complete)?);
     }
-    let (usage, next) = run.usage(&cells, start, q.limit, &infos)?;
+    let mut corr = Corrections::default();
+    let (usage, next) = run.usage(&cells, start, q.limit, &infos, &mut corr, q.meter)?;
     // ruling 1: GapRecords on the first page only
     let (gaps, gaps_truncated) = match scan {
         Some(g) if q.after.is_none() => (g.items, g.truncated),
@@ -901,6 +1061,8 @@ fn answer(
         gaps_truncated,
         next: next.and_then(|p| encode_cursor(&namespace, &q, &cells, &p)),
         watermark_ms: watermark(&infos, interval_ms),
+        corrections: corr.items,
+        corrections_truncated: corr.truncated,
     };
     let body = serde_json::to_vec(&view).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
     Ok(DispatchResponse {

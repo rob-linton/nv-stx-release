@@ -67,6 +67,18 @@ fn corrections(m: &Model) -> Vec<(Vec<u8>, UsageCorrection)> {
 /// The closed interval of [`hold_setup`]: P1's seq 1 applied there before it closed.
 const CLOSED: i64 = T0 + 60_000;
 
+/// (For the usage route's tests) What the intake really writes for `(TA, NA)` when P2's late checkpoint corrects the
+/// production-closed interval `T0 + 1 min` of [`hold_setup`]: every stored row (whole key -> (body, revision)), the
+/// tenant and the namespace. It holds exactly one UsageCorrection.
+pub(crate) fn corrections_written() -> (StoredRows, [u8; 16], [u8; 16]) {
+    let (f, mut i, _) = hold_setup();
+    let r = tick(&mut i, &lending(&lent(2, 16), &corr(2, 16)), &f);
+    assert_eq!((r.conflicts, r.held), (0, 0), "{r:?}");
+    assert_eq!(corrections(&f.m.borrow()).len(), 1, "one correction");
+    let rows = f.m.borrow().rows.clone();
+    (rows, TA, NA)
+}
+
 /// The IntervalUsage row of `(TA, NA)`'s READS series in interval `start` and its revision.
 fn reads_row(m: &Model, start: i64) -> Option<(Vec<u8>, u64)> {
     m.family(0x16)

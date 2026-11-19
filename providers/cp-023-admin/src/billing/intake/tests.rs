@@ -34,6 +34,8 @@ mod closer;
 mod corrections;
 // S4.20 P2-6: the closer run step by step, the usage route's watermark oracle
 pub(crate) use closer::closer_steps;
+// S4.20 P2-5: the rows of a real correction, the usage route's corrections oracle
+pub(crate) use corrections::corrections_written;
 
 const TA: [u8; 16] = [0x7A; 16];
 const NA: [u8; 16] = [0x4A; 16];

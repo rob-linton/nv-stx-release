@@ -1127,6 +1127,7 @@
         "CP-023 reads its own IntervalUsage 0x16 and GapRecord 0x1A rows through storage's records.read (ROUTE origin), after CP-019's owner check (the tenant's Active root only, as tenants.limits.get).",
         "S4.20 P2-6 (additive, SEAM-17 Q9): each row carries its interval's interval_state (from the IntervalStatus 0x17 rows read by key; absent = open), labels (gap and producer-silent with counts) and provisional (false only for closed or closed_with_gaps not labelled development_clock or time-unqualified);",
         "the view is provisional unless every interval of the window is final, and watermark_ms is the end of the leading run of production-closed intervals, never the wall clock;",
+        "S4.20 P2-5 (additive, the SEAM-17 co-owner's corrections[] conditions): corrections lists the UsageCorrections (0x1B, read by the exact namespace ‖ interval prefix) of the production-closed intervals a page enters, on that page only, the namespace's own only, correction_id as uc_ text, at most 256 a page (corrections_truncated when one interval holds more);",
         "metering capture stays off in product builds until the metering default flip (P1b-3c2), so a product answer is empty until then."
       ],
       "operations": [
@@ -1139,6 +1140,10 @@
       "stage": "M1",
       "state": "planned",
       "tests": [
+        "s420_p2_5_allow_the_corrected_interval_carries_its_linked_correction_and_stays_closed",
+        "s420_p2_5_corrections_are_bounded_per_page_and_never_split",
+        "s420_p2_5_corrections_ride_the_page_that_enters_their_interval",
+        "s420_p2_5_deny_another_namespaces_correction_is_never_returned",
         "s420c1_allow_the_billing_usage_chain_is_the_home_tenant_and_the_query_namespace",
         "s420c1_allow_the_root_reads_the_intakes_usage_and_gaps",
         "s420c1_deny_a_tenant_principal_that_is_not_the_root",
