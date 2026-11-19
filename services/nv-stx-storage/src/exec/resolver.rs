@@ -111,6 +111,8 @@ pub(crate) struct Resolver {
     /// S3.4 (XO MAJOR, 19 November 2026): the broker's plugin-work counters, attached to every binding supervisor
     /// this resolver creates; `None` counts nothing (no assigned producer, SEAM-25 owner ruling B2 as amended).
     meters: Option<Arc<PluginMeters>>,
+    /// S3.4 T5: each bound bucket's `plugin_jobs` held by PUTs in flight ([`super::put_admit::ProcessingSlots`]).
+    jobs: super::put_admit::ProcessingSlots,
 }
 
 impl Resolver {
@@ -133,6 +135,7 @@ impl Resolver {
                 stopped: false,
             }),
             meters: None,
+            jobs: super::put_admit::ProcessingSlots::default(),
         }
     }
 
@@ -142,6 +145,11 @@ impl Resolver {
     pub(crate) fn with_meters(mut self, meters: Option<Arc<PluginMeters>>) -> Self {
         self.meters = meters;
         self
+    }
+
+    /// S3.4 T5: the `plugin_jobs` slots this process's PUTs hold.
+    pub(crate) fn jobs(&self) -> &super::put_admit::ProcessingSlots {
+        &self.jobs
     }
 
     /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through systemd.

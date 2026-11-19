@@ -6598,7 +6598,12 @@ impl<S: ExecSource> SessionExec<S> {
             .collect();
         // S2.7 3e: on a resolving host the bucket's records name the Complete's object.pre-publish gate (a bound
         // binding's own worker); a refusal answers before anything is assembled or published
-        let resolved = match (self.host.pre_publish.is_none(), self.host.resolver.as_ref()) {
+        // SEAM-21 INV-ADM-48: a bound Complete holds its plugin_jobs slot (`_job_slot`) until this function returns,
+        // its publication included, as a PUT does
+        let (resolved, _job_slot) = match (
+            self.host.pre_publish.is_none(),
+            self.host.resolver.as_ref(),
+        ) {
             (true, Some(r)) => {
                 let rt = &self.host.rt;
                 match super::put_admit::complete_pre_publish_resolved(
@@ -6614,7 +6619,7 @@ impl<S: ExecSource> SessionExec<S> {
                     }
                 }
             }
-            _ => None,
+            _ => (None, None),
         };
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
         // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
