@@ -1029,12 +1029,9 @@ mod tests {
         assert!(matches!(root(&dir), Err(Fail::Run(_))));
         let node = NodeId::from_bytes([0x21; 16]).unwrap();
         let c = dir.join("card");
-        let line = match card(&c, &node.to_text()) {
-            Ok(v) => v,
-            // a test runner in an unmapped user namespace refuses every key store (SEAM-13 INV-ID-58), by design
-            Err(Fail::Run(m)) if m.contains("cannot establish file ownership") => return,
-            Err(e) => panic!("{e:?}"),
-        };
+        // never a silent skip: a runner in an unmapped user namespace refuses every key store (SEAM-13 INV-ID-58), and
+        // that fails here like any other refusal (the runners map a non-zero uid)
+        let line = card(&c, &node.to_text()).unwrap_or_else(|e| panic!("card: {e:?}"));
         assert_eq!(line["node"], node.to_text());
         assert_eq!(line["cluster_hex"], "21".repeat(16));
         assert_eq!(
