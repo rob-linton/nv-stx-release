@@ -288,7 +288,7 @@
       },
       "BillingUsageView": {
         "additionalProperties": false,
-        "description": "One namespace's metered usage (S4.20 P1b-3c1; SEAM-25 §3.25, the owner's rulings of 19 November 2026): CP-023's IntervalUsage rows of the window [from_ms, to_ms), from_ms floored to the ledger interval interval_ms, in (interval_start_ms, meter ordinal, key) order, and the namespace's GapRecords that overlap the window (first page only, at most 256; gaps_truncated when more exist). provisional is always true: no interval is closed yet, and no watermark is answered until closure exists. A meter is its base-catalogue ID; bucket_id and principal_id are null when the row has none (principal_kind anonymous). Quantities are exact decimal strings in the meter's base unit, never numbers. A gap's to_ms is null when open-ended; producer_id and boot_epoch are null on a gap of no producer. next is the opaque cursor of the next page, absent at the end",
+        "description": "One namespace's metered usage (S4.20 P1b-3c1; SEAM-25 §3.25, the owner's rulings of 19 November 2026): CP-023's IntervalUsage rows of the window [from_ms, to_ms), from_ms floored to the ledger interval interval_ms, in (interval_start_ms, meter ordinal, key) order, and the namespace's GapRecords that overlap the window (first page only, at most 256; gaps_truncated when more exist). (S4.20 P2-6, additive) Each row carries its interval's interval_state (open, closing, closed, closed_with_gaps; an interval with no IntervalStatus row is open; clients treat an unknown value as provisional), its labels and its provisional flag, false only for closed and closed_with_gaps intervals not labelled development_clock or time-unqualified. labels name the interval's close reasons (gap and producer-silent with count, the GapRecords of that kind overlapping the interval, and count_complete, false when the namespace holds more GapRecords than a page reads so count is a lower bound; reconciliation-not-run; time-unqualified) and development_clock. provisional is false only when every interval of the window qualifies. watermark_ms is the end of the window's leading run of production-closed intervals (closed or closed_with_gaps, not development_clock: the interval closer's cursor as the window sees it, from trusted time, never the wall clock), absent when the window's first interval is not production-closed. A meter is its base-catalogue ID; bucket_id and principal_id are null when the row has none (principal_kind anonymous). Quantities are exact decimal strings in the meter's base unit, never numbers. A gap's to_ms is null when open-ended; producer_id and boot_epoch are null on a gap of no producer. next is the opaque cursor of the next page, absent at the end",
         "properties": {
           "from_ms": { "minimum": 0, "type": "integer" },
           "gaps": {
@@ -332,7 +332,7 @@
           "interval_ms": { "minimum": 1, "type": "integer" },
           "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "next": { "pattern": "^[0-9a-f]{2,1024}$", "type": "string" },
-          "provisional": { "enum": [true], "type": "boolean" },
+          "provisional": { "type": "boolean" },
           "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "to_ms": { "minimum": 1, "type": "integer" },
           "usage": {
@@ -341,9 +341,38 @@
               "properties": {
                 "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
                 "interval_start_ms": { "minimum": 0, "type": "integer" },
+                "interval_state": {
+                  "description": "A closed enum; clients treat an unknown value as provisional",
+                  "enum": ["open", "closing", "closed", "closed_with_gaps"],
+                  "type": "string"
+                },
+                "labels": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "count": { "minimum": 0, "type": "integer" },
+                      "count_complete": { "type": "boolean" },
+                      "label": {
+                        "enum": [
+                          "gap",
+                          "producer-silent",
+                          "reconciliation-not-run",
+                          "time-unqualified",
+                          "development_clock"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["label"],
+                    "type": "object"
+                  },
+                  "maxItems": 5,
+                  "type": "array"
+                },
                 "meter": { "maxLength": 64, "type": "string" },
                 "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
                 "principal_kind": { "enum": ["principal", "anonymous"], "type": "string" },
+                "provisional": { "type": "boolean" },
                 "quantity": { "pattern": "^-?(0|[1-9][0-9]{0,38})$", "type": "string" }
               },
               "required": [
@@ -352,13 +381,17 @@
                 "bucket_id",
                 "principal_kind",
                 "principal_id",
-                "quantity"
+                "quantity",
+                "interval_state",
+                "provisional",
+                "labels"
               ],
               "type": "object"
             },
             "maxItems": 256,
             "type": "array"
-          }
+          },
+          "watermark_ms": { "minimum": 1, "type": "integer" }
         },
         "required": [
           "tenant_id",
@@ -8053,7 +8086,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One namespace's metered usage, provisional (S4.20 P1b-3c1; SEAM-25 §3.25 and its owner's rulings of 19 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own IntervalUsage 0x16 and GapRecord 0x1A rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent's target is [path tenant, namespace_id]: another tenant's ID is 403 AUZ_DENIED before anything is sent, and a malformed namespace_id is the concealed 404. Only the tenant's Active root reads it, as tenants.limits.get (any other principal of the tenant is refused by CP-019's owner check); a namespace of another tenant is the concealed 404, never another scope's rows. from and to are epoch milliseconds, from floored to the ledger interval, at most 24 intervals; meter is one meter ID of the base catalogue; limit 1..=256 (default 100) usage rows a page, resumed with the opaque after cursor (bound to the namespace, window and meter; another is 400 MGT_INVALID_CURSOR). The cells (interval, meter) are walked in order, at most 64 store reads a page. GapRecords overlapping the window come on the first page only, at most 256 (gaps_truncated when cut). bucket_id, principal_id, granularity and state are 501 ERR_FEATURE_PLANNED; any other query word, a missing or malformed from, to or namespace_id, or a window over 24 intervals is 422 MGT_FIELD_INVALID (SEAM-17 §3.5: an unknown filter is validation_failed). Every row is provisional (nothing is closed yet) and no watermark is answered until interval closure exists",
+        "summary": "One namespace's metered usage, with each interval's closure state (S4.20 P1b-3c1, P2-6; SEAM-25 §3.25 and its owner's rulings of 19 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own IntervalUsage 0x16 and GapRecord 0x1A rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent's target is [path tenant, namespace_id]: another tenant's ID is 403 AUZ_DENIED before anything is sent, and a malformed namespace_id is the concealed 404. Only the tenant's Active root reads it, as tenants.limits.get (any other principal of the tenant is refused by CP-019's owner check); a namespace of another tenant is the concealed 404, never another scope's rows. from and to are epoch milliseconds, from floored to the ledger interval, at most 24 intervals; meter is one meter ID of the base catalogue; limit 1..=256 (default 100) usage rows a page, resumed with the opaque after cursor (bound to the namespace, window and meter; another is 400 MGT_INVALID_CURSOR). The cells (interval, meter) are walked in order, at most 64 store reads a page, one of them the window's IntervalStatus 0x17 rows by key. GapRecords overlapping the window come on the first page only, at most 256 (gaps_truncated when cut). bucket_id, principal_id, granularity and state are 501 ERR_FEATURE_PLANNED; any other query word, a missing or malformed from, to or namespace_id, or a window over 24 intervals is 422 MGT_FIELD_INVALID (SEAM-17 §3.5: an unknown filter is validation_failed). (P2-6, additive) Each row carries its interval's interval_state (absent IntervalStatus = open; an unknown value is provisional to clients), labels and provisional (false only for closed or closed_with_gaps not labelled development_clock or time-unqualified); the view is provisional unless every interval of the window is final, and watermark_ms is the end of the leading run of production-closed intervals, from the stored rows, never the wall clock",
         "x-nv-stx-action": "mgmt:tenants.billing.usage.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,

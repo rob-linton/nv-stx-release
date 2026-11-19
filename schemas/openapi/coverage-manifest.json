@@ -1125,7 +1125,8 @@
       "notes": [
         "S4.20 P1b-3c1: GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=&from=&to= (SEAM-25 §3.25), ProductDispatch(ProductAdmin) (CP-023) at cluster authority only, the chain [path tenant, namespace_id];",
         "CP-023 reads its own IntervalUsage 0x16 and GapRecord 0x1A rows through storage's records.read (ROUTE origin), after CP-019's owner check (the tenant's Active root only, as tenants.limits.get).",
-        "Provisional rows only, no watermark (interval closure is P2);",
+        "S4.20 P2-6 (additive, SEAM-17 Q9): each row carries its interval's interval_state (from the IntervalStatus 0x17 rows read by key; absent = open), labels (gap and producer-silent with counts) and provisional (false only for closed or closed_with_gaps not labelled development_clock or time-unqualified);",
+        "the view is provisional unless every interval of the window is final, and watermark_ms is the end of the leading run of production-closed intervals, never the wall clock;",
         "metering capture stays off in product builds until the metering default flip (P1b-3c2), so a product answer is empty until then."
       ],
       "operations": [
@@ -1149,7 +1150,15 @@
         "s420c1_usage_metered_parses_and_builds_its_request_target",
         "s420c1_usage_metered_refuses_bad_arguments_and_node_authority",
         "s420c1_usage_metered_table_lists_rows_then_gaps",
-        "s420c1_usage_metered_without_namespace_exits_2"
+        "s420c1_usage_metered_without_namespace_exits_2",
+        "s420p26_a_development_clock_closure_is_never_served_final",
+        "s420p26_all_closed_is_final_and_any_open_or_closing_interval_is_provisional",
+        "s420p26_an_empty_window_is_provisional",
+        "s420p26_another_tenants_interval_status_reads_as_absent",
+        "s420p26_gap_labels_carry_their_counts_on_every_page",
+        "s420p26_p1_answer_fields_are_unchanged_and_the_new_ones_additive",
+        "s420p26_the_watermark_comes_from_the_closed_rows_not_a_clock",
+        "s420p26_usage_metered_table_shows_the_state_per_row_and_the_watermark"
       ],
       "title": "native billing and metering"
     },
