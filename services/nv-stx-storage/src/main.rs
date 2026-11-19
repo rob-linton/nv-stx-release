@@ -85,6 +85,8 @@ mod own_admission;
 mod svcadmit_client;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
+// operator order (19 November 2026): the soft open-file limit raised to the hard limit at start and checked
+mod nofile;
 // D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
 // pool rows are the bed's registration source, the signed catalog's (P7b, loaded at start) the product's
 #[cfg(feature = "provider-cp-014")]
@@ -253,6 +255,9 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             if let Some(p) = &cfg.placement {
                 nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
             }
+            // operator order (19 November 2026): the soft open-file limit to the hard limit before any pool or socket
+            // opens, and a limit below the measured need logged at error naming the unit (never a refused start)
+            nofile::raise_and_check();
             serve::run(&cfg)
         }
         Err(e) => {

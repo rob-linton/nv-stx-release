@@ -62,6 +62,7 @@ pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
 pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
+pub use nv_stx_types::context::SystemRoleBindingGrant;
 pub use nv_stx_types::context::TenantInstallationGrant;
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -1739,6 +1740,41 @@ pub fn mint_limits_admin_grant(
         &SEAL,
         tenant,
         namespace,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026; kernel feature `namespace-profile-mint`, the
+/// CP-023-forwarded metadata dispatch's one mint feature): the [`SystemRoleBindingGrant`] one forwarded
+/// `metadata.system_role_binding.create` dispatch writes its one System-scope binding of `subject` under
+/// (`MetadataScope::for_system_role_binding_admin`). Its caller, storage's supervisor endpoint, mints only after the
+/// peer is the agent, the origin is the cp-023 provider under host method 0x0101 and the operation is on CP-019's
+/// allowlist; the kernel checks this instance is admitted now. The grant names `subject` so the scope built from it
+/// reaches no other principal's row; it grants nothing (the decision is CP-019's, in the write's own transaction).
+/// The deadline is the dispatch's own, cut to [`NAMESPACE_PROFILE_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not an admitted storage instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_system_role_binding_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    subject: nv_stx_types::id::PrincipalId,
+    deadline: Deadline,
+) -> Result<SystemRoleBindingGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(SystemRoleBindingGrant::mint(
+        &SEAL,
+        subject,
         local.issuer,
         deadline,
     ))

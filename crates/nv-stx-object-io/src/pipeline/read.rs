@@ -784,6 +784,12 @@ where
         })
     }
 
+    /// Stream slots free now (of `max_streams`): advisory, for a host's diagnostics only; [`Self::open`]'s result is
+    /// the truth.
+    pub fn free_streams(&self) -> usize {
+        self.shared.lock().free.len()
+    }
+
     /// The path's [`Health`]: `Ready` while the read, verify, decode and emit stages each have a live worker. The
     /// receiver's `changed()` fires only when the value changes.
     pub fn health(&self) -> watch::Receiver<Health> {

@@ -27,6 +27,7 @@ DOMAINS = (("3.4.4", "namespace", 3, 0x30), ("3.4.5", "infrastructure", 3, 0x10)
            ("3.4.6", "administrative", 4, 0x20), ("3.4.7", "deployment", 3, 0x40))
 SHAPE = {("namespace", 0x05): "policy-stripe", ("namespace", 0x07): "identity-mapping",
          ("namespace", 0x60): "quota-scope", ("namespace", 0x61): "quota-scope", ("namespace", 0x63): "quota-scope",
+         ("namespace", 0x64): "quota-scope",
          ("namespace", 0x80): "plugin-binding", ("namespace", 0x81): "processing-state",
          ("namespace", 0xB0): "backup-record", ("infrastructure", 0x0A): "budget-grant",
          ("administrative", 0x0C): "account-mapping", ("namespace", 0xE7): "object-group",
@@ -68,7 +69,18 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # S6.23 (b2): the cluster's one DeleteMarkFloor row, the S6.23 floor (tuple none); tag cleared against main
            # and every open PR branch (18 Nov 2026); the §3.4.5 row follows in the daily docs PR
            dict(domain="infrastructure", tag=0x24, name="DeleteMarkFloor",
-                tuple=[], alt=[], shape="plain", optional=False)]
+                tuple=[], alt=[], shape="plain", optional=False),
+           # S4.2-C (nv-stx7's SEAM-14 owner ruling of 18 November 2026, SEAM-03 approval): the System scope's one
+           # single-use "first super-admin granted" marker (tuple none); tag cleared against main and every origin
+           # branch (18 November 2026); the §3.4.6 row follows in the daily docs PR
+           dict(domain="administrative", tag=0x2C, name="SystemFirstGrant",
+                tuple=[], alt=[], shape="plain", optional=False),
+           # S4.19 metering-on follow-up (XO GO, SEAM-21 owner nv-stx8's ruling of 19 Nov 2026; SEAM-03 family owner
+           # nv-stx5): one metered growth of an unlimited bucket, keyed by its commit so two commits never share a key;
+           # tag 0x64 confirmed free; the §3.4.4 row follows in the daily docs PR
+           dict(domain="namespace", tag=0x64, name="UsageDelta",
+                tuple=["scope_kind:u8", "scope_id:id128", "dimension:u16", "commit_id:id128"], alt=[],
+                shape="quota-scope", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -165,10 +177,11 @@ def rows(exact=True):
     # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1); 140 with the
     # pending infrastructure MemberLease 0x21 (S6.23 C1); 141 with the pending infrastructure ClusterMembership 0x22
     # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 144 with the
-    # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)).
-    # --check-lead lets the document lead: more rows there than in the code is not an error.
+    # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 145 with the
+    # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
+    # metering-on follow-up). --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 144, f"expected 144 families, found {len(out)}"
+        assert len(out) == 146, f"expected 146 families, found {len(out)}"
     return out
 
 
