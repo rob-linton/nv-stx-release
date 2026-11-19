@@ -26,6 +26,8 @@
 //!   (S4.2-C) `POST /v1/system/role-bindings` takes a system principal only: the chain `[System(the session's
 //!   cluster)]`, field 9's actor scope the system's, no storage pre-check (CP-019 decides the grant in its own
 //!   transaction, [`system`]); a tenant-home principal on it is `AUZ_DENIED` with nothing sent.
+//!   (S3.6 slice 1b) `POST /v1/tenants/{tenant_id}/namespaces` is built the same way, its chain `[Tenant(the path's
+//!   tenant)]` (canonical `tn_` text only, else the concealed not-found with nothing sent), never a body value.
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
@@ -606,7 +608,8 @@ pub(crate) enum Acting {
     /// (S5.8 slice 2) The cluster's `[System(cluster)]` target, for a system principal on a System write row
     /// ([`system::is_system_write_row`]) only, after [`system::system_call`]'s checks ([`ClusterDispatch::run_system`]).
     SystemRow,
-    /// (S4.2-C) The cluster's System scope, for a system principal on [`system::is_system_grant_row`] only.
+    /// (S4.2-C) The cluster's System scope, for a system principal on [`system::is_system_grant_row`] only; (S3.6
+    /// slice 1b) the path's tenant on the tenant namespace create.
     SystemGrant,
 }
 
@@ -886,10 +889,12 @@ fn system_tenant_target(
 }
 
 /// (S4.2-C) The System grant's chain: `[System(the session's cluster)]`, only on [`system::is_system_grant_row`], only
-/// for a system-home session, and only with no path parameter.
+/// for a system-home session, and only with no path parameter. (S3.6 slice 1b) The tenant namespace create's chain is
+/// `[Tenant(the path's tenant)]` instead, its only path parameter `tenant_id` in canonical `tn_` text.
 ///
 /// # Errors
-/// `AUZ_DENIED` for any other row or principal (nothing sent); `ERR_FEATURE_PLANNED` for a path parameter.
+/// `AUZ_DENIED` for any other row or principal (nothing sent); `ERR_FEATURE_PLANNED` for a path parameter;
+/// `ERR_CONCEALED_NOT_FOUND` for the namespace create's missing, unparseable or non-canonical tenant (nothing sent).
 fn system_grant_target(
     session: &VerifiedClusterSession,
     cluster: &nv_stx_types::id::ClusterId,
@@ -900,6 +905,27 @@ fn system_grant_target(
     if session.principal_home != PrincipalHome::System || !system::is_system_grant_row(input.row) {
         tracing::info!("cluster dispatch: a tenant principal on the System grant; refused");
         return Err(Refused::Code(auz::AUZ_DENIED));
+    }
+    // SEAM-14 INV-AUZ-15: (S3.6 slice 1b) the namespace create's tenant is the path's, never a body value; CP-019
+    // looks it up under the System rows it locks, and an unknown tenant is its concealed not-found
+    if input.row.operation.0 == system::OP_TENANTS_NAMESPACES_CREATE {
+        let tenant = match input.params {
+            [("tenant_id", text)] => TenantId::parse_text(text)
+                .ok()
+                .filter(|t| t.to_text() == *text),
+            _ => None,
+        };
+        // SEAM-20 INV-ERR-06: a missing, unparseable or non-canonical tenant answers as an unknown one does
+        let Some(tenant) = tenant else {
+            tracing::info!(
+                "cluster dispatch: a namespace create naming no canonical tenant; refused"
+            );
+            return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+        };
+        return Ok(vec![ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: tenant.as_bytes().to_vec(),
+        }]);
     }
     // SEAM-17 INV-MGT-34: the row has no path parameter
     if !input.params.is_empty() {

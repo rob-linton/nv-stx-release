@@ -504,7 +504,8 @@
         "Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes.",
         "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction.",
         "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, audit_code 119).",
-        "S3.6 slice 1a adds POST /v1/tenants (tenants.create), ProductDispatch(ProductAdmin) at cluster authority: a super administrator only (mgmt:tenants.create) creates a tenant named by its SEAM-02 TenantName; the storage kernel draws the TenantId and its root PrincipalId inside its sealed tenant-create grant, and CP-019 writes the TenantRecord 0x01, TenantNameIndex 0x02 and root Principal 0x04 with the AdminIdempotency record and the T2 administrative audit event (mgt.tenant.created 0x00070020, audit_code 141) in one transaction; a taken name is 409 MD_TENANT_NAME_TAKEN."
+        "S3.6 slice 1a adds POST /v1/tenants (tenants.create), ProductDispatch(ProductAdmin) at cluster authority: a super administrator only (mgmt:tenants.create) creates a tenant named by its SEAM-02 TenantName; the storage kernel draws the TenantId and its root PrincipalId inside its sealed tenant-create grant, and CP-019 writes the TenantRecord 0x01, TenantNameIndex 0x02 and root Principal 0x04 with the AdminIdempotency record and the T2 administrative audit event (mgt.tenant.created 0x00070020, audit_code 141) in one transaction; a taken name is 409 MD_TENANT_NAME_TAKEN.",
+        "S3.6 slice 1b adds POST /v1/tenants/{tenant_id}/namespaces (tenants.namespaces.create), ProductDispatch(ProductAdmin) at cluster authority: a super administrator only (mgmt:tenants.namespaces.create, System scope, decided in the create's one CP-019 transaction on the System rows it locks, exactly like tenants.create) creates a namespace named by its SEAM-02 NamespaceName in the path's tenant; the tenant comes from the path only (the agent's chain [Tenant(path)], a non-canonical tenant ID the concealed 404 with nothing sent) and a body naming a tenant is refused 422 MGT_FIELD_INVALID; the storage kernel draws the NamespaceId; the name is unique within the tenant (409 MD_NAMESPACE_NAME_TAKEN) and may exist in another tenant; NamespaceOwnership, the per-tenant name index, the namespace's fence, its explicit-none security profile v1 and policy stripes and its T2 audit event (mgt.tenant.namespace_created, audit_code 142) commit together or nothing does."
       ],
       "operations": [
         "namespaces.role_bindings.create",
@@ -514,7 +515,8 @@
         "system.kms.status.get",
         "system.kms.unseal_shares.create",
         "system.role_bindings.create",
-        "tenants.create"
+        "tenants.create",
+        "tenants.namespaces.create"
       ],
       "requirement_refs": [
         "COV API-B14",
@@ -544,6 +546,13 @@
         "s36_deny_a_tenant_home_caller_or_a_body_outside_the_shape_forwards_nothing",
         "s36_infra_admin_and_read_only_system_principals_never_create_a_tenant",
         "s36_the_tenant_create_needs_a_cluster_token_and_a_system_principal",
+        "s36b_allow_a_system_caller_forwards_the_name_only_and_answers_201",
+        "s36b_allow_a_system_principals_namespace_create_is_dispatched_on_the_paths_tenant",
+        "s36b_deny_a_body_naming_a_tenant_or_outside_the_shape_forwards_nothing",
+        "s36b_deny_a_non_canonical_tenant_is_the_concealed_404_with_nothing_sent",
+        "s36b_deny_a_tenant_home_caller_forwards_nothing",
+        "s36b_deny_a_tenant_home_principal_or_a_keyless_namespace_create_with_nothing_sent",
+        "s36b_the_namespace_create_needs_a_cluster_token_and_a_system_principal",
         "s42c_allow_a_system_caller_forwards_the_one_binding_and_answers_201",
         "s42c_allow_a_system_principals_grant_is_dispatched_on_the_system_chain",
         "s42c_deny_a_tenant_home_caller_or_a_body_outside_the_shape_forwards_nothing",

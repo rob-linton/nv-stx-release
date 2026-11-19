@@ -1160,6 +1160,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/role-bindings",
         // S3.6 slice 1a: the super administrator's tenant create
         "POST /v1/tenants",
+        // S3.6 slice 1b: the super administrator's namespace create in the path's tenant
+        "POST /v1/tenants/{tenant_id}/namespaces",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
         // S5.8 slice 2: the ingress group's write
         "PUT /v1/system/ingress-groups/{ingress_group_id}",

@@ -2494,6 +2494,26 @@
           "root_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
         }
       },
+      "TenantNamespaceCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/namespaces (S3.6 slice 1b, API-B14; SEAM-03 NamespaceOwnership 0x02 and NamespaceNameIndex 0x2E): the new namespace's name, the SEAM-02 §3.3 NamespaceName (the TenantName rule: lowercase, never folded), unique within the tenant. The tenant is the path's only (a body naming a tenant is refused); the namespace ID is drawn by the storage kernel, never by the client",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+        }
+      },
+      "TenantNamespaceCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace as created (S3.6 slice 1b, API-B14): its ID, the ID of the tenant that owns it (the path's) and its name",
+        "required": ["namespace_id", "tenant_id", "name"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 63 }
+        }
+      },
       "RoleBindingRevoke": {
         "type": "object",
         "additionalProperties": false,

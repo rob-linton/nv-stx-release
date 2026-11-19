@@ -1069,10 +1069,11 @@ impl RouteHandler for GrantCp023 {
     ) -> Result<DispatchResponse, RouteFailure> {
         self.seen.lock().unwrap().push(request.clone());
         // (S3.6 slice 1a) the tenant create's inner operation, as CP-023's `tenants` builds it
-        let operation = if request.operation == super::OP_TENANTS_CREATE {
-            "metadata.tenant.create"
-        } else {
-            "metadata.system_role_binding.create"
+        // (S3.6 slice 1b) and the tenant namespace create's, as CP-023's `tenant_namespaces` builds it
+        let operation = match request.operation.as_str() {
+            super::OP_TENANTS_CREATE => "metadata.tenant.create",
+            super::OP_TENANTS_NAMESPACES_CREATE => "metadata.tenant.namespace.create",
+            _ => "metadata.system_role_binding.create",
         };
         let inner = DispatchRequest {
             request_id: request.request_id.clone(),
@@ -1345,6 +1346,214 @@ fn s36_deny_a_tenant_root_or_a_keyless_tenant_create_with_nothing_sent() {
         assert!(h.seen.lock().unwrap().is_empty());
         assert!(s.forwards.lock().unwrap().is_empty());
     }
+}
+
+// ---- S3.6 slice 1b: the tenant namespace create, a system principal's row on the path's tenant, CP-019 decides ----
+
+const NS_BODY: &[u8] = br#"{"name":"photos"}"#;
+
+/// The namespace create's path for `tenant` (the ID's canonical text).
+fn ns_path_text(tenant: &str) -> String {
+    format!("/v1/tenants/{tenant}/namespaces")
+}
+
+/// The canonical text of the tenant `bytes`.
+fn tenant_text(bytes: [u8; 16]) -> String {
+    TenantId::from_bytes(bytes).unwrap().to_text()
+}
+
+/// One namespace create on `path` with `params` (the router's, unless a test overrides them) and `key` for `session`;
+/// storage is never asked an evaluate.
+fn ns_create_run(
+    session: &VerifiedClusterSession,
+    path: &str,
+    params: Option<&[(&'static str, &str)]>,
+    key: Option<&str>,
+) -> (Result<Routed, Refused>, Arc<GrantCp023>, Arc<Storage>) {
+    let (row, resolved) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: params.unwrap_or(resolved.as_slice()),
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: NS_BODY,
+        query: None,
+    };
+    let h = Arc::new(GrantCp023::default());
+    let s = Arc::new(Storage::new(vec![]));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's name is CP-023's and the registry's: `POST /v1/tenants/{tenant_id}/namespaces`, cluster authority only,
+/// CP-023's row, key required, the action `mgmt:tenants.namespaces.create`; a System grant row decided by CP-019, not
+/// a tenant row of a tenant-home principal.
+#[test]
+fn s36b_the_namespace_create_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_TENANTS_NAMESPACES_CREATE,
+        nv_stx_cp_023_admin::tenant_namespaces::OPERATION
+    );
+    let path = ns_path_text(&tenant_text(TENANT));
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
+    assert_eq!(row.operation.0, super::OP_TENANTS_NAMESPACES_CREATE);
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].0, "tenant_id");
+    assert!(super::is_system_grant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_tenant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+    assert_eq!(
+        row.action,
+        nv_stx_mgmt_api::route::ActionSelector::Fixed(nv_stx_mgmt_api::route::ActionName(
+            nv_stx_auth::catalogue::ACTION_TENANTS_NAMESPACES_CREATE
+        ))
+    );
+}
+
+/// ALLOW: a system principal's namespace create is dispatched to CP-023 with the chain `[Tenant(the path's tenant)]`,
+/// never a body value; field 4 the system-home principal, field 9 the key's binding over the SYSTEM actor scope, the
+/// path, no If-Match and the body; field 14 the session's generation; the body as sent; storage is asked no evaluate
+/// (CP-019 decides in its own transaction); the nested create is relayed.
+#[test]
+fn s36b_allow_a_system_principals_namespace_create_is_dispatched_on_the_paths_tenant() {
+    let path = ns_path_text(&tenant_text(TENANT));
+    let (r, h, s) = ns_create_run(&system_session(), &path, None, Some(KEY));
+    assert!(matches!(r.unwrap(), Routed::Ok(201, _, Some(1))));
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_TENANTS_NAMESPACES_CREATE);
+    assert_eq!(
+        (
+            o.target_chain.len(),
+            o.target_chain[0].kind,
+            o.target_chain[0].id.as_slice()
+        ),
+        (1, ScopeKind::Tenant as i32, TENANT.as_slice())
+    );
+    assert!(
+        o.path_params.is_empty(),
+        "the tenant rides in the chain only"
+    );
+    assert_eq!((o.if_match, o.body.as_slice()), (None, NS_BODY));
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.home, PrincipalHome::System);
+    assert_eq!(o.principal_state_generation, PSG);
+    let binding = nv_stx_errors::idempotency::BindingTuple {
+        authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+        authority_id: CLUSTER,
+        actor_scope: nv_stx_errors::idempotency::ActorScope::System,
+        actor: PRINCIPAL,
+        operation_id: super::OP_TENANTS_NAMESPACES_CREATE,
+        target: &path,
+        if_match: None,
+        schema_digest: None,
+        body_digest: crate::mgmt::idempotency::body_digest(NS_BODY),
+    }
+    .digest_input()
+    .unwrap();
+    assert_eq!(
+        o.idempotency.as_ref().unwrap().binding_digest,
+        nv_stx_package::sha256(&binding).to_vec()
+    );
+    assert!(dispatch::check_request(o).is_ok());
+    assert_eq!(s.asks(), 0, "no evaluate: CP-019 decides");
+    assert_eq!(s.forwards.lock().unwrap().len(), 1);
+}
+
+/// SEAM-14 INV-AUZ-17 DENY, nothing dispatched and storage asked nothing: a tenant-home principal (a tenant's root)
+/// naming its own tenant or another, `AUZ_DENIED`; no key, `ERR_IDEMPOTENCY_KEY_REQUIRED`; a node session,
+/// `AUZ_DENIED`. PRESERVE: the system principal's create on the same fixture is dispatched (above).
+#[test]
+fn s36b_deny_a_tenant_home_principal_or_a_keyless_namespace_create_with_nothing_sent() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap());
+    let mut node = system_session();
+    node.audience = Audience::NodeMgmt(NodeId::from_bytes([0x0e; 16]).unwrap());
+    let own = ns_path_text(&tenant_text(TENANT));
+    let other = ns_path_text(&tenant_text([0x62; 16]));
+    for (session, path, key, want) in [
+        (&tenant, &own, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+        (&tenant, &other, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+        (
+            &system_session(),
+            &own,
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (&node, &own, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+    ] {
+        let (r, h, s) = ns_create_run(session, path, None, key);
+        assert_eq!(r.unwrap_err(), want, "{path}");
+        assert_eq!(s.asks(), 0);
+        assert!(h.seen.lock().unwrap().is_empty());
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// SEAM-20 INV-ERR-06 DENY: a system principal naming a tenant whose text is not a canonical `tn_` ID (another kind,
+/// uppercase, too short, too long, not base32), or a row matched with any other path parameter, is the concealed
+/// not-found with nothing sent and storage asked nothing. PRESERVE: the canonical text is dispatched (above).
+#[test]
+fn s36b_deny_a_non_canonical_tenant_is_the_concealed_404_with_nothing_sent() {
+    let good = tenant_text(TENANT);
+    let mut upper = good.clone();
+    upper.make_ascii_uppercase();
+    let lower_prefix_upper_body = format!("tn_{}", &upper[3..]);
+    let short = good[..good.len() - 1].to_owned();
+    let long = format!("{good}0");
+    let other_kind = format!("ns_{}", &good[3..]);
+    assert_ne!(
+        lower_prefix_upper_body, good,
+        "the fixture's text holds a letter"
+    );
+    for bad in [
+        "tn_",
+        "nope",
+        other_kind.as_str(),
+        upper.as_str(),
+        lower_prefix_upper_body.as_str(),
+        short.as_str(),
+        long.as_str(),
+        "tn_0000000000000000000000000u",
+        "tn_00000000000000000000000000",
+    ] {
+        let path = ns_path_text(bad);
+        let (r, h, s) = ns_create_run(&system_session(), &path, None, Some(KEY));
+        assert_eq!(
+            r.unwrap_err(),
+            Refused::Code(err::ERR_CONCEALED_NOT_FOUND),
+            "{bad}"
+        );
+        assert_eq!(s.asks(), 0, "{bad}");
+        assert!(h.seen.lock().unwrap().is_empty(), "{bad}");
+    }
+    // a row matched with another parameter name, or one more, is the same concealed not-found
+    let path = ns_path_text(&good);
+    for params in [
+        vec![("namespace_id", good.as_str())],
+        vec![("tenant_id", good.as_str()), ("tenant_id", good.as_str())],
+        vec![],
+    ] {
+        let (r, h, s) = ns_create_run(&system_session(), &path, Some(params.as_slice()), Some(KEY));
+        assert_eq!(
+            r.unwrap_err(),
+            Refused::Code(err::ERR_CONCEALED_NOT_FOUND),
+            "{params:?}"
+        );
+        assert_eq!(s.asks(), 0);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    assert_eq!(rendered(err::ERR_CONCEALED_NOT_FOUND).0, 404);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
