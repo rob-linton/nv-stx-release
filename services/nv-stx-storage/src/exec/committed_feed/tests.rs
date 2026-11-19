@@ -3578,6 +3578,7 @@ mod s32_output_port {
                 release,
                 settings: None,
                 output: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                set_generation: 0,
                 namespace: Some([0x41; 16]),
             }));
             ev
