@@ -2420,7 +2420,7 @@
       "NamespaceSecurityProfileUpdate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
+        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
         "required": ["encryption_default"],
         "properties": {
           "encryption_default": {
@@ -2429,6 +2429,26 @@
             "required": ["kind"],
             "properties": {
               "kind": { "type": "string", "enum": ["none", "selected"] }
+            }
+          },
+          "compression_default": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["none", "selected"] },
+              "provider": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["package", "release", "release_digest"],
+                "properties": {
+                  "package": { "type": "string", "pattern": "^pk_[0-9a-hjkmnp-tv-z]{26}$" },
+                  "release": { "type": "string", "pattern": "^rl_[0-9a-hjkmnp-tv-z]{26}$" },
+                  "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+                }
+              },
+              "codec": { "type": "string", "enum": ["lz4"] },
+              "codec_version": { "type": "integer", "minimum": 1, "maximum": 3 }
             }
           }
         }
@@ -2477,11 +2497,19 @@
       "NamespaceSecurityProfileView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one",
         "required": ["namespace_id", "encryption_default", "revision"],
         "properties": {
           "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
           "encryption_default": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["none", "selected"] }
+            }
+          },
+          "compression_default": {
             "type": "object",
             "additionalProperties": false,
             "required": ["kind"],
@@ -2580,6 +2608,35 @@
           "values": { "type": "object" },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "schema_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "PluginBindingView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One plugin binding as its bucket owner reads it (GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}, API-B29; ADMIN §5 L167; SEAM-16 §3.7.3, §3.8): its ID; its generation, a JSON decimal string as in PluginBindingChanged (also the ETag); the desired state the owner set (enabled, disabled) and the effective state apart from it (SEAM-16 §3.7.3: pending until its release is staged on the node, active, draining, cancelling, suspended by the host, disabled); the release digest it pins; and its subscriptions as PluginBindingCreate names them, deadline_ms only for a timed mode (sync, streaming). Never its settings",
+        "required": ["binding_id", "generation", "desired_state", "effective_state", "release_digest", "subscriptions"],
+        "properties": {
+          "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "desired_state": { "type": "string", "enum": ["enabled", "disabled"] },
+          "effective_state": { "type": "string", "enum": ["pending", "active", "draining", "cancelling", "suspended", "disabled"] },
+          "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "subscriptions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 26,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["hook", "mode", "required"],
+              "properties": {
+                "hook": { "type": "string", "pattern": "^[a-z]+(\\.[a-z-]+)+$" },
+                "mode": { "type": "string", "enum": ["sync", "streaming", "async", "job", "best-effort"] },
+                "required": { "type": "boolean" },
+                "deadline_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
+              }
+            }
+          }
         }
       },
       "TenantInstallationCreate": {

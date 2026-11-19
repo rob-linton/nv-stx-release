@@ -241,6 +241,8 @@ pub fn route(
             forward,
             crate::plugin_binding::Verb::ConfigUpdate,
         ),
+        // the bucket owner's read of one binding (decided by CP-019, the same docs)
+        crate::plugin_binding::GET_OPERATION => crate::plugin_binding::get(&request, forward),
         // S2.7 task 3 slice 1: the tenant root's installation create (decided by CP-019, tenant_installation docs)
         crate::tenant_installation::OPERATION => {
             crate::tenant_installation::create(&request, forward)

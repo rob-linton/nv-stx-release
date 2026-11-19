@@ -429,6 +429,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.plugin_bindings.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding read, \
+         ADMIN §5 L167, landed after #2685)",
+    ),
+    allow(
+        Registry,
         "tenants.plugin_installations.create",
         ApiCallOnly,
         Some("a later slice"),
