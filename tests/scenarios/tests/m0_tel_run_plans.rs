@@ -32,7 +32,7 @@ fn plans() -> Vec<(String, RunPlan)> {
     let v = load("tests/benchmarks/m0/telemetry");
     assert_eq!(
         v.len(),
-        16,
+        17,
         "plan set changed or missing (gen_tel.py --check)"
     );
     v
@@ -157,14 +157,28 @@ fn ct_tel_32_task3_plans_validate_and_name_only_markers_the_probe_prints() {
 
 #[test]
 fn ct_tel_32_p31_binds_only_the_approved_address() {
+    // r1 (history): operator approval P-31 of 1 Nov 2026, 10.9.1.2:7446/udp on oob_net0, no `--iface`.
+    // r2: P-31 re-scoped (address only, 19 Nov 2026): the kit fills `${P31_BIND}` at T+0 with oob_net0's single
+    // RFC 1918 IPv4 address and port 7446, and the probe re-checks it against oob_net0's live table. Never a wildcard
+    // (SEAM-12 INV-NET-01).
+    for (run, bind, iface) in [
+        ("m0-tel-p31-oob-r1", "10.9.1.2:7446", None),
+        ("m0-tel-p31-oob-r2", "${P31_BIND}", Some("oob_net0")),
+    ] {
+        p31_bounds(run, bind, iface);
+    }
+}
+
+fn p31_bounds(run: &str, bind: &str, iface: Option<&str>) {
     let (_, p) = plans()
         .into_iter()
-        .find(|(_, p)| p.run_id == "m0-tel-p31-oob-r1")
+        .find(|(_, p)| p.run_id == run)
         .expect("P-31 plan");
     let w = &p.guard.workload;
     let i = w.iter().position(|a| a == "--bind").expect("--bind");
-    // operator approval (P-31): 10.9.1.2:7446/udp on oob_net0 only; never a wildcard (SEAM-12 INV-NET-01)
-    assert_eq!(w[i + 1], "10.9.1.2:7446");
+    assert_eq!(w[i + 1], bind, "{run}");
+    let f = w.iter().position(|a| a == "--iface");
+    assert_eq!(f.map(|f| w[f + 1].as_str()), iface, "{run}");
     let secs = w
         .iter()
         .position(|a| a == "--max-seconds")
