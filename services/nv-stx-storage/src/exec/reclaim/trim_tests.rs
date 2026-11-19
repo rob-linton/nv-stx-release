@@ -494,7 +494,7 @@ fn s420_h1_deny_a_consumer_the_trim_does_not_class_hold_still_meets_the_feed_gap
             max_bytes: 1 << 20,
             start: P,
         };
-        block_on(read_pages(&mem, &scope(&c), &r)).unwrap()
+        block_on(read_pages(&mem, &scope(&c), &r, None)).unwrap()
     };
     // a mandatory consumer that is not class-held (no class filter: every class)
     cursor(&mem, SEALER, 0);

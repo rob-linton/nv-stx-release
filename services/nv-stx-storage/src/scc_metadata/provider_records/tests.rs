@@ -352,6 +352,18 @@ struct Deps {
     /// (P1b-2a) The served set: by default every namespace these tests name, so the store and the kernel decide as
     /// before; the C1 tests narrow it.
     served: ServedNamespaces,
+    /// (S4.20 P2-2) What `trusted_now` answers: unqualified unless a test sets it.
+    time: Result<
+        (
+            nv_stx_locks::time::QualifiedNow,
+            nv_stx_locks::time::TimeQuality,
+        ),
+        nv_stx_locks::time::TimeUnavailable,
+    >,
+    /// (S4.20 P2-2) The node's development flag.
+    development: bool,
+    /// (S4.20 P2-2) The store's `begin` count at each `trusted_now` call: the order of the sample and the snapshot.
+    sampled_at: Mutex<Vec<usize>>,
 }
 
 impl Deps {
@@ -365,6 +377,11 @@ impl Deps {
                 .build()
                 .unwrap(),
             served: ServedNamespaces::of(CONSUMER, &[ns(), other_ns(), unknown_ns()]),
+            time: Err(nv_stx_locks::time::TimeUnavailable {
+                state: nv_stx_locks::time::TimeState::Unqualified,
+            }),
+            development: false,
+            sampled_at: Mutex::new(Vec::new()),
         };
         d.seed();
         d
@@ -523,6 +540,24 @@ impl ProviderOpsDeps for Deps {
     }
     fn served(&self) -> &ServedNamespaces {
         &self.served
+    }
+    fn trusted_now(
+        &self,
+    ) -> Result<
+        (
+            nv_stx_locks::time::QualifiedNow,
+            nv_stx_locks::time::TimeQuality,
+        ),
+        nv_stx_locks::time::TimeUnavailable,
+    > {
+        self.sampled_at
+            .lock()
+            .unwrap()
+            .push(self.store.begins.load(Ordering::SeqCst));
+        self.time
+    }
+    fn development(&self) -> bool {
+        self.development
     }
 }
 
@@ -1251,8 +1286,20 @@ fn p1b1_deny_a_family_outside_the_table() {
             (0x14, "cp-023", 0x1901),
             (0x15, "cp-023", 0x1902),
             (0x16, "cp-023", 0x1903),
+            // (S4.20 P2-2, nv-stx5's Q2) the interval closure rows
+            (0x17, "cp-023", 0x1905),
+            (0x18, "cp-023", 0x1906),
             (0x1A, "cp-023", 0x1904)
         ]
+    );
+    // (S4.20 P2-2) only the closure rows' values name their namespace
+    assert_eq!(
+        FAMILIES
+            .iter()
+            .filter(|r| r.body_namespace.is_some())
+            .map(|r| r.family)
+            .collect::<Vec<_>>(),
+        [0x17, 0x18]
     );
     assert!(
         FAMILIES
@@ -1660,3 +1707,7 @@ mod p1b3a;
 
 #[path = "tests_p1b2a.rs"]
 mod p1b2a;
+
+// (S4.20 P2-2) read_time, families 0x17/0x18 and the records.read rows, over this same store
+#[path = "tests_p2_2.rs"]
+mod p2_2;

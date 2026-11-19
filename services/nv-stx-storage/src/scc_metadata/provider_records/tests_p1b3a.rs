@@ -2,7 +2,7 @@
 //! in-memory store with the real `ScopeGate` and the kernel's real mint. Security-relevant (which caller reads which
 //! provider-owned rows of which namespace): every refusal is paired with the allowed case it must not break.
 //!
-//! - DENY: another provider; a family outside the (provider, caller) row (the tick reading 0x1A, a route reading
+//! - DENY: another provider; a family outside the (provider, caller) row (the tick reading 0x15, a route reading
 //!   0x14); (P1b-3b2, the C1 amendment) a tick prefix read of 0x16; a prefix off its namespace lead; a crafted key suffix or `after` stepping into another namespace; a suffix
 //!   that does not decode; a route read of another tenant's namespace (concealed); a tick read outside the served set
 //!   (concealed); an undecodable row (`MD_VALUE_MALFORMED`); a request with neither caller; (the lead's addendum) the
@@ -176,8 +176,8 @@ fn p1b3a_limit_one_over_three_rows_pages_three_times() {
 }
 
 /// DENY (C1): another provider (the allowlist, and the handler reached anyway), and a family outside the (provider,
-/// caller) row: the tick reading 0x1A (since the C1 amendment the tick reads 0x16 by key: the P1b-3b2 tests below), a
-/// route reading 0x14 (concealed). None reaches the store.
+/// caller) row: the tick reading 0x15 (since the C1 amendment the tick reads 0x16 by key: the P1b-3b2 tests below; since
+/// S4.20 P2-2 it reads 0x1A too, nv-stx5's Q3), a route reading 0x14 (concealed). None reaches the store.
 #[test]
 fn p1b3a_another_provider_or_family_is_refused_before_any_read() {
     let d = Deps::new();
@@ -189,12 +189,12 @@ fn p1b3a_another_provider_or_family_is_refused_before_any_read() {
     let body = keys_body(0x14, ns(), &[suffix(0x14, &key)]);
     let r = read(&d, &other, &read_req(&body, ns()));
     assert_eq!(detail_code(&r), "MD_SCOPE_VIOLATION");
-    let gaps = keys_body(0x1A, ns(), &[suffix(0x1A, &gap_key(7))]);
-    let r = read(&d, &cp023(), &read_req(&gaps, ns()));
+    let batches = serde_json::json!({"family": 0x15, "namespace_id": hex(ns().namespace.as_bytes()), "prefix": hex(ns().namespace.as_bytes()), "limit": 1});
+    let r = read(&d, &cp023(), &read_req(&batches, ns()));
     assert_eq!(
         detail_code(&r),
         "MD_SCOPE_VIOLATION",
-        "the tick reading 0x1A"
+        "the tick reading 0x15"
     );
     let r = read(
         &d,
@@ -362,8 +362,9 @@ fn usage_key_at(scope: NamespaceScope, interval: u64) -> Vec<u8> {
     k.finish().unwrap()
 }
 
-/// DENY (S4.20 P1b-3b2, nv-stx5's C1 amendment): the tick reads 0x16 by key only: a prefix read, and a prefix read with
-/// `after`, are refused `MD_SCOPE_VIOLATION` before any read. None reaches the store.
+/// DENY (S4.20 P1b-3b2, nv-stx5's C1 amendment): the tick reads 0x16 by key (and, since S4.20 P2-2, by exactly the
+/// `interval ‖ meter ‖ namespace` prefix only: `tests_p2_2.rs`): a wider prefix read, and a prefix read with `after`,
+/// are refused `MD_SCOPE_VIOLATION` before any read. None reaches the store.
 #[test]
 fn p1b3b2_a_tick_prefix_read_of_interval_usage_is_refused() {
     let d = Deps::new();

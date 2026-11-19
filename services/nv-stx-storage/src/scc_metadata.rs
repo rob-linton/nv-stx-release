@@ -1698,6 +1698,21 @@ impl provider_records::ProviderOpsDeps for ProductHandler {
     fn served(&self) -> &provider_records::ServedNamespaces {
         &self.served
     }
+    fn trusted_now(
+        &self,
+    ) -> Result<
+        (
+            nv_stx_locks::time::QualifiedNow,
+            nv_stx_locks::time::TimeQuality,
+        ),
+        nv_stx_locks::time::TimeUnavailable,
+    > {
+        // SEAM-06 INV-LK-51: (nv-stx8's Q5 (e)) the T2 Evaluator's qualified time, never the kernel or system clock
+        self.time.now()
+    }
+    fn development(&self) -> bool {
+        crate::node_mode::at_start().development_epoch_active()
+    }
 }
 
 // (S4.21) the one ID a session revoke mints: its commit's self-mark, from the OS entropy source

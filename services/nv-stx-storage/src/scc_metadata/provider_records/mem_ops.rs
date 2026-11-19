@@ -225,6 +225,23 @@ impl ProviderOpsDeps for MemOps<'_> {
     fn served(&self) -> &ServedNamespaces {
         &self.served
     }
+    fn trusted_now(
+        &self,
+    ) -> Result<
+        (
+            nv_stx_locks::time::QualifiedNow,
+            nv_stx_locks::time::TimeQuality,
+        ),
+        nv_stx_locks::time::TimeUnavailable,
+    > {
+        // (S4.20 P2-2) these operations' node has no qualified time: every read answers no read_time
+        Err(nv_stx_locks::time::TimeUnavailable {
+            state: nv_stx_locks::time::TimeState::Unqualified,
+        })
+    }
+    fn development(&self) -> bool {
+        false
+    }
 }
 
 impl RegisterDeps for MemOps<'_> {

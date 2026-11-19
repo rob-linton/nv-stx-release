@@ -43,6 +43,14 @@
 //!   scope refusal is the concealed not-found. (P1b-3b2, nv-stx5's C1 amendment) The TICK reads 0x14 in any shape and
 //!   0x16 by key only (a prefix or `after` on it is refused before the read); a tick's absent key is answered as an
 //!   explicit absent row (revision 0), never an error and never dropped.
+//! - (S4.20 P2-2; SEAM-03 owner nv-stx5's Q1-Q3, SEAM-06 owner nv-stx8's Q5, SEAM-16 owner nv-stx6's Q7 of 19 November
+//!   2026) `outbox.consumer_read` answers `read_time`: storage's own `TrustedTime::now()`, sampled before the read's
+//!   snapshot opens, present only for `Qualified` time or the development test clock on a development node, absent
+//!   otherwise ([`read_time_of`]). [`FAMILIES`] gains IntervalStatus 0x17 and LevelCarry 0x18 (insert and replace
+//!   only), whose values name their key's namespace, checked on write and on read. The TICK reads 0x17, 0x18 and
+//!   0x1A in any shape, and 0x16 by key or by exactly `interval_start_ms ‖ meter_ordinal ‖ namespace_id` (no other
+//!   prefix, no `after`); the ROUTE reads 0x17 by key only, a key naming another namespace answered exactly as an
+//!   absent one, unread.
 //! - (P1b-3a, the lead's addendum) `outbox.consumer_read`, `outbox.consumer_ack`, `records.commit` and
 //!   `outbox.consumer_namespaces` are TICK-origin only ([`caller_of`]); any other caller is the concealed not-found
 //!   their wrong origin answers.
@@ -55,6 +63,7 @@ use std::io;
 
 use nv_stx_errors::{ErrorCode, NvStxError, err, md};
 use nv_stx_kernel::authority::{DispatchOriginRef, LiveAuthority, LocalService};
+use nv_stx_locks::time::{QualifiedNow, ReadTime, TimeQuality, TimeUnavailable};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_OUTBOX_READ, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope,
     OUTBOX_PARTITIONS, OutboxConsumerKey, OutboxPartitionHeadKey, ScopedRange, TxnOptions,
@@ -71,11 +80,11 @@ use nv_stx_metadata::value::{ValueProtection, decode_value};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::provider_records::{
     AckAnswer, CommitAnswer, ConsumerAck, ConsumerNamespaces, ConsumerRead, ConsumerReadAnswer,
-    MAX_COMMIT_BYTES, MAX_COMMIT_WRITES, MAX_NAMESPACES_PAGE, MAX_READ_BYTES, MAX_READ_EVENTS,
-    MAX_RECORDS_READ, MAX_RECORDS_READ_BYTES, MIN_READ_BYTES, NamespacePair, NamespacesAnswer,
-    OPERATION_CONSUMER_ACK, OPERATION_CONSUMER_NAMESPACES, OPERATION_CONSUMER_READ,
-    OPERATION_RECORDS_COMMIT, OPERATION_RECORDS_READ, PartitionPage, ReadEvent, RecordRow,
-    RecordsCommit, RecordsRead, RecordsReadAnswer, WriteKind, hex, unhex,
+    ConsumerReadTime, MAX_COMMIT_BYTES, MAX_COMMIT_WRITES, MAX_NAMESPACES_PAGE, MAX_READ_BYTES,
+    MAX_READ_EVENTS, MAX_RECORDS_READ, MAX_RECORDS_READ_BYTES, MIN_READ_BYTES, NamespacePair,
+    NamespacesAnswer, OPERATION_CONSUMER_ACK, OPERATION_CONSUMER_NAMESPACES,
+    OPERATION_CONSUMER_READ, OPERATION_RECORDS_COMMIT, OPERATION_RECORDS_READ, PartitionPage,
+    ReadEvent, RecordRow, RecordsCommit, RecordsRead, RecordsReadAnswer, WriteKind, hex, unhex,
 };
 use nv_stx_mgmt_api::scc::Origin;
 use nv_stx_types::NamespaceScope;
@@ -113,13 +122,20 @@ pub(crate) struct FamilyRow {
     pub(crate) kinds: &'static [WriteKind],
     pub(crate) schema_id: u16,
     pub(crate) decode: fn(&[u8]) -> Result<(), &'static str>,
+    /// (S4.20 P2-2; nv-stx5's Q2: ownership in key and value) The `namespace_id` the decoded body carries, for a family
+    /// whose value names it; `None` for one whose value names none (its key alone carries it).
+    pub(crate) body_namespace: Option<BodyNamespace>,
 }
+
+/// (S4.20 P2-2) A family body's `namespace_id`, after its typed decode.
+pub(crate) type BodyNamespace = fn(&[u8]) -> Result<[u8; 16], &'static str>;
 
 /// The two kinds the intake families admit (nv-stx5's B2): insert-if-absent and compare-and-set.
 const INSERT_OR_REPLACE: &[WriteKind] = &[WriteKind::Insert, WriteKind::Replace];
 
 use nv_stx_billing::records::{
-    GAP_RECORD_SCHEMA_ID, INTAKE_CURSOR_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID,
+    GAP_RECORD_SCHEMA_ID, INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID,
+    INTERVAL_USAGE_SCHEMA_ID, LEVEL_CARRY_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID,
 };
 
 /// family -> (provider, write kinds, schema_id, typed decode). A new row is a reviewed PR, with its arm in [`put_row`]
@@ -132,6 +148,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         kinds: INSERT_OR_REPLACE,
         schema_id: INTAKE_CURSOR_SCHEMA_ID,
         decode: decode_intake_cursor,
+        body_namespace: None,
     },
     FamilyRow {
         family: 0x15,
@@ -139,6 +156,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         kinds: INSERT_OR_REPLACE,
         schema_id: USAGE_BATCH_SCHEMA_ID,
         decode: decode_usage_batch,
+        body_namespace: None,
     },
     FamilyRow {
         family: 0x16,
@@ -146,6 +164,25 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         kinds: INSERT_OR_REPLACE,
         schema_id: INTERVAL_USAGE_SCHEMA_ID,
         decode: decode_interval_usage,
+        body_namespace: None,
+    },
+    // (S4.20 P2-2; SEAM-03 owner nv-stx5's Q2) the interval closure rows: insert-if-absent and compare-and-set only, no
+    // delete; the value names its key's namespace
+    FamilyRow {
+        family: 0x17,
+        provider: super::CP_023,
+        kinds: INSERT_OR_REPLACE,
+        schema_id: INTERVAL_STATUS_SCHEMA_ID,
+        decode: decode_interval_status,
+        body_namespace: Some(interval_status_namespace),
+    },
+    FamilyRow {
+        family: 0x18,
+        provider: super::CP_023,
+        kinds: INSERT_OR_REPLACE,
+        schema_id: LEVEL_CARRY_SCHEMA_ID,
+        decode: decode_level_carry,
+        body_namespace: Some(level_carry_namespace),
     },
     FamilyRow {
         family: 0x1A,
@@ -153,6 +190,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         kinds: INSERT_OR_REPLACE,
         schema_id: GAP_RECORD_SCHEMA_ID,
         decode: decode_gap_record,
+        body_namespace: None,
     },
 ];
 
@@ -174,8 +212,47 @@ fn put_row<T: GuardedTxn>(t: &mut T, w: &CheckedWrite) -> Result<(), MdError> {
         0x14 => put_typed::<T, 0x14, INTAKE_CURSOR_SCHEMA_ID>(t, w),
         0x15 => put_typed::<T, 0x15, USAGE_BATCH_SCHEMA_ID>(t, w),
         0x16 => put_typed::<T, 0x16, INTERVAL_USAGE_SCHEMA_ID>(t, w),
+        0x17 => put_typed::<T, 0x17, INTERVAL_STATUS_SCHEMA_ID>(t, w),
+        0x18 => put_typed::<T, 0x18, LEVEL_CARRY_SCHEMA_ID>(t, w),
         0x1A => put_typed::<T, 0x1A, GAP_RECORD_SCHEMA_ID>(t, w),
         _ => Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
+    }
+}
+
+fn decode_interval_status(b: &[u8]) -> Result<(), &'static str> {
+    nv_stx_billing::records::decode_interval_status(b)
+        .map(|_| ())
+        .map_err(|e| e.0)
+}
+fn decode_level_carry(b: &[u8]) -> Result<(), &'static str> {
+    nv_stx_billing::records::decode_level_carry(b)
+        .map(|_| ())
+        .map_err(|e| e.0)
+}
+/// The 16 bytes of a decoded body's `namespace_id` (its codec checked the length and refused zero).
+fn body_ns(b: &[u8]) -> Result<[u8; 16], &'static str> {
+    <[u8; 16]>::try_from(b).map_err(|_| "namespace_id is not 16 bytes")
+}
+fn interval_status_namespace(b: &[u8]) -> Result<[u8; 16], &'static str> {
+    let s = nv_stx_billing::records::decode_interval_status(b).map_err(|e| e.0)?;
+    body_ns(&s.namespace_id)
+}
+fn level_carry_namespace(b: &[u8]) -> Result<[u8; 16], &'static str> {
+    let c = nv_stx_billing::records::decode_level_carry(b).map_err(|e| e.0)?;
+    body_ns(&c.namespace_id)
+}
+
+/// (S4.20 P2-2; nv-stx5's Q2) `body`, of `row`'s family, names `namespace` in its value too, when the family's value
+/// names one.
+fn check_body_namespace(row: &FamilyRow, body: &[u8], namespace: &[u8; 16]) -> Result<(), Refusal> {
+    let Some(of) = row.body_namespace else {
+        return Ok(());
+    };
+    // SEAM-03 INV-MD-05: (nv-stx5's Q2) the value's namespace is its key's; a value naming another is refused
+    match of(body) {
+        Ok(n) if &n == namespace => Ok(()),
+        Ok(_) => Err(Refusal::Ownership),
+        Err(_) => Err(Refusal::Undecodable),
     }
 }
 
@@ -237,33 +314,40 @@ pub(crate) fn caller_of(request: &DispatchRequest) -> Option<Caller> {
     }
 }
 
-/// One `records.read` row: the families a (provider, caller) reads (nv-stx5's C1), and those of them it reads by key
-/// only (the C1 amendment: no prefix, no `after`).
+/// One `records.read` row: the families a (provider, caller) reads (nv-stx5's C1), those of them it reads by key only
+/// (the C1 amendment: no prefix, no `after`), and (S4.20 P2-2, nv-stx5's Q3) those it reads by key or by exactly the
+/// family's prefix through its `namespace_id` (no shorter or longer prefix, no `after`).
 #[derive(Debug)]
 pub(crate) struct ReadRow {
     pub(crate) provider: &'static str,
     pub(crate) caller: Caller,
     pub(crate) families: &'static [u8],
     pub(crate) keys_only: &'static [u8],
+    pub(crate) exact_prefix: &'static [u8],
 }
 
 /// (provider, caller) -> families. Every family is a [`FAMILIES`] row of the same provider (its typed decode). A new
 /// row is a reviewed PR.
 pub(crate) const READS: &[ReadRow] = &[
     // the tick's intake reads its IntakeCursor rows in any shape, and (S4.20 P1b-3b2, nv-stx5's C1 amendment) the
-    // IntervalUsage rows its plan names, by key only (the 0x15 batches are written, never read back)
+    // IntervalUsage rows its plan names by key (the 0x15 batches are written, never read back). (S4.20 P2-2,
+    // nv-stx5's Q3) The closer reads IntervalStatus, LevelCarry and GapRecord in any shape, and an interval's
+    // IntervalUsage level series by exactly `interval_start_ms ‖ meter_ordinal ‖ namespace_id`
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Tick,
-        families: &[0x14, 0x16],
-        keys_only: &[0x16],
+        families: &[0x14, 0x16, 0x17, 0x18, 0x1A],
+        keys_only: &[],
+        exact_prefix: &[0x16],
     },
-    // `tenants.billing.usage.get`: IntervalUsage and GapRecord only
+    // `tenants.billing.usage.get`: IntervalUsage and GapRecord, and (S4.20 P2-2, nv-stx5's Q3) the window's
+    // IntervalStatus rows by key only
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Route,
-        families: &[0x16, 0x1A],
-        keys_only: &[],
+        families: &[0x16, 0x17, 0x1A],
+        keys_only: &[0x17],
+        exact_prefix: &[],
     },
 ];
 
@@ -393,6 +477,9 @@ pub(crate) enum Refusal {
     OtherTenant,
     /// (P1b-3b2, the C1 amendment) A prefix or a cursor on a family the caller reads by key only.
     KeysOnly,
+    /// (S4.20 P2-2, nv-stx5's Q3) A prefix other than exactly the family's prefix through its `namespace_id`, or a
+    /// cursor, on a family the caller reads by that prefix only.
+    PrefixNotExact,
 }
 
 impl Refusal {
@@ -421,6 +508,7 @@ impl Refusal {
             Self::Caller => "caller_not_admitted",
             Self::OtherTenant => "other_tenant",
             Self::KeysOnly => "keys_only_family",
+            Self::PrefixNotExact => "prefix_not_exact",
         }
     }
 
@@ -447,7 +535,8 @@ impl Refusal {
             | Self::KeyNotOwned
             | Self::OtherNamespace
             | Self::AckBeyond
-            | Self::KeysOnly => md::MD_SCOPE_VIOLATION,
+            | Self::KeysOnly
+            | Self::PrefixNotExact => md::MD_SCOPE_VIOLATION,
         }
     }
 }
@@ -638,6 +727,9 @@ fn check_write(
     }
     // SEAM-03 INV-MD-38: (nv-stx6's (3)a) the typed codec decodes the body; raw or undecodable bytes are refused
     (row.decode)(&v.body).map_err(|_| Refusal::Undecodable)?;
+    // SEAM-03 INV-MD-05: (S4.20 P2-2, nv-stx5's Q2) a family whose value names its namespace names the key's, the
+    // dispatch's (checked above): ownership in key and value
+    check_body_namespace(row, &v.body, ns.namespace.as_bytes())?;
     Ok(CheckedWrite {
         family: w.family,
         key,
@@ -724,14 +816,35 @@ pub(crate) async fn read_pages<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
     r: &CheckedRead,
+    read_time: Option<ConsumerReadTime>,
 ) -> Result<ConsumerReadAnswer, Failure> {
+    // (S4.20 P2-2) `read_time` was sampled by the caller before this transaction, the read's snapshot, opens
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let read = read_in(&mut t, r).await;
     // read only: nothing to commit
     let _ = t.rollback().await;
-    read
+    read.map(|a| ConsumerReadAnswer { read_time, ..a })
+}
+
+/// (S4.20 P2-2; SEAM-06 owner nv-stx8's Q5 (a), (e); SEAM-16 owner nv-stx6's Q7 (1)-(3); SEAM-03 owner nv-stx5's Q1)
+/// A consumer read's `read_time` from storage's own `TrustedTime::now()` sample `now` and the node's development flag:
+/// present for `Qualified`, and for the development test clock only while `development`; absent for unqualified or
+/// unavailable time, never the wall clock. It carries the time only: no snapshot handle, MD revision or lease.
+pub(crate) fn read_time_of(
+    now: Result<(QualifiedNow, TimeQuality), TimeUnavailable>,
+    development: bool,
+) -> Option<ConsumerReadTime> {
+    let (q, quality) = now.ok()?;
+    let rt = ReadTime::sampled(q, quality, development)?;
+    // SEAM-06 INV-LK-51: the DM-CBE QualifiedNow, the TimeQuality code and the flag, as ReadTime encodes them
+    let (bytes, quality, development) = rt.to_wire();
+    Some(ConsumerReadTime {
+        qualified_now: hex(&bytes),
+        quality,
+        development,
+    })
 }
 
 /// The class `consumer` holds the retention trim for (`exec::metering_consumer::HELD`), when this read serves it that
@@ -883,6 +996,8 @@ async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerRe
     Ok(ConsumerReadAnswer {
         partitions,
         next_partition,
+        // set by `read_pages` from the sample taken before this transaction began
+        read_time: None,
     })
 }
 
@@ -1002,6 +1117,14 @@ pub(crate) trait ProviderOpsDeps {
     fn block_on<F: core::future::Future>(&self, f: F) -> F::Output;
     /// (S4.20 P1b-2a) The namespaces this node serves now with the consumer registered at its start.
     fn served(&self) -> &ServedNamespaces;
+    /// (S4.20 P2-2) Storage's own `TrustedTime::now()` at this instant, with the reading's quality (SEAM-06 owner
+    /// nv-stx8's Q5 (e): never another source).
+    ///
+    /// # Errors
+    /// [`TimeUnavailable`] in every state but `Qualified`.
+    fn trusted_now(&self) -> Result<(QualifiedNow, TimeQuality), TimeUnavailable>;
+    /// (S4.20 P2-2) Whether the node's development epoch is active (the test clock's read time needs it).
+    fn development(&self) -> bool;
 }
 
 fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
@@ -1132,7 +1255,10 @@ pub(crate) fn answer_read<D: ProviderOpsDeps>(
         Err(e) => return mint_refused(op, provider, &e, id),
     };
     let scope = MetadataScope::for_outbox_scan(&grant, deadline);
-    match deps.block_on(read_pages(deps.authority(), &scope, &checked)) {
+    // SEAM-06 INV-LK-51: (nv-stx6's Q7 (1), nv-stx8's Q5 (e)) storage's own trusted time, sampled BEFORE the read's
+    // snapshot opens, so every event committed before the sample is in the snapshot; the provider never supplies it
+    let read_time = read_time_of(deps.trusted_now(), deps.development());
+    match deps.block_on(read_pages(deps.authority(), &scope, &checked, read_time)) {
         Ok(a) => ok_json(&a, id),
         Err(Failure::Refused(r)) => refuse(op, provider, r, id),
         Err(Failure::Store(e)) => {
@@ -1311,22 +1437,33 @@ pub(crate) fn answer_namespaces(
 
 // ---- records.read (P1b-3a) ------------------------------------------------------------------------------------------
 
+/// One named key of a point read: its family-relative suffix, and (S4.20 P2-2, nv-stx5's Q3) whether it names another
+/// namespace than the dispatch's under a ROUTE call of a keys-only family, so it is answered as an absent row is and
+/// never read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PointKey {
+    pub(crate) suffix: Vec<u8>,
+    pub(crate) foreign: bool,
+}
+
 /// What a checked `records.read` reads: key suffixes in order, or one range under a suffix prefix.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReadMode {
-    Keys(Vec<Vec<u8>>),
+    Keys(Vec<PointKey>),
     Range {
         prefix: Vec<u8>,
         after: Option<Vec<u8>>,
     },
 }
 
-/// A checked `records.read`: the family, its `header ‖ family` under the dispatch's tenant, what to read, the limit,
-/// and whether an absent key is answered as an explicit absent row (the tick's point reads, nv-stx5's C1 amendment).
+/// A checked `records.read`: the family, its `header ‖ family` under the dispatch's tenant, the dispatch's namespace,
+/// what to read, the limit, and whether an absent key is answered as an explicit absent row (the tick's point reads,
+/// nv-stx5's C1 amendment).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CheckedRecordsRead {
     pub(crate) family: u8,
     pub(crate) header: Vec<u8>,
+    pub(crate) namespace: [u8; 16],
     pub(crate) mode: ReadMode,
     pub(crate) limit: u32,
     pub(crate) absent_rows: bool,
@@ -1371,6 +1508,13 @@ pub(crate) fn check_records_read(
     if keys_only && (r.prefix.is_some() || r.after.is_some()) {
         return Err(Refusal::KeysOnly);
     }
+    // SEAM-03 INV-MD-02: (S4.20 P2-2, nv-stx5's Q3) an exact-prefix family of the row takes point reads, or a range
+    // under exactly its prefix through `namespace_id` (checked below), never a cursor, refused before any read
+    let exact_prefix =
+        read_row(provider, caller).is_some_and(|row| row.exact_prefix.contains(&r.family));
+    if exact_prefix && r.after.is_some() {
+        return Err(Refusal::PrefixNotExact);
+    }
     // SEAM-03 INV-MD-08: (nv-stx5's C3) 1..=256 rows, refused past it, never clamped
     if !(1..=MAX_RECORDS_READ).contains(&r.limit) {
         return Err(Refusal::Bounds);
@@ -1396,8 +1540,15 @@ pub(crate) fn check_records_read(
             for k in &keys {
                 let s = unhex(k).ok_or(Refusal::Shape)?;
                 // SEAM-03 INV-MD-02: (C2) a suffix that does not decode as one own row is refused before any read
-                check_owned_key(&whole(&s), ns, r.family)?;
-                out.push(s);
+                let foreign = match check_owned_key(&whole(&s), ns, r.family) {
+                    Ok(()) => false,
+                    // SEAM-03 INV-MD-02: (S4.20 P2-2, nv-stx5's Q3) under a ROUTE call of a keys-only family, a key
+                    // naming another namespace than the dispatch's (the caller's tenant's, re-checked below and by the
+                    // kernel's live view) answers exactly as an absent row, unread: the foreign row stays concealed
+                    Err(Refusal::OtherNamespace) if caller == Caller::Route && keys_only => true,
+                    Err(e) => return Err(e),
+                };
+                out.push(PointKey { suffix: s, foreign });
             }
             ReadMode::Keys(out)
         }
@@ -1405,6 +1556,11 @@ pub(crate) fn check_records_read(
             let prefix = unhex(&prefix).ok_or(Refusal::Shape)?;
             // SEAM-03 INV-MD-07: (C2) the prefix runs through the family's namespace_id, the dispatch's own
             let lead = owned_namespace_lead(r.family).ok_or(Refusal::FamilyNotOwned)?;
+            // SEAM-03 INV-MD-07: (S4.20 P2-2, nv-stx5's Q3) an exact-prefix family's prefix ends at its namespace_id:
+            // never shorter (wider) nor longer
+            if exact_prefix && prefix.len() != lead.end {
+                return Err(Refusal::PrefixNotExact);
+            }
             if prefix.get(lead) != Some(ns.namespace.as_bytes().as_slice()) {
                 return Err(Refusal::OtherNamespace);
             }
@@ -1427,6 +1583,7 @@ pub(crate) fn check_records_read(
     Ok(CheckedRecordsRead {
         family: r.family,
         header,
+        namespace: *ns.namespace.as_bytes(),
         mode,
         limit: r.limit,
         absent_rows: caller == Caller::Tick,
@@ -1450,16 +1607,20 @@ struct ReadPage {
 }
 
 impl ReadPage {
-    /// Adds a row after its typed decode (C4); `false` when the byte budget cannot take it.
+    /// Adds a row of `row`'s family in `namespace` after its typed decode (C4) and (S4.20 P2-2) its value's namespace
+    /// check; `false` when the byte budget cannot take it.
     fn push(
         &mut self,
-        decode: fn(&[u8]) -> Result<(), &'static str>,
+        row: &FamilyRow,
+        namespace: &[u8; 16],
         suffix: &[u8],
         body: &[u8],
         revision: u64,
     ) -> Result<bool, Refusal> {
         // SEAM-03 INV-MD-38: (nv-stx5's C4) one undecodable row fails the whole call
-        decode(body).map_err(|_| Refusal::Undecodable)?;
+        (row.decode)(body).map_err(|_| Refusal::Undecodable)?;
+        // SEAM-03 INV-MD-05: (S4.20 P2-2, nv-stx5's Q2) no row is released whose value names another namespace
+        check_body_namespace(row, body, namespace)?;
         let cost = row_cost(suffix, body);
         if cost > self.budget {
             return Ok(false);
@@ -1501,11 +1662,10 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
     t: &mut T,
     c: &CheckedRecordsRead,
 ) -> Result<RecordsReadAnswer, Failure> {
-    let decode = FAMILIES
+    let row = FAMILIES
         .iter()
         .find(|r| r.family == F)
-        .ok_or(Refusal::FamilyNotOwned)?
-        .decode;
+        .ok_or(Refusal::FamilyNotOwned)?;
     let limit = usize::try_from(c.limit).map_err(|_| Refusal::Bounds)?;
     let mut page = ReadPage {
         rows: Vec::new(),
@@ -1521,14 +1681,24 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
     let mut next = None;
     match &c.mode {
         ReadMode::Keys(keys) => {
-            for (i, s) in keys.iter().enumerate() {
-                let last = i.checked_sub(1).and_then(|p| keys.get(p));
+            for (i, k) in keys.iter().enumerate() {
+                let s = &k.suffix;
+                let last = i
+                    .checked_sub(1)
+                    .and_then(|p| keys.get(p))
+                    .map(|l| &l.suffix);
                 if page.full() {
                     next = last.map(|l| hex(l));
                     break;
                 }
-                let key = ProviderOwnedKey::<F>::new(whole(s));
-                let Some(v) = t.get::<ProviderOwnedBody<F, S>>(&key).await? else {
+                // SEAM-03 INV-MD-02: (S4.20 P2-2, nv-stx5's Q3) a foreign key is never read: it takes the absent path
+                let got = if k.foreign {
+                    None
+                } else {
+                    t.get::<ProviderOwnedBody<F, S>>(&ProviderOwnedKey::<F>::new(whole(s)))
+                        .await?
+                };
+                let Some(v) = got else {
                     // SEAM-03 INV-MD-38: (nv-stx5's C1 amendment) under the tick an absent key is an explicit absent
                     // row, never an error and never dropped; elsewhere it is skipped
                     if c.absent_rows && !page.push_absent(s) {
@@ -1537,7 +1707,7 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
                     }
                     continue;
                 };
-                if !page.push(decode, s, v.record.as_bytes(), v.revision)? {
+                if !page.push(row, &c.namespace, s, v.record.as_bytes(), v.revision)? {
                     next = Some(hex(last.ok_or(Refusal::Bounds)?));
                     break;
                 }
@@ -1555,7 +1725,7 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
             let mut last_key = None;
             for (k, v) in got.iter().take(limit) {
                 let suffix = k.as_bytes().get(hl..).ok_or(Refusal::KeyNotOwned)?;
-                if !page.push(decode, suffix, v.record.as_bytes(), v.revision)? {
+                if !page.push(row, &c.namespace, suffix, v.record.as_bytes(), v.revision)? {
                     more = true;
                     break;
                 }
@@ -1600,6 +1770,8 @@ pub(crate) async fn read_records<M: MetadataAuthority>(
         0x14 => read_family::<_, 0x14, INTAKE_CURSOR_SCHEMA_ID>(&mut t, c).await,
         0x15 => read_family::<_, 0x15, USAGE_BATCH_SCHEMA_ID>(&mut t, c).await,
         0x16 => read_family::<_, 0x16, INTERVAL_USAGE_SCHEMA_ID>(&mut t, c).await,
+        0x17 => read_family::<_, 0x17, INTERVAL_STATUS_SCHEMA_ID>(&mut t, c).await,
+        0x18 => read_family::<_, 0x18, LEVEL_CARRY_SCHEMA_ID>(&mut t, c).await,
         0x1A => read_family::<_, 0x1A, GAP_RECORD_SCHEMA_ID>(&mut t, c).await,
         _ => Err(Refusal::FamilyNotOwned.into()),
     };

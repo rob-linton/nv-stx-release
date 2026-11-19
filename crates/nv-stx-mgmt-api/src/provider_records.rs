@@ -112,6 +112,27 @@ pub struct ConsumerReadAnswer {
     /// `start_partition` on was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_partition: Option<u16>,
+    /// (S4.20 P2-2; SEAM-03 owner nv-stx5's Q1, SEAM-06 owner nv-stx8's Q5, SEAM-16 owner nv-stx6's Q7) Storage's own
+    /// trusted time, sampled before it opened this read's snapshot: present only for `Qualified` time, or for the
+    /// development test clock on a node in development mode; absent (never the wall clock) otherwise. Absent in an
+    /// answer from before the field, which still decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_time: Option<ConsumerReadTime>,
+}
+
+/// (S4.20 P2-2) [`ConsumerReadAnswer::read_time`]'s wire form (SEAM-06 owner nv-stx8's Q5 (a)): the SEAM-06 §3.15.4
+/// DM-CBE `QualifiedNow` (48 bytes: `lower`, `upper`, `policy_generation`, `evidence`, `node`), the `TimeQuality` code
+/// and the development flag. No raw `(lower_ms, upper_ms)` pair, snapshot handle, MD revision or lease. A consumer
+/// decodes it only through `nv_stx_locks::time::ReadTime::from_wire`, which refuses an unknown quality code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerReadTime {
+    /// The DM-CBE `QualifiedNow`, lowercase hex (96 characters).
+    pub qualified_now: String,
+    /// The SEAM-06 `TimeQuality` code: 1 `Qualified` or 3 `TestClock`.
+    pub quality: u8,
+    /// The node's development epoch was active when storage sampled the time.
+    pub development: bool,
 }
 
 /// `outbox.consumer_ack`'s body, and a commit's optional ack.
@@ -441,6 +462,41 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<TickBody>("{}").unwrap(),
             TickBody::default()
+        );
+    }
+
+    /// (S4.20 P2-2) An answer from before `read_time` (no member) still decodes, as absent; an absent one is not
+    /// written; a present one round-trips; an unknown member of it is refused.
+    #[test]
+    fn s420_p2_2_read_time_is_optional_and_closed() {
+        let old: ConsumerReadAnswer =
+            serde_json::from_str(r#"{"partitions":[],"next_partition":4}"#).unwrap();
+        assert_eq!((old.read_time, old.next_partition), (None, Some(4)));
+        assert_eq!(
+            serde_json::to_string(&ConsumerReadAnswer {
+                partitions: Vec::new(),
+                next_partition: None,
+                read_time: None,
+            })
+            .unwrap(),
+            r#"{"partitions":[]}"#
+        );
+        let a = ConsumerReadAnswer {
+            partitions: Vec::new(),
+            next_partition: None,
+            read_time: Some(ConsumerReadTime {
+                qualified_now: "00".repeat(48),
+                quality: 1,
+                development: false,
+            }),
+        };
+        let s = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<ConsumerReadAnswer>(&s).unwrap(), a);
+        assert!(
+            serde_json::from_str::<ConsumerReadTime>(
+                r#"{"qualified_now":"00","quality":1,"development":false,"lower_ms":1}"#
+            )
+            .is_err()
         );
     }
 }

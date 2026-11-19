@@ -374,6 +374,8 @@ fn consumer_read(m: &Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_error
     ok(&ConsumerReadAnswer {
         partitions,
         next_partition: None,
+        // (S4.20 P2-2) the intake reads no time; the closer (P2-4) does
+        read_time: None,
     })
 }
 

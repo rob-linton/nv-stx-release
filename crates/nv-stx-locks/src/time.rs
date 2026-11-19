@@ -12,11 +12,14 @@ pub mod nts;
 // §3.15.4 step 6, the peer check (TrustedTime T2)
 pub mod peers;
 pub mod qualify;
+// (S4.20 P2-2) the trusted time a SEAM-03 consumer_read answer carries (SEAM-06 owner nv-stx8's Q5)
+pub mod read_time;
 
 use core::num::NonZeroU64;
 
 pub use evaluator::{Evaluator, SourceKind, SourceRefusal, TimeSource};
 pub use qualify::{Qualifier, SourceSample, TimePolicyParams};
+pub use read_time::{ReadTime, ReadTimeRefusal};
 
 use nv_stx_types::DomainError;
 use nv_stx_types::canon::{Cbe, Reader, Writer};
