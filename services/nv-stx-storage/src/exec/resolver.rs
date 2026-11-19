@@ -23,6 +23,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nv_stx_extension::broker::meters::PluginMeters;
 use nv_stx_extension::sandbox::unit_launch::PinnedExecutable;
 use nv_stx_extension::supervisor::{
     BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher, WorkerSupervisor, charge_of,
@@ -105,6 +106,9 @@ pub(crate) struct Resolver {
     store: Arc<dyn ReleaseStore>,
     slots: Arc<dyn SlotLaunch>,
     state: Mutex<State>,
+    /// S3.4 (XO MAJOR, 19 November 2026): the broker's plugin-work counters, attached to every binding supervisor
+    /// this resolver creates; `None` counts nothing (no `[metering]` producer, SEAM-25 owner ruling B2).
+    meters: Option<Arc<PluginMeters>>,
 }
 
 impl Resolver {
@@ -125,7 +129,16 @@ impl Resolver {
                 free,
                 tick: 0,
             }),
+            meters: None,
         }
+    }
+
+    /// Counts every binding worker's calls in `meters` (S3.4; each call charged by [`BoundWorker`] from the kernel's
+    /// context, SEAM-16 INV-EXT-61).
+    #[must_use]
+    pub(crate) fn with_meters(mut self, meters: Option<Arc<PluginMeters>>) -> Self {
+        self.meters = meters;
+        self
     }
 
     /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through systemd.
@@ -224,7 +237,12 @@ impl Resolver {
                 return Err(e);
             }
         };
-        let supervisor = Arc::new(WorkerSupervisor::new(DynLauncher(launcher)));
+        let supervisor = WorkerSupervisor::new(DynLauncher(launcher));
+        // S3.4: the one producer storage built, on every binding supervisor (counted only with a charge)
+        let supervisor = Arc::new(match &self.meters {
+            Some(m) => supervisor.with_meters(Arc::clone(m)),
+            None => supervisor,
+        });
         s.entries.push(Entry {
             key,
             slot,
