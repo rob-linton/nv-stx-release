@@ -2414,8 +2414,9 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     assert_eq!(n.published, 1);
 }
 
-// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures; the
-// metering switch is a bed key (`[billing]`, `bed-config-source` only), so these run in the bed's builds, as before
+// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures; they
+// run in the bed's builds, as before (S4.19 opened `[billing]` to every `data-path` build; the host-wiring guard here
+// reads both starts)
 #[cfg(feature = "bed-config-source")]
 mod metering;
 

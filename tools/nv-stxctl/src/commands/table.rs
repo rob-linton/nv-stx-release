@@ -2672,6 +2672,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("operations.get", "Operation"),
     ("search.query", "SearchPage"),
     ("namespaces.buckets.metadata_indexes.list", "IndexList"),
+    (
+        "namespaces.buckets.plugin_bindings.create",
+        "PluginBindingCreated",
+    ),
     ("namespaces.buckets.version_counts.get", "VersionCounts"),
     (
         "namespaces.security_profile.update",
@@ -2695,6 +2699,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.usage.get", "UsageView"),
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
+    (
+        "tenants.plugin_installations.create",
+        "TenantInstallationCreated",
+    ),
     ("tenants.usage.get", "UsageView"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
@@ -2708,6 +2716,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.membership.members.remove",
         "MembershipMemberChanged",
     ),
+    ("system.role_bindings.create", "RoleBindingView"),
 ];
 
 /// A value form.

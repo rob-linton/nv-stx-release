@@ -932,6 +932,22 @@ fn schema_ids_match_the_generated_registry() {
             1u16,
             "IngressGroup".to_string(),
         ),
+        // S4.21 5a: the infrastructure assignment bodies (service-assignment.v1.proto, telemetry-assignment.v1.proto),
+        // from their code constants
+        (
+            "infrastructure".to_string(),
+            0x0E,
+            nv_stx_metadata::records::service_assignment::SERVICE_ASSIGNMENT_SCHEMA_ID,
+            1u16,
+            "ServiceAssignment".to_string(),
+        ),
+        (
+            "infrastructure".to_string(),
+            0x11,
+            nv_stx_metadata::records::telemetry_assignment::TELEMETRY_ASSIGNMENT_SCHEMA_ID,
+            1u16,
+            "TelemetryAssignment".to_string(),
+        ),
         // S4.7 S1: the administrative RoleBinding body (role-binding.v1.proto), from its code constant
         (
             "administrative".to_string(),
