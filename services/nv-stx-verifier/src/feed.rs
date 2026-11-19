@@ -10,15 +10,32 @@
 //! below_generation }` entry therefore also covers lineages issued before a restart (their generations are lower), and a
 //! consumer that held the old feed never sees the generation go back.
 //!
-//! **Crash residual (no journal yet, OD-ID-03).** The log is memory only. A restart loses the entries already
-//! published: a consumer that applied them keeps them (`RevocationView` never removes an entry), but a fresh consumer's
-//! snapshot misses them until the decisions they revoked expire (72 h at most, `decision::ttl`) or the next re-admission of that
-//! `(node, role)` revokes them again. A crash never leaves a `(node, role)` with no live lineage: the old decision stays
-//! valid until a new one exists.
+//! **The journal (S5.4 slice 1, OD-ID-03 (a)).** With `serve --journal FILE` every entry is appended to the
+//! [`crate::journal::Journal`] and synced **before** it enters the feed, so a published entry is on disk, and a
+//! journal refusal leaves the feed (and the decision it would have accompanied) unchanged. At start
+//! [`FeedLog::restore`] puts every journalled entry back in the snapshot set: a restarted member's
+//! `GetRevocationSnapshot` and `WatchRevocations` serve everything it published before. The restored feed's
+//! generation is at least every journalled entry's and its delta floor is that generation, so a watch from before the
+//! restart gets a snapshot, never a delta with a gap.
+//!
+//! **The replicated journal (S5.4 slice 2).** With `serve --journal-raft DIR` the journal is
+//! [`crate::journal::raft::ReplicatedJournal`] instead, under the same rule: an entry enters the feed only once it is
+//! committed by a majority of the journal's members and applied (one member in development), and a refusal (no
+//! quorum within the append timeout) leaves the feed unchanged. [`FeedLog::restore`] takes every committed entry, in
+//! commit order.
+//!
+//! **Residuals.** Without a journal the log is memory only, as before: a restart loses the entries already
+//! published (a consumer that applied them keeps them, `RevocationView` never removes an entry, but a fresh
+//! consumer's snapshot misses them until the decisions they revoked expire, 72 h at most). A crash never leaves a
+//! `(node, role)` with no live lineage. With a journal, decision generations drawn after the last journalled entry
+//! are not journalled: a restart under a host clock that stepped back below them can draw a lower one (development
+//! trust domain, host clock; SEAM-06 trusted time is owed).
 
 use std::collections::VecDeque;
 
 use nv_stx_identity::revocation::{MAX_ENTRIES, RevocationEntry, RevocationFeed, Subject};
+
+use crate::journal::{FeedJournal, JournalError};
 
 /// Deltas kept for `WatchRevocations`; a watch from before them gets a snapshot.
 pub(crate) const RETAINED: usize = 256;
@@ -37,6 +54,9 @@ pub(crate) struct FeedLog {
     log: VecDeque<RevocationEntry>,
     /// A delta from any generation at or above this is complete.
     floor: u64,
+    /// (S5.4) Where every entry is made durable before it enters the feed; `None` without `--journal` or
+    /// `--journal-raft`.
+    journal: Option<FeedJournal>,
 }
 
 /// Two entries with one key: the newer replaces the older in the snapshot (a `Service` entry's `below_generation`
@@ -73,6 +93,41 @@ impl FeedLog {
             current: Vec::new(),
             log: VecDeque::new(),
             floor: g,
+            journal: None,
+        }
+    }
+
+    /// (S5.4) The feed over `journal`, holding the `entries` it returned at open, in append (commit) order (module
+    /// docs, "The journal"): the snapshot set is every subject key's newest entry; the generation and the clock are at
+    /// least `now_ms` and every entry's; no delta is retained, so a watch from before the restart gets a snapshot.
+    pub(crate) fn restore(
+        trust_domain: &str,
+        cluster_id: [u8; 16],
+        now_ms: u64,
+        journal: impl Into<FeedJournal>,
+        entries: Vec<RevocationEntry>,
+    ) -> Self {
+        let journal = journal.into();
+        let mut f = Self::new(trust_domain, cluster_id, now_ms);
+        for e in entries {
+            f.clock = f.clock.max(e.effective_generation);
+            f.put_current(e);
+        }
+        f.generation = f.clock;
+        f.floor = f.clock;
+        f.journal = Some(journal);
+        f
+    }
+
+    /// Puts `e` in the snapshot set, replacing the entry of its subject key.
+    fn put_current(&mut self, e: RevocationEntry) {
+        match self
+            .current
+            .iter_mut()
+            .find(|c| same_key(&c.subject, &e.subject))
+        {
+            Some(c) => *c = e,
+            None => self.current.push(e),
         }
     }
 
@@ -90,22 +145,24 @@ impl FeedLog {
 
     /// Append `e`, in force from its `effective_generation` (a generation [`FeedLog::draw`] gave, above the feed's).
     /// The caller checked [`FeedLog::has_room`] under the same lock.
-    pub(crate) fn append(&mut self, e: RevocationEntry) {
-        self.generation = e.effective_generation;
-        match self
-            .current
-            .iter_mut()
-            .find(|c| same_key(&c.subject, &e.subject))
-        {
-            Some(c) => *c = e.clone(),
-            None => self.current.push(e.clone()),
+    ///
+    /// # Errors
+    /// (S5.4) The journal's refusal: then nothing changed, and the caller releases nothing that needed the entry.
+    pub(crate) fn append(&mut self, e: RevocationEntry) -> Result<(), JournalError> {
+        // SEAM-13 INV-ID-10: an entry enters the feed only once it is on disk, so a restart never drops a revocation
+        // this member published
+        if let Some(j) = self.journal.as_mut() {
+            j.append(&e)?;
         }
+        self.generation = e.effective_generation;
+        self.put_current(e.clone());
         self.log.push_back(e);
         if self.log.len() > RETAINED
             && let Some(old) = self.log.pop_front()
         {
             self.floor = old.effective_generation;
         }
+        Ok(())
     }
 
     /// Whether an entry in force revokes `node` under `MK` key epoch `key_epoch`, or its device `lineage` (S4.17: the
@@ -133,7 +190,7 @@ impl FeedLog {
     #[cfg(test)]
     fn test_append(&mut self, subject: Subject, now_ms: u64) {
         let g = self.draw(now_ms);
-        self.append(RevocationEntry {
+        let appended = self.append(RevocationEntry {
             id: [0xA7; 16],
             subject,
             // no verifier route revokes yet: the only registered reason code
@@ -142,6 +199,7 @@ impl FeedLog {
             effective_from_ms: now_ms,
             issued_by: [0xA7; 16],
         });
+        assert!(appended.is_ok(), "a test hook's journal refused");
     }
 }
 
@@ -218,6 +276,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::journal::Journal;
     use nv_stx_identity::revocation::REASON_SUPERSEDED;
 
     fn svc(node: u8, role: u64, below: u64) -> RevocationEntry {
@@ -253,9 +312,9 @@ mod tests {
         let mut f = FeedLog::new("dev-x", [1; 16], 1_000);
         let start = f.generation();
         let g1 = f.draw(2_000);
-        f.append(svc(7, 5, g1));
+        f.append(svc(7, 5, g1)).unwrap();
         let g2 = f.draw(3_000);
-        f.append(svc(7, 5, g2));
+        f.append(svc(7, 5, g2)).unwrap();
         // the snapshot holds the newest entry per (node, role)
         let s = f.snapshot(3_000);
         assert_eq!(
@@ -289,7 +348,7 @@ mod tests {
             }
             assert!(f.has_room(&e.subject));
             first.get_or_insert_with(|| e.subject.clone());
-            f.append(e);
+            f.append(e).unwrap();
         }
         let mut fresh = svc(1, 9, 0);
         if let Subject::Service { node_id, .. } = &mut fresh.subject {
@@ -310,9 +369,57 @@ mod tests {
         {
             *below_generation = g;
         }
-        f.append(again);
+        f.append(again).unwrap();
         // the oldest delta is no longer retained: a watch from before it gets a snapshot, one after it a delta
         assert_eq!(f.since(1, 0).base_generation, 0);
         assert_eq!(f.since(2, 0).base_generation, 2);
+    }
+
+    /// S5.4 slice 1: a journalled feed restored after a restart. DENY: the revocations published before the restart
+    /// still revoke (the node gate, and in the snapshot), and the restored generation never falls below them. ALLOW:
+    /// an unrevoked node still passes; a watch from before the restart gets a snapshot, never a gapped delta; a later
+    /// append continues the journal.
+    #[test]
+    fn s54_a_journalled_feed_serves_its_entries_after_a_restart() {
+        const TD: &str = "dev-feedj";
+        let dir = std::env::temp_dir().join(format!("nvstx-feedj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal");
+        let (revoked, kept) = ([0x31; 16], [0x32; 16]);
+        let lineage = [0x5A; 16];
+        let (j, got) = Journal::open(&path, TD, [0xC1; 16]).unwrap();
+        assert!(got.is_empty());
+        let mut f = FeedLog::restore(TD, [0xC1; 16], 1_000, j, got);
+        test_revoke_node(&mut f, &revoked, None, 5_000);
+        f.append(svc(7, 5, f.clock + 1)).unwrap();
+        let before = f.generation();
+        drop(f);
+        // the restart, under a host clock that stepped back
+        let (j, got) = Journal::open(&path, TD, [0xC1; 16]).unwrap();
+        assert_eq!(got.len(), 2);
+        let mut f = FeedLog::restore(TD, [0xC1; 16], 10, j, got);
+        assert!(f.revokes_node(&revoked, 1, &lineage), "DENY: still revoked");
+        assert!(!f.revokes_node(&kept, 1, &lineage), "ALLOW: never revoked");
+        assert!(f.generation() >= before);
+        assert_eq!(f.snapshot(0).entries.len(), 2);
+        // a watch at the restored generation holds everything: a heartbeat; one from before it: a snapshot, never a
+        // delta (no delta survives the restart)
+        let held = f.since(before, 0);
+        assert!(held.heartbeat && held.base_generation == f.generation());
+        assert_eq!(
+            f.since(before - 1, 0).base_generation,
+            0,
+            "a snapshot, not a delta"
+        );
+        assert!(
+            f.draw(0) > before,
+            "the clock never falls below a journalled entry"
+        );
+        test_revoke_lineage(&mut f, &lineage, 6_000);
+        drop(f);
+        let (_, got) = Journal::open(&path, TD, [0xC1; 16]).unwrap();
+        assert_eq!(got.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

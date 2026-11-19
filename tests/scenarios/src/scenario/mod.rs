@@ -162,6 +162,18 @@
 //! ([`transition`]): on before off, off before on, up before down, down before up, running before stop, stopped before
 //! start. The driver runs the controller as described in [`run`]'s module docs.
 //!
+//! A scenario with no S3 step (no `put`, `get`, `head`, `list`, `delete` or `lock`: [`Scenario::has_s3_step`]) may
+//! run with no S3 binding at all (WP-D4-02 task 3, the fsp01 tier-B dry run over a card that serves no S3); it then
+//! probes its management endpoints instead:
+//!
+//! ```toml
+//! [health]
+//! probes = ["mgmt-endpoint-reachable"]   # a TCP connect and a verified TLS handshake with each bound mgmt endpoint
+//! ```
+//!
+//! `mgmt-endpoint-reachable` needs a bound management endpoint and `s3-endpoint-reachable` an S3 one; a run that lists
+//! a probe whose endpoint is not bound is refused before anything is sent ([`run::check_probes`]).
+//!
 //! [`run`] executes a scenario against a real S3 endpoint and builds its `nv-stx.evidence.run.v1` record.
 
 pub mod ctl;
@@ -228,6 +240,9 @@ pub struct Health {
 pub enum Probe {
     /// A TCP connect and a verified TLS handshake with the endpoint ([`run::S3EndpointReachable`]).
     S3EndpointReachable,
+    /// A TCP connect and a verified TLS handshake with each bound management endpoint
+    /// ([`run::MgmtEndpointReachable`]).
+    MgmtEndpointReachable,
 }
 
 /// A scenario's driver class (`class`; WP-D4-02 task 3).
@@ -267,6 +282,15 @@ impl Op {
             Op::Delete => 204,
             Op::Put | Op::Get | Op::Head | Op::List | Op::Lock => 200,
             Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => 0,
+        }
+    }
+
+    /// Whether the step is an S3 request (`put`, `get`, `head`, `list`, `delete` or `lock`) and so needs the S3
+    /// binding; `mgmt`, `ctl`, `fault` and `wait` do not.
+    pub fn is_s3(self) -> bool {
+        match self {
+            Op::Put | Op::Get | Op::Head | Op::List | Op::Delete | Op::Lock => true,
+            Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => false,
         }
     }
 
@@ -790,6 +814,11 @@ pub fn fill_json(
 }
 
 impl Scenario {
+    /// Whether any step is an S3 request ([`Op::is_s3`]): only then does a run need the S3 binding.
+    pub fn has_s3_step(&self) -> bool {
+        self.steps.iter().any(|s| s.op.is_s3())
+    }
+
     /// Parses and checks a `scenario.toml`. The `schema` is checked first: a missing or other one is refused before
     /// any other field is read.
     pub fn parse(text: &str) -> Result<Scenario, String> {

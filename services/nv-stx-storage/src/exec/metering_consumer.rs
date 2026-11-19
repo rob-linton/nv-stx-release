@@ -22,8 +22,8 @@ pub(crate) const HELD: [(&str, EventClass); 1] = [(CONSUMER, EventClass::Meterin
 
 /// The store side of [`register_at_start`]: registers `consumer` for `classes` in every outbox partition of `ns`
 /// (SEAM-03 `consumer_registration`: absent rows written, rows of the same classes kept, other classes `MD_CONFLICT`)
-/// and returns how many rows it wrote. The bed's is CP-019's `TikvAuthority::bed_register_outbox_consumer` (no
-/// request context exists at start, so no `MetadataScope`).
+/// and returns how many rows it wrote. Every build's is CP-019's `TikvAuthority::register_outbox_consumer` (no request
+/// context exists at start, so no `MetadataScope`).
 pub(crate) trait StartRegister {
     fn register_consumer(
         &self,
@@ -35,7 +35,6 @@ pub(crate) trait StartRegister {
     ) -> impl core::future::Future<Output = Result<usize, NvStxError>> + Send;
 }
 
-#[cfg(feature = "bed-config-source")]
 impl StartRegister for nv_stx_cp_019_tikv_metadata::authority::TikvAuthority {
     fn register_consumer(
         &self,
@@ -45,7 +44,7 @@ impl StartRegister for nv_stx_cp_019_tikv_metadata::authority::TikvAuthority {
         classes: &[EventClass],
         updated_ns: i64,
     ) -> impl core::future::Future<Output = Result<usize, NvStxError>> + Send {
-        self.bed_register_outbox_consumer(ns, consumer, mandatory, classes, updated_ns)
+        self.register_outbox_consumer(ns, consumer, mandatory, classes, updated_ns)
     }
 }
 
