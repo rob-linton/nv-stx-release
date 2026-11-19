@@ -134,6 +134,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_LIMITS_UPDATE,
         ),
+        // (S4.2-C) the System super-admin grant: a super administrator's, or the system root's single-use first one
+        // (CP-019 decides it on the locked System rows and the SystemFirstGrant marker), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE,
+        ),
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
@@ -842,6 +849,9 @@ pub(crate) struct ProductHandler {
     /// The staged release's admitted descriptor (`[dev_gate] descriptor`, slice 2), or `None`: the release is
     /// configless, its installations pin the all-zero schema digest and its bindings carry no settings.
     staged_descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    /// (S2.7 3e) The plugin releases installed on this node ([`crate::releases`]), consulted when no `[dev_gate]`
+    /// release is staged: a create names a release by digest, and only one whose tree is here is staged.
+    releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
     /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
     /// ([`backup_policy::backup_development`]); never a request field.
     backup_development: bool,
@@ -1279,6 +1289,7 @@ impl ProductHandler {
             time,
             staged_release: None,
             staged_descriptor: None,
+            releases: None,
             backup_development: false,
             #[cfg(feature = "dev-gate")]
             repository: None,
@@ -1330,6 +1341,25 @@ impl ProductHandler {
         self.staged_descriptor
             .as_deref()
             .map_or([0; 32], descriptor::StagedDescriptor::schema_digest)
+    }
+
+    /// (S2.7 3e) This handler with `releases` as the node's installed plugin releases.
+    pub(crate) fn with_releases(
+        mut self,
+        releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    ) -> Self {
+        self.releases = releases;
+        self
+    }
+
+    /// (S2.7 3e) The installed release `release` and its admitted descriptor, from the node's release store
+    /// ([`crate::releases`]): `EXT_PROVIDER_MISSING` with no store or no such release here, `EXT_PROVIDER_UNAVAILABLE`
+    /// when its tree, or its descriptor, is refused (never a configless fallback, SEAM-16 INV-EXT-08).
+    fn installed(
+        &self,
+        release: &[u8; 32],
+    ) -> Result<Arc<descriptor::StagedDescriptor>, ErrorCode> {
+        installed_release(self.releases.as_deref(), release)
     }
 
     /// This handler with `staged` as the release staged on this node (S2.7 task 3 slice 1; `None` refuses every
@@ -1650,6 +1680,10 @@ impl MetadataHandler for ProductHandler {
             // S4.19 T3 user grant: admitted for CP-023 only (`allowed`); CP-019 decides the caller
             limits::user::OP_USER_LIMITS_GET => self.user_limits_get(&id, request),
             limits::user::OP_USER_LIMITS_UPDATE => self.user_limits_update(&id, request),
+            // (S4.2-C) admitted for CP-023 only (`allowed`); the grant is CP-019's in-transaction decision
+            system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE => {
+                self.system_role_binding_create(&id, request)
+            }
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
@@ -1744,6 +1778,7 @@ pub(crate) fn start(
             )
             .with_staged_release(staged.release)
             .with_staged_descriptor(staged.descriptor)
+            .with_releases(staged.releases)
             .with_backup_development(backup_development)
             .with_statement_digest(statement_digest),
         ),
@@ -1752,12 +1787,41 @@ pub(crate) fn start(
     );
 }
 
+/// (S2.7 3e) [`ProductHandler::installed`] over `store`: the installed release `release` and its admitted descriptor
+/// (`EXT_PROVIDER_MISSING` with no store).
+///
+/// # Errors
+/// The store's refusal, or `EXT_PROVIDER_UNAVAILABLE` for a refused descriptor.
+pub(crate) fn installed_release(
+    store: Option<&dyn crate::releases::ReleaseStore>,
+    release: &[u8; 32],
+) -> Result<Arc<descriptor::StagedDescriptor>, ErrorCode> {
+    let Some(store) = store else {
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    };
+    let r = store.plugin(release)?;
+    let d = descriptor::StagedDescriptor::admit(&r.descriptor).map_err(|e| {
+        tracing::warn!(reason = %e, "releases: an installed release's descriptor is refused");
+        nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+    })?;
+    // the manifest pins the schema digest the descriptor declares (SEAM-16 §3.22); any other is refused
+    if d.schema_digest() != r.schema_digest {
+        tracing::warn!(
+            "releases: the descriptor's schema digest is not the manifest's config.schema_sha256"
+        );
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE);
+    }
+    Ok(Arc::new(d))
+}
+
 /// The release staged on this node and its admitted descriptor ([`start`]'s input; S2.7 task 3 slices 1 and 2).
 pub(crate) struct Staged {
     /// `[dev_gate] release_digest`; `None` refuses every create `EXT_PROVIDER_MISSING`.
     pub(crate) release: Option<[u8; 32]>,
     /// `[dev_gate] descriptor`, admitted; `None`: the release is configless.
     pub(crate) descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    /// (S2.7 3e) The node's installed plugin releases, used when `release` is `None`.
+    pub(crate) releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
 }
 
 /// [`start`]'s body over an already built handler, the capability answer decided at start and the discovery behind
@@ -1812,6 +1876,8 @@ mod tenant_installation;
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S4.2-C: the System super-admin grant
+mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare

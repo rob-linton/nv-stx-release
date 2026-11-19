@@ -58,7 +58,7 @@
         "`nv-stxctl node inventory show [--node <id>]` reads readiness first without --node and prints key/value rows NODE, SCHEMA, REPORT-SEQ, AGENT-BUILD, OS, KERNEL, BSP, CPU, MACHINE, MEMORY, DPU, HOST-CLASS, NICS and DIGEST.",
         "GET /v1/system/nodes/{node_id}/capabilities (system.nodes.capabilities.get, ruling R24) takes the same self-only check, then node.admin, node.operator or node.read-only, before the packages store (deny: no session 401, the restricted claim session 403, another node's or a malformed node_id the concealed 404, never 503;",
         "allow: each of the three roles 200 with node_id, development {mode, development_epoch}, production_reentry exactly the local development view's reentry_requirements ({requirement, state met|pending} for the four SEAM-17 §3.18.3 requirements once the node has entered development, [] for one that never did;",
-        "one source, reentry_states), and integrations: one SEAM-26 §3.12 entry per installed NVIDIA integration (S4.28 slice 1: nvi-06-dts, from its deciding 0x8032 record, its supervisor's state and its last integration_status report; seven facets each with source, observed_boottime_ns and freshness; desired, effective and blocking), [] when none is installed, read without any call to the adapter or DTS;",
+        "one source, reentry_states), and integrations: one SEAM-26 §3.12 entry per installed NVIDIA integration (S4.28 slice 1: nvi-06-dts; S4.28 R2: nvi-11-bmc, with its inventory summary of model, power state and firmware names and versions, never a serial or MAC; each from its deciding 0x8032 record, its supervisor's state and its last integration_status report; seven facets each with source, observed_boottime_ns and freshness; desired, effective and blocking), [] when none is installed, read without any call to the adapter, DTS or the BMC;",
         "no packages store attached is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty list), and `nv-stxctl node capabilities [<node_id>]` reads readiness first without an ID.",
         "GET /v1/system/nodes/{node_id}/accelerators (system.nodes.accelerators.get, S4.13 slice 1, owner rulings R32, R32a, R32b), self only at node.admin (another node's id 404 concealed, a session without node.admin 403;",
         "the deny and allow tests above): storage's CP-015 activation report over the SCC (CapabilityQuery/CapabilityReport), display only;",
@@ -127,6 +127,7 @@
         "the_inventory_words_and_members_are_pinned",
         "the_node_capabilities_are_self_only_and_need_a_node_role",
         "the_node_capabilities_reentry_is_the_local_views",
+        "the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory",
         "the_node_capabilities_show_the_installed_dts_integration",
         "the_node_capabilities_verb",
         "the_node_capabilities_wire_form",
@@ -502,7 +503,8 @@
         "A ProductDispatch row never makes its feature implemented and the served document omits it.",
         "encryption_default selected is refused 501 at the handler until a later slice.",
         "Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes.",
-        "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction."
+        "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction.",
+        "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, audit_code 119)."
       ],
       "operations": [
         "namespaces.role_bindings.create",
@@ -510,7 +512,8 @@
         "namespaces.security_profile.update",
         "system.kms.admin_requests.create",
         "system.kms.status.get",
-        "system.kms.unseal_shares.create"
+        "system.kms.unseal_shares.create",
+        "system.role_bindings.create"
       ],
       "requirement_refs": [
         "COV API-B14",
@@ -532,6 +535,12 @@
         "kms_status_allow_the_supervisor_socket_receives_exactly_one_status_request",
         "kms_status_an_unavailable_kms_is_503_and_another_answer_500",
         "kms_status_deny_outside_the_four_roles_is_the_same_refusal_on_and_off_a_kms_card",
+        "s42c_allow_a_system_caller_forwards_the_one_binding_and_answers_201",
+        "s42c_allow_a_system_principals_grant_is_dispatched_on_the_system_chain",
+        "s42c_deny_a_tenant_home_caller_or_a_body_outside_the_shape_forwards_nothing",
+        "s42c_of_two_concurrent_first_grants_exactly_one_commits",
+        "s42c_the_root_gate_never_reopens_even_with_no_super_admin_left",
+        "s42c_the_root_grants_the_first_super_admin_with_its_marker_and_t2_event",
         "s47_5_a_row_without_a_revision_rule_dispatches_without_if_match",
         "s47_5_allow_a_create_forwards_the_subject_and_role_and_answers_201",
         "s47_5_deny_refused_authorization_or_a_body_outside_the_shape_forwards_nothing",

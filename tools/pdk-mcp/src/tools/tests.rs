@@ -428,13 +428,24 @@ fn each_card_read_tool_builds_its_exact_argv() {
                 ND2,
             ],
         ),
+        (
+            "dev_cards_dumps_list",
+            json!({"session_id": DS, "card": ND1}),
+            &[
+                "--output", "json", "console", "dev", "sessions", "dumps", "list", DS, ND1,
+            ],
+        ),
     ];
     for (name, args, want) in cases {
         let (argv, wait) = find(name).unwrap().argv(Some(args)).unwrap();
         assert_eq!(argv, *want, "{name}");
         assert_eq!(wait, None, "{name}");
     }
-    for name in ["dev_cards_capabilities_show", "dev_cards_state_show"] {
+    for name in [
+        "dev_cards_capabilities_show",
+        "dev_cards_state_show",
+        "dev_cards_dumps_list",
+    ] {
         let t = find(name).unwrap();
         assert!(!t.writes(), "{name}");
         let l = t.listing();
@@ -454,7 +465,23 @@ fn each_card_read_tool_builds_its_exact_argv() {
     }
     assert_eq!(
         NAMES[36..],
-        ["dev_cards_capabilities_show", "dev_cards_state_show"]
+        [
+            "dev_cards_capabilities_show",
+            "dev_cards_state_show",
+            "dev_cards_dumps_list"
+        ]
+    );
+    // S2.11 (WP-D1-11 task 7): MCP gets dump metadata only; no tool captures or fetches a dump
+    assert!(
+        find("dev_cards_dumps_list")
+            .unwrap()
+            .description
+            .contains("No core byte is returned")
+    );
+    assert!(
+        TOOLS
+            .iter()
+            .all(|t| !t.words.contains(&"capture") && !t.words.contains(&"fetch"))
     );
 }
 
@@ -479,7 +506,11 @@ fn bad_card_read_arguments_are_refused() {
             json!(null),
         ]
     };
-    for name in ["dev_cards_capabilities_show", "dev_cards_state_show"] {
+    for name in [
+        "dev_cards_capabilities_show",
+        "dev_cards_state_show",
+        "dev_cards_dumps_list",
+    ] {
         let t = find(name).unwrap();
         for v in bad_ids(DS) {
             assert!(
@@ -836,8 +867,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 38 tool names, in `tools/list` order.
-const NAMES: [&str; 38] = [
+/// The 39 tool names, in `tools/list` order.
+const NAMES: [&str; 39] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -876,6 +907,7 @@ const NAMES: [&str; 38] = [
     "dev_sessions_start",
     "dev_cards_capabilities_show",
     "dev_cards_state_show",
+    "dev_cards_dumps_list",
 ];
 
 /// The fifteen writing tools, in `tools/list` order.
@@ -897,12 +929,12 @@ const WRITERS: [&str; 15] = [
     "dev_sessions_start",
 ];
 
-/// The listing is exactly 38 tools with closed schemas: 23 read-only and the fifteen dev writes, which are the only
+/// The listing is exactly 39 tools with closed schemas: 24 read-only and the fifteen dev writes, which are the only
 /// ones not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
 fn listing_is_closed_and_only_the_fifteen_dev_tools_write() {
-    assert_eq!((TOOLS.len(), WRITERS.len()), (38, 15));
-    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 23);
+    assert_eq!((TOOLS.len(), WRITERS.len()), (39, 15));
+    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 24);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
     let writers: Vec<&str> = TOOLS
