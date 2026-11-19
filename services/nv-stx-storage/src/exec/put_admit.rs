@@ -111,16 +111,43 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
     t: &px::PutTarget,
     put: impl FnOnce(Option<PrePublishGate>) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
+    then_put_resolved_audited(None, resolver, md, block_on, ctx, t, put)
+}
+
+/// [`then_put_resolved`], whose refusal is also handed to `audit` as `ext.hook.denied` (S3.7: a refused hook is audited
+/// on the resolver path as on the gate path, [`then_put_audited`]): a refusal of the records read, of the `put.admit`
+/// plan or of its bound worker is the `put.admit` hook's, one of the `object.pre-publish` plan that hook's. The refusal
+/// returned is exactly `then_put_resolved`'s, whatever the hand-over does, and an admitted PUT hands nothing over.
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn then_put_resolved_audited<M: MetadataAuthority, R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    resolver: &Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<2>>>) -> Plans<2>,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    put: impl FnOnce(Option<PrePublishGate>) -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    let denied = |hook: &'static str| {
+        move |e: (RpcStatus, ErrorCode)| {
+            super::hook_denied::record(audit, ctx, hook, e.1);
+            e
+        }
+    };
+    let admit_denied = denied(super::hook_denied::PUT_ADMIT);
     let [admit, pre] = resolved(
         md,
         ctx,
         [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
         block_on,
-    )?;
-    if let Some((w, b)) = worker_of(resolver, admit)? {
-        run_bound(&w, Some(w.release()), false, ctx, t, Some(&b))?;
+    )
+    .map_err(admit_denied)?;
+    if let Some((w, b)) = worker_of(resolver, admit).map_err(admit_denied)? {
+        run_bound(&w, Some(w.release()), false, ctx, t, Some(&b)).map_err(admit_denied)?;
     }
-    let pre = pre_publish_of(resolver, pre)?;
+    let pre = pre_publish_of(resolver, pre).map_err(denied(super::hook_denied::PRE_PUBLISH))?;
     Ok(put(pre))
 }
 
@@ -134,8 +161,28 @@ pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
     ctx: &RequestContext,
 ) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
-    let [pre] = resolved(md, ctx, [binding_gate::PRE_PUBLISH], block_on)?;
-    pre_publish_of(resolver, pre)
+    complete_pre_publish_resolved_audited(None, resolver, md, block_on, ctx)
+}
+
+/// [`complete_pre_publish_resolved`], whose refusal (the records read or the `object.pre-publish` plan) is also handed
+/// to `audit` as that hook's `ext.hook.denied` (S3.7); the refusal returned is unchanged, and a gate or no gate hands
+/// nothing over.
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn complete_pre_publish_resolved_audited<M: MetadataAuthority>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    resolver: &Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
+    ctx: &RequestContext,
+) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
+    let out = resolved(md, ctx, [binding_gate::PRE_PUBLISH], block_on)
+        .and_then(|[pre]| pre_publish_of(resolver, pre));
+    if let Err((_, c)) = &out {
+        super::hook_denied::record(audit, ctx, super::hook_denied::PRE_PUBLISH, *c);
+    }
+    out
 }
 
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.

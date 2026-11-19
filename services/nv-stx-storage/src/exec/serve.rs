@@ -6588,7 +6588,14 @@ impl<S: ExecSource> SessionExec<S> {
         let resolved = match (self.host.pre_publish.is_none(), self.host.resolver.as_ref()) {
             (true, Some(r)) => {
                 let rt = &self.host.rt;
-                match super::put_admit::complete_pre_publish_resolved(
+                // S3.7: a refusal also goes to the S1 writer as ext.hook.denied, never changing it
+                let audit = self
+                    .host
+                    .s1
+                    .as_deref()
+                    .map(|s| s as &dyn super::hook_denied::DenialSink);
+                match super::put_admit::complete_pre_publish_resolved_audited(
+                    audit,
                     r,
                     self.host.meta.authority(),
                     |f| rt.block_on(f),
@@ -7890,7 +7897,8 @@ impl<S: ExecSource> SessionExec<S> {
                         t,
                         || self.put(admitted, scope, early, io, None),
                     ),
-                    (None, Some(r)) => super::put_admit::then_put_resolved(
+                    (None, Some(r)) => super::put_admit::then_put_resolved_audited(
+                        audit,
                         &r,
                         meta.authority(),
                         |f| rt.block_on(f),
