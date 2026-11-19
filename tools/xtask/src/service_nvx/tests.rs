@@ -594,7 +594,8 @@ fn s423_a_storage_release_carries_its_own_builds_worker_launcher() {
         f.errors
     );
     // DENY: another build
-    let edits: [(&str, fn(&mut BuildRecord)); 6] = [
+    type Edit = (&'static str, fn(&mut BuildRecord));
+    let edits: [Edit; 6] = [
         ("source revision", |b| b.source.revision = "f".repeat(40)),
         ("source tree", |b| b.source.tree_sha256 = "e".repeat(64)),
         ("target", |b| b.target = "aarch64-unknown-linux-gnu".into()),
