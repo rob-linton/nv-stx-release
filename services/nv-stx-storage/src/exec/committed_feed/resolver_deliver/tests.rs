@@ -80,3 +80,121 @@ fn s423_an_event_without_its_binding_or_release_reaches_no_worker() {
         "nothing was launched for an unbound or missing release"
     );
 }
+
+/// (S4.23 t5 slice 2) The feed's lease as a job's port reads it: steps succeed, and the one DestinationGrant record it
+/// holds is answered for its own ID only.
+struct GrantLease {
+    row: nv_stx_metadata::records::destination_grant::DestinationGrant,
+    reads: std::sync::atomic::AtomicU64,
+}
+
+impl JobLease for GrantLease {
+    fn heartbeat(&self) -> Result<(), nv_stx_extension_api::errors::ExtError> {
+        Ok(())
+    }
+    fn checkpoint(&self, _: &[u8]) -> Result<(), nv_stx_extension_api::errors::ExtError> {
+        Ok(())
+    }
+}
+
+impl FeedLease for GrantLease {
+    fn destination_grant(
+        &self,
+        grant: nv_stx_types::id::DestinationGrantId,
+    ) -> Result<
+        Option<nv_stx_metadata::records::destination_grant::DestinationGrant>,
+        nv_stx_extension_api::errors::ExtError,
+    > {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((grant.as_bytes().as_slice() == self.row.grant_id.as_slice()).then(|| self.row.clone()))
+    }
+}
+
+const GRANT: [u8; 16] = [0xD8; 16];
+
+fn grant_now() -> u64 {
+    5_000
+}
+
+/// A live grant `GRANT` for `derived.create` into `bucket` under `release`.
+fn grant_row(bucket: [u8; 16], release: [u8; 32]) -> GrantLease {
+    use nv_stx_metadata::records::destination_grant::{
+        ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
+    };
+    GrantLease {
+        row: DestinationGrant {
+            grant_id: GRANT.to_vec(),
+            bucket: bucket.to_vec(),
+            release_digest: release.to_vec(),
+            binding_id: Vec::new(),
+            binding_generation: 0,
+            actions: vec![ACTION_DERIVED_CREATE.into()],
+            granted_by: vec![0x0A; 16],
+            created_ms: 1_000,
+            expires_at_ms: 0,
+            generation: 1,
+            state: u32::from(GrantState::Active.code()),
+            revoked_ms: 0,
+        },
+        reads: std::sync::atomic::AtomicU64::new(0),
+    }
+}
+
+/// S4.23 t5 slice 2 (S3.5 part (c), S3.2 output methods), through the product port and its resolved worker.
+/// ALLOW: a binding whose field 17 names grant G, live for the event's bucket and the binding's release: its worker sees
+/// G, opens and stages one output, and the acknowledged job answers it (the feed publishes it through its sink), the
+/// grant read at begin and again at finish.
+/// DENY: the binding names no output: its worker sees no grant, nothing is opened or answered and no grant is read; it
+/// names G but G is for another bucket: nothing is staged or answered; a port without output terms answers nothing.
+#[test]
+fn s423s2_a_bound_job_stages_its_output_under_its_own_bindings_grant_only() {
+    let root = scratch("rdeliver-output");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 2, Answer::Output);
+    let port = ResolverDeliver::new(Arc::new(r))
+        .unwrap()
+        .with_output(128 * 1024, grant_now);
+    let bucket = [0x33; 16];
+    let with_output = |output: Option<[u8; 16]>| Bound {
+        output: output.map(|g| nv_stx_types::id::DestinationGrantId::from_bytes(g).unwrap()),
+        ..bound(1, 4, release, None)
+    };
+
+    // ALLOW
+    let lease = grant_row(bucket, release);
+    let (d, _, out) = port.deliver_job(&event(Some(with_output(Some(GRANT))), &[]), &lease);
+    assert_eq!(d, Delivery::Delivered);
+    assert_eq!(
+        out.map(|o| o.body),
+        Some(b"hi".to_vec()),
+        "the staged output is answered"
+    );
+    assert_eq!(
+        lease.reads.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "read at begin and finish"
+    );
+
+    // DENY: no output named
+    let lease = grant_row(bucket, release);
+    let (d, _, out) = port.deliver_job(&event(Some(with_output(None)), &[]), &lease);
+    assert_eq!(d, Delivery::Delivered);
+    assert!(out.is_none(), "no field 17: no output");
+    assert_eq!(lease.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // DENY: the binding's grant is another bucket's
+    let lease = grant_row([0x44; 16], release);
+    let (_, _, out) = port.deliver_job(&event(Some(with_output(Some(GRANT))), &[]), &lease);
+    assert!(
+        out.is_none(),
+        "a grant that does not cover the output stages nothing"
+    );
+
+    // DENY: a port built without output terms
+    let (r, _) = resolver(&root, 2, Answer::Output);
+    let bare = ResolverDeliver::new(Arc::new(r)).unwrap();
+    let lease = grant_row(bucket, release);
+    let (_, _, out) = bare.deliver_job(&event(Some(with_output(Some(GRANT))), &[]), &lease);
+    assert!(out.is_none());
+    assert_eq!(lease.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

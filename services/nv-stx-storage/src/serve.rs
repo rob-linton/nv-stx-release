@@ -1073,15 +1073,47 @@ pub(crate) async fn product_prestart(
                     Arc::clone(&releases),
                     crate::exec::resolver::SystemdSlots::new(reach),
                 ));
+                let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S4.23 t5 slice 2 (S3.5, S3.2 output methods): each job's worker may stage one derived output under its
+                // own binding's field 17 `output.destination_grant`, bounded by the sink's inline bound and checked on
+                // the host's grant clock; the feed publishes it through the derived sink, which keys the job principal
+                // and the grant's release on that binding (`derived::job_extension`)
                 let committed =
                     crate::exec::committed_feed::ResolverDeliver::new(Arc::clone(&resolver))
                         .ok_or_else(|| {
                             product_refused("object.committed: not in the hook catalogue".into())
-                        })?;
+                        })?
+                        .with_output(e.inline_max(), e.grant_clock());
+                let folder_time = time.clone();
+                // SEAM-14 INV-AUZ-62: the invoking principal's product decision resolves only through the admitted
+                // cp-018 release, as the bed's sink
+                #[cfg(feature = "provider-cp-018")]
+                let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                #[cfg(not(feature = "provider-cp-018"))]
+                let authz = None;
+                let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> = e
+                    .derived_sink(
+                        // a product host names no grant of its own: a job under no binding record publishes nothing
+                        None,
+                        // nor an extension of its own: uid 0 with no binding, which `derived::job_extension` refuses, so only a
+                        // bound job (its binding's own extension) ever publishes
+                        crate::exec::derived::ExtensionRef {
+                            release_digest: [0u8; 32],
+                            provider_uid: 0,
+                            binding: [0u8; 16],
+                        },
+                        // no lineage on a product start until the S3.5 key is on
+                        None,
+                        // (S4.7) a folder bucket's output is decided at this node's qualified time; none, unqualified
+                        Arc::new(move || {
+                            let (q, _) = folder_time.now().ok()?;
+                            Some(crate::exec::derived::window_of(&q))
+                        }),
+                        authz,
+                    );
                 let e = e
                     .with_resolver(resolver)
-                    .with_committed(Box::new(committed), None);
-                let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                    .with_committed(Box::new(committed), Some(sink));
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
                 let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);

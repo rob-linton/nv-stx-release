@@ -2252,7 +2252,7 @@ pub(crate) struct WorkerDeliver {
     not(feature = "dev-worker"),
     allow(
         dead_code,
-        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
     )
 )]
 pub(crate) const DEFAULT_OUTPUT_RATIO_PERMILLE: u64 = 8000;
@@ -2263,7 +2263,7 @@ pub(crate) const DEFAULT_OUTPUT_RATIO_PERMILLE: u64 = 8000;
     not(feature = "dev-worker"),
     allow(
         dead_code,
-        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
     )
 )]
 #[derive(Clone, Copy, Debug)]
@@ -2285,7 +2285,7 @@ pub(crate) struct OutputPort {
     not(feature = "dev-worker"),
     allow(
         dead_code,
-        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
     )
 )]
 impl OutputPort {
@@ -2411,7 +2411,7 @@ impl WorkerDeliver {
     not(feature = "dev-worker"),
     allow(
         dead_code,
-        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
     )
 )]
 struct OutputLease<'a> {
@@ -2438,7 +2438,7 @@ struct OutputLease<'a> {
     not(feature = "dev-worker"),
     allow(
         dead_code,
-        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
     )
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2453,7 +2453,7 @@ struct GrantSeen {
     not(feature = "dev-worker"),
     allow(
         dead_code,
-        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
     )
 )]
 impl<'a> OutputLease<'a> {

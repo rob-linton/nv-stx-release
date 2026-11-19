@@ -1265,11 +1265,17 @@ impl<S: ExecSource> ExecHost<S> {
         not(feature = "dev-worker"),
         allow(
             dead_code,
-            reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+            reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
         )
     )]
     pub(crate) fn inline_max(&self) -> u64 {
         self.limits.inline_max
+    }
+
+    /// (S4.23 t5 slice 2) The grant check's clock of this host: its stamp clock's ([`super::derived::grant_clock`]),
+    /// the one its derived sink reads, so a job's output port and the sink check a grant on the same clock.
+    pub(crate) fn grant_clock(&self) -> fn() -> u64 {
+        super::derived::grant_clock(self.stamp)
     }
 
     /// (WP-D2-05 slice 1; S3.5 part (c): every `data-path` build) The derived-output sink over this host's metadata,
