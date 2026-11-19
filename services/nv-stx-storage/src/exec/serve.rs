@@ -817,6 +817,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
     product_membership: bool,
+    /// SKEW-STALE-READ: the signed catalog's `holders[]` a product start seeds the ClusterMembership record from
+    /// ([`ExecHost::with_product_holders`]); empty on a bed.
+    product_holders: Vec<nv_stx_types::id::NodeId>,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1104,6 +1107,7 @@ impl<S: ExecSource> ExecHost<S> {
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             product_membership: false,
+            product_holders: Vec::new(),
             #[cfg(test)]
             test_now: None,
         }
@@ -1407,6 +1411,12 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// SKEW-STALE-READ: the signed catalog's `holders[]`, the product seed's members.
+    pub(crate) fn with_product_holders(mut self, holders: Vec<nv_stx_types::id::NodeId>) -> Self {
+        self.product_holders = holders;
+        self
+    }
+
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events (`one_sync_audit_reserve_events`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn with_audit_reserve_budget(self, events: u64) -> Self {
@@ -1625,10 +1635,15 @@ impl<S: ExecSource> ExecHost<S> {
     ) {
         use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
+        // SKEW-STALE-READ: a product start seeds from its signed catalog's holders[] (P3 slice 1)
         #[cfg(feature = "bed-config-source")]
-        let holders = self.source.holder_nodes();
+        let holders = if self.product_membership {
+            self.product_holders.clone()
+        } else {
+            self.source.holder_nodes()
+        };
         #[cfg(not(feature = "bed-config-source"))]
-        let holders = Vec::new();
+        let holders = self.product_holders.clone();
         let (instance, ttl_ms, renew_ms) = self.member_lease;
         let instance = instance.or_else(|| {
             use nv_stx_types::id::IdEntropy as _;
@@ -1668,17 +1683,21 @@ impl<S: ExecSource> ExecHost<S> {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
                 namespaces: namespaces.to_vec(),
+                product: self.product_membership,
                 floor: std::sync::OnceLock::new(),
             }),
             holders,
             empty: namespaces.is_empty(),
-            create: !self.product_membership,
+            // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
+            create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
             // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
             pending: Some({
                 let ack = Arc::clone(bench);
                 Arc::new(move || ack.pending_all())
             }),
+            // SKEW-STALE-READ: a product start's gate and settled check (set on the BenchAck before any read)
+            windowless: bench.windowless(),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
