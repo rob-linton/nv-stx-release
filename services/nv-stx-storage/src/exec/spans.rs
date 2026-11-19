@@ -210,6 +210,10 @@ pub(crate) struct Child {
 /// the request's metadata, key or bucket (INV-TEL-09, INV-TEL-10). `binding_generation` is the generation of the
 /// bucket's own `PluginBinding` the gate ran under (S4.23's bound path; S3.7 gap 1), and `null` only where no binding
 /// is known at the call: the development gate's interim list, an unbound bucket, a delivery off any binding.
+/// `receipt` and `release` (S3.7, WP-D2-07 task 1: receipt mint and release decision) are `object.pre-publish`'s only:
+/// whether the gate's processing receipt was minted by this call or reused, and the kernel's release decision on it
+/// (a [`ReleaseState`](nv_stx_types::processing::ReleaseState) name); each is left out of the line when the call took
+/// no such step (another hook, no receipt book, a refused or skipped answer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HookSpan {
     pub(crate) hook: &'static str,
@@ -217,6 +221,8 @@ pub(crate) struct HookSpan {
     pub(crate) mode: &'static str,
     pub(crate) outcome: &'static str,
     pub(crate) binding_generation: Option<u64>,
+    pub(crate) receipt: Option<&'static str>,
+    pub(crate) release: Option<&'static str>,
 }
 
 impl HookSpan {
@@ -225,10 +231,43 @@ impl HookSpan {
         self.binding_generation
             .map_or_else(|| "null".to_owned(), |g| g.to_string())
     }
+
+    /// The `receipt` and `release` members (`,"receipt":"…","release":"…"`), each only when the call took that step.
+    fn processing_json(&self) -> String {
+        let mut o = String::new();
+        if let Some(r) = self.receipt {
+            o.push_str(",\"receipt\":\"");
+            o.push_str(r);
+            o.push('"');
+        }
+        if let Some(r) = self.release {
+            o.push_str(",\"release\":\"");
+            o.push_str(r);
+            o.push('"');
+        }
+        o
+    }
 }
 
 /// The class of a hook call's line.
 pub(crate) const EXT_HOOK: &str = "ext.hook";
+
+/// The job lease a committed-feed delivery ran under (S3.7, WP-D2-07 task 4: audit provenance names the job and the
+/// lease): the job's ID, the lease's fence and the attempt it was granted for. IDs and counters only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobSpan {
+    pub(crate) job: nv_stx_types::id::JobId,
+    pub(crate) fence: u64,
+    pub(crate) attempt: u32,
+}
+
+/// What a committed-feed delivery's `ext.hook` line names besides its hook (S3.7): the delivered version (the join to
+/// its PUT's publication line, [`SpanAttr::VersionGeneration`]) and, for a delivery run as a job, its lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Delivered {
+    pub(crate) version: [u8; 16],
+    pub(crate) job: Option<JobSpan>,
+}
 
 thread_local! {
     /// The open Dispatch's provider calls on this thread; `None` outside a Dispatch.
@@ -769,12 +808,13 @@ pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> S
     let ext = c.ext.map_or(String::new(), |h| {
         format!(
             ",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\"binding_generation\":{},\"mode\":\"{}\",\
-             \"outcome\":\"{}\"}}",
+             \"outcome\":\"{}\"{}}}",
             h.hook,
             hex(&h.package),
             h.generation_json(),
             h.mode,
-            h.outcome
+            h.outcome,
+            h.processing_json()
         )
     });
     let mut attr = String::new();
@@ -806,20 +846,29 @@ pub(crate) fn hook_line(
     duration_ns: u64,
     ok: bool,
     h: &HookSpan,
-    version: Option<[u8; 16]>,
+    delivered: Option<&Delivered>,
 ) -> String {
     // S3.7: the delivered version's InternalGenerationId, the join `development explain` uses to list a PUT's
-    // deliveries (this line names no request or trace)
-    let mut attr = String::new();
-    if let Some(g) = version {
-        SpanAttr::VersionGeneration(g).push_json(&mut attr);
+    // deliveries (this line names no request or trace), and the job lease it ran under, inside `ext`
+    let (mut attr, mut job) = (String::new(), String::new());
+    if let Some(d) = delivered {
+        SpanAttr::VersionGeneration(d.version).push_json(&mut attr);
+        if let Some(j) = d.job {
+            // a JobId's text is `jb_` and Crockford base32, so it needs no JSON escaping
+            job = format!(
+                ",\"job_id\":\"{}\",\"lease_fence\":{},\"attempt\":{}",
+                j.job.to_text(),
+                j.fence,
+                j.attempt
+            );
+        }
     }
     // every value is a catalogue name, a registered code name, a number or hex, so none needs JSON escaping
     format!(
         "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"span_id\":\"{}\",\"op\":\"{EXT_HOOK}\",\
          \"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\"calls\":1,\"failed\":{},\"status\":\"{}\",\
          \"correlation\":\"{correlation:032x}\"{attr},\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\
-         \"binding_generation\":{},\"mode\":\"{}\",\"outcome\":\"{}\"}}}}",
+         \"binding_generation\":{},\"mode\":\"{}\",\"outcome\":\"{}\"{job}}}}}",
         hex(&span_id),
         u8::from(!ok),
         if ok { "OK" } else { "FAILED" },
@@ -828,6 +877,58 @@ pub(crate) fn hook_line(
         h.generation_json(),
         h.mode,
         h.outcome
+    )
+}
+
+/// The class prefix of a job lease step's line ([`job_line`]).
+pub(crate) const EXT_JOB: &str = "ext.job.";
+
+/// One step a job took under its lease (S3.7, WP-D2-07 task 1: lease, checkpoint and output proposal spans), as
+/// [`job_line`] writes it: the step (`lease`, `heartbeat`, `checkpoint`, `output`, `finish`), who asked for it (the
+/// feed itself, or the job's worker through its channel lease), and, on a refusal, the registered code name it was
+/// refused with. Catalogue names and code names only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobStepSpan {
+    pub(crate) step: &'static str,
+    pub(crate) by: &'static str,
+    pub(crate) code: Option<&'static str>,
+}
+
+/// One job lease step's root line (no newline; S3.7, WP-D2-07 task 1): op `ext.job.<step>`, timed, under no request
+/// or trace (the job runs on the committed feed's thread, as its delivery line does), naming the delivered version
+/// (the join to the PUT that published it) and, in `job`, the job, the lease's fence and attempt and who asked. IDs,
+/// counters and names only: never a key, bucket or metadata value (INV-TEL-09, INV-TEL-10).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn job_line(
+    span_id: [u8; 8],
+    correlation: u128,
+    start_unix_ns: u64,
+    duration_ns: u64,
+    ok: bool,
+    s: JobStepSpan,
+    version: [u8; 16],
+    job: JobSpan,
+) -> String {
+    let mut attr = String::new();
+    SpanAttr::VersionGeneration(version).push_json(&mut attr);
+    // a code name matches `[A-Z][A-Z0-9_]*`, so it needs no JSON escaping
+    let code = s
+        .code
+        .map_or(String::new(), |c| format!(",\"code\":\"{c}\""));
+    // a JobId's text is `jb_` and Crockford base32: no JSON escaping
+    format!(
+        "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"span_id\":\"{}\",\"op\":\"{EXT_JOB}{}\",\
+         \"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\"calls\":1,\"failed\":{},\"status\":\"{}\"\
+         {code},\"correlation\":\"{correlation:032x}\"{attr},\"job\":{{\"job_id\":\"{}\",\"lease_fence\":{},\
+         \"attempt\":{},\"by\":\"{}\"}}}}",
+        hex(&span_id),
+        s.step,
+        u8::from(!ok),
+        if ok { "OK" } else { "FAILED" },
+        job.job.to_text(),
+        job.fence,
+        job.attempt,
+        s.by
     )
 }
 
@@ -1043,6 +1144,81 @@ mod tests {
         assert!(f.get("version_generation").is_none());
     }
 
+    /// S3.7 (WP-D2-07 task 1): a job lease step's line names the step, the job, its lease, who asked and the version,
+    /// under no request; a refused step names its code, and a granted one none.
+    #[test]
+    fn a_job_step_line_names_its_lease_and_a_refusal_its_code() {
+        let job: nv_stx_types::id::JobId = format!("jb_{}1", "0".repeat(25)).parse().unwrap();
+        let line = |ok: bool, code: Option<&'static str>| {
+            let l = job_line(
+                [0x77; 8],
+                0x31,
+                5,
+                9,
+                ok,
+                JobStepSpan {
+                    step: "checkpoint",
+                    by: "worker",
+                    code,
+                },
+                [0x41; 16],
+                JobSpan {
+                    job,
+                    fence: 3,
+                    attempt: 2,
+                },
+            );
+            serde_json::from_str::<serde_json::Value>(&l).unwrap_or_else(|e| panic!("{e}: {l}"))
+        };
+        let v = line(false, Some("EXT_LEASE_FENCED"));
+        assert_eq!(v["op"], "ext.job.checkpoint");
+        assert_eq!(
+            (v["status"].as_str(), v["failed"].as_u64()),
+            (Some("FAILED"), Some(1))
+        );
+        assert_eq!(v["code"], "EXT_LEASE_FENCED");
+        assert_eq!(v["version_generation"], "41".repeat(16));
+        assert_eq!(v["job"]["job_id"], job.to_text());
+        assert_eq!(
+            (
+                v["job"]["lease_fence"].as_u64(),
+                v["job"]["attempt"].as_u64()
+            ),
+            (Some(3), Some(2))
+        );
+        assert_eq!(v["job"]["by"], "worker");
+        assert!(
+            v.get("request_id").is_none() && v.get("trace_id").is_none(),
+            "{v}"
+        );
+        let v = line(true, None);
+        assert_eq!(v["status"], "OK");
+        assert!(v.get("code").is_none(), "{v}");
+    }
+
+    /// S3.7 (WP-D2-07 task 1): an `object.pre-publish` line names its receipt step and the kernel's release decision.
+    #[test]
+    fn a_pre_publish_line_names_its_receipt_and_release() {
+        let env = envelope(*rid().as_bytes());
+        let mut c = Child::new(EXT_HOOK);
+        c.add(Timer::start(), true);
+        c.ext = Some(HookSpan {
+            hook: "object.pre-publish",
+            package: [0xc3; 32],
+            mode: "sync",
+            outcome: "publish",
+            binding_generation: Some(4),
+            receipt: Some("minted"),
+            release: Some("released"),
+        });
+        let l = child_line(&env, [0x34; 8], &c);
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+        assert_eq!(v["ext"]["hook"], "object.pre-publish");
+        assert_eq!(v["ext"]["binding_generation"], 4);
+        assert_eq!(v["ext"]["receipt"], "minted");
+        assert_eq!(v["ext"]["release"], "released");
+    }
+
     /// WP-D1-07 task 6 (SEAM-18 §3.14): the `ext.hook` line is valid JSON naming the hook, the package's release digest,
     /// a null binding generation, the mode and the outcome, under the Dispatch's span; every other class's line has no
     /// `ext` object.
@@ -1057,6 +1233,8 @@ mod tests {
             mode: "sync",
             outcome: "EXT_HOOK_DENIED",
             binding_generation: None,
+            receipt: None,
+            release: None,
         });
         let l = child_line(&env, [0x34; 8], &c);
         let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
@@ -1068,6 +1246,9 @@ mod tests {
         assert!(v["ext"]["binding_generation"].is_null(), "{l}");
         assert_eq!(v["ext"]["mode"], "sync");
         assert_eq!(v["ext"]["outcome"], "EXT_HOOK_DENIED");
+        // S3.7 task 1: a hook that took no receipt or release step names neither
+        assert!(v["ext"].get("receipt").is_none(), "{l}");
+        assert!(v["ext"].get("release").is_none(), "{l}");
         let mut plain = Child::new("cp019.view");
         plain.add(Timer::start(), true);
         let l = child_line(&env, [0x34; 8], &plain);
@@ -1311,6 +1492,8 @@ mod tests {
             mode: "sync",
             outcome: "EXT_HOOK_DENIED",
             binding_generation: None,
+            receipt: Some("minted"),
+            release: None,
         };
         open();
         Timer::start().end("cp019.view", true);

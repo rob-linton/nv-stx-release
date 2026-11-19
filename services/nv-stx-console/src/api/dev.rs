@@ -30,8 +30,11 @@
 //!
 //! - `POST /dev/v1/sessions/{ds}/bundles`, `GET …/bundles`, `GET …/bundles/{seq}` (console session): `D/bundles`
 //!   create/list/detail (SEAM-17 §3.18.5-§3.18.6). A bundle names a subset of the session's cards (default all) and
-//!   of its recorded artifacts, is labelled `crash_consistent` (no real quiescing yet, so never `consistent`) and stays
-//!   `requested` until the channel's `dev.bundles.capture` exists; restore and export come with the capture.
+//!   of its recorded artifacts and is labelled `crash_consistent` (no real quiescing yet, so never `consistent`). In
+//!   an `active` session the create then captures it ([`create_bundle`], S2.13 PR-4): each bundle card's
+//!   `dev.bundles.capture` at its pinned epoch, the `nv-stx.repro-bundle.v1` document built from typed values only,
+//!   its RFC 8785 JCS digest, and the record settled `captured` or `failed`. In a `created` session it stays
+//!   `requested` and no card is asked. Restore and export are later slices.
 //! - `POST /dev/v1/sessions/{ds}/core-bootstraps`, `GET …/core-bootstraps`, `GET …/core-bootstraps/{seq}` (console
 //!   session): the `nv-stx-plugin core bootstrap` records of SEAM-23 §3.20 ("Bootstrap record"): the target's SSH host
 //!   key fingerprint, the account, the installed core package (one of the session's recorded artifacts), how it was
@@ -147,12 +150,12 @@ use nv_stx_types::{ArtifactDigest, ArtifactKind, DomainError};
 use serde::{Deserialize, Serialize};
 
 use nv_stx_console_proto::envelope::{
-    self as wire, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP,
-    DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP,
-    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
-    DevDumpCapture, DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps, DevFaultArmed,
-    DevFaultDisarm, DevFaultDisarmed, DevProcesses, DevStateSnapshot, DevWorkspaceReset,
-    DevWorkspaceResult, FaultDisarmState, MAX_DEV_DUMP_CHUNK,
+    self as wire, DEV_BUNDLES_CAPTURE_OP, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP,
+    DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP,
+    DEV_PROCESSES_LIST_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP,
+    DevCapabilities, DevDumpCapture, DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps,
+    DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevProcesses, DevStateSnapshot,
+    DevWorkspaceReset, DevWorkspaceResult, FaultDisarmState, MAX_DEV_DUMP_CHUNK,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_telemetry::audit::kinds::{
@@ -2744,15 +2747,17 @@ enum Relayed {
     Lost(ErrorCode),
 }
 
-/// Hands `call` to `node`'s live `nvcc/1` session and waits for the card's answer. The card runs its §3.12 checks
-/// (binding, delegation, mode and epoch) and decides; the console never answers in its place.
+/// Hands `call` to `node`'s live `nvcc/1` session and waits for the card's answer, at most the call's own TTL plus a
+/// 1 s margin. The card runs its §3.12 checks (binding, delegation, mode and epoch) and decides; the console never
+/// answers in its place. `dev.faults.*` and `dev.bundles.capture` relay through it.
 async fn relay_fault(console: &Console, node: &str, call: super::channel::DevCall) -> Relayed {
+    let ttl_ms = call.ttl_ms;
     let rx = match console.channels.send_dev(node, call) {
         Ok(rx) => rx,
         Err(code) => return Relayed::Refused(code),
     };
     // the session answers CON_REQUEST_EXPIRED at the TTL; the margin covers its timer, never a second wait
-    let wait = std::time::Duration::from_millis(DEV_FAULT_TTL_MS + 1_000);
+    let wait = std::time::Duration::from_millis(ttl_ms.saturating_add(1_000));
     match tokio::time::timeout(wait, rx).await {
         Ok(Ok(Ok(b))) => Relayed::Answer(b),
         Ok(Ok(Err(code))) if code == con::CON_REQUEST_EXPIRED => Relayed::Lost(code),
@@ -3458,10 +3463,19 @@ struct BundleView {
     /// Always `crash_consistent` until real quiescing exists (SEAM-17 §3.18.6).
     consistency: &'static str,
     state: BundleState,
+    /// `sha256:` and the lowercase hex SHA-256 of the document's RFC 8785 JCS text, once `captured`.
     bundle_digest: Option<String>,
+    /// A `failed` bundle's code name.
+    detail_code: Option<String>,
     created_at: Option<Rfc3339Millis>,
+    captured_at: Option<Rfc3339Millis>,
+    /// The captured `nv-stx.repro-bundle.v1` document: on the create answer and the detail only, and only once
+    /// `captured` (never in the list, which stays small).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document: Option<serde_json::Value>,
 }
 
+/// The list form of a bundle: no document.
 fn bundle_view(x: &DevBundle) -> BundleView {
     BundleView {
         session_id: x.session.clone(),
@@ -3472,11 +3486,257 @@ fn bundle_view(x: &DevBundle) -> BundleView {
         consistency: "crash_consistent",
         state: x.state,
         bundle_digest: x.bundle_digest.clone(),
+        detail_code: x.detail_code.clone(),
         created_at: Rfc3339Millis::from_unix_millis(x.created_unix_ms),
+        captured_at: x.captured_unix_ms.and_then(Rfc3339Millis::from_unix_millis),
+        document: None,
     }
 }
 
-/// `POST /dev/v1/sessions/{ds}/bundles`.
+/// The create answer's and the detail's form of a bundle: the list form plus the captured document.
+fn bundle_detail(x: &DevBundle) -> BundleView {
+    BundleView {
+        document: x
+            .document
+            .as_deref()
+            .and_then(|t| serde_json::from_str(t).ok()),
+        ..bundle_view(x)
+    }
+}
+
+/// The TTL of a `dev.bundles.capture` (keys 12 and 14.7): a read, so the read TTL, well inside the console's 10 s HTTP
+/// deadline (`super::REQUEST_DEADLINE`) with the relay's 1 s margin.
+const DEV_BUNDLE_TTL_MS: u64 = 5_000;
+/// The largest captured document, its JCS text in bytes (XO ruling OQ5: inline only, no export): the record carrying
+/// it must fit the journal's 64 KiB frame.
+const MAX_BUNDLE_DOCUMENT: usize = 48 * 1024;
+/// The document's `schema` member.
+const REPRO_BUNDLE_SCHEMA: &str = "nv-stx.repro-bundle.v1";
+
+/// What an `active` session's bundle create reads for its capture in the create's own transaction: each bundle card
+/// with the epoch the session's start pinned (in the bundle's card order), the bundle's artifact records and the
+/// session's fault records.
+struct BundleCapture {
+    pins: Vec<(String, NonZeroU64)>,
+    artifacts: Vec<DevArtifact>,
+    faults: Vec<DevFault>,
+}
+
+/// Every JSON number in `v` as its decimal string (the document's u64 rule: a JCS number is a double and would round
+/// a u64 above 2^53).
+fn decimal_strings(v: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Number(n) => Value::String(n.to_string()),
+        Value::Array(xs) => Value::Array(xs.into_iter().map(decimal_strings).collect()),
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, x)| (k, decimal_strings(x)))
+                .collect(),
+        ),
+        x => x,
+    }
+}
+
+/// The `nv-stx.repro-bundle.v1` document (`schemas/records/mgmt/repro-bundle.v1.schema.json`) of bundle `rec`, from
+/// typed values only: IDs, digests, counters as decimal strings, the cards' bounded ASCII facts and state words, and
+/// the console's own artifact and fault records (never a fault's selector, which names a key prefix). No principal,
+/// token, key or password and no free-form card text can reach it (SEAM-18 CT-TEL-04). `got` is each card's
+/// contribution in `cap.pins` order. Empty by construction: `fixtures`, `grants` (q78 retired grants), `traces`;
+/// `workload`, `outcome` and each card's `storage` are `null` (no runner record or storage attachment yet).
+fn bundle_document(
+    rec: &DevBundle,
+    cap: &BundleCapture,
+    got: &[(String, wire::DevBundleContribution)],
+) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let cards: Vec<Value> = got
+        .iter()
+        .map(|(node, x)| {
+            let p = &x.platform;
+            json!({
+                "node_id": node,
+                "loaded_core": x.loaded_core.as_ref().map(ToString::to_string),
+                "core_generation": x.core_generation.to_string(),
+                "platform": {
+                    "card_slug": p.card_slug,
+                    "part_number": p.part_number,
+                    "psid": p.psid,
+                    "firmware": p.firmware,
+                    "bsp": p.bsp,
+                    "doca": p.doca,
+                    "kernel": p.kernel,
+                    "execution_mode": p.execution_mode,
+                    "bom_digest": format!("sha256:{}", hex(&p.bom_digest)),
+                },
+                "storage": Value::Null,
+            })
+        })
+        .collect();
+    let config_generations: Vec<Value> = got
+        .iter()
+        .flat_map(|(node, x)| {
+            x.installed.iter().map(move |i| {
+                json!({
+                    "node_id": node,
+                    "instance": i.instance,
+                    "artifact_digest": i.artifact.to_string(),
+                    "generation": i.generation.to_string(),
+                    "state": i.state,
+                })
+            })
+        })
+        .collect();
+    let faults: Vec<Value> = got
+        .iter()
+        .flat_map(|(node, x)| {
+            x.faults.iter().map(move |f| {
+                let definition = cap.faults.iter().find(|d| d.seq == f.seq.get()).map(|d| {
+                    decimal_strings(json!({
+                        "target": d.target,
+                        "action": d.action,
+                        "trigger": d.trigger,
+                        "lifetime": d.lifetime,
+                        "cleanup": d.cleanup,
+                    }))
+                });
+                json!({
+                    "node_id": node,
+                    "seq": f.seq.get(),
+                    "failpoint": f.failpoint,
+                    "hits": f.hits.to_string(),
+                    "definition": definition,
+                })
+            })
+        })
+        .collect();
+    let artifacts: Vec<Value> = rec
+        .artifact_digests
+        .iter()
+        .filter_map(|d| cap.artifacts.iter().find(|a| a.artifact_digest == *d))
+        .map(|a| {
+            json!({
+                "artifact_digest": a.artifact_digest,
+                "package": a.package,
+                "source_digest": a.source_digest,
+                "symbol_digest": a.symbol_digest,
+                "target": a.target,
+                "abi": a.abi,
+                "build_seq": a.build_seq,
+                "signature_status": "not_required_development",
+                "provenance_status": "unverified",
+            })
+        })
+        .collect();
+    let development_epochs: Vec<Value> = cap
+        .pins
+        .iter()
+        .map(|(node, e)| json!({"node_id": node, "development_epoch": e.get().to_string()}))
+        .collect();
+    json!({
+        "schema": REPRO_BUNDLE_SCHEMA,
+        "bundle_id": rec.seq,
+        "session_id": rec.session,
+        "cards": cards,
+        "artifacts": artifacts,
+        "config_generations": config_generations,
+        "fixtures": [],
+        "workload": Value::Null,
+        "faults": faults,
+        "development_epochs": development_epochs,
+        "grants": [],
+        "traces": [],
+        "capture_classification": {
+            "class": "dev-bundle-metadata",
+            "contents": [],
+            "may_contain_secrets": false,
+        },
+        "consistency": "crash_consistent",
+        "outcome": Value::Null,
+        "created_at": Rfc3339Millis::from_unix_millis(rec.created_unix_ms),
+    })
+}
+
+/// The settled form of the `requested` bundle `rec` once its cards answered: `captured` with the document and its
+/// digest, or `failed` with the first failing card's (or the console's) code, which is also the answer's.
+fn settle_bundle(
+    rec: DevBundle,
+    cap: &BundleCapture,
+    got: &[(String, wire::DevBundleContribution)],
+    failure: Option<(String, ErrorCode)>,
+) -> (DevBundle, Option<(String, ErrorCode)>) {
+    let failed = |rec: DevBundle, node: String, code: ErrorCode| {
+        (
+            DevBundle {
+                state: BundleState::Failed,
+                detail_code: code.name().map(str::to_owned),
+                ..rec
+            },
+            Some((node, code)),
+        )
+    };
+    if let Some((node, code)) = failure {
+        return failed(rec, node, code);
+    }
+    let all = rec.cards.join(",");
+    let doc = bundle_document(&rec, cap, got);
+    let Some(jcs) = serde_json::to_vec(&doc)
+        .ok()
+        .and_then(|b| nv_stx_mgmt_api::jcs::canonicalize(&b).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+    else {
+        tracing::warn!(f.dev_session_id = %rec.session, f.seq = rec.seq, "console: the bundle document has no JCS form");
+        return failed(rec, all, err::ERR_INTERNAL);
+    };
+    if jcs.len() > MAX_BUNDLE_DOCUMENT {
+        tracing::warn!(
+            f.dev_session_id = %rec.session,
+            f.seq = rec.seq,
+            f.size = jcs.len(),
+            "console: the bundle document is over its 48 KiB bound"
+        );
+        return failed(rec, all, err::ERR_LIMIT_EXCEEDED);
+    }
+    let captured = DevBundle {
+        state: BundleState::Captured,
+        bundle_digest: Some(format!(
+            "sha256:{}",
+            hex(digest(&SHA256, jcs.as_bytes()).as_ref())
+        )),
+        document: Some(jcs),
+        captured_unix_ms: Some(now_ms()),
+        ..rec.clone()
+    };
+    // the record carries the document as an escaped JSON string: it must still fit one journal frame
+    if serde_json::to_vec(&captured).map_or(true, |b| b.len() > nv_stx_journal::frame::MAX_PAYLOAD)
+    {
+        return failed(rec, all, err::ERR_LIMIT_EXCEEDED);
+    }
+    (captured, None)
+}
+
+/// `POST /dev/v1/sessions/{ds}/bundles` (SEAM-17 §3.18.5-§3.18.6; S2.13 PR-4 slice 1).
+///
+/// 1. The body: a label, optional distinct cards (1..=16) and distinct canonical artifact digests (else
+///    `ERR_MALFORMED_MESSAGE`).
+/// 2. One batch, refused with nothing written: a live session (else the concealed 404), its `bundles` operation (else
+///    `CON_ACTION_NOT_DELEGATED`), cards the session pinned (else `CON_TARGET_MISMATCH`; in an `active` session every
+///    bundle card must carry its start's pin), recorded artifacts (else the concealed 404), room under
+///    [`MAX_BUNDLES`] (else `ERR_LIMIT_EXCEEDED`); then the `requested` record and its `con.dev_session.operation`
+///    record (op 6, audit code 68).
+/// 3. A `created` session ends there: 201 `requested`, no card asked (XO OQ6).
+/// 4. An `active` session asks every bundle card concurrently for `dev.bundles.capture` (a read: no body, no operation
+///    key, no card audit; [`DEV_BUNDLE_TTL_MS`]) at its pinned epoch. All answer with a contribution at that epoch:
+///    the document is built ([`bundle_document`]), JCS'd and digested, and the record settles `captured` (201 with the
+///    document). Otherwise it settles `failed` with the first failing card's code, which is answered unchanged: the
+///    card's refusal, no live channel `CON_CHANNEL_DISCONNECTED`, a lost answer `CON_REQUEST_EXPIRED` (safe: the card
+///    op is a read, so no `unknown` state exists and a retry is a new bundle), an answer that does not decode or is
+///    at another epoch `ERR_INTERNAL`, a document over [`MAX_BUNDLE_DOCUMENT`] `ERR_LIMIT_EXCEEDED`.
+/// 5. The settle is a second transaction, written only while the record is still `requested`.
+///
+/// The settle's audit kind (`tel.capture.created`, 0x000C0004) is not on main yet: until it is, the settle writes a
+/// log line only.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn create_bundle(
     ds: &str,
     body: &[u8],
@@ -3549,6 +3809,34 @@ pub(crate) async fn create_bundle(
             }) {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
             }
+            // an active session captures: every bundle card carries the epoch its start pinned (a created one pins
+            // none and captures nothing, XO OQ6)
+            let capture = if x.state == DevSessionState::Active {
+                let pins = cards
+                    .iter()
+                    .map(|n| pinned_epoch(x, n).map(|epoch| (n.clone(), epoch)))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(con::CON_TARGET_MISMATCH)?;
+                Some(BundleCapture {
+                    pins,
+                    artifacts: e
+                        .artifacts
+                        .iter()
+                        .filter(|a| {
+                            a.session == ds && req.artifact_digests.contains(&a.artifact_digest)
+                        })
+                        .cloned()
+                        .collect(),
+                    faults: e
+                        .faults
+                        .iter()
+                        .filter(|f| f.session == ds)
+                        .cloned()
+                        .collect(),
+                })
+            } else {
+                None
+            };
             let n = e.bundles.iter().filter(|b| b.session == ds).count();
             if n >= MAX_BUNDLES {
                 return Err(err::ERR_LIMIT_EXCEEDED);
@@ -3563,25 +3851,118 @@ pub(crate) async fn create_bundle(
                 bundle_digest: None,
                 requested_by: by,
                 created_unix_ms: now,
+                document: None,
+                detail_code: None,
+                captured_unix_ms: None,
             };
-            let answer = bundle_view(&rec);
             let record = op_record(e, &c, now, who, &ds, OP_BUNDLE, Some(rec.seq), None)?;
-            Ok((vec![Rec::Bundle(rec), record], answer))
+            Ok((vec![Rec::Bundle(rec.clone()), record], (rec, capture)))
         })
     })
     .await;
-    match done {
-        Ok(Ok(v)) => {
+    let (rec, capture) = match done {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    tracing::info!(
+        f.dev_session_id = %rec.session,
+        f.seq = rec.seq,
+        f.principal_id = %session.principal_id.to_text(),
+        "console: development bundle requested"
+    );
+    let Some(cap) = capture else {
+        return json(201, &bundle_detail(&rec));
+    };
+    let Ok(id) = DevSessionId::parse_text(&rec.session) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    // every bundle card at once, each over its own live session; the answers are read in the bundle's card order
+    let asks: Vec<_> = cap
+        .pins
+        .iter()
+        .map(|(node, epoch)| {
+            let (c, node) = (Arc::clone(console), node.clone());
+            let call = super::channel::DevCall {
+                op: DEV_BUNDLES_CAPTURE_OP,
+                principal: session.principal_id,
+                dev_session_id: id,
+                development_epoch: *epoch,
+                ttl_ms: DEV_BUNDLE_TTL_MS,
+                body: None,
+                operation_key: None,
+            };
+            tokio::spawn(async move { relay_fault(&c, &node, call).await })
+        })
+        .collect();
+    let mut got = Vec::with_capacity(asks.len());
+    let mut failure: Option<(String, ErrorCode)> = None;
+    for ((node, epoch), ask) in cap.pins.iter().zip(asks) {
+        let code = match ask.await {
+            Ok(Relayed::Answer(b)) => match wire::DevBundleContribution::decode(&b) {
+                Ok(x) if x.development_epoch == *epoch => {
+                    got.push((node.clone(), x));
+                    continue;
+                }
+                _ => {
+                    tracing::warn!(
+                        f.node_id = %node,
+                        f.op = DEV_BUNDLES_CAPTURE_OP,
+                        "console: the card's bundle contribution does not decode, or is at another epoch"
+                    );
+                    err::ERR_INTERNAL
+                }
+            },
+            Ok(Relayed::Refused(code) | Relayed::Lost(code)) => code,
+            Err(_) => err::ERR_INTERNAL,
+        };
+        failure.get_or_insert((node.clone(), code));
+    }
+    let (next, refusal) = settle_bundle(rec, &cap, &got, failure);
+    let c = Arc::clone(console);
+    let stored = super::audit::blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            match e
+                .bundles
+                .iter()
+                .find(|b| b.session == next.session && b.seq == next.seq)
+            {
+                Some(cur) if cur.state == BundleState::Requested => {
+                    let v = bundle_detail(&next);
+                    Ok((vec![Rec::Bundle(next)], v))
+                }
+                Some(cur) => Ok((Vec::new(), bundle_detail(cur))),
+                None => Err(err::ERR_CONCEALED_NOT_FOUND),
+            }
+        })
+    })
+    .await;
+    // the settle's audit kind (tel.capture.created, 0x000C0004) is owed until its code is on main; this line stands in
+    match (stored, refusal) {
+        (Ok(Ok(v)), None) => {
             tracing::info!(
                 f.dev_session_id = %v.session_id,
                 f.seq = v.seq,
+                f.node_id = %v.cards.join(","),
+                f.bundle_digest = v.bundle_digest.as_deref().unwrap_or(""),
                 f.principal_id = %session.principal_id.to_text(),
-                "console: development bundle requested"
+                "console: development bundle captured"
             );
             json(201, &v)
         }
-        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
-        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        (Ok(Ok(v)), Some((node, code))) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.seq = v.seq,
+                f.node_id = %node,
+                f.code = code.get(),
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development bundle failed, the code relayed"
+            );
+            Answer::Problem(code, None)
+        }
+        (Ok(Err(e)), _) => store_answer(e, |code| Answer::Problem(code, None)),
+        (Err(_), _) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
 }
 
@@ -3597,7 +3978,7 @@ pub(crate) fn bundles(ds: &str, one: Option<u32>, console: &Console) -> Answer {
                 .bundles
                 .iter()
                 .find(|b| b.session == ds && b.seq == n)
-                .map(|b| json(200, &bundle_view(b))),
+                .map(|b| json(200, &bundle_detail(b))),
             None => e.session(ds).map(|_| {
                 json(
                     200,

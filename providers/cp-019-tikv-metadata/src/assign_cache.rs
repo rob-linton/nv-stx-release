@@ -11,6 +11,13 @@
 //!   one never loaded, and one whose last load failed (a scan error, a record that does not decode, a bound exceeded,
 //!   or a producer recorded twice across records) all answer `None` / `false`: every append is then refused with the
 //!   adapter's one uniform `BIL_EVIDENCE_REJECTED`, with no new detail;
+//! - (S4.21 5b-2, pilot review HIGH) the two halves fail apart: a load whose ServiceAssignment half fails drops the
+//!   whole snapshot, but one whose TelemetryAssignment half alone fails (a scan error, a record that does not decode,
+//!   the bound, or a producer recorded twice, as a half-finished `own_producer` convergence leaves it) keeps the
+//!   ServiceAssignment half with producers marked not loaded. Every method-7 fact (`assigned_scope`, `producer_of`,
+//!   `is_assigned`) still needs both halves, so appends stay refused; only `is_ingress_member` answers from the
+//!   ServiceAssignment half, so C2 `OwnMeterProducer` still reaches `own_producer::own_lb_producer`, which reads the
+//!   records itself and converges them. Both halves share the snapshot's age bound;
 //! - only ACTIVE rows of role `ingress` (SEAM-11 DeploymentRole 1, nv-stx-lb) count; `assigned_scope` matches the
 //!   peer's node to the row's member and the namespace to the key's, and the tenant comes from the key. One namespace
 //!   under two tenants (which no correct store holds) answers `None`.
@@ -47,15 +54,21 @@ pub const MAX_SERVICE_ROWS: u32 = 16_384;
 /// The most TelemetryAssignment records one load reads (each holds at most 4096 producers).
 pub const MAX_TELEMETRY_RECORDS: u32 = 256;
 
+/// The ServiceAssignment half: `(member node, namespace)` → the key's tenant, ACTIVE `ingress` rows only; `None` for a
+/// namespace two tenants' rows name.
+type Assigned = BTreeMap<([u8; 16], [u8; 16]), Option<TenantId>>;
+/// The TelemetryAssignment half: `(node, kind, index)` → the recorded ProducerId.
+type Producers = BTreeMap<([u8; 16], u8, u16), ProducerId>;
+
 /// One loaded snapshot of both families.
 struct Loaded {
     /// When the load that filled it started (monotonic).
     at: Instant,
-    /// `(member node, namespace)` → the key's tenant, ACTIVE `ingress` rows only; `None` for a namespace two tenants'
-    /// rows name.
-    assigned: BTreeMap<([u8; 16], [u8; 16]), Option<TenantId>>,
-    /// `(node, kind, index)` → the recorded ProducerId.
-    producers: BTreeMap<([u8; 16], u8, u16), ProducerId>,
+    /// The ServiceAssignment half.
+    assigned: Assigned,
+    /// The TelemetryAssignment half; `None` when that half of this load failed (every producer fact then answers
+    /// nothing).
+    producers: Option<Producers>,
 }
 
 /// The acceptance facts from the assignment records over store `S` (module docs).
@@ -97,15 +110,28 @@ impl<S: AssignmentStore> RecordAcceptance<S> {
         self
     }
 
-    /// Loads both families and replaces the snapshot. On any failure the snapshot is dropped (every answer `None`
-    /// until a later load succeeds) and the failure is logged and returned.
+    /// Loads both families and replaces the snapshot. A failure of the ServiceAssignment half drops the snapshot
+    /// (every answer `None` until a later load succeeds); a failure of the TelemetryAssignment half alone keeps the
+    /// ServiceAssignment half with producers not loaded (module docs). Either failure is logged and returned.
     ///
     /// # Errors
     /// The store's failure class; `MD_BOUND_EXCEEDED` past [`MAX_SERVICE_ROWS`] or [`MAX_TELEMETRY_RECORDS`];
     /// `MD_VALUE_MALFORMED` for a record that does not decode or a producer recorded twice.
     pub async fn refresh(&self) -> Result<(), MdError> {
-        let (snapshot, outcome) = match self.load(Instant::now()).await {
-            Ok(l) => (Some(l), Ok(())),
+        let at = Instant::now();
+        let (snapshot, outcome) = match self.load_assigned().await {
+            Ok(assigned) => match self.load_producers().await {
+                Ok(p) => (Some((assigned, Some(p))), Ok(())),
+                Err(e) => {
+                    // SEAM-03 INV-MD-19: producers not loaded answer nothing, never a stale map; the ServiceAssignment
+                    // half stays so OwnMeterProducer can still reach the records and converge them
+                    tracing::warn!(
+                        code = %e.code(),
+                        "md.assign_cache: TelemetryAssignment records not loaded; meter appends are refused until a load succeeds"
+                    );
+                    (Some((assigned, None)), Err(e))
+                }
+            },
             Err(e) => {
                 tracing::warn!(
                     code = %e.code(),
@@ -116,12 +142,17 @@ impl<S: AssignmentStore> RecordAcceptance<S> {
         };
         // a poisoned lock is never read again: `with_current` then answers nothing
         if let Ok(mut slot) = self.loaded.write() {
-            *slot = snapshot;
+            *slot = snapshot.map(|(assigned, producers)| Loaded {
+                at,
+                assigned,
+                producers,
+            });
         }
         outcome
     }
 
-    async fn load(&self, at: Instant) -> Result<Loaded, MdError> {
+    /// The ServiceAssignment half: `(member node, namespace)` → tenant, ACTIVE `ingress` rows only.
+    async fn load_assigned(&self) -> Result<Assigned, MdError> {
         let mut assigned = BTreeMap::new();
         for (key, value) in self
             .scan_family(service_assignment_prefix(), MAX_SERVICE_ROWS)
@@ -143,6 +174,11 @@ impl<S: AssignmentStore> RecordAcceptance<S> {
                 })
                 .or_insert(tenant);
         }
+        Ok(assigned)
+    }
+
+    /// The TelemetryAssignment half: `(node, kind, index)` → the recorded ProducerId.
+    async fn load_producers(&self) -> Result<Producers, MdError> {
         let mut producers = BTreeMap::new();
         let mut ids = BTreeMap::new();
         for (key, value) in self
@@ -166,11 +202,7 @@ impl<S: AssignmentStore> RecordAcceptance<S> {
                 }
             }
         }
-        Ok(Loaded {
-            at,
-            assigned,
-            producers,
-        })
+        Ok(producers)
     }
 
     /// Every row of the family starting `prefix`, at most `max`: one scan of `max + 1` so a larger family is seen and
@@ -199,8 +231,14 @@ impl<S> RecordAcceptance<S> {
         f(loaded)
     }
 
+    /// [`Self::with_current`] for a method-7 fact: also `None` while the producers are not loaded, so a TelemetryAssignment
+    /// half that failed refuses every append (only `is_ingress_member` reads the ServiceAssignment half alone).
+    fn with_complete<T>(&self, f: impl FnOnce(&Loaded) -> Option<T>) -> Option<T> {
+        self.with_current(|l| l.producers.as_ref().and_then(|_| f(l)))
+    }
+
     fn scope_of(&self, node: &NodeId, namespace: &NamespaceId) -> Option<NamespaceScope> {
-        self.with_current(|l| {
+        self.with_complete(|l| {
             let tenant = (*l.assigned.get(&(*node.as_bytes(), *namespace.as_bytes()))?)?;
             Some(NamespaceScope {
                 tenant,
@@ -222,7 +260,26 @@ impl<S: Send + Sync> crate::lb_adapter::MeterAcceptance for RecordAcceptance<S> 
     }
 
     fn producer_of(&self, node: &NodeId, kind: u8, index: u16) -> Option<ProducerId> {
-        self.with_current(|l| l.producers.get(&(*node.as_bytes(), kind, index)).copied())
+        self.with_complete(|l| {
+            l.producers
+                .as_ref()?
+                .get(&(*node.as_bytes(), kind, index))
+                .copied()
+        })
+    }
+
+    fn is_ingress_member(&self, node: &NodeId) -> bool {
+        // SEAM-03 INV-MD-61: (S4.21 5b-2) at least one ACTIVE ingress row names the node, whatever its namespace (a
+        // namespace two tenants' rows name still counts: the node is assigned either way). (Pilot review HIGH) It reads
+        // the ServiceAssignment half alone, within the age bound, so a TelemetryAssignment half that does not load
+        // (a half-finished convergence) never stops OwnMeterProducer from converging it
+        self.with_current(|l| {
+            l.assigned
+                .range((*node.as_bytes(), [0u8; 16])..=(*node.as_bytes(), [0xFF; 16]))
+                .next()
+                .map(|_| ())
+        })
+        .is_some()
     }
 }
 

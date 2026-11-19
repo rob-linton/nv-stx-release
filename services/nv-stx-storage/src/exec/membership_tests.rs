@@ -1024,6 +1024,9 @@ fn s623_m6a_release_after_floor_and_self_fence_bound() {
     assert!(check_release_after(59_999, DEFAULT_TTL_MS).is_err());
     assert!(check_release_after(68_000, 58_999).is_ok());
     assert!(check_release_after(67_999, 58_999).is_err());
+    // q150 P3-2: the floor itself is 60 s, and nothing below it is taken
+    assert_eq!(super::membership::RELEASE_AFTER_MIN_MS, 60_000);
+    assert!(check_release_after(0, DEFAULT_TTL_MS).is_err());
 }
 
 /// A lease row its release fenced: the acquire answers Fenced; the rejoin takes generation 6 and records the FINAL

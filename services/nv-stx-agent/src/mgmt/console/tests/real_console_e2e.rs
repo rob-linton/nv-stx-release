@@ -1715,6 +1715,7 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
         // WP-D1-11: dev.faults.arm is listed on every build (without dev-failpoints it answers unsupported_feature)
         serde_json::json!({
             "ops": [
+                "dev.bundles.capture",
                 "dev.capabilities.get",
                 "dev.dumps.capture",
                 "dev.dumps.fetch",

@@ -795,6 +795,16 @@ impl Flat {
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
                 }
+                Some(Details::MgtSystemIngressGroupUpdated(x)) => {
+                    let p = f.m("details.mgt_system_ingress_group_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}ingress_group_id"), &x.ingress_group_id);
+                    f.u(&format!("{p}prior_revision"), x.prior_revision);
+                    f.u(&format!("{p}new_revision"), x.new_revision);
+                    f.t(&format!("{p}created"), x.created);
+                }
                 Some(Details::KmsUnsealShareSubmitted(x)) => {
                     let p = f.m("details.kms_unseal_share_submitted");
                     if let Some(c) = &x.common {
@@ -957,6 +967,38 @@ impl Flat {
                     f.b(&format!("{p}artifact"), &x.artifact);
                     f.u(&format!("{p}generation"), x.generation);
                     f.s(&format!("{p}code"), &x.code);
+                }
+                Some(Details::ExtJobFinished(x)) => {
+                    let p = f.m("details.ext_job_finished");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.e(&format!("{p}outcome"), x.outcome);
+                    f.s(&format!("{p}outcome_code"), &x.outcome_code);
+                    f.u(&format!("{p}lease_fence"), x.lease_fence);
+                    f.u(&format!("{p}attempts"), u64::from(x.attempts));
+                    f.u(&format!("{p}replays"), u64::from(x.replays));
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.b(&format!("{p}input_commit_id"), &x.input_commit_id);
+                    f.b(&format!("{p}output_generation"), &x.output_generation);
+                }
+                Some(Details::ExtHookDenied(x)) => {
+                    let p = f.m("details.ext_hook_denied");
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.s(&format!("{p}refusal_code"), &x.refusal_code);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
+                    f.t(&format!("{p}overflow"), x.overflow);
+                }
+                Some(Details::ExtJobReplayed(x)) => {
+                    let p = f.m("details.ext_job_replayed");
+                    f.b(&format!("{p}job_id"), &x.job_id);
+                    f.s(&format!("{p}hook"), &x.hook);
+                    f.u(&format!("{p}replays"), u64::from(x.replays));
+                    f.u(&format!("{p}lease_fence"), x.lease_fence);
+                    f.s(&format!("{p}last_outcome_code"), &x.last_outcome_code);
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
                 }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
