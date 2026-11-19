@@ -353,6 +353,44 @@ fn kms2e_ii_a2_a_differing_inner_hop_is_a_violation_and_nothing_is_forwarded() {
     }
 }
 
+/// S4.20 P1b-3b (SEAM-03 owner nv-stx5's C5, P1b-3a's open item). DENY, each a protocol violation with nothing
+/// forwarded: a routed nested `metadata.dispatch` naming another tenant's chain, the route's tenant with another
+/// namespace, the namespace dropped, and no chain at all. ALLOW: the open dispatch's own chain, byte for byte, is
+/// relayed.
+#[test]
+fn s420_p1b3b_a_routed_metadata_dispatch_carries_the_open_dispatchs_chain() {
+    let o = outer();
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut other_tenant = inner_of(&o);
+    other_tenant.target_chain[0].id = vec![0x62; 16];
+    cases.push(("another tenant's chain", other_tenant.encode_to_vec()));
+    let mut other_ns = inner_of(&o);
+    other_ns.target_chain[1].id = vec![0x63; 16];
+    cases.push(("another namespace", other_ns.encode_to_vec()));
+    let mut dropped = inner_of(&o);
+    dropped.target_chain.pop();
+    cases.push(("the namespace dropped", dropped.encode_to_vec()));
+    let mut none = inner_of(&o);
+    none.target_chain.clear();
+    cases.push(("no chain", none.encode_to_vec()));
+    for (why, bytes) in cases {
+        let (_, h, s) = run_with(vec![bytes], Ok(stored()));
+        assert!(
+            matches!(h.relayed.lock().unwrap()[0], NestedAnswer::Violation(_)),
+            "{why}"
+        );
+        assert!(
+            s.forwards.lock().unwrap().is_empty(),
+            "{why}: nothing forwarded"
+        );
+    }
+    let same = inner_of(&o);
+    assert_eq!(same.target_chain, o.target_chain);
+    let (r, _, s) = run_with(vec![same.encode_to_vec()], Ok(stored()));
+    assert_eq!(r.unwrap(), Routed::Ok(200, b"{}".to_vec(), Some(2)));
+    assert_eq!(s.forwards.lock().unwrap().len(), 1, "the same chain passes");
+}
+
 /// A relay that reached no storage answers `ERR_DEPENDENCY_UNAVAILABLE` (the queue full, or nothing sent); one whose
 /// outcome is unknown answers `ERR_OUTCOME_UNKNOWN`.
 #[test]

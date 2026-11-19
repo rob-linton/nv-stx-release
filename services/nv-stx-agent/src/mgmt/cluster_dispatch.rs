@@ -167,12 +167,16 @@ pub(crate) fn repository_key_ok(key: &str) -> bool {
 /// dispatch's byte for byte (else a protocol violation, the session closed); the request is `backup.repository.get`
 /// (else a violation); its body names a 32-hex `dest_id`, a `RepositoryId` and a key of §3.10.1's shape (else
 /// `ERR_MALFORMED_MESSAGE`, nothing sent). `None` when it may be relayed.
+/// Whether the nested request `body` carries `own_chain`, the open dispatch's verified target chain, byte for byte.
+fn same_chain(body: &[u8], own_chain: &[Vec<u8>]) -> bool {
+    dispatch::target_chain_fields(body).is_ok_and(|c| {
+        c.len() == own_chain.len() && c.iter().zip(own_chain).all(|(a, b)| *a == b.as_slice())
+    })
+}
+
 fn repository_get_refusal(body: &[u8], own_chain: &[Vec<u8>]) -> Option<NestedAnswer> {
     // the B3a inner-hop ruling: target_chain must equal the outer's byte for byte
-    let same_chain = dispatch::target_chain_fields(body).is_ok_and(|c| {
-        c.len() == own_chain.len() && c.iter().zip(own_chain).all(|(a, b)| *a == b.as_slice())
-    });
-    if !same_chain {
+    if !same_chain(body, own_chain) {
         tracing::warn!("cluster dispatch: a repository read for another target; session closed");
         return Some(NestedAnswer::Violation(
             "a nested repository read for another target",
@@ -463,6 +467,16 @@ impl ClusterDispatch {
             };
             if repository_get && let Some(answer) = repository_get_refusal(n.body, &own_chain) {
                 return answer;
+            }
+            // SEAM-17 INV-MGT-08: (S4.20 P1b-3b; SEAM-03 owner nv-stx5's C5) a routed metadata.dispatch carries the open
+            // dispatch's verified target chain byte for byte, as repository.get does: a handler never names another
+            // tenant or namespace than the route's. A host tick is exempt (its own relay, provider_tick.rs: the tick
+            // has no chain and storage checks its served set)
+            if !repository_get && !same_chain(n.body, &own_chain) {
+                tracing::warn!(
+                    "cluster dispatch: a metadata.dispatch for another target; session closed"
+                );
+                return NestedAnswer::Violation("a nested metadata.dispatch for another target");
             }
             // nv-stx's CP-005 verify-ids ruling, condition 3 (S4.18 B5): inside a verify or a policy get the scope is
             // the one policy read (and, in a verify only, 0x0102); that read exists nowhere else. Anything else broke
