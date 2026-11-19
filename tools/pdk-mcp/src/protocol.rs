@@ -513,7 +513,10 @@ fn classify(msg: Value) -> Action {
                                      dev_runs_cancel, which mark a build or run record cancelled. The record tools \
                                      only RECORD in the console what the tooling already did or asks the off-card \
                                      runner to do: none builds, captures, bootstraps, runs or touches a card, and \
-                                     dev_os_actions_report performs nothing on the card. Four reach a card. \
+                                     dev_os_actions_report performs nothing on the card. The one exception is \
+                                     dev_bundles_create in an active session: the console then READS each bundle \
+                                     card (dev.bundles.capture; nothing on the card changes) to capture the bundle. \
+                                     Four reach a card. \
                                      dev_faults_create and dev_faults_remove: they ARM and DISARM a failpoint \
                                      fault on a card the session pinned, through the console, and an armed fault \
                                      delays, fails, kills or crashes what passes it until it ends. \

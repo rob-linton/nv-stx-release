@@ -257,6 +257,78 @@ pub(crate) fn decide_timed(
     }
 }
 
+/// (S5.8 slice 2; nv-stx7's write-mint conditions 1 and 3 and approved design) The System decision of one write, sealed:
+/// storage, the evaluator, decides `rq` on the rows it read ([`decide_timed`], unchanged) and seals its `ALLOW` as the
+/// typed [`SystemWriteAllow`] the write's kernel mint consumes, naming the principal at the request's state generation
+/// and the ONE System binding that granted, with that `0x06` row's record revision as read (the write's transaction
+/// locks both and writes nothing if either moved). Only a grant on a binding is sealed: the system-home root's implicit
+/// `system.infrastructure-admin` names no binding, so it is not counted here (`system_root` is never passed), and a
+/// root with no binding of its own is refused like any principal without one.
+///
+/// # Errors
+/// The decision that is not a sealed allow, for the caller to render (`super_admin_answer`'s mapping): `Ok(Concealed)`
+/// (no system-home principal, no granting binding, or an allow that names no decided state), `Ok(Stale)`,
+/// `Ok(Unavailable(_))` or `Err(TimeUntrusted)`.
+// SEAM-14 INV-AUZ-22: only an explicit allow on a binding is sealed, never a bool
+pub(crate) fn decide_write(
+    rq: &SystemEvaluateRequest,
+    facts: &SystemAuthzFacts,
+    now: Option<&wire::ServedTime>,
+) -> Result<nv_stx_types::context::SystemWriteAllow, Result<SystemAnswer, TimeUntrusted>> {
+    match decide_timed(rq, facts, now, None) {
+        Ok(SystemAnswer::Allow { .. }) => {}
+        other => return Err(other),
+    }
+    let held: Vec<HeldBinding> = facts
+        .bindings
+        .iter()
+        .filter_map(|v| held_binding(&v.record, rq))
+        .collect();
+    let grounds = |at_ns: u64, bindings: &[HeldBinding]| match system_permission(
+        rq.principal,
+        PrincipalHome::System,
+        false,
+        &rq.action,
+        bindings,
+        at_ns,
+    ) {
+        Permission::Allow(nv_stx_auth::rbac::Grounds::Binding(b)) => Some(b),
+        _ => None,
+    };
+    let timeless: Vec<HeldBinding> = held.iter().filter(|h| !time_limited(h)).cloned().collect();
+    // the binding decide_timed allowed on: a timeless one needs no clock; a time-limited one counts only when the same
+    // binding grants at both ends of the qualified reading (decide_timed already refused an untrusted time)
+    let binding = grounds(0, &timeless).or_else(|| {
+        let t = now?;
+        let lower = grounds(t.lower_ms.saturating_mul(1_000_000), &held)?;
+        let upper = grounds(t.upper_ms.saturating_mul(1_000_000), &held)?;
+        (lower == upper).then_some(lower)
+    });
+    let Some(binding) = binding else {
+        return Err(Ok(concealed(Reason::NoGrant)));
+    };
+    let Some(binding_revision) = facts
+        .bindings
+        .iter()
+        .find(|v| v.record.binding_id.as_slice() == binding.as_bytes().as_slice())
+        .map(|v| v.revision)
+    else {
+        return Err(Ok(concealed(Reason::NoGrant)));
+    };
+    nv_stx_kernel::authority::seal_system_write_allow(nv_stx_types::context::SystemWriteAllowFacts {
+        action: rq.action.clone(),
+        cluster: rq.cluster,
+        principal: rq.principal,
+        principal_state_generation: rq.principal_state_generation.get(),
+        binding,
+        binding_revision,
+    })
+    .map_err(|e| {
+        tracing::warn!(refusal = ?e, "SCC evaluate (system write): the allow names no decided state");
+        Ok(concealed(Reason::NoGrant))
+    })
+}
+
 /// `b` as the evaluator reads it: an `Active` System-scope binding whose subject is the request's principal, its ID,
 /// role and conditions parsed whole; anything else (Revoked, another principal's, a group's, another scope, a field
 /// that does not parse) is `None` and grants nothing (nv-stx5's item (e): the Active filtering is here).

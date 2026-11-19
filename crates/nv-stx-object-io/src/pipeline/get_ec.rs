@@ -419,7 +419,7 @@ async fn read_stripe<Sn: StripeRows>(
             let s = entries
                 .first()
                 .and_then(Option::as_ref)
-                .and_then(|v| super::expected_from_directory(&v.record, true).ok())
+                .and_then(|v| super::expected_from_directory(&v.record, true, false).ok())
                 .is_some_and(|x| super::sealed_repr(&x.facts().repr));
             // S4.12b C2: the scrub's descriptor is authenticated as its members say the stripe is (a stripped tag on a
             // sealed stripe, or an injected one on a raw stripe, is the same integrity failure a GET gets)
@@ -447,7 +447,7 @@ async fn read_stripe<Sn: StripeRows>(
         });
         // a plain stripe's members are raw; a sealed stripe's data members are sealed (S4.12b C1) and its parity raw
         let data_sealed = sealed && i < usize::from(d.k);
-        let Ok(expected) = expected_from_directory(&e, data_sealed) else {
+        let Ok(expected) = expected_from_directory(&e, data_sealed, false) else {
             unusable(&raw, "a member's directory entry is unusable");
             return Ok(None);
         };

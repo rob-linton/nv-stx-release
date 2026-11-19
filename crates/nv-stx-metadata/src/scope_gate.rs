@@ -302,6 +302,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::FeedDelivery
             | ScopePurpose::IngressGroups
+            | ScopePurpose::IngressGroupsWrite
             | ScopePurpose::InstallationAdmin
             | ScopePurpose::LbAdapter
             | ScopePurpose::LimitsAdmin
@@ -503,6 +504,22 @@ pub fn family_admitted(
         return domain == DomainClass::Infrastructure
             && family == FAMILY_INGRESS_GROUP
             && op == Get;
+    }
+    if purpose == ScopePurpose::IngressGroupsWrite {
+        // SEAM-03 INV-MD-02: (S5.8 slice 2, nv-stx5's rulings (A) and the 0x04 guard, nv-stx7's binding lock) the
+        // infrastructure IngressGroup 0x0B by point get (for update) and put (narrowed to compare-and-put by
+        // `ScopeGate::put`), and point gets of the grant principal's 0x04 and the decided System 0x06 (`ScopeGate`
+        // pins each to one exact key); never the audit families 0x20-0x22 (the joined AdminAudit scope's), no range
+        // read, no delete, nothing else
+        return match domain {
+            DomainClass::Infrastructure => {
+                family == FAMILY_INGRESS_GROUP && matches!(op, Get | Put)
+            }
+            DomainClass::Administrative => {
+                matches!(family, FAMILY_PRINCIPAL | FAMILY_ROLE_BINDING) && op == Get
+            }
+            _ => false,
+        };
     }
     if purpose == ScopePurpose::RoleBindingRead {
         // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 4 (b)-(d)) read only: the System
@@ -1029,6 +1046,20 @@ impl ScopeGate {
             };
             authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
         }
+        // SEAM-03 INV-MD-02: (S5.8 slice 2, the 0x04 guard and nv-stx7's binding lock) exactly the grant principal's
+        // system-home 0x04 and the decided System 0x06, built from the verified scope alone; a scope with no facts (no
+        // product constructor builds one) gets neither, so it reaches no administrative row
+        if scope.purpose() == ScopePurpose::IngressGroupsWrite
+            && let Some(f) = scope.ingress_write()
+        {
+            let principal = PrincipalKey {
+                home: None,
+                principal: f.principal,
+            };
+            authz_exact.push((FAMILY_PRINCIPAL, principal.encode(scope)?));
+            let binding = crate::authority::RoleBindingKey { binding: f.binding };
+            authz_exact.push((FAMILY_ROLE_BINDING, binding.encode(scope)?));
+        }
         if is_system_role_binding_admin(scope) {
             // SEAM-03 INV-MD-02: (S4.2-C) the actor's and the subject's system-home 0x04 and the first-grant marker,
             // each built from the verified scope alone
@@ -1363,6 +1394,18 @@ impl ScopeGate {
             };
             return if exact { Ok(()) } else { Err(violation()) };
         }
+        // SEAM-03 INV-MD-02: (S5.8 slice 2) one group's exact 0x0B key, and the two administrative rows by their exact
+        // keys only (another principal's 0x04, another binding's or a tenant's 0x06 is refused)
+        if self.purpose == ScopePurpose::IngressGroupsWrite {
+            let exact = match family {
+                FAMILY_INGRESS_GROUP => exact_ingress_group_key(key),
+                _ => self
+                    .authz_exact
+                    .iter()
+                    .any(|(f, k)| *f == family && k.as_slice() == key),
+            };
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
         // SEAM-03 INV-MD-02: (S5.8 slice 1, item 3 (b)) one group's exact infrastructure 0x0B key
         if self.purpose == ScopePurpose::IngressGroups {
             return if exact_ingress_group_key(key) {
@@ -1634,6 +1677,11 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's ruling Q3 (a) and (d)) a session and its index are inserted, never
         // overwritten: an existing 0x29 (another session under the same hash) or 0x28 refuses the commit
         if self.purpose == ScopePurpose::ClusterSessionIssue && expected != Some(None) {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-16: (S5.8 slice 2, nv-stx5's ruling (D)) a group is written only by compare-and-put: created
+        // expected absent, replaced at the revision this transaction read; never a plain put
+        if self.purpose == ScopePurpose::IngressGroupsWrite && expected.is_none() {
             return Err(violation());
         }
         // SEAM-03 INV-MD-16: (S4.21 cluster logout, nv-stx5's conditions 1 and 2 and nv-stx7's condition 2 of 16
@@ -1912,7 +1960,9 @@ impl ScopeGate {
             | ScopePurpose::LbAdapter
             // (S5.8 slice 1) both read scopes write nothing
             | ScopePurpose::RoleBindingRead
-            | ScopePurpose::IngressGroups => Err(violation()),
+            | ScopePurpose::IngressGroups
+            // (S5.8 slice 2) the write's commit is self-marked (the dispatch's CommitId)
+            | ScopePurpose::IngressGroupsWrite => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
