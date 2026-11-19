@@ -33,7 +33,7 @@ pub mod bed_audit;
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;
 /// S5.8 slice 1 part J: the bed's IngressGroup `0x0B` and System RoleBinding `0x06` seeds, with the system principal's
-/// login rows (`0x05`, `0x25`): only with `bed-config-source`.
+/// login rows (`0x05`, `0x25`), and (S2.9) a second tenant's rows with its root's login: only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_system_seed;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).

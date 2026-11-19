@@ -3462,6 +3462,21 @@ pub struct TenantRecordKey {
     pub tenant: TenantId,
 }
 
+impl TenantRecordKey {
+    /// The key bytes, with no scope check: a store read or write goes through [`RecordKey::encode`] (the bed seed
+    /// tools write raw rows with these bytes).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the key codec.
+    pub fn key_bytes(&self) -> Result<Vec<u8>, MdError> {
+        Ok(KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*self.tenant.as_bytes()),
+            FAMILY_TENANT_RECORD,
+        )?
+        .finish()?)
+    }
+}
+
 impl RecordKey for TenantRecordKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row;
@@ -3469,11 +3484,7 @@ impl RecordKey for TenantRecordKey {
         if !profile_admin_of(scope, &self.tenant) && bootstrap_tenant(scope) != Some(&self.tenant) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        Ok(KeyBuf::administrative(
-            crate::key::AdminScope::Tenant(*self.tenant.as_bytes()),
-            FAMILY_TENANT_RECORD,
-        )?
-        .finish()?)
+        self.key_bytes()
     }
 }
 
@@ -3552,16 +3563,27 @@ pub struct TenantNameIndexKey {
     pub name: nv_stx_types::name::TenantName,
 }
 
+impl TenantNameIndexKey {
+    /// The key bytes, with no scope check: a store read or write goes through [`RecordKey::encode`] (the bed seed
+    /// tools write raw rows with these bytes).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the key codec.
+    pub fn key_bytes(&self) -> Result<Vec<u8>, MdError> {
+        let mut k =
+            KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_TENANT_NAME_INDEX)?;
+        k.esc(self.name.as_str().as_bytes());
+        Ok(k.finish()?)
+    }
+}
+
 impl RecordKey for TenantNameIndexKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: (P9 9b-3) the tenant-rows bootstrap scope alone names a tenant-name row
         if bootstrap_tenant(scope).is_none() {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        let mut k =
-            KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_TENANT_NAME_INDEX)?;
-        k.esc(self.name.as_str().as_bytes());
-        Ok(k.finish()?)
+        self.key_bytes()
     }
 }
 
@@ -3748,6 +3770,18 @@ impl RecordKey for PrincipalKey {
         {
             cluster_session_scope(scope)?;
         }
+        self.key_bytes()
+    }
+}
+
+impl PrincipalKey {
+    /// The key bytes, `01 20 01 ‖ tenant ‖ 04 ‖ principal_id` (or `01 20 00 04 ‖ …` for a System home), with no scope
+    /// check: a store read or write goes through [`RecordKey::encode`] (the bed seed tools write raw rows with these
+    /// bytes).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the key codec.
+    pub fn key_bytes(&self) -> Result<Vec<u8>, MdError> {
         let admin = match self.home {
             None => crate::key::AdminScope::System,
             Some(t) => crate::key::AdminScope::Tenant(*t.as_bytes()),
