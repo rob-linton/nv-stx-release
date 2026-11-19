@@ -1597,7 +1597,7 @@ fn a_production_build_refuses_producer_fields_and_accepts_append() {
 }
 
 /// SEAM-25 owner ruling B2 (INV-BIL-30): a production build has no producer assignment input, so the `metering` table's
-/// producer fields are unknown keys and nothing is ever counted there.
+/// producer fields are unknown keys (S4.21 5b-2b: its producer comes only from storage's `OwnMeterProducer` answer).
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
 fn a_production_build_refuses_the_metering_table() {

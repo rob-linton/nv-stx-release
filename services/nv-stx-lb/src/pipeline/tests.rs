@@ -289,7 +289,7 @@ fn pipeline_clocked(
         direct_read: None,
         gate: None,
         stage: super::stage::LbStage::default(),
-        metering: None,
+        metering: super::metering::MeterSlot::default(),
         s3_metrics: Arc::new(super::s3_metrics::S3RequestMetrics::new()),
         warns: &super::warn_gate::PRE_AUTH,
         probe: Probe::default(),
@@ -12642,7 +12642,7 @@ fn answers_metered(
     let m = Arc::clone(&metering);
     let (out, _, _) = with_streams(&c, storage, sc, async move |client| {
         let mut p = pipeline(directory(NAME), true, client);
-        p.metering = Some(m);
+        p.metering = super::metering::MeterSlot::fixed(Some(m));
         let mut out = Vec::new();
         let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
         for head in reqs {
@@ -12801,7 +12801,7 @@ fn s420_the_lb_appends_a_counted_request_as_the_pinned_golden() {
                 }),
                 tokio::runtime::Handle::current(),
             ));
-            p.metering = Some(Arc::clone(&mm));
+            p.metering = super::metering::MeterSlot::fixed(Some(Arc::clone(&mm)));
             let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             let a = Box::pin(p.answer(
@@ -12855,6 +12855,256 @@ fn s420_the_lb_appends_a_counted_request_as_the_pinned_golden() {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
+    );
+}
+
+// ---- S4.21 5b-2b: the product wiring (`metering::own::start`) over a real session to the storage double -------------
+
+/// Fast pacing: 10 ms doubling to 40 ms, watched every 5 ms, a lasting refusal 3 in a row over 30 ms.
+const OWN_FAST: super::metering::own::Timing = super::metering::own::Timing {
+    first: Duration::from_millis(10),
+    max: Duration::from_millis(40),
+    watch: Duration::from_millis(5),
+    refusals: 3,
+    refusal_span: Duration::from_millis(30),
+};
+
+/// Waits (bounded, 10 s) until `cond` holds.
+async fn own_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// One signed HeadBucket of the owner through `p`: its status.
+async fn own_head(p: &Pipeline) -> u16 {
+    let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+    let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+    Box::pin(p.answer(
+        &facts(NAME),
+        &signed("HEAD", "/own", &[]),
+        Root::unsampled(mint()),
+        deadline,
+        false,
+        &mut conn,
+    ))
+    .await
+    .response
+    .status
+}
+
+/// The producer state directory of one test.
+fn own_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("nvstx-lb-pown-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// S4.21 5b-2b, fail closed: the product wiring over a storage that keeps answering method 15 `BIL_EVIDENCE_REJECTED`
+/// (the lb is not assigned yet): no producer is installed, the owner's HeadBucket is still served 200 (no request
+/// waits on metering), and no checkpoint is appended. Every method-15 envelope passed the acceptor's own
+/// `validate_meta_envelope` (no scope).
+#[test]
+fn s421_product_wiring_no_answer_no_metering_and_s3_still_served() {
+    let d = Arc::new(world());
+    let (mut c, storage) = case("p-own-none");
+    c.inputs = c.inputs.with_meter_checkpoint();
+    let mut sc = script(&storage, &d);
+    sc.meter_checkpoint = true;
+    let dd = Arc::clone(&d);
+    let dir = own_dir("none");
+    let ((status, installed), _, report) = with_streams(&c, storage, sc, async move |client| {
+        let mut p = pipeline(directory(NAME), true, client);
+        p.metering = super::metering::own::start(
+            p.meta.clone(),
+            p.endpoints.clone(),
+            p.config_generation,
+            None,
+            dir,
+            true,
+            OWN_FAST,
+        );
+        own_until("two asks", || dd.calls(double::OWN_METER_PRODUCER) >= 2).await;
+        let status = own_head(&p).await;
+        (status, p.metering.get().is_some())
+    });
+    assert_eq!(status, 200, "served without a producer");
+    assert!(!installed, "no producer before an answer");
+    assert_eq!(
+        d.calls(double::APPEND_METER_CHECKPOINT),
+        0,
+        "nothing appended"
+    );
+    let asks: Vec<_> = report.meta.iter().filter(|s| s.method == 15).collect();
+    assert!(asks.len() >= 2);
+    assert!(asks.iter().all(|s| s.refused.is_none()), "{asks:?}");
+}
+
+/// S4.21 5b-2b, the S4.20 gate (XO, 17 November 2026; `metering.append` off, the default): the product wiring still
+/// asks method 15 and installs the answered producer, which counts the owner's HeadBucket (its cut seals one checkpoint
+/// of namespace A), but sends no method 7: the checkpoint is sealed, inspected and discarded (owner ruling B1).
+#[test]
+fn s421_product_wiring_with_append_off_counts_but_never_appends() {
+    let d = Arc::new(world());
+    d.own_answers.lock().unwrap().push(Ok(([0x5D; 16], 2)));
+    let (mut c, storage) = case("p-own-off");
+    c.inputs = c.inputs.with_meter_checkpoint();
+    let mut sc = script(&storage, &d);
+    sc.meter_checkpoint = true;
+    let dir = own_dir("off");
+    let ((status, id, appends, sealed), _, _) =
+        with_streams(&c, storage, sc, async move |client| {
+            let mut p = pipeline(directory(NAME), true, client);
+            p.metering = super::metering::own::start(
+                p.meta.clone(),
+                p.endpoints.clone(),
+                p.config_generation,
+                None,
+                dir,
+                false,
+                OWN_FAST,
+            );
+            own_until("the producer", || p.metering.get().is_some()).await;
+            let m = p.metering.get().unwrap();
+            let status = own_head(&p).await;
+            let sealed = m.cut(false, true);
+            // a flush, were one attached, runs on the runtime: give it the chance
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            (
+                status,
+                *m.producer_id().as_bytes(),
+                m.appends(),
+                sealed
+                    .iter()
+                    .map(|s| (s.namespace, s.series))
+                    .collect::<Vec<_>>(),
+            )
+        });
+    assert_eq!(status, 200);
+    assert_eq!(id, [0x5D; 16], "the answered producer");
+    assert!(!appends, "no appender with metering.append off");
+    assert_eq!(
+        sealed,
+        vec![(NamespaceId::from_bytes(A).unwrap(), 1)],
+        "the request was counted"
+    );
+    assert_eq!(
+        d.calls(double::OWN_METER_PRODUCER),
+        1,
+        "asked once, answered"
+    );
+    assert_eq!(d.calls(double::APPEND_METER_CHECKPOINT), 0, "no method 7");
+}
+
+/// S4.21 5b-2b end to end over the product wiring: method 15 refused once (not assigned yet), then answered producer
+/// 0x5E at index 3. A counted HeadBucket's checkpoint is appended with that producer (kind `LbRelay`). The double then
+/// refuses 0x5E's appends `BIL_EVIDENCE_REJECTED` (superseded by a racing storage node): after three refusals over the
+/// refusal span the lb asks again, is answered 0x5F at index 4, and the next checkpoint goes out with 0x5F.
+#[test]
+fn s421_product_wiring_appends_with_the_answered_producer_and_switches_on_lasting_refusals() {
+    use nv_stx_metadata::lb_adapter::wire::decode_append_meter_checkpoint;
+    let d = Arc::new(world());
+    d.own_answers.lock().unwrap().extend([
+        Err(nv_stx_errors::bil::BIL_EVIDENCE_REJECTED),
+        Ok(([0x5E; 16], 3)),
+        Ok(([0x5F; 16], 4)),
+    ]);
+    let (mut c, storage) = case("p-own-switch");
+    c.inputs = c.inputs.with_meter_checkpoint();
+    let mut sc = script(&storage, &d);
+    sc.meter_checkpoint = true;
+    let dd = Arc::clone(&d);
+    let dir = own_dir("switch");
+    let ((statuses, accepted), _, report) = with_streams(&c, storage, sc, async move |client| {
+        let bodies = || dd.meter_bodies.lock().unwrap().len();
+        let mut p = pipeline(directory(NAME), true, client);
+        p.metering = super::metering::own::start(
+            p.meta.clone(),
+            p.endpoints.clone(),
+            p.config_generation,
+            None,
+            dir,
+            true,
+            OWN_FAST,
+        );
+        own_until("the first producer", || p.metering.get().is_some()).await;
+        let first = p.metering.get().unwrap();
+        // 0x5E's first append is accepted ...
+        let mut statuses = vec![own_head(&p).await];
+        first.cut(false, true);
+        own_until("the first append", || bodies() >= 1).await;
+        own_until("its acknowledge", || {
+            first
+                .set()
+                .unappended(NamespaceId::from_bytes(A).unwrap())
+                .is_empty()
+        })
+        .await;
+        let accepted = !first.refused_long(1, Duration::ZERO);
+        // ... then refused: three in a row over the span
+        dd.meter_refused.lock().unwrap().push([0x5E; 16]);
+        for n in 2..=4 {
+            statuses.push(own_head(&p).await);
+            first.cut(false, true);
+            own_until("a refused append", || bodies() >= n).await;
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        own_until("the new producer", || {
+            p.metering
+                .get()
+                .is_some_and(|m| m.producer_id().as_bytes() == &[0x5F; 16])
+        })
+        .await;
+        drop(first);
+        let second = p.metering.get().unwrap();
+        statuses.push(own_head(&p).await);
+        let before = bodies();
+        second.cut(false, true);
+        own_until("the new producer's append", || bodies() > before).await;
+        (statuses, accepted)
+    });
+    assert!(statuses.iter().all(|s| *s == 200), "{statuses:?}");
+    assert!(accepted, "the first append was accepted");
+    let sent: Vec<_> = d
+        .meter_bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| decode_append_meter_checkpoint(b).expect("an append"))
+        .collect();
+    let lb_relay = nv_stx_billing::producer::ProducerKind::LbRelay.code();
+    assert!(sent.iter().all(|r| r.producer_kind == lb_relay));
+    let by = |id: u8| -> Vec<u16> {
+        sent.iter()
+            .filter(|r| r.producer_id.as_bytes() == &[id; 16])
+            .map(|r| r.producer_index)
+            .collect()
+    };
+    assert!(by(0x5E).len() >= 4, "{sent:?}");
+    assert!(by(0x5E).iter().all(|i| *i == 3), "the answered index");
+    let last = sent.last().unwrap();
+    assert_eq!(
+        (last.producer_id.as_bytes(), last.producer_index),
+        (&[0x5F; 16], 4),
+        "the appends switched to the new producer"
+    );
+    assert_eq!(
+        d.calls(double::OWN_METER_PRODUCER),
+        3,
+        "refused, answered, re-asked"
+    );
+    assert!(
+        report
+            .meta
+            .iter()
+            .filter(|s| s.method == 15)
+            .all(|s| s.refused.is_none() && s.namespace.is_empty()),
+        "every method-15 envelope unscoped and valid"
     );
 }
 
