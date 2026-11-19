@@ -34,9 +34,29 @@
 //! commit later. It is then served after the next restart, never before; since every journal entry only revokes, that
 //! errs towards revoking.
 //!
+//! **Members** (S5.4 P1, SEAM-13 INV-ID-40; [`members`]). The journal also carries member records: the group's
+//! founder, each member admitted by a voter plus a security-administrator approval, and each member removed. The
+//! leader admits through [`MemberControl::admit`]: it verifies nothing itself but takes a
+//! [`nv_stx_identity::member_approval::VerifiedMemberApproval`], runs the journal-state rules
+//! ([`members::check_admission`]), commits `MemberAdmitted` (every member re-checks the rules at apply), adds the
+//! candidate as a learner, waits (bounded) for it to catch up and promotes it to a voter; a replacement then commits
+//! `MemberRemoved` for the old member and drops it from the membership. A removed member's votes and appends are
+//! refused by [`store::RedbStateMachine::peer_allowed`], which every peer transport calls. A one-member development
+//! group has no peer transport: the admission record commits and the voter step stays **pending**, logged.
+//! **Single-member gate** (XO ruling on #3143): only the leader verifies an approval (the record carries its digest),
+//! so until the v2 `MemberAdmitted` record of S5.4 P3 (the COSE bytes, checked at apply under an admin key pinned in
+//! the journal) an admission is refused, before anything is proposed, whenever the group has a peer transport or the
+//! registry another member ([`members::Refusal::MultiMemberNeedsVerifiedRecord`], `ID_POLICY_UNAUTHORIZED`). Only a
+//! `#[cfg(test)]` switch lifts it, for the engine tests of the multi-member flow below. Several
+//! members in one process over the tests' in-memory network are engine evidence only; multi-card admission and the
+//! ceremony across cards are release-gate evidence (D24), never this module's.
+//!
 //! Nothing here logs an entry: only counts and log indices.
 
 pub(crate) mod codec;
+#[cfg(test)]
+mod member_tests;
+pub(crate) mod members;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -48,6 +68,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nv_stx_identity::member_approval::VerifiedMemberApproval;
 use nv_stx_identity::revocation::RevocationEntry;
 use openraft::error::{InstallSnapshotError, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
@@ -55,9 +76,10 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::{Config, EmptyNode, Raft, ServerState};
+use openraft::{ChangeMembers, Config, EmptyNode, Raft, ServerState};
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
+use self::members::{MemberRecord, Refusal, check_admission, is_member_record};
 use self::store::{LOG_FILE, RedbLogStore, RedbStateMachine, SM_FILE, SNAPSHOT_FILE};
 use super::{JournalError, decode_record, encode_record};
 
@@ -78,6 +100,8 @@ pub(crate) struct Applied {
     pub(crate) index: u64,
     /// Whether the state machine accepted the record (a refused record is not stored and never reaches the feed).
     pub(crate) accepted: bool,
+    /// (S5.4 P1) Why a member record was refused, when it decoded.
+    pub(crate) refusal: Option<members::Refusal>,
 }
 
 openraft::declare_raft_types!(
@@ -105,6 +129,8 @@ pub(crate) const APPEND_TIMEOUT: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Added to a wait on the journal's runtime beyond its own timeout (the channel's bound, should that runtime stop).
 const GRACE: Duration = Duration::from_secs(2);
+/// (S5.4 P1) How long an admission waits for its candidate, added as a learner, to catch up with the leader's log.
+pub(crate) const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The openraft configuration of a journal member.
 pub(crate) fn journal_config() -> Result<Config, JournalError> {
@@ -297,6 +323,11 @@ pub(crate) struct ReplicatedJournal {
     trust_domain: String,
     cluster_id: [u8; 16],
     timeout: Duration,
+    /// (S5.4 P1) This member's raft node.
+    node: u64,
+    /// (S5.4 P1) Whether the group has a peer transport (none in a one-member development group: an admission's voter
+    /// step stays pending).
+    peers: bool,
 }
 
 impl fmt::Debug for ReplicatedJournal {
@@ -370,6 +401,8 @@ impl ReplicatedJournal {
             trust_domain: trust_domain.to_owned(),
             cluster_id,
             timeout: APPEND_TIMEOUT,
+            node: SINGLE_MEMBER,
+            peers: false,
         };
         let entries = match j.committed() {
             Ok(entries) => entries,
@@ -395,6 +428,7 @@ impl ReplicatedJournal {
         cluster_id: [u8; 16],
         timeout: Duration,
     ) -> ReplicatedJournal {
+        let node = member.raft.metrics().borrow().id;
         ReplicatedJournal {
             member: Some(member),
             handle,
@@ -402,7 +436,28 @@ impl ReplicatedJournal {
             trust_domain: trust_domain.to_owned(),
             cluster_id,
             timeout,
+            node,
+            peers: true,
         }
+    }
+
+    /// (S5.4 P1) The member-admission handle of this member (module docs, "Members"); valid while the journal is open.
+    ///
+    /// # Errors
+    /// The journal is closed.
+    pub(crate) fn members(&self) -> Result<MemberControl, JournalError> {
+        let m = self.member()?;
+        Ok(MemberControl {
+            raft: m.raft.clone(),
+            sm: m.sm.clone(),
+            handle: self.handle.clone(),
+            node: self.node,
+            peers: self.peers,
+            timeout: self.timeout,
+            catch_up: CATCH_UP_TIMEOUT,
+            #[cfg(test)]
+            multi_member_gate_lifted: false,
+        })
     }
 
     fn member(&self) -> Result<&Member, JournalError> {
@@ -424,6 +479,8 @@ impl ReplicatedJournal {
             .map_err(|e| JournalError::Io(format!("raft state machine: {e}")))?;
         records
             .iter()
+            // (S5.4 P1) member records are the registry's, never feed entries
+            .filter(|(_, rec)| !is_member_record(rec))
             .map(|(i, rec)| {
                 decode_record(rec, &self.trust_domain, self.cluster_id)
                     .map_err(|e| JournalError::Damaged(format!("record at log index {i}: {e}")))
@@ -507,6 +564,290 @@ impl ReplicatedJournal {
             Ok(())
         } else {
             Err(JournalError::Unavailable("raft did not stop".into()))
+        }
+    }
+}
+
+/// (S5.4 P1) Why a member operation did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MemberError {
+    /// A rule refused it (nothing was committed by this step).
+    Refused(Refusal),
+    /// The journal did not commit or the engine did not answer within its bound.
+    Journal(JournalError),
+}
+
+impl fmt::Display for MemberError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MemberError::Refused(r) => write!(f, "refused: {r}"),
+            MemberError::Journal(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<JournalError> for MemberError {
+    fn from(e: JournalError) -> Self {
+        MemberError::Journal(e)
+    }
+}
+
+/// (S5.4 P1) Where an admission got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admitted {
+    /// The candidate is a voter (and the member it replaces, if any, is removed).
+    Voter,
+    /// `MemberAdmitted` is committed; the voter step is pending: this group has no peer transport (development).
+    Pending,
+    /// The approval was applied before and its candidate is no longer a member: nothing to do.
+    AlreadyApplied,
+}
+
+/// (S5.4 P1) The member operations of one journal member (module docs, "Members"). Cloning shares the engine.
+#[derive(Clone)]
+pub(crate) struct MemberControl {
+    raft: Raft<VerifierRaft>,
+    sm: RedbStateMachine,
+    handle: Handle,
+    node: u64,
+    peers: bool,
+    timeout: Duration,
+    catch_up: Duration,
+    /// Test only ([`MemberControl::with_multi_member_gate_lifted`]); absent from every other build.
+    #[cfg(test)]
+    multi_member_gate_lifted: bool,
+}
+
+impl fmt::Debug for MemberControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemberControl")
+            .field("node", &self.node)
+            .field("peers", &self.peers)
+            .finish_non_exhaustive()
+    }
+}
+
+fn not_committed(what: &str, e: impl fmt::Display) -> JournalError {
+    JournalError::Unavailable(format!("{what}: {e}"))
+}
+
+impl MemberControl {
+    /// The registry as applied on this member.
+    #[cfg(test)]
+    pub(crate) fn registry(&self) -> members::Registry {
+        self.sm.registry()
+    }
+
+    fn voters(&self) -> Result<BTreeSet<u64>, JournalError> {
+        self.sm
+            .voters()
+            .map_err(|e| JournalError::Io(format!("raft state machine: {e}")))
+    }
+
+    /// Commits `rec` through consensus: `Ok` once committed and accepted at apply.
+    fn propose(&self, rec: MemberRecord) -> Result<(), MemberError> {
+        let raft = self.raft.clone();
+        let timeout = self.timeout;
+        let bytes = rec.encode();
+        let out = run_on(&self.handle, timeout + GRACE, async move {
+            tokio::time::timeout(timeout, raft.client_write(JournalRecord(bytes))).await
+        });
+        match out {
+            Some(Ok(Ok(resp))) if resp.data.accepted => Ok(()),
+            Some(Ok(Ok(resp))) => Err(resp.data.refusal.map_or_else(
+                || MemberError::Journal(JournalError::Entry("member record refused".into())),
+                MemberError::Refused,
+            )),
+            Some(Ok(Err(e))) => Err(not_committed("member record", e).into()),
+            None | Some(Err(_)) => Err(not_committed(
+                "member record",
+                format_args!("no commit within {} ms", timeout.as_millis()),
+            )
+            .into()),
+        }
+    }
+
+    /// Founds the registry with this member (`member_id`, the SHA-256 of its member key's SPKI `key`) when the group
+    /// has no member record yet; when it has, checks that this member is the current member at this node (a journal
+    /// directory copied to another member key, or a removed member's, is never served: CT-ID-29's "a copied journal
+    /// inherits no trust").
+    ///
+    /// # Errors
+    /// [`MemberError::Refused`] when the journal is another member's or this member was removed;
+    /// [`MemberError::Journal`] when the founding record did not commit.
+    pub(crate) fn found(&self, member_id: [u8; 16], key: [u8; 32]) -> Result<(), MemberError> {
+        let reg = self.sm.registry();
+        if !reg.founded() {
+            self.propose(MemberRecord::Founded {
+                member_id,
+                raft_node: self.node,
+                key,
+            })?;
+            tracing::info!(
+                raft.node = self.node,
+                "verifier raft journal: this member founds the member registry"
+            );
+            return Ok(());
+        }
+        // SEAM-13 INV-ID-13: a removed member, or another member key over this journal, inherits no trust
+        if reg.removed.contains_key(&member_id) || reg.is_removed_node(self.node) {
+            return Err(MemberError::Refused(Refusal::RemovedMember));
+        }
+        match reg.current.get(&member_id) {
+            Some(m) if m.raft_node == self.node && m.key == key => Ok(()),
+            _ => Err(MemberError::Refused(Refusal::NotAMember)),
+        }
+    }
+
+    /// Test only: this handle with the single-member gate lifted, so the engine tests exercise the multi-member flow.
+    /// No non-test build has this function or the field it sets (no flag, variable or feature can lift the gate).
+    #[cfg(test)]
+    pub(crate) fn with_multi_member_gate_lifted(mut self) -> Self {
+        self.multi_member_gate_lifted = true;
+        self
+    }
+
+    /// The single-member gate (XO ruling on #3143, M1). Until the v2 `MemberAdmitted` record (S5.4 P3) carries the
+    /// approval's COSE bytes and every member checks them at apply under an admin key pinned in the journal, only the
+    /// leader verifies an approval; so an admission is refused, before anything is proposed, whenever another member
+    /// could have to trust that leader's word: the group has a peer transport, or the registry holds a member other
+    /// than this one. Founding and the one-member admission (commit, voter step pending) pass.
+    fn single_member_gate(&self, reg: &members::Registry) -> Result<(), MemberError> {
+        #[cfg(test)]
+        if self.multi_member_gate_lifted {
+            return Ok(());
+        }
+        let others = reg.current.values().any(|m| m.raft_node != self.node);
+        // SEAM-13 INV-ID-40: no multi-member admission rests on the leader's verification alone (fail closed until P3)
+        if self.peers || others {
+            tracing::warn!(
+                raft.node = self.node,
+                peers = self.peers,
+                other_members = others,
+                code = Refusal::MultiMemberNeedsVerifiedRecord.code().as_str(),
+                "verifier member admission refused: a group with more than this member needs the v2 MemberAdmitted \
+                 record, checked at apply on every member (owed: S5.4 P3)"
+            );
+            return Err(MemberError::Refused(
+                Refusal::MultiMemberNeedsVerifiedRecord,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Admits the candidate of `approval` (module docs, "Members"): the journal-state rules, then `MemberAdmitted`,
+    /// then (with a peer transport) learner, catch-up within the bound and voter, then the replaced member's removal.
+    /// An approval already applied resumes the steps its candidate has not reached.
+    ///
+    /// # Errors
+    /// [`MemberError::Refused`] with the rule; [`MemberError::Journal`] when a step did not commit (the steps before it
+    /// stay committed, and applying the approval again resumes).
+    pub(crate) fn admit(&self, approval: &VerifiedMemberApproval) -> Result<Admitted, MemberError> {
+        let a = approval.approval();
+        let digest = approval.payload_digest();
+        let reg = self.sm.registry();
+        let applied = reg.approvals.contains(&digest);
+        // a one-member group's approval applied before: nothing to propose, still pending
+        if applied && !self.peers {
+            return Ok(if reg.current.contains_key(&a.member_id) {
+                Admitted::Pending
+            } else {
+                Admitted::AlreadyApplied
+            });
+        }
+        self.single_member_gate(&reg)?;
+        if applied {
+            if !reg
+                .current
+                .get(&a.member_id)
+                .is_some_and(|m| m.raft_node == a.raft_node)
+            {
+                return Ok(Admitted::AlreadyApplied);
+            }
+        } else {
+            let voters = self.voters()?;
+            // SEAM-13 INV-ID-40: the sponsor is a voter before this admission, plus the verified administrator approval
+            check_admission(a, &digest, &reg, &voters).map_err(MemberError::Refused)?;
+            self.propose(MemberRecord::Admitted {
+                member_id: a.member_id,
+                raft_node: a.raft_node,
+                key: a.member_key_spki_sha256,
+                sponsor: a.sponsor_member_id,
+                approval: digest,
+            })?;
+        }
+        if !self.peers {
+            tracing::warn!(
+                raft.node = a.raft_node,
+                "verifier raft journal: member admitted; its voter step is pending (no peer transport in a one-member \
+                 development group)"
+            );
+            return Ok(Admitted::Pending);
+        }
+        if !self.voters()?.contains(&a.raft_node) {
+            let (raft, node, bound) = (self.raft.clone(), a.raft_node, self.catch_up);
+            // blocking: returns once the learner has caught up with the leader's log
+            match run_on(&self.handle, bound + GRACE, async move {
+                tokio::time::timeout(bound, raft.add_learner(node, EmptyNode {}, true)).await
+            }) {
+                Some(Ok(Ok(_))) => {}
+                Some(Ok(Err(e))) => return Err(not_committed("add learner", e).into()),
+                None | Some(Err(_)) => {
+                    return Err(not_committed(
+                        "add learner",
+                        format_args!("no catch-up within {} ms", bound.as_millis()),
+                    )
+                    .into());
+                }
+            }
+            self.change(ChangeMembers::AddVoterIds(BTreeSet::from([node])))?;
+        }
+        if let Some(old) = a.replaces {
+            self.remove(old, members::REASON_REPLACED)?;
+        }
+        Ok(Admitted::Voter)
+    }
+
+    /// Removes member `member_id` (`reason`): `MemberRemoved`, then the membership without its node. A member already
+    /// removed is a no-op (a resumed replacement).
+    ///
+    /// # Errors
+    /// As [`MemberControl::admit`].
+    pub(crate) fn remove(&self, member_id: [u8; 16], reason: u8) -> Result<(), MemberError> {
+        let reg = self.sm.registry();
+        let node = match (reg.current.get(&member_id), reg.removed.get(&member_id)) {
+            (Some(m), _) => {
+                self.propose(MemberRecord::Removed { member_id, reason })?;
+                m.raft_node
+            }
+            (None, Some(m)) => m.raft_node,
+            (None, None) => return Err(MemberError::Refused(Refusal::NotAMember)),
+        };
+        if self.voters()?.contains(&node) {
+            self.change(ChangeMembers::RemoveVoters(BTreeSet::from([node])))?;
+        } else if self
+            .sm
+            .nodes()
+            .map_err(|e| JournalError::Io(format!("raft state machine: {e}")))?
+            .contains(&node)
+        {
+            self.change(ChangeMembers::RemoveNodes(BTreeSet::from([node])))?;
+        }
+        Ok(())
+    }
+
+    fn change(&self, c: ChangeMembers<u64, EmptyNode>) -> Result<(), MemberError> {
+        let (raft, timeout) = (self.raft.clone(), self.timeout);
+        match run_on(&self.handle, timeout + GRACE, async move {
+            tokio::time::timeout(timeout, raft.change_membership(c, false)).await
+        }) {
+            Some(Ok(Ok(_))) => Ok(()),
+            Some(Ok(Err(e))) => Err(not_committed("membership change", e).into()),
+            None | Some(Err(_)) => Err(not_committed(
+                "membership change",
+                format_args!("no commit within {} ms", timeout.as_millis()),
+            )
+            .into()),
         }
     }
 }

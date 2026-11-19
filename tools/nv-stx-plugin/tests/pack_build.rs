@@ -134,7 +134,7 @@ fn new_commits_the_scaffold_with_target_ignored() {
 }
 
 #[test]
-fn q6_a_missing_target_is_usage_and_x86_64_is_unsupported() {
+fn q6_a_missing_target_is_usage_and_x86_64_for_a_card_is_unsupported() {
     let p = scaffold("q6");
     let (code, _, err) = pack(&p, &["--build-only"]);
     assert_eq!(code, 2, "{err}");
@@ -144,7 +144,8 @@ fn q6_a_missing_target_is_usage_and_x86_64_is_unsupported() {
         &["--target", "x86_64-unknown-linux-gnu", "--build-only"],
     );
     assert_eq!(code, 9, "{err}");
-    assert!(err.contains("#269"), "{err}");
+    // x86_64 is a generic-host target only (D35 item 2): without the profile it stays refused, before any build
+    assert!(err.contains("generic-host"), "{err}");
     assert!(no_dist(&p));
     cleanup(&p);
 }
@@ -377,7 +378,7 @@ fn no_nvx(project: &Path) -> bool {
     })
 }
 
-/// Slice 3 DENY, every host: the full form keeps Q6 (x86_64 unsupported, a missing target is usage) and refuses
+/// Slice 3 DENY, every host: the full form keeps Q6 (x86_64 for a card unsupported, a missing target is usage) and refuses
 /// package flags with `--build-only` and `--check` with `--build-only`, all before any build or write.
 #[test]
 fn pack_refuses_bad_forms_before_any_build_or_write() {
