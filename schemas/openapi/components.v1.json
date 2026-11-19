@@ -2529,6 +2529,25 @@
           "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
         }
       },
+      "PluginBindingDisable": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable (S2.7 task 3 slice 3, API-B29; SEAM-16 §3.7.3; SEAM-17 INV-MGT-50): the teardown the disable asks for. drain is served (no in-flight work exists yet, so the binding is Disabled at once); cancel is 501 ERR_FEATURE_PLANNED until the cancel of in-flight work exists. Another value or an unknown member is 422 MGT_FIELD_INVALID",
+        "required": ["teardown"],
+        "properties": {
+          "teardown": { "type": "string", "enum": ["drain", "cancel"] }
+        }
+      },
+      "PluginBindingChanged": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A plugin binding after an enable or disable (S2.7 task 3 slice 3, API-B29): its ID and its generation after the change, a JSON decimal string (also the ETag); the generation is unchanged when the binding already was in the asked state. A replay of the same request answers the same body",
+        "required": ["binding_id", "generation"],
+        "properties": {
+          "binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "TenantInstallationCreate": {
         "type": "object",
         "additionalProperties": false,
