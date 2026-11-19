@@ -635,3 +635,123 @@ fn kms2e_ii_a2_the_precheck_refuses_system_and_other_tenant_principals() {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(f.seen.borrow().len(), 1);
 }
+
+/// S4.8 task 3: a body naming `compression_default` with provider `p` and codec version `v`.
+fn compression_body(p: &nv_stx_types::ProviderRef, codec: &str, v: u16) -> String {
+    format!(
+        r#"{{"encryption_default":{{"kind":"none"}},"compression_default":{{"kind":"selected","provider":{{"package":"{}","release":"{}","release_digest":"{}"}},"codec":"{codec}","codec_version":{v}}}}}"#,
+        p.package, p.release, p.release_digest
+    )
+}
+
+/// The forwarded body the independent encoder lays for the built-in compression default
+/// (`tools/fixture-ref/md_nsp_body.py`).
+fn update_compression_fixture() -> Vec<u8> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/md/fixtures/namespace-security-profile-bodies/v1/update-compression-builtin.hex",
+    );
+    let hex = std::fs::read_to_string(p).unwrap();
+    let hex = hex.trim();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// S4.8 task 3 slice B ALLOW (owner ruling R1): the built-in CP-010 reference named in the body is accepted and CP-019
+/// receives exactly the bytes the independent encoder lays (encryption none plus the built-in selection); the answer
+/// echoes the compression kind. An explicit none is forwarded as kind 1; a body naming no compression is forwarded as
+/// the encryption default's own encoding, unchanged from before the field.
+#[test]
+fn s48_allow_the_builtin_compression_default_is_forwarded_exactly() {
+    let builtin = nv_stx_types::profile::BUILTIN_CP010_PROVIDER;
+    let f = Fwd::new(1);
+    let r = update_k(
+        &request(&compression_body(&builtin, "lz4", 3), Some(1)),
+        &Authz(Ok(())),
+        &f,
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["compression_default"]["kind"], "selected");
+    assert_eq!(v["encryption_default"]["kind"], "none");
+    assert_eq!(f.seen.borrow()[0].body, update_compression_fixture());
+    // explicit none
+    let f = Fwd::new(1);
+    let none = r#"{"encryption_default":{"kind":"none"},"compression_default":{"kind":"none"}}"#;
+    let r = update_k(&request(none, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["compression_default"]["kind"], "none");
+    let d = nv_stx_metadata::records::namespace_security_profile::decode_defaults_update(
+        &f.seen.borrow()[0].body,
+    )
+    .unwrap();
+    assert_eq!(d.compression.unwrap().kind, COMPRESSION_KIND_NONE);
+    // not named: the pre-field encoding, and no compression member in the answer
+    let f = Fwd::new(1);
+    let r = update_k(&request(NONE, Some(1)), &Authz(Ok(())), &f);
+    assert!(r.status == 200 && f.seen.borrow()[0].body == [0x08, 0x01]);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert!(v.get("compression_default").is_none());
+}
+
+/// S4.8 task 3 slice B DENY (owner rulings R1, SEAM-20): nothing is forwarded, so nothing is stored, for an unknown
+/// provider release (`EXT_PROVIDER_MISSING`), the built-in release with another codec version (`ERR_UNSUPPORTED`),
+/// and every malformed compression shape (`MGT_FIELD_INVALID`): an unknown kind or codec, a version lz4 does not
+/// define, a none with selection members, a selected default missing one, IDs not in their text form, an unknown
+/// member.
+#[test]
+fn s48_deny_an_unknown_or_malformed_compression_default_forwards_nothing() {
+    let builtin = nv_stx_types::profile::BUILTIN_CP010_PROVIDER;
+    let mut other = builtin;
+    other.release = nv_stx_types::id::ReleaseId::from_bytes([0x41; 16]).unwrap();
+    let mut other_digest = builtin;
+    other_digest.release_digest = nv_stx_types::ArtifactDigest([0xD7; 32]);
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    let cases: Vec<(String, ErrorCode)> = vec![
+        (
+            compression_body(&other, "lz4", 3),
+            nv_stx_errors::ext::EXT_PROVIDER_MISSING,
+        ),
+        (
+            compression_body(&other_digest, "lz4", 3),
+            nv_stx_errors::ext::EXT_PROVIDER_MISSING,
+        ),
+        (
+            compression_body(&builtin, "lz4", 1),
+            nv_stx_errors::err::ERR_UNSUPPORTED,
+        ),
+        (compression_body(&builtin, "lz4", 4), invalid),
+        (compression_body(&builtin, "zstd", 1), invalid),
+        (
+            compression_body(&builtin, "lz4", 3).replace(r#""kind":"selected""#, r#""kind":"on""#),
+            invalid,
+        ),
+        (
+            compression_body(&builtin, "lz4", 3)
+                .replace(r#""kind":"selected""#, r#""kind":"none""#),
+            invalid,
+        ),
+        (
+            compression_body(&builtin, "lz4", 3).replace(r#","codec_version":3"#, ""),
+            invalid,
+        ),
+        (
+            compression_body(&builtin, "lz4", 3).replace("pk_", "PK_"),
+            invalid,
+        ),
+        (
+            compression_body(&builtin, "lz4", 3)
+                .replace(r#""codec":"lz4""#, r#""codec":"lz4","x":1"#),
+            invalid,
+        ),
+    ];
+    for (body, code) in cases {
+        let f = Fwd::new(1);
+        let r = update_k(&request(&body, Some(1)), &Authz(Ok(())), &f);
+        assert_ne!(r.status, 200, "{body}");
+        assert_eq!(detail_code(&r), code.to_string(), "{body}");
+        assert!(f.seen.borrow().is_empty(), "{body}: forwarded");
+    }
+}

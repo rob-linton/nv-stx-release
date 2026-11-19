@@ -464,6 +464,104 @@ async fn cp010_e2e_compressed_put_and_get_over_a_real_pool() {
     );
 }
 
+/// The forwarded update body CP-023 sends for `compression_default` = the built-in reference (laid by the independent
+/// encoder, `tools/fixture-ref/md_nsp_body.py`; CP-023's own test proves it forwards exactly these bytes).
+fn update_compression_fixture() -> Vec<u8> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/md/fixtures/namespace-security-profile-bodies/v1/update-compression-builtin.hex",
+    );
+    let hex = std::fs::read_to_string(p).unwrap();
+    let hex = hex.trim();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// ALLOW (S4.8 task 3 slice B, end to end on a `provider-cp-010` build): the namespace default selected through the
+/// PATCH route reaches a new bucket and its PUT/GET. The forwarded body of `PATCH .../security-profile` with
+/// `compression_default` = the built-in reference is admitted by storage's update check (the one `update_input` runs),
+/// becomes the 0xC0 row CP-019's writer builds (`next_profile`), stored and read back through the record codec; the
+/// bucket created afterwards takes its compression from that row (`compression_for_new_bucket`) into the 0x03 record's
+/// BucketContext, stored and read back; a PUT under that context over a real CP-014 pool stores a compressible object
+/// LZ4 (`0x0102` v3 read back from disk, stored < logical) and its GET returns the bytes exactly, digest verified.
+/// The transaction wiring of the two writes is CP-019's own test over its in-memory store
+/// (`namespace_profile_compression_tests`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp010_e2e_s48_patch_default_then_create_bucket_then_put_get_round_trips_lz4() {
+    use nv_stx_cp_019_tikv_metadata::bucket_admin::compression_for_new_bucket;
+    use nv_stx_cp_019_tikv_metadata::namespace_profile::next_profile;
+    use nv_stx_metadata::records::namespace_security_profile::{
+        NamespaceSecurityProfile, decode_defaults_update,
+    };
+    use nv_stx_metadata::records::policy_state::BucketRecord;
+    use nv_stx_metadata::records::publication::{decode_body, encode_body};
+    use nv_stx_types::Cbe;
+    use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
+    use nv_stx_types::profile::{BucketTransformConfig, EncryptionMode, MetadataValueProtection};
+    // PATCH: the forwarded body, admitted by this build (CP-010 linked) before any grant
+    let update = decode_defaults_update(&update_compression_fixture()).unwrap();
+    crate::scc_metadata::admit_compression(&update, cfg!(feature = "provider-cp-010")).unwrap();
+    // CP-019's next 0xC0 version (no stored profile: version 1), through the record codec as TiKV would hold it
+    let row = next_profile(None, 1, update, MetadataValueProtection::None).unwrap();
+    let row: NamespaceSecurityProfile = decode_body(&encode_body(&row).unwrap()).unwrap();
+    // CreateBucket: the bucket's compression from that row, into the 0x03 record's context, stored and read back
+    let compression = compression_for_new_bucket(Some(&row), &EncryptionMode::None).unwrap();
+    let context = BucketTransformConfig {
+        pipeline_generation: PipelineGeneration::new(1).unwrap(),
+        deduplication: Selection::None,
+        compression,
+        encryption: tid(0x0E),
+    }
+    .bucket_context(
+        tid(0x30),
+        BucketGeneration::new(1).unwrap(),
+        &EncryptionMode::None,
+        tid(0x0F),
+    );
+    let record = BucketRecord {
+        context: context.to_cbe_vec(),
+        ..BucketRecord::default()
+    };
+    let stored_ctx = record.bucket_context().unwrap();
+    assert_eq!(
+        stored_ctx.compression,
+        Selection::Selected(
+            CodecSelection::new(BUILTIN_CP010_PROVIDER, BUILTIN_CP010_CODEC).unwrap()
+        )
+    );
+    // PUT then GET under the stored context
+    let ctx = ctx_for_transforms(
+        ns(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+        1,
+        stored_ctx.compression,
+    );
+    let b = bed("s48b", product_repr());
+    let md = Mem::default();
+    let body = text(2 * RECORD as usize + 4321);
+    let receipts = put_publish(&b, &ctx, &md, b"patched", &body, 5).await;
+    assert_eq!(receipts.len(), 3);
+    for rc in &receipts {
+        assert!(rc.stored_length < rc.logical_length, "{rc:?}");
+        let h = header_of(&b, &ctx, rc).await;
+        assert_eq!(
+            (h.compression_code, h.compression_version),
+            (COMPRESSION_LZ4, 3)
+        );
+    }
+    let with = engine(md, &b);
+    assert!(with.set_record_codec(decoder()));
+    let (bytes, failure, check) = get(&with, &b, &ctx, b"patched", None).await;
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(bytes == body, "{} bytes back", bytes.len());
+    assert_eq!(check, Some(PayloadCheck::DigestVerified));
+}
+
 /// Flips one byte of the only place `window` occurs in the pool's files, in place (no CRC rewritten).
 fn flip_once(dir: &Path, window: &[u8]) {
     fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
