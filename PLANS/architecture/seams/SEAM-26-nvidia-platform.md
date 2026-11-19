@@ -604,7 +604,11 @@ reject combinations that cannot fit rather than consuming another service's rese
 core's presence must not commandeer resources used by the card's existing networking, storage or security
 workloads (MVP §3 L181). [ARCH] Where an OEM image already runs a service, preserve and identify that baseline in
 footprint/coexistence measurements; vendor containers, inspection engines and collectors stay outside the empty-core
-resident budget (CPD §4 L183).
+resident budget (CPD §4 L183). [PROPOSED] A production card's declared platform baseline contains no toolchain: no
+`build-essential`, and no `cc`/`gcc`/`g++`/`ld`/`make` on PATH for any card user; nv-stx installs none and adds no build
+hook (EX-D0-07, card half; XO ruling of 20 Nov 2026). A lab image that ships one (the fsp01-bf3 BFB: `build-essential`
+12.10ubuntu1, `gcc-13`) is a development-card exception, never baseline. Tested by DCR-01c r2 step 09 (run record
+`evidence/runs/dev0-dcr01c2-09-nocompiler/`).
 
 ```rust
 // crates/nv-stx-platform/src/baseline.rs   [PROPOSED]

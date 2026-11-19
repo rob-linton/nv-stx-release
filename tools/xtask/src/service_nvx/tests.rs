@@ -71,7 +71,7 @@ fn the_kms_row_matches_the_helper_role_and_the_shipped_unit() {
     );
 }
 
-/// The role's unit name (every row but the verifier's has one).
+/// The role's unit name (every row has one since S5.4 P2).
 fn unit_name(r: &Role) -> &'static str {
     r.unit.expect("a role unit").0
 }
@@ -181,7 +181,7 @@ fn the_produced_and_signed_storage_release_is_admitted_and_its_mutants_are_not()
 }
 
 /// S5.3 T1, the next rows: lb (data-service, its role unit), verifier and console (management-service; console's role
-/// unit, the verifier none, as `packaging/` ships none), each against SEAM-19 §3.2's process table and the shipped unit
+/// unit, and since S5.4 P2 the verifier's), each against SEAM-19 §3.2's process table and the shipped unit
 /// byte for byte. The five rows are the five service packages, once each.
 #[test]
 fn the_lb_verifier_and_console_rows_match_seam_19_and_the_shipped_units() {
@@ -213,20 +213,23 @@ fn the_lb_verifier_and_console_rows_match_seam_19_and_the_shipped_units() {
         unit_text(co),
         std::fs::read(tree("packaging/console/systemd/nv-stx-console.service")).unwrap()
     );
+    // S5.4 P2: the verifier's release carries its shipped role unit (SEAM-19 §3.2 nv-stx-verifier.service)
     let ve = role("verifier").unwrap();
     assert_eq!(
-        (ve.package, ve.kind, ve.class, ve.unit),
+        (ve.package, ve.kind, ve.class, unit_name(ve)),
         (
             "nv-stx-verifier",
             "management-service",
             "management-service",
-            None
+            "nv-stx-verifier.service"
         )
     );
-    assert!(
-        !tree("packaging/verifier").exists(),
-        "a shipped verifier unit belongs in its row (SEAM-19 §3.2 nv-stx-verifier.service)"
+    assert_eq!(
+        unit_text(ve),
+        std::fs::read(tree("packaging/verifier/systemd/nv-stx-verifier.service")).unwrap()
     );
+    // every row now packs its role unit
+    assert!(ROLES.iter().all(|r| r.unit.is_some()));
     let names: Vec<&str> = ROLES.iter().map(|r| r.name).collect();
     assert_eq!(names, ["kms", "storage", "lb", "verifier", "console"]);
     let mut pkgs: Vec<&str> = ROLES.iter().map(|r| r.package).collect();
@@ -297,8 +300,8 @@ fn deny_a_console_release_for_any_host_but_the_x86_64_generic_mgmt_host() {
 }
 
 /// S5.3 T1. ALLOW: a clean release record of each of `nv-stx-lb`, `nv-stx-verifier` and `nv-stx-console`, produced and
-/// signed as `nvx-sign.py` signs, is admitted in production mode with its role's kind, class, entrypoint and units (lb
-/// and console their unit, bound by digest; the verifier none). DENY: each unsigned is refused
+/// signed as `nvx-sign.py` signs, is admitted in production mode with its role's kind, class, entrypoint and units (lb,
+/// console and, since S5.4 P2, the verifier their unit, bound by digest). DENY: each unsigned is refused
 /// (`DEP_SIGNATURE_REQUIRED`); a dist of another role's binary, and one recording a bed-only feature, are refused before
 /// anything is written.
 #[test]
