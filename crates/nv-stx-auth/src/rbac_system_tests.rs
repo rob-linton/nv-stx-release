@@ -438,3 +438,40 @@ fn s58w_the_write_row_is_as_ruled() {
         .collect();
     assert_eq!(holders, ["system.infrastructure-admin"]);
 }
+
+/// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, items 1 and 4) `mgmt:system.role_bindings.create`.
+/// ALLOW: an Active System-scope `system.super-admin` binding (the later grants' grounds). DENY on the same fixture: the
+/// system-home root with no binding (its implicit `system.infrastructure-admin` does not hold it: the root's first grant
+/// is a separate gate, never this decision), a `system.infrastructure-admin` binding, a tenant-home principal holding
+/// the super-admin binding (flagged root too), and a Revoked super-admin binding.
+#[test]
+fn s42c_only_a_super_admin_binding_holds_the_system_grant_and_the_root_does_not() {
+    let grant: ActionId = crate::catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE
+        .parse()
+        .unwrap();
+    let sup = |scope| HeldBinding {
+        role: RoleId::from_bytes(crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN).unwrap(),
+        ..held(scope)
+    };
+    assert_eq!(
+        ask(SYS, false, &grant, &[sup(ResourceScope::System)]),
+        by_binding()
+    );
+    assert_eq!(ask(SYS, true, &grant, &[]), DENIED);
+    assert_eq!(
+        ask(SYS, true, &grant, &[held(ResourceScope::System)]),
+        DENIED
+    );
+    let tenant = PrincipalHome::Tenant(nv_stx_types::id::TenantId::from_bytes([7; 16]).unwrap());
+    for root in [false, true] {
+        assert_eq!(
+            ask(tenant, root, &grant, &[sup(ResourceScope::System)]),
+            Permission::Deny(Denied::SystemOnly)
+        );
+    }
+    let revoked = HeldBinding {
+        active: false,
+        ..sup(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &grant, &[revoked]), DENIED);
+}

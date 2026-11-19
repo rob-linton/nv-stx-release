@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! nv-stx-verifier serve --dir DEV_ROOT_DIR --node NODE_ID --listen IP[:PORT] --associations FILE [--run-file FILE]
-//!     [--member-key FILE] [--time-source host|none] [--heartbeat-ms N] [--device-ttl-ms N] [--service-ttl-ms N]
+//!     [--member-key FILE] [--journal FILE | --journal-raft DIR] [--time-source host|none] [--heartbeat-ms N] [--device-ttl-ms N] [--service-ttl-ms N]
 //! ```
 //!
 //! `--device-ttl-ms` and `--service-ttl-ms` (each 1000..=259200000, default 72 h; WP-D3-17 L2a, operator ruling q122:
@@ -53,8 +53,20 @@
 //!   0600 when absent, refused unless owned by this process and private), so a bundle naming the member stays valid;
 //!   without it the key is drawn at start. The member ID is derived from the public key either way.
 //!
-//! Out of slice: the unit, accounts and seccomp (SEAM-19), the verifier journal (OD-ID-03), qualified services and
-//! hardware formats.
+//! * **Journal** (S5.4 slice 1, OD-ID-03 (a)). `--journal FILE` keeps this member's revocation-feed entries across
+//!   restarts ([`crate::journal`]; created 0600 when absent, refused unless this process's private regular file). An
+//!   entry is synced before it is published, and a journal refusal refuses the request that needed it
+//!   (`ID_VERIFIER_OVERLOADED`, or a refused associations reload). A journal that does not open refuses the start.
+//!   Use it with `--member-key`, so the restarted member's feed verifies under the key its consumers hold.
+//! * **Replicated journal** (S5.4 slice 2, OD-ID-03 (a); exclusive with `--journal`). `--journal-raft DIR` keeps the
+//!   entries in the replicated journal ([`crate::journal::raft`]: openraft over redb, on its own runtime) as a
+//!   one-member group, initialized on the first start and restored on every later one (`DIR` created 0700, its files
+//!   0600, each refused unless this process's and private). An entry is published only once committed and applied; an
+//!   append not committed within the append timeout refuses the request that needed it, as a file journal refusal
+//!   does. A journal that does not start (or holds another trust domain's or cluster's records) refuses the start.
+//!
+//! Out of slice: the unit, accounts and seccomp (SEAM-19), the journal's transport between members on several cards
+//! (OD-ID-03), qualified services and hardware formats.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -148,6 +160,11 @@ pub(crate) struct ServeArgs {
     associations: PathBuf,
     run_file: Option<PathBuf>,
     member_key: Option<PathBuf>,
+    /// (S5.4) `--journal FILE`: the verifier journal (OD-ID-03 (a), one member).
+    journal: Option<PathBuf>,
+    /// (S5.4 slice 2) `--journal-raft DIR`: the replicated verifier journal, a one-member group (OD-ID-03 (a));
+    /// exclusive with `--journal`.
+    journal_raft: Option<PathBuf>,
     time: TimeSource,
     heartbeat: Duration,
     device_ttl_ms: u64,
@@ -196,6 +213,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             "--associations",
             "--run-file",
             "--member-key",
+            "--journal",
+            "--journal-raft",
             "--time-source",
             "--heartbeat-ms",
             "--device-ttl-ms",
@@ -210,6 +229,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         }
     }
     let need = |k: &str| kv.get(k).copied().ok_or_else(|| format!("{k} is required"));
+    // (S5.4 slice 2) one journal: the file or the replicated one, never both
+    if kv.contains_key("--journal") && kv.contains_key("--journal-raft") {
+        return Err("--journal and --journal-raft are mutually exclusive".into());
+    }
     let listen = need("--listen")?;
     let listen = listen
         .parse::<SocketAddr>()
@@ -260,6 +283,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         associations: PathBuf::from(need("--associations")?),
         run_file: kv.get("--run-file").map(PathBuf::from),
         member_key: kv.get("--member-key").map(PathBuf::from),
+        journal: kv.get("--journal").map(PathBuf::from),
+        journal_raft: kv.get("--journal-raft").map(PathBuf::from),
         time: kv
             .get("--time-source")
             .map_or(Ok(TimeSource::Host), |s| TimeSource::parse(s))?,
@@ -545,6 +570,8 @@ fn apply_associations(
     // (SEAM-13 §3.5) The old epoch's decisions are revoked before the new fingerprint is accepted
     for (subject, id) in subjects.into_iter().zip(ids) {
         let generation = feed.draw(now_ms);
+        // (S5.4) a journal refusal refuses the reload with the epochs unchanged; an entry already appended stays (it
+        // only revokes, so the node is refused until the reload is retried)
         feed.append(RevocationEntry {
             id,
             subject,
@@ -552,7 +579,8 @@ fn apply_associations(
             effective_generation: generation,
             effective_from_ms: now_ms,
             issued_by,
-        });
+        })
+        .map_err(|e| format!("associations: {e}"))?;
     }
     *epochs = assoc
         .iter()
@@ -804,7 +832,35 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
     let feed_cluster = *dev_cluster(&args.node)
         .map_err(|e| format!("feed cluster: {e}"))?
         .as_bytes();
-    let feed = FeedLog::new(root.trust_domain(), feed_cluster, now_ms());
+    // (S5.4) with a journal, every entry this member published before is served again (feed.rs, "The journal")
+    let feed = match (&args.journal, &args.journal_raft) {
+        (Some(p), _) => {
+            let (journal, entries) =
+                crate::journal::Journal::open(p, root.trust_domain(), feed_cluster)
+                    .map_err(|e| e.to_string())?;
+            FeedLog::restore(
+                root.trust_domain(),
+                feed_cluster,
+                now_ms(),
+                journal,
+                entries,
+            )
+        }
+        // (S5.4 slice 2) the replicated journal, a one-member group: every committed entry, in commit order
+        (None, Some(d)) => {
+            let (journal, entries) =
+                crate::journal::raft::ReplicatedJournal::open(d, root.trust_domain(), feed_cluster)
+                    .map_err(|e| e.to_string())?;
+            FeedLog::restore(
+                root.trust_domain(),
+                feed_cluster,
+                now_ms(),
+                journal,
+                entries,
+            )
+        }
+        (None, None) => FeedLog::new(root.trust_domain(), feed_cluster, now_ms()),
+    };
     let ttl = ChallengeTtl::from_secs(ChallengeTtl::DEFAULT_S).ok_or("challenge ttl")?;
     let state = Arc::new(State {
         host,
@@ -1564,15 +1620,20 @@ async fn request_service_admission(
             Ok(b) => b,
             Err(e) => return refusal(e.code()),
         };
-        if supersede {
-            feed.append(RevocationEntry {
-                id: entry_id,
-                subject,
-                reason: REASON_SUPERSEDED,
-                effective_generation: generation,
-                effective_from_ms: now,
-                issued_by: state.member_id,
-            });
+        // (S5.4) the superseding entry is on disk before the new decision leaves; a journal refusal releases neither
+        if supersede
+            && feed
+                .append(RevocationEntry {
+                    id: entry_id,
+                    subject,
+                    reason: REASON_SUPERSEDED,
+                    effective_generation: generation,
+                    effective_from_ms: now,
+                    issued_by: state.member_id,
+                })
+                .is_err()
+        {
+            return refusal(IdCode::VerifierOverloaded);
         }
         let reply = ServiceAdmissionResponse {
             decision,
@@ -1726,7 +1787,7 @@ mod tests {
         let with = |subject: Subject| {
             let mut f = FeedLog::new(TD, [0xC1; 16], 1_000);
             let g = f.draw(2_000);
-            f.append(entry(subject, g));
+            f.append(entry(subject, g)).unwrap();
             f
         };
         let empty = FeedLog::new(TD, [0xC1; 16], 1_000);
@@ -1842,6 +1903,38 @@ mod tests {
         assert!(parse_args(&base("0.0.0.0:7470")).is_err());
         assert!(parse_args(&base("[::]:7470")).is_err());
         assert!(parse_args(&s(&["--dir", "/d"])).is_err());
+    }
+
+    /// S5.4 slice 2: `--journal-raft DIR` is taken alone (ALLOW) and refused together with `--journal` (DENY: one
+    /// journal per member).
+    #[test]
+    fn s54_args_take_one_journal() {
+        let node = NodeId::from_bytes([1; 16]).unwrap().to_text();
+        let with = |extra: &[&str]| {
+            let mut a = s(&[
+                "--dir",
+                "/d",
+                "--node",
+                &node,
+                "--listen",
+                "127.0.0.1",
+                "--associations",
+                "/a",
+            ]);
+            a.extend(s(extra));
+            parse_args(&a)
+        };
+        let raft = with(&["--journal-raft", "/j"]).unwrap();
+        assert_eq!(
+            (raft.journal_raft.as_deref(), raft.journal.as_deref()),
+            (Some(Path::new("/j")), None)
+        );
+        assert!(with(&["--journal", "/f"]).unwrap().journal_raft.is_none());
+        assert!(
+            with(&["--journal", "/f", "--journal-raft", "/j"])
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
     }
 
     /// WP-D3-17 L1, L2a (operator ruling q122): `--device-ttl-ms` and `--service-ttl-ms` default to 72 h and take only

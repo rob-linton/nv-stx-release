@@ -322,7 +322,7 @@ pub(crate) fn decide_write(
 /// `b` as the evaluator reads it: an `Active` System-scope binding whose subject is the request's principal, its ID,
 /// role and conditions parsed whole; anything else (Revoked, another principal's, a group's, another scope, a field
 /// that does not parse) is `None` and grants nothing (nv-stx5's item (e): the Active filtering is here).
-fn held_binding(b: &RoleBinding, rq: &SystemEvaluateRequest) -> Option<HeldBinding> {
+pub(crate) fn held_binding(b: &RoleBinding, rq: &SystemEvaluateRequest) -> Option<HeldBinding> {
     if b.binding_state()? != RoleBindingState::Active {
         return None;
     }

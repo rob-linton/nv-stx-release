@@ -19,6 +19,7 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `dev_sessions_readiness` | `nv-stxctl --output json [--profile <p>] console dev sessions readiness <session_id>` | no |
 | `dev_cards_capabilities_show` | `nv-stxctl --output json [--profile <p>] console dev sessions capabilities <session_id> <card>` | no (the console asks the card over its channel) |
 | `dev_cards_state_show` | `nv-stxctl --output json [--profile <p>] console dev sessions state <session_id> <card>` | no (the console asks the card over its channel) |
+| `dev_cards_dumps_list` | `nv-stxctl --output json [--profile <p>] console dev sessions dumps list <session_id> <card>` | no (the console asks the card over its channel; dump metadata only, never core bytes: capture and fetch are not MCP tools) |
 | `dev_sessions_reset` | `nv-stxctl --output json [--profile <p>] console dev sessions reset <session_id>` | yes: resets the session's workspace on each card it pinned and drops the session's faults there |
 | `dev_sessions_reseed` | `nv-stxctl --output json [--profile <p>] console dev sessions reseed <session_id>` | yes: reseeds the session's workspace on each card it pinned and drops the session's faults there |
 | `dev_sessions_create` | `nv-stxctl --output json [--profile <p>] console dev sessions create --card <nd_…> [--card …] --workspace <ws> --operations <a,b,…> [--endpoint-allow <e>]… [--ttl <ttl_s>]` | yes: creates a development session |
@@ -57,7 +58,7 @@ become an option.
 - `dev_sessions_show`, `dev_sessions_readiness`, `dev_sessions_start`, `dev_sessions_stop`, `dev_sessions_reset`,
   `dev_sessions_reseed` and every `dev_*_list` tool take `session_id`, the canonical `ds_…` text
   form. Every other `dev_*` tool except `dev_sessions_create` takes it too.
-- `dev_cards_capabilities_show` and `dev_cards_state_show` take `session_id` and `card`, the node ID (`nd_…`) of a
+- `dev_cards_capabilities_show`, `dev_cards_state_show` and `dev_cards_dumps_list` take `session_id` and `card`, the node ID (`nd_…`) of a
   card the session pinned, both required. The session must be the caller's and active, or the answer is `not_found`
   (exit 5).
 - `dev_os_actions_report` takes four arguments, all required:

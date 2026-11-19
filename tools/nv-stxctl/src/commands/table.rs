@@ -2717,6 +2717,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.membership.members.remove",
         "MembershipMemberChanged",
     ),
+    ("system.role_bindings.create", "RoleBindingView"),
 ];
 
 /// A value form.

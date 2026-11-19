@@ -781,7 +781,9 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # 0x00070012/13 are the role-binding kinds (#2293), 0x00070014 is nv-stx3's (#2471, `mgt.config.applied`) and
 # 0x00070015 nv-stx5's (#2348), so this is 0x00070016 (owner ruling, XO-verified ledger, 15 November 2026). Reserved
 # after it (XO ledger, 17 November 2026): 0x00070017 = #2821 (nv-stx6, `mgt.bucket.integrity_updated`), 0x00070018 =
-# `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 is the next free code.
+# `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 = `mgt.system.role_binding_created` (S4.2-C, below);
+# 0x0007001A-1B are held by open PR branches, 0x0007001C is reserved for nv-stx6's `mgt.namespace.job_requested`,
+# 0x0007001D = `mgt.system.ingress_group_updated` (S5.8 slice 2, below); 0x0007001E is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -806,13 +808,31 @@ details_schema = "none"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §6 L208 (the super administrator sets tenant ceilings); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
+# S4.2-C (nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope `system.super-admin` RoleBinding 0x06
+# created for a system-home principal (`POST /v1/system/role-bindings`, MGT audit_code 119), by the system root's
+# single-use first grant or by a super administrator. Written by CP-019 into the system's T2 administrative stream
+# (partition 0) by `append_admin_audit`, in the binding's own transaction; never sampled. Actor the dispatch's
+# principal, target the binding (`resource_kind` "role_binding", the binding ID, as the namespace create's), the
+# request key's binding the field 15 `idempotency_digest` (never the key); field 22 `reason` is "first-super-admin" on
+# the root's first grant and empty otherwise. Details: the granted principal, the role, whether it was the first grant,
+# and the binding's expiry (0: none). Code 0x00070019, the next free code of the ledger above.
+[[kind]]
+code           = 0x00070019
+name           = "mgt.system.role_binding_created"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtSystemRoleBindingCreated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1087 (security audit); SEAM-14 §3.9 (role bindings; INV-AUZ-17 delegation); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
 # S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17/18 ruling): an infrastructure administrator created or replaced one ingress
 # group (`PUT /v1/system/ingress-groups/{ingress_group_id}`, MGT audit_code 136). Written by CP-019 into the system's T2
 # administrative stream (partition 0) by `append_admin_audit`, in the group write's own transaction (the #2382 shape);
 # never sampled. Actor the dispatch's principal, target the group (`resource_kind` "ingress_group"). Details: the
 # group's ID, the prior record revision (0 on a create), the new one and `created`; the revisions are also field 16. No
-# address, hostname, alias or SNI of the body. Code 0x0007001D: 0x00070017 is #2821's, 0x00070019-1B are held by open PR branches
-# and 0x0007001C is reserved for nv-stx6's mgt.namespace.job_requested (SEAM-18 ledger; nv-stx3, 18 November 2026).
+# address, hostname, alias or SNI of the body. Code 0x0007001D: 0x00070017 is #2821's, 0x00070019 is S4.2-C's (above),
+# 0x0007001A-1B are held by open PR branches and 0x0007001C is reserved for nv-stx6's mgt.namespace.job_requested
+# (SEAM-18 ledger; nv-stx3, 18 November 2026).
 [[kind]]
 code           = 0x0007001D
 name           = "mgt.system.ingress_group_updated"

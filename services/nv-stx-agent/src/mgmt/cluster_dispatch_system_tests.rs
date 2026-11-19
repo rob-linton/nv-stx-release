@@ -537,8 +537,9 @@ fn s58_h_deny_an_invalid_frontend_query_is_field_invalid_with_nothing_sent() {
     assert_eq!(r.unwrap_err(), Refused::Field("query"));
 }
 
-/// STALE: one re-resolve and one more ask; the ALLOW's field 14 is the re-resolved generation. A second STALE is 401
-/// `AUZ_TOKEN_INVALID` after exactly two asks; a re-resolve that refuses is the 401 of its code; a re-resolved session
+/// STALE: one re-resolve and one more ask; the ALLOW's field 14 is the re-resolved generation. A second STALE is 409
+/// `AUZ_POLICY_CHANGED` after exactly two asks (nv-stx7's owner ruling of 18 November 2026; it was the 401
+/// `AUZ_TOKEN_INVALID` before); a re-resolve that refuses is the 401 of its code; a re-resolved session
 /// of another caller is `AUZ_DENIED`. Nothing reaches CP-023 unless allowed.
 #[test]
 fn s58_h_stale_re_resolves_once_and_asks_once_more() {
@@ -575,10 +576,7 @@ fn s58_h_stale_re_resolves_once_and_asks_once_more() {
         vec![SystemAnswer::Stale, SystemAnswer::Stale],
         moved,
     );
-    assert_eq!(
-        r.unwrap_err(),
-        Refused::Unauthenticated(auz::AUZ_TOKEN_INVALID)
-    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_POLICY_CHANGED));
     assert_eq!(s.asks(), 2);
     assert!(h.seen.lock().unwrap().is_empty());
     let (r, h, s) = run(&system_session(), &i, vec![SystemAnswer::Stale], || {
@@ -1013,6 +1011,224 @@ fn s42b_deny_a_system_principal_on_every_other_tenant_or_namespace_row() {
         );
         assert_eq!(s.asks(), 0);
         assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+/// nv-stx7's SEAM-14 owner ruling of 18 November 2026: a double generation bump on an ingress-group GET (STALE, the
+/// re-resolve validates the token again, STALE again) is 409 `AUZ_POLICY_CHANGED`, a generation race, never the
+/// token's 401: the rendered problem is 409 and the refusal is not the session layer's `Unauthenticated` (no
+/// `WWW-Authenticate`). The token stays usable: the next request with the same session is served.
+#[test]
+fn s42c_a_double_generation_bump_on_an_ingress_group_get_is_409_and_the_token_stays_usable() {
+    let path = get_path();
+    let params = [(PARAM_INGRESS_GROUP_ID, IG)];
+    let i = input(&path, &params, None);
+    let bumped = || {
+        let mut s = system_session();
+        s.principal_state_generation = PrincipalStateGeneration::new(PSG + 1).unwrap();
+        Ok(s)
+    };
+    let (r, h, s) = run(
+        &system_session(),
+        &i,
+        vec![SystemAnswer::Stale, SystemAnswer::Stale],
+        bumped,
+    );
+    let refused = r.unwrap_err();
+    assert_eq!(refused, Refused::Code(auz::AUZ_POLICY_CHANGED));
+    assert!(!matches!(refused, Refused::Unauthenticated(_)));
+    assert_eq!(rendered(auz::AUZ_POLICY_CHANGED).0, 409);
+    assert_eq!(s.asks(), 2);
+    assert!(h.seen.lock().unwrap().is_empty(), "nothing dispatched");
+    // the same token (the same verified session), the next request: served
+    let (r, h, s) = run(&system_session(), &i, vec![allow()], never);
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    assert_eq!(s.asks(), 1);
+    assert_eq!(h.seen.lock().unwrap().len(), 1);
+}
+
+// ---- S4.2-C: the System super-admin grant, a system principal's System row decided by CP-019 ----
+
+const GRANT_BODY: &[u8] =
+    br#"{"principal_id":"pr_01h00000000000000000000035","role":"system.super-admin"}"#;
+
+/// CP-023's stand-in for the grant: records each dispatch, relays one nested `metadata.system_role_binding.create`
+/// carrying the open dispatch's fields 4, 9 and 14 and its request ID, then answers CP-019's 201 with a T2 reference.
+#[derive(Default)]
+struct GrantCp023 {
+    seen: Mutex<Vec<DispatchRequest>>,
+    relayed: Mutex<Vec<NestedAnswer>>,
+}
+
+impl RouteHandler for GrantCp023 {
+    fn dispatch(
+        &self,
+        _role: nv_stx_mgmt_api::discovery::ProviderRole,
+        request: &DispatchRequest,
+        relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+    ) -> Result<DispatchResponse, RouteFailure> {
+        self.seen.lock().unwrap().push(request.clone());
+        let inner = DispatchRequest {
+            request_id: request.request_id.clone(),
+            operation: "metadata.system_role_binding.create".into(),
+            target_chain: request.target_chain.clone(),
+            principal: request.principal.clone(),
+            idempotency: request.idempotency.clone(),
+            body: vec![0x12, 0x00],
+            deadline_unix_ms: request.deadline_unix_ms,
+            principal_state_generation: request.principal_state_generation,
+            ..DispatchRequest::default()
+        }
+        .encode_to_vec();
+        let ids = DispatchIds::new(
+            nv_stx_errors::ReconcileRef::Operation { operation_id: 9 },
+            [0; 32],
+        )
+        .unwrap();
+        let a = relay(
+            &DIGEST,
+            NestedRequest {
+                family: 0,
+                method: dispatch::METHOD_METADATA_DISPATCH,
+                body: &inner,
+                deadline: Duration::from_secs(5),
+                ids,
+            },
+        );
+        self.relayed.lock().unwrap().push(a);
+        Ok(DispatchResponse {
+            status: 201,
+            body: br#"{"state":"active"}"#.to_vec(),
+            etag_revision: Some(1),
+            audit_ref: T2_REF.to_vec(),
+        })
+    }
+}
+
+/// One `POST /v1/system/role-bindings` with `key` for `session`; storage answers `script` if it is ever asked.
+fn grant_run(
+    session: &VerifiedClusterSession,
+    key: Option<&str>,
+    script: Vec<SystemAnswer>,
+) -> (Result<Routed, Refused>, Arc<GrantCp023>, Arc<Storage>) {
+    let path = "/v1/system/role-bindings";
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: GRANT_BODY,
+        query: None,
+    };
+    let h = Arc::new(GrantCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's name is CP-023's and the registry's: `POST /v1/system/role-bindings`, cluster authority, CP-023's row,
+/// key required; it is neither the ingress-group rows nor the tenant limits row.
+#[test]
+fn s42c_the_system_grant_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_SYSTEM_ROLE_BINDINGS_CREATE,
+        nv_stx_cp_023_admin::system_role_bindings::OPERATION
+    );
+    let (row, params) =
+        nv_stx_mgmt_api::route::resolve("POST", "/v1/system/role-bindings").unwrap();
+    assert!(params.is_empty());
+    assert!(super::is_system_grant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_tenant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+}
+
+/// ALLOW: a system principal's grant is dispatched to CP-023 with the chain `[System(the session's cluster)]`, field 4
+/// the system-home principal, field 9 bound to the SYSTEM actor scope, field 14 the session's generation, no If-Match,
+/// the body as sent; storage is asked no evaluate (CP-019 decides in its own transaction); the nested create is relayed
+/// and the 201 with its audit reference passes.
+#[test]
+fn s42c_allow_a_system_principals_grant_is_dispatched_on_the_system_chain() {
+    let (r, h, s) = grant_run(&system_session(), Some(KEY), vec![]);
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(201, br#"{"state":"active"}"#.to_vec(), Some(1))
+    );
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_SYSTEM_ROLE_BINDINGS_CREATE);
+    assert_eq!(o.target_chain.len(), 1);
+    assert_eq!(
+        (o.target_chain[0].kind, o.target_chain[0].id.as_slice()),
+        (ScopeKind::System as i32, CLUSTER.as_slice())
+    );
+    assert_eq!((o.if_match, o.body.as_slice()), (None, GRANT_BODY));
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.home, PrincipalHome::System);
+    assert_eq!(o.principal_state_generation, PSG);
+    let b = o.idempotency.as_ref().unwrap();
+    let digest = |scope| {
+        let input = nv_stx_errors::idempotency::BindingTuple {
+            authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+            authority_id: CLUSTER,
+            actor_scope: scope,
+            actor: PRINCIPAL,
+            operation_id: super::OP_SYSTEM_ROLE_BINDINGS_CREATE,
+            target: "/v1/system/role-bindings",
+            if_match: None,
+            schema_digest: None,
+            body_digest: crate::mgmt::idempotency::body_digest(GRANT_BODY),
+        }
+        .digest_input()
+        .unwrap();
+        nv_stx_package::sha256(&input).to_vec()
+    };
+    assert_eq!(
+        b.binding_digest,
+        digest(nv_stx_errors::idempotency::ActorScope::System)
+    );
+    assert!(dispatch::check_request(o).is_ok());
+    assert_eq!(s.asks(), 0, "no evaluate: CP-019 decides");
+    assert_eq!(s.forwards.lock().unwrap().len(), 1);
+    assert!(matches!(
+        h.relayed.lock().unwrap()[0],
+        NestedAnswer::Respond(Ok(_))
+    ));
+}
+
+/// SEAM-14 INV-AUZ-17 DENY, nothing dispatched and storage asked nothing: a tenant-home principal (the tenant's root
+/// included), `AUZ_DENIED`; no key, `ERR_IDEMPOTENCY_KEY_REQUIRED`; a node session, `AUZ_DENIED`. PRESERVE: the system
+/// principal's grant on the same fixture is dispatched (above).
+#[test]
+fn s42c_deny_a_tenant_principal_or_a_keyless_grant_with_nothing_sent() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap());
+    let mut node = system_session();
+    node.audience = Audience::NodeMgmt(NodeId::from_bytes([0x0e; 16]).unwrap());
+    for (session, key, want) in [
+        (&tenant, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+        (
+            &system_session(),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (&node, Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+    ] {
+        let (r, h, s) = grant_run(session, key, vec![]);
+        assert_eq!(r.unwrap_err(), want);
+        assert_eq!(s.asks(), 0);
+        assert!(h.seen.lock().unwrap().is_empty());
+        assert!(s.forwards.lock().unwrap().is_empty());
     }
 }
 

@@ -300,7 +300,9 @@ fn s58_a_tenant_binding_is_not_reachable() {
         "a leaded 0x06 range",
     );
     for p in EVERY_PURPOSE {
-        if p == ScopePurpose::RoleBindingRead {
+        // (S4.2-C) the System grant's scope reads and inserts System 0x06 rows by ruling; its own pairs are in
+        // tests_system_grant.rs
+        if p == ScopePurpose::RoleBindingRead || p == ScopePurpose::SystemRoleBindingAdmin {
             continue;
         }
         let other = scope(p, 2);

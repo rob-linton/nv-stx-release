@@ -18,8 +18,9 @@
 //!   ([`evaluate::authorize_system`]); its request carries no path parameter and no query. Only an explicit `ALLOW`
 //!   whose echo matched dispatches. `CONCEALED` is rendered exactly as the tenant-principal deny, the same
 //!   `AUZ_DENIED` 403 problem byte for byte (nv-stx7's addition (b)): the log row keeps the real cause, never the
-//!   client. `STALE` re-resolves the session once and asks once more (a second is 401 `AUZ_TOKEN_INVALID`), as the
-//!   racks route does; `UNAVAILABLE` is its 503.
+//!   client. `STALE` re-resolves the session once and asks once more; a second comes after the re-resolve validated the
+//!   token again, so it is a generation race, not a token fault: 409 `AUZ_POLICY_CHANGED`, and the token stays usable
+//!   (nv-stx7's SEAM-14 owner ruling of 18 November 2026, as #2923's tenant row); `UNAVAILABLE` is its 503.
 //! - **(S4.2-B) The tenant limits change.** `tenants.limits.update` ([`is_system_tenant_row`]) is a tenant row a
 //!   system principal acts on: the outer `DISPATCH` is the tenant row's ([`super::outer_request_acting`]: `If-Match`,
 //!   key, body bound, the chain `[the path's tenant]`, field 9 bound to the system actor), then storage's evaluate for
@@ -27,6 +28,14 @@
 //!   is 409 `AUZ_POLICY_CHANGED` (nv-stx7's ruling F), never the 401; field 14 is the generation the `ALLOW` answered
 //!   for. The decision is a pre-check: CP-019 decides again on the System rows it locks in the write's
 //!   own transaction.
+//! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
+//!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
+//!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
+//!   the session's audience, field 9 bound to the system actor, field 14 the session's generation; a tenant-home
+//!   principal is `AUZ_DENIED` with nothing sent. Storage is NOT asked first: the root's single-use first grant holds no
+//!   binding of the action, so an evaluate would conceal it; CP-019 decides the grant (a super administrator's, or the
+//!   root's first) on the System rows and the first-grant marker it locks in the write's own transaction (nv-stx7's
+//!   SEAM-14 owner ruling of 18 November 2026).
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
@@ -98,6 +107,14 @@ pub(crate) const OP_TENANT_LIMITS_UPDATE: &str = "tenants.limits.update";
 /// Whether `row` is the tenant limits change (module docs, "The tenant limits change").
 pub(crate) fn is_system_tenant_row(row: &RouteSpec) -> bool {
     row.operation.0 == OP_TENANT_LIMITS_UPDATE
+}
+
+/// `POST S/role-bindings` (CP-023's `system_role_bindings::OPERATION`): the System super-admin grant (S4.2-C).
+pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.create";
+
+/// Whether `row` is the System super-admin grant (module docs, "The System super-admin grant").
+pub(crate) fn is_system_grant_row(row: &RouteSpec) -> bool {
+    row.operation.0 == OP_SYSTEM_ROLE_BINDINGS_CREATE
 }
 
 /// What a System request checked before anything is sent.
@@ -211,8 +228,9 @@ impl ClusterDispatch {
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             call.cluster,
             request,
-            // a second STALE on a read: the session's 401, as the racks route answers
-            Refused::Unauthenticated(auz::AUZ_TOKEN_INVALID),
+            // SEAM-14 INV-AUZ-22: (nv-stx7's owner ruling, 18 November 2026) a second STALE follows a re-resolve that
+            // validated the token again: a generation race, 409 AUZ_POLICY_CHANGED, never the token's 401
+            Refused::Code(auz::AUZ_POLICY_CHANGED),
         )?;
         tracing::debug!(
             snapshot_ts = permit.snapshot_ts(),
