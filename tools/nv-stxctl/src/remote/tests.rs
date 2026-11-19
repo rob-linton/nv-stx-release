@@ -1064,6 +1064,22 @@ fn cli_calls_resolve_to_their_operations() {
                 namespace: namespace_text(),
             }),
         ),
+        // S4.20 P1b-3c1: one namespace's metered usage, one GET with its query words
+        (
+            "usage metered",
+            get(Command::UsageMetered(
+                super::usage::parse(
+                    Some(&tenant_text()),
+                    Some(&namespace_text()),
+                    Some("1"),
+                    Some("2"),
+                    Some("requests.read"),
+                    Some("0a"),
+                    Some("5"),
+                )
+                .unwrap(),
+            )),
+        ),
         (
             "racks watch",
             get_request(

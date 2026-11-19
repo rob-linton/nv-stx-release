@@ -20,7 +20,7 @@
 //!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node
 //!   and console authority ([`crate::console`], WP-D1-14; S7-R8): each takes only its own verbs, decided before any
 //!   connection. At `cluster` authority (S4.21) it serves only `racks snapshot`, `racks watch`, `metrics` (S4.22),
-//!   the broker verbs, `api call` of a
+//!   `usage metered` (S4.20 P1b-3c1), the broker verbs, `api call` of a
 //!   cluster-authority registry row and the password `login` that opens their session, over the node transport's
 //!   endpoint, CA file and token rules (a cluster profile's `ca_file` is the serving node's MK until SEAM-13
 //!   OD-ID-23's cluster leaf exists); every other verb and an `api call` of a node-only row are refused there, and
@@ -529,6 +529,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             words.as_slice(),
             ["racks", "snapshot" | "watch"]
                 | ["metrics"]
+                | ["usage", "metered"]
                 | ["search"]
                 | ["index", "list"]
                 | ["bucket", "versions"]
@@ -549,6 +550,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             remote::Command::RacksSnapshot { .. }
             | remote::Command::RacksWatch { .. }
             | remote::Command::NsMetrics { .. }
+            | remote::Command::UsageMetered(_)
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. },
@@ -562,6 +564,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             remote::Command::RacksSnapshot { .. }
             | remote::Command::RacksWatch { .. }
             | remote::Command::NsMetrics { .. }
+            | remote::Command::UsageMetered(_)
             | remote::Command::Search(_)
             | remote::Command::IndexList { .. }
             | remote::Command::BucketVersions { .. }
@@ -577,7 +580,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 /// The refusal of a verb this build does not serve at cluster authority.
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
                                    cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
-                                   `racks watch`, `metrics`, `search`, `index list`, `bucket versions` and `api call` of a \
+                                   `racks watch`, `metrics`, `usage metered`, `search`, `index list`, `bucket versions` \
+                                   and `api call` of a \
                                    cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).

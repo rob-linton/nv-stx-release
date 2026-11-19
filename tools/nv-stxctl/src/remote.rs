@@ -244,6 +244,8 @@ mod family;
 mod unseal;
 // S4.21: `racks snapshot` and `racks watch`, the commands this build serves at cluster authority
 pub(crate) mod racks;
+// S4.20 P1b-3c1: `usage metered`, one namespace's metered usage at cluster authority
+pub(crate) mod usage;
 
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output agent|table|json|raw] <command>\n       \
@@ -296,6 +298,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      metrics --namespace <namespace_id>   (--authority cluster; the namespace's Prometheus text, or `not recorded (recorder cap)`)\n          \
+     usage metered --tenant <tenant_id> --namespace <namespace_id> --from <epoch_ms> --to <epoch_ms> [--meter <meter_id>] [--after <cursor>] [--limit <n>]   (--authority cluster; provisional, at most 24 ledger intervals; the next cursor on stderr)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -445,6 +448,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
     ("metrics", "namespaces.observability.metrics.get"),
+    ("usage metered", "tenants.billing.usage.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -683,6 +687,11 @@ pub(crate) enum Command {
         /// The canonical `ns_…` text.
         namespace: String,
     },
+    /// `usage metered --tenant <tn_…> --namespace <ns_…> --from <ms> --to <ms> [--meter <id>] [--after <cursor>]
+    /// [--limit <n>]` (S4.20 P1b-3c1; SEAM-25 §3.25): `GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=…`, at
+    /// cluster authority ([`usage`]). The table is one line per usage row, then the gaps; the next cursor goes to
+    /// stderr.
+    UsageMetered(usage::Metered),
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
     /// `system diagnostics show` (S1.6 task 5): `GET /v1/system/diagnostics`. The table is [`diagnostics_table`]'s
@@ -1704,6 +1713,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NsMetrics { namespace } => {
             Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
         }
+        Command::UsageMetered(m) => Some(usage::target(m)),
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
@@ -2208,6 +2218,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut count_value, mut duration) = (None, None);
     // storage admission by nv-stxctl: `service-upgrades plan`'s `--kind`, `service-upgrades start --wait`'s limit
     let (mut su_kind, mut wait_timeout_s) = (None, None);
+    // S4.20 P1b-3c1: `usage metered`'s own options (with --tenant and --namespace)
+    let (mut usage_from, mut usage_to, mut usage_meter, mut usage_after, mut usage_limit) =
+        (None, None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -2335,6 +2348,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--share-fd" => &mut share_fd_flag,
             "--kind" => &mut su_kind,
             "--wait-timeout-s" => &mut wait_timeout_s,
+            "--from" => &mut usage_from,
+            "--to" => &mut usage_to,
+            "--meter" => &mut usage_meter,
+            "--after" => &mut usage_after,
+            "--limit" => &mut usage_limit,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -2699,6 +2717,16 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
         }
         (["system", "metrics"], None) => Command::SystemMetrics,
+        // S4.20 P1b-3c1: every value checked text (`usage::parse`); the server owns the ranges
+        (["usage", "metered"], None) => Command::UsageMetered(usage::parse(
+            tenant,
+            namespace,
+            usage_from,
+            usage_to,
+            usage_meter,
+            usage_after,
+            usage_limit,
+        )?),
         // S4.22 task 2 slices 2-3: as `racks snapshot`, the namespace is the only path parameter, checked text
         (["metrics"], None) => {
             let n = namespace.ok_or("metrics needs --namespace <namespace_id>")?;
@@ -3015,13 +3043,24 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
             command,
-            Command::Search(_) | Command::IndexList { .. } | Command::BucketVersions { .. }
+            Command::Search(_)
+                | Command::IndexList { .. }
+                | Command::BucketVersions { .. }
+                | Command::UsageMetered(_)
         )
     {
         return Err(
-            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only (--namespace \
-             also to `racks snapshot`, `racks watch` and `metrics`, whose tenant is the caller's own)"
+            "--tenant and --namespace belong to `search`, `index list`, `bucket versions` and `usage metered` only \
+             (--namespace also to `racks snapshot`, `racks watch` and `metrics`, whose tenant is the caller's own)"
                 .to_owned(),
+        );
+    }
+    if (usage_from, usage_to, usage_meter, usage_after, usage_limit)
+        != (None, None, None, None, None)
+        && !matches!(command, Command::UsageMetered(_))
+    {
+        return Err(
+            "--from, --to, --meter, --after and --limit belong to `usage metered` only".to_owned(),
         );
     }
     if (count_value.is_some() || duration.is_some())
@@ -4592,12 +4631,20 @@ pub(crate) fn run_paced(
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
                     Command::BucketVersions { .. } => versions_table(&body),
+                    Command::UsageMetered(_) => usage::table(&body),
                     Command::RacksSnapshot { .. } => {
                         racks::snapshot_table(&body, racks::wall_now_ms())
                     }
                     _ => None,
                 })
                 .flatten();
+            // S4.20 P1b-3c1: as the search, the next page's cursor goes to stderr
+            if matches!(command, Command::UsageMetered(_))
+                && (200..300).contains(&status)
+                && let Some(c) = usage::next_cursor(&body)
+            {
+                let _ = writeln!(err, "next cursor: {c}");
+            }
             // S4.2 c: as the audit list, the next page's cursor goes to stderr
             if matches!(command, Command::Search(_))
                 && (200..300).contains(&status)

@@ -927,6 +927,23 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[CLUSTER, Arg::req("--namespace", "namespace_id")],
         "A namespace's metrics (Prometheus text), or `not recorded (recorder cap)`.",
     ),
+    // S4.20 P1b-3c1: one namespace's metered usage, cluster authority only (SEAM-25 §3.25)
+    cluster(
+        "usage.metered",
+        &["usage", "metered"],
+        &[R("tenants.billing.usage.get")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--from", "epoch_ms"),
+            Arg::req("--to", "epoch_ms"),
+            Arg::opt("--meter", "meter_id"),
+            Arg::opt("--after", "usage_cursor"),
+            Arg::opt("--limit", "usage_limit"),
+        ],
+        "A namespace's metered usage (provisional): one line per row, then its gaps; the next cursor on stderr.",
+    ),
     node(
         "logout",
         &["logout"],
@@ -2285,6 +2302,7 @@ pub(crate) const VALUES: &[Value] = &[
         "an artifact digest, sha256: and 64 lowercase hex digits",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     ),
+    v("epoch_ms", "epoch milliseconds, a decimal", "1790812800000"),
     v("event_count", "baseline events, 1..=1000 (default 10)", "5"),
     v("facet", "a search facet field", "content_type"),
     v(
@@ -2383,6 +2401,11 @@ pub(crate) const VALUES: &[Value] = &[
         "group:gr_0123456789abcdefghjkmnpqrs",
     ),
     v("max_keys", "1..=256", "10"),
+    v(
+        "meter_id",
+        "a meter ID of the base catalogue",
+        "requests.read",
+    ),
     v(
         "milliseconds",
         "a duration in milliseconds, a decimal",
@@ -2542,6 +2565,12 @@ pub(crate) const VALUES: &[Value] = &[
     v("text", "free text, at most 256 bytes", "maintenance"),
     v("trust_anchor", "a trust anchor name", "nv-stx-dev-root"),
     v("unit", "a systemd unit", "nv-stx-agent.service"),
+    v(
+        "usage_cursor",
+        "the lowercase-hex cursor the previous page printed",
+        "0a1b",
+    ),
+    v("usage_limit", "rows per page, 1..=256 (default 100)", "10"),
     v(
         "upgrade_id",
         "an upgrade's operation ID (op_…)",
@@ -2704,6 +2733,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "TenantInstallationCreated",
     ),
     ("tenants.usage.get", "UsageView"),
+    ("tenants.billing.usage.get", "BillingUsageView"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",
