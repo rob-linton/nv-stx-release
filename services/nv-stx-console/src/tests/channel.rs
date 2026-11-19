@@ -252,6 +252,52 @@ impl Session {
             return Some((h, b));
         }
     }
+
+    /// Hands the session to its own task, which answers the console's PINGs as a live card does until
+    /// [`Responder::stop`], so nothing the test task does, synchronous work included, makes the card silent to the
+    /// console's R-C7 rule (flake u437, 19 Nov). The task stops early at the first frame that is not a PING, which it
+    /// keeps for the next read, or at the end of the console's body.
+    fn respond_to_pings(mut self) -> Responder {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    // cancel-safe: a partly received frame stays in `buf` when the stop comes first
+                    f = self.next() => match f {
+                        Some((h, b)) if h.frame_type == FrameType::Ping => {
+                            // a stream the console closed since is seen by the test's next read
+                            let _ = self.send.send_data(frame(FrameType::Pong, &b), false);
+                        }
+                        Some((h, b)) => {
+                            let mut held = h.to_bytes().to_vec();
+                            held.extend_from_slice(&b);
+                            held.append(&mut self.buf);
+                            self.buf = held;
+                            break;
+                        }
+                        None => break,
+                    },
+                }
+            }
+            self
+        });
+        Responder { stop, task }
+    }
+}
+
+/// A [`Session`] whose console PINGs its own task answers ([`Session::respond_to_pings`]).
+struct Responder {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Session>,
+}
+
+impl Responder {
+    /// The session back, with any frame the task stopped at still to be read.
+    async fn stop(self) -> Session {
+        let _ = self.stop.send(());
+        self.task.await.expect("the PING responder")
+    }
 }
 
 /// What [`open_path`] got: the status, the session on a 200, else the response body.
@@ -920,9 +966,15 @@ impl Session {
         r
     }
 
-    /// The console's `SESSION_ERROR`, then the end of its body.
+    /// The console's `SESSION_ERROR`, then the end of its body. A PING the console sent before it is skipped, never
+    /// answered: the console may already have closed the stream, and a PONG on it is h2's `InactiveStreamId`.
     async fn session_error_then_close(&mut self) -> SessionError {
-        let (h, body) = self.next_non_ping().await.expect("SESSION_ERROR");
+        let (h, body) = loop {
+            let (h, body) = self.next().await.expect("SESSION_ERROR");
+            if h.frame_type != FrameType::Ping {
+                break (h, body);
+            }
+        };
         assert_eq!(h.frame_type, FrameType::SessionError, "{h:?}");
         assert!(
             self.next().await.is_none(),
@@ -1270,18 +1322,23 @@ fn channel_renew_previous_window_ends_at_old_not_after_and_protocol_violations_c
 fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() {
     rt().block_on(async {
         let b = bed("chan-revoke").await;
-        // long enough that a session idles through the HTTP calls between its frames
+        // the console pings every 2 s; between the test's own reads each card's PINGs are answered by its own task
+        // (`respond_to_pings`), so the R-C7 silence rule never depends on how long the test's other work takes
         b.console.channels.set_heartbeat_ms(2_000);
         let a = Card::new(&b.console, 0x61, 1);
         let r = Card::new(&b.console, 0x62, 1);
+        let q = Card::new(&b.console, 0x64, 1);
         let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
         let cr = h2_client(&b.server_cert, r.certified(r.chain.clone()));
+        let cq = h2_client(&b.server_cert, q.certified(q.chain.clone()));
         let (_, sa, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
         let mut sa = sa.unwrap();
         handshake(&mut sa, &hello(&a, b.console_id, 1, BINDING)).await;
+        let la = sa.respond_to_pings();
         let (_, sr, _) = open(&cr, b.addr, &r.node, 1).await.unwrap();
         let mut sr = sr.unwrap();
         handshake(&mut sr, &hello(&r, b.console_id, 1, BINDING)).await;
+        let lr = sr.respond_to_pings();
         let http = |req: String| ask(&b.http, b.addr, req);
         let call = |method: &str, path: &str, token: Option<&str>, body: &str| {
             let auth = token.map_or_else(String::new, |t| format!("authorization: Bearer {t}\r\n"));
@@ -1330,18 +1387,21 @@ fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() 
         assert_eq!(st, 404);
         let (st, _) = http(call("DELETE", &format!("{devices}/{unknown}"), Some(token), "")).await.unwrap();
         assert_eq!(st, 404);
-        // ... and both devices are still registered with their sessions up
-        for (card, s) in [(&a, &mut sa), (&r, &mut sr)] {
+        // ... and both devices are still registered with their sessions up (the other card's task answering meanwhile)
+        let mut la = Some(la);
+        let mut lr = Some(lr);
+        for (card, l) in [(&a, &mut la), (&r, &mut lr)] {
             let (item, _) = views(&b.http, b.addr, token, &card.node).await;
             assert_eq!(item["state"], "registered", "{item}");
+            let mut s = l.take().unwrap().stop().await;
             s.send(FrameType::Ping, b"still-up");
             let (fh, _) = s.next_non_ping().await.expect("PONG");
             assert_eq!(fh.frame_type, FrameType::Pong);
+            *l = Some(s.respond_to_pings());
         }
+        let (la, lr) = (la.unwrap(), lr.unwrap());
 
         // DENY (review HIGH-1): a stream admitted before the revoke whose HELLO comes after it never becomes a session
-        let q = Card::new(&b.console, 0x64, 1);
-        let cq = h2_client(&b.server_cert, q.certified(q.chain.clone()));
         let (st, sq, _) = open(&cq, b.addr, &q.node, 1).await.unwrap();
         assert_eq!(st, 200);
         let mut sq = sq.unwrap();
@@ -1358,6 +1418,7 @@ fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() 
         let (st, body) = http(call("POST", &revoke_a, Some(token), reason)).await.unwrap();
         assert_eq!(st, 200, "{body}");
         assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"], "revoked");
+        let mut sa = la.stop().await;
         let e = tokio::time::timeout(Duration::from_secs(3), sa.session_error_then_close()).await.unwrap();
         assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
         let (st, _, body) = open(&ca, b.addr, &a.node, 1).await.unwrap();
@@ -1369,6 +1430,7 @@ fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() 
         let (st, body) = http(call("DELETE", &remove_r, Some(token), "")).await.unwrap();
         assert_eq!(st, 200, "{body}");
         assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"], "removed");
+        let mut sr = lr.stop().await;
         let e = tokio::time::timeout(Duration::from_secs(3), sr.session_error_then_close()).await.unwrap();
         assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
         let (st, _, body) = open(&cr, b.addr, &r.node, 1).await.unwrap();

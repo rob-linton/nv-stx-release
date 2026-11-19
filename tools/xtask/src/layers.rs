@@ -8630,9 +8630,10 @@ mod tests {
 
     /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3; #576's follow-up): `nv-stx-identity/bed-test-pki` (`BedCa::new`, the
     /// bed tests' scratch CA, SEAM-13 §3.15a) is sealed to the `[dev-dependencies]` of nv-stx-storage, (since #584,
-    /// P5-3c-2's bed session tests) nv-stx-lb and (WP-M0-20 task 4c slice 2d, the KMS relay's mutual-TLS tests)
-    /// nv-stx-agent, and its constructor, which is `new`, not `for_test`, stays in nv-stx-identity and the grantees'
-    /// test code.
+    /// P5-3c-2's bed session tests) nv-stx-lb, (WP-M0-20 task 4c slice 2d, the KMS relay's mutual-TLS tests)
+    /// nv-stx-agent and (S5.4 slice 3, the production serve's operator-provisioned leaf in
+    /// `tests/verifier_prod_serve_e2e.rs`) nv-stx-verifier, and its constructor, which is `new`, not `for_test`, stays in
+    /// nv-stx-identity and the grantees' test code.
     #[test]
     fn ct_ws_23_bed_test_pki_is_sealed_to_storage() {
         const SEALED: &str = "nv-stx-identity/bed-test-pki";
@@ -8643,7 +8644,8 @@ mod tests {
             Some(&vec![
                 "nv-stx-storage".to_owned(),
                 "nv-stx-lb".to_owned(),
-                "nv-stx-agent".to_owned()
+                "nv-stx-agent".to_owned(),
+                "nv-stx-verifier".to_owned()
             ])
         );
         let identity = || {
@@ -9778,6 +9780,64 @@ mod tests {
             &["nv-stx-kms-core"],
         )]);
         assert!(only_edges(&cp22, &l).ok());
+    }
+
+    /// S5.4 slice 2 (WP-D4-04 task 0; nv-stx's SEAM-01 ruling, condition 1): the verifier's replicated journal copies
+    /// the KMS consensus adapter's pattern (openraft over redb) into its own module and never links the KMS crates.
+    /// DENY: an nv-stx-verifier edge to nv-stx-kms-core fails check-layers (INV-WS-19), directly and through another
+    /// crate, and edges to CP-022 and nv-stx-kms-proto are outside its [artifacts] row. ALLOW: the real verifier
+    /// manifest, openraft and redb included, passes the layer table, its [artifacts] row and every [[forbidden]] row.
+    #[test]
+    fn s54_the_verifier_journal_never_links_the_kms_crates() {
+        let l = layers();
+        let direct = ws(vec![test_pkg(
+            "nv-stx-verifier",
+            meta(None),
+            &["nv-stx-kms-core"],
+        )]);
+        let f = check_forbidden(&direct, &l);
+        assert!(
+            f.has("INV-WS-19: nv-stx-verifier must never depend on nv-stx-kms-core"),
+            "{f:?}"
+        );
+        assert!(!only_edges(&direct, &l).ok());
+        let via = ws(vec![
+            test_pkg("nv-stx-verifier", meta(None), &["nv-stx-identity"]),
+            test_pkg("nv-stx-identity", meta(None), &["nv-stx-kms-core"]),
+        ]);
+        let f = check_forbidden(&via, &l);
+        assert!(
+            f.has(
+                "INV-WS-19: nv-stx-verifier must never depend on nv-stx-kms-core (via nv-stx-identity)"
+            ),
+            "{f:?}"
+        );
+        for to in ["nv-stx-cp-022-kms-adapters", "nv-stx-kms-proto"] {
+            let w = ws(vec![test_pkg("nv-stx-verifier", meta(None), &[to])]);
+            let f = check(&w, &l);
+            assert!(
+                f.has(&format!(
+                    "INV-WS-07: nv-stx-verifier -> {to} is not in its [artifacts] linkage list"
+                )),
+                "{to}: {f:?}"
+            );
+        }
+        // ALLOW: the real manifest
+        let real = service_from_manifest(
+            "nv-stx-verifier",
+            include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
+        );
+        for dep in ["openraft", "redb"] {
+            assert!(real.deps.iter().any(|d| d.name == dep), "{dep}");
+        }
+        let w = ws(vec![real]);
+        let f = only_edges(&w, &l);
+        assert!(f.ok(), "{f:?}");
+        let f = check(&w, &l);
+        assert!(
+            !f.has("INV-WS-19") && !f.has("[artifacts] linkage list"),
+            "{f:?}"
+        );
     }
 
     #[test]

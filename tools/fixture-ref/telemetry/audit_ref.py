@@ -729,8 +729,9 @@ def validate_member(name, m):
         # (uint32), never a list
         member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
         need(id16(member), "details.member")
-        need(st in (1, 2, 3, 4, 5), "details.status")
-        if st in (3, 4, 5):
+        need(st in (1, 2, 3, 4, 5, 6, 7), "details.status")
+        # (SKEW-STALE-READ, R38) 6 SEEDED and 7 SELF_ADDED, a product node's own seed and self-add, as DECLARED
+        if st in (3, 4, 5, 6, 7):
             # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count;
             # (M9-2b, R28) 4 DRAINING and 5 REMOVED, an administrator's drain and remove, take the same rules
             need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
@@ -788,6 +789,18 @@ def validate_member(name, m):
         need(id16(m.get("installation_id", b"")), "details.installation_id")
         need(digest32(m.get("release_digest", b"")), "details.release_digest")
         need(m.get("effective_state", 0) in (1, 2), "details.effective_state")
+    elif name in ("ext_binding_enabled", "ext_binding_disabled"):
+        # S2.7 task 3 slice 3: the created shape with the states before (1..=6) and after (enabled: Pending 1 or Active
+        # 2; disabled: Draining 3, Cancelling 4, Suspended 5 (#2685 L1: a disable keeps a host suspension) or Disabled
+        # 6) and both generations (>= 1)
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
+        need(1 <= m.get("from_state", 0) <= 6, "details.from_state")
+        to = (1, 2) if name == "ext_binding_enabled" else (3, 4, 5, 6)
+        need(m.get("to_state", 0) in to, "details.to_state")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(m.get("binding_set_generation", 0) >= 1, "details.binding_set_generation")
     elif name == "ext_tenant_installation_created":
         # S2.7 task 3: the installation, its release (not all-zero) and schema digest (32 B), the allowed hook codes
         # packed one per byte (1..=26 of them, each 1..=27, strictly increasing) and the generation (>= 1)
@@ -1046,6 +1059,9 @@ MEMBERSHIP_RECONCILE = 112
 MEMBERSHIP_DECLARE = 113
 # S6.23 M9-2b: MGT actions 114 `membership.drain` and 115 `membership.remove` (the XO's register)
 MEMBERSHIP_DRAIN, MEMBERSHIP_REMOVE = 114, 115
+# SKEW-STALE-READ (nv-stx3's R38, 18 Nov 2026): MGT actions 133 `membership.seed` and 134 `membership.self_add`: a product
+# storage node's own creation of the record from its catalog, and its own addition of its entry (a system actor)
+MEMBERSHIP_SEED, MEMBERSHIP_SELF_ADD = 133, 134
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -1089,6 +1105,9 @@ K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
 K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 107
 K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 106
 PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
+# S2.7 task 3 slice 3: a bucket owner's plugin binding enable (action 108) and disable (109), T1 namespace stream
+K_BINDING_ENABLED, BUCKET_PLUGIN_BINDINGS_ENABLE = 0x0008000E, 108
+K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE = 0x0008000F, 109
 # S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
 K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
@@ -1423,6 +1442,19 @@ def goldens():
     ev.update(event_id=eid(75), occurred_unix_ns=T0 + 75, action=MEMBERSHIP_REMOVE)
     ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 5}}
     g["top-membership-changed-removed"] = ev
+    # SKEW-STALE-READ (nv-stx3's R38): SEEDED, a product storage node that found no record and created it from its
+    # signed catalog (action 133 membership.seed), and SELF_ADDED, one that added its own entry to a record not naming
+    # it (action 134 membership.self_add): written by CP-019 in the 0x22 write's own transaction; storage's system
+    # actor, the member is the writing node itself, no request; field rules as DECLARED
+    ev = _copy(g["kind-top-membership-changed"])
+    ev.update(event_id=eid(84), occurred_unix_ns=T0 + 84, action=MEMBERSHIP_SEED,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": NODE})
+    ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 1, "status": 6}}
+    g["top-membership-changed-seeded"] = ev
+    ev = _copy(ev)
+    ev.update(event_id=eid(85), occurred_unix_ns=T0 + 85, action=MEMBERSHIP_SELF_ADD)
+    ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 3, "status": 7}}
+    g["top-membership-changed-self-added"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1847,6 +1879,30 @@ def goldens():
     ev["details"] = {"ext_binding_created": {
         "binding_id": PLUGIN_BINDING, "installation_id": INSTALLATION, "release_digest": ARTIFACT, "effective_state": 2}}
     g["kind-ext-binding-created"] = ev
+    # S2.7 task 3 slice 3: CP-019 enables that binding (Pending -> Active at generation 2, the bucket's binding set at 2)
+    # for POST .../plugin-bindings/{binding_id}/enable, then disables it (Active -> Disabled at generation 3, set 3) for
+    # .../disable; each its T1 record in outbox partition 0, actor the bucket owner, target the bucket
+    for gname, n, kind, action, member, states in (
+            ("kind-ext-binding-enabled", 85, K_BINDING_ENABLED, BUCKET_PLUGIN_BINDINGS_ENABLE, "ext_binding_enabled",
+             (1, 2, 2)),
+            ("kind-ext-binding-disabled", 86, K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE,
+             "ext_binding_disabled", (2, 6, 3)),
+            # (#2685 L1, nv-stx3 ruling R26) the owner disables a binding the host holds Suspended: only the desired
+            # state moves (to Disabled, Drain); effective stays Suspended (5 -> 5) with the host's reason kept, which
+            # this event never carries (generation 4, set 4)
+            ("kind-ext-binding-disabled-suspended", 88, K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE,
+             "ext_binding_disabled", (5, 5, 4))):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+                  action=action, request_id=REQ)
+        ev["details"] = {member: {
+            "binding_id": PLUGIN_BINDING, "installation_id": INSTALLATION, "release_digest": ARTIFACT,
+            "from_state": states[0], "to_state": states[1], "binding_generation": states[2],
+            "binding_set_generation": states[2]}}
+        g[gname] = ev
     # S2.7 task 3: CP-019 commits a tenant installation (0x07) for POST /v1/tenants/{tenant_id}/plugin-installations,
     # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
     # target the installation, action 106; allowed hooks put.admit (1) and object.committed (8), a configless release
@@ -2564,6 +2620,27 @@ def refusals(g):
            lambda e: e["details"][bcw].update(release_digest=bytes(32)))
     mutate("refuse-binding-created-state-disabled", bcv, "Invalid(details.effective_state)",
            lambda e: e["details"][bcw].update(effective_state=6))
+    # S2.7 task 3 slice 3: ExtBindingEnabled/Disabled's IDs, digest, states and generations
+    for v, w, bad_to in (("kind-ext-binding-enabled", "ext_binding_enabled", 6),
+                         ("kind-ext-binding-disabled", "ext_binding_disabled", 2)):
+        short = w.replace("ext_", "").replace("_", "-")
+        mutate(f"refuse-{short}-id-zero", v, "Invalid(details.binding_id)",
+               lambda e, w=w: e["details"][w].update(binding_id=bytes(16)))
+        mutate(f"refuse-{short}-installation-15", v, "Invalid(details.installation_id)",
+               lambda e, w=w: e["details"][w].update(installation_id=INSTALLATION[:15]))
+        mutate(f"refuse-{short}-release-zero", v, "Invalid(details.release_digest)",
+               lambda e, w=w: e["details"][w].update(release_digest=bytes(32)))
+        mutate(f"refuse-{short}-from-7", v, "Invalid(details.from_state)",
+               lambda e, w=w: e["details"][w].update(from_state=7))
+        mutate(f"refuse-{short}-to-state-{bad_to}", v, "Invalid(details.to_state)",
+               lambda e, w=w, t=bad_to: e["details"][w].update(to_state=t))
+        mutate(f"refuse-{short}-generation-zero", v, "Invalid(details.binding_generation)",
+               lambda e, w=w: e["details"][w].update(binding_generation=0))
+        mutate(f"refuse-{short}-set-generation-zero", v, "Invalid(details.binding_set_generation)",
+               lambda e, w=w: e["details"][w].update(binding_set_generation=0))
+    # (R26) a disabled to_state still undefined (7) stays refused next to the admitted 5
+    mutate("refuse-binding-disabled-to-state-7", "kind-ext-binding-disabled", "Invalid(details.to_state)",
+           lambda e: e["details"]["ext_binding_disabled"].update(to_state=7))
     tcv, tcw = "kind-ext-tenant-installation-created", "ext_tenant_installation_created"
     mutate("refuse-tenant-installation-created-id-zero", tcv, "Invalid(details.installation_id)",
            lambda e: e["details"][tcw].update(installation_id=bytes(16)))
@@ -2858,8 +2935,13 @@ def refusals(g):
     # carries no FINAL count and names its release in full; the releasing member is never the member
     mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
     mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
-    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED, so the first value the enum does not define is 6)
-    mutate("refuse-membership-status-6", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=6))
+    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED; SKEW-STALE-READ R38: 6 SEEDED and 7 SELF_ADDED, so
+    # the first value the enum does not define is 8)
+    mutate("refuse-membership-status-8", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=8))
+    # (R38) a SEEDED or SELF_ADDED record names no release either
+    for st_name in ("seeded", "self-added"):
+        mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",
+               "Invalid(details.released_by)", lambda e: mcd(e).update(released_by=PEER))
     # S6.23 M9-2b (R28): a DRAINING or REMOVED record names no release either
     for st_name in ("draining", "removed"):
         mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",

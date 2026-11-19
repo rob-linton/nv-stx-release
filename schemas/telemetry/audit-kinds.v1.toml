@@ -473,6 +473,39 @@ details_schema = "audit-event.v1.proto#ExtTenantInstallationCreated"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7 (installations)"
 
+# `binding.enabled` (S2.7 task 3 slice 3; nv-stx3's SEAM-17/18 allocation of 15 November 2026): POST
+# /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable enabled a plugin binding,
+# in the same CP-019 transaction as its 0x80 rows, the head row, binding.changed and its idempotency record (A1, T1
+# `audit.required` outbox row, partition 0; no answer before the commit, INV-TEL-02). An enable that changed nothing
+# (already enabled at that state) still writes this event, from and to the same state at the unchanged generations.
+# `action` 108 = `namespaces.buckets.plugin_bindings.enable`; the actor is the bucket owner; the target is the bucket
+# (resource_kind "bucket"), as for `ext.binding.created`. Details: the created shape (the binding, its installation, the
+# pinned release) with the effective states before and after (R22's codes; after: Pending or Active), the binding's
+# generation and the bucket's binding set generation after; never settings, names or principal-supplied text. A refused
+# enable writes no event.
+[[kind]]
+code           = 0x0008000E
+name           = "ext.binding.enabled"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtBindingEnabled"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7.3 (bucket binding lifecycle)"
+
+# `binding.disabled` (S2.7 task 3 slice 3; nv-stx3's allocation of 15 November 2026): POST .../plugin-bindings/
+# {plugin_binding_id}/disable disabled a plugin binding, in the same CP-019 transaction as its rows (A1, T1, partition 0), as
+# `ext.binding.enabled`. `action` 109 = `namespaces.buckets.plugin_bindings.disable`. Details: the same shape; the state
+# after is Draining, Cancelling or Disabled (DEV-1 writes Disabled). Disabling keeps every earlier audit event
+# (INV-TEL-42).
+[[kind]]
+code           = 0x0008000F
+name           = "ext.binding.disabled"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtBindingDisabled"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §20 L1511 (disabling commits a new generation); SEAM-16 §3.7.3 (bucket binding lifecycle)"
+
 # `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
 # slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5
 # `installed` record (state 6, InstallStateCode INSTALLED), in the same host-journal batch as that record and its

@@ -9,6 +9,12 @@
 //! file only after the state store unseals and verifies, which these cases never reach.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test target; SEAM-01 §3.11
 
+// the development genesis of the product-build peer refusal (S5.7 slice 4b)
+#[cfg(not(feature = "dev-admission-signers"))]
+#[allow(dead_code)]
+#[path = "../src/test_fixtures.rs"]
+mod test_fixtures;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -128,4 +134,61 @@ fn no_subcommand_stays_silent_and_succeeds() {
     let o = run(&[]);
     assert_eq!(o.status.code(), Some(0));
     assert!(o.stdout.is_empty() && o.stderr.is_empty());
+}
+
+/// DENY (S5.7 slice 4b, product build): a build without `dev-admission-signers` has no peer membership source, so a
+/// `serve` naming the `kms.peer` inputs (`--peer-members` among them) is refused at start with exit 78, after the
+/// state checks passed (a valid genesis and its officer share), with one stderr line naming the missing feature: a
+/// product KMS takes no part in peer unseal. The peer files need not exist: the refusal comes before any is read.
+#[cfg(not(feature = "dev-admission-signers"))]
+#[test]
+fn a_product_build_refuses_the_peer_inputs_with_exit_78() {
+    use std::os::unix::fs::DirBuilderExt;
+    let scratch = test_fixtures::Scratch::new("startup-peer-product");
+    let state = scratch.0.join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    let f = test_fixtures::genesis(&state, test_fixtures::DEV);
+    let ausk = scratch.0.join("ausk.pub");
+    test_fixtures::write_file(&ausk, &f.ausk_public, 0o644);
+    let share = scratch.0.join("share-0");
+    test_fixtures::write_file(&share, &f.shares[0], 0o600);
+    let p = |n: &str| scratch.0.join(n).display().to_string();
+    let o = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"share=$1; shift; exec "$0" "$@" 3<"$share""#)
+        .arg(BIN)
+        .arg(&share)
+        .args(["serve", "--share-fd", "3", "--separation", "dpu"])
+        .args(["--state-dir", &state.display().to_string()])
+        .args(["--ausk-public", &ausk.display().to_string()])
+        .args(["--cert-chain", &p("c.pem"), "--key-file", &p("k.pem")])
+        .args(["--client-ca", &p("ca.pem"), "--client-uid", "1001"])
+        .args(["--member-id", "0123456789abcdef0123456789abcdef"])
+        .args([
+            "--peer-cert-chain",
+            &p("pc.pem"),
+            "--peer-key-file",
+            &p("pk.pem"),
+        ])
+        .args([
+            "--peer-ca",
+            &p("pca.pem"),
+            "--peer-admission-result",
+            &p("d.cbor"),
+        ])
+        .args(["--peer-members", &p("members.json")])
+        .args(["--peer-listen", "127.0.0.1:7461", "--peer-interface", "lo"])
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("RUST_LOG")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = assert_refusal_line(&o, 78, "nv-stx-kms serve: config: refused to start: ");
+    assert!(
+        err.contains("dev-admission-signers"),
+        "names the missing feature: {err}"
+    );
 }
