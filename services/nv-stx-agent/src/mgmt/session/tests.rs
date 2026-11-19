@@ -1140,6 +1140,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
         "GET /v1/system/membership",
+        "GET /v1/tenants/{tenant_id}/billing/usage",
         "GET /v1/tenants/{tenant_id}/limits",
         "GET /v1/tenants/{tenant_id}/usage",
         "PATCH /v1/namespaces/{namespace_id}/limits",

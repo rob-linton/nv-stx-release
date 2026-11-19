@@ -1967,3 +1967,182 @@ fn s623_m9_2b_only_a_system_principal_drains_or_removes() {
     let (r, _) = membership_run(&sys, "DELETE", &member, Some("\"r7\""), b"", no_ref);
     assert!(matches!(r.unwrap_err(), Refused::Unknown(_)));
 }
+
+// ---- S4.20 P1b-3c1: GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=…
+
+/// The billing usage read's namespace.
+const USAGE_NS: &str = "ns_01h00000000000000000000035";
+
+/// `GET /v1/tenants/{tenant}/billing/usage` with `query`, run through the dispatch by `session`; the handler sends one
+/// nested `records.read` (on `chain`, or the outer's when `None`) and answers `answer`.
+fn usage_run(
+    session: &VerifiedClusterSession,
+    tenant: [u8; 16],
+    query: &str,
+    chain: Option<Vec<ScopeRef>>,
+    answer: DispatchResponse,
+) -> (Result<Routed, Refused>, Arc<Handler>, Arc<Storage>) {
+    let path = format!(
+        "/v1/tenants/{}/billing/usage",
+        TenantId::from_bytes(tenant).unwrap()
+    );
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    assert_eq!(row.operation.0, OP_TENANT_BILLING_USAGE_GET);
+    let input = RouteInput {
+        row,
+        path: &path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: b"",
+        query: Some(query),
+    };
+    let inner = outer_request(session, &input, &rid(), 0).map(|o| {
+        let mut i = inner_of(&o);
+        i.operation = "records.read".into();
+        if let Some(c) = chain {
+            i.target_chain = c;
+        }
+        i.encode_to_vec()
+    });
+    let h = Arc::new(Handler {
+        nested: inner.iter().cloned().collect(),
+        answer: Ok(answer.clone()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(answer),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, no_reresolve, &input, &rid()), h, s)
+}
+
+/// CP-023's usage view as it answers it: no revision, no audit reference.
+fn usage_view() -> DispatchResponse {
+    DispatchResponse {
+        status: 200,
+        body: br#"{"provisional":true}"#.to_vec(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    }
+}
+
+/// ALLOW (SEAM-17 co-owner condition 7; SEAM-03 owner nv-stx5's C5): the home tenant's billing usage read builds the
+/// chain exactly `[home tenant, the query's namespace]`, forwards the other query words as field 7 in request order
+/// (never `namespace_id`), reads no If-Match and no key, relays CP-023's nested `records.read` on that chain to storage
+/// and passes its 200 through.
+#[test]
+fn s420c1_allow_the_billing_usage_chain_is_the_home_tenant_and_the_query_namespace() {
+    let q = format!("from=1&namespace_id={USAGE_NS}&to=2&limit=1");
+    let (r, h, s) = usage_run(&session(), TENANT, &q, None, usage_view());
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(200, br#"{"provisional":true}"#.to_vec(), None)
+    );
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+    assert_eq!(
+        s.forwards.lock().unwrap().len(),
+        1,
+        "the nested read is relayed"
+    );
+    let path = format!(
+        "/v1/tenants/{}/billing/usage",
+        TenantId::from_bytes(TENANT).unwrap()
+    );
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", &path).unwrap();
+    let o = outer_request(
+        &session(),
+        &RouteInput {
+            row,
+            path: &path,
+            params: &params,
+            if_match: Ok(Some("\"r9\"")),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"",
+            query: Some(&q),
+        },
+        &rid(),
+        0,
+    )
+    .unwrap();
+    let ns = NamespaceId::parse_text(USAGE_NS).unwrap();
+    let chain: Vec<(i32, &[u8])> = o
+        .target_chain
+        .iter()
+        .map(|s| (s.kind, s.id.as_slice()))
+        .collect();
+    assert_eq!(
+        chain,
+        [
+            (ScopeKind::Tenant as i32, TENANT.as_slice()),
+            (ScopeKind::Namespace as i32, ns.as_bytes().as_slice())
+        ]
+    );
+    let words: Vec<(&str, &str)> = o
+        .query
+        .iter()
+        .map(|p| (p.name.as_str(), p.value.as_str()))
+        .collect();
+    assert_eq!(words, [("from", "1"), ("to", "2"), ("limit", "1")]);
+    assert!(o.path_params.is_empty());
+    assert_eq!((o.if_match, o.idempotency.is_none()), (None, true));
+}
+
+/// DENY (tenancy): another tenant's ID and a system principal are `AUZ_DENIED` with nothing dispatched; a missing or
+/// repeated `namespace_id`, or a word that is not `name=value`, is `MGT_FIELD_INVALID` naming the query; an unparseable
+/// namespace is the concealed not-found; and CP-023's nested read on any chain but the route's (another tenant's
+/// namespace) is a protocol violation, never relayed.
+#[test]
+fn s420c1_deny_another_tenant_a_bad_namespace_word_and_a_nested_read_off_the_chain() {
+    let ok_q = format!("namespace_id={USAGE_NS}&from=1&to=2");
+    let (r, h, s) = usage_run(&session(), [0x62; 16], &ok_q, None, usage_view());
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(*h.calls.lock().unwrap(), 0, "nothing dispatched");
+    assert!(s.forwards.lock().unwrap().is_empty());
+    let (r, h, _) = usage_run(&system_session(), TENANT, &ok_q, None, usage_view());
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    let field = Refused::Field(dispatch::ParamsField::Query.path());
+    let twice = format!("namespace_id={USAGE_NS}&namespace_id={USAGE_NS}&from=1&to=2");
+    for q in ["from=1&to=2", twice.as_str(), "namespace_id", ""] {
+        let (r, h, _) = usage_run(&session(), TENANT, q, None, usage_view());
+        assert_eq!(r.unwrap_err(), field, "{q}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{q}: nothing dispatched");
+    }
+    let (r, h, _) = usage_run(
+        &session(),
+        TENANT,
+        "namespace_id=ns_not-a-namespace&from=1&to=2",
+        None,
+        usage_view(),
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    // the handler names another tenant's namespace: the relay refuses it before storage
+    let other = vec![
+        ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: [0x62; 16].to_vec(),
+        },
+        ScopeRef {
+            kind: ScopeKind::Namespace as i32,
+            id: NamespaceId::parse_text(USAGE_NS)
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+        },
+    ];
+    let (_, h, s) = usage_run(&session(), TENANT, &ok_q, Some(other), usage_view());
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty(), "nothing relayed");
+}

@@ -23,6 +23,9 @@
 //!   (S4.2-B) `PATCH /v1/tenants/{tenant_id}/limits` is the one tenant row a system principal acts on: the chain is
 //!   `[the path's tenant]`, after storage's System `ALLOW` for `mgmt:tenants.limits.update`, field 9's actor scope the
 //!   system's; a tenant-home principal on it is `AUZ_DENIED` before anything is sent.
+//!   (S4.20 P1b-3c1) `GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=…` is the one tenant row whose chain is
+//!   `[the path's tenant, the query's namespace]` (records.read's ROUTE origin needs exactly that chain); its other
+//!   query words ride as field 7 ([`billing_usage_target`]).
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
@@ -295,7 +298,8 @@ pub(crate) struct RouteInput<'a> {
     /// The body.
     pub(crate) body: &'a [u8],
     /// (S5.8 slice 1 part H) The request target's query string, without its `?`; read only by a System row
-    /// ([`system`]), whose query schema checks it.
+    /// ([`system`]), whose query schema checks it, and (S4.20 P1b-3c1) the billing usage read
+    /// ([`OP_TENANT_BILLING_USAGE_GET`]).
     pub(crate) query: Option<&'a str>,
 }
 
@@ -670,6 +674,7 @@ pub(crate) fn outer_request_acting(
     let Audience::ClusterMgmt(cluster) = session.audience else {
         return Err(Refused::Code(auz::AUZ_DENIED));
     };
+    let mut query = Vec::new();
     let (target_chain, path_params, actor_scope, body) = if membership {
         let (chain, body) = membership_target(session, &cluster, input)?;
         (chain, Vec::new(), ActorScope::System, body)
@@ -685,7 +690,13 @@ pub(crate) fn outer_request_acting(
             );
             return Err(Refused::Code(auz::AUZ_DENIED));
         }
-        let (chain, path_params) = tenant_target(session, input)?;
+        let (chain, path_params) = if input.row.operation.0 == OP_TENANT_BILLING_USAGE_GET {
+            let (chain, rest) = billing_usage_target(session, input)?;
+            query = rest;
+            (chain, Vec::new())
+        } else {
+            tenant_target(session, input)?
+        };
         (
             chain,
             path_params,
@@ -749,9 +760,83 @@ pub(crate) fn outer_request_acting(
         development_epoch,
         principal_state_generation: session.principal_state_generation.get(),
         // S5.8 slice 1: no tenant, namespace or membership row takes a query (only a System row fills one, in
-        // [`system`])
-        query: Vec::new(),
+        // [`system`]); (S4.20 P1b-3c1) except the billing usage read, whose words past `namespace_id` CP-023 checks
+        query,
     })
+}
+
+/// (S4.20 P1b-3c1) `GET /v1/tenants/{tenant_id}/billing/usage?namespace_id=…` (CP-023's `usage_route::OPERATION`).
+pub(crate) const OP_TENANT_BILLING_USAGE_GET: &str = "tenants.billing.usage.get";
+/// The billing usage read's query word that names the chain's namespace.
+const QUERY_NAMESPACE_ID: &str = "namespace_id";
+
+/// (S4.20 P1b-3c1; SEAM-03 owner nv-stx5's C5, the SEAM-17 co-owner's condition 7) The billing usage read's target
+/// chain, exactly `[tenant, namespace]`: the tenant is the path's, only when it is the session's home tenant (a
+/// foreign, unparseable or system one is `AUZ_DENIED`, as the limits read), the namespace the `namespace_id` query
+/// word's. The other query words ride as field 7, in request order, for CP-023 to check against the row's schema.
+///
+/// # Errors
+/// `AUZ_DENIED` (above); `MGT_FIELD_INVALID` naming the query for a missing or repeated `namespace_id`, a word that is
+/// not `name=value` or more words than field 7 holds; the concealed not-found for a `namespace_id` that does not parse
+/// (a namespace of another tenant is storage's concealed not-found).
+fn billing_usage_target(
+    session: &VerifiedClusterSession,
+    input: &RouteInput<'_>,
+) -> Result<(Vec<ScopeRef>, Vec<dispatch::PathParam>), Refused> {
+    let PrincipalHome::Tenant(tenant) = session.principal_home else {
+        tracing::info!("cluster dispatch: a system principal on the billing usage read; refused");
+        return Err(Refused::Code(auz::AUZ_DENIED));
+    };
+    // SEAM-03 INV-MD-02: only the caller's own home tenant; any other tenant ID is never a hint that it exists
+    let [("tenant_id", t)] = input.params else {
+        return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+    };
+    if TenantId::parse_text(t).ok() != Some(tenant) {
+        tracing::info!("cluster dispatch: the billing usage read for another tenant; refused");
+        return Err(Refused::Code(auz::AUZ_DENIED));
+    }
+    let invalid = || Refused::Field(dispatch::ParamsField::Query.path());
+    let mut namespace = None;
+    let mut rest = Vec::new();
+    for seg in input
+        .query
+        .filter(|q| !q.is_empty())
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+    {
+        let (name, value) = seg.split_once('=').ok_or_else(invalid)?;
+        if name == QUERY_NAMESPACE_ID {
+            if namespace.replace(value).is_some() {
+                return Err(invalid());
+            }
+            continue;
+        }
+        // never more than field 7's bound is collected, whatever the query holds
+        if rest.len() >= dispatch::MAX_PARAMS {
+            return Err(invalid());
+        }
+        rest.push(dispatch::PathParam {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    let ns = namespace.ok_or_else(invalid)?;
+    let ns =
+        NamespaceId::parse_text(ns).map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+    dispatch::check_params(&[], &rest).map_err(|f| Refused::Field(f.path()))?;
+    Ok((
+        vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.as_bytes().to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: ns.as_bytes().to_vec(),
+            },
+        ],
+        rest,
+    ))
 }
 
 /// The declare row's registry operation.
