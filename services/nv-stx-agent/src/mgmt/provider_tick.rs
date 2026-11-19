@@ -24,9 +24,11 @@
 //!   16 of kind 0x009C per tick) is drawn fresh for every tick by the agent's kernel (`ids::mint::<Agent, K>`,
 //!   [`os_lend`]) and carried in the tick body as `lent_ids: [{kind, ids[]}]`. The relay refuses a nested
 //!   `records.commit` write of the row's family whose key component is not one of THIS tick's lent IDs of the row's
-//!   kind, or names one twice in the commit (`EXT_CAPABILITY_DENIED`, nothing forwarded), so no ID is fabricated, used
-//!   for another kind's family or reused across ticks. The batch is dropped with the tick: an unused ID is never carried over or lent again. The
-//!   agent never writes or uses a lent ID itself.
+//!   kind, or names one twice in the commit, or names one an earlier relayed commit of the tick already carried
+//!   (`EXT_CAPABILITY_DENIED`, nothing forwarded), so no ID is fabricated, used for another kind's family or used
+//!   twice. An ID is consumed at the first commit relayed with it, whatever its outcome (S4.20 P2-5, nv-stx6's Q8
+//!   (4)/(5)); a refused commit consumes nothing. The batch is dropped with the tick: an unused ID is never carried
+//!   over or lent again. The agent never writes or uses a lent ID itself.
 //! - **The relay.** Every nested `0x0101` must carry the tick's request ID and principal byte for byte, no field 3, no
 //!   field 9, field 14 zero (else a protocol violation, nothing forwarded), and name an operation in the tick grant
 //!   (else `EXT_CAPABILITY_DENIED`, nothing forwarded). A granted one is relayed byte for byte to storage's Metadata
@@ -295,11 +297,13 @@ pub(crate) fn tick_request(
 }
 
 /// What the relay compares every nested request of one tick with: the tick's request ID and encoded principal, and
-/// the IDs it lent (per lend row).
+/// the IDs it lent (per lend row), and those a relayed commit of the tick already consumed.
 pub(crate) struct OwnTick {
     request_id: Vec<u8>,
     principal: Vec<u8>,
     lent: Vec<(Lend, BTreeSet<[u8; 16]>)>,
+    /// `(lend row kind, ID)` of every lent ID a nested commit of this tick was relayed with; dropped with the tick.
+    consumed: Mutex<BTreeSet<(u16, [u8; 16])>>,
 }
 
 impl OwnTick {
@@ -322,15 +326,23 @@ impl OwnTick {
                 .iter()
                 .map(|(row, ids)| (*row, ids.iter().copied().collect()))
                 .collect(),
+            consumed: Mutex::new(BTreeSet::new()),
         }
     }
 }
 
 /// Whether every write of a nested `records.commit` `body` that names a lend row's family carries, in the row's key
 /// component, an ID this tick lent for that row (SEAM-16 owner nv-stx6's lent_ids (1)), each at most once in the commit
-/// (S4.20 P2-5, nv-stx6's Q8 (4): across commits the store's insert-only rows refuse a second write); `Err` names why
-/// not. The rows are per kind, so an ID of one kind is never accepted for another kind's family (Q8 (3)).
-fn check_lent(body: &[u8], lent: &[(Lend, BTreeSet<[u8; 16]>)]) -> Result<(), &'static str> {
+/// and none already `consumed` by an earlier relayed commit of the tick (S4.20 P2-5, nv-stx6's Q8 (4)/(5): the store
+/// does not refuse it, since a `0x1B` key is namespace‖interval_start_ms‖correction_id and an ID reused under another
+/// interval is a fresh key; the relay is the check). `Ok` holds the `(kind, ID)`s the commit uses, for the caller to
+/// consume only once the whole commit passed; `Err` names why not. The rows are per kind, so an ID of one kind is never
+/// accepted for another kind's family (Q8 (3)).
+fn check_lent(
+    body: &[u8],
+    lent: &[(Lend, BTreeSet<[u8; 16]>)],
+    consumed: &BTreeSet<(u16, [u8; 16])>,
+) -> Result<BTreeSet<(u16, [u8; 16])>, &'static str> {
     let commit: RecordsCommit =
         serde_json::from_slice(body).map_err(|_| "a commit body that does not decode")?;
     let mut used: BTreeSet<(u16, [u8; 16])> = BTreeSet::new();
@@ -339,6 +351,11 @@ fn check_lent(body: &[u8], lent: &[(Lend, BTreeSet<[u8; 16]>)]) -> Result<(), &'
             let key = unhex(&w.key).ok_or("a key that is not hex")?;
             match nv_stx_metadata::families::tuple_id(&key, row.component) {
                 Ok(Some(id)) if ids.contains(&id) => {
+                    // SEAM-16 INV-EXT-14: (nv-stx6's Q8 (4)/(5)) a lent ID is used once per tick: a second commit with
+                    // it is refused here, never left to the store
+                    if consumed.contains(&(row.kind, id)) {
+                        return Err("a lent ID already used this tick");
+                    }
                     if !used.insert((row.kind, id)) {
                         return Err("a lent ID written twice in one commit");
                     }
@@ -347,7 +364,7 @@ fn check_lent(body: &[u8], lent: &[(Lend, BTreeSet<[u8; 16]>)]) -> Result<(), &'
             }
         }
     }
-    Ok(())
+    Ok(used)
 }
 
 fn hex16(b: &[u8; 16]) -> String {
@@ -410,17 +427,23 @@ pub(crate) fn tick_relay<'a>(
         }
         // SEAM-16 INV-EXT-14: (nv-stx6's lent_ids (1), (3)) a nested commit's write of a lend row's family carries an
         // ID lent in THIS tick: another tick's (stale) or a fabricated one is refused and nothing is forwarded
-        if request.operation == OPERATION_RECORDS_COMMIT
-            && !own.lent.is_empty()
-            && let Err(why) = check_lent(&request.body, &own.lent)
-        {
-            tracing::warn!(
-                provider = instance,
-                reason = why,
-                request_id = %hex16(&id),
-                "provider tick: a nested commit outside the tick's lent IDs; refused EXT_CAPABILITY_DENIED"
-            );
-            return NestedAnswer::Respond(Err(CAPABILITY_DENIED));
+        if request.operation == OPERATION_RECORDS_COMMIT && !own.lent.is_empty() {
+            // SEAM-16 INV-EXT-14: (nv-stx6's Q8 (4)/(5)) a lent ID is consumed at the first commit relayed with it,
+            // whatever that commit's outcome (fail closed), and refused for the rest of the tick; a refused commit
+            // consumes nothing. Checked and consumed under one lock
+            let mut consumed = own.consumed.lock().unwrap_or_else(PoisonError::into_inner);
+            match check_lent(&request.body, &own.lent, &consumed) {
+                Ok(used) => consumed.extend(used),
+                Err(why) => {
+                    tracing::warn!(
+                        provider = instance,
+                        reason = why,
+                        request_id = %hex16(&id),
+                        "provider tick: a nested commit outside the tick's lent IDs; refused EXT_CAPABILITY_DENIED"
+                    );
+                    return NestedAnswer::Respond(Err(CAPABILITY_DENIED));
+                }
+            }
         }
         // SEAM-18 INV-TEL-07: (condition 2) a nested write's actor is the instance, with the tick's request ID
         tracing::info!(

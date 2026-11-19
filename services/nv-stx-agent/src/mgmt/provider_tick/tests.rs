@@ -743,12 +743,17 @@ fn lent_of(request: &DispatchRequest) -> Vec<(u16, Vec<[u8; 16]>)> {
 
 /// A nested `records.commit` inside `tick` whose one write is a family-0x1A row keyed by `gap_id`.
 fn gap_commit(tick: &DispatchRequest, gap_id: [u8; 16]) -> Vec<u8> {
+    gap_commit_in(tick, [0x22; 16], gap_id)
+}
+
+/// [`gap_commit`] for namespace `ns`.
+fn gap_commit_in(tick: &DispatchRequest, ns: [u8; 16], gap_id: [u8; 16]) -> Vec<u8> {
     let mut k = nv_stx_metadata::key::KeyBuf::administrative(
         nv_stx_metadata::key::AdminScope::Tenant([0x11; 16]),
         0x1A,
     )
     .unwrap();
-    k.id(&[0x22; 16]).unwrap().id(&gap_id).unwrap();
+    k.id(&ns).unwrap().id(&gap_id).unwrap();
     let body = json!({"writes": [{"family": 0x1A, "key": hex(&k.finish().unwrap()), "value": "00", "kind": "insert"}]});
     let mut n = nested_of(tick, "records.commit");
     n.body = serde_json::to_vec(&body).unwrap();
@@ -885,6 +890,15 @@ fn s420_p1b3b2_the_relay_refuses_a_foreign_or_stale_gap_id_and_passes_a_lent_one
 
 /// A nested `records.commit` inside `tick` writing ADMINISTRATIVE family-0x1B rows keyed by each of `ids`.
 fn correction_commit(tick: &DispatchRequest, ids: &[[u8; 16]]) -> Vec<u8> {
+    correction_commit_at(tick, 3_600_000, ids)
+}
+
+/// [`correction_commit`] under interval `interval_start_ms`.
+fn correction_commit_at(
+    tick: &DispatchRequest,
+    interval_start_ms: u64,
+    ids: &[[u8; 16]],
+) -> Vec<u8> {
     let writes: Vec<serde_json::Value> = ids
         .iter()
         .map(|id| {
@@ -893,7 +907,7 @@ fn correction_commit(tick: &DispatchRequest, ids: &[[u8; 16]]) -> Vec<u8> {
                 0x1B,
             )
             .unwrap();
-            k.id(&[0x22; 16]).unwrap().u64(3_600_000);
+            k.id(&[0x22; 16]).unwrap().u64(interval_start_ms);
             k.id(id).unwrap();
             json!({"family": 0x1B, "key": hex(&k.finish().unwrap()), "value": "00", "kind": "insert"})
         })
@@ -966,6 +980,113 @@ fn s420_p2_5_the_relay_admits_only_this_ticks_lent_correction_ids() {
         relay(&DIGEST, relay_nested(&ok_gap)),
         NestedAnswer::Respond(Ok(_))
     ));
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 2);
+    assert_eq!((&f[0].2, &f[1].2), (&ok, &ok_gap));
+}
+
+/// The answer to `body` on `relay` is a relayed one.
+fn relayed(relay: &mut impl FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer, body: &[u8]) {
+    assert!(matches!(
+        relay(&DIGEST, relay_nested(body)),
+        NestedAnswer::Respond(Ok(_))
+    ));
+}
+
+/// DENY (nv-stx6's Q8 (4)/(5)): a lent 0x009C ID relayed in a commit under interval A is refused in a later commit of
+/// the same tick under interval B (a different 0x1B key, which the store's insert-only rows would accept), and nothing
+/// of the second commit is forwarded.
+#[test]
+fn s420_p2_5_a_lent_correction_id_is_refused_in_a_second_commit_of_the_tick() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let corr = of_kind(&lent, 0x009C);
+    let storage = Storage::default();
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let first = correction_commit_at(&t, 3_600_000, &[corr[0]]);
+    relayed(&mut relay, &first);
+    let second = correction_commit_at(&t, 7_200_000, &[corr[0]]);
+    assert_ne!(first, second);
+    denied(&relay(&DIGEST, relay_nested(&second)));
+    // nor alongside a fresh one
+    denied(&relay(
+        &DIGEST,
+        relay_nested(&correction_commit_at(&t, 7_200_000, &[corr[1], corr[0]])),
+    ));
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].2, first);
+}
+
+/// DENY (nv-stx6's Q8 (4)/(5), the same rule on every lend row): a lent 0x009B ID relayed in a 0x1A commit is refused in
+/// a later commit of the same tick under another key (another namespace), and nothing of it is forwarded.
+#[test]
+fn s420_p2_5_a_lent_gap_id_is_refused_in_a_second_commit_of_the_tick() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let gaps = of_kind(&lent, 0x009B);
+    let storage = Storage::default();
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let first = gap_commit_in(&t, [0x22; 16], gaps[0]);
+    relayed(&mut relay, &first);
+    let second = gap_commit_in(&t, [0x33; 16], gaps[0]);
+    assert_ne!(first, second);
+    denied(&relay(&DIGEST, relay_nested(&second)));
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].2, first);
+}
+
+/// ALLOW: two commits of one tick with different lent IDs (of each kind) are both relayed.
+#[test]
+fn s420_p2_5_two_commits_with_different_lent_ids_are_both_relayed() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let (corr, gaps) = (of_kind(&lent, 0x009C), of_kind(&lent, 0x009B));
+    let storage = Storage::default();
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let bodies = [
+        correction_commit_at(&t, 3_600_000, &[corr[0]]),
+        correction_commit_at(&t, 7_200_000, &[corr[1]]),
+        gap_commit(&t, gaps[0]),
+        gap_commit(&t, gaps[1]),
+    ];
+    for b in &bodies {
+        relayed(&mut relay, b);
+    }
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), bodies.len());
+    for (sent, b) in f.iter().zip(&bodies) {
+        assert_eq!(&sent.2, b);
+    }
+}
+
+/// ALLOW: a commit the relay refuses (one un-lent ID beside a lent one) consumes nothing: its lent ID is relayed in a
+/// later commit of the same tick.
+#[test]
+fn s420_p2_5_a_refused_commit_consumes_no_lent_id() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let (corr, gaps) = (of_kind(&lent, 0x009C), of_kind(&lent, 0x009B));
+    let storage = Storage::default();
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    denied(&relay(
+        &DIGEST,
+        relay_nested(&correction_commit_at(&t, 3_600_000, &[corr[0], [0x77; 16]])),
+    ));
+    denied(&relay(
+        &DIGEST,
+        relay_nested(&correction_commit_at(&t, 3_600_000, &[corr[1], corr[1]])),
+    ));
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    let ok = correction_commit_at(&t, 7_200_000, &[corr[0], corr[1]]);
+    relayed(&mut relay, &ok);
+    let ok_gap = gap_commit(&t, gaps[0]);
+    relayed(&mut relay, &ok_gap);
     let f = storage.forwards.lock().unwrap();
     assert_eq!(f.len(), 2);
     assert_eq!((&f[0].2, &f[1].2), (&ok, &ok_gap));
