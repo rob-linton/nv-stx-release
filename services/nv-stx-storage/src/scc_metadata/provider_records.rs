@@ -21,9 +21,20 @@
 //!   read: an equal order is a no-op, a lower one or one past the partition's last committed order is refused (A2).
 //!   All of it commits, or nothing does.
 //!
+//! - (S4.20 P1b-2a; SEAM-03 owner nv-stx5's C1-C3 and SEAM-16 owner nv-stx6's (A) of 19 November 2026)
+//!   `outbox.consumer_namespaces`: the consumer must be a [`CONSUMERS`] row of the dispatch's origin provider, `limit`
+//!   `1..=256` (a larger one refused, never clamped), the `target_chain` empty. The answer is the [`ServedNamespaces`]
+//!   page after the exclusive `after`, in the byte order of `(tenant_id, namespace_id)`: the namespaces this node
+//!   serves now (its signed catalog assignment at start, "Active" for the pilot) in which its start registered the
+//!   consumer. It reads no store, mints no grant and writes nothing; it answers the two IDs only.
+//! - C1 (a hint only, the store stays the authority): `outbox.consumer_read` and `outbox.consumer_ack` refuse a namespace
+//!   this node does not serve now, and the store refuses one where the consumer has no row (key and value naming it):
+//!   the same concealed `ERR_CONCEALED_NOT_FOUND` either way.
+//!
 //! Every refusal before the store answers one WARN naming its reason code and the origin, never a key or a value
 //! (B6). A refused grant is concealed (`ERR_CONCEALED_NOT_FOUND`).
 
+use std::collections::BTreeSet;
 use std::io;
 
 use nv_stx_errors::{ErrorCode, NvStxError, err, md};
@@ -42,10 +53,11 @@ use nv_stx_metadata::records::provider_owned::{
 use nv_stx_metadata::value::{ValueProtection, decode_value};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::provider_records::{
-    AckAnswer, CommitAnswer, ConsumerAck, ConsumerRead, ConsumerReadAnswer, MAX_COMMIT_BYTES,
-    MAX_COMMIT_WRITES, MAX_READ_BYTES, MAX_READ_EVENTS, MIN_READ_BYTES, OPERATION_CONSUMER_ACK,
-    OPERATION_CONSUMER_READ, OPERATION_RECORDS_COMMIT, PartitionPage, ReadEvent, RecordsCommit,
-    WriteKind, hex, unhex,
+    AckAnswer, CommitAnswer, ConsumerAck, ConsumerNamespaces, ConsumerRead, ConsumerReadAnswer,
+    MAX_COMMIT_BYTES, MAX_COMMIT_WRITES, MAX_NAMESPACES_PAGE, MAX_READ_BYTES, MAX_READ_EVENTS,
+    MIN_READ_BYTES, NamespacePair, NamespacesAnswer, OPERATION_CONSUMER_ACK,
+    OPERATION_CONSUMER_NAMESPACES, OPERATION_CONSUMER_READ, OPERATION_RECORDS_COMMIT,
+    PartitionPage, ReadEvent, RecordsCommit, WriteKind, hex, unhex,
 };
 use nv_stx_mgmt_api::scc::Origin;
 use nv_stx_types::NamespaceScope;
@@ -54,6 +66,7 @@ use nv_stx_types::id::CommitId;
 pub(crate) const OP_CONSUMER_READ: &str = OPERATION_CONSUMER_READ;
 pub(crate) const OP_CONSUMER_ACK: &str = OPERATION_CONSUMER_ACK;
 pub(crate) const OP_RECORDS_COMMIT: &str = OPERATION_RECORDS_COMMIT;
+pub(crate) const OP_CONSUMER_NAMESPACES: &str = OPERATION_CONSUMER_NAMESPACES;
 
 // ---- the two static tables: the only provider-specific facts in storage ---------------------------------------------
 
@@ -177,6 +190,71 @@ fn families_of(provider: &str) -> Vec<u8> {
         .collect()
 }
 
+// ---- the served set --------------------------------------------------------------------------------------------------
+
+/// A served namespace's `(tenant_id, namespace_id)` bytes.
+type Pair = ([u8; 16], [u8; 16]);
+
+/// (S4.20 P1b-2a) The namespaces this node serves now in which its start registered `consumer` (SEAM-03 owner nv-stx5's
+/// R1 and C2; SEAM-19 owner nv-stx's condition (5)): built once at the product start from the namespaces whose
+/// registration succeeded, never changed after. A namespace assigned after the start is served only after a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServedNamespaces {
+    consumer: &'static str,
+    /// `(tenant_id, namespace_id)` bytes: a `BTreeSet` of byte arrays is in their byte order.
+    set: BTreeSet<Pair>,
+}
+
+impl ServedNamespaces {
+    /// None served (no assignment, or a handler built before any registration).
+    pub(crate) fn none(consumer: &'static str) -> Self {
+        Self {
+            consumer,
+            set: BTreeSet::new(),
+        }
+    }
+
+    /// `consumer` registered in each of `namespaces`.
+    pub(crate) fn of(consumer: &'static str, namespaces: &[NamespaceScope]) -> Self {
+        Self {
+            consumer,
+            set: namespaces
+                .iter()
+                .map(|n| (*n.tenant.as_bytes(), *n.namespace.as_bytes()))
+                .collect(),
+        }
+    }
+
+    /// The consumer the set registered.
+    pub(crate) fn consumer(&self) -> &'static str {
+        self.consumer
+    }
+
+    /// How many namespaces are served.
+    pub(crate) fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    /// Whether `consumer` is served in `ns` on this node now.
+    pub(crate) fn serves(&self, consumer: &str, ns: &NamespaceScope) -> bool {
+        consumer == self.consumer
+            && self
+                .set
+                .contains(&(*ns.tenant.as_bytes(), *ns.namespace.as_bytes()))
+    }
+
+    /// At most `limit` pairs after the exclusive `after`, in byte order, and the next page's cursor when `limit` cut
+    /// this one.
+    fn page(&self, after: Option<Pair>, limit: usize) -> (Vec<Pair>, Option<Pair>) {
+        use std::ops::Bound;
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut it = self.set.range((from, Bound::Unbounded)).copied();
+        let page: Vec<_> = it.by_ref().take(limit).collect();
+        let next = it.next().and(page.last().copied());
+        (page, next)
+    }
+}
+
 // ---- refusals -------------------------------------------------------------------------------------------------------
 
 /// Why a call is refused before the store answers (nv-stx5's B6: the WARN names this, never a key or a value).
@@ -216,6 +294,10 @@ pub(crate) enum Refusal {
     AckBeyond,
     /// The kernel refused the grant (concealed, B1).
     Grant,
+    /// (P1b-2a C1) This node does not serve the namespace now, or did not register the consumer there (concealed).
+    NotServed,
+    /// (P1b-2a C1) The read met no row of the consumer (key and value naming it) in the namespace (concealed).
+    NotRegistered,
 }
 
 impl Refusal {
@@ -239,6 +321,8 @@ impl Refusal {
             Self::AckBackward => "ack_backward",
             Self::AckBeyond => "ack_beyond_last_order",
             Self::Grant => "grant_refused",
+            Self::NotServed => "namespace_not_served",
+            Self::NotRegistered => "consumer_not_registered",
         }
     }
 
@@ -250,7 +334,10 @@ impl Refusal {
             Self::Ownership => md::MD_OWNERSHIP_MISMATCH,
             Self::Schema | Self::Undecodable => md::MD_VALUE_MALFORMED,
             Self::AckBackward => md::MD_CONFLICT,
-            Self::Grant => err::ERR_CONCEALED_NOT_FOUND,
+            // SEAM-03 INV-MD-02: (nv-stx5's C1) not served and not registered answer alike, concealed
+            Self::Grant | Self::NotServed | Self::NotRegistered | Self::AckUnregistered => {
+                err::ERR_CONCEALED_NOT_FOUND
+            }
             Self::OtherConsumer
             | Self::ClassOutsidePin
             | Self::FamilyNotOwned
@@ -258,7 +345,6 @@ impl Refusal {
             | Self::KindNotAdmitted
             | Self::KeyNotOwned
             | Self::OtherNamespace
-            | Self::AckUnregistered
             | Self::AckBeyond => md::MD_SCOPE_VIOLATION,
         }
     }
@@ -530,12 +616,13 @@ fn event_cost(e: &nv_stx_metadata::records::outbox::OutboxEvent) -> u64 {
 /// The read under `scope` (`OutboxScan`, the consumer's namespace): module docs.
 ///
 /// # Errors
-/// The store's.
+/// [`Refusal::NotRegistered`] when the read met no row of the consumer (C1), or a row whose value names another
+/// consumer; the store's.
 pub(crate) async fn read_pages<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
     r: &CheckedRead,
-) -> Result<ConsumerReadAnswer, MdError> {
+) -> Result<ConsumerReadAnswer, Failure> {
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
@@ -545,10 +632,12 @@ pub(crate) async fn read_pages<M: MetadataAuthority>(
     read
 }
 
-async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerReadAnswer, MdError> {
+async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerReadAnswer, Failure> {
     let (mut events_left, mut bytes_left) = (r.limit, r.max_bytes);
     let mut partitions = Vec::new();
     let mut next_partition = None;
+    // SEAM-03 INV-MD-02: (nv-stx5's C1) whether the read met a row of the consumer at all
+    let mut registered = false;
     for partition in r.start..OUTBOX_PARTITIONS {
         if events_left == 0 {
             next_partition = Some(partition);
@@ -558,18 +647,24 @@ async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerRe
             consumer_id: r.consumer.into(),
             partition,
         };
-        let page = match t
-            .outbox_consumer_after(&ck, &r.classes, events_left.min(MAX_OUTBOX_READ))
-            .await
-        {
-            Ok(Some(p)) => p,
+        let Some(row) = t.get::<OutboxConsumer>(&ck).await? else {
             // no registration in this partition: nothing to read there
-            Ok(None) => continue,
+            continue;
+        };
+        // SEAM-03 INV-MD-05: (C1) the row's key and value both name the consumer
+        if row.record.consumer_id != r.consumer {
+            return Err(Refusal::NotRegistered.into());
+        }
+        registered = true;
+        let acked = row.record.acked_order;
+        let served = nv_stx_metadata::authority::consumer_read_classes(
+            &row.record.class_filter,
+            &r.classes,
+        )?;
+        let limit = events_left.min(MAX_OUTBOX_READ);
+        let run = match t.outbox_after(partition, acked, limit).await {
+            Ok(run) => run,
             Err(e) if e.code() == md::MD_FEED_GAP => {
-                let acked = t
-                    .get::<OutboxConsumer>(&ck)
-                    .await?
-                    .map_or(0, |c| c.record.acked_order);
                 tracing::warn!(
                     partition,
                     "provider consumer read: a feed gap in a partition"
@@ -584,7 +679,11 @@ async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerRe
                 });
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
+        };
+        let page = nv_stx_metadata::authority::OutboxConsumerPage {
+            acked,
+            page: nv_stx_metadata::authority::outbox_classes_page(run, acked, limit, &served),
         };
         let (mut through, mut more) = (page.page.through, page.page.more);
         let mut events = Vec::with_capacity(page.page.events.len());
@@ -620,6 +719,9 @@ async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerRe
             next_partition = Some(partition);
             break;
         }
+    }
+    if !registered && next_partition.is_none() {
+        return Err(Refusal::NotRegistered.into());
     }
     Ok(ConsumerReadAnswer {
         partitions,
@@ -741,6 +843,8 @@ pub(crate) trait ProviderOpsDeps {
     fn commit_id(&self) -> Result<CommitId, ErrorCode>;
     /// Runs `f` to completion on the process's runtime.
     fn block_on<F: core::future::Future>(&self, f: F) -> F::Output;
+    /// (S4.20 P1b-2a) The namespaces this node serves now with the consumer registered at its start.
+    fn served(&self) -> &ServedNamespaces;
 }
 
 fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
@@ -827,6 +931,10 @@ pub(crate) fn answer_read<D: ProviderOpsDeps>(
         Ok(c) => c,
         Err(r) => return refuse(op, provider, r, id),
     };
+    // SEAM-03 INV-MD-02: (nv-stx5's C1) a namespace this node serves now, with the consumer registered at its start
+    if !deps.served().serves(checked.consumer, &ns) {
+        return refuse(op, provider, Refusal::NotServed, id);
+    }
     let deadline = match super::deadline_of(request.deadline_unix_ms, clock) {
         Ok(d) => d,
         Err(code) => return problem(code, id),
@@ -849,7 +957,8 @@ pub(crate) fn answer_read<D: ProviderOpsDeps>(
     let scope = MetadataScope::for_outbox_scan(&grant, deadline);
     match deps.block_on(read_pages(deps.authority(), &scope, &checked)) {
         Ok(a) => ok_json(&a, id),
-        Err(e) => {
+        Err(Failure::Refused(r)) => refuse(op, provider, r, id),
+        Err(Failure::Store(e)) => {
             tracing::warn!(operation = op, provider, code = %e.code(), "provider records: the store refused");
             problem(e.code(), id)
         }
@@ -879,6 +988,10 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
         Ok(c) => c,
         Err(r) => return refuse(op, provider, r, id),
     };
+    // SEAM-03 INV-MD-02: (nv-stx5's C1) an ack in a namespace this node serves now, with the consumer registered
+    if ack_only && !deps.served().serves(checked.consumer, &ns) {
+        return refuse(op, provider, Refusal::NotServed, id);
+    }
     let now_ns = clock
         .as_ref()
         .ok()
@@ -946,6 +1059,74 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
             problem(e.code(), id)
         }
     }
+}
+
+/// The checked `outbox.consumer_namespaces` body: the consumer row, the exclusive cursor and the limit.
+fn check_namespaces(
+    provider: &str,
+    body: &[u8],
+) -> Result<(&'static str, Option<Pair>, usize), Refusal> {
+    let b: ConsumerNamespaces = serde_json::from_slice(body).map_err(|_| Refusal::Shape)?;
+    let row = consumer_of(provider, &b.consumer)?;
+    // SEAM-03 INV-MD-08: (nv-stx5's C2, nv-stx6's (A)3) 1..=256; a larger limit is refused, never clamped
+    if !(1..=MAX_NAMESPACES_PAGE).contains(&b.limit) {
+        return Err(Refusal::Bounds);
+    }
+    let id = |h: &str| {
+        unhex(h)
+            .and_then(|v| <[u8; 16]>::try_from(v).ok())
+            .ok_or(Refusal::Shape)
+    };
+    let after = match &b.after {
+        None => None,
+        Some(a) => Some((id(&a.tenant_id)?, id(&a.namespace_id)?)),
+    };
+    Ok((
+        row.consumer,
+        after,
+        usize::try_from(b.limit).map_err(|_| Refusal::Bounds)?,
+    ))
+}
+
+fn pair((t, n): Pair) -> NamespacePair {
+    NamespacePair {
+        tenant_id: hex(&t),
+        namespace_id: hex(&n),
+    }
+}
+
+/// `outbox.consumer_namespaces` (module docs) over `served`: no store read, no grant, no write; an empty `target_chain`.
+pub(crate) fn answer_namespaces(
+    served: &ServedNamespaces,
+    origin: &Origin,
+    id: &[u8; 16],
+    request: &DispatchRequest,
+) -> DispatchResponse {
+    let op = OP_CONSUMER_NAMESPACES;
+    // SEAM-16 INV-EXT-14: (nv-stx6's (A)2) the cp-023 origin under 0x0101 and its own pinned consumer only
+    let Some(provider) = provider_of(origin) else {
+        return refuse(op, "", Refusal::Grant, id);
+    };
+    if !request.target_chain.is_empty() {
+        return refuse(op, provider, Refusal::Shape, id);
+    }
+    let (consumer, after, limit) = match check_namespaces(provider, &request.body) {
+        Ok(c) => c,
+        Err(r) => return refuse(op, provider, r, id),
+    };
+    // SEAM-03 INV-MD-02: (nv-stx5's C2, C3) only the pairs this node serves now with the consumer registered, ids only
+    let (page, next) = if consumer == served.consumer() {
+        served.page(after, limit)
+    } else {
+        (Vec::new(), None)
+    };
+    ok_json(
+        &NamespacesAnswer {
+            namespaces: page.into_iter().map(pair).collect(),
+            next: next.map(pair),
+        },
+        id,
+    )
 }
 
 #[cfg(test)]

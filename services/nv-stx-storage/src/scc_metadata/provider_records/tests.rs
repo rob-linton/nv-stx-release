@@ -75,6 +75,8 @@ struct Store {
     commits: AtomicUsize,
     /// A locking read yields once after it read, so two transactions both read before either commits.
     yield_on_lock: AtomicBool,
+    /// (P1b-2a) How many next `begin`s fail with a transient `MD_QUORUM_UNAVAILABLE`.
+    fail_begins: AtomicUsize,
 }
 
 struct StoreTxn<'a> {
@@ -262,6 +264,14 @@ impl MetadataAuthority for Store {
     ) -> Result<StoreTxn<'_>, MdError> {
         opts.check()?;
         self.begins.fetch_add(1, Ordering::SeqCst);
+        // (P1b-2a) a transient store failure, as a quorum loss answers
+        if self
+            .fail_begins
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
+        }
         Ok(StoreTxn {
             store: self,
             scope: scope.clone(),
@@ -323,6 +333,9 @@ struct Deps {
     /// Live views read: a grant is minted only after one.
     lives: AtomicUsize,
     rt: tokio::runtime::Runtime,
+    /// (P1b-2a) The served set: by default every namespace these tests name, so the store and the kernel decide as
+    /// before; the C1 tests narrow it.
+    served: ServedNamespaces,
 }
 
 impl Deps {
@@ -332,11 +345,19 @@ impl Deps {
             local: grant_local(),
             lives: AtomicUsize::new(0),
             rt: tokio::runtime::Builder::new_current_thread()
+                .enable_time()
                 .build()
                 .unwrap(),
+            served: ServedNamespaces::of(CONSUMER, &[ns(), other_ns(), unknown_ns()]),
         };
         d.seed();
         d
+    }
+
+    /// (P1b-2a) These deps serving `served` only.
+    fn serving(mut self, served: &[NamespaceScope]) -> Self {
+        self.served = ServedNamespaces::of(CONSUMER, served);
+        self
     }
 
     /// A purpose-47 scope for cp-023 and `consumer` over `scope`, from the kernel's real mint.
@@ -483,6 +504,9 @@ impl ProviderOpsDeps for Deps {
     }
     fn block_on<F: Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
+    }
+    fn served(&self) -> &ServedNamespaces {
+        &self.served
     }
 }
 
@@ -840,11 +864,13 @@ fn p1b1_allow_cp023s_own_read() {
     let p = &a.partitions[0];
     assert_eq!((p.through, p.more, p.events.len()), (3, true, 1));
     assert_eq!(a.next_partition, Some(PARTITION));
-    // starting past the partition reads nothing
+    // starting past the partition meets no row of the consumer: (P1b-2a C1) refused, concealed, as an unregistered
+    // namespace is (a registered one has a row in every partition)
     let body = serde_json::json!({"consumer": CONSUMER, "limit": 10, "max_bytes": 1_048_576, "start_partition": 4});
-    let a: ConsumerReadAnswer =
-        serde_json::from_slice(&call(&d, &cp023(), OP_CONSUMER_READ, ns(), &body).body).unwrap();
-    assert!(a.partitions.is_empty());
+    assert_eq!(
+        call(&d, &cp023(), OP_CONSUMER_READ, ns(), &body),
+        concealed()
+    );
     assert_eq!(d.counts().2, 0, "a read committed");
     assert_eq!(d.cursor(CONSUMER), (ACKED, CURSOR_REVISION));
 }
@@ -975,6 +1001,7 @@ fn p1b1_deny_an_ack_partition_in_another_namespace() {
     let r = call(&d, &cp023(), OP_CONSUMER_ACK, ns(), &body);
     assert_eq!(detail_code(&r), "MD_SCOPE_VIOLATION");
     assert_eq!(d.counts(), (0, 0, 0));
+    // (P1b-2a C1) the store's refusal of a partition with no row of the consumer is concealed
     let r = call(
         &d,
         &cp023(),
@@ -982,7 +1009,7 @@ fn p1b1_deny_an_ack_partition_in_another_namespace() {
         other_ns(),
         &ack_body(CONSUMER, 4),
     );
-    assert_eq!(detail_code(&r), "MD_SCOPE_VIOLATION");
+    assert_eq!(r, concealed());
     assert_eq!(d.cursor(CONSUMER), (ACKED, CURSOR_REVISION));
     assert_eq!(d.counts().2, 0);
     body["namespace_id"] = hex(ns().namespace.as_bytes()).into();
@@ -1575,3 +1602,7 @@ fn p1b1_two_commits_racing_on_one_cursor_revision_exactly_one_wins() {
     );
     assert_eq!(d.counts().2, 1);
 }
+
+// (S4.20 P1b-2a) the product registration (purpose 49), the served list and C1, over this same store
+#[path = "tests_p1b2a.rs"]
+mod p1b2a;

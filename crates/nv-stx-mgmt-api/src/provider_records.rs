@@ -12,6 +12,11 @@
 //!   insert-if-absent and compare-and-set writes of the provider's own administrative rows, with an optional ack of its
 //!   own consumer in the same transaction.
 //!
+//! - (S4.20 P1b-2a; SEAM-03 owner nv-stx5's and SEAM-16 owner nv-stx6's conditions of 19 November 2026)
+//!   [`OPERATION_CONSUMER_NAMESPACES`] `outbox.consumer_namespaces` [`ConsumerNamespaces`] -> [`NamespacesAnswer`]: the
+//!   namespaces this storage node serves now with the consumer registered, in the byte order of
+//!   `(tenant_id, namespace_id)`, paged. Its `target_chain` is empty: it names no namespace and reads no store.
+//!
 //! Which consumer and which families belong to which provider is storage's static table, never this body's.
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +27,8 @@ pub const OPERATION_CONSUMER_READ: &str = "outbox.consumer_read";
 pub const OPERATION_CONSUMER_ACK: &str = "outbox.consumer_ack";
 /// The commit of a provider's own rows (`records.commit`).
 pub const OPERATION_RECORDS_COMMIT: &str = "records.commit";
+/// The list of the namespaces a consumer is served in on this node (`outbox.consumer_namespaces`).
+pub const OPERATION_CONSUMER_NAMESPACES: &str = "outbox.consumer_namespaces";
 
 /// Most events one read answers (nv-stx5's A1).
 pub const MAX_READ_EVENTS: u32 = 1000;
@@ -31,6 +38,9 @@ pub const MAX_READ_BYTES: u64 = 4 << 20;
 pub const MIN_READ_BYTES: u64 = 128 << 10;
 /// Most writes one commit carries (nv-stx6's (3)b).
 pub const MAX_COMMIT_WRITES: usize = 256;
+/// Most namespaces one `outbox.consumer_namespaces` page answers (nv-stx5's C2, nv-stx6's (A)3); a larger `limit` is
+/// refused, never clamped.
+pub const MAX_NAMESPACES_PAGE: u32 = 256;
 /// Most key and value bytes one commit carries (nv-stx6's (3)b: 4 MiB; the dispatch request bound is lower).
 pub const MAX_COMMIT_BYTES: usize = 4 << 20;
 
@@ -124,6 +134,40 @@ pub struct AckAnswer {
     pub acked_order: u64,
     /// Whether the call moved it (an equal order is a no-op).
     pub moved: bool,
+}
+
+/// One `(tenant_id, namespace_id)` pair of [`NamespacesAnswer`], and the exclusive cursor [`ConsumerNamespaces::after`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamespacePair {
+    /// The tenant ID, 16 bytes as hex.
+    pub tenant_id: String,
+    /// The namespace ID, 16 bytes as hex.
+    pub namespace_id: String,
+}
+
+/// `outbox.consumer_namespaces`'s body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerNamespaces {
+    /// The registered consumer ID.
+    pub consumer: String,
+    /// The exclusive cursor: a previous answer's `next`; absent for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<NamespacePair>,
+    /// Most pairs to answer, `1..=`[`MAX_NAMESPACES_PAGE`].
+    pub limit: u32,
+}
+
+/// `outbox.consumer_namespaces`'s 200 answer: the two IDs of each pair only (nv-stx5's C3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamespacesAnswer {
+    /// The pairs after `after`, in the byte order of `(tenant_id, namespace_id)`.
+    pub namespaces: Vec<NamespacePair>,
+    /// The cursor of the next page, when `limit` cut this one; absent at the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<NamespacePair>,
 }
 
 /// How one write of a commit treats the stored row.
@@ -238,5 +282,26 @@ mod tests {
         let r: ConsumerRead =
             serde_json::from_str(r#"{"consumer":"c","limit":1,"max_bytes":131072}"#).unwrap();
         assert_eq!((r.classes.len(), r.start_partition), (0, 0));
+    }
+
+    #[test]
+    fn p1b2a_the_namespaces_bodies_refuse_unknown_members() {
+        let b: ConsumerNamespaces = serde_json::from_str(r#"{"consumer":"c","limit":2}"#).unwrap();
+        assert_eq!((b.after, b.limit), (None, 2));
+        assert!(
+            serde_json::from_str::<ConsumerNamespaces>(r#"{"consumer":"c","limit":2,"x":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<NamespacePair>(
+                r#"{"tenant_id":"00","namespace_id":"00","name":"n"}"#
+            )
+            .is_err()
+        );
+        let a = NamespacesAnswer {
+            namespaces: Vec::new(),
+            next: None,
+        };
+        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"namespaces":[]}"#);
     }
 }

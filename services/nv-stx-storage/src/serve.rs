@@ -948,6 +948,13 @@ pub(crate) async fn product_prestart(
             // (R-GC)
             #[cfg(feature = "data-path")]
             let authority = adapter.ports().store.clone();
+            // S4.20 P1b-2a (the XO's ruling; SEAM-03 owner nv-stx5's R1-R2; SEAM-19 owner nv-stx's conditions (1)-(5)):
+            // CP-023's pinned outbox consumer in every namespace the signed catalog assigns this node, under one
+            // deadline, before the META host or the supervisor endpoint serves anything and before READY; a refusal
+            // refuses the start, no assignment registers nothing. The namespaces registered are the 0x0101 operations'
+            // served set
+            #[cfg(feature = "data-path")]
+            let served = product_register_consumer(&authority, &start, &own, service).await?;
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
@@ -1087,6 +1094,8 @@ pub(crate) async fn product_prestart(
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
+                        // S4.20 P1b-2a: the one served set the 0x0101 operations answer from (SEAM-19 condition (5))
+                        let h = h.with_served(served);
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
                             e.repository_reader(),
@@ -1128,6 +1137,59 @@ pub(crate) async fn product_prestart(
         #[cfg(feature = "data-path")]
         exec,
     })
+}
+
+/// S4.20 P1b-2a: the product start's registration of CP-023's pinned outbox consumer over the namespaces the verified
+/// catalog assigns this node (`scc_metadata::consumer_register`), under ONE deadline,
+/// [`REGISTER_START_TIMEOUT`](crate::scc_metadata::consumer_register::REGISTER_START_TIMEOUT), well inside the unit's
+/// start timeout (SEAM-19 owner nv-stx's condition (1)). Answers the served set the supervisor endpoint's `0x0101`
+/// operations answer from.
+///
+/// # Errors
+/// [`StartError::Internal`] (the same path and exit as the bed's registration refusal) after one ERROR naming the
+/// namespace and the code: a permanent refusal, a transient error past its retries, or the deadline spent.
+#[cfg(feature = "data-path")]
+async fn product_register_consumer(
+    authority: &crate::meta_serve::SharedAuthority,
+    start: &crate::product_start::ProductStart,
+    own: &crate::acceptor::OwnAdmission,
+    service: nv_stx_kernel::authority::LocalService,
+) -> Result<crate::scc_metadata::consumer_register::ServedSet, StartError> {
+    use crate::scc_metadata::consumer_register::{
+        ProductRegister, REGISTER_START_TIMEOUT, register_at_product_start,
+    };
+    let deps = ProductRegister {
+        authority,
+        stand_ins: &start.catalog,
+        own,
+        local: service,
+    };
+    let assigned = start.catalog.assigned_namespaces(&service.issuer.node);
+    let updated_ns = nv_stx_kernel_clock::read()
+        .ok()
+        .and_then(|r| i64::try_from(r.realtime_ns).ok())
+        .unwrap_or(0);
+    let end = std::time::Instant::now() + REGISTER_START_TIMEOUT;
+    let pass = register_at_product_start(&deps, &assigned, end, updated_ns);
+    match tokio::time::timeout(REGISTER_START_TIMEOUT, pass).await {
+        Ok(Ok(served)) => Ok(served),
+        // register_at_product_start logged the one ERROR naming the namespace and the code
+        Ok(Err(r)) => Err(StartError::Internal(format!(
+            "metering consumer: not registered ({r:?})"
+        ))),
+        Err(_) => {
+            tracing::error!(
+                code = %nv_stx_errors::md::MD_DEADLINE,
+                timeout_s = REGISTER_START_TIMEOUT.as_secs(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer was not registered in time; not starting"
+            );
+            Err(StartError::Internal(format!(
+                "metering consumer: not registered within {} s",
+                REGISTER_START_TIMEOUT.as_secs()
+            )))
+        }
+    }
 }
 
 /// P3b-2 S5: what the product exec server needs from the verified start, before the META host is dialled: this
