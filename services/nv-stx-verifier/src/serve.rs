@@ -72,7 +72,13 @@
 //!   record, learner, voter). In a one-member group the voter step stays pending (no peer transport); until S5.4 P3's
 //!   v2 admission record, a group with a peer transport or a second member refuses every admission (fail closed).
 //!
-//! Out of slice: the unit, accounts and seccomp (SEAM-19), the journal's transport between members on several cards
+//! * **Placement** (S5.4 P2, SEAM-19 INV-DEP-45, CT-DEP-44). An admission request for the card this verifier runs on
+//!   (`--node`, the session's node: every admission request's subject, INV-ID-44) is refused with `ID_SELF_APPROVAL_FORBIDDEN`
+//!   before anything else, in both modes ([`for_own_card`]). A `generic-host` build (the `generic` feature) starts only
+//!   for a development trust domain, so its production serve exits 78 ([`host_profile_allows`]). The unit, accounts and
+//!   directories are `packaging/verifier/`.
+//!
+//! Out of slice: the worker's own uid (`nvstx-verifier-worker`) and seccomp (SEAM-19), the journal's transport between members on several cards
 //! (OD-ID-03), the bootstrap ceremony and every production admission (WP-D4-04 task 2), `svc` feed readers in
 //! production, SEAM-06 trusted time.
 
@@ -90,7 +96,7 @@ use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::decision::SelfApprovalGuard;
 use nv_stx_identity::decision::signer::AdmissionSigner;
 use nv_stx_identity::evidence::IdCode;
-use nv_stx_identity::names::svc_uri_of;
+use nv_stx_identity::names::{is_dev_trust_domain, svc_uri_of};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::peer_binding::leaf_spki;
 use nv_stx_identity::revocation::{REASON_SUPERSEDED, RevocationEntry, Subject};
@@ -418,8 +424,8 @@ fn hex(b: &[u8]) -> String {
 
 /// Everything a connection's calls share.
 struct State {
-    /// This member's node (the self-approval guard's; read by the development mode's admission checks).
-    #[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
+    /// This member's node, `--node`: the self-approval guard's, and (S5.4 P2) the own-card refusal's in both modes
+    /// ([`for_own_card`]).
     host: [u8; 16],
     member_id: [u8; 16],
     /// The member's public key (read by the development mode's device-decision check).
@@ -778,6 +784,31 @@ fn load_member_key(path: &Path, rng: &SystemRandom) -> Result<EcdsaKeyPair, Stri
     }
 }
 
+/// (S5.4 P2) Whether this build is the `generic-host` deployment profile (SEAM-19 §3.28): the `generic` feature set, as
+/// the agent's `lifecycle::probe::deployment_profile` and the lb's `config::GENERIC_HOST` decide it. No runtime profile
+/// signal reaches the verifier (it runs no platform probe and reads no `node.toml`), so the profile is the build's, the
+/// one `xtask dist` records and the install-time host-class match holds to the host (§3.28.2).
+const GENERIC_HOST: bool = cfg!(feature = "generic");
+
+/// SEAM-19 INV-DEP-45, §3.28.1 (SEAM-13 §3.27, the INV-ID-02/INV-ID-41 row): `nv-stx-verifier` runs on a `generic-host`
+/// node only as a development process, for development (`DevelopmentNone`) admission. So a generic-host build starts
+/// only for a development (`dev-*`) trust domain; a `bluefield` build starts for either. The production mode never
+/// holds a `dev-*` leaf (SEAM-13 INV-ID-17), so a generic-host build's production serve is always refused (exit 78).
+fn host_profile_allows(generic_host: bool, trust_domain: &str) -> Result<(), String> {
+    if generic_host && !is_dev_trust_domain(trust_domain) {
+        // SEAM-19 INV-DEP-45: no production verifier on a non-BlueField host profile
+        tracing::error!(
+            trust_domain,
+            "nv-stx-verifier serve refused: a generic-host build serves development admission only"
+        );
+        return Err(format!(
+            "SEAM-19 INV-DEP-45: this is a generic-host build of nv-stx-verifier, which runs only for development \
+             admission (SEAM-19 §3.28.1); trust domain {trust_domain} is not a development (dev-*) domain"
+        ));
+    }
+    Ok(())
+}
+
 /// The identity a mode serves `verifier.api` with, and the mode's own state.
 struct Identity {
     leaf: Arc<CertifiedKey>,
@@ -896,6 +927,9 @@ pub(crate) async fn run(
         #[cfg(feature = "dev-host-verifier")]
         ModeArgs::Development(d) => dev::identity(d, &node, pins, &rng, worker_exe)?,
     };
+    // SEAM-19 INV-DEP-45: a generic-host build serves a development trust domain only (CT-DEP-44); refused before the
+    // member key, the journal or the listener is touched
+    host_profile_allows(GENERIC_HOST, &ident.trust_domain)?;
     let tls = verifier_api_server_config(ident.leaf, Arc::clone(&ident.callers))
         .map_err(|e| format!("tls: {e}"))?;
     let member_key = match &member_key {
@@ -1162,8 +1196,39 @@ async fn connection(
     }
 }
 
+/// The admission method `m` is, for the log; `None` for every other message.
+fn admission_method(m: &Message) -> Option<&'static str> {
+    match m {
+        Message::OpenChallenge(_) => Some("OpenChallenge"),
+        Message::SubmitEvidence(_) => Some("SubmitEvidence"),
+        Message::ServiceAdmission(_) => Some("RequestServiceAdmission"),
+        _ => None,
+    }
+}
+
+/// (S5.4 P2) Whether an admission request on a session for `caller_node` is for the card this verifier runs on (`host`,
+/// its `--node`). Every admission request's subject is the session's node: a session acts only for its association's
+/// node, and a request naming another node is refused as `ID_DEVICE_ASSOCIATION_MISMATCH` (SEAM-13 INV-ID-44). Read
+/// from the authenticated session alone, so it needs no evidence, bundle or CSR parse.
+fn for_own_card(host: &[u8; 16], caller_node: &[u8; 16]) -> bool {
+    caller_node == host
+}
+
 /// An admission request (`OpenChallenge`, `SubmitEvidence`, `RequestServiceAdmission`), answered by the mode.
 async fn admission(state: &Arc<State>, caller: &Caller, m: Message) -> Message {
+    // SEAM-19 INV-DEP-45: a verifier never decides admission for the card it runs on (SEAM-13 INV-ID-41, CT-DEP-44).
+    // Checked first, in both modes and before any challenge, evidence or CSR parse, worker call or signature, so the
+    // refusal stays when the bootstrap ceremony opens production admission (WP-D4-04 task 2).
+    if for_own_card(&state.host, &caller.node) {
+        let code = IdCode::SelfApprovalForbidden;
+        tracing::warn!(
+            method = admission_method(&m).unwrap_or("unknown"),
+            node = %hex(&caller.node),
+            code = code.as_str(),
+            "verifier.api: admission refused: the request is for the card this verifier runs on"
+        );
+        return refusal(code);
+    }
     match &state.mode {
         Mode::Production => {
             // SEAM-13 INV-ID-41: no admission before the root-signed bootstrap artefacts exist (WP-D4-04 task 2)
@@ -1594,6 +1659,52 @@ mod tests {
         let watch = Message::WatchRevocations(WatchRevocationsRequest { from_generation: 0 });
         assert_eq!(production_refusal(&snap), None);
         assert_eq!(production_refusal(&watch), None);
+    }
+
+    /// S5.4 P2, SEAM-19 INV-DEP-45 / CT-DEP-44 (unit half): which admission requests are for the verifier's own card.
+    /// DENY: a session of the verifier's own node. ALLOW: another node's session. The refusal's place (first, before
+    /// any parse, in both modes) is the e2e tests'.
+    #[test]
+    fn s54_p2_an_admission_request_for_the_verifiers_own_card_is_recognised() {
+        let (host, other) = ([0x11; 16], [0x21; 16]);
+        assert!(for_own_card(&host, &host), "DENY");
+        assert!(!for_own_card(&host, &other), "ALLOW");
+        let open = Message::OpenChallenge(OpenChallengeRequest {
+            node_id: host.to_vec(),
+            purpose: 1,
+            formats_supported: vec![3],
+        });
+        let submit = Message::SubmitEvidence(SubmitEvidenceRequest::default());
+        let service = Message::ServiceAdmission(ServiceAdmissionRequest::default());
+        assert_eq!(admission_method(&open), Some("OpenChallenge"));
+        assert_eq!(admission_method(&submit), Some("SubmitEvidence"));
+        assert_eq!(admission_method(&service), Some("RequestServiceAdmission"));
+        let snap = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+        assert_eq!(admission_method(&snap), None);
+    }
+
+    /// S5.4 P2, SEAM-19 INV-DEP-45 / CT-DEP-44 (unit half), §3.28.1: the host-profile rule. DENY: a generic-host
+    /// build for a production trust domain. ALLOW: a generic-host build for a development (`dev-*`) domain, and a
+    /// bluefield build for either. The build's own profile is `GENERIC_HOST`, the `generic` feature.
+    #[test]
+    fn s54_p2_a_generic_host_build_serves_a_development_trust_domain_only() {
+        let refused = host_profile_allows(true, "prod").unwrap_err();
+        assert!(refused.contains("SEAM-19 INV-DEP-45"), "{refused}");
+        assert!(host_profile_allows(true, "acme").is_err(), "DENY");
+        // DENY: only the SEAM-13 §3.12 dev-* rule counts as development, never a look-alike
+        for near in ["dev-", "Dev-abc", "dev-ab-c", "xdev-abc"] {
+            assert!(host_profile_allows(true, near).is_err(), "DENY {near}");
+        }
+        assert!(host_profile_allows(true, TD).is_ok(), "ALLOW generic dev-*");
+        assert!(
+            host_profile_allows(false, "prod").is_ok(),
+            "ALLOW bluefield"
+        );
+        assert!(
+            host_profile_allows(false, TD).is_ok(),
+            "ALLOW bluefield dev-*"
+        );
+        assert_eq!(GENERIC_HOST, cfg!(feature = "generic"));
     }
 
     /// S5.4 slice 3, the production leaf's key file (SEAM-13 INV-ID-58) through `read_checked`. ALLOW: this
