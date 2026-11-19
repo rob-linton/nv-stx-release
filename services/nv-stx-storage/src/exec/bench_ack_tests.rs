@@ -693,6 +693,57 @@ fn a_versioning_change_waits_for_puts_answered_while_unversioned_and_ends_one_sy
     );
 }
 
+/// S6.24 V4 (found by nv-stx5): a PutBucketVersioning takes DeleteBucket's cross-node barrier before its drain. DENY:
+/// while another member may hold one-sync acks this node cannot see (the windowless peer gate Unread, then Blocked),
+/// the change is refused uncommitted as unavailable (retryable, effect `none`), and its drain never ran: the bucket
+/// still answers one-sync. ALLOW: with the gate Clear (no other holder) it passes as before (the drain ran: the bucket's
+/// later PUTs take two-sync), and a build with no background publications passes.
+#[test]
+fn s624_v4_a_versioning_change_takes_the_cross_node_barrier_before_its_drain() {
+    use super::bench_ack::versioning_gates;
+    use super::membership::{GateState, PeerGate, Windowless};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let later = || nv_stx_errors::Deadline::after(Instant::now(), READ_BARRIER);
+    let ack = Arc::new(BenchAck::default());
+    let w = Arc::new(Windowless {
+        gate: PeerGate::unread(),
+        flaggable: true,
+        settled: Arc::new(|| true),
+    });
+    ack.set_windowless(Arc::clone(&w));
+    for (state, blocking) in [(GateState::Unread, vec![]), (GateState::Blocked, vec![])] {
+        w.gate.set(state, &blocking);
+        let e = versioning_gates(rt.handle(), Some(&ack), true, &scope(), bucket(10), later())
+            .unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+        assert_eq!(e.effect(), nv_stx_errors::Effect::None);
+        assert_eq!(
+            super::put::engine_status(&e),
+            nv_stx_rpc::status::RpcStatus::AuthorityUnavailable,
+            "refused as DeleteBucket refuses"
+        );
+        // the drain never ran: the bucket still answers one-sync (a drain would have switched it to two-sync)
+        let t = ack.admit(bucket(10), b"probe");
+        assert!(
+            t.is_some(),
+            "the barrier's refusal ran the drain: the bucket lost one-sync"
+        );
+        ack.finish(&t.unwrap());
+    }
+    // ALLOW: no other holder; the change passes its gates as before, and the drain ran
+    w.gate.set(GateState::Clear, &[]);
+    assert!(versioning_gates(rt.handle(), Some(&ack), true, &scope(), bucket(10), later()).is_ok());
+    assert!(
+        ack.admit(bucket(10), b"k").is_none(),
+        "the drain did not run"
+    );
+    assert!(versioning_gates(rt.handle(), None, true, &scope(), bucket(11), later()).is_ok());
+}
+
 /// Whether `read_barrier` held a Dispatch of kind `k` back while its bucket had a pending publication (it is released
 /// after [`STILL`] either way, so a held one then goes on).
 fn held_back(k: &px::target_identity::Kind) -> bool {
