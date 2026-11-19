@@ -5969,14 +5969,14 @@ async fn s412_b1_aborting_a_coded_upload_leaves_no_parity_record_and_no_descript
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     // as the exec Abort arm does after its commit (serve.rs)
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 1).await;
     assert_eq!(
         flipped,
         Some(6),
         "the committed part's 4 data and 2 parity rows retire"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(
         &after,
@@ -6108,14 +6108,14 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
     .expect("the DELETE commits");
     // the DELETE hands the upload gate its removed completion (`CompletionRemoved`: the version owns no record), and
     // the product passes stamp the upload `completed_ts`
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 2).await;
     assert_eq!(
         flipped,
         Some(11),
         "both parts' records retire: the coded part's 4 data and 2 parity, and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(&after, &coded.records, "the deleted object's coded part");
     on_exactly(
@@ -10325,14 +10325,14 @@ async fn s412b_b2_aborting_an_upload_with_multi_stripe_and_page_crossing_parts_l
     kept(&before, &live, "harness: the live 4+2 object");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 0x23).await;
     assert_eq!(
         flipped,
         Some(12),
         "the upload gate retires part 1's 8 data and 4 parity rows (part 2's 30 retired through its kind-7 handoff)"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(&after, &committed, false, "the aborted 2-stripe part");
     b2_each_stripe(&after, &crossing, false, "the aborted page-crossing part");
@@ -10407,7 +10407,7 @@ async fn s412b_b2_replacing_a_page_crossing_part_reclaims_every_stripes_parity_a
     b2_each_stripe(&before, &new, true, "harness: the replacement");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 4).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 4)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(&after, &old, false, "the replaced 5-stripe part");
     b2_each_stripe(&after, &new, true, "the replacement");
@@ -10550,14 +10550,14 @@ async fn s412b_b2_a_mixed_object_of_one_stripe_multi_stripe_and_copied_parts_rea
         )
     })
     .expect("the DELETE commits");
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 0x25).await;
     assert_eq!(
         flipped,
         Some(23),
         "every part's records retire: 4 + 2, 8 + 4 and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(
         &after,
