@@ -304,6 +304,7 @@ message AuditDetails {
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
+    MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -481,6 +482,17 @@ message MgtNamespaceLimitsUpdated {
   uint64 from_generation = 2;                   // the replaced generation (0: the namespace had none)
   uint64 to_generation = 3;                     // from_generation + 1
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
+}
+
+// mgt.system.ingress_group_updated (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
+// committed by CP-019 in the group write's own transaction (T2, the system's administrative stream). The group's ID and
+// its record revisions only: never an address, hostname, alias or SNI of the body.
+message MgtSystemIngressGroupUpdated {
+  MgtCommon common = 1;                         // required
+  bytes ingress_group_id = 2;                   // 16 B: the SEAM-02 IngressGroupId
+  uint64 prior_revision = 3;                    // the replaced record revision (0: created)
+  uint64 new_revision = 4;                      // prior_revision + 1
+  bool created = 5;                             // prior_revision == 0
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage

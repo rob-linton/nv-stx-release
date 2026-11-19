@@ -365,6 +365,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "system.ingress_groups.update",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
         "namespaces.backup_policies.create",
         ApiCallOnly,
         Some("a later slice"),

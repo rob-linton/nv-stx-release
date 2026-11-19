@@ -1594,6 +1594,32 @@ fn s27_a_binding_create_is_admitted_and_its_subscriptions_sorted() {
     assert_eq!(i.settings, Some(serde_json::json!({"mode": "observe"})));
 }
 
+/// S3.3: the create's 201 body says whether the binding is Active or Pending, as `effective_state` in lowercase, beside
+/// the ID and the generation string (`PluginBindingCreated`); every other state is its lowercase name.
+#[test]
+fn s33_the_binding_create_body_carries_the_effective_state() {
+    use nv_stx_metadata::records::plugin_binding::EffectiveState as E;
+    let id = nv_stx_types::id::BindingId::from_bytes([0x42; 16]).unwrap();
+    let body = |e| {
+        serde_json::from_slice::<serde_json::Value>(&plugin_binding::created_body(id, 1, e))
+            .unwrap()
+    };
+    let active = body(E::Active);
+    assert_eq!(
+        active,
+        serde_json::json!({"binding_id": id.to_text(), "generation": "1", "effective_state": "active"})
+    );
+    assert_eq!(body(E::Pending)["effective_state"], "pending");
+    for (e, s) in [
+        (E::Draining, "draining"),
+        (E::Cancelling, "cancelling"),
+        (E::Suspended, "suspended"),
+        (E::Disabled, "disabled"),
+    ] {
+        assert_eq!(body(e)["effective_state"], s);
+    }
+}
+
 /// S2.7 task 3 slice 1, DENY: a two-entry chain and a missing field 4 are malformed; an If-Match is 412; each body
 /// fault (unknown member, unknown hook, unknown mode, a hook twice, a mode the hook does not offer, a timed mode with
 /// no deadline, no subscriptions, a digest that is not sha256 hex, config) is `MGT_FIELD_INVALID`, before any grant.

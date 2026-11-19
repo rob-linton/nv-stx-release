@@ -1339,6 +1339,53 @@ fn a_run_record_is_family_0xc017_and_round_trips() {
     assert_eq!(v["outcome"], "HarnessFailure");
 }
 
+/// S2.13 PR-4: a `D/bundles` record written before the capture (no `document`, `detail_code` or `captured_unix_ms`
+/// member) still decodes, with the three `None`; a record without them encodes exactly as before (none of the three
+/// members appears), and a captured record round-trips with all three.
+#[test]
+fn a_bundle_record_written_before_the_capture_still_decodes_and_encodes_as_before() {
+    use crate::store::{BundleState, DevBundle};
+    let legacy = serde_json::json!({
+        "session": "ds_".to_owned() + &"a".repeat(26),
+        "seq": 1,
+        "label": "repro-1",
+        "cards": [NodeId::from_bytes([0x71; 16]).unwrap().to_text()],
+        "artifact_digests": [format!("sha256:{}", "ab".repeat(32))],
+        "state": "requested",
+        "bundle_digest": null,
+        "requested_by": "pr_".to_owned() + &"b".repeat(26),
+        "created_unix_ms": 1,
+    });
+    let payload = serde_json::to_vec(&legacy).unwrap();
+    let Some(Rec::Bundle(old)) = Rec::decode(0xC009, 1, &payload) else {
+        panic!("the legacy bundle record decodes")
+    };
+    assert_eq!(
+        (
+            old.state,
+            old.document.clone(),
+            old.detail_code.clone(),
+            old.captured_unix_ms
+        ),
+        (BundleState::Requested, None, None, None)
+    );
+    let (ty, version, again) = Rec::Bundle(old.clone()).encode().unwrap();
+    assert_eq!((ty, version), (0xC009, 1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&again).unwrap(),
+        legacy
+    );
+    let captured = DevBundle {
+        state: BundleState::Captured,
+        bundle_digest: Some(format!("sha256:{}", "cd".repeat(32))),
+        document: Some(r#"{"schema":"nv-stx.repro-bundle.v1"}"#.to_owned()),
+        captured_unix_ms: Some(2),
+        ..old
+    };
+    let (_, _, bytes) = Rec::Bundle(captured.clone()).encode().unwrap();
+    assert_eq!(Rec::decode(0xC009, 1, &bytes), Some(Rec::Bundle(captured)));
+}
+
 /// A `D/faults` record of `seq` in session `ds`, in `state`.
 fn fault_record(ds: &str, seq: u32, state: crate::store::FaultState) -> crate::store::DevFault {
     use crate::store::{
