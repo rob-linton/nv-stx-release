@@ -377,7 +377,7 @@ pub enum ScopePurpose {
     /// delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
     IngressGroupsWrite = 46,
     /// (SEAM-06 §3.15.5 `PATCH S/time-policy`; SEAM-03 owner nv-stx5's ruling of 20 November 2026, condition 4; 54: 47-53
-    /// are held by open branches on 20 November 2026, pending the owner's confirmation) CP-023's TimePolicy change under
+    /// are held by open branches on 20 November 2026; 54 confirmed by nv-stx5 the same day) CP-023's TimePolicy change under
     /// a kernel-minted [`TimePolicyWriteGrant`] ([`MetadataScope::for_time_policy_write`]), minted only on the storage
     /// path that has already decided `mgmt:system.time_policy.update`. It is the authority of CP-019's
     /// `time_state::update_time_policy` (a CP-019-internal raw-key transaction on infrastructure `0x0F` and the
