@@ -1,0 +1,65 @@
+# The tier-B management-only dry run for the fsp01 development card (WP-D4-02 task 3; DEV-4, D24). Format:
+# tests/scenarios/src/scenario/mod.rs; the fault steps' run rules: tests/scenarios/src/scenario/run.rs and fault.rs.
+# Layout (per SEAM-01 §3.19): tests/scenarios/<seam-code>/<scenario>/scenario.toml; `dep` is SEAM-19's code (the
+# nv-stx-agent systemd unit's stop and start, and the per-role readiness model, SEAM-19 §3.11, read through /v1/readiness).
+# Public interfaces only: the /v1 management API, one allowlisted read-only nv-stxctl command (readiness show) and the
+# external lab fault controller for the os-service stop and start; no S3 step, no /dev/v1 and no failpoints.
+# It has no S3 step, so it runs with no S3 binding (no --endpoint, --host, --creds, --bucket or --region):
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --mgmt <https://host[:port]>,<0600 token file>
+#      --fault-controller <path> --dry-run-faults --nvstxctl <path> --nvstxctl-arg --profile
+#      --nvstxctl-arg <node profile> --dev-limitation development-mode (with the card's other limitations) --out <dir>
+# Dry run only (--dry-run-faults): on fsp01 the fault controller is status-only, so every precheck runs, nothing is
+# stopped, and the run is HarnessFailure ("dry run", labelled fault-dry-run), never Pass.
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "dep"
+name    = "agent-cycle-dry-run"
+seed    = 20261117
+purpose = "Dry run only (--dry-run-faults; the fsp01 lab fault controller is status-only): over the management API and nv-stxctl alone, with no S3, nv-stx-agent reports readiness before and after a prechecked, never-fired stop and start of its service."
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+[[step]]
+id     = "readiness-before"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/readiness"
+expect = { status = 200 }
+
+[[step]]
+id     = "readiness-show-before"
+op     = "ctl"
+ctl    = ["readiness", "show"]
+expect = { exit = 0 }
+
+[[step]]
+id                = "stop-agent"
+op                = "fault"
+controller        = "os-service"
+target            = "nv-stx-agent.service"
+action            = "stop"
+positive_precheck = { step = "readiness-before", state = "running" }
+
+[[step]]
+op = "wait"
+ms = 5000
+
+[[step]]
+id                = "start-agent"
+op                = "fault"
+controller        = "os-service"
+target            = "nv-stx-agent.service"
+action            = "start"
+positive_precheck = { step = "readiness-before", state = "stopped" }
+
+[[step]]
+op = "wait"
+ms = 15000
+
+[[step]]
+id     = "readiness-after"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/readiness"
+expect = { status = 200 }
