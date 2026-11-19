@@ -3,7 +3,9 @@
 //! stripes) writes them all in the one version transaction; a body over one page (S4.12b A2, published in chunks of 16
 //! records) writes each stripe's rows in the transaction of the chunk that holds its last data record, so a chunk
 //! transaction carries at most its 16 records' stripes, bounded by the chunk width, never by the object.
-//! S4.12 B1: a coded multipart part writes the same rows in its part commit (`super::super::multipart::commit_part`).
+//! S4.12 B1: a coded multipart part writes the same rows in its part commit (`super::super::multipart::commit_part`);
+//! S4.12b B2: a coded part over one page writes each stripe's rows with the leaf page of its last data record
+//! (`stage_part_leaves`), as a chunk does.
 //!
 //! - every data record's RecordDirectory `0x22` entry names its stripe (`stripe = {stripe_id, member_index}`): data
 //!   record `i` is member `i mod k` of stripe `i / k`, in the transaction that writes the record's entry (for a stripe

@@ -64,6 +64,8 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
             "providers",
             // S4.17: its own key sets are IDENTITY_KEYS, checked without failing the parse
             "identity",
+            // S4.28 R2b: the card's BMC as the read-only BMC inventory adapter dials it
+            "bmc",
         ],
     ),
     // `power-domain` is the MVP §11 example key kept verbatim, the one exception to snake_case (SEAM-19 §3.10)
@@ -80,6 +82,8 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
     ("time", &["servo_owner"]),
     // interim (S1.18, nv-stx-59's ruling Q2): replaced by the system installation record
     ("providers", &["hosted"]),
+    // S4.28 R2b (interim, like `[providers]`): the nvi-11-bmc adapter's BMC address and certificate pin
+    ("bmc", &["base_url", "tls_pin"]),
 ];
 
 /// The provider instances `[providers] hosted` may name: a closed list (interim, S1.18 slice 1; replaced by the
@@ -91,7 +95,9 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
 /// the agent supervises only its management session on `provider-mgmt/cp-005/mgmt.sock`; nv-stx-storage is its data
 /// host. `nvi-06-dts` (S4.28 slice 1) is the read-only NVIDIA DTS adapter (SEAM-26 §3.14), hosted by the agent itself
 /// on `providers/nvi-06-dts/nvpv.sock`, as `cp-006` is; it is an optional adapter, never started without its
-/// installation record.
+/// installation record. `nvi-11-bmc` (S4.28 R2, operator q147 option A) is the read-only BMC inventory adapter
+/// (SEAM-26 §3.16 `inventory.read`), hosted the same way on `providers/nvi-11-bmc/nvpv.sock`; it dials
+/// only its one configured BMC (SEAM-12 E-16) and reads its credential by reference from a 0600 file.
 /// `schemas/config/node-bootstrap.v1.schema.json` lists the same names in the same order.
 pub const HOSTABLE_PROVIDERS: &[&str] = &[
     "cp-023",
@@ -99,6 +105,7 @@ pub const HOSTABLE_PROVIDERS: &[&str] = &[
     "cp-006",
     "cp-005",
     "nvi-06-dts",
+    "nvi-11-bmc",
     "authn-reference",
 ];
 
@@ -106,14 +113,169 @@ pub const HOSTABLE_PROVIDERS: &[&str] = &[
 /// same order (interim, S1.7; replaced by the system installation record). The one table the admitted-release reader
 /// (`nv-stx-helper`'s `release.rs`, the agent's `mgmt::providers`) and the helper's `ActivateGeneration` both read,
 /// so the writer links exactly the entrypoint the reader admits.
-pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 6] = [
+pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 7] = [
     ("cp-023", "nv-stx-cp-023-admin"),
     ("cp-020", "nv-stx-cp-020-rack-telemetry"),
     ("cp-006", "nv-stx-cp-006-telemetry-export"),
     ("cp-005", "nv-stx-cp-005-backup"),
     ("nvi-06-dts", "nv-stx-nvi-06-dts"),
+    // S4.28 R2: the BMC adapter crate's neutral `[[bin]]` (XO ruling: no core crate names the vendor protocol, SEAM-01
+    // INV-WS-62)
+    ("nvi-11-bmc", "nv-stx-nvi-11-bmc"),
     ("authn-reference", "nv-stx-authn-reference"),
 ];
+
+/// The SEAM-19 §3.2 account of the `nvi-11-bmc` BMC inventory adapter (S4.28 R2): `nvstx-` and the instance without
+/// its dashes.
+pub const INTERIM_NVI11_ACCOUNT: &str = "nvstx-nvi11bmc";
+
+/// That adapter's `nvpv/1` socket below `/run/nv-stx/` (SEAM-12 0x0062, SEAM-19 §3.9), which nv-stx-agent dials.
+pub const INTERIM_NVI11_SOCKET: &str = "providers/nvi-11-bmc/nvpv.sock";
+
+/// The directory of that adapter's credential file (S4.28 R2b, XO q134): `nv-stx-helper` creates it 0700, owned by
+/// [`INTERIM_NVI11_ACCOUNT`], at InstallRelease right after the release's account is applied
+/// ([`InterimProviderUnit::credential_dir`]). The file inside it is installed by the operator's credential step and
+/// never touched by the helper.
+pub const INTERIM_NVI11_CREDENTIAL_DIR: &str = "/etc/nv-stx/providers/nvi-11-bmc";
+
+/// The parent of every [`InterimProviderUnit::credential_dir`]: a row's directory is exactly this and its instance.
+pub const PROVIDER_CREDENTIAL_PARENT: &str = "/etc/nv-stx/providers";
+
+/// The SEAM-19 §3.2 account of the `nvi-06-dts` DTS adapter (S4.28 R2b), by the same rule.
+pub const INTERIM_NVI06_ACCOUNT: &str = "nvstx-nvi06dts";
+
+/// The environment variable of the BMC adapter's base URL, written into its service drop-in from node.toml's
+/// `[bmc] base_url` (S4.28 R2b).
+pub const NVI11_ENV_BASE_URL: &str = "NVSTX_NVI11BMC_BASE_URL";
+
+/// The environment variable of the BMC adapter's certificate pin, from node.toml's `[bmc] tls_pin` (S4.28 R2b).
+pub const NVI11_ENV_TLS_PIN: &str = "NVSTX_NVI11BMC_TLS_PIN";
+
+/// A node.toml value a provider row's service drop-in carries (S4.28 R2b): the operator sets it, [`NodeBootstrap::parse`]
+/// validates it, and [`InterimProviderUnit::node_environment`] validates it again before it is written. A credential is
+/// never one: it stays a 0600 file the provider reads by reference (SEAM-26 INV-NVP-34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeSetting {
+    /// `[bmc] base_url` ([`check_bmc_base_url`]).
+    BmcBaseUrl,
+    /// `[bmc] tls_pin` ([`check_bmc_tls_pin`]).
+    BmcTlsPin,
+}
+
+impl NodeSetting {
+    /// Its node.toml key path.
+    #[must_use]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::BmcBaseUrl => "bmc.base_url",
+            Self::BmcTlsPin => "bmc.tls_pin",
+        }
+    }
+
+    /// Its value in `b`, if set.
+    fn value(self, b: &Bmc) -> Option<&str> {
+        match self {
+            Self::BmcBaseUrl => b.base_url.as_deref(),
+            Self::BmcTlsPin => b.tls_pin.as_deref(),
+        }
+    }
+
+    /// Checks `v` by its rule.
+    fn check(self, v: &str) -> Result<(), &'static str> {
+        match self {
+            Self::BmcBaseUrl => check_bmc_base_url(v),
+            Self::BmcTlsPin => check_bmc_tls_pin(v),
+        }
+    }
+}
+
+/// Why [`InterimProviderUnit::node_environment`] wrote nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeEnvError {
+    /// node.toml does not set this key, which the row needs.
+    Missing(&'static str),
+    /// The value breaks the key's rule (the value itself is never carried).
+    Invalid {
+        /// The key path.
+        path: &'static str,
+        /// The rule.
+        reason: &'static str,
+    },
+}
+
+impl fmt::Display for NodeEnvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(p) => write!(f, "node.toml does not set `{p}`"),
+            Self::Invalid { path, reason } => write!(f, "node.toml `{path}` {reason}"),
+        }
+    }
+}
+
+/// `[bmc] base_url` (S4.28 R2b): exactly `https://<IPv4>` or `https://[<IPv6>]`, an optional `:443` and an optional
+/// trailing `/`, a unicast address; no name, userinfo, path, query, fragment or other port (the SEAM-12 E-16 row of
+/// the BMC adapter is https on 443 to one literal address). The adapter parses the same form. Every byte a valid value
+/// can hold is in `[0-9A-Fa-f.:/\[\]hpst]`, so it cannot break a systemd `Environment=` line.
+///
+/// # Errors
+/// The rule that failed; the value is never echoed.
+pub fn check_bmc_base_url(s: &str) -> Result<(), &'static str> {
+    let rest = s
+        .strip_prefix("https://")
+        .ok_or("must start with https://")?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    // (host, the port text after its `:`, if any)
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, after) = v6
+            .split_once(']')
+            .ok_or("must be https://<IP literal>[:443]")?;
+        if after.is_empty() {
+            (h, None)
+        } else {
+            (
+                h,
+                Some(
+                    after
+                        .strip_prefix(':')
+                        .ok_or("must name port 443 or none")?,
+                ),
+            )
+        }
+    } else {
+        authority
+            .split_once(':')
+            .map_or((authority, None), |(h, p)| (h, Some(p)))
+    };
+    if !matches!(port, None | Some("443")) {
+        return Err("must name port 443 or none");
+    }
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| "must be https://<IP literal>[:443] with no name, userinfo, path or query")?;
+    if authority.starts_with('[') != ip.is_ipv6() {
+        return Err("an IPv6 literal must be bracketed, an IPv4 one not");
+    }
+    if ip.is_unspecified() || ip.is_multicast() {
+        return Err("must name a unicast address");
+    }
+    Ok(())
+}
+
+/// `[bmc] tls_pin` (S4.28 R2b): `spki-sha256:` or `cert-sha256:` and 64 lowercase hex digits (a SHA-256), the form
+/// the adapter parses.
+///
+/// # Errors
+/// The rule that failed; the value is never echoed.
+pub fn check_bmc_tls_pin(s: &str) -> Result<(), &'static str> {
+    let hex = s
+        .strip_prefix("spki-sha256:")
+        .or_else(|| s.strip_prefix("cert-sha256:"))
+        .ok_or("must be spki-sha256:<hex> or cert-sha256:<hex>")?;
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("must carry a SHA-256 as 64 lowercase hex digits");
+    }
+    Ok(())
+}
 
 /// The entrypoint [`INTERIM_PROVIDER_ENTRYPOINTS`] lists for exactly `instance`, or `None`.
 #[must_use]
@@ -152,7 +314,7 @@ pub const INTERIM_CP023_SOCKET_GROUP: &str = "nvstx-agent";
 /// The helper's `UnitControl` acts on `nv-stx-provider@<instance>.socket` only for an instance with a row in
 /// [`INTERIM_PROVIDER_UNITS`], bound to the instance's `0x8032` record when the journal holds one (S2.2 task 5d-b-1,
 /// `crate::provider_run`), so a `Start` also needs the instance listed here.
-pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 4] = [
+pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 6] = [
     ("cp-023", "nvstx-cp023", "nvstx-cp023"),
     // WP-D3-07 slice 4c: the reference AuthenticationProvider's §3.2 account, no supplementary group (nv-stx4's OK)
     (
@@ -165,17 +327,23 @@ pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 4] = [
     // S4.22: CP-006's §3.2 account (§3.4 accounts table: no supplementary group), the one the agent's supervisor
     // expects (`mgmt::providers::CP006`); its release brings it (packaging/providers/cp-006/sysusers.d)
     ("cp-006", "nvstx-cp006", "nvstx-cp006"),
+    // S4.28 R2b: the two NVIDIA integration adapters' §3.2 accounts (`nvstx-` and the instance without its dashes), each
+    // brought by its release's sysusers.d fragment (§3.4), no supplementary group
+    ("nvi-06-dts", INTERIM_NVI06_ACCOUNT, INTERIM_NVI06_ACCOUNT),
+    ("nvi-11-bmc", INTERIM_NVI11_ACCOUNT, INTERIM_NVI11_ACCOUNT),
 ];
 
 /// The supplementary groups each [`INTERIM_PROVIDER_SERVICE_ACCOUNTS`] account may join, as `(instance, groups)`, in
 /// the same order (SEAM-19 §3.4 accounts table: `nvstx-cp023` joins `nvstx-mdadmin` only to reach the CP-019 broker
-/// socket; `nvstx-authnreference`, `nvstx-cp020` and `nvstx-cp006` join none). The ceiling `nv-stx-helper` holds a
-/// release's `sysusers.d` fragment to (`core_layout::parse_release_sysusers`).
-pub const INTERIM_PROVIDER_ACCOUNT_GROUPS: [(&str, &[&str]); 4] = [
+/// socket; `nvstx-authnreference`, `nvstx-cp020`, `nvstx-cp006`, `nvstx-nvi06dts` and `nvstx-nvi11bmc` join none). The
+/// ceiling `nv-stx-helper` holds a release's `sysusers.d` fragment to (`core_layout::parse_release_sysusers`).
+pub const INTERIM_PROVIDER_ACCOUNT_GROUPS: [(&str, &[&str]); 6] = [
     ("cp-023", &["nvstx-mdadmin"]),
     (INTERIM_AUTHN_REF_INSTANCE, &[]),
     ("cp-020", &[]),
     ("cp-006", &[]),
+    ("nvi-06-dts", &[]),
+    ("nvi-11-bmc", &[]),
 ];
 
 /// The groups [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] lists for exactly `instance`, or `None`.
@@ -224,6 +392,9 @@ pub struct InterimProviderUnit {
     pub socket_group: &'static str,
     /// The service drop-in's further `Environment=` lines, after the release digest and the host uid.
     pub environment: &'static [(&'static str, &'static str)],
+    /// The service drop-in's `Environment=` lines whose values the operator sets in node.toml, as
+    /// `(variable, setting)` (S4.28 R2b; [`Self::node_environment`]), after [`Self::environment`]; every one is required.
+    pub node_environment: &'static [(&'static str, NodeSetting)],
     /// The instance's management socket, for a handler of `nv-stx.mgmt-handler.v1` whose `nvpv/1` host is nv-stx-lb
     /// or nv-stx-storage (today only cp-020); `None` for an instance the agent hosts itself.
     pub mgmt: Option<InterimMgmtSocket>,
@@ -233,6 +404,11 @@ pub struct InterimProviderUnit {
     /// q134). `None`: the account comes with the release (§3.4). Held to [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] by
     /// `core_layout::parse_release_sysusers` in a test.
     pub helper_account: Option<&'static str>,
+    /// The directory the instance's credential file lives in, which `nv-stx-helper` creates (0700, owned by the
+    /// instance's §3.2 account and its group) at InstallRelease right after the release's account fragment is applied
+    /// (S4.28 R2b, XO q134: no operator step makes it). Always `PROVIDER_CREDENTIAL_PARENT/<instance>`, compiled, never
+    /// from release content; `None`: the instance reads no credential file.
+    pub credential_dir: Option<&'static str>,
     /// The SEAM-12 §3.3 listener-registry row name of the instance's fast listener (today only cp-020's 0x0013
     /// `lb.telemetry.wt`; S4.21, XO decision (b)): at the instance's Start the helper writes [`CP020_FAST_ADDR_ENV`]
     /// into its service drop-in from node.toml ([`NodeBootstrap::cp020_fast_addr`] with that row's default port).
@@ -292,7 +468,7 @@ impl InterimMgmtSocket {
 }
 
 /// Every provider instance the helper's `UnitControl` may act on.
-pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 4] = [
+pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 6] = [
     InterimProviderUnit {
         instance: "cp-023",
         socket: "nv-stx-provider@cp-023.socket",
@@ -301,8 +477,10 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 4] = [
         socket_user: INTERIM_CP023_SOCKET_USER,
         socket_group: INTERIM_CP023_SOCKET_GROUP,
         environment: &[],
+        node_environment: &[],
         mgmt: None,
         helper_account: None,
+        credential_dir: None,
         fast_listener: None,
     },
     InterimProviderUnit {
@@ -316,8 +494,10 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 4] = [
             ("NVSTX_AUTHN_REF_ISSUER", INTERIM_AUTHN_REF_ISSUER),
             ("NVSTX_AUTHN_REF_KEYS", INTERIM_AUTHN_REF_KEYS),
         ],
+        node_environment: &[],
         mgmt: None,
         helper_account: None,
+        credential_dir: None,
         fast_listener: None,
     },
     // CP-020: nv-stx-lb hosts its nvpv/1 socket (group nvstx-lb, §3.9), nv-stx-agent its management socket
@@ -329,12 +509,14 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 4] = [
         socket_user: "nvstx-cp020",
         socket_group: "nvstx-lb",
         environment: &[],
+        node_environment: &[],
         mgmt: Some(InterimMgmtSocket {
             socket: "nv-stx-provider-mgmt@cp-020.socket",
             socket_user: "nvstx-cp020",
             data_host: "nvstx-lb",
         }),
         helper_account: Some(INTERIM_CP020_ACCOUNT_LINE),
+        credential_dir: None,
         fast_listener: Some("lb.telemetry.wt"),
     },
     // S4.22: CP-006, hosted by nv-stx-agent itself on its nvpv/1 socket, as CP-023 is (SEAM-18 owner ruling Q11; no
@@ -346,9 +528,49 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 4] = [
         entrypoint: "nv-stx-cp-006-telemetry-export",
         socket_user: "nvstx-cp006",
         socket_group: "nvstx-agent",
+        node_environment: &[],
         environment: &[("NVSTX_CP006_TRUST_ANCHORS", INTERIM_CP006_TRUST_ANCHORS)],
         mgmt: None,
         helper_account: None,
+        credential_dir: None,
+        fast_listener: None,
+    },
+    // S4.28 R2b: the read-only DTS adapter, hosted by nv-stx-agent on providers/nvi-06-dts/nvpv.sock (SEAM-26 §3.14).
+    // Its account comes with its release (§3.4); its settings all default, so node.toml sets nothing for it. Started
+    // only by the agent's provider set from its 0x8032 record (SEAM-26 INV-NVP-40)
+    InterimProviderUnit {
+        instance: "nvi-06-dts",
+        socket: "nv-stx-provider@nvi-06-dts.socket",
+        service: "nv-stx-provider@nvi-06-dts.service",
+        entrypoint: "nv-stx-nvi-06-dts",
+        socket_user: INTERIM_NVI06_ACCOUNT,
+        socket_group: "nvstx-agent",
+        environment: &[],
+        node_environment: &[],
+        mgmt: None,
+        helper_account: None,
+        credential_dir: None,
+        fast_listener: None,
+    },
+    // S4.28 R2b: the read-only BMC inventory adapter, hosted the same way on providers/nvi-11-bmc/nvpv.sock. Its BMC
+    // address and certificate pin come from node.toml `[bmc]`, checked before they are written; its credential is never
+    // written here (the adapter reads its default 0600 file by reference, SEAM-26 INV-NVP-34)
+    InterimProviderUnit {
+        instance: "nvi-11-bmc",
+        socket: "nv-stx-provider@nvi-11-bmc.socket",
+        service: "nv-stx-provider@nvi-11-bmc.service",
+        entrypoint: "nv-stx-nvi-11-bmc",
+        socket_user: INTERIM_NVI11_ACCOUNT,
+        socket_group: "nvstx-agent",
+        environment: &[],
+        node_environment: &[
+            (NVI11_ENV_BASE_URL, NodeSetting::BmcBaseUrl),
+            (NVI11_ENV_TLS_PIN, NodeSetting::BmcTlsPin),
+        ],
+        mgmt: None,
+        helper_account: None,
+        // its credential's directory, made by the helper after the release's account (XO q134: no operator step)
+        credential_dir: Some(INTERIM_NVI11_CREDENTIAL_DIR),
         fast_listener: None,
     },
 ];
@@ -359,11 +581,14 @@ impl InterimProviderUnit {
     /// service receives both descriptors, told apart by `LISTEN_FDNAMES`), and in `[Unit]` `Requires=` and `After=`
     /// of the management socket (SEAM-19 §3.5). For such a row `host_uid` is its data host's uid
     /// ([`InterimMgmtSocket::data_host`]), which the provider checks differs from `agent_uid`; for any other row it is
-    /// the agent's and `agent_uid` is not written. For a row with a fast listener ([`Self::fast_listener`]) and an
+    /// the agent's and `agent_uid` is not written. `node_env` is [`Self::node_environment`]'s checked text (S4.28 R2b;
+    /// empty for a row with none), placed after the fixed environment, inside `[Service]`.
+    /// For a row with a fast listener ([`Self::fast_listener`]) and an
     /// address, `fast_addr` (the helper's [`NodeBootstrap::cp020_fast_addr`] of node.toml), it also writes
     /// [`CP020_FAST_ADDR_ENV`]`=<ip>:<port>` in `[Service]`; with `None` (no usable management bind) no such line, and
     /// CP-020 serves no fast listener.
     #[must_use]
+    #[allow(clippy::too_many_arguments)] // the release, two uids, the account, then node.toml's two inputs
     pub fn rendered_service_dropin(
         &self,
         release_hex: &str,
@@ -371,9 +596,11 @@ impl InterimProviderUnit {
         agent_uid: u32,
         user: &str,
         group: &str,
+        node_env: &str,
         fast_addr: Option<SocketAddr>,
     ) -> String {
         let mut text = self.service_dropin(release_hex, host_uid, user, group);
+        text.push_str(node_env);
         if let Some(addr) = fast_addr.filter(|_| self.fast_listener.is_some()) {
             text.push_str(&format!("Environment={CP020_FAST_ADDR_ENV}={addr}\n"));
         }
@@ -413,6 +640,31 @@ impl InterimProviderUnit {
             text.push('\n');
         }
         text
+    }
+
+    /// The service drop-in's lines of [`Self::node_environment`] (S4.28 R2b), one `Environment=<variable>=<value>` each,
+    /// in row order, from node.toml's `bmc` table; empty for a row with none. Each value is checked by its setting's rule
+    /// here, before anything is written, whatever parsed it: a value that fails, or an absent one, writes nothing.
+    ///
+    /// # Errors
+    /// [`NodeEnvError`]: the first setting absent from `bmc`, or the first that breaks its rule.
+    pub fn node_environment(&self, bmc: &Bmc) -> Result<String, NodeEnvError> {
+        let mut text = String::new();
+        for (var, setting) in self.node_environment {
+            let path = setting.path();
+            let v = setting.value(bmc).ok_or(NodeEnvError::Missing(path))?;
+            // SEAM-12 INV-NET-28: only an https URL on 443 to an IP literal, and only a SHA-256 pin (SEAM-26 INV-NVP-34),
+            // reach the unit; userinfo (a credential in a URL) and any byte that could end the line are refused
+            setting
+                .check(v)
+                .map_err(|reason| NodeEnvError::Invalid { path, reason })?;
+            text.push_str("Environment=");
+            text.push_str(var);
+            text.push('=');
+            text.push_str(v);
+            text.push('\n');
+        }
+        Ok(text)
     }
 
     /// The socket drop-in's exact text (§3.9 `<socket>.d/50-nv-stx.conf`): the row's fixed constants.
@@ -459,6 +711,20 @@ pub struct NodeBootstrap {
     pub providers: Providers,
     /// `[identity]` (S4.17): the KMS relay's trust inputs, each absent, set or refused; never a parse failure.
     pub identity: Identity,
+    /// `[bmc]` (S4.28 R2b): the BMC the read-only BMC inventory adapter dials.
+    pub bmc: Bmc,
+}
+
+/// `[bmc]` (S4.28 R2b, interim like `[providers]`): the card's BMC as the `nvi-11-bmc` adapter dials it. The helper
+/// writes each set value into that adapter's service drop-in ([`InterimProviderUnit::node_environment`]). An absent
+/// table sets nothing; a set value that breaks its rule refuses the file. There is no credential key: the credential
+/// stays a 0600 file the adapter reads by reference.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bmc {
+    /// `base_url` ([`check_bmc_base_url`]).
+    pub base_url: Option<String>,
+    /// `tls_pin` ([`check_bmc_tls_pin`]).
+    pub tls_pin: Option<String>,
 }
 
 /// `[providers]` (interim, S1.18 slice 1, nv-stx-59's ruling Q2; replaced by the system installation record). An
@@ -758,6 +1024,27 @@ impl NodeBootstrap {
         // S4.17, the SEAM-19 owner's rule 1: [identity] never fails the parse (identity module docs)
         let identity = identity::parse(&root);
 
+        // S4.28 R2b: each set value checked by its rule (SEAM-19 INV-DEP-41: refused, never ignored)
+        let bmc = match table(&root, "", "bmc")? {
+            None => Bmc::default(),
+            Some(t) => {
+                let setting =
+                    |key: &str, s: NodeSetting| -> Result<Option<String>, BootstrapError> {
+                        opt(t, "bmc", key)?
+                            .map(|v| {
+                                let (v, path) = string(v)?;
+                                s.check(v).map_err(|reason| invalid(&path, reason))?;
+                                Ok(v.to_owned())
+                            })
+                            .transpose()
+                    };
+                Bmc {
+                    base_url: setting("base_url", NodeSetting::BmcBaseUrl)?,
+                    tls_pin: setting("tls_pin", NodeSetting::BmcTlsPin)?,
+                }
+            }
+        };
+
         Ok(Self {
             instance_id,
             topology,
@@ -767,6 +1054,7 @@ impl NodeBootstrap {
             time,
             providers,
             identity,
+            bmc,
         })
     }
 
@@ -841,6 +1129,12 @@ impl NodeBootstrap {
                 "providers.hosted",
                 ConfigValue::StringList(self.providers.hosted.clone()),
             );
+        }
+        if let Some(v) = &self.bmc.base_url {
+            put("bmc.base_url", s(v));
+        }
+        if let Some(v) = &self.bmc.tls_pin {
+            put("bmc.tls_pin", s(v));
         }
         out
     }

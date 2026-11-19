@@ -552,8 +552,9 @@ pub struct TenantLimitsWritten {
 
 /// The actor's system facts as this transaction holds them: the system-home `0x04` read for update, the System `0x06`
 /// rows in one bounded range read, and each of the actor's own bindings read again for update (the locked rows are the
-/// facts). Rows that fail their checks fail the read, never skipped.
-async fn locked_system_facts<T: BucketAdminTxn>(
+/// facts). Rows that fail their checks fail the read, never skipped. (S4.2-C) The System grant
+/// ([`crate::system_role_binding`]) decides on the same locked facts.
+pub(crate) async fn locked_system_facts<T: BucketAdminTxn>(
     txn: &mut T,
     actor: PrincipalId,
 ) -> Result<SystemAuthzFacts, MdError> {
@@ -577,7 +578,7 @@ async fn locked_system_facts<T: BucketAdminTxn>(
     if u32::try_from(rows.len()).unwrap_or(u32::MAX) >= MAX_SCAN_READ {
         tracing::warn!(
             limit = MAX_SCAN_READ,
-            "tenant limits: the System role bindings reach the scan bound; refused"
+            "system decision: the System role bindings reach the scan bound; refused"
         );
         return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
     }
@@ -588,7 +589,7 @@ async fn locked_system_facts<T: BucketAdminTxn>(
             || v.record.binding_id.as_slice() != key.binding.as_bytes().as_slice()
         {
             tracing::warn!(
-                "tenant limits: a System 0x06 row names another scope or binding; refused"
+                "system decision: a System 0x06 row names another scope or binding; refused"
             );
             return Err(MdCodecError::ValueMalformed("system 0x06 row outside its key").into());
         }
@@ -622,13 +623,13 @@ async fn locked_system_facts<T: BucketAdminTxn>(
 /// A failed or partial read of the System rows (nv-stx7's ruling D (c)): never an allow and never a deny, but
 /// `MD_QUORUM_UNAVAILABLE` on quorum loss (SEAM-14 §6) and `AUZ_DEPENDENCY_UNAVAILABLE` for anything else (a store
 /// failure, the scan bound, a row that does not decode or sits outside its key).
-fn system_rows_unread(e: MdError) -> MdError {
+pub(crate) fn system_rows_unread(e: MdError) -> MdError {
     if e.code() == md::MD_QUORUM_UNAVAILABLE {
         return e;
     }
     tracing::warn!(
         code = %e.code(),
-        "tenant limits: the System rows were not read whole; no decision"
+        "system decision: the System rows were not read whole; no decision"
     );
     refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE)
 }
