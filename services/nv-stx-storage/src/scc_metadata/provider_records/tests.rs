@@ -905,7 +905,8 @@ fn p1b1_allow_cp023s_own_read() {
     );
     let orders: Vec<u64> = p.events.iter().map(|e| e.commit_order).collect();
     assert_eq!(orders, [3, 5], "object.committed (4) is outside the pin");
-    assert_eq!(p.events[0].class, "nvstx.metering.evidence.v1");
+    // (P1b-3c2) the class name, not the stored `nvstx.metering.evidence.v1` type
+    assert_eq!(p.events[0].class, "metering.evidence");
     assert_eq!(p.events[0].data, hex(&[0xAB, 3]));
     assert_eq!(p.events[0].event_id, hex(&[3; 16]));
     // a limit of one: the page ends at the first event and the next call starts in this partition

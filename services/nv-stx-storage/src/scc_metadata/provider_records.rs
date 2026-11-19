@@ -802,7 +802,10 @@ async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerRe
             events.push(ReadEvent {
                 commit_order: k.commit_order,
                 event_id: hex(&e.id),
-                class: e.r#type.clone(),
+                // the SEAM-03 §3.6.6 class name (`ReadEvent::class`), the request's `classes` vocabulary and the one
+                // CP-023's intake checks; the stored `type` is `nvstx.<class>.v1`, and a type outside it stays as stored
+                class: nv_stx_metadata::records::outbox::class_of(&e.r#type)
+                    .map_or_else(|| e.r#type.clone(), |c| c.as_str().to_owned()),
                 time_ns: e.time_ns,
                 data: hex(&e.data),
             });
