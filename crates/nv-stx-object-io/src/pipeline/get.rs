@@ -1699,6 +1699,9 @@ pub(crate) fn whole_digest_for(trust: TrustClass, requested: WholeDigest) -> Who
     }
 }
 
+/// The acquire site of a GET's read stream ([`GetEngine::stream_holders`]): the session's open, after its plan.
+pub const GET_OPEN_SITE: &str = "get.open_session";
+
 /// The GET engine: a metadata snapshot source, the GET's host pool and one shared read path.
 pub struct GetEngine<M> {
     meta: M,
@@ -2002,6 +2005,13 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// now, for the host's log line when a GET is refused [`GetError::Backpressure`].
     pub fn backpressure_view(&self) -> (nv_stx_kernel::resources::buffers::PoolStats, usize) {
         (self.pool.stats(), self.path.free_streams())
+    }
+
+    /// Diagnostics only (no decision reads it): what holds the read path's stream slots now (per-state counts, windows
+    /// in flight, the last acquire and release sites with their ages, the oldest holder), for the host's log line when
+    /// a GET is refused [`GetError::Backpressure`]. One pass over the slots.
+    pub fn stream_holders(&self) -> super::read::StreamHolders {
+        self.path.holders()
     }
 
     /// The engine's health: `Ready` while every read-path stage has a live worker (`pipeline::health`).
@@ -2391,10 +2401,13 @@ impl<M: SnapshotSource> GetEngine<M> {
             })
             .collect::<Result<_, GetError>>()?;
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
-        let stream = self.path.open(plan.meta.generation).map_err(|r| match r {
-            ReadRefused::Backpressure => GetError::Backpressure,
-            _ => GetError::Internal,
-        })?;
+        let stream = self
+            .path
+            .open_at(plan.meta.generation, GET_OPEN_SITE)
+            .map_err(|r| match r {
+                ReadRefused::Backpressure => GetError::Backpressure,
+                _ => GetError::Internal,
+            })?;
         session.stream = Some(stream);
         if session.windows.len() == 1 {
             session.in_place = Some(Arc::clone(&self.in_place));
@@ -3421,6 +3434,14 @@ impl GetSession {
             && !self.ended
             && self.submitted < self.windows.len()
             && self.submitted <= self.handed
+    }
+
+    /// Records `site` as where this GET's holder now is, on its read stream's slot (the engine's stream holders,
+    /// diagnostics only; no decision reads it). One lock: for a holder's per-GET phase changes, never per window.
+    pub fn mark_holder(&self, site: &'static str) {
+        if let Some(stream) = self.stream.as_ref() {
+            stream.mark(site);
+        }
     }
 
     /// (R-E probe) Windows submitted to the read path and not yet handed out: the GET's reads in flight.

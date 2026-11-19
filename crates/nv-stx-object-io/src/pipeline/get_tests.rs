@@ -5651,3 +5651,162 @@ async fn c7_a_part_root_above_one_level_or_a_forged_leaf_is_refused() {
         assert!(w.store.reads().is_empty(), "{case}: no record read");
     }
 }
+
+// ---- s629p-lb-reserve-exhausted-503: what holds the GET streams at a Backpressure refusal (diagnostics only)
+
+/// Waits up to 10 s for every stream slot of `w`'s read path to be free again; the time it took.
+async fn until_streams_free(w: &World, streams: usize) -> Duration {
+    let started = Instant::now();
+    while w.engine.backpressure_view().1 < streams && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    started.elapsed()
+}
+
+/// s629p hypothesis (b), saturation: every stream slot is held by a live GET while no window is in flight anywhere
+/// (one GET opened and waiting, one read to its end and not yet dropped), so the next GET is refused `Backpressure`
+/// with `free_streams` 0 and each holder's `in_flight` 0. The holder snapshot the refusal's WARN is built from names
+/// each slot's state and site: the holder's own mark, and the emitter's end. A dropped holder frees its slot at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s629p_held_gets_fill_every_stream_and_the_holders_name_their_state_and_site() {
+    use crate::pipeline::read::{StreamState, sites};
+    let w = world_with(8, 2);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 7);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    let waiting = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    waiting.mark_holder("test.holder_waits");
+    let mut ended = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut ended).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!((waiting.in_flight(), ended.in_flight()), (0, 0));
+    assert!(matches!(
+        open(&w, &ctx, &whole(b"obj")).await,
+        Err(GetError::Backpressure)
+    ));
+    let (pool, free_streams) = w.engine.backpressure_view();
+    assert_eq!((free_streams, pool.in_use), (0, 0), "the run's signature");
+    let h = w.engine.stream_holders();
+    assert_eq!(
+        (
+            h.streams,
+            h.free,
+            h.open_idle,
+            h.reading,
+            h.ended_held,
+            h.draining
+        ),
+        (2, 0, 1, 0, 1, 0)
+    );
+    assert_eq!((h.serving(), h.inflight_windows), (1, 0));
+    assert_eq!((h.acquired_total, h.released_total), (2, 0));
+    assert_eq!(h.last_acquire.map(|s| s.site), Some(GET_OPEN_SITE));
+    assert_eq!(h.last_release, None);
+    assert_eq!(
+        h.by_site_text(),
+        "open_idle@test.holder_waits=1,ended_held@read.emit_end=1"
+    );
+    let oldest = h.oldest.unwrap();
+    assert_eq!(
+        (oldest.state, oldest.site),
+        (StreamState::OpenIdle, "test.holder_waits")
+    );
+    assert!(oldest.held_ms >= oldest.site_age_ms);
+    // the holder lets go: its slot is free at once, at its drop
+    drop(ended);
+    let h = w.engine.stream_holders();
+    assert_eq!((h.free, h.ended_held, h.released_total), (1, 0, 1));
+    assert_eq!(h.last_release.map(|s| s.site), Some(sites::STREAM_DROP));
+    let mut next = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut next).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// s629p hypothesis (a), late release after a client abort: a GET whose client went away mid-stream (its `next` is
+/// dropped while it waits, and the session with it, as the serving thread returns on the lb's Cancel) does not free its
+/// stream slot at once: the slot drains until each window already in flight reaches the emitter. A window still queued
+/// is not read (the read stage skips a dropped stream's window), but a store read in progress runs to its end first.
+/// While both aborted streams drain, a new GET is refused `Backpressure` with no GET serving; the snapshot names
+/// `draining@read.stream_drop`, and the release comes from the emitter (`read.drain_emit`) once the in-progress reads
+/// end, about one store read after the abort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s629p_aborted_gets_hold_their_streams_draining_until_their_reads_end() {
+    use crate::pipeline::read::{StreamState, sites};
+    let pause = Duration::from_millis(800);
+    let w = world_with(16, 2);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 8);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    // every store read blocks its thread, as a busy drive's read does
+    *w.store.read_pause.lock().unwrap() = Some(pause);
+    let mut a = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let mut b = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    // each GET submits its read-ahead (2 windows) and waits for its first; the client aborts before it arrives
+    for s in [&mut a, &mut b] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), s.next())
+                .await
+                .is_err(),
+            "the read is still in progress"
+        );
+    }
+    drop(a);
+    drop(b);
+    let aborted = Instant::now();
+    assert!(matches!(
+        open(&w, &ctx, &whole(b"obj")).await,
+        Err(GetError::Backpressure)
+    ));
+    let h = w.engine.stream_holders();
+    assert!(
+        aborted.elapsed() < pause / 2,
+        "the snapshot was taken while the reads ran"
+    );
+    assert_eq!(w.engine.backpressure_view().1, 0);
+    assert_eq!(
+        (
+            h.streams,
+            h.free,
+            h.open_idle,
+            h.reading,
+            h.ended_held,
+            h.draining
+        ),
+        (2, 0, 0, 0, 0, 2)
+    );
+    assert_eq!(h.serving(), 0, "no GET serving, every slot held");
+    assert_eq!(
+        h.inflight_windows, 4,
+        "two windows each, submitted before the abort"
+    );
+    assert_eq!((h.acquired_total, h.released_total), (2, 0));
+    assert_eq!(h.by_site_text(), "draining@read.stream_drop=2");
+    let oldest = h.oldest.unwrap();
+    assert_eq!(
+        (oldest.state, oldest.site),
+        (StreamState::Draining, sites::STREAM_DROP)
+    );
+    // the release: once the in-progress reads end, both slots are freed by the emitter
+    until_streams_free(&w, 2).await;
+    let held = aborted.elapsed();
+    let h = w.engine.stream_holders();
+    assert_eq!((h.free, h.draining, h.released_total), (2, 0, 2));
+    assert_eq!(h.last_release.map(|s| s.site), Some(sites::DRAIN_EMIT));
+    assert!(
+        held >= pause / 2 && held < pause * 3,
+        "held for the rest of the in-progress read ({held:?}), then freed"
+    );
+    assert_eq!(
+        w.store.reads().len(),
+        2,
+        "only the two reads in progress at the abort ran; the queued windows were skipped"
+    );
+    // PRESERVE: the next GET reads the object
+    *w.store.read_pause.lock().unwrap() = None;
+    let mut next = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut next).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}

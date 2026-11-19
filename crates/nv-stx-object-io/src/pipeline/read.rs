@@ -81,6 +81,124 @@ pub enum ReadRefused {
     Closed,
 }
 
+/// The read path's own lifecycle sites of a stream slot ([`StreamHolders`], diagnostics only). A caller names its own
+/// acquire site with [`ReadPath::open_at`] and its holder sites with [`ReadStream::mark`].
+pub mod sites {
+    /// A stream opened with [`super::ReadPath::open`] (no caller site).
+    pub const OPEN: &str = "read.open";
+    /// The stream's handle was dropped: the slot is freed at once when nothing is in flight, else it drains.
+    pub const STREAM_DROP: &str = "read.stream_drop";
+    /// The emitter sent the stream's last window: the stream ended, its handle still holds the slot.
+    pub const EMIT_END: &str = "read.emit_end";
+    /// The emitter sent a failed window: the stream ended, its handle still holds the slot.
+    pub const EMIT_FAILED: &str = "read.emit_failed";
+    /// An emitted item did not fit the stream's channel: the stream ended.
+    pub const EMIT_UNSENT: &str = "read.emit_unsent";
+    /// The emitter redeemed the last in-flight window of a dropped stream and freed its slot.
+    pub const DRAIN_EMIT: &str = "read.drain_emit";
+    /// A window was lost before the emitter (a stage panicked or ended): its stream ended, or its slot was freed.
+    pub const LOST_WINDOW: &str = "read.lost_window";
+    /// The emitter died: every open stream ended, and slots with nothing in flight were freed.
+    pub const EMITTER_DIED: &str = "read.emitter_died";
+}
+
+/// Where a stream slot stands, derived from the slot's bookkeeping when [`ReadPath::holders`] is asked (diagnostics
+/// only; no decision reads it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamState {
+    /// On the free list.
+    Free,
+    /// Open, its handle live, nothing in flight: the holder has submitted nothing yet, or received all it submitted.
+    OpenIdle,
+    /// Open, its handle live, windows in flight in the stages.
+    Reading,
+    /// Ended (last window, a failure or a lost window), its handle still live: the holder has not dropped it.
+    EndedHeld,
+    /// Its handle dropped, windows still in flight: freed when the last of them reaches the emitter or is lost.
+    Draining,
+}
+
+impl StreamState {
+    /// The state's name in a log line.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::OpenIdle => "open_idle",
+            Self::Reading => "reading",
+            Self::EndedHeld => "ended_held",
+            Self::Draining => "draining",
+        }
+    }
+}
+
+/// A lifecycle site and the time since it happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SiteAge {
+    pub site: &'static str,
+    pub age_ms: u64,
+}
+
+/// The longest-held stream slot: its state, its last site, how long its stream has been open and how long since that
+/// site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldStream {
+    pub state: StreamState,
+    pub site: &'static str,
+    pub held_ms: u64,
+    pub site_age_ms: u64,
+}
+
+/// What holds the read path's stream slots now ([`ReadPath::holders`]): per-state counts, the windows in flight, the
+/// last open and the last free of any slot, the oldest held slot and the held slots per (state, last site). Built in
+/// one pass over the slots under the table lock, for a refusal's log line only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamHolders {
+    /// The path's stream slots (`max_streams`).
+    pub streams: usize,
+    pub free: usize,
+    pub open_idle: usize,
+    pub reading: usize,
+    pub ended_held: usize,
+    pub draining: usize,
+    /// Windows in flight over every slot (submitted, not yet at the emitter or lost).
+    pub inflight_windows: u64,
+    /// Streams opened and slots freed since the path started.
+    pub acquired_total: u64,
+    pub released_total: u64,
+    pub last_acquire: Option<SiteAge>,
+    pub last_release: Option<SiteAge>,
+    pub oldest: Option<HeldStream>,
+    /// Held slots per (state, last site), in order of first appearance.
+    pub by_site: Vec<(StreamState, &'static str, usize)>,
+}
+
+impl StreamHolders {
+    /// Streams serving a GET now: open, handle live, not ended (idle or reading).
+    pub fn serving(&self) -> usize {
+        self.open_idle.saturating_add(self.reading)
+    }
+
+    /// [`Self::by_site`] as `state@site=n` entries joined by `,` (static names and counts only).
+    pub fn by_site_text(&self) -> String {
+        let mut out = String::new();
+        for (state, site, n) in &self.by_site {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(state.name());
+            out.push('@');
+            out.push_str(site);
+            out.push('=');
+            out.push_str(&n.to_string());
+        }
+        out
+    }
+}
+
+fn ms_since(at: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The four engine meters of SEAM-18 §3.12.1's read set (`resolve` and `plan` are the caller's).
 #[derive(Clone, Debug)]
 pub struct ReadMeters {
@@ -187,8 +305,8 @@ fn lose<P, O, E>(shared: &Shared<P, O, E>, index: u32, generation: u64, seq: u64
             return;
         }
         slot.inflight = slot.inflight.saturating_sub(1);
-        let wake = end_lost(slot, shared.lost, &shared.board);
-        (wake, settle(&mut table, index))
+        let wake = end_lost(slot, shared.lost, &shared.board, sites::LOST_WINDOW);
+        (wake, settle(&mut table, index, sites::LOST_WINDOW))
     };
     if let Some(credits) = wake {
         credits.add_permits(shared.readahead);
@@ -221,11 +339,13 @@ fn end_lost<P, O, E>(
     slot: &mut Slot<P, O, E>,
     lost: fn() -> E,
     board: &HealthBoard,
+    site: &'static str,
 ) -> Option<Arc<Semaphore>> {
     if slot.ended || !slot.handle_live {
         return None;
     }
     slot.ended = true;
+    slot.mark(site, Instant::now());
     for entry in &mut slot.ring {
         *entry = None;
     }
@@ -274,10 +394,12 @@ impl<P, O, E> Drop for EmitterGuard<P, O, E> {
             let (wake, released) = {
                 let mut table = shared.lock();
                 let wake = match table.slots.get_mut(i) {
-                    Some(slot) if slot.in_use => end_lost(slot, shared.lost, &shared.board),
+                    Some(slot) if slot.in_use => {
+                        end_lost(slot, shared.lost, &shared.board, sites::EMITTER_DIED)
+                    }
                     _ => None,
                 };
-                (wake, settle(&mut table, index))
+                (wake, settle(&mut table, index, sites::EMITTER_DIED))
             };
             if let Some(credits) = wake {
                 credits.add_permits(shared.readahead);
@@ -338,11 +460,39 @@ struct Slot<P, O, E> {
     tx: mpsc::Sender<Out<O, E>>,
     rx: Option<mpsc::Receiver<Out<O, E>>>,
     credits: Arc<Semaphore>,
+    /// Diagnostics only ([`StreamHolders`]; no decision reads them): the slot's last lifecycle site (open, a holder
+    /// mark, its end, its handle's drop, its free) and when, and when its current stream was opened (`None` while free).
+    /// Written only where the table lock is already held, at per-stream events, never per window.
+    site: &'static str,
+    site_at: Option<Instant>,
+    opened_at: Option<Instant>,
+}
+
+impl<P, O, E> Slot<P, O, E> {
+    fn mark(&mut self, site: &'static str, now: Instant) {
+        self.site = site;
+        self.site_at = Some(now);
+    }
+
+    fn state(&self) -> StreamState {
+        match (self.in_use, self.handle_live, self.ended, self.inflight > 0) {
+            (false, ..) => StreamState::Free,
+            (true, false, ..) => StreamState::Draining,
+            (true, true, true, _) => StreamState::EndedHeld,
+            (true, true, false, true) => StreamState::Reading,
+            (true, true, false, false) => StreamState::OpenIdle,
+        }
+    }
 }
 
 struct Table<P, O, E> {
     slots: Vec<Slot<P, O, E>>,
     free: Vec<u32>,
+    /// Diagnostics only: the last open and the last free of any slot (site, when) and their running counts.
+    last_acquire: Option<(&'static str, Instant)>,
+    last_release: Option<(&'static str, Instant)>,
+    acquired: u64,
+    released: u64,
 }
 
 struct Shared<P, O, E> {
@@ -363,8 +513,9 @@ impl<P, O, E> Shared<P, O, E> {
 }
 
 /// Frees the slot when its handle is gone and nothing is in flight, and returns the pin when it may be dropped (the
-/// stream ended or was cancelled, and nothing is in flight). The caller drops the pin after releasing the lock.
-fn settle<P, O, E>(table: &mut Table<P, O, E>, index: u32) -> Option<P> {
+/// stream ended or was cancelled, and nothing is in flight). The caller drops the pin after releasing the lock. A free
+/// is recorded at `site` (diagnostics only).
+fn settle<P, O, E>(table: &mut Table<P, O, E>, index: u32, site: &'static str) -> Option<P> {
     let slot = table.slots.get_mut(index as usize)?;
     if slot.inflight > 0 || !(slot.ended || !slot.handle_live) {
         return None;
@@ -377,7 +528,12 @@ fn settle<P, O, E>(table: &mut Table<P, O, E>, index: u32) -> Option<P> {
         for entry in &mut slot.ring {
             *entry = None;
         }
+        let now = Instant::now();
+        slot.mark(site, now);
+        slot.opened_at = None;
         table.free.push(index);
+        table.last_release = Some((site, now));
+        table.released = table.released.saturating_add(1);
     }
     pin
 }
@@ -465,10 +621,20 @@ where
             tx,
             rx: Some(rx),
             credits: Arc::new(Semaphore::new(readahead)),
+            site: "",
+            site_at: None,
+            opened_at: None,
         });
     }
     let shared = Arc::new(Shared {
-        table: Mutex::new(Table { slots, free }),
+        table: Mutex::new(Table {
+            slots,
+            free,
+            last_acquire: None,
+            last_release: None,
+            acquired: 0,
+            released: 0,
+        }),
         readahead,
         emit_meter: Arc::clone(&meters.emit),
         lost,
@@ -707,6 +873,12 @@ async fn emit_loop<P, O, E>(
                         if end || !sent {
                             // R7: nothing after the end or a failure; windows still in the ring are discarded
                             slot.ended = true;
+                            let site = match (sent, failed) {
+                                (false, _) => sites::EMIT_UNSENT,
+                                (true, true) => sites::EMIT_FAILED,
+                                (true, false) => sites::EMIT_END,
+                            };
+                            slot.mark(site, Instant::now());
                             for entry in &mut slot.ring {
                                 *entry = None;
                             }
@@ -719,7 +891,7 @@ async fn emit_loop<P, O, E>(
                     }
                 }
             }
-            settle(&mut table, w.slot)
+            settle(&mut table, w.slot, sites::DRAIN_EMIT)
         };
         if let Some(credits) = wake {
             credits.add_permits(shared.readahead);
@@ -743,6 +915,18 @@ where
     /// # Errors
     /// [`ReadRefused::Backpressure`].
     pub fn open(&self, pin: P) -> Result<ReadStream<P, D, O, E>, ReadRefused> {
+        self.open_at(pin, sites::OPEN)
+    }
+
+    /// [`Self::open`], recording `site` as the stream's acquire site ([`StreamHolders`], diagnostics only).
+    ///
+    /// # Errors
+    /// [`ReadRefused::Backpressure`].
+    pub fn open_at(
+        &self,
+        pin: P,
+        site: &'static str,
+    ) -> Result<ReadStream<P, D, O, E>, ReadRefused> {
         let mut table = self.shared.lock();
         let Some(index) = table.free.pop() else {
             return Err(ReadRefused::Backpressure);
@@ -771,7 +955,10 @@ where
         slot.next_emit = 0;
         slot.inflight = 0;
         slot.ended = false;
-        Ok(ReadStream {
+        let now = Instant::now();
+        slot.mark(site, now);
+        slot.opened_at = Some(now);
+        let stream = ReadStream {
             shared: Arc::clone(&self.shared),
             input: self.input.clone(),
             credits: Arc::clone(&slot.credits),
@@ -781,13 +968,75 @@ where
             next_seq: 0,
             submitted_last: false,
             finished: false,
-        })
+        };
+        table.last_acquire = Some((site, now));
+        table.acquired = table.acquired.saturating_add(1);
+        Ok(stream)
     }
 
     /// Stream slots free now (of `max_streams`): advisory, for a host's diagnostics only; [`Self::open`]'s result is
     /// the truth.
     pub fn free_streams(&self) -> usize {
         self.shared.lock().free.len()
+    }
+
+    /// What holds the stream slots now ([`StreamHolders`]): one pass over the slots under the table lock. Diagnostics
+    /// only, for a refusal's log line; no decision reads it.
+    pub fn holders(&self) -> StreamHolders {
+        let table = self.shared.lock();
+        let now = Instant::now();
+        let mut h = StreamHolders {
+            streams: table.slots.len(),
+            acquired_total: table.acquired,
+            released_total: table.released,
+            last_acquire: table.last_acquire.map(|(site, at)| SiteAge {
+                site,
+                age_ms: ms_since(at, now),
+            }),
+            last_release: table.last_release.map(|(site, at)| SiteAge {
+                site,
+                age_ms: ms_since(at, now),
+            }),
+            ..StreamHolders::default()
+        };
+        let mut oldest: Option<(Instant, HeldStream)> = None;
+        for slot in &table.slots {
+            let state = slot.state();
+            let count = match state {
+                StreamState::Free => &mut h.free,
+                StreamState::OpenIdle => &mut h.open_idle,
+                StreamState::Reading => &mut h.reading,
+                StreamState::EndedHeld => &mut h.ended_held,
+                StreamState::Draining => &mut h.draining,
+            };
+            *count = count.saturating_add(1);
+            if state == StreamState::Free {
+                continue;
+            }
+            h.inflight_windows = h.inflight_windows.saturating_add(slot.inflight);
+            match h
+                .by_site
+                .iter_mut()
+                .find(|(s, site, _)| *s == state && *site == slot.site)
+            {
+                Some((_, _, n)) => *n = n.saturating_add(1),
+                None => h.by_site.push((state, slot.site, 1)),
+            }
+            let opened = slot.opened_at.unwrap_or(now);
+            if oldest.as_ref().is_none_or(|(at, _)| opened < *at) {
+                oldest = Some((
+                    opened,
+                    HeldStream {
+                        state,
+                        site: slot.site,
+                        held_ms: ms_since(opened, now),
+                        site_age_ms: slot.site_at.map_or(0, |at| ms_since(at, now)),
+                    },
+                ));
+            }
+        }
+        h.oldest = oldest.map(|(_, held)| held);
+        h
     }
 
     /// The path's [`Health`]: `Ready` while the read, verify, decode and emit stages each have a live worker. The
@@ -850,6 +1099,18 @@ impl<P, D, O, E> std::fmt::Debug for ReadStream<P, D, O, E> {
 }
 
 impl<P, D, O, E> ReadStream<P, D, O, E> {
+    /// Records `site` as where this stream's holder now is ([`StreamHolders`], diagnostics only): one table lock, for a
+    /// holder's per-stream phase changes, never per window.
+    pub fn mark(&self, site: &'static str) {
+        let mut table = self.shared.lock();
+        if let Some(slot) = table.slots.get_mut(self.slot as usize)
+            && slot.in_use
+            && slot.generation == self.generation
+        {
+            slot.mark(site, Instant::now());
+        }
+    }
+
     /// Submits the stream's next window (`last` for its final one). Waits for a credit when `readahead` windows are
     /// outstanding.
     ///
@@ -963,6 +1224,7 @@ impl<P, D, O, E> Drop for ReadStream<P, D, O, E> {
                 && slot.generation == self.generation
             {
                 slot.handle_live = false;
+                slot.mark(sites::STREAM_DROP, Instant::now());
                 // #1393 review M1: the windows already queued for this stream hold their leases (a relay slot the lb
                 // will grant again among them): they are dropped now, as `open` drains a reused slot's channel, not
                 // parked until the read-path slot is reused. A window that arrives later is discarded by the emitter
@@ -975,7 +1237,7 @@ impl<P, D, O, E> Drop for ReadStream<P, D, O, E> {
                     *entry = None;
                 }
             }
-            settle(&mut table, self.slot)
+            settle(&mut table, self.slot, sites::STREAM_DROP)
         };
         drop(released);
     }
