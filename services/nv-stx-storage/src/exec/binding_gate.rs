@@ -137,6 +137,10 @@ pub(crate) struct Bound {
     /// (S2.7 3e) The release the binding pins: the worker key's digest.
     pub(crate) release: [u8; 32],
     pub(crate) settings: Option<Vec<u8>>,
+    /// (S3.3, WP-D2-03 tasks 1-2) The bucket's binding-set generation, from the head row of the read that named this
+    /// binding (SEAM-03 INV-MD-38): the generation its gate receipts and its version release row record. 0 only for a
+    /// binding not named by a stored read ([`bound_from`] alone, tests).
+    pub(crate) set_generation: u64,
     /// (S2.7 3e, S4.23 piece B) The namespace of the verified request scope the bindings were read under
     /// ([`resolved_plans`]): the worker key's namespace, which scopes the worker's egress grant (SEAM-16 INV-EXT-15).
     /// `None` until a scope names it; the resolver refuses a `None`, never defaults it.
@@ -148,6 +152,7 @@ impl core::fmt::Debug for Bound {
         f.debug_struct("Bound")
             .field("binding", &self.binding)
             .field("generation", &self.generation)
+            .field("set_generation", &self.set_generation)
             .field("release", &self.release)
             .field("namespace", &self.namespace)
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
@@ -192,6 +197,7 @@ fn bound_from(hook: u32, bindings: &[PluginBinding], serves: Serves) -> (Plan, O
                 generation: b.generation,
                 release,
                 settings: b.settings.clone(),
+                set_generation: 0,
                 // the read's scope names it (`resolved_plans`); a binding row never does
                 namespace: None,
             })
@@ -237,25 +243,34 @@ async fn plan_in<T: GuardedTxn>(
 
 /// The `hook` plan of one read of a bucket's bindings ([`read_bindings`]).
 fn plans_of(
-    read: &Option<(Vec<PluginBinding>, bool)>,
+    read: &Option<(Vec<PluginBinding>, bool, u64)>,
     serves: Serves,
     hook: u32,
 ) -> (Plan, Option<Bound>) {
     match read {
         None => (Plan::NoRecords, None),
         // more bindings than one page: the plan is never guessed from part of them
-        Some((_, true)) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
-        Some((bindings, false)) => bound_from(hook, bindings, serves),
+        Some((_, true, _)) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
+        Some((bindings, false, set_generation)) => {
+            let (plan, bound) = bound_from(hook, bindings, serves);
+            // S3.3: the binding carries the generation of the head row read with it, never a constant
+            let bound = bound.map(|b| Bound {
+                set_generation: *set_generation,
+                ..b
+            });
+            (plan, bound)
+        }
     }
 }
 
-/// The bucket's bindings, and whether the page was full; `None` when it has no head row.
+/// The bucket's bindings, whether the page was full, and the binding-set generation of its head row (read in the same
+/// transaction); `None` when it has no head row.
 async fn read_bindings<T: GuardedTxn>(
     t: &mut T,
     bucket: BucketId,
-) -> Result<Option<(Vec<PluginBinding>, bool)>, MdError> {
+) -> Result<Option<(Vec<PluginBinding>, bool, u64)>, MdError> {
     let head = PluginBindingKey::head(bucket);
-    if t.get::<BindingSetHead>(&head).await?.is_none() {
+    let Some(set) = t.get::<BindingSetHead>(&head).await? else {
         // SEAM-03 INV-MD-38: R23, a missing head row is generation 0, and a binding found without one is malformed,
         // never read as unbound (SEAM-16 INV-EXT-18)
         let stray = t
@@ -265,7 +280,7 @@ async fn read_bindings<T: GuardedTxn>(
             return Err(NvStxError::builder(nv_stx_errors::md::MD_VALUE_MALFORMED).build());
         }
         return Ok(None);
-    }
+    };
     let rows = t
         .scan(
             &ScopedRange::<PluginBinding>::lead(&bucket).after(head),
@@ -274,7 +289,7 @@ async fn read_bindings<T: GuardedTxn>(
         .await?;
     let full = rows.len() >= usize::try_from(MAX_SCAN_READ).unwrap_or(usize::MAX);
     let bindings = rows.into_iter().map(|(_, v)| v.record).collect();
-    Ok(Some((bindings, full)))
+    Ok(Some((bindings, full, set.record.binding_set_generation)))
 }
 
 /// The plan of one page of a bucket's bindings (module doc).
@@ -522,6 +537,7 @@ mod tests {
                 generation: 3,
                 release: DEV,
                 settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
+                set_generation: 0,
                 namespace: None,
             })
         );
