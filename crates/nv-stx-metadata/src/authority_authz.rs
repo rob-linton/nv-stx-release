@@ -83,6 +83,9 @@ fn role_binding_read_scope(scope: &MetadataScope) -> bool {
         // SEAM-03 INV-MD-02: (S4.2-B) a tenant target's LimitsAdmin scope reads the System rows for its role check
         // (SEAM-21 INV-ADM-19), never its own tenant's 0x06 rows: the key and range stay the System header's
         || crate::admin_audit::is_tenant_limits_admin(scope)
+        // SEAM-03 INV-MD-02: (S4.2-C) the System grant's scope reads the System rows and inserts its one new binding,
+        // under the System header only
+        || crate::admin_audit::is_system_role_binding_admin(scope)
 }
 
 /// Administrative RoleBinding `0x06` key (§3.4.6) of the System scope: `01 20 00 06 ‖ binding_id`. (S5.8 slice 1;

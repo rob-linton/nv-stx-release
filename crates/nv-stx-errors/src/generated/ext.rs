@@ -108,8 +108,13 @@ pub const EXT_LINEAGE_DENIED: ErrorCode = ErrorCode::registered(DOMAIN, 19);
 /// Source: (MKT §10 L501; MVP §20 L1509); SEAM-16 §3.18.5, §6.1, INV-EXT-35; SEAM-20 §3.6
 pub const EXT_FANOUT_EXCEEDED: ErrorCode = ErrorCode::registered(DOMAIN, 20);
 
+/// The extension feature or method is not supported. Kind `unsupported_feature`.
+///
+/// Source: SEAM-16 §6.1, INV-EXT-18, INV-EXT-57; SEAM-20 §3.6
+pub const EXT_UNSUPPORTED: ErrorCode = ErrorCode::registered(DOMAIN, 21);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 20] = [
+pub(crate) static ENTRIES: [CodeEntry; 21] = [
     CodeEntry::new(
         EXT_PACKAGE_REJECTED,
         "EXT_PACKAGE_REJECTED",
@@ -348,6 +353,18 @@ pub(crate) static ENTRIES: [CodeEntry; 20] = [
         &[],
         "ext.fanout_exceeded",
         "The derived output exceeds the workflow's hop or fan-out bound.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        EXT_UNSUPPORTED,
+        "EXT_UNSUPPORTED",
+        ErrorKind::UnsupportedFeature,
+        RetryClass::No,
+        &[RetryClass::No],
+        Effect::None,
+        &[],
+        "ext.unsupported",
+        "The extension feature or method is not supported.",
         CodeStatus::Active,
     ),
 ];
