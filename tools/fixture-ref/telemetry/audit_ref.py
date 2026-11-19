@@ -649,6 +649,11 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(id16(m.get("tenant_id", b"")), "details.tenant_id")
         need(id16(m.get("root_principal_id", b"")), "details.root_principal_id")
+    elif name == "mgt_tenant_namespace_created":
+        # S3.6 slice 1b: the tenant and the new namespace by their 16-byte IDs; never a name
+        common_ok(m.get("common"))
+        need(id16(m.get("tenant_id", b"")), "details.tenant_id")
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
     elif name == "mgt_system_ingress_group_updated":
         # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
         # write from no record); never an address, hostname, alias or SNI
@@ -1119,6 +1124,9 @@ ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 # S3.6 slice 1a: POST /v1/tenants's T2 record, action 141 (SEAM-17 MGT audit_code; SEAM-18 ledger row 141)
 K_TENANT_CREATED, TENANTS_CREATE = 0x00070020, 141
+# S3.6 slice 1b: POST /v1/tenants/{tenant_id}/namespaces's T2 record, action 142 (SEAM-17 MGT audit_code; SEAM-18
+# ledger row 142)
+K_TENANT_NAMESPACE_CREATED, TENANTS_NAMESPACES_CREATE = 0x00070021, 142
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
@@ -2000,6 +2008,20 @@ def goldens():
     ev["details"] = {"mgt_tenant_created": {
         "common": common("tenants.create", origin=2), "tenant_id": TENANT, "root_principal_id": REQ2}}
     g["kind-mgt-tenant-created"] = ev
+    # S3.6 slice 1b: CP-019 creates a namespace in a tenant for a super administrator's POST
+    # /v1/tenants/{tenant_id}/namespaces, its T2 record appended in the create's transaction (the system's stream,
+    # partition 0); actor the creator, target the new namespace (its namespace scope), action 142, the actor key digest
+    # in field 15; the details name the tenant and the namespace by ID, never the namespace's name
+    ev = base(90, K_TENANT_NAMESPACE_CREATED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE},
+                      "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=TENANTS_NAMESPACES_CREATE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"mgt_tenant_namespace_created": {
+        "common": common("tenants.namespaces.create", origin=2), "tenant_id": TENANT, "namespace_id": NAMESPACE}}
+    g["kind-mgt-tenant-namespace-created"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2486,6 +2508,12 @@ def refusals(g):
            "Invalid(details.tenant_id)", lambda e: e["details"][tc].update(tenant_id=bytes(16)))
     mutate("refuse-tenant-created-no-root", "kind-mgt-tenant-created",
            "Invalid(details.root_principal_id)", lambda e: e["details"][tc].update(root_principal_id=b""))
+    # S3.6 slice 1b: a namespace-created record naming no tenant or no namespace
+    tnc = "mgt_tenant_namespace_created"
+    mutate("refuse-tenant-namespace-created-zero-tenant", "kind-mgt-tenant-namespace-created",
+           "Invalid(details.tenant_id)", lambda e: e["details"][tnc].update(tenant_id=bytes(16)))
+    mutate("refuse-tenant-namespace-created-no-namespace", "kind-mgt-tenant-namespace-created",
+           "Invalid(details.namespace_id)", lambda e: e["details"][tnc].update(namespace_id=b""))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

@@ -306,6 +306,7 @@ message AuditDetails {
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     MgtTenantCreated mgt_tenant_created = 458784;  // 0x00070020, SEAM-17 (S3.6 slice 1a)
+    MgtTenantNamespaceCreated mgt_tenant_namespace_created = 458785;  // 0x00070021, SEAM-17 (S3.6 slice 1b)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -503,6 +504,16 @@ message MgtTenantCreated {
   MgtCommon common = 1;                         // required
   bytes tenant_id = 2;                          // 16 B: the new SEAM-02 TenantId, never all zero
   bytes root_principal_id = 3;                  // 16 B: its root PrincipalId, created with it, never all zero
+}
+
+// mgt.tenant.namespace_created (S3.6 slice 1b, EN-D2-07): a namespace created in a tenant by a super administrator
+// (POST /v1/tenants/{tenant_id}/namespaces), its rows committed by CP-019 in the create's own transaction (the system's
+// T2 stream). The namespace itself is the envelope's target (resource_kind "namespace", its namespace scope); the actor
+// is the creator. No namespace name.
+message MgtTenantNamespaceCreated {
+  MgtCommon common = 1;                         // required
+  bytes tenant_id = 2;                          // 16 B: the owning SEAM-02 TenantId, never all zero
+  bytes namespace_id = 3;                       // 16 B: the new SEAM-02 NamespaceId, never all zero
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage

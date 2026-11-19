@@ -136,6 +136,9 @@ pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 /// `mgt.tenant.created` (owner SEAM-17).
 pub const MGT_TENANT_CREATED: u32 = 0x0007_0020;
 
+/// `mgt.tenant.namespace_created` (owner SEAM-17).
+pub const MGT_TENANT_NAMESPACE_CREATED: u32 = 0x0007_0021;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -730,6 +733,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Administrative],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#MgtTenantCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_TENANT_NAMESPACE_CREATED,
+        name: "mgt.tenant.namespace_created",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtTenantNamespaceCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
     },

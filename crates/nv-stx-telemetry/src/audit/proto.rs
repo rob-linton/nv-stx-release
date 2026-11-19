@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 458784, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 458784, 458785, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -690,6 +690,9 @@ pub mod audit_details {
         /// 0x00070020 `mgt.tenant.created` (SEAM-17; S3.6 slice 1a).
         #[prost(message, tag = "458784")]
         MgtTenantCreated(super::MgtTenantCreated),
+        /// 0x00070021 `mgt.tenant.namespace_created` (SEAM-17; S3.6 slice 1b).
+        #[prost(message, tag = "458785")]
+        MgtTenantNamespaceCreated(super::MgtTenantNamespaceCreated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1097,6 +1100,22 @@ pub struct MgtTenantCreated {
     /// 16 B: its root PrincipalId, never all zero.
     #[prost(bytes = "vec", tag = "3")]
     pub root_principal_id: Vec<u8>,
+}
+
+/// `MgtTenantNamespaceCreated` (S3.6 slice 1b, EN-D2-07): a namespace created in a tenant by a super administrator, its
+/// rows committed by CP-019 in the create's own transaction (the system's T2 stream). The namespace is the envelope's
+/// target; the actor is the creator. No namespace name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtTenantNamespaceCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the owning TenantId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// 16 B: the new NamespaceId, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub namespace_id: Vec<u8>,
 }
 
 /// `KmsUnsealShareSubmitted` (WP-D3-14 task 5): an officer unseal share submitted at node authority; never a share

@@ -149,6 +149,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.6 slice 1a (EN-D2-07; nv-stx3's SEAM-18 ledger row 141, 19 November 2026): POST /v1/tenants. 137-140 are the
     // ledger's rows on main or open PR branches
     (141, "tenants.create"),
+    // S3.6 slice 1b (EN-D2-07; nv-stx3's SEAM-18 ledger row 142, 20 November 2026): POST
+    // /v1/tenants/{tenant_id}/namespaces
+    (142, "tenants.namespaces.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
