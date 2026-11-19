@@ -1614,6 +1614,7 @@ fn x_deletes(
                     withdraw_chunks: &[],
                     versioning: None,
                     marker_generation: None,
+                    metered: false,
                 },
             )
             .expect("the key DELETE commits");
@@ -1852,6 +1853,7 @@ fn gate_over(
         state: MemberState::Active as i32,
         instance_generation: generation,
         protocol: 1,
+        windowless_acks: false,
         fenced_at_generation: 0,
     };
     let record = ClusterMembership {
@@ -1953,6 +1955,7 @@ fn x_deletes_k1_and_k2(
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            metered: false,
         },
         stamp,
     )
@@ -2663,6 +2666,7 @@ fn b2_world(z_added: u64, z_capable_at: Option<u64>) -> (B2Record, Vec<B2Rows>) 
         instance_generation: 1,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let record = ClusterMembership {
         cluster_epoch: 2,

@@ -1616,6 +1616,10 @@ impl crate::read_snapshot::SnapshotSource for TikvAuthority {
     async fn raw_snapshot(&self, at: Option<u64>) -> Result<(u64, TikvPolicySnapshot), MdError> {
         self.snapshot_at(at).await
     }
+
+    fn gc_lease(&self) -> Option<std::sync::Arc<crate::gc_safepoint::BrokerLease>> {
+        self.gc.clone()
+    }
 }
 
 impl TikvAuthority {
@@ -2258,6 +2262,120 @@ pub(crate) fn cluster_membership_apply(
     // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
     decode_cluster_membership(key, &v)?;
     Ok((revision, v))
+}
+
+/// The infrastructure audit head as a product membership write read it locked ([`product_membership_apply`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeadRead<'a> {
+    pub(crate) key: &'a [u8],
+    pub(crate) value: Option<&'a [u8]>,
+    /// Whether the AuditEvent row at the head's `next_seq` exists.
+    pub(crate) row_at_next: bool,
+}
+
+/// SKEW-STALE-READ (nv-stx3's R38; the pure half of [`TikvAuthority::put_cluster_membership_product`]):
+/// [`cluster_membership_apply`] over the `stored` record, then, when this write is `writer`'s own seed (the record was
+/// absent) or self-add (the stored record did not name it, the new one does), exactly one `top.membership.changed`
+/// record (SEEDED or SELF_ADDED, [`crate::membership_audit::self_event`]) appended to the infrastructure stream over
+/// the locked `head` in the same writes. Any other own write (a join of an entry the record already names, an
+/// Active or Drained CAS, a flag clear) appends nothing. Answers the new revision, the change audited and the writes.
+///
+/// # Errors
+/// As [`cluster_membership_apply`]; `TEL_AUDIT_RESERVE_FULL` at the stream's floor (nothing written);
+/// `MD_VALUE_MALFORMED` for a head that does not decode; `ERR_INTERNAL` if the event's codec refuses it.
+pub(crate) fn product_membership_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    writer: &[u8; 16],
+    expected: Option<u64>,
+    new: &ClusterMembership,
+    head: HeadRead<'_>,
+    ids: &crate::membership_audit::ReleaseAuditIds,
+) -> Result<
+    (
+        u64,
+        Option<crate::membership_audit::SelfChange>,
+        crate::membership_audit::Writes,
+    ),
+    MdError,
+> {
+    use crate::membership_audit::SelfChange;
+    let named = stored
+        .map(|v| decode_cluster_membership(key, v))
+        .transpose()?
+        .map(|(r, _)| r.member(writer).is_some());
+    let (revision, value) = cluster_membership_apply(key, stored, writer, expected, new)?;
+    let change = match named {
+        _ if new.member(writer).is_none() => None,
+        None => Some(SelfChange::Seeded),
+        Some(false) => Some(SelfChange::SelfAdded),
+        Some(true) => None,
+    };
+    let mut writes = vec![(key.to_vec(), value)];
+    if let Some(c) = change {
+        // SEAM-18 INV-TEL-02: no seed or self-add without its record, in the same transaction
+        let event = crate::membership_audit::self_event(c, writer, new.cluster_epoch, ids)?;
+        let (_, audit) =
+            crate::membership_audit::infra_append(head.key, head.value, head.row_at_next, event)?;
+        writes.extend(audit);
+    }
+    Ok((revision, change, writes))
+}
+
+/// S6.23 (b2): the nodes an own write of the ClusterMembership record adds (`new`'s entries `stored` does not name;
+/// every entry when there is no record), as `put_cluster_membership` and `put_cluster_membership_product` check them
+/// against the S6.23 floor.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` (and the codec's other errors) for a stored record that does not decode.
+pub(crate) fn membership_added(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    new: &ClusterMembership,
+) -> Result<Vec<Vec<u8>>, MdError> {
+    let old = stored
+        .map(|v| decode_cluster_membership(key, v))
+        .transpose()?;
+    Ok(delete_mark_floor::added_nodes(
+        old.as_ref().map(|(r, _)| r),
+        new,
+    ))
+}
+
+/// What the S6.23 floor check of one add read in its transaction: the floor row, each added node's MemberLease and
+/// NodeMdCapabilities rows (`delete_mark_floor::join_floor_reads`), and the transaction's TSO.
+pub(crate) struct FloorRead<'a> {
+    pub(crate) floor: Option<&'a [u8]>,
+    pub(crate) joiners: &'a [delete_mark_floor::Joiner<'a>],
+    pub(crate) tso: u64,
+}
+
+/// SKEW-STALE-READ + S6.23 (b2): every write of a product node's own ClusterMembership write, planned from what its
+/// transaction read: [`product_membership_apply`] (the record, and a SEEDED or SELF_ADDED row for a seed or self-add),
+/// then the S6.23 floor's add rule over the added nodes (`delete_mark_floor::join_floor_apply`), exactly as
+/// `put_cluster_membership` applies it: under the floor a joiner without md.cleared_at + md.delete-mark at its current
+/// lease (or advertised at generation 0 with no lease) refuses the whole write, nothing written; an admitted joiner's
+/// capabilities row is rewritten with `added_tso`. No floor: nothing is checked or added.
+///
+/// # Errors
+/// As [`product_membership_apply`]; `MD_UNKNOWN_REQUIRED_CAPABILITY` for a joiner the floor refuses.
+pub(crate) fn product_membership_floor_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    writer: &[u8; 16],
+    expected: Option<u64>,
+    new: &ClusterMembership,
+    (head, ids): (HeadRead<'_>, &crate::membership_audit::ReleaseAuditIds),
+    floor: FloorRead<'_>,
+) -> Result<(u64, crate::membership_audit::Writes), MdError> {
+    let (revision, _, mut writes) =
+        product_membership_apply(key, stored, writer, expected, new, head, ids)?;
+    writes.extend(delete_mark_floor::join_floor_apply(
+        floor.floor,
+        floor.joiners,
+        floor.tso,
+    )?);
+    Ok((revision, writes))
 }
 
 /// One lock of a lock census ([`TikvAuthority::sweep_locks`]): key classes and numbers, never key bytes (SEAM-18,
@@ -3065,6 +3183,127 @@ impl TikvAuthority {
             }
         }
         // a concurrent writer of the record surfaces here as MD_CONFLICT (the caller re-reads and retries)
+        match txn.commit().await {
+            Ok(_) => Ok(revision),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
+    }
+
+    /// SKEW-STALE-READ (nv-stx3's R38): a product storage node's own write of the ClusterMembership record, as
+    /// [`Self::put_cluster_membership`] (revision CAS, own-entry rule), in ONE pessimistic transaction that reads the
+    /// record and the infrastructure audit head locked: its own seed (the record absent) or self-add (the record not
+    /// naming it) appends one SEEDED or SELF_ADDED `top.membership.changed` record with the write
+    /// ([`product_membership_apply`]); any other own write appends none. A lost seed race is `MD_CONFLICT` with
+    /// nothing written. Answers the new revision.
+    ///
+    /// # Errors
+    /// As [`Self::put_cluster_membership`]; `TEL_AUDIT_RESERVE_FULL` at the infrastructure stream's reserve floor
+    /// (nothing written: the caller stays two-sync, never a refused start).
+    pub async fn put_cluster_membership_product(
+        &self,
+        writer: nv_stx_types::id::NodeId,
+        expected: Option<u64>,
+        new: ClusterMembership,
+        ids: &crate::membership_audit::ReleaseAuditIds,
+    ) -> Result<u64, MdError> {
+        use nv_stx_metadata::records::infra_audit::{
+            INFRA_AUDIT_PARTITION, infra_audit_event_key, infra_audit_head_key,
+        };
+        let key = cluster_membership_key()?;
+        let hkey = infra_audit_head_key(INFRA_AUDIT_PARTITION)?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        // the record, then the head and the row at its next_seq, all locked: a racing seed, declare or release
+        // serialises with this write, so the stream's seq is gap-free
+        let mut read = Vec::with_capacity(2);
+        for k in [&key, &hkey] {
+            match txn.get_for_update(k.clone()).await {
+                Ok(v) => read.push(v),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_client_error(&e, None));
+                }
+            }
+        }
+        let [stored, head] = <[Option<Vec<u8>>; 2]>::try_from(read).map_err(|_| malformed())?;
+        let next_seq = match crate::membership_audit::infra_head(&hkey, head.as_deref()) {
+            Ok((n, _)) => n,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let row_at_next = match infra_audit_event_key(INFRA_AUDIT_PARTITION, next_seq) {
+            Ok(k) => match txn.get_for_update(k).await {
+                Ok(v) => v.is_some(),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_client_error(&e, None));
+                }
+            },
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e.into());
+            }
+        };
+        // S6.23 (b2), as `put_cluster_membership`: a seed or self-add is an add under the S6.23 floor (the joiner's
+        // capabilities row checked and its added_tso written in this transaction, or nothing is written)
+        let added = match membership_added(&key, stored.as_deref(), &new) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let (floor, joiner_rows) = match Self::join_floor_reads(&mut txn, &added).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let (revision, writes) = match product_membership_floor_apply(
+            &key,
+            stored.as_deref(),
+            writer.as_bytes(),
+            expected,
+            &new,
+            (
+                HeadRead {
+                    key: &hkey,
+                    value: head.as_deref(),
+                    row_at_next,
+                },
+                ids,
+            ),
+            FloorRead {
+                floor: floor.as_deref(),
+                joiners: &delete_mark_floor::joiners_of(&joiner_rows),
+                tso: txn.start_timestamp().version(),
+            },
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        for (k, v) in writes {
+            if let Err(e) = txn.put(k, v).await {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        }
         match txn.commit().await {
             Ok(_) => Ok(revision),
             Err(e) => {
@@ -4757,6 +4996,8 @@ impl TikvTxn<'_> {
                     Op::Put {
                         header: ValueHeader {
                             required_caps: v.required_caps(),
+                            // (S4.19 PR-A) the body's own version: an older one when it needs no newer field
+                            schema_version: v.schema_version(),
                             ..header_of::<R>(&self.scope)?
                         },
                         body,
@@ -5414,12 +5655,13 @@ impl GuardedTxn for TikvTxn<'_> {
         R::Key: ScanKey,
     {
         check_scan_limit(limit)?;
-        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
-        self.gate.scan_of::<R>()?;
         // SEAM-03 INV-MD-07: the bounds are built by the codec under this transaction's own scope (the family header,
         // the lead when named, a resume key only inside them); bounded by `limit` (INV-MD-08); read at the start
         // timestamp, never locked
         let b = r.bounds(&self.scope)?;
+        // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked; (S2.7 task 3) with the
+        // bounds, so a BindingAdmin scope reads only its bucket's rows
+        self.gate.scan_range::<R>(&b)?;
         let pairs = self
             .txn
             .scan(b.start..b.end, limit)

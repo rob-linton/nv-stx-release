@@ -523,8 +523,9 @@ mod tests {
                 // EXT_INSTALLATION_ACTIVE (13), S2.2 task 5d-a; EXT_HOOK_ERROR (14) and EXT_HOOK_INDETERMINATE (15),
                 // WP-D2-02 slice 2 (next free ordinals after main's 12-13); EXT_REVOKE_STOP_PENDING (16), S2.2 M3;
                 // EXT_PROVIDER_STOP_FORCED (17), S2.2 task 5d-b-3; EXT_LEASE_FENCED (18), S3.4 slice 1;
-                // EXT_LINEAGE_DENIED (19), S3.5 slice 2; EXT_FANOUT_EXCEEDED (20), S3.5 slice 4
-                20,
+                // EXT_LINEAGE_DENIED (19), S3.5 slice 2; EXT_FANOUT_EXCEEDED (20), S3.5 slice 4;
+                // EXT_UNSUPPORTED (21), S2.7 3e (its first raise; next free ordinal after main's 20)
+                21,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),

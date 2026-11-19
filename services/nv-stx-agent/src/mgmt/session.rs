@@ -1470,17 +1470,25 @@ fn node_capabilities(
     let Some(packages) = host.packages.as_deref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    // S4.28 slice 1: the DTS adapter's deciding installation record; an unreadable journal is unavailable, never `[]`
-    let record = match packages.deciding_installation(super::providers::NVI06DTS.instance) {
-        Ok(r) => r,
-        Err(why) => {
-            tracing::warn!(
-                reason = why,
-                "capabilities: the installation records cannot be read"
-            );
-            return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    // S4.28 slice 1, R2: each adapter's deciding installation record; an unreadable journal is unavailable, never `[]`
+    let records = super::providers::INTEGRATION_ADAPTERS.map(|spec| {
+        packages
+            .deciding_installation(spec.instance)
+            .map(|r| (spec, r))
+    });
+    let mut adapters = Vec::with_capacity(records.len());
+    for r in records {
+        match r {
+            Ok(r) => adapters.push(r),
+            Err(why) => {
+                tracing::warn!(
+                    reason = why,
+                    "capabilities: the installation records cannot be read"
+                );
+                return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+            }
         }
-    };
+    }
     // ruling R24 (amended): the re-entry list is the local development view's (`reentry_states`, one source), never a
     // second rule; a node with no development state machine never entered development and owes nothing
     let production_reentry = match host.devmode.as_deref().map(crate::devmode::DevMode::view) {
@@ -1497,20 +1505,37 @@ fn node_capabilities(
     };
     let development = development_summary(host);
     // SEAM-26 INV-NVP-12: every facet from the agent's own state with its source and freshness; reading it never calls
-    // the adapter or DTS (§3.12)
-    let dts = super::integrations::dts_status(&super::integrations::DtsInputs {
-        node: host.node,
-        record,
-        state: host.nvi06.get(),
-        ctx: &host.nvi06_ctx,
-        development_mode: development.mode
-            == nv_stx_config::devmode::NodeMode::Development.as_str(),
-        boot_now_ns: super::idempotency::boottime_now_ns(),
-        now: std::time::Instant::now(),
-    });
+    // an adapter, DTS or the BMC (§3.12)
+    let development_mode =
+        development.mode == nv_stx_config::devmode::NodeMode::Development.as_str();
+    let (boot_now_ns, now) = (
+        super::idempotency::boottime_now_ns(),
+        std::time::Instant::now(),
+    );
+    let integrations = adapters
+        .into_iter()
+        .filter_map(|(spec, record)| {
+            // each adapter's own supervisor state and report context; never another's
+            let (state, ctx) = if *spec == super::providers::NVI11BMC {
+                (host.nvi11.get(), &host.nvi11_ctx)
+            } else {
+                (host.nvi06.get(), &host.nvi06_ctx)
+            };
+            super::integrations::adapter_entry(&super::integrations::AdapterInputs {
+                spec,
+                node: host.node,
+                record,
+                state,
+                ctx,
+                development_mode,
+                boot_now_ns,
+                now,
+            })
+        })
+        .collect();
     json_200(
         &node::NodeCapabilities::new(own, development, production_reentry)
-            .with_integrations(dts.iter().map(super::integrations::entry).collect()),
+            .with_integrations(integrations),
     )
 }
 

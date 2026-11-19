@@ -51,8 +51,8 @@
 //!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
 //!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
 //!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
-//! - `console dev sessions create|list|show|readiness|capabilities|state|processes|start|stop|reset|reseed` (WP-D1-04,
-//!   [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
+//! - `console dev sessions create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|start|stop|
+//!   reset|reseed` (WP-D1-04, S2.11, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
 //! - `console administrators create <login> --role <role> --password-file <path>` and
 //!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
@@ -64,13 +64,14 @@
 //!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
 //! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade|service_upgrade] [--idempotency-key
 //!   <key>]` (`service_upgrade`: S1.10 slice 2, a cached native dependency through the card's S/service-upgrades), its
-//!   plugin-installation actions `--action install --instance <name>`, `--action update --instance <name>
+//!   plugin-installation actions `--action install [--instance <name>]` (no instance: a plugin, the card's plugin form),
+//!   `--action update --instance <name>
 //!   --expected-generation <n>` and `--action set_state --installation <in_…> --desired enabled|disabled --if-match
 //!   <rev>` (WP-D1-14, S2.14), and `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23
 //!   §3.18, §3.19, §3.23): a deployment job that stages one cached package on one card over its channel, upgrades its
 //!   core, or installs, updates, enables or disables a plugin installation through the card's own routes, and its
 //!   per-card rollout states ([`jobs`]).
-//! - `console profile deploy --device <nd_…> --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`
+//! - `console profile deploy --device <nd_…> --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`
 //!   and `console profile show <dj_…>` (WP-D1-02 task 8): a profile deployment, a pinned set of provider digests the
 //!   console installs on one card in dependency order, one install job at a time, nothing auto-installed
 //!   ([`profiles`]).
@@ -632,6 +633,10 @@ pub(crate) fn parse_argv_with(
             if let Some(t) = ttl.take() {
                 dev_flags.push(("--ttl", t));
             }
+            // `--installation` is also `deploy`'s flag and the scan above filed it there; `dumps capture` takes it here
+            if let Some(i) = installation.take() {
+                dev_flags.push(("--installation", i));
+            }
             ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
         ["console", "dev", "os-actions", rest @ ..] => {
@@ -807,11 +812,11 @@ pub(crate) fn parse_argv_with(
                  [--expected-generation <n>] \
                  [--installation <in_…> --desired enabled|disabled --if-match <rev>] [--idempotency-key <key>]`, \
                  `console jobs list|show <dj_…>|devices <dj_…>`, `console profile deploy --device <nd_…> \
-                 --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`, `console profile show \
+                 --install <sha256:…>[=<instance>] [--install …] [--idempotency-key <key>]`, `console profile show \
                  <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation> [--timestamp \
                  <envelope.dsse.json>]`, `console dev sessions \
-                 create|list|show|readiness|capabilities|state|processes|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
+                 create|list|show|readiness|capabilities|state|dumps list|dumps capture|processes|start|stop|reset|reseed`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
                  record|list|show`, `console dev deployments create|list|show`, `console dev builds \
                  request|list|show|cancel`, `console dev runs \

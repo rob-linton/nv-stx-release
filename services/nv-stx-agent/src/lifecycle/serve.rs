@@ -390,7 +390,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         Ok(n) => n,
         Err(e) => return terminal(Some(&notifier), e.exit_code(), None, &e),
     };
-    let tls = match mgmt::listener::tls_config(std::sync::Arc::clone(&node.certified)) {
+    // XO MAJOR 18 Nov 2026: the leaf above came from an unqualified clock; this thread re-mints it whenever it stops
+    // fitting the clock (a step, RN-7's renewal point), so a card started on a wrong clock recovers with no restart
+    if let Err(e) = mgmt::leaf_renew::spawn(mgmt::leaf_renew::Renewer::new(
+        &node,
+        mgmt::identity::sans(&all_binds),
+    )) {
+        tracing::error!(error = %e, "agent.mgmt: the management leaf renewal thread could not start");
+    }
+    let tls = match mgmt::listener::tls_config(std::sync::Arc::clone(&node.leaf)) {
         Ok(c) => c,
         Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
     };
@@ -721,15 +729,25 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
         _ => None,
     };
-    // S4.28 slice 1: the DTS adapter's last report, kept for node /capabilities (read there without any call)
+    // S4.28 slice 1: the DTS adapter's last report, kept for node /capabilities (read there without any call); S4.28
+    // R2: the BMC adapter's in its own context, so neither can stand in the other's entry
     let nvi06_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
+    let nvi11_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
     let provider_cfg: mgmt::providers::ConfigFor = {
         let inner = provider_cfg;
-        let nvi06_ctx = std::sync::Arc::clone(&nvi06_ctx);
+        let (nvi06_ctx, nvi11_ctx) = (
+            std::sync::Arc::clone(&nvi06_ctx),
+            std::sync::Arc::clone(&nvi11_ctx),
+        );
         Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
+            let ctx = if *spec == mgmt::providers::NVI11BMC {
+                &nvi11_ctx
+            } else {
+                &nvi06_ctx
+            };
             inner(spec)
                 .with_export(export_ctx.clone())
-                .with_integration(Some(std::sync::Arc::clone(&nvi06_ctx)))
+                .with_integration(Some(std::sync::Arc::clone(ctx)))
         })
     };
     // WP-D3-07 slice 4d: the helper UnitControl requests of this start for each row of the compiled provider-unit
@@ -768,13 +786,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     }
     // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
     // S4.18 B4: CP-005's management session is supervised for the backup routes; /services does not list it yet
-    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]
+    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]; R2 the BMC one's
     let [
         cp023_status,
         cp020_status,
         cp006_status,
         _cp005_status,
         nvi06_status,
+        nvi11_status,
     ] = provider_set.statuses();
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
@@ -812,6 +831,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_cp006_provider(cp006_status)
         .with_cp006_export(cp006_export)
         .with_nvi06(nvi06_status, nvi06_ctx)
+        .with_nvi11(nvi11_status, nvi11_ctx)
         .with_audit_export(audit_export)
         .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
@@ -1367,8 +1387,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .and_then(|r| r.client_verifier())
     {
         Some(v) => {
-            match mgmt::listener::tls_config_with_clients(std::sync::Arc::clone(&node.certified), v)
-            {
+            match mgmt::listener::tls_config_with_clients(std::sync::Arc::clone(&node.leaf), v) {
                 Ok(c) => c,
                 Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
             }
