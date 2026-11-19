@@ -626,4 +626,103 @@ mod tests {
         assert_ne!(with_class, card);
         assert!(errs(&with_class).has("a card benchmark names no host class"));
     }
+
+    const DEV4_BF3: &str = "tests/benchmarks/dev4/s3-get-64m-bf3/benchmark.toml";
+    const DEV4_BF3_PLAN: &str = "tests/benchmarks/dev4/runs/dev4-s3-get-64m-c1-bf3-1.plan.json";
+
+    /// S5.19 slice 2 (WP-D4-19, DEV-4): the BF3 single-card profile prepared from S6 card data (RDMA R4 step (b),
+    /// N-TCP 64 MiB GET c1) validates (PRESERVE), its GB/s bound is the worst window of the committed summary it cites
+    /// (recomputed here from the summary's bytes, the independent source, not copied from the definition), and each
+    /// broken copy is refused for its own reason (DENY), so the green result is not vacuous.
+    #[test]
+    fn s5_19_dev4_bf3_card_benchmark_validates_and_broken_copies_are_refused() {
+        let base = std::fs::read_to_string(root().join(DEV4_BF3)).unwrap();
+        let f = errs(&base);
+        assert!(f.ok(), "{f:?}");
+        let b: Benchmark = toml::from_str(&base).unwrap();
+        assert_eq!(b.level, "real-card");
+        assert_eq!(b.cards, ["bf3"]);
+        assert_eq!(b.nodes, 1);
+        assert!(b.host_classes.is_empty());
+        assert_eq!(b.thresholds.len(), 1, "latency has no source figure");
+        let t = &b.thresholds[0];
+        assert_eq!(t.state, "proposed");
+        assert_eq!(t.metric, "get_64m_c1.prorated_gb_per_s");
+        let rec = t.record.as_deref().unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root().join(rec)).unwrap()).unwrap();
+        assert_eq!(summary["session_id"], "r4b06-get64mibc1-4-ntcp");
+        let windows = summary["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 5);
+        let mut worst = f64::MAX;
+        for w in windows {
+            assert_eq!(w["verdict"], "ok", "{w}");
+            assert_eq!(w["op"], "get");
+            assert_eq!(w["size"], 67_108_864);
+            assert_eq!(w["c"], 1);
+            assert_eq!(w["cuobject"], false, "N-TCP, not the RDMA arm");
+            worst = worst.min(w["GBps_prorated"].as_f64().unwrap());
+        }
+        let bound: f64 = t.bound.strip_prefix(">= ").unwrap().parse().unwrap();
+        assert!(
+            bound <= worst && worst - bound < 0.001,
+            "bound {bound} is not the worst window {worst} truncated"
+        );
+        let cases: [(&str, String); 9] = [
+            (
+                "a card benchmark names no host class",
+                base.replace(
+                    "nodes = 1",
+                    "nodes = 1\nhost_classes = [\"generic-aarch64-nvme\"]",
+                ),
+            ),
+            (
+                "cards must list bf3 and/or bf4",
+                base.replace("cards = [\"bf3\"]", "cards = []"),
+            ),
+            (
+                "a card benchmark over a generic-host run",
+                base.replace(DEV4_BF3_PLAN, DEV4_PLAN),
+            ),
+            (
+                "a multi-card benchmark over a 1-card topology",
+                base.replace("level = \"real-card\"", "level = \"multi-card\""),
+            ),
+            (
+                "exceeds the cap 600",
+                base.replace("max_duration_s = 1200", "max_duration_s = 600"),
+            ),
+            (
+                "does not carry dev_limitation `unsigned-development`",
+                base.replace(
+                    "  \"colocated-processes\",\n]",
+                    "  \"colocated-processes\",\n  \"unsigned-development\",\n]",
+                ),
+            ),
+            (
+                "qualifies differ",
+                base.replace("qualifies = [\"WP-D4-19\"]", "qualifies = [\"WP-D4-20\"]"),
+            ),
+            (
+                "is achieved without an existing run record",
+                base.replace("state = \"proposed\"", "state = \"achieved\"")
+                    .replace(
+                        rec,
+                        "evidence/runs/rdma-r4b-20261112/summaries/missing.json",
+                    ),
+            ),
+            (
+                "is not in metrics",
+                base.replace(
+                    "metric = \"get_64m_c1.prorated_gb_per_s\"",
+                    "metric = \"get_64m_c1.gb_per_s\"",
+                ),
+            ),
+        ];
+        for (want, text) in cases {
+            assert_ne!(text, base, "{want}: the edit did not apply");
+            let f = errs(&text);
+            assert!(f.has(want), "{want}: {f:?}");
+        }
+    }
 }
