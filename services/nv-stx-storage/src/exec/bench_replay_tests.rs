@@ -270,6 +270,8 @@ struct Md {
     head_fails: Cell<u32>,
     /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
     publish_fails: Cell<u32>,
+    /// S6.24 slice 3: publications still to be refused by a writer lock (`LK_LOCK_HELD`, nothing written).
+    lock_refuses: Cell<u32>,
     /// q87 MP2b: each Complete carrier's payload by record ID, as the store returns it.
     carriers: RefCell<HashMap<[u8; 16], Vec<u8>>>,
     /// q87 MP2b: the root page of each Complete published.
@@ -441,6 +443,10 @@ impl ReplayPort for Md {
         if self.publish_fails.get() > 0 {
             self.publish_fails.set(self.publish_fails.get() - 1);
             return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
+        }
+        if self.lock_refuses.get() > 0 {
+            self.lock_refuses.set(self.lock_refuses.get() - 1);
+            return Err(NvStxError::builder(nv_stx_errors::lk::LK_LOCK_HELD).build());
         }
         // the marker is written expected absent: an existing one refuses the publication
         if !self.markers.borrow_mut().insert(*job.commit_id.as_bytes()) {
@@ -4183,6 +4189,51 @@ fn s624_d_a_versioned_carrier_absent_under_an_older_or_no_head_is_published() {
             gen_id(1)
         );
     }
+}
+
+/// S6.24 slice 3 (XO ruling (B)), the start replay over the real `replay_one`: an older answered version of a versioned
+/// bucket's key that a writer lock refuses holds the key's newer record behind it in the same pass (both left
+/// unpublished, nothing kept, the floor held), and the next start, with the lock gone, publishes both in answer order:
+/// the newer ends current and nothing is ever kept. PRESERVE: in an unversioned bucket the newer record publishes at
+/// once, as before.
+#[test]
+fn s624_slice3_a_refused_older_version_holds_its_keys_newer_record_in_the_replay() {
+    let md = Md::default();
+    md.lock_refuses.set(1);
+    let metas = || vec![meta(BUCKET, b"k", 1, 100), meta(BUCKET, b"k", 2, 200)];
+    let n = run_on(&md, &versioned_live(), metas()).unwrap();
+    assert_eq!(
+        (n.refused, n.published, n.kept_versioned),
+        (2, 0, 0),
+        "the older refused, the newer held behind it, nothing kept"
+    );
+    assert!(
+        md.published.borrow().is_empty(),
+        "nothing published over the older version"
+    );
+    assert!(
+        !super::bench_replay::floor_may_advance(&n),
+        "both read again by the next start"
+    );
+    // the next start: the lock is gone
+    let n = run_on(&md, &versioned_live(), metas()).unwrap();
+    assert_eq!((n.published, n.refused, n.kept_versioned), (2, 0, 0));
+    let order: Vec<_> = md.published.borrow().iter().map(|p| p.1).collect();
+    assert_eq!(
+        order,
+        vec![gen_id(1), gen_id(2)],
+        "published in answer order"
+    );
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(2),
+        "the newer version ends current"
+    );
+    // PRESERVE: unversioned, the newer record publishes at once
+    let md = Md::default();
+    md.lock_refuses.set(1);
+    let n = run(&md, metas()).unwrap();
+    assert_eq!((n.refused, n.published), (1, 1));
 }
 
 /// S6.24 slice 1 (d), marker Absent under a NEWER head: fail closed. DENY of a drop: the carrier is kept (counted,

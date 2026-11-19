@@ -300,6 +300,48 @@ let _ = ids::mint::<Storage, NamespaceKind>(&mut E);
 /// }
 /// let _ = ids::mint::<Lb, PrincipalKind>(&mut E);
 /// ```
+///
+/// (S4.21 5b-2, XO ruling (b) of 17 November 2026) ALLOW: the storage marker mints an lb's SEAM-18 `ProducerId`
+/// (0x00A0) and its TelemetryAssignment record's `ShardId` (0x00A2) for C2 `OwnMeterProducer`:
+///
+/// ```
+/// use nv_stx_kernel::ids::{self, Storage};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, ProducerKind, ShardKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// assert!(ids::mint::<Storage, ProducerKind>(&mut E).is_ok());
+/// assert!(ids::mint::<Storage, ShardKind>(&mut E).is_ok());
+/// ```
+///
+/// DENY, the twin that differs only in the kind: the TEL kind between them, `PublisherId` (0x00A1), stays outside the
+/// storage set:
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Storage};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, PublisherKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Storage, PublisherKind>(&mut E);
+/// ```
+///
+/// and no other issuer gains them: the lb is refused a `ProducerId` (it learns its own from storage, never mints it):
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Lb};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, ProducerKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Lb, ProducerKind>(&mut E);
+/// ```
 #[cfg(feature = "object")]
 pub enum Storage {}
 
@@ -406,6 +448,12 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// that writes it (never taken from the request; a replay answers the stored ID). A SYSTEM installation's (host journal
 /// `0x8032`) is nv-stx-agent's alone, through `[mint.kinds]`; nothing infers the class from the ID. The §3.2 row is
 /// owed in the same docs PR.
+///
+/// (S4.21 5b-2, pilot allocation, XO ruling (b) of 17 November 2026) And 0x00A0 `ProducerId` and 0x00A2 `ShardId`,
+/// which nv-stx-storage mints for C2 `OwnMeterProducer`: an lb's SEAM-18 `LbRelay` producer the first time it asks, and
+/// the cluster TelemetryAssignment `0x11` record's shard when that record is created (CP-019 records them and mints
+/// nothing). §3.2's TEL range row names the management authority; the SEAM-01/02 rows naming storage's kernel are owed
+/// in the same docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -421,6 +469,8 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::EgressGrantKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::BindingKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::InstallationKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::ProducerKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::ShardKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -479,6 +529,14 @@ impl IssuedBy<Storage> for nv_stx_types::id::BindingKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::InstallationKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::InstallationKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::ProducerKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::ProducerKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::ShardKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::ShardKind {}
 
 /// (S4.20 P1b-3b2, pilot allocation; SEAM-02 owner nv-stx's YES and SEAM-01 owner nv-stx's YES of 19 November 2026) The
 /// kinds the agent marker draws beyond its [`ISSUED_BY`] row: 0x009B `GapRecordId` and (S4.20 P2-5; nv-stx's SEAM-01/02
@@ -843,7 +901,7 @@ mod tests {
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
         // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1, S4.12 slice 1 and S4.7,
-        // pilot, S3.5 slice 3b-ii; S2.7 task 3) and S4.18 B4: exactly the fourteen pilot kinds beyond them
+        // pilot, S3.5 slice 3b-ii; S2.7 task 3), S4.18 B4 and S4.21 5b-2: exactly the sixteen pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
@@ -859,6 +917,8 @@ mod tests {
             admits::<nv_stx_types::id::EgressGrantKind>(),
             admits::<nv_stx_types::id::BindingKind>(),
             admits::<nv_stx_types::id::InstallationKind>(),
+            admits::<nv_stx_types::id::ProducerKind>(),
+            admits::<nv_stx_types::id::ShardKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
@@ -866,7 +926,7 @@ mod tests {
             pilot,
             [
                 0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046, 0x000B, 0x00D7, 0x0047, 0x0080,
-                0x0081, 0x0049, 0x0043, 0x0042
+                0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2
             ]
             .into()
         );
@@ -961,11 +1021,24 @@ mod tests {
         let inst = mint::<Storage, nv_stx_types::id::InstallationKind>(&mut e).unwrap();
         assert_ne!(inst.as_bytes(), &[0u8; 16]);
         assert!(inst.to_text().starts_with("in_"), "{}", inst.to_text());
+        // S4.21 5b-2: an lb's ProducerId and the cluster TelemetryAssignment record's ShardId, and two draws differ
+        let tp = mint::<Storage, nv_stx_types::id::ProducerKind>(&mut e).unwrap();
+        let tp2 = mint::<Storage, nv_stx_types::id::ProducerKind>(&mut e).unwrap();
+        assert_ne!(tp.as_bytes(), &[0u8; 16]);
+        assert_ne!(tp.as_bytes(), tp2.as_bytes());
+        assert!(tp.to_text().starts_with("tp_"), "{}", tp.to_text());
+        let hd = mint::<Storage, nv_stx_types::id::ShardKind>(&mut e).unwrap();
+        assert_ne!(hd.as_bytes(), &[0u8; 16]);
+        assert!(hd.to_text().starts_with("hd_"), "{}", hd.to_text());
+        assert_eq!(
+            mint::<Storage, nv_stx_types::id::ProducerKind>(&mut Zeros).unwrap_err(),
+            DomainError::InvalidId
+        );
         assert_eq!(
             STORAGE_PILOT_ISSUED,
             &[
                 0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046, 0x000B, 0x00D7, 0x0047, 0x0080,
-                0x0081, 0x0049, 0x0043, 0x0042
+                0x0081, 0x0049, 0x0043, 0x0042, 0x00A0, 0x00A2
             ]
         );
     }
