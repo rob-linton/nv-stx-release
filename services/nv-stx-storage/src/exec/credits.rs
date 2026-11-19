@@ -68,6 +68,44 @@ pub(crate) enum Decline {
     Ineligible,
 }
 
+/// Why the table refused a reservation or a redemption, with its occupancy at that moment. Diagnostic only: the caller
+/// logs it (operator log, never the wire), and it decides nothing; every refusal answers exactly as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CreditMiss {
+    /// The rule that refused: `unknown_grant`, `other_session`, `consumed`, `expired`, `terms.class`, `terms.scope`,
+    /// `terms.request` (a redemption); `key_other_terms`, `key_consumed`, `table_full`, `ttl_overflow`,
+    /// `grant_ids_spent` (a reservation); `table_poisoned`, `no_session` (either).
+    pub(crate) why: &'static str,
+    /// The refused grant's own class, when a grant was found for the id or key.
+    pub(crate) grant_class: Option<CreditClass>,
+    /// Redeemed grants whose operations still run (each holds a slot until it ends).
+    pub(crate) running: usize,
+    /// Unused grants still within their TTL.
+    pub(crate) unused: usize,
+    /// The table's bound on live grants ([`MAX_LIVE_GRANTS`] in a product).
+    pub(crate) capacity: usize,
+}
+
+/// A declined reservation: the answer ([`Decline`]) and the diagnostic ([`CreditMiss`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Declined {
+    /// What the caller answers.
+    pub(crate) decline: Decline,
+    /// Why, for the log.
+    pub(crate) miss: CreditMiss,
+}
+
+/// The term a found grant differs in (class first, then scope, then request and attempt).
+fn terms_miss(have: &GrantFor, want: &GrantFor) -> &'static str {
+    if have.class != want.class {
+        "terms.class"
+    } else if have.scope != want.scope {
+        "terms.scope"
+    } else {
+        "terms.request"
+    }
+}
+
 /// A grant as `CreditGrant` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Grant {
@@ -146,14 +184,79 @@ impl WorkerCredits {
         Some(SessionId(id))
     }
 
+    /// The table's occupancy at `now` with the rule `why` that refused (diagnostic only).
+    fn miss(
+        &self,
+        st: &State,
+        now: Instant,
+        why: &'static str,
+        grant_class: Option<CreditClass>,
+    ) -> CreditMiss {
+        let running = st.grants.values().filter(|e| e.consumed).count();
+        let unused = st
+            .grants
+            .values()
+            .filter(|e| !e.consumed && e.expires > now)
+            .count();
+        CreditMiss {
+            why,
+            grant_class,
+            running,
+            unused,
+            capacity: self.capacity,
+        }
+    }
+
+    /// A refusal with no table to read (a poisoned lock): no occupancy is known.
+    fn poisoned(&self) -> CreditMiss {
+        CreditMiss {
+            why: "table_poisoned",
+            grant_class: None,
+            running: 0,
+            unused: 0,
+            capacity: self.capacity,
+        }
+    }
+
+    /// A `DECLINED_OVERLOAD` reservation refused by rule `why`.
+    fn over(
+        &self,
+        st: &State,
+        now: Instant,
+        why: &'static str,
+        grant_class: Option<CreditClass>,
+    ) -> Declined {
+        Declined {
+            decline: Decline::Overload,
+            miss: self.miss(st, now, why, grant_class),
+        }
+    }
+
+    /// The occupancy now, for a refusal decided outside the table (`why`, such as `no_session`). Diagnostic only.
+    pub(crate) fn miss_now(&self, why: &'static str, now: Instant) -> CreditMiss {
+        match self.lock() {
+            Some(st) => self.miss(&st, now, why, None),
+            None => CreditMiss {
+                why,
+                ..self.poisoned()
+            },
+        }
+    }
+
     /// `ReserveCredits` (SEAM-08 §3.9): the same (session, request, attempt) gets the same grant back while it lives.
+    /// Every decline is `Decline::Overload`, with the rule that refused in its [`CreditMiss`].
     pub(crate) fn reserve(
         &self,
         session: SessionId,
         what: GrantFor,
         now: Instant,
-    ) -> Result<Grant, Decline> {
-        let mut st = self.lock().ok_or(Decline::Overload)?;
+    ) -> Result<Grant, Declined> {
+        let Some(mut st) = self.lock() else {
+            return Err(Declined {
+                decline: Decline::Overload,
+                miss: self.poisoned(),
+            });
+        };
         // an unused grant expires and is reclaimed (SEAM-08 §3.12); a redeemed one is its operation's slot until the
         // operation ends ([`GrantSlot`])
         st.grants.retain(|_, e| e.consumed || e.expires > now);
@@ -166,17 +269,24 @@ impl WorkerCredits {
             return if e.what == what {
                 Ok(e.issued)
             } else {
-                Err(Decline::Overload)
+                Err(self.over(&st, now, "key_other_terms", Some(e.what.class)))
             };
         }
         // SEAM-08 INV-RPC-16: bounded; a full table declines and never evicts a live grant
         if st.grants.len() >= self.capacity {
-            return Err(Decline::Overload);
+            return Err(self.over(&st, now, "table_full", None));
         }
-        let ttl_ms = u32::try_from(self.ttl.as_millis()).map_err(|_| Decline::Overload)?;
-        let expires = now.checked_add(self.ttl).ok_or(Decline::Overload)?;
+        let Ok(ttl_ms) = u32::try_from(self.ttl.as_millis()) else {
+            return Err(self.over(&st, now, "ttl_overflow", None));
+        };
+        let Some(expires) = now.checked_add(self.ttl) else {
+            return Err(self.over(&st, now, "ttl_overflow", None));
+        };
         let grant_id = st.next_grant;
-        st.next_grant = grant_id.checked_add(1).ok_or(Decline::Overload)?;
+        let Some(next) = grant_id.checked_add(1) else {
+            return Err(self.over(&st, now, "grant_ids_spent", None));
+        };
+        st.next_grant = next;
         let issued = Grant { grant_id, ttl_ms };
         st.grants.insert(
             grant_id,
@@ -192,7 +302,8 @@ impl WorkerCredits {
     }
 
     /// Consumes `grant_id` for a `Dispatch` (plan §3 check e): live, unconsumed, on this session, and for exactly
-    /// these terms. Every failure is the same `false`, so a foreign grant reads like an unknown one.
+    /// these terms. Every failure answers the same on the wire, so a foreign grant reads like an unknown one; the
+    /// [`CreditMiss`] names the rule for the operator log only.
     // SEAM-08 INV-RPC-09: credits are reserved at this worker before dispatch; a grant is single use
     pub(crate) fn redeem(
         &self,
@@ -200,17 +311,22 @@ impl WorkerCredits {
         grant_id: u64,
         what: GrantFor,
         now: Instant,
-    ) -> bool {
+    ) -> Result<(), CreditMiss> {
         let Some(mut st) = self.lock() else {
-            return false;
+            return Err(self.poisoned());
         };
-        match st.grants.get_mut(&grant_id) {
-            Some(e) if e.session == session && !e.consumed && e.expires > now && e.what == what => {
+        let refused = match st.grants.get_mut(&grant_id) {
+            None => ("unknown_grant", None),
+            Some(e) if e.session != session => ("other_session", None),
+            Some(e) if e.consumed => ("consumed", Some(e.what.class)),
+            Some(e) if e.expires <= now => ("expired", Some(e.what.class)),
+            Some(e) if e.what != what => (terms_miss(&e.what, &what), Some(e.what.class)),
+            Some(e) => {
                 e.consumed = true;
-                true
+                return Ok(());
             }
-            _ => false,
-        }
+        };
+        Err(self.miss(&st, now, refused.0, refused.1))
     }
 
     /// (OD-RPC-15 (b), feature bit 12) A `Dispatch` with `ReserveInline`: [`Self::reserve`] and [`Self::redeem`] in
@@ -225,29 +341,46 @@ impl WorkerCredits {
         session: SessionId,
         what: GrantFor,
         now: Instant,
-    ) -> Result<u64, Decline> {
-        let mut st = self.lock().ok_or(Decline::Overload)?;
+    ) -> Result<u64, Declined> {
+        let Some(mut st) = self.lock() else {
+            return Err(Declined {
+                decline: Decline::Overload,
+                miss: self.poisoned(),
+            });
+        };
         st.grants.retain(|_, e| e.consumed || e.expires > now);
         if let Some((&id, e)) = st.grants.iter_mut().find(|(_, e)| {
             e.session == session
                 && e.what.request_id == what.request_id
                 && e.what.route_attempt == what.route_attempt
         }) {
-            return if !e.consumed && e.what == what {
+            if !e.consumed && e.what == what {
                 e.consumed = true;
-                Ok(id)
+                return Ok(id);
+            }
+            let why = if e.consumed {
+                "key_consumed"
             } else {
-                Err(Decline::Overload)
+                "key_other_terms"
             };
+            let class = e.what.class;
+            return Err(self.over(&st, now, why, Some(class)));
         }
         // SEAM-08 INV-RPC-16: bounded; a full table declines and never evicts a live grant
         if st.grants.len() >= self.capacity {
-            return Err(Decline::Overload);
+            return Err(self.over(&st, now, "table_full", None));
         }
-        let ttl_ms = u32::try_from(self.ttl.as_millis()).map_err(|_| Decline::Overload)?;
-        let expires = now.checked_add(self.ttl).ok_or(Decline::Overload)?;
+        let Ok(ttl_ms) = u32::try_from(self.ttl.as_millis()) else {
+            return Err(self.over(&st, now, "ttl_overflow", None));
+        };
+        let Some(expires) = now.checked_add(self.ttl) else {
+            return Err(self.over(&st, now, "ttl_overflow", None));
+        };
         let grant_id = st.next_grant;
-        st.next_grant = grant_id.checked_add(1).ok_or(Decline::Overload)?;
+        let Some(next) = grant_id.checked_add(1) else {
+            return Err(self.over(&st, now, "grant_ids_spent", None));
+        };
+        st.next_grant = next;
         st.grants.insert(
             grant_id,
             Entry {
@@ -319,30 +452,34 @@ pub(crate) struct GrantSlot {
 }
 
 impl GrantSlot {
-    /// Redeems `grant_id` ([`WorkerCredits::redeem`]); `None` on every refusal.
+    /// Redeems `grant_id` ([`WorkerCredits::redeem`]); the rule that refused on every refusal.
     pub(crate) fn redeem(
         credits: &Arc<WorkerCredits>,
         session: SessionId,
         grant_id: u64,
         what: GrantFor,
         now: Instant,
-    ) -> Option<Self> {
-        credits.redeem(session, grant_id, what, now).then(|| Self {
+    ) -> Result<Self, CreditMiss> {
+        credits.redeem(session, grant_id, what, now)?;
+        Ok(Self {
             credits: Arc::clone(credits),
             session,
             grant_id,
         })
     }
 
-    /// Reserves and redeems in one step ([`WorkerCredits::reserve_redeemed`], OD-RPC-15 (b)); `None` on a decline.
+    /// Reserves and redeems in one step ([`WorkerCredits::reserve_redeemed`], OD-RPC-15 (b)); the rule that refused
+    /// on a decline.
     pub(crate) fn reserve_inline(
         credits: &Arc<WorkerCredits>,
         session: SessionId,
         what: GrantFor,
         now: Instant,
-    ) -> Option<Self> {
-        let grant_id = credits.reserve_redeemed(session, what, now).ok()?;
-        Some(Self {
+    ) -> Result<Self, CreditMiss> {
+        let grant_id = credits
+            .reserve_redeemed(session, what, now)
+            .map_err(|d| d.miss)?;
+        Ok(Self {
             credits: Arc::clone(credits),
             session,
             grant_id,
