@@ -120,6 +120,16 @@ impl Deps {
     fn make_root(&self) {
         *self.system_root.lock().unwrap() = Some(pid());
     }
+    /// (S4.2-D) The subject's explicit Active System `system.infrastructure-admin` binding `0x3E`: what grants the read
+    /// now that the root's implicit set is the first grant only.
+    fn make_reader(&self) {
+        self.system_bind(
+            0x3E,
+            PID,
+            ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+            RoleBindingState::Active,
+        );
+    }
 }
 
 /// One evaluate dispatch of `body` under `rid` from `origin`, with `edit` applied to the dispatch.
@@ -179,20 +189,31 @@ fn system_deps() -> Deps {
     d
 }
 
-/// ALLOW: the system-home root holds the read implicitly with no binding; the answer carries the store's snapshot TSO
-/// and the digest of what was read (no binding, the subject at revision 1). DENY on the same store: the same principal
-/// when no record names it the root (the product's answer today) is CONCEALED.
+/// (S4.2-D; nv-stx7's SEAM-14 ruling of 18 November 2026, superseding OD-AUZ-30 part I) DENY: the system-home root
+/// with no binding is CONCEALED for the read, named the root or not, and for the first-grant action too (the evaluate
+/// never applies the root's implicit set: only the grant's write, which reads the marker, does). ALLOW on the same
+/// store: the root's explicit `system.infrastructure-admin` binding; the answer carries the store's snapshot TSO and the
+/// digest of what was read (the binding at revision 1, the subject at revision 1).
 #[test]
-fn s58_i_allow_the_system_root_implicitly_and_deny_it_unnamed() {
+fn s42d_the_system_root_reads_only_through_an_explicit_binding() {
     let d = system_deps();
     let r = srq(fresh(), READ, GEN);
     assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
     d.make_root();
+    assert_eq!(ask(&d, &r), SystemAnswer::Concealed);
+    let grant = srq(
+        fresh(),
+        nv_stx_auth::catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+        GEN,
+    );
+    assert_eq!(ask(&d, &grant), SystemAnswer::Concealed);
+    d.make_reader();
+    let id = [0x3Eu8; 16];
     assert_eq!(
         ask(&d, &r),
         SystemAnswer::Allow {
             snapshot_ts: 1,
-            facts_digest: facts_digest(&[], Some(1)),
+            facts_digest: facts_digest(&[(&id[..], 1)], Some(1)),
         }
     );
 }
@@ -289,17 +310,17 @@ fn s58_i_deny_another_action() {
 #[test]
 fn s58_i_stale_unavailable_and_another_cluster() {
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     assert_eq!(ask(&d, &srq(fresh(), READ, GEN - 1)), SystemAnswer::Stale);
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     d.store.unreachable.store(true, Ordering::SeqCst);
     assert_eq!(
         ask(&d, &srq(fresh(), READ, GEN)),
         SystemAnswer::Unavailable(Unavailable::Quorum)
     );
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     let other = SystemEvaluateRequest {
         cluster: ClusterId::from_bytes([0x0A; 16]).unwrap(),
         ..srq(fresh(), READ, GEN)
@@ -307,7 +328,7 @@ fn s58_i_stale_unavailable_and_another_cluster() {
     assert_eq!(ask(&d, &other), SystemAnswer::Concealed);
     assert_eq!(d.counts(), (0, 0, 0));
     let mut d = system_deps();
-    d.make_root();
+    d.make_reader();
     d.cluster = None;
     assert_eq!(
         ask(&d, &srq(fresh(), READ, GEN)),
@@ -321,7 +342,7 @@ fn s58_i_stale_unavailable_and_another_cluster() {
 #[test]
 fn s58_i_a_target_naming_both_kinds_or_neither_is_malformed() {
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     let rid = fresh();
     let base = || {
         AuthzEvaluateRequest::decode(encode_system_request(&srq(rid, READ, GEN)).as_slice())
@@ -370,7 +391,7 @@ fn s58_i_a_target_naming_both_kinds_or_neither_is_malformed() {
 #[test]
 fn s58_i_an_evaluate_carrying_path_params_or_query_is_refused() {
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     let p = PathParam {
         name: "ingress_group_id".into(),
         value: "x".into(),
@@ -417,7 +438,7 @@ fn s58_i_an_evaluate_carrying_path_params_or_query_is_refused() {
 #[test]
 fn s58_i_a_provider_origin_is_refused_before_anything_is_read() {
     let d = system_deps();
-    d.make_root();
+    d.make_reader();
     let r = srq(fresh(), READ, GEN);
     let l = launch();
     let mut s = opened(&l, &d);
@@ -484,8 +505,8 @@ fn ask_write(
 
 /// ALLOW: an Active System `system.infrastructure-admin` binding seals an allow naming the write action, this cluster,
 /// the principal at the request's generation, and that binding at the record revision read. DENY on the same subject
-/// (`CONCEALED`): no binding; the system-home root with no binding of its own (its implicit grant still reads: ALLOW
-/// beside it, and names no binding, so it never writes); a `system.super-admin`, a namespace-admin and an unknown
+/// (`CONCEALED`): no binding; the system-home root with no binding of its own (S4.2-D: its closed implicit set holds
+/// neither the read nor the write); a `system.super-admin`, a namespace-admin and an unknown
 /// (`system.read-only`'s, not built in) role bound at System; the infra-admin binding Revoked; another principal's.
 #[test]
 fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
@@ -516,17 +537,17 @@ fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
         Ok(SystemAnswer::Concealed)
     );
     d.make_root();
-    assert!(
-        matches!(
-            ask(&d, &srq(fresh(), READ, GEN)),
-            SystemAnswer::Allow { .. }
-        ),
-        "PRESERVE: the root reads implicitly"
+    // S4.2-D (nv-stx7's SEAM-14 ruling of 18 November 2026): the root's implicit set is the first grant only, so a
+    // root with no binding of its own reads nothing here either
+    assert_eq!(
+        ask(&d, &srq(fresh(), READ, GEN)),
+        SystemAnswer::Concealed,
+        "the root's closed implicit set holds no ingress-group read"
     );
     assert_eq!(
         ask_write(&d, &r, None).unwrap_err(),
         Ok(SystemAnswer::Concealed),
-        "the root's implicit grant names no binding"
+        "the root with no binding of its own never writes"
     );
     let read_only = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
     for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_NAMESPACE_ADMIN, read_only] {
