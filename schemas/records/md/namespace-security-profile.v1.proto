@@ -33,9 +33,10 @@
 //                             15 extensions        reserved (full v1)
 //                             16 metadata_value_protection  S4.15 MV-b (appended after the full v1)
 //   NamespaceDefaults          1 encryption        2e
-//                              2 compression       reserved (full v1)
+//                              2 compression       S4.8 task 3 (owner rulings R1-R3, 19 November 2026)
 //                              3 dedup             reserved (full v1)
 //   EncryptionDefault          1 kind ... 8 security_domain_id, all 2e (below)
+//   CompressionDefault         1 kind ... 4 codec_version, all S4.8 task 3 (below)
 syntax = "proto3";
 
 package nvstx.md.v1;
@@ -57,7 +58,21 @@ message NamespaceSecurityProfile {
 
 message NamespaceDefaults {
   EncryptionDefault encryption = 1; // absent = explicit `none` (SEAM-02 §3.9); present = exactly as its kind says
-  reserved 2, 3;
+  // S4.8 task 3: absent only on a profile written before the field (read as `none`), and absent is not written, so
+  // earlier profiles keep their bytes; present = exactly as its kind says.
+  CompressionDefault compression = 2;
+  reserved 3;
+}
+
+// S4.8 task 3: SEAM-02 `defaults.compression`, a Selection<CodecSelection>. Until the admission set (field 11) exists,
+// the writer admits one selected value only: the release of CP-010 the host links statically, with the codec it writes
+// (lz4 version 3); any other provider is refused before anything is written.
+message CompressionDefault {
+  uint32 kind = 1;                // 1 none, 2 selected; 0 and every other value refused (never read as none)
+  // selected only (all empty / zero when kind is 1; all required when kind is 2):
+  ProviderRef provider = 2;       // SEAM-02 ProviderRef
+  uint32 codec_code = 3;          // a selectable compression ReprTag code (SEAM-02 §3.11)
+  uint32 codec_version = 4;       // its version, <= 0xFFFF
 }
 
 // SEAM-02 EncryptionDefault, plus the security domain the namespace registered with its key authority (KmsAdmin 0x0201,

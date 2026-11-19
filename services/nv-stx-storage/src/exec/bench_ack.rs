@@ -862,12 +862,14 @@ pub(crate) fn object_meta_gate(
 /// Option (A) on more than one storage node (q90, XO ruling under the operator's standing order, 10 November 2026,
 /// amending MASTER_PLAN §9.12 A3; Rob may reverse). The per-process read barrier ([`BenchAck::wait_bucket`],
 /// [`BenchAck::meta_barrier`]) cannot see another node's answered PUTs, so with more than one storage node (`holders`,
-/// the bed source's `holders[]` rows, CP-019 `BedConfigSource::holder_count`, or a product start's signed catalog's,
-/// `Catalog::holder_count`, S1.23 P3b-2 S6) this node keeps its NodeWindow rows (`super::node_window`) and every read,
-/// DELETE, Complete and DeleteBucket also waits on the other nodes' rows ([`cross_node_barrier`]). `true` means that
-/// window is needed. Until q90 Q3 this was S6.19's automatic two-sync fallback, which still applies where no window is
-/// kept: the window is a bed's only (CP-019's bed-only NodeWindow calls), so a product start on a multi-holder catalog
-/// takes two-sync ([`OneSyncFallback::of_holders`]). Every one-sync write is single-holder: an eligible PUT holds
+/// the bed source's `holders[]` rows, CP-019 `BedConfigSource::holder_count`) this node keeps its NodeWindow rows
+/// (`super::node_window`) and every read, DELETE, Complete and DeleteBucket also waits on the other nodes' rows
+/// ([`cross_node_barrier`]). `true` means that window is needed. Until q90 Q3 this was S6.19's automatic two-sync
+/// fallback, which still applies where no window is kept ([`OneSyncFallback::of_holders`]). The window is a bed's only
+/// (CP-019's bed-only NodeWindow calls); a product start keeps none, and since q150 P3-2 its one-sync peers are decided
+/// by the ClusterMembership record, not by its catalog's `holders[]` ([`OneSyncFallback::of_membership`]: it answers
+/// one-sync only as the record's sole ack-capable member, `super::membership::windowless_pass`). Every one-sync write
+/// is single-holder: an eligible PUT holds
 /// exactly one record, on this node's pool (`PutExec::early_eligible`); a replicated profile (S6.22 slices B and C) has
 /// no one-sync writer.
 pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
@@ -979,8 +981,8 @@ pub(crate) fn enabled_one_sync(state: i32) -> bool {
 
 /// S6.19 (automatic fallback, MASTER_PLAN §9.12.4 item 2): where option (A)'s one-sync cannot serve safely yet. Never a
 /// refused start: the PUTs concerned take two-sync. S1.23 P3b-2 S6: computed by the bed's start (`meta_host::build`,
-/// from the bed source) and by a product start ([`catalog_fallback`], from the signed catalog), both through the
-/// rules here.
+/// from the bed source, [`Self::of_holders`]) and by a product start ([`catalog_fallback`], from the signed catalog,
+/// [`Self::of_membership`]), then the versioning rule shared by both ([`Self::read_versioning`]).
 #[derive(Debug, Default)]
 pub(crate) struct OneSyncFallback {
     /// Every PUT of the process takes two-sync, for this reason.
@@ -991,7 +993,8 @@ pub(crate) struct OneSyncFallback {
     /// two-sync ([`BenchAck::puts_only`]). Always empty outside `bed-config-source` builds, and empty when `holders`
     /// names more than one storage node ([`Self::multi_holder`]).
     pub(crate) puts_only: Vec<BucketId>,
-    /// More than one storage node in `holders[]` ([`Self::of_holders`]). S6.24 slice 1 is single-node only (XO,
+    /// More than one storage node in `holders[]` ([`Self::of_holders`], [`Self::of_membership`]). S6.24 slice 1 is
+    /// single-node only (XO,
     /// 17 November 2026): another node may commit a versioning change while this one holds an answered version, so
     /// every versioned bucket's PUTs take two-sync here.
     pub(crate) multi_holder: bool,
@@ -1021,6 +1024,21 @@ impl OneSyncFallback {
         });
         Self {
             process,
+            buckets: Vec::new(),
+            puts_only: Vec::new(),
+            multi_holder: holders > 1,
+        }
+    }
+
+    /// q150 P3-2: a product start's multi-node rule. A product start keeps no NodeWindow rows, so it answers one-sync
+    /// only as the ClusterMembership record's sole ack-capable member, under its own windowless flag
+    /// (`super::membership::joined_record_as`, demoted by `super::membership::windowless_pass` when another member
+    /// appears, the lease checked at every admission). The record decides who is a one-sync peer, not the catalog's
+    /// `holders[]` count: no process fallback here. `holders` (the catalog's count) still keeps every versioned bucket's
+    /// PUTs on two-sync when more than one (S6.24 slice 1's single-node rule, [`Self::multi_holder`]).
+    pub(crate) fn of_membership(holders: usize) -> Self {
+        Self {
+            process: None,
             buckets: Vec::new(),
             puts_only: Vec::new(),
             multi_holder: holders > 1,
@@ -1092,9 +1110,10 @@ impl OneSyncFallback {
     }
 }
 
-/// S1.23 P3b-2 S6: a product start's one-sync fallback, from its signed catalog (`stand_ins`): the multi-node rule
-/// over the catalog's `holders[]` (CP-019 `Catalog::holder_count`; a product start keeps no q90 NodeWindow rows, so more
-/// than one holder sends every PUT to two-sync), then the versioning rule over every namespace the
+/// S1.23 P3b-2 S6: a product start's one-sync fallback, from its signed catalog (`stand_ins`): q150 P3-2's multi-node
+/// rule ([`OneSyncFallback::of_membership`]: no process fallback over the catalog's `holders[]`, since the
+/// ClusterMembership record decides who is a one-sync peer; more than one holder still keeps versioned buckets on
+/// two-sync), then the versioning rule over every namespace the
 /// catalog lists (`Catalog::namespaces`, the superset, as the bed's start reads every namespace of its source), each read
 /// through `read` within `bound`. No catalog: every PUT takes two-sync (fail-safe; a product start without a catalog
 /// has no `holders[]` row and builds no exec server). No writer-lock rule: a product exec server refuses every
@@ -1117,13 +1136,8 @@ where
             multi_holder: false,
         };
     };
-    // q90: a product start keeps no NodeWindow rows, so more than one holder still takes two-sync
-    let mut f = OneSyncFallback::of_holders(
-        one_sync,
-        catalog.holder_count(),
-        "the signed catalog",
-        false,
-    );
+    // SEAM-05 INV-IO-01: (q150 P3-2) a product start keeps no window: the membership record, not holders[], decides
+    let mut f = OneSyncFallback::of_membership(catalog.holder_count());
     f.read_versioning(one_sync, &catalog.namespaces(), bound, read)
         .await;
     f
@@ -2097,6 +2111,40 @@ pub(crate) async fn versioning_drain(
     Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE)
         .effect(Effect::None)
         .build())
+}
+
+/// S6.24 V4 (found by nv-stx5): the exec server's gates in front of a PutBucketVersioning, in order. First the
+/// cross-node barrier a DeleteBucket takes (q90 Q3, [`cross_node_barrier`], run here before `rt` is entered, as it
+/// waits on this thread): while another node may still hold answered one-sync PUTs of the bucket, the change is
+/// refused as unavailable before anything is drained or committed, so no ack another member holds is superseded and
+/// dropped under the new versioning. Then [`versioning_drain`] on `rt`. With no background publications (`ack` `None`)
+/// both pass.
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` (effect `none`, retryable, as DeleteBucket's) when the barrier refuses; otherwise
+/// [`versioning_drain`]'s.
+pub(crate) fn versioning_gates(
+    rt: &tokio::runtime::Handle,
+    ack: Option<&BenchAck>,
+    replayed: bool,
+    scope: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<(), NvStxError> {
+    if let Some(a) = ack
+        && !cross_node_barrier(a, scope, bucket)
+    {
+        tracing::warn!(
+            "exec: a bucket versioning change refused uncommitted (retryable): another node's answered one-sync PUTs \
+             of the bucket are not yet published past it"
+        );
+        return Err(
+            NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)
+                .effect(Effect::None)
+                .build(),
+        );
+    }
+    rt.block_on(versioning_drain(ack, replayed, bucket, deadline))
 }
 
 /// E1 (promotion, XO HIGH): the exec server's gate in front of a DeleteBucket. CP-019's emptiness probe reads published

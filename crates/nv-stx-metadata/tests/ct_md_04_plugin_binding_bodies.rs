@@ -119,6 +119,13 @@ fn ct_md_04_states_and_their_couplings() {
         with(DesiredState::Enabled, 0, EffectiveState::Pending, 0),
         with(DesiredState::Enabled, 0, EffectiveState::Active, 0),
         with(DesiredState::Enabled, 0, EffectiveState::Suspended, revoked),
+        // (#2685 L1) a suspended binding the owner disabled keeps its suspension and reason
+        with(
+            DesiredState::Disabled,
+            drain,
+            EffectiveState::Suspended,
+            revoked,
+        ),
         with(DesiredState::Disabled, drain, EffectiveState::Draining, 0),
         with(
             DesiredState::Disabled,
@@ -151,6 +158,28 @@ fn ct_md_04_states_and_their_couplings() {
         (
             with(DesiredState::Disabled, cancel, EffectiveState::Draining, 0),
             "draining with cancel",
+        ),
+        (
+            with(
+                DesiredState::Disabled,
+                cancel,
+                EffectiveState::Suspended,
+                revoked,
+            ),
+            "suspended with cancel",
+        ),
+        (
+            with(
+                DesiredState::Disabled,
+                0,
+                EffectiveState::Suspended,
+                revoked,
+            ),
+            "suspended while disabled without a mode",
+        ),
+        (
+            with(DesiredState::Disabled, drain, EffectiveState::Suspended, 0),
+            "disabled suspended without a reason",
         ),
         (
             with(DesiredState::Enabled, 0, EffectiveState::Disabled, 0),
