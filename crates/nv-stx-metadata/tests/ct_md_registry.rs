@@ -71,7 +71,7 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 146);
+    assert_eq!(toml.len(), 147);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
@@ -82,7 +82,8 @@ fn code_table_equals_toml_registry() {
     // namespace 0x86 JobIdempotencyIndex; q90 namespace 0x1B NodeWindow; P9 9b-1 administrative 0x2B ClusterBootstrap;
     // S6.23 C1 infrastructure 0x21 MemberLease; S6.23 M2 infrastructure 0x22 ClusterMembership; S6.23 infrastructure
     // 0x23 NodeMdCapabilities; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and infrastructure 0x24 DeleteMarkFloor;
-    // S4.2-C administrative 0x2C SystemFirstGrant; S4.19 namespace 0x64 UsageDelta)
+    // S4.2-C administrative 0x2C SystemFirstGrant; S4.19 namespace 0x64 UsageDelta; S3.6 slice 1b administrative 0x2E
+    // NamespaceNameIndex)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -91,7 +92,7 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (74, 36, 28, 8)
+        (74, 36, 29, 8)
     );
 }
 
@@ -218,11 +219,12 @@ fn ct_md_04_every_family_key_fixture() {
     // MemberLease and its key fixture; S6.23 M2 infrastructure 0x22 ClusterMembership and its key fixture; S6.23
     // infrastructure 0x23 NodeMdCapabilities and its key fixture; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and
     // infrastructure 0x24 DeleteMarkFloor and their key fixtures; S4.2-C administrative 0x2C SystemFirstGrant and its
-    // key fixture; S4.19 namespace 0x64 UsageDelta and its key fixture
-    assert_eq!(seen, 162, "fixture set changed or missing");
+    // key fixture; S4.19 namespace 0x64 UsageDelta and its key fixture; S3.6 slice 1b administrative 0x2E
+    // NamespaceNameIndex and its key fixture
+    assert_eq!(seen, 163, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        146,
+        147,
         "every registered family has a validating key fixture"
     );
 }
