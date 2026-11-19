@@ -899,7 +899,7 @@ fn s420p26_a_development_clock_closure_is_never_served_final() {
         row_states(&v)[1],
         (T0 + MINUTE, "closed_with_gaps".to_owned(), true)
     );
-    assert_eq!(row_states(&v)[2].2, false, "a production closure after it");
+    assert!(!row_states(&v)[2].2, "a production closure after it");
     assert_eq!(
         labels_at(&v, T0 + MINUTE),
         [
