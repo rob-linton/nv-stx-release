@@ -125,8 +125,8 @@ pub(crate) struct Values {
     /// `generic` and the bed since S1.23 P3b-2 S6) accepts it (every other build: unknown key, exit 78); ON when absent
     /// (operator ruling q76, 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node
     /// window (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); a product start, which keeps
-    /// no window, still sends every PUT to two-sync with more than one holder in its signed catalog
-    /// (`exec::bench_ack::OneSyncFallback::of_holders`). The start is never refused for it.
+    /// no window, answers one-sync only as the ClusterMembership record's sole ack-capable member (q150 P3-2,
+    /// `exec::bench_ack::OneSyncFallback::of_membership`). The start is never refused for it.
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
