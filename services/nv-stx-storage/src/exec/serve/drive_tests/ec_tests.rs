@@ -1612,7 +1612,16 @@ pub(in crate::exec) async fn on_pools(bed: &Bed) -> Vec<Vec<RecordId>> {
 
 /// The product reclaimer's passes over `bed` (`Reclaimer::run_once`, each pool swept under its own READ and RECLAIM
 /// scopes as `spawn_reclaimer` builds them) until a pass retires and unlinks nothing; the segments unlinked.
-async fn reclaim_passes(bed: &Bed, md: &Mem, r: &crate::exec::reclaim::Reclaimer) -> usize {
+/// Boxed so the large inner future is not awaited by value in the tests (clippy `large_futures`, as #3184).
+fn reclaim_passes<'a>(
+    bed: &'a Bed,
+    md: &'a Mem,
+    r: &'a crate::exec::reclaim::Reclaimer,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + 'a>> {
+    Box::pin(reclaim_passes_inner(bed, md, r))
+}
+
+async fn reclaim_passes_inner(bed: &Bed, md: &Mem, r: &crate::exec::reclaim::Reclaimer) -> usize {
     let mut unlinked = 0;
     for _ in 0..4 {
         let run = r
@@ -7589,7 +7598,16 @@ async fn s412b_m3_a_scrub_context_deletes_nothing_whatever_the_reclaimer_flag() 
 }
 
 /// S4.12b R1d / R1d-2: one reclaimer pass with pool `lost` not open (every other pool's READ and relocation scopes).
-async fn pass_without(
+fn pass_without<'a>(
+    bed: &'a Bed,
+    md: &'a Mem,
+    reclaim: &'a crate::exec::reclaim::Reclaimer,
+    lost: Option<usize>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::exec::reclaim::ReclaimRun> + 'a>> {
+    Box::pin(pass_without_inner(bed, md, reclaim, lost))
+}
+
+async fn pass_without_inner(
     bed: &Bed,
     md: &Mem,
     reclaim: &crate::exec::reclaim::Reclaimer,
@@ -8617,7 +8635,16 @@ async fn s412b_r1i_the_derived_parity_header_is_byte_for_byte_the_one_the_put_wr
 }
 
 /// S4.12b R1i: [`r1h_pass`] over the store `store` (the bed's pools and scopes).
-async fn r1i_pass_on<S: EncodedStore>(
+fn r1i_pass_on<'a, S: EncodedStore>(
+    reclaim: &'a crate::exec::reclaim::Reclaimer,
+    bed: &'a Bed,
+    md: &'a Mem,
+    store: &'a S,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::exec::reclaim::ReclaimRun> + 'a>> {
+    Box::pin(r1i_pass_on_inner(reclaim, bed, md, store))
+}
+
+async fn r1i_pass_on_inner<S: EncodedStore>(
     reclaim: &crate::exec::reclaim::Reclaimer,
     bed: &Bed,
     md: &Mem,
