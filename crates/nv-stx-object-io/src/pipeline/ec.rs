@@ -21,7 +21,8 @@
 //!
 //! Rob q125 (14 November 2026): anything this slice does not code (a body of more records than its publication holds,
 //! one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a sealed
-//! session, a multipart part over one stripe, a node without `m + 2` write pools) is never written as one copy: it is
+//! session, a multipart part of at most the inline size, a node without `m + 2` write pools) is never written as one
+//! copy: it is
 //! written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at debug with its
 //! [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
 //!
@@ -30,9 +31,11 @@
 //! and its even cut, the session's cut, every stripe's descriptor, publication, the GET rebuild and reclaim) takes `k`
 //! from the plan or the descriptor, never from the layout, so every stripe of a multi-stripe body has the same `k'`.
 //!
-//! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is; its stripe rows (the data entries' stripe, the
-//! parity entries and owners, the StripeDescriptor `0x25`) commit with its part (`super::multipart::commit_part`), and
-//! Complete references its manifest unchanged.
+//! S4.12 B1, S4.12b B2: an UploadPart is coded as a whole PUT is, in one stripe or several ([`ec_limits`]' even cut,
+//! over one page too); its stripe rows (the data entries' stripes, the parity entries and owners, one StripeDescriptor
+//! `0x25` per stripe) commit with its part (`super::multipart::commit_part`), or, for a part over one page, each
+//! stripe's with the leaf page of its last data record (as a chunked PUT's chunks do), and Complete references its
+//! manifest unchanged.
 
 use std::sync::Arc;
 
