@@ -373,6 +373,43 @@ impl PoolIdOf for XfsStore {
     }
 }
 
+/// (arm-main-red dc432c77336e) Raises this test process's soft `RLIMIT_NOFILE` to its hard limit, once. Every real
+/// pool a test bed opens holds its directory, lane and segment files, and libtest runs up to `RUST_TEST_THREADS` beds at
+/// once: the aarch64 runner's session, scope and `unshare` all inherit a soft limit of 1024 (hard 1048576, read on the
+/// builder 19 November 2026), where the x86 builders give 65536, so concurrent EC beds ran out of descriptors there
+/// (`EMFILE` in a plain `read_dir`). A harness setting for the test process only: no product code reads it.
+pub(in crate::exec) fn raise_nofile() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let Rlimit { current, maximum } = getrlimit(Resource::Nofile);
+        if current < maximum {
+            // the soft limit may always be raised up to the hard one, unprivileged
+            setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: maximum,
+                    maximum,
+                },
+            )
+            .unwrap();
+        }
+    });
+}
+
+/// The descriptor ceiling a test bed opens its pools under: the hard limit, once any real pool was opened.
+#[test]
+fn a_real_pool_raises_the_test_process_soft_nofile_to_its_hard_limit() {
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let _pool = real_pool("nofile", [0x9E; 16], [0xAE; 16], &ids);
+    let rustix::process::Rlimit { current, maximum } =
+        rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    assert_eq!(
+        current, maximum,
+        "soft {current:?} is the hard limit {maximum:?}"
+    );
+}
+
 /// A real CP-014 store over a fresh plain directory (what `bed_plain_dir` opens) holding the context's namespace
 /// allocation `alloc`, granted under [`CAP`].
 fn real_pool(tag: &str, pool_id: DriveId, alloc: [u8; 16], ids: &Arc<SegIds>) -> (Root, XfsStore) {
@@ -392,6 +429,7 @@ fn real_pool_sized(
     use nv_stx_format::desc::{
         AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
     };
+    raise_nofile();
     let path = std::env::temp_dir().join(format!("nvstx-s627-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(path.join(allocation_dir(&alloc))).unwrap();
