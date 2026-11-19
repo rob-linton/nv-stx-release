@@ -40,6 +40,10 @@ serde_json = { workspace = true }
 # text's SHA-256 digest
 nv-stx-net = { workspace = true }
 aws-lc-rs = { workspace = true }
+# S4.20 P2-4: the billing closer decodes the consumer_read's read time through SEAM-06's ReadTime::from_wire and compares
+# it only through QualifiedNow::definitely_reached (the SEAM-06 owner nv-stx8's Q5 (a), (b)). Pure code, L5 -> L2, no
+# layers.toml row; a workspace path crate, so the lock file gains only this edge and no crate
+nv-stx-locks = { workspace = true }
 
 [dev-dependencies]
 # tests/main_activation.rs: the host end (`HostSession`) of a HELLO with the real binary under socket activation. An
@@ -60,7 +64,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-03", "SEAM-12", "SEAM-16", "SEAM-17", "SEAM-19", "SEAM-20", "SEAM-25"]
+seams-consumed = ["SEAM-03", "SEAM-06", "SEAM-12", "SEAM-16", "SEAM-17", "SEAM-19", "SEAM-20", "SEAM-25"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"

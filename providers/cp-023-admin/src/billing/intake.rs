@@ -17,7 +17,8 @@
 //!      H1): the trim holds its class, so past a trimmed prefix of other classes its read resumes at the first
 //!      retained event, and a page whose first event lies past the cursor is planned and acked like any other. A
 //!      page with `feed_gap` is a defensive path only: warned (one WARN per partition per tick, no retry loop inside
-//!      the tick) and left open, since the read answers no resume point to move a cursor to with its GapRecord.
+//!      the tick) and left open, since the read answers no resume point to move a cursor to with its GapRecord;
+//!    - (S4.20 P2-4) the closer (`super::closer`), when the read covered every partition and applied all of it.
 //! 3. One INFO with namespaces, events, commits and conflicts. No audit row (the nested writes are the dispatch
 //!    audit path's, condition 2).
 //!
@@ -91,22 +92,23 @@ pub const MAX_NAMESPACES_PER_TICK: usize = 64;
 /// The read's byte bound: the dispatch's 1 MiB (storage takes 128 KiB..=4 MiB).
 pub const READ_BYTES: u64 = 1 << 20;
 /// Most rows one cursor read page asks for, and most pages one namespace's cursor read takes.
-const CURSOR_PAGE: u32 = 256;
-const MAX_CURSOR_PAGES: usize = 64;
+pub(super) const CURSOR_PAGE: u32 = 256;
+pub(super) const MAX_CURSOR_PAGES: usize = 64;
 /// Most IntervalUsage keys one point read names (well inside the read's 256 rows and 1 MiB).
 const USAGE_KEYS_PER_READ: usize = 64;
 /// The bytes one commit body may take (the dispatch request bound is 1 MiB; JSON and hex leave this margin).
-const COMMIT_BYTES: usize = 900 << 10;
+pub(super) const COMMIT_BYTES: usize = 900 << 10;
 /// What one write costs of [`COMMIT_BYTES`] besides its hex key and value.
-const WRITE_OVERHEAD: usize = 96;
+pub(super) const WRITE_OVERHEAD: usize = 96;
 /// What one IntervalUsage write costs (its key, value and overhead, hex).
 const USAGE_WRITE_BYTES: usize = 512;
 
-const FAMILY_CURSOR: u8 = 0x14;
+pub(super) const FAMILY_CURSOR: u8 = 0x14;
 const FAMILY_BATCH: u8 = 0x15;
-const FAMILY_USAGE: u8 = 0x16;
-const FAMILY_STATUS: u8 = 0x17;
-const FAMILY_GAP: u8 = 0x1A;
+pub(super) const FAMILY_USAGE: u8 = 0x16;
+pub(super) const FAMILY_STATUS: u8 = 0x17;
+pub(super) const FAMILY_CARRY: u8 = 0x18;
+pub(super) const FAMILY_GAP: u8 = 0x1A;
 
 /// The intake's state across ticks: the namespace cursor and the interval.
 #[derive(Debug)]
@@ -161,11 +163,16 @@ pub struct TickReport {
     pub duplicates: u64,
     /// Events left in the outbox behind a closed interval's hold (module docs).
     pub held: u64,
+    /// (S4.20 P2-4) Intervals the closer closed ([`super::closer`]).
+    pub closed: u64,
+    /// (S4.20 P2-4) Intervals the closer left Closing on a deferral (a capped series read, a negative level, no lent
+    /// gap ID left).
+    pub close_deferred: u64,
 }
 
 /// Why a namespace stops for this tick.
 #[derive(Debug)]
-enum Halt {
+pub(super) enum Halt {
     /// A commit lost its CAS (`MD_CONFLICT`): another tick won.
     Conflict,
     /// A call's outcome is unknown.
@@ -221,6 +228,9 @@ pub fn tick(
         };
         let outcome = ns.run(&mut gap_ids);
         ns.warn_held();
+        // an interval the closer closed before a later stop stays closed: it counts in every outcome
+        report.closed = report.closed.saturating_add(ns.report.closed);
+        ns.report.closed = 0;
         match outcome {
             Ok(()) => merge(&mut report, &ns.report),
             Err(Halt::Conflict | Halt::Unknown) => {
@@ -256,6 +266,8 @@ pub fn tick(
         deferred = report.deferred,
         feed_gaps = report.feed_gaps,
         held = report.held,
+        closed = report.closed,
+        close_deferred = report.close_deferred,
         "billing intake: tick"
     );
     report
@@ -269,6 +281,8 @@ fn merge(into: &mut TickReport, r: &TickReport) {
     into.feed_gaps = into.feed_gaps.saturating_add(r.feed_gaps);
     into.stopped = into.stopped.saturating_add(r.stopped);
     into.duplicates = into.duplicates.saturating_add(r.duplicates);
+    into.closed = into.closed.saturating_add(r.closed);
+    into.close_deferred = into.close_deferred.saturating_add(r.close_deferred);
 }
 
 /// The tick body's lent GapRecordIds (kind 0x009B), in order; none for an empty or unreadable body.
@@ -322,7 +336,7 @@ fn problem_code(r: &DispatchResponse) -> String {
 }
 
 /// One nested call and its 200 answer.
-fn call<T: DeserializeOwned>(
+pub(super) fn call<T: DeserializeOwned>(
     forward: &dyn MetadataForward,
     inner: &DispatchRequest,
 ) -> Result<T, Halt> {
@@ -344,7 +358,7 @@ fn call<T: DeserializeOwned>(
     }
 }
 
-fn to_json<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, Halt> {
+pub(super) fn to_json<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, Halt> {
     serde_json::to_vec(v).map_err(|_| Halt::Failed("a body that does not encode"))
 }
 
@@ -401,13 +415,13 @@ fn list(
 }
 
 /// One namespace's work in one tick.
-struct NamespaceRun<'a> {
+pub(super) struct NamespaceRun<'a> {
     request: &'a DispatchRequest,
     forward: &'a dyn MetadataForward,
     tenant: [u8; 16],
-    namespace: [u8; 16],
-    interval: LedgerInterval,
-    report: TickReport,
+    pub(super) namespace: [u8; 16],
+    pub(super) interval: LedgerInterval,
+    pub(super) report: TickReport,
     /// The read answered a production read time (present, not development): a development-clock closure then counts
     /// as Open (module docs).
     production: bool,
@@ -416,9 +430,9 @@ struct NamespaceRun<'a> {
 }
 
 /// One interval's `0x17` row as a point read answered it: its whole key and, if present, its body and revision.
-struct StatusRow {
-    key: Vec<u8>,
-    stored: Option<(IntervalStatus, u64)>,
+pub(super) struct StatusRow {
+    pub(super) key: Vec<u8>,
+    pub(super) stored: Option<(IntervalStatus, u64)>,
 }
 
 /// A page's plan after the cut (module docs).
@@ -431,7 +445,7 @@ struct Cut {
     held_events: u64,
 }
 
-fn closed_state(s: &IntervalStatus) -> bool {
+pub(super) fn closed_state(s: &IntervalStatus) -> bool {
     matches!(
         s.state,
         interval_state::CLOSED | interval_state::CLOSED_WITH_GAPS
@@ -440,9 +454,11 @@ fn closed_state(s: &IntervalStatus) -> bool {
 
 /// The stored cursors of a namespace and each one's revision.
 #[derive(Default)]
-struct StoredCursors {
-    cursors: Cursors,
+pub(super) struct StoredCursors {
+    pub(super) cursors: Cursors,
     revisions: BTreeMap<CursorKey, u64>,
+    /// (S4.20 P2-4) The closer cursor and its revision, if stored.
+    pub(super) closer: Option<(CloserCursor, u64)>,
 }
 
 /// One cursor's group of writes (module docs).
@@ -496,12 +512,12 @@ impl NamespaceRun<'_> {
         ]
     }
 
-    fn call<T: DeserializeOwned>(&self, op: &str, body: Vec<u8>) -> Result<T, Halt> {
+    pub(super) fn call<T: DeserializeOwned>(&self, op: &str, body: Vec<u8>) -> Result<T, Halt> {
         call(self.forward, &nested(self.request, op, self.chain(), body))
     }
 
     /// `header ‖ family` of `family` under the namespace's tenant.
-    fn header(&self, family: u8) -> Result<Vec<u8>, Halt> {
+    pub(super) fn header(&self, family: u8) -> Result<Vec<u8>, Halt> {
         Ok(
             KeyBuf::administrative(AdminScope::Tenant(self.tenant), family)
                 .map_err(|_| Halt::Failed("a key header"))?
@@ -510,7 +526,7 @@ impl NamespaceRun<'_> {
         )
     }
 
-    fn key(
+    pub(super) fn key(
         &self,
         family: u8,
         build: impl FnOnce(&mut KeyBuf) -> Result<(), Halt>,
@@ -521,7 +537,7 @@ impl NamespaceRun<'_> {
         k.finish().map_err(|_| Halt::Failed("a key"))
     }
 
-    fn cursor_key(&self, c: &CursorKey) -> Result<Vec<u8>, Halt> {
+    pub(super) fn cursor_key(&self, c: &CursorKey) -> Result<Vec<u8>, Halt> {
         let ns = self.namespace;
         self.key(FAMILY_CURSOR, |k| {
             k.id(&ns)
@@ -564,7 +580,7 @@ impl NamespaceRun<'_> {
         })
     }
 
-    fn status_key(&self, interval_start_ms: u64) -> Result<Vec<u8>, Halt> {
+    pub(super) fn status_key(&self, interval_start_ms: u64) -> Result<Vec<u8>, Halt> {
         let ns = self.namespace;
         self.key(FAMILY_STATUS, |k| {
             k.id(&ns)
@@ -574,7 +590,7 @@ impl NamespaceRun<'_> {
         })
     }
 
-    fn gap_key(&self, id: &[u8; 16]) -> Result<Vec<u8>, Halt> {
+    pub(super) fn gap_key(&self, id: &[u8; 16]) -> Result<Vec<u8>, Halt> {
         let ns = self.namespace;
         self.key(FAMILY_GAP, |k| {
             let bad = |_| Halt::Failed("a gap key ID");
@@ -584,7 +600,7 @@ impl NamespaceRun<'_> {
     }
 
     /// The whole SEAM-03 value of `body` under `key`, owned as the key's (the tenant, no namespace).
-    fn write(
+    pub(super) fn write(
         key: &[u8],
         schema_id: u16,
         body: &[u8],
@@ -621,7 +637,7 @@ impl NamespaceRun<'_> {
     }
 
     /// Replace at `revision`, or insert if absent.
-    fn cas(
+    pub(super) fn cas(
         key: &[u8],
         schema_id: u16,
         body: &[u8],
@@ -650,11 +666,19 @@ impl NamespaceRun<'_> {
         for page in &answer.partitions {
             self.partition(page, &stored, gap_ids)?;
         }
-        Ok(())
+        // SEAM-25 INV-BIL-33: (S4.20 P2-4) the closer runs only on a read that covered every partition and applied all
+        // of it: nothing past a bound, no feed gap, no stopped cursor, no deferral and no held event
+        let covered = answer.next_partition.is_none()
+            && answer.partitions.iter().all(|p| !p.more && !p.feed_gap)
+            && self.report.stopped == 0
+            && self.report.deferred == 0
+            && self.report.held == 0
+            && self.report.feed_gaps == 0;
+        super::closer::run(self, covered, answer.read_time.as_ref(), gap_ids)
     }
 
     /// Every cursor row of the namespace, with its revision.
-    fn read_cursors(&self) -> Result<StoredCursors, Halt> {
+    pub(super) fn read_cursors(&self) -> Result<StoredCursors, Halt> {
         let header = self.header(FAMILY_CURSOR)?;
         let mut out = StoredCursors::default();
         let mut after = None;
@@ -718,8 +742,9 @@ impl NamespaceRun<'_> {
             }
             CursorKey::Closer => {
                 // SEAM-25 INV-BIL-03: (S4.20 P2-3) the closer's own cursor is no intake position: checked, then
-                // skipped, never a halt and never a partition or producer cursor
-                CloserCursor::from_record(&c).map_err(|_| bad)?;
+                // kept for the closer (P2-4) only, never a halt and never a partition or producer cursor
+                let cc = CloserCursor::from_record(&c).map_err(|_| bad)?;
+                out.closer = Some((cc, row.revision));
                 return Ok(());
             }
         }
@@ -895,7 +920,10 @@ impl NamespaceRun<'_> {
     }
 
     /// The `0x17` rows of `starts`, read by key (module docs).
-    fn read_status(&self, starts: &BTreeSet<u64>) -> Result<BTreeMap<u64, StatusRow>, Halt> {
+    pub(super) fn read_status(
+        &self,
+        starts: &BTreeSet<u64>,
+    ) -> Result<BTreeMap<u64, StatusRow>, Halt> {
         let keys: Vec<Vec<u8>> = starts
             .iter()
             .map(|s| self.status_key(*s))
@@ -982,7 +1010,7 @@ impl NamespaceRun<'_> {
     }
 
     /// `keys` (whole keys of `family`) read by key, in chunks: one row per key, in order.
-    fn point_read(&self, family: u8, keys: &[Vec<u8>]) -> Result<Vec<RecordRow>, Halt> {
+    pub(super) fn point_read(&self, family: u8, keys: &[Vec<u8>]) -> Result<Vec<RecordRow>, Halt> {
         let hl = self.header(family)?.len();
         let mut out = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(USAGE_KEYS_PER_READ) {
@@ -1242,11 +1270,11 @@ impl NamespaceRun<'_> {
     }
 }
 
-fn encode_cursor(c: &IntakeCursor) -> Result<Vec<u8>, Halt> {
+pub(super) fn encode_cursor(c: &IntakeCursor) -> Result<Vec<u8>, Halt> {
     records::encode_intake_cursor(c).map_err(|_| Halt::Failed("an IntakeCursor body"))
 }
 
-fn encode_gap(g: &GapRecord) -> Result<Vec<u8>, Halt> {
+pub(super) fn encode_gap(g: &GapRecord) -> Result<Vec<u8>, Halt> {
     records::encode_gap_record(g).map_err(|_| Halt::Failed("a GapRecord body"))
 }
 

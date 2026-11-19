@@ -2402,6 +2402,7 @@ dependencies = [
  "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-extension-api",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
  "nv-stx-net",
