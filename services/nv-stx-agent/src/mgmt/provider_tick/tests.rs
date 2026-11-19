@@ -106,7 +106,7 @@ fn nested_of(tick: &DispatchRequest, operation: &str) -> DispatchRequest {
 }
 
 fn tick() -> DispatchRequest {
-    tick_request(&rid(), tick_principal(CP023, &DIGEST, node()))
+    tick_request(&rid(), tick_principal(CP023, &DIGEST, node()), &Lent::new())
 }
 
 /// Runs `nested` through the relay of `tick` under `grant`.
@@ -256,7 +256,11 @@ fn s420_p1b2b_relay_denies_a_declared_but_ungranted_capability() {
     let declared: BTreeSet<&str> = ["outbox.consumer_read", "outbox.consumer_ack"]
         .into_iter()
         .collect();
-    let narrow: [(&str, &[&str]); 1] = [(CP023, &["outbox.consumer_read"])];
+    let narrow = [CeilingRow {
+        instance: CP023,
+        capabilities: &["outbox.consumer_read"],
+        lend: &[],
+    }];
     let g = grant(CP023, &declared, &narrow);
     assert_eq!(g, granted(&["outbox.consumer_read"]));
     let t = tick();
@@ -455,6 +459,7 @@ impl FakeHost {
             plan: Some(TickPlan {
                 tick_s: 5,
                 grant: granted(&TICK_CAPABILITIES),
+                lend: lend_of(CP023, &TICK_CEILING),
             }),
             hold,
             outcome,
@@ -510,6 +515,7 @@ fn run_for(host: &Arc<FakeHost>, for_: Duration) -> Arc<TickCounters> {
         counters: Arc::clone(&counters),
         draw: os_draw(),
         mint: Box::new(crate::mgmt::listener::mint_request_id),
+        lend_draw: Box::new(os_lend),
     };
     let stop = Arc::new(TickStop::default());
     let weak = Arc::downgrade(host);
@@ -562,6 +568,7 @@ fn s420_p1b2b_scheduler_skips_a_provider_that_is_not_running() {
         counters: Arc::clone(&counters),
         draw: os_draw(),
         mint: Box::new(crate::mgmt::listener::mint_request_id),
+        lend_draw: Box::new(os_lend),
     };
     let stop = Arc::new(TickStop::default());
     let (weak, s) = (Arc::downgrade(&host), Arc::clone(&stop));
@@ -714,4 +721,149 @@ fn s420_p1b2b_a_tick_past_its_deadline_is_cancelled_and_the_session_closed() {
     drop(s);
     provider.join().unwrap();
     assert!(storage.forwards.lock().unwrap().is_empty());
+}
+
+// ---- S4.20 P1b-3b2: the lent GapRecordIds
+
+/// The lent IDs of `request`'s body, per kind.
+fn lent_of(request: &DispatchRequest) -> Vec<(u16, Vec<[u8; 16]>)> {
+    let b: TickBody = serde_json::from_slice(&request.body).unwrap();
+    b.lent_ids
+        .into_iter()
+        .map(|l| {
+            let ids = l
+                .ids
+                .iter()
+                .map(|h| <[u8; 16]>::try_from(unhex(h).unwrap()).unwrap())
+                .collect();
+            (l.kind, ids)
+        })
+        .collect()
+}
+
+/// A nested `records.commit` inside `tick` whose one write is a family-0x1A row keyed by `gap_id`.
+fn gap_commit(tick: &DispatchRequest, gap_id: [u8; 16]) -> Vec<u8> {
+    let mut k = nv_stx_metadata::key::KeyBuf::administrative(
+        nv_stx_metadata::key::AdminScope::Tenant([0x11; 16]),
+        0x1A,
+    )
+    .unwrap();
+    k.id(&[0x22; 16]).unwrap().id(&gap_id).unwrap();
+    let body = json!({"writes": [{"family": 0x1A, "key": hex(&k.finish().unwrap()), "value": "00", "kind": "insert"}]});
+    let mut n = nested_of(tick, "records.commit");
+    n.body = serde_json::to_vec(&body).unwrap();
+    n.encode_to_vec()
+}
+
+/// One tick of cp-023's ceiling row, drawn by the production lend draw.
+fn lending_tick() -> (DispatchRequest, Lent) {
+    let lent = draw_lent(lend_of(CP023, &TICK_CEILING), &mut os_lend).unwrap();
+    let t = tick_request(&rid(), tick_principal(CP023, &DIGEST, node()), &lent);
+    (t, lent)
+}
+
+/// nv-stx's SEAM-02/01 YES: cp-023's static row lends exactly 16 IDs of kind 0x009B (GapRecordId) per tick, drawn by the
+/// agent's kernel; each tick the scheduler sends carries 16 fresh, distinct, non-zero ones in its body, and two ticks
+/// carry disjoint batches (never re-lent).
+#[test]
+fn s420_p1b3b2_a_tick_carries_sixteen_fresh_lent_gap_ids_and_two_ticks_disjoint_ones() {
+    assert_eq!(
+        lend_of(CP023, &TICK_CEILING),
+        &[Lend {
+            kind: 0x009B,
+            count: 16,
+            family: 0x1A,
+            component: "gap_id",
+        }]
+    );
+    let host = FakeHost::new(Duration::ZERO, TickOutcome::Done);
+    run_for(&host, Duration::from_millis(400));
+    let sent = host.sent.lock().unwrap();
+    assert!(sent.len() >= 2, "{}", sent.len());
+    let mut seen: BTreeSet<[u8; 16]> = BTreeSet::new();
+    for (_, r, _) in sent.iter() {
+        let lent = lent_of(r);
+        assert_eq!(lent.len(), 1);
+        let (kind, ids) = &lent[0];
+        assert_eq!(*kind, 0x009B);
+        assert_eq!(ids.len(), 16);
+        for id in ids {
+            assert_ne!(id, &[0u8; 16]);
+            assert!(seen.insert(*id), "an ID lent twice");
+        }
+    }
+    assert_eq!(seen.len(), 16 * sent.len());
+}
+
+/// A provider without a lend row (no ceiling row, or a row with an empty lend set) is lent nothing: its tick body
+/// carries no IDs.
+#[test]
+fn s420_p1b3b2_a_provider_without_a_lend_row_gets_none() {
+    assert!(lend_of("cp-005", &TICK_CEILING).is_empty());
+    let lent = draw_lent(lend_of("cp-005", &TICK_CEILING), &mut os_lend).unwrap();
+    assert!(lent.is_empty());
+    let t = tick_request(&rid(), tick_principal("cp-005", &DIGEST, node()), &lent);
+    assert!(t.body.is_empty());
+    let narrow = [CeilingRow {
+        instance: CP023,
+        capabilities: &TICK_CAPABILITIES,
+        lend: &[],
+    }];
+    let bytes = manifest(Some((60, &TICK_CAPABILITIES)));
+    let digest = *nv_stx_package::artifact_digest(&bytes).as_bytes();
+    let plan = plan_from_manifest(CP023, &bytes, &digest, &narrow)
+        .unwrap()
+        .unwrap();
+    assert!(plan.lend.is_empty());
+    let full = plan_from_manifest(CP023, &bytes, &digest, &TICK_CEILING)
+        .unwrap()
+        .unwrap();
+    assert_eq!(full.lend, lend_of(CP023, &TICK_CEILING));
+    // a kind outside the agent marker's set is never drawn
+    assert_eq!(os_lend(0x0090), None);
+    assert!(os_lend(0x009B).is_some());
+}
+
+/// DENY (nv-stx6's lent_ids (1)): a nested commit whose 0x1A write carries a gap ID this tick did not lend (a
+/// fabricated one, or one the previous tick lent) is refused `EXT_CAPABILITY_DENIED` and nothing is forwarded. ALLOW: a
+/// commit with an ID lent in this tick is relayed.
+#[test]
+fn s420_p1b3b2_the_relay_refuses_a_foreign_or_stale_gap_id_and_passes_a_lent_one() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (_, previous_lent) = lending_tick();
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let ids = || {
+        DispatchIds::new(
+            nv_stx_errors::ReconcileRef::Operation { operation_id: 7 },
+            [0; 32],
+        )
+        .unwrap()
+    };
+    let nested = |body: &[u8]| NestedRequest {
+        family: 0,
+        method: METHOD_METADATA_DISPATCH,
+        body,
+        deadline: Duration::from_secs(4),
+        ids: ids(),
+    };
+    let stale = previous_lent[0].1[0];
+    assert!(!lent[0].1.contains(&stale));
+    let storage = Storage::default();
+    {
+        let mut relay = tick_relay(&storage, CP023, &g, &own);
+        for id in [[0x77; 16], stale] {
+            denied(&relay(&DIGEST, nested(&gap_commit(&t, id))));
+        }
+    }
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let ok = gap_commit(&t, lent[0].1[5]);
+    assert!(matches!(
+        relay(&DIGEST, nested(&ok)),
+        NestedAnswer::Respond(Ok(_))
+    ));
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].2, ok);
 }

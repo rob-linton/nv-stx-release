@@ -1247,13 +1247,15 @@ impl ProviderSet {
     /// provider only while the provider is eligible and its running release declares a tick
     /// ([`super::provider_tick`]); its nested `0x0101` calls go to `storage`. Once only.
     pub(crate) fn start_ticks(self: &Arc<Self>, storage: Arc<dyn StorageScc>, node: NodeId) {
-        use super::provider_tick::{TICK_CEILING, TickCounters, TickSchedule, TickStop, os_draw};
+        use super::provider_tick::{
+            TICK_CEILING, TickCounters, TickSchedule, TickStop, os_draw, os_lend,
+        };
         let mut tickers = self.tickers.lock().unwrap_or_else(PoisonError::into_inner);
         if !tickers.is_empty() {
             return;
         }
-        for (instance, _) in TICK_CEILING {
-            let Some(spec) = HOSTED.iter().copied().find(|s| s.instance == instance) else {
+        for row in TICK_CEILING {
+            let Some(spec) = HOSTED.iter().copied().find(|s| s.instance == row.instance) else {
                 continue;
             };
             if !self.hosted.hosts(spec.instance) {
@@ -1269,6 +1271,7 @@ impl ProviderSet {
                 counters: Arc::new(TickCounters::default()),
                 draw: os_draw(),
                 mint: Box::new(super::listener::mint_request_id),
+                lend_draw: Box::new(os_lend),
             };
             let (weak, s) = (Arc::downgrade(self), Arc::clone(&stop));
             match std::thread::Builder::new()

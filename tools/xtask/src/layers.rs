@@ -10091,6 +10091,25 @@ mod tests {
         out
     }
 
+    /// The kind codes of the kernel's `AGENT_PILOT_ISSUED` list in `ids_rs`, each `<X>Kind` resolved through the DM
+    /// registry (S4.20 P1b-3b2).
+    fn agent_pilot_issued(ids_rs: &str, l: &Layers) -> BTreeSet<u16> {
+        let list = ids_rs
+            .split_once("pub const AGENT_PILOT_ISSUED: &[u16] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .expect("ids.rs declares AGENT_PILOT_ISSUED");
+        Regex::new(r"([A-Za-z]+Kind) as IdKind")
+            .unwrap()
+            .captures_iter(list)
+            .map(|c| {
+                let (code, active) = l.kinds.marker(&c[1]).expect("a DM registry kind marker");
+                assert!(active, "{} is retired", &c[1]);
+                code
+            })
+            .collect()
+    }
+
     /// CT-WS-65 (SEAM-01 0.53; SEAM-02 0.29 §3.2): every `[mint.kernel-kinds]` row equals the kernel-issued
     /// single-kind §3.2 rows whose cell names its package or says "kernel-linked services"; storage's row is `"*"`; and
     /// every row's marker is a `pub enum <M> {}` of `crates/nv-stx-kernel/src/ids.rs`, and every such enum has a row.
@@ -10127,13 +10146,21 @@ mod tests {
                 .iter()
                 .map(|c| u16::try_from(parse_code(c).unwrap()).unwrap())
                 .collect();
-            let want: BTreeSet<u16> = doc
+            let mut want: BTreeSet<u16> = doc
                 .iter()
                 .filter(|(_, cell)| {
                     cell.contains(pkg.as_str()) || cell.contains("kernel-linked services")
                 })
                 .map(|(c, _)| *c)
                 .collect();
+            // S4.20 P1b-3b2 (pilot; nv-stx's SEAM-01/02 YES of 19 November 2026): the agent's row also holds the kinds
+            // of its kernel's AGENT_PILOT_ISSUED list (read from ids.rs, resolved through the DM registry), whose
+            // §3.2 row is owed in the docs PR; that list is exactly GapRecordId 0x009B
+            if pkg == "nv-stx-agent" {
+                let pilot = agent_pilot_issued(ids_rs, &l);
+                assert_eq!(pilot, BTreeSet::from([0x009B]), "AGENT_PILOT_ISSUED");
+                want.extend(pilot);
+            }
             assert_eq!(got, want, "{pkg}: [mint.kernel-kinds] vs SEAM-02 §3.2");
         }
         assert_eq!(markers, enums, "every ids.rs marker has a row and back");
@@ -10438,6 +10465,22 @@ mod tests {
             "let s = ids::mint::<Agent, ScopedCapabilityKind>(&mut e)?;",
             "outside its [mint.kernel-kinds]",
         );
+        // S4.20 P1b-3b2 (nv-stx's SEAM-01 YES): the agent draws the GapRecordIds it lends to a tick, and no other BIL kind
+        pass(
+            "nv-stx-agent",
+            "let g = ids::mint::<Agent, GapRecordKind>(&mut e)?;",
+        );
+        for other in [
+            "BillingAccountKind",
+            "UsageCorrectionKind",
+            "BillingContactKind",
+        ] {
+            deny(
+                "nv-stx-agent",
+                &format!("let g = ids::mint::<Agent, {other}>(&mut e)?;"),
+                "outside its [mint.kernel-kinds]",
+            );
+        }
         deny(
             "nv-stx-agent",
             "let r = ids::mint::<Lb, RequestKind>(&mut e)?;",

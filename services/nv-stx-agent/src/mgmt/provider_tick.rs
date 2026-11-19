@@ -19,6 +19,13 @@
 //!   `DispatchRequest` of operation `provider.tick` with a fresh request ID (never replayed: it is minted per tick and
 //!   kept nowhere), the instance's own service principal ([`tick_principal`]: `ServiceIdentity`, no tenant home, node
 //!   authority), no target chain and no idempotency binding. Only host method `0x0101` is listed inside it.
+//! - **Lent IDs.** (S4.20 P1b-3b2; SEAM-02 owner nv-stx's, SEAM-01 owner nv-stx's and SEAM-16 owner nv-stx6's YES of 19
+//!   November 2026) A [`TICK_CEILING`] row's lend set (static agent code; cp-023: 16 of kind 0x009B per tick) is drawn
+//!   fresh for every tick by the agent's kernel (`ids::mint::<Agent, K>`, [`os_lend`]) and carried in the tick body as
+//!   `lent_ids: [{kind, ids[]}]`. The relay refuses a nested `records.commit` write of the row's family whose key
+//!   component is not one of THIS tick's lent IDs (`EXT_CAPABILITY_DENIED`, nothing forwarded), so no ID is fabricated
+//!   or reused across ticks. The batch is dropped with the tick: an unused ID is never carried over or lent again. The
+//!   agent never writes or uses a lent ID itself.
 //! - **The relay.** Every nested `0x0101` must carry the tick's request ID and principal byte for byte, no field 3, no
 //!   field 9, field 14 zero (else a protocol violation, nothing forwarded), and name an operation in the tick grant
 //!   (else `EXT_CAPABILITY_DENIED`, nothing forwarded). A granted one is relayed byte for byte to storage's Metadata
@@ -32,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::rand::SystemRandom;
 use nv_stx_errors::ErrorCode;
 use nv_stx_extension_api::provider_channel::METHOD_TICK;
 use nv_stx_extension_api::provider_channel::host::{
@@ -40,17 +48,57 @@ use nv_stx_extension_api::provider_channel::host::{
 use nv_stx_mgmt_api::dispatch::{
     self, DispatchRequest, METHOD_METADATA_DISPATCH, OPERATION_PROVIDER_TICK, PrincipalContext,
 };
+use nv_stx_kernel::ids::{self, Agent};
+use nv_stx_mgmt_api::provider_records::{
+    LentIds, OPERATION_RECORDS_COMMIT, RecordsCommit, TickBody, hex, unhex,
+};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::extension::manifest::{ExtensionManifest, TICK_CAPABILITIES};
-use nv_stx_types::id::{NodeId, RequestId};
+use nv_stx_types::id::{GapRecordKind, IdKind, NodeId, RequestId};
 use prost::Message as _;
 
 use super::cluster_session::{SccFailure, StorageScc};
+use super::listener::OsEntropy;
+
+/// One kind of IDs the agent's kernel lends to every tick of a provider (S4.20 P1b-3b2; SEAM-02 owner nv-stx's and
+/// SEAM-16 owner nv-stx6's YES of 19 November 2026): `count` fresh IDs of SEAM-02 kind `kind` per tick, and the only
+/// IDs of that kind a nested `records.commit` write of administrative `family` may carry in its key component
+/// `component`. A kind code, a family and a key component name: the agent knows nothing of what the provider does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lend {
+    pub(crate) kind: u16,
+    pub(crate) count: usize,
+    pub(crate) family: u8,
+    pub(crate) component: &'static str,
+}
+
+/// One instance's row of the static tick ceiling.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CeilingRow {
+    pub(crate) instance: &'static str,
+    /// The nested operations a tick may be granted.
+    pub(crate) capabilities: &'static [&'static str],
+    /// The IDs lent to each tick (empty: none).
+    pub(crate) lend: &'static [Lend],
+}
 
 /// The static per-provider tick ceiling (S4.20 P1b-2b, the brief's fallback: no installation grant mechanism exists for
 /// providers): an installation's tick grant is its declared tick capabilities intersected with its row; an instance
-/// with no row is granted nothing. A new row is a reviewed PR.
-pub(crate) const TICK_CEILING: [(&str, &[&str]); 1] = [("cp-023", &TICK_CAPABILITIES)];
+/// with no row is granted nothing and lent nothing. A new row is a reviewed PR.
+///
+/// SEAM-16 INV-EXT-14: (nv-stx6's lent_ids (2)) the lend set is static agent code: no manifest, binding or provider field
+/// can raise it, and a kind outside it is never lent.
+pub(crate) const TICK_CEILING: [CeilingRow; 1] = [CeilingRow {
+    instance: "cp-023",
+    capabilities: &TICK_CAPABILITIES,
+    // 16 GapRecordIds (SEAM-02 0x009B) per tick, the only gap_id a nested write of family 0x1A may carry
+    lend: &[Lend {
+        kind: <GapRecordKind as IdKind>::KIND_CODE,
+        count: 16,
+        family: 0x1A,
+        component: "gap_id",
+    }],
+}];
 
 /// The host methods a tick lists: `0x0101` `metadata.dispatch` only (nv-stx6's (1)c).
 pub(crate) const TICK_HOST_METHODS: [u16; 1] = [METHOD_METADATA_DISPATCH];
@@ -61,29 +109,40 @@ pub(crate) const CAPABILITY_DENIED: &str = "EXT_CAPABILITY_DENIED";
 /// The longest tick deadline, whatever `tick_s` says (the brief: `min(0.8·tick_s, 30 s)`), in time units.
 const MAX_DEADLINE_UNITS: u32 = 30;
 
-/// One installation's tick plan: its period and its granted nested operations (never empty).
+/// One installation's tick plan: its period, its granted nested operations (never empty) and its ceiling row's lend
+/// set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TickPlan {
     /// The manifest's `tick_s`.
     pub(crate) tick_s: u32,
     /// declared ∩ [`TICK_CEILING`].
     pub(crate) grant: BTreeSet<String>,
+    /// The [`TICK_CEILING`] row's lend set (never from the manifest).
+    pub(crate) lend: &'static [Lend],
 }
 
 /// The tick grant of `instance` (module docs): `declared` ∩ `ceiling`'s row for it; empty for an instance with no row.
 pub(crate) fn grant(
     instance: &str,
     declared: &BTreeSet<&str>,
-    ceiling: &[(&str, &[&str])],
+    ceiling: &[CeilingRow],
 ) -> BTreeSet<String> {
     // SEAM-16 INV-EXT-14: the effective set is an intersection; no input adds anything
     ceiling
         .iter()
-        .filter(|(i, _)| *i == instance)
-        .flat_map(|(_, ops)| ops.iter())
+        .filter(|r| r.instance == instance)
+        .flat_map(|r| r.capabilities.iter())
         .filter(|op| declared.contains(*op))
         .map(|op| (*op).to_owned())
         .collect()
+}
+
+/// The lend set of `instance`'s `ceiling` row; empty for an instance with no row.
+pub(crate) fn lend_of(instance: &str, ceiling: &[CeilingRow]) -> &'static [Lend] {
+    ceiling
+        .iter()
+        .find(|r| r.instance == instance)
+        .map_or(&[], |r| r.lend)
 }
 
 /// The tick plan of `instance` from its release's `manifest.json` bytes, checked against the release `digest` it is
@@ -96,7 +155,7 @@ pub(crate) fn plan_from_manifest(
     instance: &str,
     bytes: &[u8],
     digest: &[u8; 32],
-    ceiling: &[(&str, &[&str])],
+    ceiling: &[CeilingRow],
 ) -> Result<Option<TickPlan>, String> {
     if nv_stx_package::digest::artifact_digest(bytes).as_bytes() != digest {
         return Err("manifest.json is not the running release's".to_owned());
@@ -117,7 +176,11 @@ pub(crate) fn plan_from_manifest(
     if grant.is_empty() {
         return Ok(None);
     }
-    Ok(Some(TickPlan { tick_s, grant }))
+    Ok(Some(TickPlan {
+        tick_s,
+        grant,
+        lend: lend_of(instance, ceiling),
+    }))
 }
 
 /// The instance's own service principal for its ticks (nv-stx6's (1)b, condition 1): kind `ServiceIdentity`, no
@@ -151,29 +214,78 @@ pub(crate) fn tick_principal(instance: &str, digest: &[u8; 32], node: NodeId) ->
     }
 }
 
-/// The tick's `DispatchRequest` (module docs): request `id`, the instance's principal, no chain, no idempotency. The
-/// agent has no trusted wall clock (SEAM-06), so the deadline field is the no-wall-clock sentinel, as on every routed
-/// dispatch: the tick is bounded on the agent's monotonic clock by the `DISPATCH` deadline, and storage clamps any
-/// nested deadline to its own cap.
-pub(crate) fn tick_request(id: &RequestId, principal: PrincipalContext) -> DispatchRequest {
+/// One tick's lent IDs: per lend row, the IDs drawn for this tick alone.
+pub(crate) type Lent = Vec<(Lend, Vec<[u8; 16]>)>;
+
+/// The production lend draw: one fresh ID of `kind` from the agent's kernel (`ids::mint::<Agent, K>` over the OS
+/// CSPRNG), for the one kind the agent marker lends; `None` for any other kind or a failed draw.
+pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
+    // SEAM-02 INV-DM-24: a lent ID is drawn by the host's kernel from the CSPRNG, never derived (nv-stx's SEAM-02 YES)
+    if kind == <GapRecordKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, GapRecordKind>(&mut OsEntropy(SystemRandom::new()))
+            .ok()
+            .map(|id| *id.as_bytes());
+    }
+    None
+}
+
+/// One tick's lent IDs (module docs): `count` fresh draws per row of `lend`; `None` if any draw fails.
+pub(crate) fn draw_lent(lend: &[Lend], draw: &mut dyn FnMut(u16) -> Option<[u8; 16]>) -> Option<Lent> {
+    lend.iter()
+        .map(|row| {
+            let ids = (0..row.count)
+                .map(|_| draw(row.kind))
+                .collect::<Option<Vec<_>>>()?;
+            Some((*row, ids))
+        })
+        .collect()
+}
+
+/// The tick's `DispatchRequest` (module docs): request `id`, the instance's principal, no chain, no idempotency, and the
+/// body carrying this tick's `lent` IDs (none: an empty body). The agent has no trusted wall clock (SEAM-06), so the
+/// deadline field is the no-wall-clock sentinel, as on every routed dispatch: the tick is bounded on the agent's
+/// monotonic clock by the `DISPATCH` deadline, and storage clamps any nested deadline to its own cap.
+pub(crate) fn tick_request(id: &RequestId, principal: PrincipalContext, lent: &Lent) -> DispatchRequest {
+    let body = if lent.is_empty() {
+        Vec::new()
+    } else {
+        let b = TickBody {
+            lent_ids: lent
+                .iter()
+                .map(|(row, ids)| LentIds {
+                    kind: row.kind,
+                    ids: ids.iter().map(|i| hex(i)).collect(),
+                })
+                .collect(),
+        };
+        serde_json::to_vec(&b).unwrap_or_default()
+    };
     DispatchRequest {
         request_id: id.as_bytes().to_vec(),
         operation: OPERATION_PROVIDER_TICK.to_owned(),
         principal: Some(principal),
+        body,
         deadline_unix_ms: dispatch::DEADLINE_NO_WALL_CLOCK,
         ..DispatchRequest::default()
     }
 }
 
-/// What the relay compares every nested request of one tick with: the tick's request ID and encoded principal.
+/// What the relay compares every nested request of one tick with: the tick's request ID and encoded principal, and
+/// the IDs it lent (per lend row).
 pub(crate) struct OwnTick {
     request_id: Vec<u8>,
     principal: Vec<u8>,
+    lent: Vec<(Lend, BTreeSet<[u8; 16]>)>,
 }
 
 impl OwnTick {
-    /// The fields of `request`, the tick's own.
+    /// The fields of `request`, the tick's own, which lent nothing.
     pub(crate) fn of(request: &DispatchRequest) -> Self {
+        Self::lending(request, &Lent::new())
+    }
+
+    /// The fields of `request`, the tick's own, which lent `lent`.
+    pub(crate) fn lending(request: &DispatchRequest, lent: &Lent) -> Self {
         Self {
             request_id: request.request_id.clone(),
             principal: request
@@ -181,8 +293,29 @@ impl OwnTick {
                 .as_ref()
                 .map(prost::Message::encode_to_vec)
                 .unwrap_or_default(),
+            lent: lent
+                .iter()
+                .map(|(row, ids)| (*row, ids.iter().copied().collect()))
+                .collect(),
         }
     }
+}
+
+/// Whether every write of a nested `records.commit` `body` that names a lend row's family carries, in the row's key
+/// component, an ID this tick lent for that row (SEAM-16 owner nv-stx6's lent_ids (1)); `Err` names why not.
+fn check_lent(body: &[u8], lent: &[(Lend, BTreeSet<[u8; 16]>)]) -> Result<(), &'static str> {
+    let commit: RecordsCommit =
+        serde_json::from_slice(body).map_err(|_| "a commit body that does not decode")?;
+    for w in &commit.writes {
+        for (row, ids) in lent.iter().filter(|(row, _)| row.family == w.family) {
+            let key = unhex(&w.key).ok_or("a key that is not hex")?;
+            match nv_stx_metadata::families::tuple_id(&key, row.component) {
+                Ok(Some(id)) if ids.contains(&id) => {}
+                _ => return Err("an ID this tick did not lend"),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn hex16(b: &[u8; 16]) -> String {
@@ -240,6 +373,20 @@ pub(crate) fn tick_relay<'a>(
                 operation = %request.operation,
                 request_id = %hex16(&id),
                 "provider tick: a nested call outside the tick grant; refused EXT_CAPABILITY_DENIED"
+            );
+            return NestedAnswer::Respond(Err(CAPABILITY_DENIED));
+        }
+        // SEAM-16 INV-EXT-14: (nv-stx6's lent_ids (1), (3)) a nested commit's write of a lend row's family carries an
+        // ID lent in THIS tick: another tick's (stale) or a fabricated one is refused and nothing is forwarded
+        if request.operation == OPERATION_RECORDS_COMMIT
+            && !own.lent.is_empty()
+            && let Err(why) = check_lent(&request.body, &own.lent)
+        {
+            tracing::warn!(
+                provider = instance,
+                reason = why,
+                request_id = %hex16(&id),
+                "provider tick: a nested commit outside the tick's lent IDs; refused EXT_CAPABILITY_DENIED"
             );
             return NestedAnswer::Respond(Err(CAPABILITY_DENIED));
         }
@@ -439,6 +586,8 @@ pub(crate) struct TickSchedule {
     pub(crate) draw: Draw,
     /// Mints each tick's request ID (production: the agent's own `rq_` mint).
     pub(crate) mint: Box<dyn FnMut() -> Option<RequestId> + Send>,
+    /// Draws one lent ID of a kind (production: [`os_lend`], the agent kernel's mint).
+    pub(crate) lend_draw: Box<dyn FnMut(u16) -> Option<[u8; 16]> + Send>,
 }
 
 impl TickSchedule {
@@ -526,9 +675,22 @@ impl TickSchedule {
             );
             return;
         };
+        // SEAM-16 INV-EXT-14: (nv-stx6's lent_ids (2), (3); nv-stx's SEAM-01 YES) a fresh batch per tick, bounded by the
+        // static ceiling row, dropped with this tick (an unused ID is never carried over or lent again)
+        let Some(lent) = draw_lent(plan.lend, &mut *self.lend_draw) else {
+            tracing::warn!(
+                provider = self.instance,
+                "provider tick: the lent IDs could not be drawn; this tick is skipped"
+            );
+            return;
+        };
         let deadline = deadline_for(self.unit, plan.tick_s);
-        let request = tick_request(&id, tick_principal(self.instance, digest, self.node));
-        let own = OwnTick::of(&request);
+        let request = tick_request(
+            &id,
+            tick_principal(self.instance, digest, self.node),
+            &lent,
+        );
+        let own = OwnTick::lending(&request, &lent);
         // nv-stx6's (1)e: the tick and its outcome on a span (SEAM-18 fields); no audit row per tick
         let span = tracing::info_span!(
             "provider.tick",
