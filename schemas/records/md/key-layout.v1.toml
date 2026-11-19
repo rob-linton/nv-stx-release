@@ -159,5 +159,6 @@ family = [
   { domain = "namespace", tag = 0x1C, name = "UnstampedDeleteMark", tuple = ["bucket_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x24, name = "DeleteMarkFloor", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x2C, name = "SystemFirstGrant", tuple = [], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x64, name = "UsageDelta", tuple = ["scope_kind:u8", "scope_id:id128", "dimension:u16", "commit_id:id128"], shape = "quota-scope", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x2D, name = "SystemRoot", tuple = [], shape = "plain", optional = false, schemas = [] },
 ]

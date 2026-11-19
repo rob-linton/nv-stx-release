@@ -4711,6 +4711,9 @@ pub const FAMILY_QUOTA_RESERVATION: u8 = 0x60;
 pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
 /// The UsageReconciliation family tag (§3.4.4 `0x63`; SEAM-25 OD-BIL-11).
 pub const FAMILY_USAGE_RECONCILIATION: u8 = 0x63;
+/// The UsageDelta family tag (S4.19 metering-on follow-up; the §3.4.4 row follows in the daily docs PR): one metered
+/// growth of an unlimited bucket, keyed by its commit.
+pub const FAMILY_USAGE_DELTA: u8 = 0x64;
 
 /// QuotaReservation `0x60` key of a bucket-scope reservation (§3.4.4: `(scope_kind, scope_id, reservation_id)` with
 /// `scope_kind` `0x04` Bucket): the only scope SEAM-21 slice 2 writes.
@@ -4750,10 +4753,31 @@ impl ReadSetKey for UsageCounterShardKey {
     }
 }
 
-/// SEAM-21 §3.3 `scope_kind` Bucket, the key byte of [`QuotaReservationKey`] and [`UsageCounterShardKey`].
+/// UsageDelta `0x64` key of a bucket-scope delta (`(scope_kind, scope_id, dimension, commit_id)` with `scope_kind`
+/// `0x04` Bucket): one row per metered commit, so two commits never write one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageDeltaKey {
+    pub bucket: BucketId,
+    pub dimension: u16,
+    pub commit: CommitId,
+}
+
+impl ReadSetKey for UsageDeltaKey {
+    const FAMILY: u8 = FAMILY_USAGE_DELTA;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(QUOTA_SCOPE_BUCKET)
+            .id(self.bucket.as_bytes())?
+            .u16(self.dimension)
+            .id(self.commit.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// SEAM-21 §3.3 `scope_kind` Bucket, the key byte of [`QuotaReservationKey`], [`UsageCounterShardKey`] and
+/// [`UsageDeltaKey`].
 const QUOTA_SCOPE_BUCKET: u8 = 0x04;
 
-read_set_key!(QuotaReservationKey, UsageCounterShardKey);
+read_set_key!(QuotaReservationKey, UsageCounterShardKey, UsageDeltaKey);
 
 /// (S3.4, SEAM-21 F7) a scanned QuotaReservation `0x60` key read back, so storage's expiry sweep can range-read its
 /// namespace's reservations (`ScopedRange::lead_byte(0x04)`, the only scope kind this release keys); any other
@@ -4906,6 +4930,74 @@ impl crate::records::quota::UsageCounterShard {
                 .map_err(|_| MdCodecError::ValueMalformed("shard dimension above 0xFFFF"))?,
             shard: u16::try_from(self.shard)
                 .map_err(|_| MdCodecError::ValueMalformed("shard index above 0xFFFF"))?,
+        })
+    }
+}
+
+/// A scanned UsageDelta `0x64` key read back, so a reader sums one bucket's deltas ([`ScopedRange::bucket_deltas`])
+/// and storage's fold pages through its namespace's; any other scope kind is `MD_KEY_MALFORMED`, never read as a
+/// bucket.
+impl ScanKey for UsageDeltaKey {
+    const FAMILY: u8 = FAMILY_USAGE_DELTA;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        if r.byte()? != QUOTA_SCOPE_BUCKET {
+            return Err(MdCodecError::KeyMalformed(
+                "usage delta of a scope this release does not key",
+            )
+            .into());
+        }
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        let dimension = r.u16()?;
+        let commit = CommitId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("commit_id is not a CommitId"))?;
+        Ok(Self {
+            bucket,
+            dimension,
+            commit,
+        })
+    }
+}
+
+impl Record for crate::records::usage_delta::UsageDelta {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_USAGE_DELTA;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::usage_delta::USAGE_DELTA_SCHEMA_VERSION;
+    type Key = UsageDeltaKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::usage_delta::USAGE_DELTA_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<UsageDeltaKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names its scope, dimension and commit, so a delta is stored only under its own key
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::usage_delta::UsageDelta {
+    fn own_key(&self) -> Result<UsageDeltaKey, MdError> {
+        let commit: [u8; 16] = self
+            .commit_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("delta commit_id is not 16 bytes"))?;
+        Ok(UsageDeltaKey {
+            bucket: quota_bucket(self.scope_kind, &self.scope_id)?,
+            dimension: u16::try_from(self.dimension)
+                .map_err(|_| MdCodecError::ValueMalformed("delta dimension above 0xFFFF"))?,
+            commit: CommitId::from_bytes(commit)
+                .map_err(|_| MdCodecError::ValueMalformed("delta commit_id is not a CommitId"))?,
         })
     }
 }
@@ -6358,6 +6450,19 @@ impl ScopedRange<crate::records::quota::UsageCounterShard> {
     /// so a reader sums the shards that exist instead of assuming a shard count.
     #[must_use]
     pub fn bucket_shards(bucket: &BucketId) -> Self {
+        Self {
+            lead_byte: Some(QUOTA_SCOPE_BUCKET),
+            byte_lead_id: Some(*bucket.as_bytes()),
+            ..Self::family()
+        }
+    }
+}
+
+impl ScopedRange<crate::records::usage_delta::UsageDelta> {
+    /// Every UsageDelta `0x64` row of `bucket` in the scope (every dimension and commit present), in key order: a
+    /// bounded prefix scan (`0x04 ‖ bucket_id`), paged with [`Self::after`].
+    #[must_use]
+    pub fn bucket_deltas(bucket: &BucketId) -> Self {
         Self {
             lead_byte: Some(QUOTA_SCOPE_BUCKET),
             byte_lead_id: Some(*bucket.as_bytes()),
