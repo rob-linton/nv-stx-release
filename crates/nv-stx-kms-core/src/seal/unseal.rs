@@ -11,8 +11,12 @@
 //! artifact before calling. An absent or empty store is [`StoreError::Uninitialized`] (`KMS_STATE_CORRUPT`): nothing
 //! here creates one.
 //!
-//! Memory (SEAM-22 INV-KMS-31): ARR lives in a locked arena slot from the moment it is combined and is dropped before
-//! the AuSK's arena exists, so before this returns: the slot is locked before the shares are combined, [`shamir::combine_verified`] accumulates the
+//! U1 peer unseal ([`open_store_from_peer`], [`super::peer_unseal`]) runs the same steps with ARR and the SEKs an
+//! admitted peer sent instead of shares. Under policy `peer_unseal = true` ([`open_store_keep_arr`], and
+//! `open_store_from_peer` with `keep_arr`) the member keeps ARR as [`HeldArr`] instead of dropping it.
+//!
+//! Memory (SEAM-22 INV-KMS-31): ARR lives in a locked arena slot from the moment it is combined and, under
+//! `peer_unseal = false`, is dropped before the AuSK's arena exists, so before this returns: the slot is locked before the shares are combined, [`shamir::combine_verified`] accumulates the
 //! Lagrange sum inside it and checks each candidate against `arr_commitment` where it lies, and no ARR value is
 //! returned or moved (scan: `arr_is_reconstructed_only_in_its_locked_slot`). Outside the slot stay the officer shares
 //! (inputs, zeroized on drop) and one share's per-byte Lagrange products, in registers. Each SEK generation lives, for its whole life in the process, in a slot of one locked, non-dumpable
@@ -116,6 +120,14 @@ impl SekKeys {
         })
     }
 
+    /// The SEK generations held, ascending (public numbers; peer unseal sends each one, SEAM-22 §3.13).
+    pub(crate) fn generations(&self) -> Vec<u32> {
+        let mut g: Vec<u32> = self.older.iter().map(|(g, _)| *g).collect();
+        g.push(self.current.0);
+        g.sort_unstable();
+        g
+    }
+
     /// Test hook: a handle to the arena holding the SEK slots (keeps it mapped after `SekKeys` drops).
     #[cfg(test)]
     pub(crate) fn arena(&self) -> SecretArena {
@@ -173,6 +185,12 @@ pub enum UnsealError {
     Escrow,
     /// No locked arena slot.
     Arena(ArenaError),
+    /// Peer unseal (U1): the transfer's `recovery_generation` is not this member's manifest's.
+    PeerGeneration,
+    /// Peer unseal (U1): the transferred ARR does not match this member's manifest's `arr_commitment`.
+    PeerArr,
+    /// Peer unseal (U1): the transferred SEK generations are not exactly the ones this member's escrows open to.
+    PeerSek,
 }
 
 impl UnsealError {
@@ -198,6 +216,15 @@ impl fmt::Display for UnsealError {
                 f.write_str("an escrow does not open under the reconstructed ARR")
             }
             UnsealError::Arena(e) => write!(f, "{e}"),
+            UnsealError::PeerGeneration => {
+                f.write_str("peer unseal: the transfer is for another recovery generation")
+            }
+            UnsealError::PeerArr => {
+                f.write_str("peer unseal: the transferred ARR does not match arr_commitment")
+            }
+            UnsealError::PeerSek => {
+                f.write_str("peer unseal: the transferred SEKs differ from the escrowed ones")
+            }
         }
     }
 }
@@ -234,11 +261,7 @@ fn unseal_sek_keep_arr(
     m: &UnsealManifest,
     shares: &[Share],
 ) -> Result<(UnsealedSek, (SecretSlot, SecretArena)), UnsealError> {
-    let arr_ctx = ArrCommitContext {
-        authority_id: m.authority_id,
-        authority_epoch: m.epoch,
-        recovery_generation: m.recovery_generation,
-    };
+    let arr_ctx = arr_context(m);
     let check = |cand: &[u8; SECRET_LEN]| verify_commitment(cand, &arr_ctx, &m.arr_commitment);
     // SEAM-22 INV-KMS-31: ARR's slot is locked before any ARR byte exists; refused, unseal reconstructs nothing
     let arena = SecretArena::new(ARENA_BYTES, SECRET_LEN).map_err(UnsealError::Arena)?;
@@ -249,6 +272,27 @@ fn unseal_sek_keep_arr(
         .map_err(UnsealError::Shares)?;
     #[cfg(test)]
     arr_slot.expose(|b| shamir::combine_probe::fire("unseal_sek", "combined", b));
+    let sek = open_escrows(m, &arr_slot, &arena)?;
+    Ok((UnsealedSek { sek, rejected }, (arr_slot, arena)))
+}
+
+/// The context `m`'s `arr_commitment` binds ARR to.
+fn arr_context(m: &UnsealManifest) -> ArrCommitContext {
+    ArrCommitContext {
+        authority_id: m.authority_id,
+        authority_epoch: m.epoch,
+        recovery_generation: m.recovery_generation,
+    }
+}
+
+/// Opens every SEK escrow of `m` under the ARR in `arr_slot`, each straight into a slot of a new SEK arena, and the
+/// canary escrow into a slot of `arena` (each checked against its commitment; the canary dropped), and returns the SEK
+/// generations. ARR's own check against `arr_commitment` is the caller's.
+fn open_escrows(
+    m: &UnsealManifest,
+    arr_slot: &SecretSlot,
+    arena: &SecretArena,
+) -> Result<SekKeys, UnsealError> {
     // SEAM-22 INV-KMS-31: the SEK arena is locked before any SEK byte exists here; refused, unseal holds no SEK
     let sek_arena = SekKeys::arena_for(m.sek_escrows.len()).map_err(UnsealError::Arena)?;
     // SEAM-22 INV-KMS-41: ARR opens only EscrowContext material, here the SEK and the canary
@@ -294,16 +338,98 @@ fn unseal_sek_keep_arr(
     drop(canary);
     generations.sort_by_key(|(g, _)| *g);
     let current = generations.pop().ok_or(UnsealError::Escrow)?;
-    Ok((
-        UnsealedSek {
-            sek: SekKeys {
-                current,
-                older: generations,
-            },
-            rejected,
-        },
-        (arr_slot, arena),
-    ))
+    Ok(SekKeys {
+        current,
+        older: generations,
+    })
+}
+
+/// ARR as an unsealed member keeps it while policy `peer_unseal` is true (SEAM-22 OD-KMS-05 (a); U1 peer unseal,
+/// §3.13-§3.14; XO ruling of 18 November 2026, which limits the 10 November drop ruling to `peer_unseal = false`): its
+/// own locked, non-dumpable arena slot, lent only to closures in this crate, zeroized when this drops (the member
+/// drops it on seal and at exit). It is used only for escrow unwraps and for `UNSEAL_TRANSFER` to an admitted,
+/// committed member (INV-KMS-31, INV-KMS-41).
+pub struct HeldArr {
+    slot: SecretSlot,
+    recovery_generation: u64,
+    /// The member's SEK generations (the store's own source, shared, never copied): what a transfer sends with ARR.
+    sek: Arc<SekKeys>,
+}
+
+impl fmt::Debug for HeldArr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-22 INV-KMS-30: no key byte is ever printed
+        f.debug_struct("HeldArr")
+            .field("recovery_generation", &self.recovery_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: holds ARR (S5); Debug shows only the public generation
+impl nv_stx_telemetry::scope::NeverEmit for HeldArr {}
+
+impl HeldArr {
+    /// The `RecoveryGeneration` of the manifest ARR was checked against.
+    pub fn recovery_generation(&self) -> u64 {
+        self.recovery_generation
+    }
+
+    /// The member's SEK generations, sent with ARR.
+    pub(crate) fn sek(&self) -> &SekKeys {
+        &self.sek
+    }
+
+    /// Lends ARR to `f`; `false` when the slot is not exactly one ARR long (then `f` does not run).
+    pub(crate) fn lend(&self, f: impl FnOnce(&[u8; SECRET_LEN])) -> bool {
+        self.slot
+            .expose(|b| <&[u8; SECRET_LEN]>::try_from(b).map(f).is_ok())
+            .unwrap_or(false)
+    }
+
+    /// Test hook: the arena holding ARR's slot and the slot's index.
+    #[cfg(test)]
+    pub(crate) fn arena_slot(&self) -> (SecretArena, usize) {
+        (self.slot.arena(), self.slot.index())
+    }
+}
+
+/// ARR and SEK generations received in an `UNSEAL_TRANSFER` from an admitted peer, each in a slot of one locked arena
+/// ([`super::peer_unseal::receive_transfer`] decodes them straight there).
+pub struct PeerArr {
+    pub(crate) arr: SecretSlot,
+    /// The arena of `arr` and the SEK slots.
+    pub(crate) arena: SecretArena,
+    pub(crate) recovery_generation: u64,
+    pub(crate) seks: Vec<(u32, SecretSlot)>,
+}
+
+impl fmt::Debug for PeerArr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-22 INV-KMS-30: no key byte is ever printed
+        f.debug_struct("PeerArr")
+            .field("recovery_generation", &self.recovery_generation)
+            .field(
+                "sek_generations",
+                &self.seks.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: holds ARR and SEKs (S5); Debug shows only public generations
+impl nv_stx_telemetry::scope::NeverEmit for PeerArr {}
+
+/// Whether two equal-length secrets are equal, reading every byte whatever differs.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Where ARR comes from for [`open_store_arr`].
+enum ArrIn<'a> {
+    /// k officers' shares (U2).
+    Shares(&'a [Share]),
+    /// An admitted peer's transfer (U1).
+    Peer(PeerArr),
 }
 
 /// An unsealed, opened state store.
@@ -341,6 +467,44 @@ pub fn open_store(
     open_store_keys(dir, opts, pinned, manifest, shares).map(|(opened, _keys)| opened)
 }
 
+/// [`open_store`] under policy `peer_unseal = true` (SEAM-22 OD-KMS-05 (a)): the same steps, and ARR is kept in its
+/// locked slot as [`HeldArr`] instead of dropped, so this member can serve U1 peer unseal ([`HeldArr`]'s rules).
+///
+/// # Errors
+/// As [`open_store`].
+pub fn open_store_keep_arr(
+    dir: &Path,
+    opts: &OpenOptions,
+    pinned: &[PinnedKey<'_>],
+    manifest: &UnsealManifest,
+    shares: &[Share],
+) -> Result<(UnsealedStore, HeldArr), UnsealError> {
+    let (opened, _keys, held) =
+        open_store_arr(dir, opts, pinned, manifest, ArrIn::Shares(shares), true)?;
+    held.map(|h| (opened, h)).ok_or(UnsealError::Escrow)
+}
+
+/// U1 peer unseal, the receiving side (SEAM-22 §3.13-§3.14): opens the state store in `dir` with the ARR and SEKs an
+/// admitted peer sent ([`super::peer_unseal::receive_transfer`]) instead of officer shares. The transfer must be for
+/// this member's manifest's recovery generation; its ARR must match the manifest's `arr_commitment` and open the
+/// canary; and its SEK generations must be exactly the ones this member's own escrows open to, byte for byte. Then the
+/// store opens as at [`open_store`]. `keep_arr` is policy `peer_unseal`: true keeps ARR as [`HeldArr`].
+///
+/// # Errors
+/// [`UnsealError::PeerGeneration`], [`UnsealError::PeerArr`], [`UnsealError::PeerSek`], or [`open_store`]'s refusals
+/// other than the share ones.
+pub fn open_store_from_peer(
+    dir: &Path,
+    opts: &OpenOptions,
+    pinned: &[PinnedKey<'_>],
+    manifest: &UnsealManifest,
+    transfer: PeerArr,
+    keep_arr: bool,
+) -> Result<(UnsealedStore, Option<HeldArr>), UnsealError> {
+    open_store_arr(dir, opts, pinned, manifest, ArrIn::Peer(transfer), keep_arr)
+        .map(|(opened, _keys, held)| (opened, held))
+}
+
 /// [`open_store`], also returning the store's SEK source (the crate's memory tests read its arena).
 fn open_store_keys(
     dir: &Path,
@@ -349,6 +513,74 @@ fn open_store_keys(
     manifest: &UnsealManifest,
     shares: &[Share],
 ) -> Result<(UnsealedStore, Arc<SekKeys>), UnsealError> {
+    open_store_arr(dir, opts, pinned, manifest, ArrIn::Shares(shares), false)
+        .map(|(opened, keys, _held)| (opened, keys))
+}
+
+/// ARR from `arr` checked and in its locked slot (with its arena), with the SEK generations it opens and the shares it
+/// rejected.
+fn arr_and_sek(
+    manifest: &UnsealManifest,
+    arr: ArrIn<'_>,
+) -> Result<(SecretSlot, SecretArena, SekKeys, Vec<u8>), UnsealError> {
+    match arr {
+        ArrIn::Shares(shares) => {
+            let (unsealed, (slot, arena)) = unseal_sek_keep_arr(manifest, shares)?;
+            Ok((slot, arena, unsealed.sek, unsealed.rejected))
+        }
+        ArrIn::Peer(t) => {
+            if t.recovery_generation != manifest.recovery_generation {
+                return Err(UnsealError::PeerGeneration);
+            }
+            let ctx = arr_context(manifest);
+            // SEAM-22 INV-KMS-14: a peer's ARR is used only if it is the authority's (its commitment), as officers'
+            // shares are
+            let ok = t
+                .arr
+                .expose(|b| {
+                    <&[u8; SECRET_LEN]>::try_from(b)
+                        .is_ok_and(|a| verify_commitment(a, &ctx, &manifest.arr_commitment))
+                })
+                .unwrap_or(false);
+            if !ok {
+                return Err(UnsealError::PeerArr);
+            }
+            // the canary and every SEK escrow open under it here (a canary that does not open is Escrow)
+            let canary_arena =
+                SecretArena::new(ARENA_BYTES, SECRET_LEN).map_err(UnsealError::Arena)?;
+            let sek = open_escrows(manifest, &t.arr, &canary_arena)?;
+            // SEAM-22 INV-KMS-10: the SEKs sent must be exactly the ones this member's own escrows hold
+            let want = sek.generations();
+            let mut got: Vec<u32> = t.seks.iter().map(|(g, _)| *g).collect();
+            got.sort_unstable();
+            if got != want {
+                return Err(UnsealError::PeerSek);
+            }
+            for (g, slot) in &t.seks {
+                let mut same = false;
+                let lent = sek.with_generation(*g, &mut |mine| {
+                    same = slot
+                        .expose(|theirs| same_secret(theirs, mine))
+                        .unwrap_or(false);
+                });
+                if !(lent && same) {
+                    return Err(UnsealError::PeerSek);
+                }
+            }
+            Ok((t.arr, t.arena, sek, Vec::new()))
+        }
+    }
+}
+
+/// The open steps shared by U2 (officer shares) and U1 (a peer's transfer); `keep_arr` returns ARR as [`HeldArr`].
+fn open_store_arr(
+    dir: &Path,
+    opts: &OpenOptions,
+    pinned: &[PinnedKey<'_>],
+    manifest: &UnsealManifest,
+    arr_in: ArrIn<'_>,
+    keep_arr: bool,
+) -> Result<(UnsealedStore, Arc<SekKeys>, Option<HeldArr>), UnsealError> {
     // SEAM-22 INV-KMS-29: Meta is authenticated by a pinned AuSK key and the floor checked before any unseal step
     let meta = Store::verify_sealed(dir, opts, pinned).map_err(|e| match e {
         // SEAM-22 INV-KMS-06: an absent or emptied store is refused as Store::open refuses it, never re-created
@@ -365,8 +597,8 @@ fn open_store_keys(
     if manifest.authority_id.0 != *opts.authority_id.as_bytes() {
         return Err(UnsealError::AuthorityMismatch);
     }
-    let (unsealed, (arr, arr_arena)) = unseal_sek_keep_arr(manifest, shares)?;
-    let keys = Arc::new(unsealed.sek);
+    let (arr, arr_arena, sek_keys, rejected) = arr_and_sek(manifest, arr_in)?;
+    let keys = Arc::new(sek_keys);
     let sek: Arc<dyn SekSource> = keys.clone();
     // SEAM-22 INV-KMS-36: the NRKs open only through ARR → NSK, here, while ARR is alive; a root that does not open
     // refuses unseal (fail closed)
@@ -379,9 +611,22 @@ fn open_store_keys(
         manifest.recovery_generation,
     )
     .map_err(UnsealError::Store)?;
-    // SEAM-22 INV-KMS-31: ARR is dropped before the AuSK's arena exists and before open_store returns (XO ruling,
-    // 10 November 2026)
-    drop((arr, arr_arena));
+    drop(arr_arena);
+    // SEAM-22 INV-KMS-31: under policy `peer_unseal = false` ARR is dropped before the AuSK's arena exists and before
+    // open_store returns (XO ruling of 10 November 2026). Under `peer_unseal = true` (OD-KMS-05 (a), the default; XO
+    // ruling of 18 November 2026) the member keeps ARR in this locked, non-dumpable slot as HeldArr, lent only to
+    // closures and zeroized on seal or exit, for escrow unwraps and UNSEAL_TRANSFER to an admitted, committed member
+    // only (INV-KMS-41)
+    let held = if keep_arr {
+        Some(HeldArr {
+            slot: arr,
+            recovery_generation: manifest.recovery_generation,
+            sek: keys.clone(),
+        })
+    } else {
+        drop(arr);
+        None
+    };
     let arena = SecretArena::new(ARENA_BYTES, AUSK_SLOT_LEN).map_err(UnsealError::Arena)?;
     let signer =
         Store::unseal_ausk(dir, opts, pinned, sek.as_ref(), &arena).map_err(UnsealError::Store)?;
@@ -393,9 +638,10 @@ fn open_store_keys(
         UnsealedStore {
             store,
             applied,
-            rejected: unsealed.rejected,
+            rejected,
             roots,
         },
         keys,
+        held,
     ))
 }

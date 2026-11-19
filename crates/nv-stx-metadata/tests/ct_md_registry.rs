@@ -82,7 +82,7 @@ fn code_table_equals_toml_registry() {
     // namespace 0x86 JobIdempotencyIndex; q90 namespace 0x1B NodeWindow; P9 9b-1 administrative 0x2B ClusterBootstrap;
     // S6.23 C1 infrastructure 0x21 MemberLease; S6.23 M2 infrastructure 0x22 ClusterMembership; S6.23 infrastructure
     // 0x23 NodeMdCapabilities; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and infrastructure 0x24 DeleteMarkFloor;
-    // S4.19 namespace 0x64 UsageDelta)
+    // S4.2-C administrative 0x2C SystemFirstGrant; S4.19 namespace 0x64 UsageDelta)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -91,7 +91,7 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (74, 36, 27, 8)
+        (74, 36, 28, 8)
     );
 }
 
@@ -217,8 +217,9 @@ fn ct_md_04_every_family_key_fixture() {
     // key fixture; P9 9b-1 administrative 0x2B ClusterBootstrap and its key fixture; S6.23 C1 infrastructure 0x21
     // MemberLease and its key fixture; S6.23 M2 infrastructure 0x22 ClusterMembership and its key fixture; S6.23
     // infrastructure 0x23 NodeMdCapabilities and its key fixture; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and
-    // infrastructure 0x24 DeleteMarkFloor and their key fixtures; S4.19 namespace 0x64 UsageDelta and its key fixture
-    assert_eq!(seen, 161, "fixture set changed or missing");
+    // infrastructure 0x24 DeleteMarkFloor and their key fixtures; S4.2-C administrative 0x2C SystemFirstGrant and its
+    // key fixture; S4.19 namespace 0x64 UsageDelta and its key fixture
+    assert_eq!(seen, 162, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
         145,
