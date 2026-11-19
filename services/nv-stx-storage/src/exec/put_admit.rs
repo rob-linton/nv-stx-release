@@ -209,7 +209,7 @@ pub(crate) struct GateRead<const N: usize> {
 pub(crate) type PutRead = GateRead<3>;
 
 /// A CompleteMultipartUpload's read: the `object.pre-publish` plan.
-pub(crate) type CompleteRead = GateRead<1>;
+pub(crate) type CompleteRead = GateRead<4>;
 
 /// (S3.4 T5, SEAM-21 INV-ADM-48) One records read for `hooks` and, when a plan runs a binding's worker, one of the
 /// bucket's `plugin_jobs` slots, taken before any worker call or staged byte and held by the caller until its
@@ -322,6 +322,12 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
 /// assembled or published. The caller holds the returned slot until the Complete's publication ends; dropping it
 /// returns the slot on every exit.
 ///
+/// S3.3 (review M1 of #3262, the XO's MAJOR): the same read gives the bucket's `put.admit`, `put.inspect` and
+/// `multipart.part-ready` plans. [`create_upload_resolved`] refused the upload's create while any of them ran, so the
+/// gate set the upload was created under had none; if one runs now, a binding was added after the create and its
+/// required gate never saw this upload's bytes. The Complete is refused exactly as such a create is (`EXT_UNSUPPORTED`,
+/// or the plan's own refusal), before anything is assembled or published, never completed past the gate.
+///
 /// # Errors
 /// The refusal's status and registered code.
 pub(crate) fn complete_pre_publish_resolved<'r, M: MetadataAuthority>(
@@ -330,8 +336,36 @@ pub(crate) fn complete_pre_publish_resolved<'r, M: MetadataAuthority>(
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = CompleteRead>>) -> CompleteRead,
     ctx: &RequestContext,
 ) -> Result<(Option<PrePublishGate>, Option<JobSlot<'r>>), (RpcStatus, ErrorCode)> {
-    let ([pre], slot) = plans_and_slot(resolver, md, block_on, ctx, [binding_gate::PRE_PUBLISH])?;
+    let ([admit, inspect, part, pre], slot) = plans_and_slot(
+        resolver,
+        md,
+        block_on,
+        ctx,
+        [
+            binding_gate::PUT_ADMIT,
+            binding_gate::PUT_INSPECT,
+            binding_gate::PART_READY,
+            binding_gate::PRE_PUBLISH,
+        ],
+    )?;
+    unhosted_on_uploads([admit.0, inspect.0, part.0])?;
     Ok((pre_publish_of(resolver, pre)?, slot))
+}
+
+/// S3.3: whether an upload may be created or completed under `plans`, the bucket's `put.admit`, `put.inspect` and
+/// `multipart.part-ready` plans, none of which runs on an upload's parts on a resolving host yet: `Err` with the first
+/// plan's own refusal, else `EXT_UNSUPPORTED` (`NotImplemented` 501) when one runs (a required gate never disappears
+/// from the pipeline, SEAM-16 INV-EXT-18).
+fn unhosted_on_uploads(plans: [Plan; 3]) -> Result<(), (RpcStatus, ErrorCode)> {
+    let mut out = Ok(());
+    for plan in plans {
+        match plan {
+            Plan::NoRecords | Plan::Empty => {}
+            Plan::Refuse(c) => return Err((RpcStatus::Failed, c)),
+            Plan::Run => out = Err((RpcStatus::Failed, ext::EXT_UNSUPPORTED)),
+        }
+    }
+    out
 }
 
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
@@ -362,15 +396,7 @@ pub(crate) fn create_upload_resolved<M: MetadataAuthority, R>(
     )?;
     // S3.3: a bound put.inspect or multipart.part-ready gate has no hosted runner on a multipart upload either, so it
     // refuses the create exactly as put.admit does; a refusal wins over EXT_UNSUPPORTED, read in hook order
-    let mut out = Ok(());
-    for (plan, _) in plans {
-        match plan {
-            Plan::NoRecords | Plan::Empty => {}
-            Plan::Refuse(c) => return Err((RpcStatus::Failed, c)),
-            Plan::Run => out = Err((RpcStatus::Failed, ext::EXT_UNSUPPORTED)),
-        }
-    }
-    out.map(|()| create())
+    unhosted_on_uploads(plans.map(|(plan, _)| plan)).map(|()| create())
 }
 
 /// (S2.7 3e) A GET's `get.admit` on a resolving host, on the resolved version's `view`: the bucket's records decide,

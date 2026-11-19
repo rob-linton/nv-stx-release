@@ -900,3 +900,62 @@ fn s33_g6_a_required_put_admit_gate_needs_its_receipt_for_the_candidate() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// S3.3 (review M1 of #3262, the XO's MAJOR): an upload created on an unbound bucket, which then gains a required
+/// `put.admit` binding, is never completed past that gate.
+/// - DENY: create (allowed, nothing bound), bind put.admit, then the Complete is refused `EXT_UNSUPPORTED` before any
+///   gate, slot or publication; the same for a put.inspect or part-ready binding added after the create.
+/// - ALLOW: create and Complete with no binding change completes (no gate, no slot); a binding to object.pre-publish
+///   alone still completes through its gate.
+#[test]
+fn s33_m1_a_complete_after_a_binding_was_added_to_its_upload_s_bucket_is_refused() {
+    let root = scratch("s33-m1");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let complete = |mem: &Mem| {
+        complete_pre_publish_resolved(&r, mem, |f| block_on(f), &ctx)
+            .map(|(g, s)| (g.is_some(), s.is_some()))
+    };
+
+    // ALLOW: no binding change between the create and the Complete
+    let mem = Mem::default();
+    seed(&mem, &ctx, BUCKET, &[]);
+    assert_eq!(create(&mem, &ctx), Ok(true));
+    assert_eq!(complete(&mem), Ok((false, false)));
+
+    // DENY: a required gate bound after the create refuses the Complete
+    for hook in [PUT, 2, 4] {
+        let mem = Mem::default();
+        seed(&mem, &ctx, BUCKET, &[]);
+        assert_eq!(create(&mem, &ctx), Ok(true), "created unbound");
+        let mut b = binding(1, BUCKET, release, &[hook], true);
+        if hook == 2 {
+            // put.inspect offers the streaming mode only
+            b.subscriptions[0].mode = HookMode::Streaming as i32;
+        }
+        seed(&mem, &ctx, BUCKET, &[b]);
+        assert_eq!(
+            complete(&mem),
+            Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_UNSUPPORTED)),
+            "hook {hook}"
+        );
+    }
+    assert!(
+        launches.lock().unwrap().is_empty(),
+        "no refused Complete launched a worker"
+    );
+
+    // ALLOW: a binding to object.pre-publish alone, added after the create, still completes through its gate
+    let mem = Mem::default();
+    seed(&mem, &ctx, BUCKET, &[]);
+    assert_eq!(create(&mem, &ctx), Ok(true));
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PRE], true)],
+    );
+    assert_eq!(complete(&mem), Ok((true, true)));
+    let _ = std::fs::remove_dir_all(&root);
+}
