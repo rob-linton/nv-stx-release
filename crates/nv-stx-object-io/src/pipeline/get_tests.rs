@@ -5735,7 +5735,10 @@ async fn s629p_held_gets_fill_every_stream_and_the_holders_name_their_state_and_
 async fn s629p_aborted_gets_hold_their_streams_draining_until_their_reads_end() {
     use crate::pipeline::read::{StreamState, sites};
     let pause = Duration::from_millis(800);
-    let w = world_with(16, 2);
+    let mut w = world_with(16, 2);
+    // this test pins the holder snapshot of a refusal while slots drain: the open does not wait for the drain here
+    // (the wait is `s629p_a_get_against_a_full_table_with_a_draining_slot_waits_for_it_and_is_served`)
+    w.engine.drain_wait = Duration::ZERO;
     let ctx = context(NS_A, BUCKET);
     let bytes = data(25_000, 8);
     put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
@@ -5806,6 +5809,173 @@ async fn s629p_aborted_gets_hold_their_streams_draining_until_their_reads_end() 
     // PRESERVE: the next GET reads the object
     *w.store.read_pause.lock().unwrap() = None;
     let mut next = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut next).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+// ---- s629p fix: a GET open waits for a draining stream slot instead of answering 503 at once
+
+/// Opens a GET of `key` on `w`, lets it submit its read-ahead and start its store reads (its first window does not
+/// arrive within 50 ms, the store's `read_pause` holding it), then drops it as an aborted client's GET is dropped: its
+/// slot drains until those reads end.
+async fn abort_mid_read(w: &World, ctx: &Arc<RequestContext>, key: &[u8]) -> Instant {
+    let mut s = open(w, ctx, &whole(key)).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), s.next())
+            .await
+            .is_err(),
+        "the read is still in progress"
+    );
+    drop(s);
+    Instant::now()
+}
+
+/// s629p fix: a GET that finds every stream slot taken, one of them draining (an aborted GET's store read still runs),
+/// waits for that slot to settle and is served; it is never refused, and it gets the slot only once the drain ended
+/// (not early). A second GET at the same time is refused at once: one slot drains, so one caller may wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s629p_a_get_against_a_full_table_with_a_draining_slot_waits_for_it_and_is_served() {
+    use crate::pipeline::read::sites;
+    let pause = Duration::from_millis(400);
+    let mut w = world_with(16, 1);
+    w.engine.drain_wait = Duration::from_secs(10);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 11);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    *w.store.read_pause.lock().unwrap() = Some(pause);
+    let aborted = abort_mid_read(&w, &ctx, b"obj").await;
+    let h = w.engine.stream_holders();
+    assert_eq!(
+        (h.streams, h.free, h.draining),
+        (1, 0, 1),
+        "a full table, one slot draining"
+    );
+    let (waited, second) = tokio::join!(
+        async {
+            let got = open(&w, &ctx, &whole(b"obj")).await;
+            (got, aborted.elapsed())
+        },
+        async {
+            // DENY (waiters bounded): one slot drains and one caller already waits for it
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let at = Instant::now();
+            let got = open(&w, &ctx, &whole(b"obj")).await;
+            (got.map(|_| ()), at.elapsed())
+        }
+    );
+    let (got, held) = waited;
+    let mut s = got.expect("the GET waited for the drain and was never refused");
+    assert!(
+        held >= pause / 2,
+        "it got the slot only once the in-progress read ended ({held:?}), not early"
+    );
+    assert!(held < pause * 4, "and soon after the drain ({held:?})");
+    let h = w.engine.stream_holders();
+    assert_eq!((h.acquired_total, h.released_total), (2, 1));
+    assert_eq!(h.last_release.map(|s| s.site), Some(sites::DRAIN_EMIT));
+    let (second, second_took) = second;
+    assert!(matches!(second, Err(GetError::Backpressure)), "{second:?}");
+    assert!(
+        second_took < pause / 4,
+        "the caller beyond the draining slots is refused at once ({second_took:?})"
+    );
+    // PRESERVE: the GET that waited reads the object
+    *w.store.read_pause.lock().unwrap() = None;
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// s629p fix, DENY: the true reserve-exhausted case is unchanged. Every stream slot serves a live GET (none drains), so
+/// a new GET is refused `Backpressure` (`ERR_RESERVE_EXHAUSTED`) at once, never after the drain wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s629p_a_full_table_with_every_stream_serving_is_refused_at_once() {
+    let mut w = world_with(8, 2);
+    w.engine.drain_wait = Duration::from_secs(10);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 12);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    let a = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let b = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let h = w.engine.stream_holders();
+    assert_eq!((h.free, h.serving(), h.draining), (0, 2, 0));
+    let at = Instant::now();
+    let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+    let took = at.elapsed();
+    assert!(matches!(e, GetError::Backpressure), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_RESERVE_EXHAUSTED);
+    assert!(took < Duration::from_secs(1), "refused at once ({took:?})");
+    drop((a, b));
+}
+
+/// s629p fix: the wait is bounded. A drain longer than the bound gives the same refusal (`Backpressure`) about one
+/// bound after the open, not at once and not at the drain's end; the slot is still freed by the drain afterwards, and
+/// the next GET reads (the refused waiter left nothing reserved).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s629p_a_drain_longer_than_the_bound_is_refused_after_the_bound() {
+    let pause = Duration::from_millis(1_500);
+    let bound = Duration::from_millis(150);
+    let mut w = world_with(16, 1);
+    w.engine.drain_wait = bound;
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 13);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    *w.store.read_pause.lock().unwrap() = Some(pause);
+    abort_mid_read(&w, &ctx, b"obj").await;
+    let at = Instant::now();
+    let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
+    let took = at.elapsed();
+    assert!(matches!(e, GetError::Backpressure), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_RESERVE_EXHAUSTED);
+    assert!(
+        took >= bound && took < pause / 2,
+        "refused after about the bound ({took:?}), not at the drain's end"
+    );
+    assert_eq!(
+        w.engine.stream_holders().draining,
+        1,
+        "the slot still drains"
+    );
+    // PRESERVE: the drain frees the slot, and the next GET takes it with no wait
+    until_streams_free(&w, 1).await;
+    *w.store.read_pause.lock().unwrap() = None;
+    let at = Instant::now();
+    let mut next = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(
+        at.elapsed() < bound,
+        "nothing left reserved for the refused waiter"
+    );
+    let d = drain(&mut next).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// s629p fix, cancellation: a GET dropped while it waits for a draining slot leaves no waiter counted and no slot
+/// reserved. Once the drain ends the slot is free, and a new GET takes it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s629p_a_get_cancelled_while_it_waits_leaks_no_slot() {
+    let pause = Duration::from_millis(400);
+    let mut w = world_with(16, 1);
+    w.engine.drain_wait = Duration::from_secs(10);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 14);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    *w.store.read_pause.lock().unwrap() = Some(pause);
+    abort_mid_read(&w, &ctx, b"obj").await;
+    // the waiting GET's caller goes away (the lb's Cancel) before the drain ends
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), open(&w, &ctx, &whole(b"obj")))
+            .await
+            .is_err(),
+        "the GET was waiting"
+    );
+    until_streams_free(&w, 1).await;
+    *w.store.read_pause.lock().unwrap() = None;
+    let mut next = tokio::time::timeout(Duration::from_millis(100), open(&w, &ctx, &whole(b"obj")))
+        .await
+        .expect("a free slot is taken at once")
+        .unwrap();
     let d = drain(&mut next).await;
     assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, bytes);
