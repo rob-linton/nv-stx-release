@@ -20,13 +20,20 @@
 //! `ID_DEVELOPMENT_MODE_FORBIDDEN`). None of them binds (no run file). A product build's refusal of `--dir` is
 //! `tests/serve_refused_without_dev_host_verifier.rs`.
 //!
-//! S5.4 P2 (SEAM-19 INV-DEP-45, CT-DEP-44, unit half; §3.28.1: on a generic host the verifier serves development
-//! admission only). The two tests above run in every build without the `generic` feature (the `bluefield` profile);
-//! there the allow test also refuses the verifier's own card's requests with `ID_SELF_APPROVAL_FORBIDDEN`, ahead of
-//! the production refusal. With `generic` (`--features generic`, `--all-features`) the production serve does not
-//! start at all: `ct_dep_44_a_generic_host_build_refuses_the_production_serve` (DENY, exit 78), so the two run only
-//! where the production serve exists; the generic build's ALLOW half is the development serve
-//! (`tests/verifier_serve_e2e.rs` under `--all-features`).
+//! S5.4 P2 and P3 (SEAM-19 INV-DEP-45, CT-DEP-44, unit half; the XO's P3 ruling on D35.2: the production serve runs on
+//! the `bluefield` profile and on the `generic-host` production profile). The tests above, and the ceremony test,
+//! run in every build with a deployment profile: the default features (`bluefield`), `--features generic` and
+//! `--all-features` (the generic-host production profile's ALLOW, `ct_dep_44_the_generic_host_profile_starts_the_production_serve`
+//! names it); the allow test also refuses the verifier's own card's requests with `ID_SELF_APPROVAL_FORBIDDEN`, ahead
+//! of the production refusal. A build with neither profile (the zero-provider verifier, `--no-default-features`)
+//! does not start the production serve at all: `ct_dep_44_a_build_without_a_profile_refuses_the_production_serve`
+//! (DENY, exit 78, before the member key or the journal exists).
+//!
+//! S5.4 P3 (SEAM-13 INV-ID-40, INV-ID-41): `production_serve_records_the_bootstrap_ceremony_once`. ALLOW: the serve
+//! started with a root-signed bootstrap artefact naming this member, its card and its leaf records the ceremony (run
+//! file `ceremony=recorded`, the root pin and the pinned approval key's SPKI digest), and keeps it after a restart
+//! without the artefact. DENY: the artefact under another root pin, or naming another listener leaf, refuses the
+//! start (78) and records nothing.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -34,8 +41,12 @@
     clippy::indexing_slicing,
     clippy::disallowed_methods
 )]
-// a generic-host build runs only the refusal test, which needs part of the harness
-#![cfg_attr(feature = "generic", allow(dead_code, unused_imports))]
+// a build with no deployment profile (the zero-provider verifier) runs only the refusal test, which needs part of the
+// harness
+#![cfg_attr(
+    not(any(feature = "generic", feature = "provider-attest-bf3")),
+    allow(dead_code, unused_imports)
+)]
 
 use std::fs;
 use std::net::SocketAddr;
@@ -174,6 +185,8 @@ struct Pki {
     chain: PathBuf,
     key: PathBuf,
     cluster: ClusterId,
+    /// (S5.4 P3) The leaf, DER.
+    leaf_der: Vec<u8>,
 }
 
 /// A scratch CA and a `verifier` leaf for `host` in `domain` (cluster `[0x0C; 16]`), written as `verifier.pem` and
@@ -200,6 +213,7 @@ fn provision(dir: &Path, host: &NodeId, domain: &str) -> Pki {
         chain,
         key,
         cluster,
+        leaf_der: leaf.cert_der.clone(),
     }
 }
 
@@ -242,6 +256,18 @@ struct Run {
     feed_cluster: [u8; 16],
     mode: String,
     ready: String,
+    /// (S5.4 P3) The whole run file.
+    text: String,
+}
+
+impl Run {
+    /// (S5.4 P3) The value of `key` in the run file, if any.
+    fn value(&self, key: &str) -> Option<String> {
+        self.text
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_owned)
+    }
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -269,6 +295,7 @@ fn read_run_file(path: &Path, server: &mut Server) -> Run {
                 feed_cluster: unhex(&get("feed_cluster_id")).try_into().unwrap(),
                 mode: get("mode"),
                 ready: get("ready"),
+                text: text.clone(),
             };
         }
         if let Some(status) = server.0.try_wait().unwrap() {
@@ -362,7 +389,7 @@ fn bundle_for(card: &Card, challenge_id: [u8; 16]) -> Message {
     Message::SubmitEvidence(wire.into())
 }
 
-#[cfg(not(feature = "generic"))]
+#[cfg(any(feature = "generic", feature = "provider-attest-bf3"))]
 #[test]
 fn production_serve_keeps_the_feed_across_a_restart_and_refuses_admission() {
     let (base, _tmp) = scratch("allow");
@@ -571,7 +598,7 @@ struct Refusal {
     stderr: String,
 }
 
-#[cfg(not(feature = "generic"))]
+#[cfg(any(feature = "generic", feature = "provider-attest-bf3"))]
 #[test]
 fn production_serve_refuses_to_start_without_its_safeguards() {
     let (base, _tmp) = scratch("deny");
@@ -698,16 +725,50 @@ fn production_serve_refuses_to_start_without_its_safeguards() {
     assert_eq!(run.mode, "production");
 }
 
-/// S5.4 P2, SEAM-19 INV-DEP-45 / CT-DEP-44 (unit half), §3.28.1: a generic-host build (the `generic` feature) never runs
-/// the production serve. DENY: the complete production command line with every safeguard in place (a production leaf
-/// and its private key, `--member-key`, `--journal-raft`) exits 78 naming INV-DEP-45, never binds (no run file), and
-/// is refused before the member key or the journal is touched (neither exists afterwards). ALLOW halves: the same
-/// command line serves in a `bluefield` build (`production_serve_keeps_the_feed_across_a_restart_and_refuses_admission`),
-/// and a generic-host build serves a development trust domain (`tests/verifier_serve_e2e.rs` under `--all-features`).
+/// S5.4 P3 (XO ruling on D35.2), SEAM-19 INV-DEP-45 / CT-DEP-44 (unit half): the `generic-host` production profile (the
+/// `generic` feature) runs the production serve. ALLOW (was P2's exit-78 DENY): the complete production command line
+/// starts, binds and serves in mode `production`, with the member key and the journal created; every admission
+/// guarantee is the one the `bluefield` build has (the own-card refusal first and the ceremony gate:
+/// `production_serve_keeps_the_feed_across_a_restart_and_refuses_admission`, which runs in this build too).
 #[cfg(feature = "generic")]
 #[test]
-fn ct_dep_44_a_generic_host_build_refuses_the_production_serve() {
+fn ct_dep_44_the_generic_host_profile_starts_the_production_serve() {
     let (base, _tmp) = scratch("generic");
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    let pki = provision(&base, &host, PROD);
+    fs::write(base.join("associations"), card.line(1)).unwrap();
+    let run_file = base.join("serve.run");
+    let raft = base.join("verifier.raft");
+    let mut server = Server(
+        production(
+            &base,
+            &pki,
+            &host,
+            &run_file,
+            Some(("--journal-raft", raft.clone())),
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let run = read_run_file(&run_file, &mut server);
+    assert_eq!(run.mode, "production");
+    assert_eq!(run.trust_domain, PROD);
+    assert_eq!(run.value("ceremony").as_deref(), Some("none"));
+    assert!(raft.exists() && base.join("member.key").exists());
+}
+
+/// S5.4 P3 (review L2), SEAM-19 INV-DEP-45 / CT-DEP-44 (unit half): a build with no deployment profile (the
+/// zero-provider verifier, `--no-default-features`: neither `bluefield` nor `generic-host`) never runs the production
+/// serve; the product has no runtime BlueField signal the verifier could use instead. DENY: the complete production
+/// command line with every safeguard in place exits 78 naming INV-DEP-45, never binds (no run file), and is refused
+/// before the member key or the journal is touched (neither exists afterwards). ALLOW halves: the same command line
+/// serves in a profiled build (the tests above), and every build serves a development trust domain.
+#[cfg(not(any(feature = "generic", feature = "provider-attest-bf3")))]
+#[test]
+fn ct_dep_44_a_build_without_a_profile_refuses_the_production_serve() {
+    let (base, _tmp) = scratch("unprofiled");
     let card = Card::new(&base.join("card"), [0x21; 16]);
     let host = NodeId::from_bytes([0x11; 16]).unwrap();
     let pki = provision(&base, &host, PROD);
@@ -726,7 +787,7 @@ fn ct_dep_44_a_generic_host_build_refuses_the_production_serve() {
     );
     assert_eq!(o.code, Some(EXIT_CONFIG), "{}", o.stderr);
     assert!(
-        o.stderr.contains("SEAM-19 INV-DEP-45") && o.stderr.contains("generic-host"),
+        o.stderr.contains("SEAM-19 INV-DEP-45") && o.stderr.contains("zero-provider"),
         "{}",
         o.stderr
     );
@@ -735,4 +796,142 @@ fn ct_dep_44_a_generic_host_build_refuses_the_production_serve() {
         !base.join("member.key").exists(),
         "the member key was drawn before the refusal"
     );
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// S5.4 P3, the bootstrap ceremony through the built binary (module docs). The root and the administrator key are
+/// generated here and never leave the test.
+#[cfg(any(feature = "generic", feature = "provider-attest-bf3"))]
+#[test]
+fn production_serve_records_the_bootstrap_ceremony_once() {
+    use nv_stx_identity::cert::bed_pki::BedRoot;
+    use nv_stx_identity::member_approval::p256_spki_sha256;
+    use nv_stx_identity::trust::cert_spki_sha256;
+    use nv_stx_identity::verifier_bootstrap::{VerifierBootstrap, sign_verifier_bootstrap};
+
+    let (base, _tmp) = scratch("ceremony");
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    let pki = provision(&base, &host, PROD);
+    fs::write(base.join("associations"), card.line(1)).unwrap();
+    let raft = || Some(("--journal-raft", base.join("verifier.raft")));
+    // a first start learns the member (its key file persists) and has no ceremony
+    let run_file = base.join("serve-0.run");
+    let mut server = Server(
+        production(&base, &pki, &host, &run_file, raft())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let run = read_run_file(&run_file, &mut server);
+    assert_eq!(run.value("ceremony").as_deref(), Some("none"));
+    drop(server);
+    // the security administrator's root-signed artefact naming this member, its card and its leaf
+    let root = BedRoot::new().unwrap();
+    let admin = aws_lc_rs::signature::EcdsaKeyPair::generate(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+    )
+    .unwrap();
+    let admin_point: [u8; 65] = aws_lc_rs::signature::KeyPair::public_key(&admin)
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let now_ms = now_s() * 1_000;
+    let artefact = |leaf: [u8; 32]| VerifierBootstrap {
+        trust_domain: PROD.to_owned(),
+        cluster_id: *pki.cluster.as_bytes(),
+        node_id: *host.as_bytes(),
+        member_id: run.member_id,
+        member_key_spki_sha256: p256_spki_sha256(&run.member_public),
+        raft_node: 1,
+        admin_approval_key: admin_point,
+        issued_at_ms: now_ms - 60_000,
+        not_after_ms: now_ms + 3_600_000,
+        listener_leaf_spki_sha256: leaf,
+    };
+    let leaf = cert_spki_sha256(&pki.leaf_der).unwrap();
+    let write = |name: &str, b: &VerifierBootstrap| {
+        let p = base.join(name);
+        let bytes = sign_verifier_bootstrap(b, root.cert_der(), |tbs| root.sign(tbs)).unwrap();
+        fs::write(&p, bytes).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    };
+    let good = write("bootstrap.cose", &artefact(leaf));
+    let other_leaf = write("bootstrap-other-leaf.cose", &artefact([0xB2; 32]));
+    let with = |run_file: &Path, file: &Path, pin: &[u8; 32]| {
+        let mut c = production(&base, &pki, &host, run_file, raft());
+        c.arg("--bootstrap-artefact")
+            .arg(file)
+            .arg("--bootstrap-root-pin")
+            .arg(hex(pin));
+        c
+    };
+    // DENY: another root pin, another listener leaf: the start is refused and nothing is recorded
+    let deny_run = base.join("serve-deny.run");
+    let other_pin = BedRoot::new().unwrap().pin();
+    for (what, file, pin) in [
+        ("another root", &good, &other_pin),
+        ("another leaf", &other_leaf, &root.pin()),
+    ] {
+        let o = refused(with(&deny_run, file, pin), &deny_run);
+        assert_eq!(o.code, Some(EXIT_CONFIG), "{what}: {}", o.stderr);
+        assert!(
+            o.stderr.contains("ID_CERT_CHAIN_INVALID"),
+            "{what}: {}",
+            o.stderr
+        );
+    }
+    let run_file = base.join("serve-after-deny.run");
+    let mut server = Server(
+        production(&base, &pki, &host, &run_file, raft())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let r = read_run_file(&run_file, &mut server);
+    assert_eq!(
+        r.value("ceremony").as_deref(),
+        Some("none"),
+        "nothing recorded"
+    );
+    drop(server);
+    // ALLOW: the artefact records the ceremony
+    let run_file = base.join("serve-1.run");
+    let mut server = Server(
+        with(&run_file, &good, &root.pin())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let run1 = read_run_file(&run_file, &mut server);
+    assert_eq!(run1.member_id, run.member_id, "the same member");
+    assert_eq!(run1.value("ceremony").as_deref(), Some("recorded"));
+    assert_eq!(run1.value("bootstrap_root_pin"), Some(hex(&root.pin())));
+    assert_eq!(
+        run1.value("admin_approval_key_spki_sha256"),
+        Some(hex(&p256_spki_sha256(&admin_point)))
+    );
+    assert_eq!(run1.value("bootstrap_founder"), Some(hex(&run.member_id)));
+    drop(server);
+    // ALLOW: a restart without the artefact keeps the ceremony; the same artefact again changes nothing
+    for (name, cmd) in [
+        (
+            "serve-2.run",
+            production(&base, &pki, &host, &base.join("serve-2.run"), raft()),
+        ),
+        (
+            "serve-3.run",
+            with(&base.join("serve-3.run"), &good, &root.pin()),
+        ),
+    ] {
+        let mut cmd = cmd;
+        let mut server = Server(cmd.stderr(Stdio::piped()).spawn().unwrap());
+        let r = read_run_file(&base.join(name), &mut server);
+        assert_eq!(r.value("ceremony").as_deref(), Some("recorded"), "{name}");
+        assert_eq!(r.value("bootstrap_root_pin"), Some(hex(&root.pin())));
+    }
 }
