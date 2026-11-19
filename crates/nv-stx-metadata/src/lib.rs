@@ -29,6 +29,8 @@ pub mod record_pins;
 pub mod records;
 pub mod scope_gate;
 pub mod token;
+// S4.19 metering-on follow-up: a bucket's UsageDelta 0x64 reads and fold over any GuardedTxn.
+pub mod usage_deltas;
 pub mod value;
 
 // The nv-stx-lb metadata adapter messages of SEAM-03 §3.16 (WP-M0-11 task 7).
