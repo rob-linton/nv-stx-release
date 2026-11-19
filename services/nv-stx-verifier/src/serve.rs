@@ -64,6 +64,12 @@
 //!   0600, each refused unless this process's and private). An entry is published only once committed and applied; an
 //!   append not committed within the append timeout refuses the request that needed it, as a file journal refusal
 //!   does. A journal that does not start (or holds another trust domain's or cluster's records) refuses the start.
+//!   (S5.4 P1) At start this member founds the journal's member registry (a new group) or must be its current member
+//!   at this node: a journal of another member key, or of a removed member, refuses the start (SEAM-13 INV-ID-13).
+//! * **Member approvals** (S5.4 P1, SEAM-13 INV-ID-40; `serve/approvals.rs`). `--member-approvals DIR` with
+//!   `--admin-approval-key FILE` (both, and only with `--journal-raft`): each security-administrator approval in `DIR`
+//!   is applied once, at start and on every SIGHUP, through the journal's admission flow (sponsor a voter, admission
+//!   record, learner, voter). In a one-member group the voter step stays pending (no peer transport).
 //!
 //! Out of slice: the unit, accounts and seccomp (SEAM-19), the journal's transport between members on several cards
 //! (OD-ID-03), the bootstrap ceremony and every production admission (WP-D4-04 task 2), `svc` feed readers in
@@ -110,6 +116,8 @@ use crate::types::{Role, VerifierTypes};
 // q74 (c): the development root, the leaves it issues and every admission decision exist only in this submodule
 #[cfg(feature = "dev-host-verifier")]
 mod dev;
+// S5.4 P1: --member-approvals, the operator's admission of a verifier member (SEAM-13 INV-ID-40)
+mod approvals;
 
 /// SEAM-12 0x0040 `verifier.api`'s port.
 pub(crate) const VERIFIER_API_PORT: u16 = 7470;
@@ -143,7 +151,7 @@ pub(crate) const DEV_ONLY_FLAGS: [&str; 4] = [
 /// (S5.4 slice 3) The arguments of the production mode only: the operator-provisioned leaf and key files.
 const PROD_ONLY_FLAGS: [&str; 2] = ["--tls-chain", "--tls-key"];
 /// The arguments both modes take.
-const COMMON_FLAGS: [&str; 8] = [
+const COMMON_FLAGS: [&str; 10] = [
     "--node",
     "--listen",
     "--associations",
@@ -152,6 +160,8 @@ const COMMON_FLAGS: [&str; 8] = [
     "--journal",
     "--journal-raft",
     "--heartbeat-ms",
+    "--member-approvals",
+    "--admin-approval-key",
 ];
 
 /// Why `serve`'s arguments were refused.
@@ -191,6 +201,8 @@ pub(crate) struct ServeArgs {
     /// (S5.4 slice 2) `--journal-raft DIR`: the replicated verifier journal, a one-member group (OD-ID-03 (a));
     /// exclusive with `--journal`. The production mode requires one of the two.
     journal_raft: Option<PathBuf>,
+    /// (S5.4 P1) `--member-approvals DIR` and `--admin-approval-key FILE`, together, with `--journal-raft` only.
+    member_approvals: Option<(PathBuf, PathBuf)>,
     heartbeat: Duration,
     mode: ModeArgs,
 }
@@ -240,6 +252,20 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, ArgsError> {
     if kv.contains_key("--journal") && kv.contains_key("--journal-raft") {
         return Err("--journal and --journal-raft are mutually exclusive".into());
     }
+    // (S5.4 P1) the approvals and the key that verifies them go together, on the replicated journal only
+    let member_approvals = match (kv.get("--member-approvals"), kv.get("--admin-approval-key")) {
+        (None, None) => None,
+        (Some(d), Some(k)) if kv.contains_key("--journal-raft") => {
+            Some((PathBuf::from(d), PathBuf::from(k)))
+        }
+        (Some(_), Some(_)) => {
+            return Err(
+                "--member-approvals needs --journal-raft (members join the replicated journal)"
+                    .into(),
+            );
+        }
+        _ => return Err("--member-approvals and --admin-approval-key go together".into()),
+    };
     let listen = need("--listen")?;
     let listen = listen
         .parse::<SocketAddr>()
@@ -272,6 +298,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, ArgsError> {
         member_key: kv.get("--member-key").map(PathBuf::from),
         journal: kv.get("--journal").map(PathBuf::from),
         journal_raft: kv.get("--journal-raft").map(PathBuf::from),
+        member_approvals,
         heartbeat: Duration::from_millis(heartbeat),
         mode,
     })
@@ -853,6 +880,7 @@ pub(crate) async fn run(
         member_key,
         journal,
         journal_raft,
+        member_approvals,
         heartbeat,
         mode,
     } = args;
@@ -878,6 +906,8 @@ pub(crate) async fn run(
     let member_id = member_id_of(&member_public);
     let host = *node.as_bytes();
     let (trust_domain, feed_cluster) = (ident.trust_domain, ident.feed_cluster);
+    // (S5.4 P1) the replicated journal's member handle, once this member is its registry's member
+    let mut members = None;
     // (S5.4) with a journal, every entry this member published before is served again (feed.rs, "The journal")
     let feed = match (&journal, &journal_raft) {
         (Some(p), _) => {
@@ -890,10 +920,44 @@ pub(crate) async fn run(
             let (journal, entries) =
                 crate::journal::raft::ReplicatedJournal::open(d, &trust_domain, feed_cluster)
                     .map_err(|e| e.to_string())?;
+            let control = journal.members().map_err(|e| e.to_string())?;
+            // SEAM-13 INV-ID-13: this member founds the registry, or is its current member at this node; a journal of
+            // another member key or of a removed member is never served (CT-ID-29, "a copied journal inherits no trust")
+            control
+                .found(
+                    member_id,
+                    nv_stx_identity::member_approval::p256_spki_sha256(&member_public),
+                )
+                .map_err(|e| format!("--journal-raft {}: member registry: {e}", d.display()))?;
+            members = Some(control);
             FeedLog::restore(&trust_domain, feed_cluster, now_ms(), journal, entries)
         }
         // the development mode only: parse_args refuses a production serve without a journal
         (None, None) => FeedLog::new(&trust_domain, feed_cluster, now_ms()),
+    };
+    // (S5.4 P1) the member approvals: one pass now (a directory or file that is not private refuses the start), then
+    // one per SIGHUP
+    let approvals = match (member_approvals, members) {
+        (Some((dir, key)), Some(control)) => {
+            let a = approvals::Approvals::new(
+                dir,
+                approvals::load_admin_key(&key)?,
+                trust_domain.clone(),
+                feed_cluster,
+                control,
+            );
+            let p = a.apply(now_ms())?;
+            tracing::info!(
+                voters = p.voters,
+                pending = p.pending,
+                refused = p.refused,
+                not_committed = p.not_committed,
+                "verifier member approvals applied at start"
+            );
+            Some(Arc::new(a))
+        }
+        // parse_args takes the approvals only with --journal-raft
+        _ => None,
     };
     let state = Arc::new(State {
         host,
@@ -931,6 +995,9 @@ pub(crate) async fn run(
         write_run_file(p, addr, &state, &member_public)?;
     }
     spawn_reload_on_hangup(Arc::clone(&state), associations)?;
+    if let Some(a) = approvals {
+        approvals::spawn_on_hangup(a)?;
+    }
     tracing::info!(listen = %addr, trust_domain = %state.trust_domain, mode = state.mode.name(), "verifier.api serving");
     if matches!(state.mode, Mode::Production) {
         tracing::warn!(
@@ -1376,6 +1443,50 @@ mod tests {
             with(&["--journal", "/f", "--journal-raft", "/j"]).unwrap_err(),
             ArgsError::Usage("--journal and --journal-raft are mutually exclusive".into())
         );
+    }
+
+    /// S5.4 P1: `--member-approvals DIR` with `--admin-approval-key FILE` on the replicated journal (ALLOW). DENY
+    /// (usage): either flag alone, and both with the file journal or none (members join the replicated journal).
+    #[test]
+    fn s54_p1_member_approvals_take_their_key_and_the_replicated_journal() {
+        let with = |extra: &[&str]| parse_args(&production("127.0.0.1", extra));
+        let ok = with(&[
+            "--journal-raft",
+            "/j",
+            "--member-approvals",
+            "/d",
+            "--admin-approval-key",
+            "/k",
+        ])
+        .unwrap();
+        assert_eq!(
+            ok.member_approvals,
+            Some((PathBuf::from("/d"), PathBuf::from("/k")))
+        );
+        assert!(
+            with(&["--journal-raft", "/j"])
+                .unwrap()
+                .member_approvals
+                .is_none()
+        );
+        for extra in [
+            &["--journal-raft", "/j", "--member-approvals", "/d"][..],
+            &["--journal-raft", "/j", "--admin-approval-key", "/k"][..],
+            &[
+                "--journal",
+                "/f",
+                "--member-approvals",
+                "/d",
+                "--admin-approval-key",
+                "/k",
+            ][..],
+            &["--member-approvals", "/d", "--admin-approval-key", "/k"][..],
+        ] {
+            assert!(
+                matches!(with(extra), Err(ArgsError::Usage(ref e)) if e.contains("--member-approvals")),
+                "{extra:?}"
+            );
+        }
     }
 
     /// S5.4 slice 3, the production mode's command line. ALLOW: the leaf files, `--member-key` and a journal select
