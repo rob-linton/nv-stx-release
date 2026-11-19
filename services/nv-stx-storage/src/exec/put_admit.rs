@@ -443,6 +443,8 @@ fn run_view_bound(
             outcome,
             // S3.7 gap 1: the bucket's own binding's generation on the bound path, unknown (null) otherwise
             binding_generation: binding.map(|b| b.generation),
+            receipt: None,
+            release: None,
         },
         answer.is_ok(),
     );

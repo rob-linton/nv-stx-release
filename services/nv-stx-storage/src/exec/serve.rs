@@ -2501,7 +2501,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 self.start_window(b, namespaces);
             }
             // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
-            // window (multi-node product writes stay two-sync, `bench_ack::catalog_fallback`)
+            // window (q150 P3-2: it answers one-sync only as the membership record's sole ack-capable member)
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
@@ -2637,6 +2637,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
             self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
+        // S4.8 task 3: with CP-010 linked, the GET engine decodes a compressed record; without it the engine holds no
+        // codec and refuses its representation (never read as raw)
+        #[cfg(feature = "provider-cp-010")]
+        engine.set_record_codec(crate::cp010::decoder());
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
         #[cfg(feature = "provider-cp-011")]

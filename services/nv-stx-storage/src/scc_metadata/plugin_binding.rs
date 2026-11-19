@@ -598,6 +598,36 @@ impl super::ProductHandler {
     ) -> Result<Admitted, ErrorCode> {
         let boot_epoch =
             super::boot_epoch_of(self.boot_epoch).ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        let (deadline, policy_generation, grant) =
+            self.bucket_grant(scope, bucket, deadline_unix_ms)?;
+        Ok(Admitted {
+            boot_epoch,
+            deadline,
+            policy_generation,
+            grant,
+        })
+    }
+
+    /// The steps every binding route shares, the read included (which writes no audit row, so needs no boot epoch):
+    /// the dispatch's deadline on the kernel clock, the namespace's policy generation and the kernel's
+    /// `BucketBindingGrant` over the live namespace view (an unknown namespace, another tenant's or one not Active is
+    /// the concealed not-found).
+    ///
+    /// # Errors
+    /// The refusal's code.
+    fn bucket_grant(
+        &self,
+        scope: nv_stx_types::NamespaceScope,
+        bucket: BucketId,
+        deadline_unix_ms: u64,
+    ) -> Result<
+        (
+            nv_stx_errors::Deadline,
+            u64,
+            nv_stx_types::context::BucketBindingGrant,
+        ),
+        ErrorCode,
+    > {
         let deadline = super::deadline_of(deadline_unix_ms, nv_stx_kernel_clock::read())?;
         let live = self.live(scope)?;
         // an unknown namespace, another tenant's or not Active (the kernel would refuse the grant the same way)
@@ -623,12 +653,7 @@ impl super::ProductHandler {
                 return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
             }
         };
-        Ok(Admitted {
-            boot_epoch,
-            deadline,
-            policy_generation,
-            grant,
-        })
+        Ok((deadline, policy_generation, grant))
     }
 
     /// S2.7 task 3 slice 3: the bucket owner's enable or disable of one binding (module docs of
@@ -919,6 +944,196 @@ impl ChangeEvent {
     {
         let ev = self.event(a);
         self.common.draft_of(&ev)
+    }
+}
+
+/// The operation CP-023 names through `metadata.dispatch` for the read route.
+pub(crate) const OP_BINDING_GET: &str = "metadata.plugin_bindings.get";
+
+/// A checked read request: nothing granted or read yet.
+#[derive(Debug, PartialEq)]
+pub(super) struct ReadInput {
+    pub(super) scope: nv_stx_types::NamespaceScope,
+    pub(super) bucket: BucketId,
+    pub(super) binding: BindingId,
+    /// Field 4's principal: the actor the `BindingAdmin` scope names and the owner check compares.
+    pub(super) reader: nv_stx_types::id::PrincipalId,
+}
+
+/// `request`'s [`ReadInput`]. A read takes no idempotency binding (field 9 is neither required nor read), no If-Match
+/// and no body.
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` (a chain other than `[tenant, namespace, bucket]`, field 4 absent or not a principal, field 14
+/// 0), `ERR_CONCEALED_NOT_FOUND` (field 6 names no well-formed binding), `ERR_REVISION_CONFLICT` (an `If-Match`),
+/// `MGT_FIELD_INVALID` (a body).
+pub(super) fn read_input(request: &DispatchRequest) -> Result<ReadInput, ErrorCode> {
+    let (scope, bucket) = chain_bucket(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let reader = request
+        .principal
+        .as_ref()
+        .and_then(dispatch::PrincipalContext::to_domain)
+        .map(|p| p.principal)
+        .ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    // the agent fills field 14 on every cluster route; without it the dispatch is not the agent's
+    if request.principal_state_generation == 0 {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    // SEAM-14 INV-AUZ-15: the binding is looked up only under the chain's bucket (CP-019)
+    let binding = binding_of(&request.path_params).ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+    if request.if_match.is_some() {
+        return Err(err::ERR_REVISION_CONFLICT);
+    }
+    if !request.body.is_empty() {
+        return Err(nv_stx_errors::mgt::MGT_FIELD_INVALID);
+    }
+    Ok(ReadInput {
+        scope,
+        bucket,
+        binding,
+        reader,
+    })
+}
+
+fn mode_name(mode: i32) -> Option<&'static str> {
+    Some(match HookMode::try_from(mode).ok()? {
+        HookMode::Sync => "sync",
+        HookMode::Streaming => "streaming",
+        HookMode::Async => "async",
+        HookMode::Job => "job",
+        HookMode::BestEffort => "best-effort",
+        HookMode::Unspecified => return None,
+    })
+}
+
+/// The route's `PluginBindingView` of `b` (`components.v1.json`): its ID, generation (a JSON decimal string), desired
+/// and effective state, pinned release digest and subscriptions as the create's body names them (`deadline_ms` only for
+/// a timed mode); `None` when a stored code has no name (a row this build cannot render, never guessed).
+pub(super) fn binding_view(b: &PluginBinding) -> Option<Vec<u8>> {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, EffectiveState};
+    let desired = match b.desired().ok()? {
+        DesiredState::Enabled => "enabled",
+        DesiredState::Disabled => "disabled",
+        DesiredState::Unspecified => return None,
+    };
+    let effective = match b.effective().ok()? {
+        EffectiveState::Pending => "pending",
+        EffectiveState::Active => "active",
+        EffectiveState::Draining => "draining",
+        EffectiveState::Cancelling => "cancelling",
+        EffectiveState::Suspended => "suspended",
+        EffectiveState::Disabled => "disabled",
+        EffectiveState::Unspecified => return None,
+    };
+    let release: String = b
+        .release()
+        .ok()?
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    let subscriptions = b
+        .subscriptions
+        .iter()
+        .map(|s| {
+            let hook = nv_stx_extension_api::hooks::HookId::from_code(u16::try_from(s.hook).ok()?)?;
+            let mut item = serde_json::json!({
+                "hook": hook.name(),
+                "mode": mode_name(s.mode)?,
+                "required": s.required,
+            });
+            if s.deadline_ms != 0 {
+                item.as_object_mut()?
+                    .insert("deadline_ms".to_owned(), s.deadline_ms.into());
+            }
+            Some(item)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    serde_json::to_vec(&serde_json::json!({
+        "binding_id": b.binding().ok()?.to_text(),
+        "generation": b.generation.to_string(),
+        "desired_state": desired,
+        "effective_state": effective,
+        "release_digest": format!("sha256:{release}"),
+        "subscriptions": subscriptions,
+    }))
+    .ok()
+}
+
+impl super::ProductHandler {
+    /// The bucket owner's read of one binding (`GET …/plugin-bindings/{plugin_binding_id}`), forwarded by CP-023 as
+    /// `metadata.plugin_bindings.get`: [`read_input`], the kernel's `BucketBindingGrant` as for a change, then
+    /// `nv_stx_cp_019_tikv_metadata::plugin_binding::read_binding` under the same `BindingAdmin` scope (one unlocked
+    /// read-only transaction; the owner check and the live-row lookup the change uses). 200 with the
+    /// [`binding_view`] and the generation as the ETag; no audit row (a read), so no `AuditRef`. Every concealed cause
+    /// is the one `ERR_CONCEALED_NOT_FOUND` document.
+    pub(super) fn read_binding(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
+        let input = match read_input(request) {
+            Ok(i) => i,
+            Err(code) => return refuse(code, id),
+        };
+        let (deadline, _, grant) =
+            match self.bucket_grant(input.scope, input.bucket, request.deadline_unix_ms) {
+                Ok(g) => g,
+                Err(code) => return refuse(code, id),
+            };
+        // the scope's reconcile identity (BindingAdmin is self-marked); the read never commits, so it is never used
+        use nv_stx_kernel::ids::Storage;
+        let mut entropy = crate::exec::entropy::OsEntropy::new();
+        let Ok(commit) =
+            nv_stx_kernel::ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut entropy)
+        else {
+            tracing::error!("SCC binding read: no CommitId drawn");
+            return refuse(err::ERR_INTERNAL, id);
+        };
+        let md_scope = nv_stx_metadata::authority::MetadataScope::for_binding_admin(
+            grant,
+            input.reader,
+            commit,
+            deadline,
+        );
+        let read = self
+            .rt
+            .block_on(nv_stx_cp_019_tikv_metadata::plugin_binding::read_binding(
+                self.authority.authority(),
+                &md_scope,
+                &input.reader,
+                input.binding,
+            ));
+        read_answer(read, id)
+    }
+}
+
+/// The dispatch answer to CP-019's read: 200 with the view and the generation as the ETag, or the refusal's problem
+/// document (a row this build cannot render is `ERR_INTERNAL`, never a partial view).
+pub(super) fn read_answer(
+    read: Result<PluginBinding, nv_stx_errors::NvStxError>,
+    id: &[u8; 16],
+) -> DispatchResponse {
+    let b = match read {
+        Ok(b) => b,
+        Err(e) => {
+            if e.code() != err::ERR_CONCEALED_NOT_FOUND {
+                tracing::warn!(code = %e.code(), "SCC binding read refused by CP-019");
+            }
+            return refuse(e.code(), id);
+        }
+    };
+    let Some(body) = binding_view(&b) else {
+        tracing::error!(
+            generation = b.generation,
+            "SCC binding read: the stored binding has a code this build cannot name; refused"
+        );
+        return refuse(err::ERR_INTERNAL, id);
+    };
+    DispatchResponse {
+        status: 200,
+        body,
+        etag_revision: Some(b.generation),
+        audit_ref: Vec::new(),
     }
 }
 

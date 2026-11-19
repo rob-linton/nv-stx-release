@@ -223,6 +223,7 @@ allowed-literals = [
                    "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz",
                    "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
                    "nv-stx-cp-011-crypto-at-rest",   # feature provider-cp-011, in default and generic since S4.12b C3 (rlib until OD-EXT-03)
+                   "nv-stx-cp-010-compression",   # feature provider-cp-010, in default and generic since S4.8 task 3 (rlib until OD-EXT-03)
                    "nv-stx-dev-gate",           # only under the bed feature dev-gate, never a release graph (check-layers)
                    "nv-stx-journal",            # 0.77: linked through the kernel's audit-spool only, never a direct edge (INV-WS-61)
                    "nv-stx-version-lifecycle-reference"]   # under the feature provider-version-lifecycle, in default and generic since 15 Nov 2026 (XO)

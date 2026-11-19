@@ -100,6 +100,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_DISABLE,
         ),
+        // the bucket owner's read of one binding (ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_GET,
+        ),
         // S2.7 task 3 slice 1: the tenant root's installation create
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -995,7 +1001,36 @@ struct UpdateInput {
     scope: nv_stx_types::NamespaceScope,
     caller: Caller,
     if_match: u64,
-    body: nv_stx_metadata::records::namespace_security_profile::EncryptionDefaultBody,
+    body: nv_stx_metadata::records::namespace_security_profile::DefaultsUpdate,
+}
+
+/// (S4.8 task 3; owner rulings R1 of nv-stx, SEAM-02, and nv-stx6, SEAM-16, 19 November 2026) Whether this build may
+/// write `body`'s compression default: none named, or `none`, always; a selected codec only when this build links
+/// CP-010 (`linked`, feature `provider-cp-010`, an rlib until OD-EXT-03) and the selection is the built-in one
+/// (CP-019's `admit_compression`, which its writer runs again). A refusal comes before the grant, so nothing is read or
+/// written.
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for a selected codec in a build without CP-010 or of another provider release;
+/// `ERR_UNSUPPORTED` for another codec of the built-in release; `ERR_MALFORMED_MESSAGE` for a default its rules refuse.
+pub(crate) fn admit_compression(
+    body: &nv_stx_metadata::records::namespace_security_profile::DefaultsUpdate,
+    linked: bool,
+) -> Result<(), ErrorCode> {
+    let Some(c) = &body.compression else {
+        return Ok(());
+    };
+    let selection = c.selection().map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    if matches!(selection, nv_stx_types::profile::Selection::None) {
+        return Ok(());
+    }
+    // SEAM-02 INV-DM-16: a selected provider this build does not link is refused, never written as if it were
+    if !linked {
+        tracing::info!("profile update refused: this build does not link the compression provider");
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    }
+    nv_stx_cp_019_tikv_metadata::namespace_profile::admit_compression(&selection)
+        .map_err(|e| e.code())
 }
 
 /// `request`'s [`UpdateInput`].
@@ -1003,7 +1038,7 @@ struct UpdateInput {
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant, namespace]`, an absent or malformed principal
 /// (field 4) or idempotency binding (field 9), or a body the record's codec refuses; `ERR_PRECONDITION_REQUIRED`
-/// without `If-Match`.
+/// without `If-Match`; [`admit_compression`]'s refusals.
 fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     let scope = chain_scope(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
     // fields 4 and 9 (SEAM-17 §3.2.1): the agent fills both on this route; without them nothing is attributable or
@@ -1012,10 +1047,10 @@ fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     let if_match = request.if_match.ok_or(err::ERR_PRECONDITION_REQUIRED)?;
     // SEAM-03 INV-MD-38: the metadata crate's own codec (wire, canonical form, the record's rules), never a parse of
     // storage's own (nv-stx5's ask)
-    let body = nv_stx_metadata::records::namespace_security_profile::decode_encryption_default(
-        &request.body,
-    )
-    .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    let body =
+        nv_stx_metadata::records::namespace_security_profile::decode_defaults_update(&request.body)
+            .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    admit_compression(&body, cfg!(feature = "provider-cp-010"))?;
     Ok(UpdateInput {
         scope,
         caller,
@@ -1139,7 +1174,7 @@ impl ProfileEvent {
             actor: *input.caller.principal.as_bytes(),
             request_id,
             occurred_unix_ns,
-            encryption_kind: input.body.kind,
+            encryption_kind: input.body.encryption.kind,
             key_fingerprint: input.caller.fingerprint,
             idempotency_digest: input.caller.actor_key_digest,
         }
@@ -1669,6 +1704,7 @@ impl MetadataHandler for ProductHandler {
             plugin_binding::OP_BINDING_DISABLE => {
                 self.change_binding(&id, request, plugin_binding::Change::Disable)
             }
+            plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),

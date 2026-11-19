@@ -799,6 +799,246 @@ fn s27c_generations_advance_once_per_effective_change() {
     );
 }
 
+// The owner's read of one binding (`read_binding`; ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026).
+
+use crate::plugin_binding::read_binding;
+use nv_stx_metadata::authority::TxnMode;
+
+fn read(mem: &Mem, s: &MetadataScope, who: u8, binding: u8) -> Result<PluginBinding, MdError> {
+    block_on(read_binding(
+        mem,
+        s,
+        &actor(who),
+        BindingId::from_bytes([binding; 16]).unwrap(),
+    ))
+}
+
+/// What one read did to `mem`: exactly one transaction, optimistic with no mutation or write budget, every point read
+/// unlocked (at least the owner check's), and no row changed.
+fn one_unlocked_read<T>(mem: &Mem, f: impl FnOnce() -> T) -> T {
+    let (begins, logged, rows) = (mem.begins(), mem.read_log().len(), mem.snapshot());
+    let out = f();
+    assert_eq!(mem.begins(), begins + 1, "one transaction");
+    let o = *mem.opened().last().unwrap();
+    assert_eq!(
+        (o.mode, o.max_mutations, o.max_write_bytes),
+        (TxnMode::Optimistic, 0, 0),
+        "read-only options"
+    );
+    let reads = &mem.read_log()[logged..];
+    assert!(!reads.is_empty(), "the owner check read the bucket");
+    assert!(reads.iter().all(|(_, locked)| !locked), "no lock taken");
+    assert_eq!(mem.snapshot(), rows, "nothing written");
+    out
+}
+
+/// ALLOW (S2.7 binding read): the bucket owner reads its binding in one unlocked read-only transaction: `Pending` at
+/// generation 1 right after a create whose release is not staged, with the desired state, release and subscriptions
+/// as created; `Active` at generation 2 after the enable once staged, the enable's own generation; desired and
+/// effective `Disabled` at generation 3 after a disable. Through a store running the real `ScopeGate` too (the
+/// `BindingAdmin` gate admits every read the read makes).
+#[test]
+fn s27g_the_owner_reads_its_binding_pending_then_active_then_disabled() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    let created = req(0xB1, &[1, 8]);
+    let c = run(&mem, &s, &created, &idem(OWNER, 1, 0xD1), false).unwrap();
+    assert_eq!(c.effective, EffectiveState::Pending);
+    let b = one_unlocked_read(&mem, || read(&mem, &s, OWNER, 0xB1)).unwrap();
+    assert_eq!(
+        (b.generation, b.desired().unwrap(), b.effective().unwrap()),
+        (1, DesiredState::Enabled, EffectiveState::Pending)
+    );
+    assert_eq!(b.binding_id, vec![0xB1; 16]);
+    assert_eq!(b.bucket_id, vec![BK; 16]);
+    assert_eq!(b.release().unwrap(), RELEASE);
+    assert_eq!(b.subscriptions, created.subscriptions);
+    // enable, now staged: Active, and the read's generation is the enable's
+    let e = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Enable,
+        &idem(OWNER, 2, 0xD2),
+        true,
+        &seen,
+    )
+    .unwrap();
+    let b = one_unlocked_read(&mem, || read(&mem, &s, OWNER, 0xB1)).unwrap();
+    assert_eq!(
+        (b.generation, b.desired().unwrap(), b.effective().unwrap()),
+        (e.generation, DesiredState::Enabled, EffectiveState::Active)
+    );
+    assert_eq!(b.generation, 2);
+    // disable: desired and effective Disabled at generation 3
+    let d = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 3, 0xD3),
+        false,
+        &seen,
+    )
+    .unwrap();
+    let b = one_unlocked_read(&mem, || read(&mem, &s, OWNER, 0xB1)).unwrap();
+    assert_eq!(
+        (b.generation, b.desired().unwrap(), b.effective().unwrap()),
+        (
+            d.generation,
+            DesiredState::Disabled,
+            EffectiveState::Disabled
+        )
+    );
+    assert_eq!(b.generation, 3);
+    // the same read through the real BindingAdmin gate
+    let gated = Mem::gated();
+    for (k, v) in mem.snapshot() {
+        gated.insert_value(k, v);
+    }
+    let g = one_unlocked_read(&gated, || read(&gated, &s, OWNER, 0xB1)).unwrap();
+    assert_eq!(g, b);
+}
+
+/// Plants `b` at generation `b.generation` under bucket `key_bucket`'s key in namespace [`A`], its value header stamped
+/// for `owner_namespace` (a row no CP-019 writer would store when the two disagree).
+fn plant_binding(mem: &Mem, key_bucket: u8, owner_namespace: u8, b: &PluginBinding) {
+    let key_in = |ns: u8| {
+        PluginBindingKey::binding(bucket(key_bucket), b.binding().unwrap(), b.generation)
+            .unwrap()
+            .encode(&MetadataScope::for_test_binding_admin(
+                TenantId::from_bytes([1; 16]).unwrap(),
+                NamespaceId::from_bytes([ns; 16]).unwrap(),
+                bucket(key_bucket),
+                commit(0x77),
+                Deadline::after(Instant::now(), Duration::from_secs(5)),
+                actor(OWNER),
+            ))
+            .unwrap()
+    };
+    // the value is encoded under the key of the namespace its header names (the encoder refuses any other), then
+    // stored under namespace A's key
+    let (stamped_key, key) = (key_in(owner_namespace), key_in(A));
+    let mut body = Vec::new();
+    <PluginBinding as Record>::encode_body(b, &mut body).unwrap();
+    let header = ValueHeader {
+        domain: PluginBinding::DOMAIN,
+        family: PluginBinding::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <PluginBinding as Record>::SCHEMA_ID,
+        schema_version: PluginBinding::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [owner_namespace; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&stamped_key).unwrap();
+    let bytes = encode_value(&kh, &header, &body).unwrap();
+    if owner_namespace != A {
+        // the planted row really is one the broker's decode refuses as another namespace's (INV-MD-05)
+        assert_eq!(
+            code(crate::authority::decode_record::<PluginBinding>(
+                &key, &bytes
+            )),
+            md::MD_OWNERSHIP_MISMATCH
+        );
+    }
+    mem.insert_value(key, bytes);
+}
+
+/// DENY (tenancy; nv-stx5's conditions 2 and 4): every read that is not the owner's own binding in its own bucket is the
+/// one concealed 404, the answer an unknown binding gets, with nothing written: another principal of the tenant,
+/// another tenant's scope, another namespace's scope (whose same-ID bucket the owner also owns), a binding of another
+/// bucket read through this bucket's scope, an unknown binding, a bucket that does not exist; in the record, a row under
+/// this bucket's key whose body names another bucket, and a row whose value header is stamped for another namespace. A
+/// scope whose actor is not the reader, and a scope of another purpose, are refused before any read. ALLOW pair: the
+/// owner reads its own binding from the same store.
+#[test]
+fn s27g_a_foreign_or_unknown_binding_reads_as_the_same_concealed_404() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    // a second bucket of the same owner, with a binding of its own
+    let s0 = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&s0, 0x31, b"scans", 0x51))).unwrap();
+    let other_bucket = MetadataScope::for_test_binding_admin(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        bucket(0x31),
+        commit(0x78),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(OWNER),
+    );
+    run(
+        &mem,
+        &other_bucket,
+        &req(0xB2, &[1]),
+        &idem(OWNER, 2, 0xD2),
+        true,
+    )
+    .unwrap();
+    // the same bucket ID in namespace B, also the owner's, with no binding
+    let sb = scope(B, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&sb, BK, b"photos", 0x52))).unwrap();
+    let other_namespace = MetadataScope::for_test_binding_admin(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([B; 16]).unwrap(),
+        bucket(BK),
+        commit(0x79),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(OWNER),
+    );
+    // in the record: under this bucket's key, a body naming the other bucket, and a header stamped for namespace B
+    let own = read(&mem, &s, OWNER, 0xB1).unwrap();
+    let elsewhere = PluginBinding {
+        binding_id: vec![0xB8; 16],
+        bucket_id: vec![0x31; 16],
+        ..own.clone()
+    };
+    plant_binding(&mem, BK, A, &elsewhere);
+    // (its ID sorts before 0xB1's, so only its own read's range reaches it: a row that fails its read fails the scan)
+    let stamped = PluginBinding {
+        binding_id: vec![0xA9; 16],
+        ..own.clone()
+    };
+    plant_binding(&mem, BK, B, &stamped);
+    let before = mem.snapshot();
+    let concealed = err::ERR_CONCEALED_NOT_FOUND;
+    let cases: [(&MetadataScope, u8, u8, &Mem); 8] = [
+        (&bscope([1; 16], 9), 9, 0xB1, &mem),
+        (&bscope([2; 16], OWNER), OWNER, 0xB1, &mem),
+        (&other_namespace, OWNER, 0xB1, &mem),
+        (&s, OWNER, 0xB2, &mem),
+        (&s, OWNER, 0xB7, &mem),
+        (&s, OWNER, 0xB1, &Mem::default()),
+        (&s, OWNER, 0xB8, &mem),
+        (&s, OWNER, 0xA9, &mem),
+    ];
+    for (i, (scope, who, binding, store)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            code(one_unlocked_read(store, || read(
+                store, scope, who, binding
+            ))),
+            concealed,
+            "case {i}"
+        );
+    }
+    // refused before any read: the scope's actor is not the reader; a scope of another purpose
+    let begins = mem.begins();
+    assert_eq!(code(read(&mem, &s, 9, 0xB1)), md::MD_SCOPE_VIOLATION);
+    assert_eq!(
+        code(read(&mem, &scope(A, OWNER, None), OWNER, 0xB1)),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(mem.begins(), begins);
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW pair: the owner's own binding, from the same store
+    assert_eq!(read(&mem, &s, OWNER, 0xB1).unwrap(), own);
+}
+
 /// ALLOW (XO condition 2): a retry under the same key and digest answers the first outcome (its generation) and writes
 /// nothing, even after the binding changed again; the same key with another digest is `ERR_IDEMPOTENCY_KEY_REUSED`,
 /// and a create's key never answers a change (its digest differs).
