@@ -4251,6 +4251,7 @@ impl<S: ExecSource> SessionExec<S> {
                 self.host.meta.authority(),
                 |f| rt.block_on(f),
                 &a.ctx,
+                a.binding,
                 view,
             ) {
                 tracing::info!(code = %c, "exec: GET refused by get.admit");
@@ -6759,6 +6760,7 @@ impl<S: ExecSource> SessionExec<S> {
                     self.host.meta.authority(),
                     |f| rt.block_on(f),
                     &a.ctx,
+                    a.binding,
                 ) {
                     Ok(g) => g,
                     Err((status, c)) => {
@@ -8019,6 +8021,7 @@ impl<S: ExecSource> SessionExec<S> {
                 let package = self.host.gate_package;
                 let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
+                let pinned = admitted.binding;
                 let early = d.early_windows;
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
@@ -8031,6 +8034,7 @@ impl<S: ExecSource> SessionExec<S> {
                         package.map(|_| (list.as_deref(), meta.authority())),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         || self.put(admitted, scope, early, io, None),
                     ),
@@ -8039,6 +8043,7 @@ impl<S: ExecSource> SessionExec<S> {
                         meta.authority(),
                         |f| rt.block_on(f),
                         &ctx,
+                        pinned,
                         t,
                         |gates| self.put(admitted, scope, early, io, Some(gates)),
                     ),

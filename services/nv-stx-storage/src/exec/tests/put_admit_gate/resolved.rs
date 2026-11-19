@@ -129,7 +129,7 @@ fn put(
     t: &px::PutTarget,
 ) -> Result<Option<crate::exec::pre_publish::PrePublishGate>, (RpcStatus, nv_stx_errors::ErrorCode)>
 {
-    then_put_resolved(r, mem, |f| block_on(f), ctx, t, |g| g.pre_publish)
+    then_put_resolved(r, mem, |f| block_on(f), ctx, 1, t, |g| g.pre_publish)
 }
 
 fn candidate<'a>(md: &'a [(&'a [u8], &'a [u8])]) -> CandidateView<'a> {
@@ -189,6 +189,7 @@ fn s27_3e_a_bound_put_is_allowed_or_denied_by_its_bindings_worker() {
         &mem,
         |f| block_on(f),
         &ctx,
+        1,
         &target(false),
         |_| {
             ran = true;
@@ -230,6 +231,7 @@ fn s27_3e_an_unbound_bucket_takes_the_empty_plan_with_no_launch() {
             &mem,
             |f| block_on(f),
             &ctx,
+            1,
             MetadataView {
                 content_type: b"",
                 user_metadata: &[],
@@ -352,14 +354,14 @@ fn s27_3e_a_bound_optional_get_admit_whose_worker_times_out_or_crashes_refuses_t
     ] {
         let (r, _) = resolver(&root, 1, Answer::Fail(e));
         assert_eq!(
-            get_admit_resolved(&r, &mem, |f| block_on(f), &ctx, view()),
+            get_admit_resolved(&r, &mem, |f| block_on(f), &ctx, 1, view()),
             Err((RpcStatus::Failed, code)),
             "{e:?}"
         );
     }
     let (r, launches) = resolver(&root, 1, Answer::Policy);
     assert_eq!(
-        get_admit_resolved(&r, &mem, |f| block_on(f), &ctx, view()),
+        get_admit_resolved(&r, &mem, |f| block_on(f), &ctx, 1, view()),
         Ok(())
     );
     assert_eq!(launched(&launches), vec![([1; 16], release)]);
@@ -376,7 +378,7 @@ fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
     let ctx = put_ctx();
     let mem = Mem::default();
     assert!(
-        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
+        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1)
             .unwrap()
             .0
             .is_none()
@@ -387,7 +389,7 @@ fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
         BUCKET,
         &[binding(1, BUCKET, release, &[PRE], true)],
     );
-    let g = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
+    let g = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1)
         .unwrap()
         .0
         .expect("a bound Complete is gated");
@@ -400,7 +402,7 @@ fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
         &[binding(2, BUCKET, [0x42; 32], &[PRE], true)],
     );
     assert_eq!(
-        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).map(|(g, _)| g.is_some()),
+        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1).map(|(g, _)| g.is_some()),
         Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -491,7 +493,7 @@ fn s27_3e_a_create_multipart_upload_without_a_put_admit_binding_still_works() {
     let mem = Mem::default();
     assert_eq!(create(&mem, &ctx), Ok(true), "no records");
     assert!(
-        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
+        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1)
             .unwrap()
             .0
             .is_none()
@@ -511,7 +513,7 @@ fn s27_3e_a_create_multipart_upload_without_a_put_admit_binding_still_works() {
             launches.lock().unwrap().is_empty(),
             "the create launched a worker"
         );
-        let (g, _) = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).unwrap();
+        let (g, _) = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1).unwrap();
         assert_eq!(g.map(|g| g.package), gated.then_some(release), "{hooks:?}");
     }
     let _ = std::fs::remove_dir_all(&root);
@@ -570,6 +572,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
         &mem,
         |f| block_on(f),
         &ctx,
+        1,
         &target(true),
         |pre| {
             let mut ran = false;
@@ -578,6 +581,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
                 &mem,
                 |f| block_on(f),
                 &ctx,
+                1,
                 &target(true),
                 |_| {
                     ran = true;
@@ -602,7 +606,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
     );
     assert_eq!(r.jobs().held(b), 0, "the slot returns when the PUT ends");
 
-    let vetoed = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(false), |_| ());
+    let vetoed = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, 1, &target(false), |_| ());
     assert_eq!(
         vetoed,
         Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
@@ -615,6 +619,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
             &mem,
             |f| block_on(f),
             &ctx,
+            1,
             &target(true),
             |_| std::panic::resume_unwind(Box::new("the client went away")),
         )
@@ -646,7 +651,7 @@ fn s34_t5_an_unbound_bucket_is_never_limited() {
     assert_eq!(r.jobs().held(tid(BUCKET)), 0);
     assert!(
         matches!(
-            complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx),
+            complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1),
             Ok((None, None))
         ),
         "an unbound Complete takes no slot"
@@ -677,7 +682,7 @@ fn s34_t5_a_bound_complete_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceilin
     );
     seed_jobs_limit(&mem, &ctx, BUCKET, LimitValue::Max(1).to_bytes());
     let b = tid(BUCKET);
-    let complete = || complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx);
+    let complete = || complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1);
 
     let (gate, slot) = complete().expect("under the ceiling the Complete passes");
     assert_eq!(gate.map(|g| g.package), Some(release));
@@ -738,12 +743,24 @@ fn s33_a_bound_pre_publish_gate_mints_receipts_as_its_stored_binding() {
         (1, head),
     );
     let gate = |r: &Resolver| {
-        complete_pre_publish_resolved(r, &mem, |f| block_on(f), &ctx)
+        complete_pre_publish_resolved(r, &mem, |f| block_on(f), &ctx, 4)
             .unwrap()
             .0
             .expect("a bound Complete is gated")
     };
     assert!(gate(&r).receipts.is_none(), "no node: no receipts");
+    // S3.3 task 6 (SEAM-16 INV-EXT-22): the gate runs only at the head row's generation; a stale pin refuses first
+    for stale in [1, 3, 5] {
+        assert_eq!(
+            complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, stale)
+                .map(|(g, _)| g.is_some()),
+            Err((
+                RpcStatus::StaleGeneration,
+                nv_stx_errors::dm::DM_STALE_GENERATION
+            )),
+            "pin {stale} against head generation 4"
+        );
+    }
 
     let r = r.with_node(nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap());
     let g = gate(&r);
@@ -825,10 +842,12 @@ fn s33_g6_a_required_put_admit_gate_needs_its_receipt_for_the_candidate() {
             (1, head),
         );
     };
-    let gates =
-        || then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(true), |g| g).unwrap();
+    let gates = |pin| {
+        then_put_resolved(&r, &mem, |f| block_on(f), &ctx, pin, &target(true), |g| g).unwrap()
+    };
     head_at(4);
-    let g = gates();
+    // the dispatch pins the head row's generation (S3.3 task 6, #2912)
+    let g = gates(4);
     assert_eq!(g.prior.len(), 1, "put.admit is a required earlier gate");
     assert_eq!(
         g.prior[0].answered,
@@ -888,7 +907,7 @@ fn s33_g6_a_required_put_admit_gate_needs_its_receipt_for_the_candidate() {
     );
     // DENY: a stale put.admit receipt (the bucket's bindings moved to generation 5 after pre-publish was read at 4)
     head_at(5);
-    let moved = gates();
+    let moved = gates(5);
     assert_eq!(
         run_released(&pre, &ctx, &c, content, &moved.prior).map(|(_, d)| d.is_some()),
         refused
@@ -914,7 +933,7 @@ fn s33_m1_a_complete_after_a_binding_was_added_to_its_upload_s_bucket_is_refused
     let (r, launches) = resolver(&root, 1, Answer::Policy);
     let ctx = put_ctx();
     let complete = |mem: &Mem| {
-        complete_pre_publish_resolved(&r, mem, |f| block_on(f), &ctx)
+        complete_pre_publish_resolved(&r, mem, |f| block_on(f), &ctx, 1)
             .map(|(g, s)| (g.is_some(), s.is_some()))
     };
 

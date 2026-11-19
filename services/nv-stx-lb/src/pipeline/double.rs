@@ -261,6 +261,8 @@ pub(crate) struct Double {
     /// writer the seeded owner), is a delete marker until an overwrite lands: a head-selected policy read answers
     /// SEAM-03 field 15 beside field 13.
     pub(crate) head_marker: bool,
+    /// (S3.3 task 6) The answered bucket's binding-set head generation (SEAM-03 field 16); 0: no head row.
+    pub(crate) binding_set_generation: u64,
 }
 
 /// (S4.7) One IdentityMapping subject row: (namespace, principal, SID, its SID row's state).
@@ -671,6 +673,7 @@ impl Double {
             key_heads: Vec::new(),
             omit_evaluated: false,
             head_marker: false,
+            binding_set_generation: 0,
         }
     }
 
@@ -1099,6 +1102,12 @@ impl Double {
             (golden_req, base)
         });
         let mut a: PolicyStateAnswer = base.clone();
+        // S3.3 task 6: field 16 beside an answered bucket only, as CP-019 answers it
+        a.binding_set_generation = if a.bucket.is_some() {
+            self.binding_set_generation
+        } else {
+            0
+        };
         a.role_bindings = self
             .role_bindings
             .iter()
