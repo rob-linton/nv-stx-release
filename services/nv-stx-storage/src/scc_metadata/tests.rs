@@ -2096,6 +2096,7 @@ fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
         }],
         order: 1,
         settings: None,
+        output: None,
     };
     assert_eq!(
         plan_from(std::slice::from_ref(&active), Some(release)),
