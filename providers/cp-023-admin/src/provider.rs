@@ -393,4 +393,4 @@ pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

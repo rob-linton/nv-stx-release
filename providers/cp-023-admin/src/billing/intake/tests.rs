@@ -21,9 +21,9 @@ use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
 use nv_stx_metadata::value::decode_value;
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::provider_records::{
-    CommitAnswer, ConsumerNamespaces, ConsumerRead, ConsumerReadAnswer, LentIds, NamespacePair,
-    NamespacesAnswer, PartitionPage, ReadEvent, RecordRow, RecordsCommit, RecordsRead,
-    RecordsReadAnswer, TickBody, WriteKind, hex, unhex,
+    CommitAnswer, ConsumerNamespaces, ConsumerRead, ConsumerReadAnswer, ConsumerReadTime, LentIds,
+    NamespacePair, NamespacesAnswer, PartitionPage, ReadEvent, RecordRow, RecordsCommit,
+    RecordsRead, RecordsReadAnswer, TickBody, WriteKind, hex, unhex,
 };
 
 use super::*;
@@ -87,6 +87,11 @@ fn ckpt(epoch: u64, seq: u64, reads: u64) -> Vec<u8> {
 }
 
 fn lifecycle(bytes: i64) -> Vec<u8> {
+    lifecycle_q(bytes, 1)
+}
+
+/// A lifecycle delta of `bytes` at `T0 + 1 s` whose evidence carries SEAM-06 `time_quality`.
+fn lifecycle_q(bytes: i64, time_quality: u32) -> Vec<u8> {
     encode(&MeteringEvidence {
         schema_version: 1,
         body: Some(Body::Lifecycle(LifecycleDelta {
@@ -99,7 +104,7 @@ fn lifecycle(bytes: i64) -> Vec<u8> {
                 delta: bytes,
             }],
             effective_ms: T0 + 1_000,
-            time_quality: 1,
+            time_quality,
             commit_ref: Vec::new(),
         })),
     })
@@ -124,6 +129,8 @@ struct Model {
     conflicts: u64,
     /// Every operation called, in order.
     calls: Vec<String>,
+    /// (S4.20 P2-3) The read time `outbox.consumer_read` answers.
+    read_time: Option<ConsumerReadTime>,
 }
 
 impl Model {
@@ -169,6 +176,38 @@ impl Model {
                 .unwrap()
                 .last_applied_order,
         )
+    }
+
+    /// The whole `0x17` key of `(TA, NA)`'s interval `start`.
+    fn status_key(start: i64) -> Vec<u8> {
+        let mut k = KeyBuf::administrative(AdminScope::Tenant(TA), 0x17).unwrap();
+        k.id(&NA).unwrap().u64(u64::try_from(start).unwrap());
+        k.finish().unwrap()
+    }
+
+    /// `(TA, NA)`'s IntervalStatus of interval `start` and its revision.
+    fn status(&self, start: i64) -> Option<(IntervalStatus, u64)> {
+        let (body, rev) = self.rows.get(&Self::status_key(start))?;
+        Some((records::decode_interval_status(body).unwrap(), *rev))
+    }
+
+    /// The closer's CAS-replace of `(TA, NA)`'s Open interval `start` to ClosedWithGaps `reconciliation-not-run`
+    /// (owner ruling R2), `development_clock` on the test clock when asked.
+    fn close(&mut self, start: i64, development_clock: bool) {
+        let (mut s, _) = self.status(start).expect("an Open row to close");
+        assert_eq!(s.state, interval_state::OPEN);
+        s.state = interval_state::CLOSED_WITH_GAPS;
+        s.reasons = vec![records::close_reason::RECONCILIATION_NOT_RUN];
+        s.barrier_time_ms = start + 400_000;
+        s.closed_at_ms = start + 400_000;
+        s.time_quality = if development_clock { 3 } else { 1 };
+        s.development_clock = development_clock;
+        self.revision += 1;
+        let rev = self.revision;
+        self.rows.insert(
+            Self::status_key(start),
+            (records::encode_interval_status(&s).unwrap(), rev),
+        );
     }
 
     /// The sum of every IntervalUsage quantity of `meter`.
@@ -374,8 +413,8 @@ fn consumer_read(m: &Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_error
     ok(&ConsumerReadAnswer {
         partitions,
         next_partition: None,
-        // (S4.20 P2-2) the intake reads no time; the closer (P2-4) does
-        read_time: None,
+        // (S4.20 P2-2) the intake uses only the development flag (P2-3); the closer (P2-4) reads the time
+        read_time: m.read_time.clone(),
     })
 }
 
@@ -819,4 +858,258 @@ fn p1b3b2_only_the_bodys_gap_kind_ids_are_lent() {
     );
     assert!(lent_gap_ids(b"").is_empty());
     assert!(lent_gap_ids(b"{\"x\":1}").is_empty());
+}
+
+// ---- S4.20 P2-3: the closer cursor and the intake guard (SEAM-25 §3.12.2, INV-BIL-32/33, XO Q10)
+
+/// The interval a `0x16` or `0x17` key (whole, hex) names.
+fn interval_of(family: u8, key: &str) -> u64 {
+    let k = unhex(key).unwrap();
+    let (_, mut r) = read_header(&k).unwrap();
+    if family == 0x17 {
+        r.id().unwrap();
+    }
+    r.u64().unwrap()
+}
+
+/// A namespace holding the closer's cursor row (kind 3, empty key) is still taken in: the 0x14 scan skips the row
+/// (no halt, no partition or producer cursor), the evidence applies, and the closer's row is left as it was.
+#[test]
+fn s420_p2_3_a_closer_cursor_row_is_skipped_by_the_intake_scan() {
+    let f = fake_with(&[(TA, NA)]);
+    let mut k = KeyBuf::administrative(AdminScope::Tenant(TA), 0x14).unwrap();
+    k.id(&NA).unwrap().u8(3).esc(&CursorKey::Closer.key_bytes());
+    let closer_key = k.finish().unwrap();
+    let body = records::encode_intake_cursor(
+        &CloserCursor {
+            closed_through_ms: T0,
+        }
+        .to_record(),
+    )
+    .unwrap();
+    {
+        let mut m = f.m.borrow_mut();
+        m.revision += 1;
+        let rev = m.revision;
+        m.rows.insert(closer_key.clone(), (body.clone(), rev));
+        m.push(NA, 0, ckpt(E1, 1, 5));
+        m.push(NA, 1, lifecycle(100));
+    }
+    let r = run(&f, &mut intake(), &lent(1, 16));
+    assert_eq!((r.conflicts, r.stopped, r.committed), (0, 0, 2), "{r:?}");
+    let m = f.m.borrow();
+    assert_eq!(m.cursor(TA, NA, 0), Some(1));
+    assert_eq!(m.cursor(TA, NA, 1), Some(1));
+    assert_eq!(m.total(READS), 5);
+    assert_eq!(m.rows.get(&closer_key), Some(&(body, 1)));
+}
+
+/// Each intake commit inserts an Open IntervalStatus row for every interval its IntervalUsage rows fall in, in the same
+/// commit as the cursor CAS (and the ack), carrying the namespace and the plan's evidence quality.
+#[test]
+fn s420_p2_3_an_intake_commit_opens_each_touched_interval_beside_its_cursor() {
+    let f = fake_with(&[(TA, NA)]);
+    {
+        let mut m = f.m.borrow_mut();
+        m.push(NA, 0, ckpt(E1, 1, 5));
+        m.push(NA, 1, lifecycle(100));
+    }
+    let r = run(&f, &mut intake(), &lent(1, 16));
+    assert_eq!(r.conflicts, 0);
+    let m = f.m.borrow();
+    for start in [T0, T0 + 60_000] {
+        let (s, _) = m.status(start).expect("an Open row");
+        assert_eq!(s.state, interval_state::OPEN);
+        assert!(!s.evidence_unqualified);
+        assert!(s.development_interval, "the 60 s development interval");
+        assert_eq!(s.namespace_id, NA.to_vec());
+    }
+    assert_eq!(m.family(0x17).len(), 2);
+    for c in &m.commits {
+        let of = |family: u8| -> BTreeSet<u64> {
+            c.writes
+                .iter()
+                .filter(|w| w.family == family)
+                .map(|w| interval_of(family, &w.key))
+                .collect()
+        };
+        assert!(c.writes.iter().any(|w| w.family == 0x14) && c.ack.is_some());
+        assert_eq!(
+            of(0x17),
+            of(0x16),
+            "each interval's status beside its usage"
+        );
+        assert!(
+            c.writes
+                .iter()
+                .filter(|w| w.family == 0x17)
+                .all(|w| w.kind == WriteKind::Insert)
+        );
+    }
+}
+
+/// Intake vs closer: the closer CAS-replaces the interval's row to ClosedWithGaps between the intake's reads and its
+/// commit. The intake's commit loses its CAS on the 0x17 row and applies nothing; the next tick holds the event. One
+/// winner, and the closed row is never changed.
+#[test]
+fn s420_p2_3_intake_vs_closer_race_one_winner_and_no_closed_row_changed() {
+    let f = fake_with(&[(TA, NA)]);
+    f.m.borrow_mut().push(NA, 1, lifecycle(100));
+    let mut i = intake();
+    run(&f, &mut i, &lent(1, 16));
+    let before = f.m.borrow().total(STORAGE);
+    assert_eq!(before, 100 * 59_000);
+    f.m.borrow_mut().push(NA, 1, lifecycle(50));
+    *f.hook.borrow_mut() = Some(Box::new(|fake: &Fake| {
+        fake.m.borrow_mut().close(T0, false);
+    }));
+    let r = run(&f, &mut i, &lent(2, 16));
+    assert_eq!((r.conflicts, r.committed), (1, 0), "{r:?}");
+    let closed = {
+        let m = f.m.borrow();
+        assert_eq!(m.conflicts, 1);
+        assert_eq!(m.total(STORAGE), before, "the loser applied nothing");
+        assert_eq!(m.cursor(TA, NA, 1), Some(1));
+        assert_eq!(m.acked.get(&(NA, 1)), Some(&1));
+        m.status(T0).unwrap()
+    };
+    assert_eq!(closed.0.state, interval_state::CLOSED_WITH_GAPS);
+    // the next tick sees the closed row: it holds, writes nothing and changes no closed row
+    let r = run(&f, &mut i, &lent(3, 16));
+    assert_eq!((r.conflicts, r.committed, r.held), (0, 0, 1), "{r:?}");
+    let m = f.m.borrow();
+    assert_eq!(m.status(T0), Some(closed));
+    assert_eq!(m.total(STORAGE), before);
+    assert_eq!(m.acked.get(&(NA, 1)), Some(&1));
+}
+
+/// P1's seq 1 (interval T0 + 1 min) is applied and that interval then closed; the next page holds P1's seq 2 (T0 +
+/// 2 min), a late checkpoint of producer P2 for the closed interval, then P1's seq 3. Seq 2 applies; the cursor and the
+/// ack stop before P2's checkpoint, so it and seq 3 stay in the outbox. One WARN names the interval and the count.
+fn hold_setup() -> (Fake, Intake, (IntervalStatus, u64)) {
+    const P2: [u8; 16] = [0x9F; 16];
+    let f = fake_with(&[(TA, NA)]);
+    f.m.borrow_mut().push(NA, 0, ckpt(E1, 1, 5));
+    let mut i = intake();
+    run(&f, &mut i, &lent(1, 16));
+    let closed = {
+        let mut m = f.m.borrow_mut();
+        m.close(T0 + 60_000, false);
+        m.push(NA, 0, ckpt(E1, 2, 3));
+        m.push(NA, 0, ckpt_of(P2, E1, 1, T0 + 60_000, 4));
+        m.push(NA, 0, ckpt(E1, 3, 2));
+        m.status(T0 + 60_000).unwrap()
+    };
+    (f, i, closed)
+}
+
+/// The hold (XO Q10 conditions 1-3): nothing of the closed interval applies, the events before it do, the cursor and
+/// the ack stop before it, the closed row is untouched and the WARN fires once with the count.
+#[test]
+fn s420_p2_3_evidence_for_a_closed_interval_is_held_at_its_cursor_with_one_warn() {
+    let (f, mut i, closed) = hold_setup();
+    let (r, log) = crate::provider::tests::captured(|| run(&f, &mut i, &lent(2, 16)));
+    assert_eq!((r.conflicts, r.held, r.events), (0, 2, 3), "{r:?}");
+    let m = f.m.borrow();
+    assert_eq!(
+        m.total(READS),
+        5 + 3,
+        "seq 2 applies; P2's late checkpoint does not"
+    );
+    assert_eq!(
+        m.cursor(TA, NA, 0),
+        Some(2),
+        "the cursor stops before the held event"
+    );
+    assert_eq!(m.acked.get(&(NA, 0)), Some(&2), "the ack does not pass it");
+    assert_eq!(
+        m.status(T0 + 60_000),
+        Some(closed),
+        "no closed row is written"
+    );
+    assert_eq!(
+        m.outbox[&(NA, 0)].len(),
+        4,
+        "the held events are still in the outbox"
+    );
+    let warns: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("evidence for a closed interval is held"))
+        .collect();
+    assert_eq!(warns.len(), 1, "{log}");
+    assert!(warns[0].starts_with("WARN"), "{log}");
+    assert!(
+        warns[0].contains(&format!("interval_start_ms={}", T0 + 60_000))
+            && warns[0].contains("held_events=2"),
+        "{log}"
+    );
+    assert!(!warns[0].contains(&hex(&NA)), "no tenant data: {log}");
+}
+
+/// Across a reopen (XO Q10 condition 1): the harness rebuilt over the same backing store after a hold, with a fresh
+/// intake, re-reads the held events from the outbox and holds them again: nothing is lost or applied.
+#[test]
+fn s420_p2_3_held_evidence_survives_a_reopen_and_is_reread() {
+    let (f, mut i, closed) = hold_setup();
+    run(&f, &mut i, &lent(2, 16));
+    let store = std::mem::take(&mut *f.m.borrow_mut());
+    drop((f, i));
+    let reopened = Fake::default();
+    *reopened.m.borrow_mut() = store;
+    let r = run(&reopened, &mut intake(), &lent(3, 16));
+    assert_eq!((r.events, r.held, r.committed), (2, 2, 0), "{r:?}");
+    let m = reopened.m.borrow();
+    assert_eq!(m.outbox[&(NA, 0)].len(), 4);
+    assert_eq!(m.acked.get(&(NA, 0)), Some(&2));
+    assert_eq!(m.total(READS), 5 + 3);
+    assert_eq!(m.status(T0 + 60_000), Some(closed));
+}
+
+/// `evidence_unqualified` turns true with the first unqualified evidence and never back; an unchanged Open row is
+/// still replaced at its revision (the guard a concurrent close races against).
+#[test]
+fn s420_p2_3_evidence_unqualified_flips_only_false_to_true() {
+    let f = fake_with(&[(TA, NA)]);
+    let mut i = intake();
+    let mut last_rev = 0;
+    for (bytes, quality, want) in [(100, 1, false), (50, 2, true), (25, 1, true)] {
+        f.m.borrow_mut().push(NA, 1, lifecycle_q(bytes, quality));
+        let r = run(&f, &mut i, &lent(1, 16));
+        assert_eq!((r.conflicts, r.stopped), (0, 0), "{r:?}");
+        let (s, rev) = f.m.borrow().status(T0).unwrap();
+        assert_eq!(s.state, interval_state::OPEN);
+        assert_eq!(s.evidence_unqualified, want, "after quality {quality}");
+        assert!(rev > last_rev, "every applying commit writes the row");
+        last_rev = rev;
+    }
+    assert_eq!(f.m.borrow().total(STORAGE), (100 + 50 + 25) * 59_000);
+}
+
+/// A development-clock closure: held while the read time is absent, but on production time (present, development
+/// false) it counts as Open, the evidence applies and the row is not rewritten (the closer re-closes it, P2-4).
+#[test]
+fn s420_p2_3_a_development_clock_closure_holds_until_production_time_and_is_not_rewritten() {
+    let f = fake_with(&[(TA, NA)]);
+    f.m.borrow_mut().push(NA, 1, lifecycle(100));
+    let mut i = intake();
+    run(&f, &mut i, &lent(1, 16));
+    {
+        let mut m = f.m.borrow_mut();
+        m.close(T0, true);
+        m.push(NA, 1, lifecycle(50));
+    }
+    let dev = f.m.borrow().status(T0).unwrap();
+    let r = run(&f, &mut i, &lent(2, 16));
+    assert_eq!(r.held, 1, "no read time: not production, so it holds");
+    assert_eq!(f.m.borrow().total(STORAGE), 100 * 59_000);
+    f.m.borrow_mut().read_time = Some(ConsumerReadTime {
+        qualified_now: "00".repeat(48),
+        quality: 1,
+        development: false,
+    });
+    let r = run(&f, &mut i, &lent(3, 16));
+    assert_eq!((r.held, r.conflicts), (0, 0), "{r:?}");
+    let m = f.m.borrow();
+    assert_eq!(m.total(STORAGE), 150 * 59_000);
+    assert_eq!(m.status(T0), Some(dev), "not rewritten by intake");
 }

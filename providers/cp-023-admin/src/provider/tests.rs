@@ -247,9 +247,10 @@ thread_local! {
 /// A tracing subscriber that keeps each event as text in the emitting thread's own buffer (the storage harness's
 /// `exec::tests::captured` pattern). It is the process-wide default, so a callsite first reached by a parallel test is
 /// never cached as disabled; each libtest test runs on its own thread, so another test's events never appear here.
+/// (S4.20 P2-3) The billing intake tests share it: one process-wide subscriber per test binary.
 struct Capture;
 
-fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
+pub(crate) fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let installed =
         *INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Capture).is_ok());

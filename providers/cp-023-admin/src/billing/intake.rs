@@ -38,17 +38,33 @@
 //!
 //! **Conflicts.** A commit refused `MD_CONFLICT` (another node's tick won its CAS), or one whose outcome is unknown,
 //! stops the namespace for this tick with one WARN; nothing is re-applied on top of it. The next tick re-reads.
+//!
+//! **Intake guard (S4.20 P2-3, SEAM-25 §3.12.2).** The plan's intervals (`Plan::intervals`) have their `0x17`
+//! IntervalStatus rows point-read twice: once after planning the whole page, and once with each commit's IntervalUsage
+//! rows.
+//! - A Closed or ClosedWithGaps row **holds** its interval: the page is cut, as for a gap past the lent IDs, before the
+//!   first event whose plan touches it. Nothing of that interval is applied, the events before it still are, and the
+//!   cursors and the ack stay below it. The event stays durably in the outbox and every later read returns it (XO Q10
+//!   condition 1), until P2-5's UsageCorrections. Each held interval gets one WARN per tick, with its start and a count
+//!   (condition 3), and no closed row is ever written (condition 2, INV-BIL-32).
+//! - Every commit carries the row of each interval its IntervalUsage rows fall in, in the same transaction as its
+//!   cursor CAS. An absent row is inserted Open. An Open or Closing row is replaced at its read revision: its
+//!   `evidence_unqualified` turns true if the plan's does, and never back. The replace also stands guard when nothing
+//!   changes, so a closer that closed the row since the read makes this commit lose its CAS. One commit and one close
+//!   cannot both win. A row closed between the two reads stops the namespace as a lost race; the next tick holds.
+//! - A development-clock closure read on production time (the read time present and not development) is not a hold: it
+//!   counts as Open and is not written here (the closer re-closes it, P2-4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_billing::Quantity;
 use nv_stx_billing::ledger::{
     Batch, CheckpointCursor, Cursors, LedgerInterval, OutboxEvent, Plan, plan_batch,
 };
 use nv_stx_billing::records::{
-    self, CURSOR_KIND_PARTITION, CursorKey, GAP_RECORD_SCHEMA_ID, GapRecord,
-    INTAKE_CURSOR_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, IntakeCursor, IntervalUsage,
-    USAGE_BATCH_SCHEMA_ID, UsageKey,
+    self, CURSOR_KIND_PARTITION, CloserCursor, CursorKey, GAP_RECORD_SCHEMA_ID, GapRecord,
+    INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, IntakeCursor,
+    IntervalStatus, IntervalUsage, USAGE_BATCH_SCHEMA_ID, UsageKey, interval_state,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
@@ -89,6 +105,7 @@ const USAGE_WRITE_BYTES: usize = 512;
 const FAMILY_CURSOR: u8 = 0x14;
 const FAMILY_BATCH: u8 = 0x15;
 const FAMILY_USAGE: u8 = 0x16;
+const FAMILY_STATUS: u8 = 0x17;
 const FAMILY_GAP: u8 = 0x1A;
 
 /// The intake's state across ticks: the namespace cursor and the interval.
@@ -142,6 +159,8 @@ pub struct TickReport {
     pub stopped: u64,
     /// Evidence skipped as already applied.
     pub duplicates: u64,
+    /// Events left in the outbox behind a closed interval's hold (module docs).
+    pub held: u64,
 }
 
 /// Why a namespace stops for this tick.
@@ -197,14 +216,19 @@ pub fn tick(
             namespace,
             interval: state.interval,
             report: TickReport::default(),
+            production: false,
+            held: BTreeMap::new(),
         };
-        match ns.run(&mut gap_ids) {
+        let outcome = ns.run(&mut gap_ids);
+        ns.warn_held();
+        match outcome {
             Ok(()) => merge(&mut report, &ns.report),
             Err(Halt::Conflict | Halt::Unknown) => {
                 // SEAM-25 INV-BIL-03: (nv-stx's condition 3) another tick won the CAS, or the outcome is unknown: this
                 // namespace stops for this tick, counts nothing and is re-read from a fresh read next tick
                 report.conflicts = report.conflicts.saturating_add(1);
                 report.committed = report.committed.saturating_add(ns.report.committed);
+                report.held = report.held.saturating_add(ns.report.held);
                 tracing::warn!(
                     provider = "cp-023",
                     namespace = %hex(&namespace),
@@ -213,6 +237,7 @@ pub fn tick(
             }
             Err(h) => {
                 report.committed = report.committed.saturating_add(ns.report.committed);
+                report.held = report.held.saturating_add(ns.report.held);
                 tracing::warn!(
                     provider = "cp-023",
                     namespace = %hex(&namespace),
@@ -230,12 +255,14 @@ pub fn tick(
         conflicts = report.conflicts,
         deferred = report.deferred,
         feed_gaps = report.feed_gaps,
+        held = report.held,
         "billing intake: tick"
     );
     report
 }
 
 fn merge(into: &mut TickReport, r: &TickReport) {
+    into.held = into.held.saturating_add(r.held);
     into.events = into.events.saturating_add(r.events);
     into.committed = into.committed.saturating_add(r.committed);
     into.deferred = into.deferred.saturating_add(r.deferred);
@@ -381,6 +408,34 @@ struct NamespaceRun<'a> {
     namespace: [u8; 16],
     interval: LedgerInterval,
     report: TickReport,
+    /// The read answered a production read time (present, not development): a development-clock closure then counts
+    /// as Open (module docs).
+    production: bool,
+    /// Held intervals (`interval_start_ms`) and the events held behind each, for one WARN each at the end.
+    held: BTreeMap<u64, u64>,
+}
+
+/// One interval's `0x17` row as a point read answered it: its whole key and, if present, its body and revision.
+struct StatusRow {
+    key: Vec<u8>,
+    stored: Option<(IntervalStatus, u64)>,
+}
+
+/// A page's plan after the cut (module docs).
+struct Cut {
+    plan: Plan,
+    /// Cut before a gap past the lent IDs or a reconcile body.
+    deferred: bool,
+    /// The closed intervals the cut holds, and how many events of the page it keeps in the outbox.
+    held: Vec<u64>,
+    held_events: u64,
+}
+
+fn closed_state(s: &IntervalStatus) -> bool {
+    matches!(
+        s.state,
+        interval_state::CLOSED | interval_state::CLOSED_WITH_GAPS
+    )
 }
 
 /// The stored cursors of a namespace and each one's revision.
@@ -509,6 +564,16 @@ impl NamespaceRun<'_> {
         })
     }
 
+    fn status_key(&self, interval_start_ms: u64) -> Result<Vec<u8>, Halt> {
+        let ns = self.namespace;
+        self.key(FAMILY_STATUS, |k| {
+            k.id(&ns)
+                .map_err(|_| Halt::Failed("a namespace ID"))?
+                .u64(interval_start_ms);
+            Ok(())
+        })
+    }
+
     fn gap_key(&self, id: &[u8; 16]) -> Result<Vec<u8>, Halt> {
         let ns = self.namespace;
         self.key(FAMILY_GAP, |k| {
@@ -578,6 +643,10 @@ impl NamespaceRun<'_> {
             start_partition: 0,
         };
         let answer: ConsumerReadAnswer = self.call(OPERATION_CONSUMER_READ, to_json(&read)?)?;
+        // SEAM-25 INV-BIL-32: (nv-stx5's Q1 (b) ruling) only the development flag of a present read time is used here, to tell a
+        // production re-entry; an absent one (time not qualified) is not production, so a development-clock closure
+        // still holds. The closer (P2-4) decodes the whole read time through SEAM-06's ReadTime::from_wire
+        self.production = answer.read_time.as_ref().is_some_and(|t| !t.development);
         for page in &answer.partitions {
             self.partition(page, &stored, gap_ids)?;
         }
@@ -647,6 +716,12 @@ impl NamespaceRun<'_> {
                     CheckpointCursor::from_record(producer, boot_epoch, &c).map_err(|_| bad)?;
                 out.cursors.producers.insert((producer, boot_epoch), cc);
             }
+            CursorKey::Closer => {
+                // SEAM-25 INV-BIL-03: (S4.20 P2-3) the closer's own cursor is no intake position: checked, then
+                // skipped, never a halt and never a partition or producer cursor
+                CloserCursor::from_record(&c).map_err(|_| bad)?;
+                return Ok(());
+            }
         }
         out.revisions.insert(key, row.revision);
         Ok(())
@@ -696,11 +771,18 @@ impl NamespaceRun<'_> {
             .report
             .events
             .saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
-        let (plan, deferred) =
-            self.plan(part, page.through, &events, &stored.cursors, gap_ids.len());
-        if deferred {
+        let cut = self.plan(part, page.through, &events, &stored.cursors, gap_ids.len())?;
+        if cut.deferred {
             self.report.deferred = self.report.deferred.saturating_add(1);
         }
+        if !cut.held.is_empty() {
+            self.report.held = self.report.held.saturating_add(cut.held_events);
+            for i in &cut.held {
+                let n = self.held.entry(*i).or_insert(0);
+                *n = n.saturating_add(cut.held_events);
+            }
+        }
+        let plan = cut.plan;
         self.report.duplicates = self.report.duplicates.saturating_add(plan.duplicates);
         for s in &plan.stopped {
             self.report.stopped = self.report.stopped.saturating_add(1);
@@ -722,7 +804,7 @@ impl NamespaceRun<'_> {
     }
 
     /// The plan of one partition's `events` up to `through`, cut before the first event whose plan needs more gap IDs
-    /// than `avail` or a reconcile body (module docs); `true` when it was cut.
+    /// than `avail`, a reconcile body or a closed interval (module docs).
     fn plan(
         &self,
         part: u16,
@@ -730,7 +812,7 @@ impl NamespaceRun<'_> {
         events: &[OutboxEvent],
         cursors: &Cursors,
         avail: usize,
-    ) -> (Plan, bool) {
+    ) -> Result<Cut, Halt> {
         let cur = cursors.partitions.get(&part).copied().unwrap_or(0);
         let batch_of = |k: usize| -> Batch {
             let reached = match events.get(k) {
@@ -743,11 +825,24 @@ impl NamespaceRun<'_> {
                 events: events.get(..k).unwrap_or_default().to_vec(),
             }
         };
-        let fits = |p: &Plan| p.gaps.len() <= avail && p.reconciliations.is_empty();
         let full = plan_batch(&batch_of(events.len()), cursors, self.interval);
+        // SEAM-25 INV-BIL-32: (XO Q10 condition 1) evidence of a closed interval is held at its cursor, never applied
+        // to the closed rows and never discarded: the page is cut before it and the outbox keeps it
+        let closed = self.closed_intervals(&full.intervals.keys().copied().collect())?;
+        let fits = |p: &Plan| {
+            p.gaps.len() <= avail
+                && p.reconciliations.is_empty()
+                && p.intervals.keys().all(|i| !closed.contains(i))
+        };
         if fits(&full) {
-            return (full, false);
+            return Ok(Cut {
+                plan: full,
+                deferred: false,
+                held: Vec::new(),
+                held_events: 0,
+            });
         }
+        let deferred = full.gaps.len() > avail || !full.reconciliations.is_empty();
         if !full.reconciliations.is_empty() {
             tracing::warn!(
                 provider = "cp-023",
@@ -755,7 +850,7 @@ impl NamespaceRun<'_> {
                 partition = part,
                 "billing intake: a reconcile body waits: no Reconciliation document is written yet (open)"
             );
-        } else {
+        } else if full.gaps.len() > avail {
             // SEAM-02 INV-DM-24: (nv-stx's SEAM-02 YES) a gap with no lent ID left defers to the next tick's batch
             tracing::info!(
                 provider = "cp-023",
@@ -776,11 +871,161 @@ impl NamespaceRun<'_> {
                 hi = mid;
             }
         }
-        let p = plan_batch(&batch_of(lo), cursors, self.interval);
-        if fits(&p) {
-            (p, true)
+        let mut p = plan_batch(&batch_of(lo), cursors, self.interval);
+        if !fits(&p) {
+            (p, lo) = (Plan::default(), 0);
+        }
+        let held: Vec<u64> = full
+            .intervals
+            .keys()
+            .filter(|i| closed.contains(i))
+            .copied()
+            .collect();
+        let held_events = if held.is_empty() {
+            0
         } else {
-            (Plan::default(), true)
+            u64::try_from(events.len().saturating_sub(lo)).unwrap_or(u64::MAX)
+        };
+        Ok(Cut {
+            plan: p,
+            deferred,
+            held,
+            held_events,
+        })
+    }
+
+    /// The `0x17` rows of `starts`, read by key (module docs).
+    fn read_status(&self, starts: &BTreeSet<u64>) -> Result<BTreeMap<u64, StatusRow>, Halt> {
+        let keys: Vec<Vec<u8>> = starts
+            .iter()
+            .map(|s| self.status_key(*s))
+            .collect::<Result<_, Halt>>()?;
+        let rows = self.point_read(FAMILY_STATUS, &keys)?;
+        let mut out = BTreeMap::new();
+        for ((start, key), row) in starts.iter().zip(keys).zip(rows) {
+            let stored = if row.absent {
+                None
+            } else {
+                let body = unhex(&row.value)
+                    .ok_or(Halt::Failed("an IntervalStatus value that is not hex"))?;
+                let s = records::decode_interval_status(&body)
+                    .map_err(|_| Halt::Failed("an IntervalStatus body"))?;
+                // SEAM-03 INV-MD-05: (nv-stx5's Q2) the value names its key's namespace
+                if s.namespace_id != self.namespace {
+                    return Err(Halt::Failed("an IntervalStatus of another namespace"));
+                }
+                Some((s, row.revision))
+            };
+            out.insert(*start, StatusRow { key, stored });
+        }
+        Ok(out)
+    }
+
+    /// The intervals of `starts` whose row holds intake's evidence.
+    fn closed_intervals(&self, starts: &BTreeSet<u64>) -> Result<BTreeSet<u64>, Halt> {
+        Ok(self
+            .read_status(starts)?
+            .into_iter()
+            .filter(|(_, r)| r.stored.as_ref().is_some_and(|(s, _)| self.holds(s)))
+            .map(|(i, _)| i)
+            .collect())
+    }
+
+    /// A Closed or ClosedWithGaps row holds intake's evidence, except a development-clock closure on production time.
+    fn holds(&self, s: &IntervalStatus) -> bool {
+        // SEAM-25 INV-BIL-32: (nv-stx5's Q1 (b), nv-stx8's Q5 (c)) a development-clock closure read on production time is
+        // discarded at production re-entry: intake treats it as Open and does not rewrite it; the closer re-closes it
+        // (P2-4)
+        closed_state(s) && !(s.development_clock && self.production)
+    }
+
+    /// The write of one interval's `0x17` row in a commit that applies its evidence (module docs); `None` for a
+    /// development-clock closure on production time.
+    fn status_write(
+        &self,
+        row: &StatusRow,
+        unqualified: bool,
+    ) -> Result<Option<RecordWrite>, Halt> {
+        let (body, kind, revision) = match &row.stored {
+            None => (
+                // SEAM-25 INV-BIL-33: the first evidence of an interval opens its row, in the commit that applies it
+                IntervalStatus {
+                    state: interval_state::OPEN,
+                    evidence_unqualified: unqualified,
+                    development_interval: self.interval == LedgerInterval::DEVELOPMENT,
+                    namespace_id: self.namespace.to_vec(),
+                    ..IntervalStatus::default()
+                },
+                WriteKind::Insert,
+                None,
+            ),
+            // SEAM-25 INV-BIL-32: closed since the plan's read: the closer won; nothing of this commit applies
+            Some((s, _)) if self.holds(s) => return Err(Halt::Conflict),
+            Some((s, _)) if closed_state(s) => return Ok(None),
+            Some((s, rev)) => {
+                let mut s = s.clone();
+                // SEAM-25 INV-BIL-33: evidence_unqualified turns true and never back; an unchanged row is still
+                // replaced at its revision, the guard a concurrent close loses or wins against
+                s.evidence_unqualified |= unqualified;
+                (s, WriteKind::Replace, Some(*rev))
+            }
+        };
+        let body = records::encode_interval_status(&body)
+            .map_err(|_| Halt::Failed("an IntervalStatus body"))?;
+        Ok(Some(Self::write(
+            &row.key,
+            INTERVAL_STATUS_SCHEMA_ID,
+            &body,
+            kind,
+            revision,
+        )?))
+    }
+
+    /// `keys` (whole keys of `family`) read by key, in chunks: one row per key, in order.
+    fn point_read(&self, family: u8, keys: &[Vec<u8>]) -> Result<Vec<RecordRow>, Halt> {
+        let hl = self.header(family)?.len();
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(USAGE_KEYS_PER_READ) {
+            let suffixes: Vec<String> = chunk
+                .iter()
+                .map(|k| hex(k.get(hl..).unwrap_or_default()))
+                .collect();
+            let body = RecordsRead {
+                family,
+                namespace_id: hex(&self.namespace),
+                keys: Some(suffixes.clone()),
+                prefix: None,
+                after: None,
+                limit: u32::try_from(chunk.len()).unwrap_or(1),
+            };
+            let a: RecordsReadAnswer = self.call(OPERATION_RECORDS_READ, to_json(&body)?)?;
+            if a.next.is_some() {
+                return Err(Halt::Failed("a point read cut short"));
+            }
+            let mut rows: BTreeMap<String, RecordRow> =
+                a.rows.into_iter().map(|r| (r.key.clone(), r)).collect();
+            for s in &suffixes {
+                // SEAM-03 INV-MD-38: (nv-stx5's C1 amendment) every named key answers, an absent one explicitly
+                out.push(
+                    rows.remove(s)
+                        .ok_or(Halt::Failed("a named key unanswered"))?,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// One WARN per held interval of this tick (XO Q10 condition 3): its start and the events held behind it, no
+    /// tenant data.
+    fn warn_held(&self) {
+        for (start, events) in &self.held {
+            // SEAM-25 INV-BIL-32: the hold is visible, once per interval per tick, not per event
+            tracing::warn!(
+                provider = "cp-023",
+                interval_start_ms = *start,
+                held_events = *events,
+                "billing intake: evidence for a closed interval is held at its cursor (no UsageCorrection yet)"
+            );
         }
     }
 
@@ -835,6 +1080,7 @@ impl NamespaceRun<'_> {
             let g = match key {
                 CursorKey::Producer { producer, .. } => by_producer.entry(*producer).or_default(),
                 CursorKey::Partition(_) => &mut tail,
+                CursorKey::Closer => return Err(Halt::Failed("a closer cursor in an intake plan")),
             };
             let mut b = batch.clone();
             b.rows_digest =
@@ -918,10 +1164,16 @@ impl NamespaceRun<'_> {
                     .usage
                     .keys()
                     .chain(g.usage.keys())
-                    .collect::<std::collections::BTreeSet<_>>()
+                    .collect::<BTreeSet<_>>();
+                // each commit also writes the 0x17 row of every interval its IntervalUsage rows fall in
+                let intervals = keys
+                    .iter()
+                    .map(|k| k.interval_start_ms)
+                    .collect::<BTreeSet<_>>()
                     .len();
-                into.writes.len() + g.writes.len() + keys <= MAX_COMMIT_WRITES
-                    && into.bytes + g.bytes + keys * USAGE_WRITE_BYTES <= COMMIT_BYTES
+                let rows = keys.len() + intervals;
+                into.writes.len() + g.writes.len() + rows <= MAX_COMMIT_WRITES
+                    && into.bytes + g.bytes + rows * USAGE_WRITE_BYTES <= COMMIT_BYTES
             };
             if !fits(&Group::default(), &g) {
                 return Err(Halt::Failed("one cursor's records exceed one commit"));
@@ -942,48 +1194,25 @@ impl NamespaceRun<'_> {
             commits.push(open);
         }
         for c in commits {
-            self.commit(c)?;
+            self.commit(c, &plan.intervals)?;
             self.report.committed = self.report.committed.saturating_add(1);
         }
         Ok(())
     }
 
-    /// One commit: its IntervalUsage rows read by key, then the transaction.
-    fn commit(&self, c: Group) -> Result<(), Halt> {
+    /// One commit: its IntervalUsage and IntervalStatus rows read by key, then the transaction. `unqualified` is the
+    /// plan's `evidence_unqualified` per interval.
+    fn commit(&self, c: Group, unqualified: &BTreeMap<u64, bool>) -> Result<(), Halt> {
         let mut writes = c.writes;
         let keys: Vec<(UsageKey, Vec<u8>)> = c
             .usage
             .keys()
             .map(|k| Ok((*k, self.usage_key(k)?)))
             .collect::<Result<_, Halt>>()?;
-        let hl = self.header(FAMILY_USAGE)?.len();
-        let mut rows: BTreeMap<String, RecordRow> = BTreeMap::new();
-        for chunk in keys.chunks(USAGE_KEYS_PER_READ) {
-            let suffixes: Vec<String> = chunk
-                .iter()
-                .map(|(_, k)| hex(k.get(hl..).unwrap_or_default()))
-                .collect();
-            let body = RecordsRead {
-                family: FAMILY_USAGE,
-                namespace_id: hex(&self.namespace),
-                keys: Some(suffixes),
-                prefix: None,
-                after: None,
-                limit: u32::try_from(chunk.len()).unwrap_or(1),
-            };
-            let a: RecordsReadAnswer = self.call(OPERATION_RECORDS_READ, to_json(&body)?)?;
-            if a.next.is_some() {
-                return Err(Halt::Failed("an IntervalUsage read cut short"));
-            }
-            rows.extend(a.rows.into_iter().map(|r| (r.key.clone(), r)));
-        }
-        for (k, full) in &keys {
+        let whole: Vec<Vec<u8>> = keys.iter().map(|(_, k)| k.clone()).collect();
+        let rows = self.point_read(FAMILY_USAGE, &whole)?;
+        for ((k, full), row) in keys.iter().zip(&rows) {
             let (q, l) = c.usage.get(k).copied().unwrap_or((Quantity(0), 0));
-            let suffix = hex(full.get(hl..).unwrap_or_default());
-            // SEAM-03 INV-MD-38: (nv-stx5's C1 amendment) every named key answers, an absent one explicitly
-            let row = rows
-                .get(&suffix)
-                .ok_or(Halt::Failed("an IntervalUsage key unanswered"))?;
             let (mut u, revision) = if row.absent {
                 (IntervalUsage::zero(), None)
             } else {
@@ -998,6 +1227,14 @@ impl NamespaceRun<'_> {
             let body = records::encode_interval_usage(&u)
                 .map_err(|_| Halt::Failed("an IntervalUsage body"))?;
             writes.push(Self::cas(full, INTERVAL_USAGE_SCHEMA_ID, &body, revision)?);
+        }
+        // SEAM-25 INV-BIL-32: the 0x17 row of each interval this commit applies to, in the cursor CAS's transaction
+        let starts: BTreeSet<u64> = c.usage.keys().map(|k| k.interval_start_ms).collect();
+        for (start, row) in self.read_status(&starts)? {
+            let unq = unqualified.get(&start).copied().unwrap_or(false);
+            if let Some(w) = self.status_write(&row, unq)? {
+                writes.push(w);
+            }
         }
         let body = RecordsCommit { writes, ack: c.ack };
         let _: CommitAnswer = self.call(OPERATION_RECORDS_COMMIT, to_json(&body)?)?;
