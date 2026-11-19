@@ -20,7 +20,7 @@ use crate::records::policy_state::BucketRecord;
 use crate::records::publication::{ObjectHead, ObjectVersion, PublicationMarker};
 use nv_stx_errors::Deadline;
 use nv_stx_types::id::{
-    BucketId, InternalGenerationId, JobId, NamespaceId, OutboxEventId, TenantId,
+    BucketId, CommitId, InternalGenerationId, JobId, NamespaceId, OutboxEventId, TenantId,
 };
 use nv_stx_types::name::ObjectKey;
 use std::time::{Duration, Instant};
@@ -192,6 +192,21 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             ns(n),
             deadline(),
         );
+    }
+    // (S4.20 P1b-1) a provider's commit always names its consumer and its table row's families, as its product
+    // constructor does
+    if purpose == ScopePurpose::ProviderOwnedRecords {
+        return MetadataScope::for_test_provider_owned_records(
+            nv_stx_types::NamespaceScope {
+                tenant: tenant(),
+                namespace: ns(n),
+            },
+            CommitId::from_bytes([0x47; 16]).unwrap(),
+            OWN,
+            &[0x14, 0x15, 0x16, 0x1A],
+            deadline(),
+        )
+        .unwrap();
     }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
@@ -1389,6 +1404,7 @@ every_purpose! {
     OutboxScan,
     ParityScrub,
     PrincipalAdmin,
+    ProviderOwnedRecords,
     Restore,
     RetireCensus,
     RoleBindingAdmin,
@@ -1888,6 +1904,10 @@ mod s58_reads;
 // (S4.2-B) a tenant target's LimitsAdmin scope: its role check, its AdminIdempotency 0x0B and its T2 append
 #[path = "tests_limits_tenant.rs"]
 mod limits_tenant;
+
+// (S4.20 P1b-1) the ProviderOwnedRecords scope (purpose 47): its families, write kinds, namespace and own cursor
+#[path = "tests_provider_owned.rs"]
+mod provider_owned;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

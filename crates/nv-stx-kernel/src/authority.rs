@@ -60,6 +60,7 @@ pub use nv_stx_types::context::NamespaceAuthzReadGrant;
 pub use nv_stx_types::context::NamespaceProfileGrant;
 pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
+pub use nv_stx_types::context::ProviderOwnedRecordsGrant;
 pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
 pub use nv_stx_types::context::TenantInstallationGrant;
@@ -1746,8 +1747,8 @@ pub fn mint_limits_admin_grant(
 
 /// The longest a [`ClusterSessionReadGrant`] lives, whatever deadline its dispatch carries (nv-stx5's condition 1;
 /// nv-stx7's SEAM-14 bound of at most 5 s for the resolve): [`mint_cluster_session_read_grant`] cuts a later deadline
-/// to this.
-#[cfg(feature = "cluster-session-mint")]
+/// to this. (S4.20 P1b-1) The provider dispatch grants are cut to it too ([`cluster_grant_deadline`]).
+#[cfg(any(feature = "cluster-session-mint", feature = "namespace-profile-mint"))]
 pub const CLUSTER_SESSION_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// S1.18 cluster session verifier, step 3 (SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4; kernel
@@ -1782,8 +1783,9 @@ pub fn mint_cluster_session_read_grant(
 }
 
 /// The checks every `cluster-session-mint` grant shares: an admitted storage instance, now, and a deadline not yet
-/// spent, cut to [`CLUSTER_SESSION_GRANT_MAX`] whatever the caller passes.
-#[cfg(feature = "cluster-session-mint")]
+/// spent, cut to [`CLUSTER_SESSION_GRANT_MAX`] whatever the caller passes. (S4.20 P1b-1) The provider dispatch grants
+/// of `namespace-profile-mint` share it too (nv-stx5's B1: capped by it).
+#[cfg(any(feature = "cluster-session-mint", feature = "namespace-profile-mint"))]
 fn cluster_grant_deadline(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -2028,6 +2030,110 @@ pub fn mint_ingress_groups_read_grant(
     // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than NAMESPACE_PROFILE_GRANT_MAX
     let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
     Ok(IngressGroupReadGrant::mint(&SEAL, local.issuer, deadline))
+}
+
+/// The provider a forwarded provider dispatch names, when `origin` is one under host method `0x0101`; `None` for the
+/// agent's own dispatch and any other host method.
+#[cfg(feature = "namespace-profile-mint")]
+fn metadata_dispatch_provider<'a>(origin: DispatchOriginRef<'a>) -> Option<&'a str> {
+    match origin {
+        DispatchOriginRef::Provider { code, provider }
+            if code == METADATA_DISPATCH_HOST_METHOD && !provider.is_empty() =>
+        {
+            Some(provider)
+        }
+        _ => None,
+    }
+}
+
+/// S4.20 P1b-1 `outbox.consumer_read` (SEAM-03 owner nv-stx5's ruling A1 of 18 November 2026; SEAM-16 owner nv-stx6's
+/// (2)b; kernel feature `namespace-profile-mint`, the provider-forwarded metadata dispatch's mint feature, enabled only
+/// by nv-stx-storage's CP-019 build): the read-only [`OutboxScanGrant`] ONE forwarded provider dispatch reads one
+/// namespace's outbox events and its consumer's cursor rows under (`MetadataScope::for_outbox_scan`: no write of any
+/// family). Its caller, storage's supervisor endpoint, mints it once per dispatch, after its static consumer table
+/// named the dispatch's origin provider as the consumer's, and never caches or reuses it. The origin must be a provider
+/// under host method `0x0101`; the namespace and its values come from the live view; the deadline is the dispatch's,
+/// cut to [`CLUSTER_SESSION_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the origin is the agent's own dispatch or another host method, this instance is not
+///   an admitted storage instance, or the namespace is unknown, another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: a provider's dispatch, through an admitted storage instance, now, for an Active namespace
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_provider_outbox_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<OutboxScanGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's A1) a forwarded provider dispatch only, never the agent's own
+    if metadata_dispatch_provider(origin).is_none() {
+        tracing::warn!(
+            ?origin,
+            "provider outbox read grant refused: not a provider dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(OutboxScanGrant::mint(
+        &SEAL,
+        nv_stx_types::context::OutboxScanGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S4.20 P1b-1 `records.commit` and `outbox.consumer_ack` (SEAM-03 owner nv-stx5's ruling B1 of 18 November 2026,
+/// purpose `ProviderOwnedRecords` 47; kernel feature `namespace-profile-mint`, enabled only by nv-stx-storage's CP-019
+/// build): the [`ProviderOwnedRecordsGrant`] ONE forwarded provider dispatch writes one namespace's provider-owned rows
+/// and moves its own consumer's cursor under (`MetadataScope::for_provider_owned_records`). Minted for the origin
+/// provider only: the grant names the dispatch's own provider, which the caller cannot replace. Its caller, storage's
+/// supervisor endpoint, mints it once per dispatch and never caches or reuses it. The namespace and its values come
+/// from the live view; the deadline is the dispatch's, cut to [`CLUSTER_SESSION_GRANT_MAX`] (5 s).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): the origin is the agent's own dispatch or another host method, this instance is not
+///   an admitted storage instance, or the namespace is unknown, another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: the origin provider's dispatch, through an admitted storage instance, now, for an Active namespace
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_provider_owned_records_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<ProviderOwnedRecordsGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's B1) for the origin provider only, never the agent's own dispatch
+    let Some(provider) = metadata_dispatch_provider(origin) else {
+        tracing::warn!(
+            ?origin,
+            "provider-owned records grant refused: not a provider dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    };
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    Ok(ProviderOwnedRecordsGrant::mint(
+        &SEAL,
+        nv_stx_types::context::ProviderOwnedRecordsGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            provider: provider.to_owned(),
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
 }
 
 /// S5.8 slice 1, SEAM-14 part I (nv-stx7's ruling of 15 November 2026; SEAM-03 owner nv-stx5's ruling on

@@ -124,3 +124,6 @@ pub mod role_binding;
 // S5.8 slice 1: the infrastructure IngressGroup 0x0B body, SEAM-12 §3.9 `IngressGroupNet` schema 1 plus SEAM-11's
 // revision (schema 0x0340, the SEAM-03 owner nv-stx5's ruling of 15 November 2026), read only under IngressGroups.
 pub mod ingress_group;
+// S4.20 P1b-1: the generic provider-owned administrative row (key and body), written only under ProviderOwnedRecords
+// (purpose 47, the SEAM-03 owner nv-stx5's ruling B1-B4 of 18 November 2026).
+pub mod provider_owned;

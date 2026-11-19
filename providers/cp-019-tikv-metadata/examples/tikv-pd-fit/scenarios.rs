@@ -3424,7 +3424,8 @@ pub(crate) async fn run(
     ));
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
+        // boxed: S4.20 P1b-1's provider-owned families in the scope and its gate grew this future past large_futures
+        Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
         "s35_distinct_keys_share_one_outbox_head",
@@ -3439,7 +3440,7 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s17_one_phase_commit",
-            s17_one_phase_commit(auth, &a, bucket, p).await,
+            Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
         ));
         // S19 before S18: S18 leaves the namespace's head and version families in two regions
         out.push((
@@ -3499,7 +3500,7 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s27_async_commit",
-            s27_async_commit(auth, &|| scope(1, 2), bucket, p).await,
+            Box::pin(s27_async_commit(auth, &|| scope(1, 2), bucket, p)).await,
         ));
     }
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)

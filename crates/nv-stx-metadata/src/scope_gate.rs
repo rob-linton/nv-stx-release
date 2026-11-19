@@ -161,6 +161,18 @@
 //! operation, every other family and every other domain is refused. It is the one restricted purpose a read snapshot
 //! serves (`authority::snapshot_scope`); the snapshot's reads check this same table (`authority::snapshot_key`,
 //! `snapshot_range`, and the census pages' `directory_census_range` and `staging_lease_range`).
+//!
+//! (S4.20 P1b-1; SEAM-03 owner nv-stx5's ruling B1-B5 of 18 November 2026) [`ScopePurpose::ProviderOwnedRecords`]
+//! (47), one forwarded provider dispatch's commit, reaches two sets and nothing else:
+//! - administrative rows of the families its scope's table row lists (`MetadataScope::owned_families`), written only:
+//!   each key exactly one row under the scope's own tenant header whose `namespace_id` is the scope's own namespace, by
+//!   insert-if-absent or compare-and-set at a revision; a plain put, a delete, a point get and a range read of them are
+//!   refused (B2, B5);
+//! - its own namespace's OutboxConsumer `0x72` rows of the scope's OWN consumer (get, and compare-and-set forward only
+//!   from the value this transaction read, as `FeedDelivery`), and OutboxPartitionHead `0x71` rows by point get only.
+//!
+//! Its commit is self-marked (no `0x16`); locking ahead, guards, fenced reads, `resolve` and read snapshots are
+//! refused.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -288,6 +300,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::OutboxScan
             | ScopePurpose::ParityScrub
+            | ScopePurpose::ProviderOwnedRecords
             | ScopePurpose::RetireCensus
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::RoleBindingRead
@@ -524,6 +537,20 @@ pub fn family_admitted(
             _ => false,
         };
     }
+    if purpose == ScopePurpose::ProviderOwnedRecords {
+        return match domain {
+            // SEAM-03 INV-MD-02: (S4.20 P1b-1, nv-stx5's B2, B5) its table's administrative families, written only;
+            // `ScopeGate::put` narrows the family, the key and the write kind
+            DomainClass::Administrative => op == Put,
+            // SEAM-03 INV-MD-30: (nv-stx5's A2) its own consumer's cursor rows (get, compare-and-set forward) and the
+            // partition heads it reads the last committed order from
+            DomainClass::Namespace => matches!(
+                (family, op),
+                (FAMILY_OUTBOX_CONSUMER, Get | Put) | (FAMILY_OUTBOX_PARTITION_HEAD, Get)
+            ),
+            _ => false,
+        };
+    }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
         return false;
@@ -697,6 +724,21 @@ pub struct ScopeGate {
     /// `LbAdapter` (S4.21 task 5): the key of the own producer's meter `0x0B` row this transaction inserted, if any:
     /// a delete is admitted only beside that insert (the Committed path of an append).
     meter_inserted: Option<Vec<u8>>,
+    /// `ProviderOwnedRecords` (S4.20 P1b-1): the scope's own tenant administrative header (`01 20 01 ‖ tenant`), the
+    /// families its table row lists and its own namespace; `None` under every other purpose. Boxed behind one pointer,
+    /// so every gate (and each transaction future holding one) grows by 8 bytes only (clippy large_futures).
+    owned: Option<Box<OwnedRows>>,
+}
+
+/// `ProviderOwnedRecords` (S4.20 P1b-1): what [`ScopeGate`] checks a provider-owned key against.
+#[derive(Debug)]
+struct OwnedRows {
+    /// The scope's own tenant administrative header (`01 20 01 ‖ tenant`).
+    header: Vec<u8>,
+    /// The families the scope's table row lists.
+    families: Vec<u8>,
+    /// The scope's own namespace.
+    namespace: [u8; 16],
 }
 
 /// A `0x28` row a revoke read: its value and revision (`None`: absent).
@@ -739,7 +781,8 @@ impl ScopeGate {
             return Err(violation());
         }
         let own_cursor = match scope.purpose() {
-            ScopePurpose::FeedDelivery => {
+            // (S4.20 P1b-1) a provider's commit moves its own consumer's cursors as a feed page does
+            ScopePurpose::FeedDelivery | ScopePurpose::ProviderOwnedRecords => {
                 let consumer = scope.delivery_consumer().ok_or_else(violation)?;
                 let mut k = OutboxConsumerKey {
                     consumer_id: consumer.to_owned(),
@@ -959,6 +1002,20 @@ impl ScopeGate {
                 .encode(scope)?,
             ));
         }
+        // SEAM-03 INV-MD-02: (S4.20 P1b-1) the provider's rows sit under its scope's own tenant header, in its table's
+        // families, naming its own namespace; a scope of any other shape (no product constructor builds one) writes none
+        let owned = match (scope.purpose(), t, n) {
+            (ScopePurpose::ProviderOwnedRecords, Some(t), Some(n))
+                if !scope.owned_families().is_empty() =>
+            {
+                Some(Box::new(OwnedRows {
+                    header: admin_header(AdminScope::Tenant(*t.as_bytes()))?,
+                    families: scope.owned_families().to_vec(),
+                    namespace: *n.as_bytes(),
+                }))
+            }
+            _ => None,
+        };
         if scope.purpose() == ScopePurpose::RoleBindingRead {
             // SEAM-03 INV-MD-02: (S5.8 slice 1, item 4 (c)) the subject's system-home 0x04, built from the verified scope
             let subject = scope.binding_subject().copied().ok_or_else(violation)?;
@@ -995,6 +1052,7 @@ impl ScopeGate {
                 .flatten(),
             meter_rows: Vec::new(),
             meter_inserted: None,
+            owned,
         })
     }
 
@@ -1323,13 +1381,32 @@ impl ScopeGate {
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
-        if self.purpose == ScopePurpose::FeedDelivery
-            && R::FAMILY == FAMILY_OUTBOX_CONSUMER
-            && !self.own_cursor(key)
-        {
+        if self.moves_own_cursor() && R::FAMILY == FAMILY_OUTBOX_CONSUMER && !self.own_cursor(key) {
             return Err(violation());
         }
         Ok(())
+    }
+
+    /// Whether the purpose moves its own consumer's cursor forward from the value it read: `FeedDelivery` and (S4.20
+    /// P1b-1) `ProviderOwnedRecords`.
+    fn moves_own_cursor(&self) -> bool {
+        matches!(
+            self.purpose,
+            ScopePurpose::FeedDelivery | ScopePurpose::ProviderOwnedRecords
+        )
+    }
+
+    /// Under `ProviderOwnedRecords` (S4.20 P1b-1): `key` of administrative `family` is exactly one row of a family the
+    /// scope's table row lists, under its own tenant header, naming its own namespace (nv-stx5's B2, B3).
+    fn owned_admin_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        let Some(o) = self.owned.as_deref() else {
+            return Err(violation());
+        };
+        let ok = o.families.contains(&family)
+            && key.starts_with(o.header.as_slice())
+            && key.get(o.header.len()) == Some(&family)
+            && crate::families::tuple_id(key, "namespace_id").ok() == Some(Some(o.namespace));
+        if ok { Ok(()) } else { Err(violation()) }
     }
 
     /// After a point read of `R` at `key` answered `got`: a `FeedDelivery` gate remembers each own cursor row's value,
@@ -1361,7 +1438,7 @@ impl ScopeGate {
             self.bindings.push((key.to_vec(), seen));
             return;
         }
-        if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+        if !self.moves_own_cursor() || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             return;
         }
         let seen = got.and_then(|v| cursor_of(&v.record).map(|c| (c.acked_order, v.revision)));
@@ -1481,6 +1558,18 @@ impl ScopeGate {
         expected: Option<Option<u64>>,
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
+        if self.purpose == ScopePurpose::ProviderOwnedRecords
+            && R::DOMAIN == DomainClass::Administrative
+        {
+            // SEAM-03 INV-MD-02: (S4.20 P1b-1, nv-stx5's B2, B3) one row of its own families, tenant and namespace
+            self.owned_admin_key(R::FAMILY, key)?;
+            // SEAM-03 INV-MD-16: (nv-stx5's B2) insert-if-absent or compare-and-set at a revision; a plain put never
+            if expected.is_none() {
+                return Err(violation());
+            }
+            self.wrote = true;
+            return Ok(());
+        }
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -1609,7 +1698,7 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
-        if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
+        if !self.moves_own_cursor() || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
             self.wrote = true;
             return Ok(());
         }
@@ -1765,7 +1854,9 @@ impl ScopeGate {
             | ScopePurpose::LbAdapter
             // (S5.8 slice 1) both read scopes write nothing
             | ScopePurpose::RoleBindingRead
-            | ScopePurpose::IngressGroups => Err(violation()),
+            | ScopePurpose::IngressGroups
+            // (S4.20 P1b-1) a provider's commit is self-marked by its scope's CommitId
+            | ScopePurpose::ProviderOwnedRecords => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

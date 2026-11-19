@@ -1113,9 +1113,14 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         }
         // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
         // also when a namespace target's limits scope writes it beside that namespace's own rows
+        // (S4.20 P1b-1) as a provider's ProviderOwnedRecords scope writes its rows beside its namespace's cursor
         (_, Some(t), _)
             if R::DOMAIN == DomainClass::Administrative
-                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::LimitsAdmin =>
+                && matches!(
+                    scope.purpose(),
+                    nv_stx_metadata::authority::ScopePurpose::LimitsAdmin
+                        | nv_stx_metadata::authority::ScopePurpose::ProviderOwnedRecords
+                ) =>
         {
             (*t.as_bytes(), [0u8; 16])
         }

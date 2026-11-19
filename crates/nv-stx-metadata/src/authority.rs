@@ -31,6 +31,7 @@ use nv_stx_types::context::NamespaceProfileGrant;
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::context::OutboxScanGrant;
 use nv_stx_types::context::OutboxScanPass;
+use nv_stx_types::context::ProviderOwnedRecordsGrant;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
@@ -407,6 +408,16 @@ pub enum ScopePurpose {
     ParityScrub = 31,
     /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
     PrincipalAdmin = 11,
+    /// (S4.20 P1b-1; SEAM-03 owner nv-stx5's ruling B1-B6 of 18 November 2026) One forwarded provider dispatch's write of
+    /// its own rows under a kernel-minted [`ProviderOwnedRecordsGrant`] ([`MetadataScope::for_provider_owned_records`]):
+    /// a namespace scope (one tenant, one namespace) that writes only the administrative families the storage's static
+    /// table gives the provider, under its tenant's header and naming its own namespace, by insert-if-absent or
+    /// compare-and-set only (a plain put, a delete and a range read are refused; no read of those families, B5), and
+    /// moves only its own consumer's OutboxConsumer `0x72` cursors forward by compare-and-set, after a point get of the
+    /// cursor and of the partition's OutboxPartitionHead `0x71`. Everything else is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]). Its commit is self-marked. 47 is nv-stx5's allocation (45 and 46 are
+    /// held by other branches); an in-process tag, not a wire value.
+    ProviderOwnedRecords = 47,
     Restore = 7,
     /// (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) A key-retirement census of one
     /// namespace under a kernel-minted [`RetireCensusGrant`] ([`MetadataScope::for_retire_census`]): read only, through
@@ -588,7 +599,15 @@ pub struct MetadataScope {
     /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
+    /// (S4.20 P1b-1) A `ProviderOwnedRecords` scope's administrative families: the storage's static table row for the
+    /// grant's provider, the only families it may write. `None` for every other scope. Boxed behind one pointer, so
+    /// every scope (and each future holding one) grows by 8 bytes only (clippy large_futures).
+    owned_families: Option<Box<OwnedFamilies>>,
 }
+
+/// (S4.20 P1b-1) A `ProviderOwnedRecords` scope's administrative families ([`MetadataScope::owned_families`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnedFamilies(Vec<u8>);
 
 /// What a scope is built from, all taken from one `RequestContext`.
 struct ScopeParts {
@@ -799,6 +818,7 @@ impl MetadataScope {
             && self.namespace_epoch == other.namespace_epoch
             && self.operation == other.operation
             && self.self_marked == other.self_marked
+            && self.owned_families == other.owned_families
     }
 
     /// (S6.25 (F), SEAM-14 ruling item 3) The `OutboxScan` scope of a kernel-minted [`OutboxScanGrant`]: the grant's
@@ -952,6 +972,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            owned_families: None,
         }
     }
 
@@ -1069,6 +1090,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            owned_families: None,
         }
     }
 
@@ -1193,6 +1215,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            owned_families: None,
         }
     }
 
@@ -1224,6 +1247,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            owned_families: None,
         }
     }
 
@@ -1441,6 +1465,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            owned_families: None,
         }
     }
 
@@ -1542,6 +1567,7 @@ impl MetadataScope {
             binding_bucket: None,
             limits_namespace: None,
             meter_producer: None,
+            owned_families: None,
         }
     }
 
@@ -1663,6 +1689,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            owned_families: None,
         }
     }
 
@@ -1750,6 +1777,94 @@ impl MetadataScope {
         s
     }
 
+    /// (S4.20 P1b-1; SEAM-03 owner nv-stx5's ruling B1-B5) The `ProviderOwnedRecords` scope (purpose 47) of a
+    /// kernel-minted [`ProviderOwnedRecordsGrant`] (consumed: one grant, one dispatch): the grant's tenant, namespace,
+    /// epoch and policy generation, no principal (the actor is the grant's minting instance), the grant's deadline,
+    /// `commit` its reconcile identity (self-marked). `consumer` is the provider's own outbox consumer and `families` its
+    /// administrative families, both the minting storage's static table row for [`ProviderOwnedRecordsGrant::provider`]:
+    /// the only cursor rows and the only families the store admits a write of ([`crate::scope_gate`]).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` when `consumer` is not a valid consumer ID (1..=64 printable ASCII bytes) or `families` is
+    /// empty.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant) and the storage's static table, never
+    // from a request field
+    pub fn for_provider_owned_records(
+        grant: ProviderOwnedRecordsGrant,
+        commit: CommitId,
+        consumer: &str,
+        families: &[u8],
+    ) -> Result<Self, MdError> {
+        let s = grant.scope();
+        Self::provider_owned_records(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: grant.policy_generation(),
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            commit,
+            consumer,
+            families,
+        )
+    }
+
+    /// (S4.20 P1b-1) A test `ProviderOwnedRecords` scope that no kernel minted, as
+    /// [`MetadataScope::for_provider_owned_records`] builds one, at the first epoch and policy generation.
+    /// `test-doubles` only.
+    ///
+    /// # Errors
+    /// As [`MetadataScope::for_provider_owned_records`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_provider_owned_records(
+        ns: NamespaceScope,
+        commit: CommitId,
+        consumer: &str,
+        families: &[u8],
+        deadline: Deadline,
+    ) -> Result<Self, MdError> {
+        Self::provider_owned_records(
+            ScopeParts {
+                tenant: ns.tenant,
+                namespace: ns.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            commit,
+            consumer,
+            families,
+        )
+    }
+
+    fn provider_owned_records(
+        p: ScopeParts,
+        commit: CommitId,
+        consumer: &str,
+        families: &[u8],
+    ) -> Result<Self, MdError> {
+        if !outbox::consumer_id_ok(consumer) || families.is_empty() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut s = Self::build(p, ScopePurpose::ProviderOwnedRecords, None);
+        s.delivery_consumer = Some(consumer.to_owned());
+        s.self_marked = Some(commit);
+        s.owned_families = Some(Box::new(OwnedFamilies(families.to_vec())));
+        Ok(s)
+    }
+
+    /// (S4.20 P1b-1) A `ProviderOwnedRecords` scope's administrative families (its storage's table row); empty for every
+    /// other scope.
+    pub fn owned_families(&self) -> &[u8] {
+        self.owned_families
+            .as_deref()
+            .map_or(&[], |f| f.0.as_slice())
+    }
+
     /// (WP-D3-19 task 2, S4.19 slice (b)) The `LimitsAdmin` scope of a kernel-minted [`LimitsAdminGrant`] (consumed):
     /// the grant's tenant, no principal (the actor of the write is the grant's storage instance), the grant's deadline,
     /// and `commit` as its reconcile identity (the document records it). The LimitsConfig `0x09` documents live under
@@ -1817,6 +1932,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: namespace,
             meter_producer: None,
+            owned_families: None,
         }
     }
 
