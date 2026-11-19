@@ -248,13 +248,12 @@ pub(crate) struct MdPublisher<'a, Md>(
 );
 
 /// The node's metering switch at start (S6.25 item 1(b); SEAM-25 owner ruling STOP-4, nv-stx3, 9 November 2026): the
-/// bed key `[billing] metering_enabled`. On, one WARN: the evidence is development-only. The mandatory
-/// `cp023.metering` consumer is registered at start ([`super::metering_consumer`]) and holds the retention trim at its
-/// first unread evidence, but its reader, CP-023's intake, does not run yet, so the evidence accumulates in the outbox
-/// (and the trim of each partition stops there); DELETE, multipart and the other transitions are not metered yet, so
-/// levels drift. The key is bed-only (`bed-config-source`), so is this; a product build's host keeps
-/// `Metering::Disabled`.
-#[cfg(feature = "bed-config-source")]
+/// key `[billing] metering_enabled`, read by every `data-path` build since S4.19 (absent: on in a product build, off
+/// in a bed build). On, one WARN: the evidence is development-only. The mandatory `cp023.metering` consumer is
+/// registered at start ([`super::metering_consumer`]; both starts) and holds the retention trim at its first unread
+/// evidence, so the evidence is retained until its reader, CP-023's intake, reads it; that intake does not run yet, so
+/// the evidence accumulates in the outbox (and the trim of each partition stops there). Only a PUT writes evidence, so
+/// levels drift.
 pub(crate) fn metering_at_start(enabled: bool) -> Metering {
     if !enabled {
         return Metering::Disabled;
@@ -263,9 +262,9 @@ pub(crate) fn metering_at_start(enabled: bool) -> Metering {
         key = crate::config::METERING_ENABLED_KEY,
         consumer = super::metering_consumer::CONSUMER,
         reader = "none",
-        "METERING: each PUT publication writes a metering.evidence outbox event; DEVELOPMENT-ONLY evidence (the \
-         cp023.metering consumer is registered but nothing reads it, so it is retained; PUT only: levels drift), \
-         never billing input"
+        "METERING: each PUT publication writes a metering.evidence outbox event, retained for the registered \
+         cp023.metering consumer until CP-023's intake reads it; that intake does not run yet, so it is \
+         DEVELOPMENT-ONLY evidence (PUT only: levels drift), never billing input"
     );
     Metering::Enabled
 }
