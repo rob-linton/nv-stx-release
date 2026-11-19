@@ -297,6 +297,9 @@ fn preserve_a_full_session_counts_and_tears_down() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let l = b.ledger();
     assert_eq!(l["teardown"], "complete", "{l}");
+    // the card's `sync` (the settle gate's and the drop-caches step's) is the stub card's, never the test host's
+    // (u238: under three overlapping gates every settle timed out at its 240 s script bound)
+    assert!(b.logged("sync"), "the stub card's sync was not called: {l}");
     assert_eq!(l["label"], LABEL);
     for id in [
         "gate", "access", "pre", "stage", "listener", "objcheck", "check", "post",
@@ -1072,6 +1075,19 @@ fn deny_a_card_thermal_abort_kills_the_client_and_keeps_the_marker() {
         b.p("stub/card/home/.local/state/nv-stx-card-guard/thermal-abort.json")
             .exists(),
         "the driver never removes the re-entry marker"
+    );
+}
+
+/// A starved card-guard, deterministically (the d37 flake's second path, XO ruling (a); u238's own failures were the
+/// settle timeouts): a guard loop descheduled until its workload has ended still fires its injection, so the session
+/// stops at it; the wall-clock order read the workload's end first and reported Completed (driver rc 0).
+#[test]
+fn deny_a_guard_descheduled_past_the_workload_end_still_stops_at_its_injection() {
+    stops_at(
+        "thermal-stalled",
+        json!({"modes": {"guard": {"t1-minio-1": "thermal-abort:2"}, "guard_stall": {"t1-minio-1": true}},
+               "config": {"tiers": long_window()}}),
+        "guard.thermal-abort",
     );
 }
 

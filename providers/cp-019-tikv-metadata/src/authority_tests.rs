@@ -1857,6 +1857,7 @@ fn s623_caps_row_is_written_with_each_acquire_and_rejoin_at_its_generation() {
             instance_generation: 3,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         }],
     };
     let gate = capability_gate_of(
@@ -1952,6 +1953,7 @@ fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
         instance_generation: g,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let key = cluster_membership_key().unwrap();
     let mut store: Option<Vec<u8>> = None;
@@ -2017,6 +2019,86 @@ fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
     );
 }
 
+/// SKEW-STALE-READ (nv-stx5's Q2 (a), the SEAM-03 co-owners' conditions 1 and 2) through CP-019's put: ALLOW, X's
+/// windowless flag, set by its creating join at floor 2, survives an UNRELATED member's CAS (Y joins over the record it
+/// decoded) and X then clears it itself. DENY: a write by Y that drops X's flag (what a re-encode by a binary without
+/// tag 6 would do) is `MD_SCOPE_VIOLATION`, nothing written; a flag-carrying record at floor 1 is never stored; X setting
+/// its flag again outside a join is `MD_SCOPE_VIOLATION`.
+#[test]
+fn skew_the_windowless_flag_survives_an_unrelated_cas_and_only_its_member_clears_it() {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key, decode_cluster_membership,
+    };
+    const X: [u8; 16] = [0x58; 16];
+    const Y: [u8; 16] = [0x59; 16];
+    let joining = |n: [u8; 16], g: u64, windowless_acks: bool| Member {
+        node: n.to_vec(),
+        state: MemberState::Joining as i32,
+        instance_generation: g,
+        protocol: 2,
+        fenced_at_generation: 0,
+        windowless_acks,
+    };
+    let key = cluster_membership_key().unwrap();
+    let mut store: Option<Vec<u8>> = None;
+    let run = |store: &mut Option<Vec<u8>>,
+               writer: [u8; 16],
+               expected: Option<u64>,
+               new: &ClusterMembership| {
+        let r = cluster_membership_apply(&key, store.as_deref(), &writer, expected, new);
+        if let Ok((_, v)) = &r {
+            *store = Some(v.clone());
+        }
+        r.map(|(rev, _)| rev).map_err(|e| e.code())
+    };
+    // DENY: the flag under floor 1 is never stored
+    let low = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: true,
+        members: vec![joining(X, 1, true)],
+    };
+    assert!(run(&mut store, X, None, &low).is_err());
+    assert_eq!(store, None);
+    // ALLOW: X creates the record alone, windowless, at floor 2
+    let created = ClusterMembership {
+        protocol_floor: 2,
+        ..low
+    };
+    assert_eq!(run(&mut store, X, None, &created), Ok(1));
+    // ALLOW: Y joins over the record it decoded: X's flag survives
+    let (read, rev) = decode_cluster_membership(&key, store.as_deref().unwrap()).unwrap();
+    let mut y_joined = read.clone();
+    y_joined.members.push(joining(Y, 1, false));
+    assert_eq!(run(&mut store, Y, Some(rev), &y_joined), Ok(2));
+    let (read, rev) = decode_cluster_membership(&key, store.as_deref().unwrap()).unwrap();
+    assert!(
+        read.member(&X).unwrap().windowless_acks,
+        "X's flag lost to Y's CAS"
+    );
+    // DENY: Y writing X's entry without the flag (a tag-6-blind re-encode)
+    let snapshot = store.clone();
+    let mut dropped = read.clone();
+    dropped.members[0].windowless_acks = false;
+    dropped.members[1].state = MemberState::Active as i32;
+    assert_eq!(
+        run(&mut store, Y, Some(rev), &dropped),
+        Err(md::MD_SCOPE_VIOLATION)
+    );
+    assert_eq!(store, snapshot, "a refused write wrote");
+    // ALLOW: X clears its own flag
+    let mut cleared = read.clone();
+    cleared.members[0].windowless_acks = false;
+    assert_eq!(run(&mut store, X, Some(rev), &cleared), Ok(3));
+    // DENY: X sets it again outside a join (same generation, Joining)
+    let snapshot = store.clone();
+    assert_eq!(
+        run(&mut store, X, Some(3), &read),
+        Err(md::MD_SCOPE_VIOLATION)
+    );
+    assert_eq!(store, snapshot);
+}
+
 /// S6.23 M6a: `release_apply`, the pure half of `release_member` (the pessimistic transaction around it reads the
 /// keys locked, puts the bytes and commits). ALLOW: X releases Y, unchanged since the observation: the record at the next
 /// revision with Y Fenced at its lease generation and the epoch + 1, Y's lease row fenced, its window row settled and
@@ -2038,6 +2120,7 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
         instance_generation: g,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let rec = ClusterMembership {
         cluster_epoch: 3,
@@ -2182,6 +2265,7 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
                 instance_generation: 1,
                 protocol: 1,
                 fenced_at_generation: 0,
+                windowless_acks: false,
             },
             y,
         ],
@@ -2192,6 +2276,7 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         instance_generation: 5,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let rkey = cluster_membership_key().unwrap();
     let lkey = member_lease_key(&Y).unwrap();
@@ -2328,6 +2413,7 @@ fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
         instance_generation: g,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let rec = |empty: bool| ClusterMembership {
         cluster_epoch: 3,
@@ -3441,6 +3527,7 @@ mod rejoin_fixture {
             instance_generation: g,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         };
         let rec = ClusterMembership {
             cluster_epoch: 3,

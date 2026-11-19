@@ -38,6 +38,7 @@ fn report(latest: Observation, age_ms: u64) -> ObservationReport {
         reads_failed: 0,
         counter_resets: 1,
         latest,
+        inventory: None,
     }
 }
 
@@ -57,8 +58,9 @@ fn inputs<'a>(
     record: Option<(u64, InstallationRecord)>,
     state: ProviderState,
     ctx: &'a IntegrationContext,
-) -> DtsInputs<'a> {
-    DtsInputs {
+) -> AdapterInputs<'a> {
+    AdapterInputs {
+        spec: &super::super::providers::NVI06DTS,
         node: NodeId::from_bytes([5; 16]).unwrap(),
         record,
         state,
@@ -73,9 +75,9 @@ fn inputs<'a>(
 #[test]
 fn not_installed_is_no_entry() {
     let ctx = IntegrationContext::default();
-    assert!(dts_status(&inputs(None, ProviderState::NotInstalled, &ctx)).is_none());
+    assert!(adapter_status(&inputs(None, ProviderState::NotInstalled, &ctx)).is_none());
     assert!(
-        dts_status(&inputs(
+        adapter_status(&inputs(
             Some(record(InstallationState::Removed)),
             ProviderState::NotInstalled,
             &ctx
@@ -92,7 +94,7 @@ fn an_installed_adapter_with_a_fresh_report_shows_every_facet() {
     let ctx = IntegrationContext::default();
     ctx.set_up(Some(Instant::now()));
     ctx.keep(report(observed(), 40));
-    let s = dts_status(&inputs(
+    let s = adapter_status(&inputs(
         Some(record(InstallationState::Active)),
         ProviderState::Running,
         &ctx,
@@ -163,7 +165,7 @@ fn an_installed_adapter_with_a_fresh_report_shows_every_facet() {
 fn stale_and_unknown_are_never_healthy() {
     let ctx = IntegrationContext::default();
     let rec = || Some(record(InstallationState::Active));
-    let none = entry(&dts_status(&inputs(rec(), ProviderState::Running, &ctx)).unwrap());
+    let none = entry(&adapter_status(&inputs(rec(), ProviderState::Running, &ctx)).unwrap());
     assert_eq!(
         (none.healthy.state.as_str(), none.healthy.freshness.as_str()),
         ("unknown", "unknown")
@@ -171,7 +173,7 @@ fn stale_and_unknown_are_never_healthy() {
     assert_eq!(none.running.state, "unknown", "no session start recorded");
     // a report whose last success was 31 s ago, against a 10 s declared interval
     ctx.keep(report(observed(), 31_000));
-    let old = entry(&dts_status(&inputs(rec(), ProviderState::Running, &ctx)).unwrap());
+    let old = entry(&adapter_status(&inputs(rec(), ProviderState::Running, &ctx)).unwrap());
     assert_eq!(
         (old.healthy.state.as_str(), old.healthy.freshness.as_str()),
         ("stale", "stale")
@@ -187,7 +189,7 @@ fn stale_and_unknown_are_never_healthy() {
     );
     // a fresh report but the session is gone
     ctx.keep(report(observed(), 10));
-    let gone = entry(&dts_status(&inputs(rec(), ProviderState::Unavailable, &ctx)).unwrap());
+    let gone = entry(&adapter_status(&inputs(rec(), ProviderState::Unavailable, &ctx)).unwrap());
     assert_eq!(gone.healthy.state, "stale");
     assert_eq!(gone.healthy.freshness, "stale");
     assert_eq!(gone.running.state, "unknown");
@@ -209,7 +211,7 @@ fn an_unreadable_source_and_lifecycle_states_are_shown_as_they_are() {
         5,
     ));
     let e = entry(
-        &dts_status(&inputs(
+        &adapter_status(&inputs(
             Some(record(InstallationState::Active)),
             ProviderState::Running,
             &ctx,
@@ -223,7 +225,7 @@ fn an_unreadable_source_and_lifecycle_states_are_shown_as_they_are() {
     );
     assert_eq!(e.failure_reasons, e.healthy.reasons);
     let state = |s| {
-        entry(&dts_status(&inputs(Some(record(s)), ProviderState::NotInstalled, &ctx)).unwrap())
+        entry(&adapter_status(&inputs(Some(record(s)), ProviderState::NotInstalled, &ctx)).unwrap())
     };
     assert_eq!(state(InstallationState::Revoked).admitted.state, "revoked");
     let failed = state(InstallationState::Failed);
@@ -240,7 +242,7 @@ fn an_unreadable_source_and_lifecycle_states_are_shown_as_they_are() {
         &ctx,
     );
     i.boot_now_ns = None;
-    let e = entry(&dts_status(&i).unwrap());
+    let e = entry(&adapter_status(&i).unwrap());
     assert_eq!(e.healthy.observed_boottime_ns, None);
     assert_eq!(e.running.state, "unknown");
 }
