@@ -821,11 +821,12 @@ pub struct ScopeGate {
     /// (S3.6 slice 1a) Whether the scope is a `TenantCreate` scope of its exact shape ([`created_tenant`]): only such a
     /// gate admits a key under that purpose at all.
     tenant_create: bool,
-    /// (S3.6 slice 1b) A `NamespaceCreate` scope of its exact shape ([`created_namespace`]): its tenant, and the exact
-    /// keys it reaches besides the System 0x06 rows, its 0x0B prefix and the T2 rows: the actor's system-home 0x04, the
-    /// tenant's 0x01, the NamespaceOwnership 0x02, the new namespace's 0x0F, 0xC0 version 1 and namespace 0x05 stripes.
-    /// `None`: no key at all under that purpose.
-    namespace_create: Option<(nv_stx_types::id::TenantId, Vec<Vec<u8>>)>,
+    /// (S3.6 slice 1b) A `NamespaceCreate` scope of its exact shape ([`created_namespace`]); its exact keys are in
+    /// `authz_exact` (the actor's system-home 0x04, the tenant's 0x01, the NamespaceOwnership 0x02, the new namespace's
+    /// 0x0F, 0xC0 version 1 and namespace 0x05 stripes, and under 0x2E the tenant its name rows carry). `false`: no key
+    /// at all under that purpose. A flag beside the others, not a field of its own: every transaction carries a gate,
+    /// and the transaction-holding futures sit at clippy's `large_futures` bound.
+    namespace_create: bool,
     /// `NamespaceProfileAdmin` (KMS 2e (ii-a2)) and a namespace target's `LimitsAdmin` (WP-D3-19 task 2): the exact
     /// administrative keys the owner check reads, each with its family: the scope's tenant's TenantRecord `0x01` and,
     /// when the scope names an actor, that actor's Principal `0x04` under the same tenant.
@@ -1241,31 +1242,44 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (S3.6 slice 1b) the namespace create's exact keys, each built from the verified scope alone:
         // the actor's system-home 0x04, the tenant's 0x01, the (tenant, namespace) NamespaceOwnership 0x02, and the new
         // namespace's fence 0x0F, profile 0xC0 version 1 and every namespace stripe 0x05 index (never a bucket's)
+        // (the name-row entry under 0x2E holds the 16 tenant bytes its rows must carry, never a key)
         let namespace_create = match (created_namespace(scope), scope.profile_actor()) {
             (Some(ns), Some(actor)) => {
-                let mut keys = vec![
+                authz_exact.push((
+                    FAMILY_PRINCIPAL,
                     PrincipalKey {
                         home: None,
                         principal: *actor,
                     }
                     .encode(scope)?,
+                ));
+                authz_exact.push((
+                    FAMILY_TENANT_RECORD,
                     TenantRecordKey { tenant: ns.tenant }.encode(scope)?,
+                ));
+                authz_exact.push((
+                    FAMILY_NAMESPACE_OWNERSHIP,
                     NamespaceOwnershipKey { scope: ns }.encode(scope)?,
-                    NamespaceFenceKey.encode(scope)?,
+                ));
+                authz_exact.push((FAMILY_NAMESPACE_FENCE, NamespaceFenceKey.encode(scope)?));
+                authz_exact.push((
+                    FAMILY_NAMESPACE_SECURITY_PROFILE,
                     NamespaceSecurityProfileKey { profile_version: 1 }.encode(scope)?,
-                ];
+                ));
                 for stripe in 0..STRIPES {
-                    keys.push(
+                    authz_exact.push((
+                        FAMILY_POLICY_STRIPE,
                         PolicyStripeKey {
                             scope: StripeScope::Namespace,
                             stripe,
                         }
                         .encode(scope)?,
-                    );
+                    ));
                 }
-                Some((ns.tenant, keys))
+                authz_exact.push((FAMILY_NAMESPACE_NAME_INDEX, ns.tenant.as_bytes().to_vec()));
+                true
             }
-            _ => None,
+            _ => false,
         };
         Ok(Self {
             namespace_create,
@@ -1509,27 +1523,25 @@ impl ScopeGate {
         // namespace, a bucket stripe, another profile version, a prefix) is refused. The family alone is ambiguous across
         // domains, so the exact keys carry their domain in their bytes
         if self.purpose == ScopePurpose::NamespaceCreate {
-            let exact = self
-                .namespace_create
-                .as_ref()
-                .is_some_and(|(tenant, keys)| {
-                    keys.iter().any(|k| k.as_slice() == key)
-                        || match family {
-                            FAMILY_ROLE_BINDING => exact_system_binding_key(key),
-                            FAMILY_NAMESPACE_NAME_INDEX => tenant_name_row_key(key, tenant),
-                            FAMILY_ADMIN_IDEMPOTENCY => {
-                                self.profile_idem.as_ref().is_some_and(|p| {
-                                    key.len() > p.len() && key.starts_with(p.as_slice())
-                                })
-                            }
-                            FAMILY_ADMIN_AUDIT_EVENT
-                            | FAMILY_ADMIN_AUDIT_HEAD
-                            | FAMILY_ADMIN_AUDIT_BATCH => {
-                                exact_admin_audit_key(&self.header, family, key)
-                            }
-                            _ => false,
-                        }
-                });
+            let exact = self.namespace_create
+                && match family {
+                    FAMILY_ROLE_BINDING => exact_system_binding_key(key),
+                    FAMILY_NAMESPACE_NAME_INDEX => self
+                        .authz_exact
+                        .iter()
+                        .any(|(f, t)| *f == family && tenant_name_row_key(key, t)),
+                    FAMILY_ADMIN_IDEMPOTENCY => self
+                        .profile_idem
+                        .as_ref()
+                        .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+                    FAMILY_ADMIN_AUDIT_EVENT
+                    | FAMILY_ADMIN_AUDIT_HEAD
+                    | FAMILY_ADMIN_AUDIT_BATCH => exact_admin_audit_key(&self.header, family, key),
+                    _ => self
+                        .authz_exact
+                        .iter()
+                        .any(|(f, k)| *f == family && k.as_slice() == key),
+                };
             return if exact { Ok(()) } else { Err(violation()) };
         }
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) the owner check's administrative reads are pinned to their exact keys
@@ -1843,7 +1855,7 @@ impl ScopeGate {
             ScopePurpose::LimitsAdmin => self.limits_tenant,
             ScopePurpose::TenantCreate => self.tenant_create,
             // (S3.6 slice 1b) and the namespace create's, under the System header
-            ScopePurpose::NamespaceCreate => self.namespace_create.is_some(),
+            ScopePurpose::NamespaceCreate => self.namespace_create,
             _ => self.system_grant,
         };
         if t2_append && !own_t2 {
@@ -2275,10 +2287,13 @@ fn system_name_index_key(key: &[u8]) -> bool {
 /// ‖ 2E ‖ esc(name)` with a name; the system header, another tenant's or another family is not one. The name is the
 /// `NamespaceName` type at the key's encoder, so a folded or unchecked spelling never reaches a key.
 // SEAM-03 INV-MD-02: the scope's own tenant's name rows only
-fn tenant_name_row_key(key: &[u8], tenant: &nv_stx_types::id::TenantId) -> bool {
+fn tenant_name_row_key(key: &[u8], tenant: &[u8]) -> bool {
+    let Ok(tenant) = <[u8; 16]>::try_from(tenant) else {
+        return false;
+    };
     read_header(key).is_ok_and(|(h, mut r)| {
         h.domain == DomainClass::Administrative
-            && h.admin_scope == Some(AdminScope::Tenant(*tenant.as_bytes()))
+            && h.admin_scope == Some(AdminScope::Tenant(tenant))
             && h.family == FAMILY_NAMESPACE_NAME_INDEX
             && h.record_family == FAMILY_NAMESPACE_NAME_INDEX
             && r.esc().is_ok_and(|name| !name.is_empty())
