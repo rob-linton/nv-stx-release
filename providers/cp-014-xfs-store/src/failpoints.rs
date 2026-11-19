@@ -21,7 +21,8 @@
 //!
 //! Arm main red, 19 November 2026 (the EC scrub's member read under an fd limit):
 //! - [`Failpoint::ReadOpenEmfile`] (`pf.read.open_emfile`): armed for one segment ID (in the pool ID's place) with `n`
-//!   hits, the next `n` reader opens of that segment fail as `openat2` does at the process's fd limit (`EMFILE`),
+//!   hits, the next `n` `EncodedStore` reads of that segment (`read_record`, `read_record_for_seal`) fail at its open
+//!   as `openat2` does at the process's fd limit (`EMFILE`),
 //!   through the reader's own errno mapping.
 
 use std::sync::Mutex;
