@@ -2723,8 +2723,10 @@ impl core::fmt::Debug for IngressGroupWriteGrant {
 /// (SEAM-06 §3.15.5 `PATCH S/time-policy`; SEAM-03 owner nv-stx5's ruling of 20 November 2026, condition 4) CP-023's
 /// authority to replace the cluster's ONE infrastructure TimePolicy `0x0F` row, for ONE management dispatch, under the
 /// System write it was minted from (the evaluator's sealed allow of `mgmt:system.time_policy.update`): the principal,
-/// its state generation and the granting System binding travel with it as the change's actor. Its minter is
-/// [`TimePolicyWriteGrant::minted_by`]; it lives no longer than the dispatch and at most 30 s.
+/// its state generation and the granting System binding (with its record revision) travel with it as the change's
+/// actor, so CP-019's change transaction can lock and re-check exactly those two rows, as the ingress-group write does
+/// (XO ruling M1, 20 November 2026). Its minter is [`TimePolicyWriteGrant::minted_by`]; it lives no longer than the
+/// dispatch and at most 30 s.
 ///
 /// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form and no `From`/`Into`; the scope built from it
 /// consumes it (`MetadataScope::for_time_policy_write`, purpose `TimePolicyWrite`). Its `Debug` prints nothing but its
@@ -2757,6 +2759,7 @@ pub struct TimePolicyWriteGrant {
     principal: crate::id::PrincipalId,
     principal_state_generation: u64,
     binding: crate::id::RoleBindingId,
+    binding_revision: u64,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
 }
@@ -2775,6 +2778,7 @@ impl TimePolicyWriteGrant {
             principal: allow.principal,
             principal_state_generation: allow.principal_state_generation,
             binding: allow.binding,
+            binding_revision: allow.binding_revision,
             minted_by,
             deadline,
         }
@@ -2784,13 +2788,17 @@ impl TimePolicyWriteGrant {
     pub fn principal(&self) -> crate::id::PrincipalId {
         self.principal
     }
-    /// The principal's state generation the evaluation was decided at.
+    /// The principal's state generation the evaluation was decided at; the change re-checks it.
     pub fn principal_state_generation(&self) -> u64 {
         self.principal_state_generation
     }
-    /// The System binding the evaluation decided on.
+    /// The System binding the evaluation decided on; the change re-checks it.
     pub fn binding(&self) -> crate::id::RoleBindingId {
         self.binding
+    }
+    /// That binding row's record revision as the evaluation read it.
+    pub fn binding_revision(&self) -> u64 {
+        self.binding_revision
     }
     /// The instance that minted it.
     pub fn minted_by(&self) -> ServiceInstanceRef {

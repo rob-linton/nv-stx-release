@@ -104,7 +104,12 @@ impl RecordKey for RoleBindingKey {
             && scope
                 .ingress_write()
                 .is_some_and(|f| f.binding == self.binding);
-        if !role_binding_read_scope(scope) && !write_binding {
+        // SEAM-03 INV-MD-02: (SEAM-06 §3.15.5, XO ruling M1) or exactly the one binding a TimePolicyWrite scope's grant
+        // decided on, the 0x06 CP-019's change transaction locks
+        let time_policy_binding = scope
+            .time_policy_write()
+            .is_some_and(|f| f.binding == self.binding);
+        if !role_binding_read_scope(scope) && !write_binding && !time_policy_binding {
             return Err(
                 nv_stx_errors::NvStxError::builder(nv_stx_errors::md::MD_SCOPE_VIOLATION).build(),
             );

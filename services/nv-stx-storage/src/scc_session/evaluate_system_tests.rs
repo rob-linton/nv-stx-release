@@ -665,19 +665,31 @@ mod ttp {
     /// `system.read-only`'s §3.9 ID: not a built-in role on main, so a binding to it grants nothing.
     const READ_ONLY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
 
-    /// CP-019 as a recorder: every call's expectation, the scope's writer and the policy; on `Updated`, the record the
-    /// transaction would append (encoded by the handler's own `PolicyEvent`).
+    /// CP-019 as a recorder: every call's expectation, the scope's writer and the policy, and the scope's time-policy
+    /// facts (the rows its transaction locks, XO ruling M1); on `Updated`, the record the transaction would append
+    /// (encoded by the handler's own `PolicyEvent`). With `refuse`, it answers that refusal (its transaction's), recording
+    /// nothing.
     struct Cp019 {
         answer: PolicyUpdate,
+        refuse: Option<ErrorCode>,
         calls: Mutex<Vec<(u64, Option<PrincipalId>, TimePolicy)>>,
+        facts: Mutex<Vec<Option<nv_stx_metadata::authority::TimePolicyWriteFacts>>>,
         records: Mutex<Vec<Vec<u8>>>,
     }
     impl Cp019 {
         fn new(answer: PolicyUpdate) -> Self {
             Self {
                 answer,
+                refuse: None,
                 calls: Mutex::new(Vec::new()),
+                facts: Mutex::new(Vec::new()),
                 records: Mutex::new(Vec::new()),
+            }
+        }
+        fn refusing(code: ErrorCode) -> Self {
+            Self {
+                refuse: Some(code),
+                ..Self::new(updated())
             }
         }
         /// (calls, records): both 0 means the store was never asked and nothing was recorded.
@@ -704,6 +716,13 @@ mod ttp {
                 scope.time_policy_writer(),
                 policy,
             ));
+            self.facts
+                .lock()
+                .unwrap()
+                .push(scope.time_policy_write().copied());
+            if let Some(code) = self.refuse {
+                return Err(code);
+            }
             if let PolicyUpdate::Updated {
                 old_generation,
                 new_generation,
@@ -922,6 +941,44 @@ mod ttp {
             refused(auz::AUZ_DENIED, rid)
         );
         assert_eq!(cp.counts(), (0, 0));
+    }
+
+    /// XO ruling M1 (TimePolicy is the trust root for qualified time). ALLOW: the scope storage hands CP-019 carries
+    /// exactly the facts the evaluation decided on, the principal at the request's generation and the granting
+    /// super-admin binding at the record revision read (1 in this store), so CP-019's transaction locks and re-checks
+    /// those two rows. DENY: when that transaction finds the binding revoked or the principal disabled since (its
+    /// `AUZ_POLICY_CHANGED`), the answer is that problem, 409, with no `AuditRef` and no record.
+    #[test]
+    fn ttp_m1_the_grant_carries_the_binding_and_a_moved_authority_is_409_with_no_record() {
+        use nv_stx_types::id::RoleBindingId;
+        let d = system_deps();
+        d.system_bind(0x55, PID, ROLE_SYSTEM_SUPER_ADMIN, RoleBindingState::Active);
+        // ALLOW
+        let cp = Cp019::new(updated());
+        assert_eq!(send(&d, &cp, &put(fresh(), &good(), Some(0))).status, 200);
+        let f = cp.facts.lock().unwrap()[0].unwrap();
+        assert_eq!(
+            (
+                f.principal,
+                f.principal_state_generation,
+                f.binding,
+                f.binding_revision
+            ),
+            (
+                pid(),
+                GEN,
+                RoleBindingId::from_bytes([0x55; 16]).unwrap(),
+                1
+            )
+        );
+        // DENY: CP-019's in-transaction re-check refused
+        let moved = Cp019::refusing(auz::AUZ_POLICY_CHANGED);
+        let rid = fresh();
+        let r = send(&d, &moved, &put(rid, &good(), Some(0)));
+        assert_eq!(r, refused(auz::AUZ_POLICY_CHANGED, rid));
+        assert_eq!(r.status, 409);
+        assert!(r.audit_ref.is_empty());
+        assert_eq!(moved.counts(), (1, 0), "asked once, nothing recorded");
     }
 
     /// DENY before any grant, read or write (no admission view, no transaction, CP-019 never asked): no If-Match

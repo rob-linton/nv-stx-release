@@ -4795,6 +4795,8 @@ mod tests {
             assert_eq!(g.principal().as_bytes(), &[0xA1; 16]);
             assert_eq!(g.principal_state_generation(), 3);
             assert_eq!(g.binding().as_bytes(), &[0xB6; 16]);
+            // XO ruling M1: the binding's record revision travels with the grant for CP-019's in-transaction re-check
+            assert_eq!(g.binding_revision(), 2);
             assert!(
                 g.deadline()
                     .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
@@ -4804,6 +4806,15 @@ mod tests {
             assert_eq!(
                 s.time_policy_writer().map(|p| *p.as_bytes()),
                 Some([0xA1; 16])
+            );
+            let f = s.time_policy_write().unwrap();
+            assert_eq!(
+                (
+                    f.principal_state_generation,
+                    *f.binding.as_bytes(),
+                    f.binding_revision
+                ),
+                (3, [0xB6; 16], 2)
             );
             for origin in [
                 DispatchOriginRef::Host,

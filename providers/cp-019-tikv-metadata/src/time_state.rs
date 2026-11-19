@@ -51,6 +51,15 @@
 //! - **Scope** (condition 4): a `TimePolicyWrite` `MetadataScope`, built only from the kernel's grant on the storage
 //!   path that has already decided `mgmt:system.time_policy.update`; any other scope is `MD_SCOPE_VIOLATION`, and a
 //!   spent deadline `ERR_DEADLINE_EXCEEDED`, both before any transaction.
+//! - **The caller's authority, in the read set** (XO ruling M1, 20 November 2026: TimePolicy is the trust root for
+//!   qualified time; the ingress-group write's 0x04 guard and binding lock): the same transaction first reads, locked,
+//!   the grant principal's system-home Principal `0x04` and the granting System RoleBinding `0x06` (the scope's keys
+//!   name exactly those two rows). Unless the principal is the grant's, `Active`, system-homed and at the grant's
+//!   `principal_state_generation`, and the binding is the grant's, `Active`, the principal's own, System-scoped and at
+//!   the grant's record revision (a revoke bumps it), the change is `AUZ_POLICY_CHANGED` with nothing written and no
+//!   audit record ([`decide_policy_change`]). Both rows stay locked to the commit, so a disable or revoke racing the
+//!   change either waits for it or makes it fail; a lost lock on either row is the store's `MD_CONFLICT`, a refusal,
+//!   never a write.
 //! - **CAS** (condition 1): ONE pessimistic transaction reads `0x0F` locked (`get_for_update`), compares its generation
 //!   with `expected_generation` (0: no policy is stored, the first write), and writes generation + 1. A mismatch is
 //!   [`PolicyUpdate::Precondition`] carrying the current generation; a lost lock race (`MD_CONFLICT` from the locking
@@ -65,13 +74,17 @@
 //!   (`TEL_AUDIT_RESERVE_FULL`) or of the record's codec refuses the change too.
 //! - Reachable only from nv-stx-storage's `metadata.time_policy.put` handler (pinned by `time_state_guard`).
 
-use nv_stx_errors::{NvStxError, err};
+use nv_stx_errors::{NvStxError, auz, err};
 use nv_stx_metadata::MdCodecError;
-use nv_stx_metadata::authority::{MdError, MetadataScope};
+use nv_stx_metadata::authority::{
+    MdError, MetadataScope, PrincipalKey, RecordKey as _, RoleBindingKey,
+};
+use nv_stx_metadata::records::cluster_session::PrincipalRecord;
 use nv_stx_metadata::records::infra_audit::{
     INFRA_AUDIT_PARTITION, infra_audit_event_key, infra_audit_head_key,
 };
 use nv_stx_metadata::records::publication::Body;
+use nv_stx_metadata::records::role_binding::RoleBinding;
 use nv_stx_metadata::records::time_state::{
     FrontierRefusal, NodeTimeStatus, TimeFrontier, TimePolicy, check_frontier_advance,
     decode_time_record, encode_time_record, node_time_status_key, time_frontier_key,
@@ -85,7 +98,8 @@ use nv_stx_telemetry::audit::proto::{
 use nv_stx_types::id::AuditEventId;
 use tikv_client::{CheckLevel, TimestampExt, TransactionOptions};
 
-use crate::authority::{TikvAuthority, map_client_error};
+use crate::authority::{TikvAuthority, decode_record, map_client_error};
+use crate::ingress_groups::{binding_stands, principal_stands};
 use crate::lb_adapter::PolicySnapshot;
 use crate::membership_audit::{Writes, infra_append, infra_head};
 
@@ -885,6 +899,106 @@ pub(crate) fn check_policy_scope(
     Ok(())
 }
 
+/// The two administrative rows the change's transaction locks (XO ruling M1): the grant principal's system-home
+/// Principal `0x04` and the granting System RoleBinding `0x06`, each built by its scope-checked encoder under `scope`
+/// (which names exactly those two rows).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scope with no time-policy facts; the key codec's errors.
+pub(crate) fn policy_authority_keys(scope: &MetadataScope) -> Result<(Vec<u8>, Vec<u8>), MdError> {
+    let f = scope.time_policy_write().ok_or_else(|| {
+        MdError::from(MdCodecError::ScopeViolation("not a TimePolicyWrite scope"))
+    })?;
+    let principal = PrincipalKey {
+        home: None,
+        principal: f.principal,
+    }
+    .encode(scope)?;
+    let binding = RoleBindingKey { binding: f.binding }.encode(scope)?;
+    Ok((principal, binding))
+}
+
+/// The authority half of the change's decision (XO ruling M1), over the locked reads of the grant principal's `0x04`
+/// (`principal`, at key `principal_key`) and the granting `0x06` (`binding`, at `binding_key`): `Ok` only if both still
+/// stand as the grant's evaluation decided.
+///
+/// # Errors
+/// `AUZ_POLICY_CHANGED` if the principal is absent, another's, tenant-homed, not `Active` or at another state
+/// generation, or the binding is absent, not `Active`, another subject's, not System-scoped or at another record
+/// revision; `MD_SCOPE_VIOLATION` for a scope with no time-policy facts; a stored row that fails its §3.5 checks.
+pub(crate) fn check_policy_authority(
+    scope: &MetadataScope,
+    principal_key: &[u8],
+    principal: Option<&[u8]>,
+    binding_key: &[u8],
+    binding: Option<&[u8]>,
+) -> Result<(), MdError> {
+    let f = scope.time_policy_write().ok_or_else(|| {
+        MdError::from(MdCodecError::ScopeViolation("not a TimePolicyWrite scope"))
+    })?;
+    // SEAM-03 INV-MD-05: each row through CP-019's own decoder (owner stamp, family, schema, R9) before a field is used
+    let p = principal
+        .map(|v| decode_record::<PrincipalRecord>(principal_key, v))
+        .transpose()?;
+    // SEAM-14 INV-AUZ-30: (XO ruling M1; the 0x04 guard) the principal as decided, locked: a disable since the
+    // evaluation writes nothing, and one after this read waits for or fails this commit
+    if !principal_stands(p.as_ref().map(|v| &v.record), f) {
+        tracing::warn!(
+            "time policy change refused: the principal moved since its evaluation (nothing written, no audit)"
+        );
+        return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
+    }
+    let b = binding
+        .map(|v| decode_record::<RoleBinding>(binding_key, v))
+        .transpose()?;
+    // SEAM-14 INV-AUZ-30: (XO ruling M1; the binding lock: a revoke bumps the row, never the principal's generation) the
+    // granting binding as decided, locked
+    if !binding_stands(b.as_ref().map(|v| (&v.record, v.revision)), f) {
+        tracing::warn!(
+            "time policy change refused: the granting binding changed since its evaluation (nothing written, no audit)"
+        );
+        return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
+    }
+    Ok(())
+}
+
+/// The change's two locked authority reads (XO ruling M1): each row's key and its stored bytes (`None`: absent).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PolicyAuthorityRows<'a> {
+    /// The grant principal's system-home Principal `0x04` key.
+    pub(crate) principal_key: &'a [u8],
+    /// That row as read locked.
+    pub(crate) principal: Option<&'a [u8]>,
+    /// The granting System RoleBinding `0x06` key.
+    pub(crate) binding_key: &'a [u8],
+    /// That row as read locked.
+    pub(crate) binding: Option<&'a [u8]>,
+}
+
+/// The change's whole decision over its three locked reads (pure): [`check_policy_authority`] first, so a principal or
+/// binding that no longer stands refuses before the CAS is even asked, then [`decide_policy_update`]. The transaction
+/// writes (the policy and its audit record) only on [`PolicyStep::Write`].
+///
+/// # Errors
+/// As [`check_policy_authority`], then as [`decide_policy_update`].
+pub(crate) fn decide_policy_change(
+    scope: &MetadataScope,
+    authority: PolicyAuthorityRows<'_>,
+    key: &[u8],
+    stored: Option<&[u8]>,
+    expected_generation: u64,
+    new: TimePolicy,
+) -> Result<PolicyStep, MdError> {
+    check_policy_authority(
+        scope,
+        authority.principal_key,
+        authority.principal,
+        authority.binding_key,
+        authority.binding,
+    )?;
+    decide_policy_update(key, stored, expected_generation, new)
+}
+
 /// A lost lock race's answer (condition 1): the stored generation read afresh, as a precondition failure, never a
 /// success or a retry into the write.
 ///
@@ -903,14 +1017,16 @@ pub(crate) fn policy_conflict_answer(
 
 impl TikvAuthority {
     /// The operator's TimePolicy change (module docs, "The operator's TimePolicy change"; nv-stx5's conditions 1-6):
-    /// under `scope` (a `TimePolicyWrite` scope, checked before any transaction), ONE pessimistic transaction reads
-    /// TimePolicy `0x0F` locked and decides with [`decide_policy_update`]. On a write, `audit(old_generation,
-    /// new_generation)` encodes the change's `lk.time_policy.updated` record, which is appended to the infrastructure
-    /// stream in the same commit. `Unchanged` and `Precondition` write nothing and record nothing; so does every error.
+    /// under `scope` (a `TimePolicyWrite` scope, checked before any transaction), ONE pessimistic transaction reads,
+    /// locked, the grant principal's `0x04`, the granting System `0x06` (XO ruling M1) and TimePolicy `0x0F`, and decides
+    /// with [`decide_policy_change`]. On a write, `audit(old_generation, new_generation)` encodes the change's
+    /// `lk.time_policy.updated` record, which is appended to the infrastructure stream in the same commit. `Unchanged`
+    /// and `Precondition` write nothing and record nothing; so does every error.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` for any other scope; `ERR_DEADLINE_EXCEEDED` for a spent one; `MD_VALUE_MALFORMED` (a
-    /// stored value that does not decode, a `policy` that breaks a rule, an exhausted generation);
+    /// `AUZ_POLICY_CHANGED` when the principal or the granting binding no longer stands as the grant's evaluation decided
+    /// (XO ruling M1); `MD_SCOPE_VIOLATION` for any other scope; `ERR_DEADLINE_EXCEEDED` for a spent one;
+    /// `MD_VALUE_MALFORMED` (a stored value that does not decode, a `policy` that breaks a rule, an exhausted generation);
     /// `TEL_AUDIT_RESERVE_FULL` at the reserve floors; `audit`'s own error; the store's failure class (an undetermined
     /// commit has no marker: a re-read of the generation reconciles it).
     pub async fn update_time_policy<F>(
@@ -926,6 +1042,7 @@ impl TikvAuthority {
         check_policy_scope(scope, std::time::Instant::now())?;
         let key = time_policy_key()?;
         let hkey = infra_audit_head_key(INFRA_AUDIT_PARTITION)?;
+        let (pkey, bkey) = policy_authority_keys(scope)?;
         let active = self.gc_enter()?;
         let mut txn = self
             .client()
@@ -935,6 +1052,20 @@ impl TikvAuthority {
         if let Some(a) = &active {
             a.started(txn.start_timestamp().version());
         }
+        // SEAM-14 INV-AUZ-30: (XO ruling M1) the caller's principal and granting binding are in this transaction's
+        // read set, locked to the commit; a lost lock is the store's MD_CONFLICT, a refusal, never a write
+        let mut authority = Vec::with_capacity(2);
+        for k in [&pkey, &bkey] {
+            match txn.get_for_update(k.clone()).await {
+                Ok(v) => authority.push(v),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_client_error(&e, None));
+                }
+            }
+        }
+        let binding = authority.pop().flatten();
+        let principal = authority.pop().flatten();
         // nv-stx5's condition 1: the policy is read locked in the change's own transaction
         let stored = match txn.get_for_update(key.clone()).await {
             Ok(v) => v,
@@ -943,22 +1074,33 @@ impl TikvAuthority {
                 return self.policy_race(&key, map_client_error(&e, None)).await;
             }
         };
-        let (old_generation, new_generation, value) =
-            match decide_policy_update(&key, stored.as_deref(), expected_generation, policy) {
-                Ok(PolicyStep::Write {
-                    old_generation,
-                    new_generation,
-                    value,
-                }) => (old_generation, new_generation, value),
-                Ok(PolicyStep::Answer(a)) => {
-                    let _ = txn.rollback().await;
-                    return Ok(a);
-                }
-                Err(e) => {
-                    let _ = txn.rollback().await;
-                    return Err(e);
-                }
-            };
+        let (old_generation, new_generation, value) = match decide_policy_change(
+            scope,
+            PolicyAuthorityRows {
+                principal_key: &pkey,
+                principal: principal.as_deref(),
+                binding_key: &bkey,
+                binding: binding.as_deref(),
+            },
+            &key,
+            stored.as_deref(),
+            expected_generation,
+            policy,
+        ) {
+            Ok(PolicyStep::Write {
+                old_generation,
+                new_generation,
+                value,
+            }) => (old_generation, new_generation, value),
+            Ok(PolicyStep::Answer(a)) => {
+                let _ = txn.rollback().await;
+                return Ok(a);
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
         let event = match audit(old_generation, new_generation) {
             Ok(ev) => ev,
             Err(e) => {
@@ -1473,6 +1615,7 @@ mod ttp_tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
     use nv_stx_metadata::records::infra_audit::decode_infra_audit_event;
+    use nv_stx_metadata::records::role_binding::{BindingScopeKind, RoleBindingState};
     use nv_stx_metadata::records::time_state::{TimePolicySource, TimeSourceKind};
     use nv_stx_telemetry::audit::kinds::LK_TIME_POLICY_UPDATED;
     use std::time::{Duration, Instant};
@@ -1514,6 +1657,99 @@ mod ttp_tests {
             } => (old_generation, new_generation, value),
             PolicyStep::Answer(a) => panic!("expected a write, got {a:?}"),
         }
+    }
+
+    /// The granting System binding the evaluation decided on.
+    const BINDING: [u8; 16] = [0xB1; 16];
+    /// The principal's state generation the evaluation read.
+    const GEN: u64 = 3;
+    /// The binding row's record revision the evaluation read.
+    const BREV: u64 = 2;
+
+    /// The grant's facts, as `MetadataScope::for_time_policy_write` takes them from the kernel's grant.
+    fn facts() -> nv_stx_metadata::authority::TimePolicyWriteFacts {
+        nv_stx_metadata::authority::TimePolicyWriteFacts {
+            principal: nv_stx_types::id::PrincipalId::from_bytes(ACTOR).unwrap(),
+            principal_state_generation: GEN,
+            binding: nv_stx_types::id::RoleBindingId::from_bytes(BINDING).unwrap(),
+            binding_revision: BREV,
+        }
+    }
+    fn write_scope() -> MetadataScope {
+        MetadataScope::for_test_time_policy_write(
+            facts(),
+            nv_stx_errors::Deadline::after(Instant::now(), Duration::from_secs(5)),
+        )
+    }
+    /// `record` as stored at `key`, system-owned (all-zero owner) at record revision `rev`, proven readable by CP-019's
+    /// own decoder.
+    fn row<R: nv_stx_metadata::authority::Record>(key: &[u8], record: &R, rev: u64) -> Vec<u8> {
+        use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+        let mut body = Vec::new();
+        record.encode_body(&mut body).unwrap();
+        let header = ValueHeader {
+            domain: R::DOMAIN,
+            family: R::FAMILY,
+            protection: ValueProtection::None,
+            schema_id: R::SCHEMA_ID,
+            schema_version: R::SCHEMA_VERSION,
+            flags: 0,
+            owner_tenant: [0; 16],
+            owner_namespace: [0; 16],
+            record_revision: rev,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        };
+        let (kh, _) = nv_stx_metadata::families::validate_key(key).unwrap();
+        let bytes = encode_value(&kh, &header, &body).unwrap();
+        decode_record::<R>(key, &bytes).unwrap();
+        bytes
+    }
+    /// The actor's system-home Principal `0x04` in `state` at `generation`, stored at its key.
+    fn principal_row(key: &[u8], state: u32, generation: u64) -> Vec<u8> {
+        let p = PrincipalRecord {
+            principal_id: ACTOR.to_vec(),
+            kind: 1,
+            home_tenant_id: Vec::new(),
+            state,
+            state_generation: generation,
+        };
+        row(key, &p, 1)
+    }
+    /// The granting binding of `subject` at `scope_kind`, in `state`, stored at record revision `rev`.
+    fn binding_row(
+        key: &[u8],
+        subject: [u8; 16],
+        scope_kind: BindingScopeKind,
+        state: RoleBindingState,
+        rev: u64,
+    ) -> Vec<u8> {
+        use nv_stx_metadata::records::role_binding::{BindingScope, binding_subject::Subject};
+        let b = RoleBinding {
+            binding_id: BINDING.to_vec(),
+            subject: Some(Subject::PrincipalId(subject.to_vec())),
+            // `system.super-admin` (SEAM-14 §3.9)
+            role_id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01].to_vec(),
+            scope: Some(BindingScope {
+                kind: scope_kind as i32,
+                // a Tenant-scoped binding names its tenant (the body rules)
+                tenant_id: if scope_kind == BindingScopeKind::Tenant {
+                    vec![0x71; 16]
+                } else {
+                    Vec::new()
+                },
+                namespace_id: Vec::new(),
+                bucket_id: Vec::new(),
+                prefix: Vec::new(),
+            }),
+            conditions: Vec::new(),
+            delegable: false,
+            granted_by: [0x6B; 16].to_vec(),
+            generation: rev,
+            state: state as i32,
+            not_after_ns: None,
+        };
+        row(key, &b, rev)
     }
 
     /// ALLOW (the CAS): no policy and expected 0 is the first write, generation 1 at record revision 1; the stored one
@@ -1642,7 +1878,7 @@ mod ttp_tests {
         let actor = nv_stx_types::id::PrincipalId::from_bytes(ACTOR).unwrap();
         assert!(
             check_policy_scope(
-                &MetadataScope::for_test_time_policy_write(actor, later),
+                &MetadataScope::for_test_time_policy_write(facts(), later),
                 now
             )
             .is_ok()
@@ -1662,12 +1898,165 @@ mod ttp_tests {
         let spent = nv_stx_errors::Deadline::after(now, Duration::ZERO);
         assert_eq!(
             check_policy_scope(
-                &MetadataScope::for_test_time_policy_write(actor, spent),
+                &MetadataScope::for_test_time_policy_write(facts(), spent),
                 now + Duration::from_millis(1)
             )
             .unwrap_err()
             .code(),
             err::ERR_DEADLINE_EXCEEDED
+        );
+    }
+
+    /// The change's whole decision over the transaction's three locked reads (the principal's `0x04`, the binding's
+    /// `0x06`, the policy's `0x0F`) for a CAS that would write: `Ok(true)` it writes (policy and audit record),
+    /// `Ok(false)` it answers without a write, `Err` its refusal's code. The transaction puts the policy and appends the
+    /// audit record only on `PolicyStep::Write`.
+    fn change(
+        principal: Option<&[u8]>,
+        binding: Option<&[u8]>,
+    ) -> Result<bool, nv_stx_errors::ErrorCode> {
+        let (pkey, bkey) = policy_authority_keys(&write_scope()).unwrap();
+        let key = time_policy_key().unwrap();
+        let (_, _, v1) = written(decide_policy_update(&key, None, 0, two()).unwrap());
+        decide_policy_change(
+            &write_scope(),
+            PolicyAuthorityRows {
+                principal_key: &pkey,
+                principal,
+                binding_key: &bkey,
+                binding,
+            },
+            &key,
+            Some(&v1),
+            1,
+            three(),
+        )
+        .map(|s| matches!(s, PolicyStep::Write { .. }))
+        .map_err(|e| e.code())
+    }
+
+    /// XO ruling M1 (TimePolicy is the trust root for qualified time). DENY: the granting super-admin binding revoked
+    /// between the grant's evaluation and the commit (its row `Revoked` at the next record revision, as a revoke writes
+    /// it), the binding at another record revision while still `Active`, the binding gone, another principal's binding
+    /// and a binding no longer System-scoped are each `AUZ_POLICY_CHANGED`: no `PolicyStep::Write`, so the transaction
+    /// puts no `0x0F` and appends no `lk.time_policy.updated` (0x00030007) record. ALLOW on the same fixture: the
+    /// principal and binding exactly as evaluated, and the same CAS writes.
+    #[test]
+    fn ttp_m1_a_binding_revoked_after_the_grant_refuses_the_change_and_writes_nothing() {
+        let (pkey, bkey) = policy_authority_keys(&write_scope()).unwrap();
+        let p = principal_row(
+            &pkey,
+            nv_stx_metadata::records::cluster_session::PRINCIPAL_ACTIVE,
+            GEN,
+        );
+        let b = |subject, kind, state, rev| binding_row(&bkey, subject, kind, state, rev);
+        let standing = b(
+            ACTOR,
+            BindingScopeKind::System,
+            RoleBindingState::Active,
+            BREV,
+        );
+        // ALLOW
+        assert_eq!(change(Some(&p), Some(&standing)), Ok(true));
+        // DENY
+        for (why, binding) in [
+            (
+                "revoked",
+                Some(b(
+                    ACTOR,
+                    BindingScopeKind::System,
+                    RoleBindingState::Revoked,
+                    BREV + 1,
+                )),
+            ),
+            (
+                "another revision",
+                Some(b(
+                    ACTOR,
+                    BindingScopeKind::System,
+                    RoleBindingState::Active,
+                    BREV + 1,
+                )),
+            ),
+            (
+                "another subject",
+                Some(b(
+                    [0x5B; 16],
+                    BindingScopeKind::System,
+                    RoleBindingState::Active,
+                    BREV,
+                )),
+            ),
+            (
+                "a tenant's",
+                Some(b(
+                    ACTOR,
+                    BindingScopeKind::Tenant,
+                    RoleBindingState::Active,
+                    BREV,
+                )),
+            ),
+            ("absent", None),
+        ] {
+            assert_eq!(
+                change(Some(&p), binding.as_deref()),
+                Err(auz::AUZ_POLICY_CHANGED),
+                "{why}"
+            );
+        }
+        // PRESERVE: the same reads still allow after the refusals (nothing decided above moved anything)
+        assert_eq!(change(Some(&p), Some(&standing)), Ok(true));
+    }
+
+    /// XO ruling M1. DENY: the principal disabled between the grant's evaluation and the commit (not `Active`, its
+    /// state generation bumped), its state generation bumped while still `Active`, and the principal gone are each
+    /// `AUZ_POLICY_CHANGED`, refused before the binding or the CAS is asked: nothing written, no audit record. ALLOW on
+    /// the same fixture: the principal at the grant's generation. A scope with no time-policy facts (another purpose's)
+    /// names neither row.
+    #[test]
+    fn ttp_m1_a_principal_disabled_after_the_grant_refuses_the_change_and_writes_nothing() {
+        use nv_stx_metadata::records::cluster_session::PRINCIPAL_ACTIVE;
+        let (pkey, bkey) = policy_authority_keys(&write_scope()).unwrap();
+        let standing = binding_row(
+            &bkey,
+            ACTOR,
+            BindingScopeKind::System,
+            RoleBindingState::Active,
+            BREV,
+        );
+        // ALLOW
+        let p = principal_row(&pkey, PRINCIPAL_ACTIVE, GEN);
+        assert_eq!(change(Some(&p), Some(&standing)), Ok(true));
+        // DENY
+        for (why, principal) in [
+            (
+                "disabled",
+                Some(principal_row(&pkey, PRINCIPAL_ACTIVE + 1, GEN + 1)),
+            ),
+            (
+                "generation moved",
+                Some(principal_row(&pkey, PRINCIPAL_ACTIVE, GEN + 1)),
+            ),
+            ("absent", None),
+        ] {
+            assert_eq!(
+                change(principal.as_deref(), Some(&standing)),
+                Err(auz::AUZ_POLICY_CHANGED),
+                "{why}"
+            );
+        }
+        // DENY: no other purpose's scope names the two rows
+        let violation = MdError::from(MdCodecError::ScopeViolation("x")).code();
+        let other = MetadataScope::for_test_ingress_groups(nv_stx_errors::Deadline::after(
+            Instant::now(),
+            Duration::from_secs(5),
+        ));
+        assert_eq!(policy_authority_keys(&other).unwrap_err().code(), violation);
+        assert_eq!(
+            check_policy_authority(&other, &pkey, Some(&p), &bkey, Some(&standing))
+                .unwrap_err()
+                .code(),
+            violation
         );
     }
 
