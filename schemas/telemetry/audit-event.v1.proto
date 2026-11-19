@@ -935,6 +935,10 @@ enum TopMembershipStatus {
                                                 // rules as DECLARED
   TOP_MEMBERSHIP_STATUS_REMOVED = 5;            // S6.23 M9-2b (R28): a cluster administrator removed the member; field
                                                 // rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_SEEDED = 6;             // SKEW-STALE-READ (R38): a product node created the record from its
+                                                // catalog's holders[] (action 133, system actor); field rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_SELF_ADDED = 7;         // SKEW-STALE-READ (R38): a product node added its own entry (action
+                                                // 134, system actor); field rules as DECLARED
 }
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
