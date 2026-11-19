@@ -81,8 +81,9 @@ use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
-    BINDING_OUTPUT_CAP, BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP, check_caps,
-    check_cleared_at_caps, check_lineage_caps, check_output_caps,
+    BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP, BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP,
+    check_caps, check_cleared_at_caps, check_created_by_caps, check_lineage_caps,
+    check_output_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
@@ -1187,6 +1188,11 @@ fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
         &header.required_caps,
         binding.as_ref().map(|b| b.output.is_some()),
     )?;
+    // SEAM-03 INV-MD-39: md.binding-created-by exactly when a PluginBinding carries field 30; both mismatches refuse
+    check_created_by_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.created_by.is_some()),
+    )?;
     // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage exactly when an ObjectVersion carries field 24, found by walking the
     // body's top-level fields (no second decode of an inline payload); both mismatches refuse the record
     let has_lineage = if header.family == FAMILY_OBJECT_VERSION
@@ -1713,8 +1719,9 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
 /// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5), `md.cleared_at` (S6.23) and
-/// `md.binding-output` (S3.5 (b)). A record requiring any other code is unreadable here, never stripped or downgraded.
-/// Ascending: it is also the set this binary advertises in its `NodeMdCapabilities` row.
+/// `md.binding-output` (S3.5 (b)) and `md.binding-created-by` (PluginBinding field 30). A record requiring any other code
+/// is unreadable here, never stripped or downgraded. Ascending: it is also the set this binary advertises in its
+/// `NodeMdCapabilities` row.
 pub const KNOWN_CAPS: &[u16] = &[
     BINDING_SETTINGS_CAP,
     LINEAGE_CAP,
@@ -1723,6 +1730,7 @@ pub const KNOWN_CAPS: &[u16] = &[
     // stamp (UnstampedDeleteMark 0x1C)
     nv_stx_metadata::records::binding_settings::DELETE_MARK_CAP,
     BINDING_OUTPUT_CAP,
+    BINDING_CREATED_BY_CAP,
 ];
 
 /// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).

@@ -62,6 +62,7 @@ fn valid() -> PluginBinding {
         ],
         order: 1,
         output: None,
+        created_by: None,
         settings: None,
     }
 }
@@ -596,4 +597,65 @@ fn s35b_output_field_17_bytes_capability_and_refusals() {
         PluginBinding::decode_body(&prefixed, 1).is_err(),
         "an unbuilt output.prefix"
     );
+}
+
+/// Field 30 `created_by`, the binding's creator.
+/// - PRESERVE: absent ⇒ the v1 body byte for byte, no capability, no creator.
+/// - ALLOW: present ⇒ the same bytes plus exactly field 30 (tag 30, wire type 2: `0xf2 0x01`, length 16, the principal's
+///   bytes), the capability `md.binding-created-by` (0x0009), and the creator read back; with output too, field 17 sits
+///   before field 30 and both capabilities are named, ascending.
+/// - DENY: a creator that is empty, short, long or all zero, on write and on read.
+#[test]
+fn created_by_field_30_bytes_capability_and_refusals() {
+    use nv_stx_metadata::records::binding_settings::{BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP};
+    use nv_stx_metadata::records::plugin_binding::BindingOutput;
+    use nv_stx_types::id::{DestinationGrantId, PrincipalId};
+    let plain = valid();
+    let mut plain_bytes = Vec::new();
+    plain.encode_body(&mut plain_bytes).unwrap();
+    assert_eq!(plain_bytes, unhex(VALID_BODY_HEX), "no field 30: v1 bytes");
+    assert_eq!(plain.creator().unwrap(), None);
+    let who = PrincipalId::from_bytes([0x7A; 16]).unwrap();
+    let with = PluginBinding {
+        created_by: Some(who.as_bytes().to_vec()),
+        ..valid()
+    };
+    let mut with_bytes = Vec::new();
+    with.encode_body(&mut with_bytes).unwrap();
+    let mut want = plain_bytes.clone();
+    want.extend_from_slice(&[0xf2, 0x01, 0x10]);
+    want.extend_from_slice(&[0x7A; 16]);
+    assert_eq!(with_bytes, want, "field 30 is appended, nothing else moves");
+    let back = round_trip(&with).unwrap();
+    assert_eq!(back, with);
+    assert_eq!(back.creator().unwrap(), Some(who));
+    assert_eq!(Record::required_caps(&with), vec![BINDING_CREATED_BY_CAP]);
+    let both = PluginBinding {
+        output: Some(BindingOutput::of(
+            DestinationGrantId::from_bytes([0x6D; 16]).unwrap(),
+        )),
+        ..with.clone()
+    };
+    assert_eq!(round_trip(&both).unwrap(), both);
+    assert_eq!(
+        Record::required_caps(&both),
+        vec![BINDING_OUTPUT_CAP, BINDING_CREATED_BY_CAP]
+    );
+    // DENY: a creator that is not 16 non-zero bytes, written or read
+    for p in [vec![], vec![0x7A; 15], vec![0x7A; 17], vec![0; 16]] {
+        refused(
+            &PluginBinding {
+                created_by: Some(p.clone()),
+                ..valid()
+            },
+            &format!("created_by {p:02x?}"),
+        );
+        let mut bytes = plain_bytes.clone();
+        bytes.extend_from_slice(&[0xf2, 0x01, u8::try_from(p.len()).unwrap()]);
+        bytes.extend_from_slice(&p);
+        assert!(
+            PluginBinding::decode_body(&bytes, 1).is_err(),
+            "created_by {p:02x?} read"
+        );
+    }
 }

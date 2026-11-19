@@ -35,7 +35,12 @@ message PluginBinding {
                                        // revocation_floor 24, 25-29 spare, created_by 30
   BindingOutput output = 17;           // S3.5 (b): absent = the binding publishes no derived output; present exactly
                                        // when the value header's required_caps names md.binding-output (0x0008)
-  reserved 18 to 31;
+  reserved 18 to 29;
+  optional bytes created_by = 30;      // the PrincipalId (16 bytes, a principal kind) of the verified session that
+                                       // created the binding, set once at create and carried unchanged to every later
+                                       // generation; present exactly when the value header's required_caps names
+                                       // md.binding-created-by (0x0009); absent on a binding created before the field
+  reserved 31;
   optional bytes settings = 32;        // C2: the binding's settings values, RFC 8785 canonical JSON of one object,
                                        // 2..=16,384 bytes, never under a configless schema_digest; present exactly
                                        // when the value header's required_caps names md.binding-settings (0x0004)

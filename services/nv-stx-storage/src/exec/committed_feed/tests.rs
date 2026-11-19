@@ -660,6 +660,7 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
             }],
             order: 1,
             output: None,
+            created_by: None,
             settings: None,
         };
         let mut body = Vec::new();
@@ -827,6 +828,7 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
             }],
             order: 1,
             output: None,
+            created_by: None,
             settings: Some(settings.to_vec()),
         };
         let mut body = Vec::new();
@@ -999,6 +1001,7 @@ fn s423_a_recorded_job_whose_binding_was_removed_is_cancelled_not_held() {
         }],
         order: 1,
         output: None,
+        created_by: None,
         settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
     };
     let mut body = Vec::new();
@@ -2558,6 +2561,7 @@ mod derived_output {
             order: 1,
             output: output.map(|g| BindingOutput::of(DestinationGrantId::from_bytes(g).unwrap())),
             settings: None,
+            created_by: None,
         };
         let mut body = Vec::new();
         b.encode_body(&mut body).unwrap();
