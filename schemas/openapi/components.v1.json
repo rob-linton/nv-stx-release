@@ -2726,6 +2726,60 @@
           }
         }
       },
+      "BillingUsageView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One namespace's metered usage (S4.20 P1b-3c1; SEAM-25 §3.25, the owner's rulings of 19 November 2026): CP-023's IntervalUsage rows of the window [from_ms, to_ms), from_ms floored to the ledger interval interval_ms, in (interval_start_ms, meter ordinal, key) order, and the namespace's GapRecords that overlap the window (first page only, at most 256; gaps_truncated when more exist). provisional is always true: no interval is closed yet, and no watermark is answered until closure exists. A meter is its base-catalogue ID; bucket_id and principal_id are null when the row has none (principal_kind anonymous). Quantities are exact decimal strings in the meter's base unit, never numbers. A gap's to_ms is null when open-ended; producer_id and boot_epoch are null on a gap of no producer. next is the opaque cursor of the next page, absent at the end",
+        "required": ["tenant_id", "namespace_id", "interval_ms", "from_ms", "to_ms", "provisional", "usage", "gaps", "gaps_truncated"],
+        "properties": {
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "interval_ms": { "type": "integer", "minimum": 1 },
+          "from_ms": { "type": "integer", "minimum": 0 },
+          "to_ms": { "type": "integer", "minimum": 1 },
+          "provisional": { "type": "boolean", "enum": [true] },
+          "usage": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["interval_start_ms", "meter", "bucket_id", "principal_kind", "principal_id", "quantity"],
+              "properties": {
+                "interval_start_ms": { "type": "integer", "minimum": 0 },
+                "meter": { "type": "string", "maxLength": 64 },
+                "bucket_id": { "type": ["string", "null"], "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+                "principal_kind": { "type": "string", "enum": ["principal", "anonymous"] },
+                "principal_id": { "type": ["string", "null"], "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+                "quantity": { "type": "string", "pattern": "^-?(0|[1-9][0-9]{0,38})$" }
+              }
+            }
+          },
+          "gaps": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["gap_id", "reason", "from_ms", "to_ms", "reset_seen", "producer_id", "boot_epoch"],
+              "properties": {
+                "gap_id": { "type": "string", "pattern": "^bg_[0-9a-hjkmnp-tv-z]{26}$" },
+                "reason": {
+                  "type": "string",
+                  "enum": ["producer-restart", "producer-silent", "cumulative-mismatch", "feed-reset", "metering-disabled", "restore-rebaseline", "attribution-overflow"]
+                },
+                "from_ms": { "type": "integer" },
+                "to_ms": { "type": ["integer", "null"] },
+                "reset_seen": { "type": "boolean" },
+                "producer_id": { "type": ["string", "null"], "pattern": "^tp_[0-9a-hjkmnp-tv-z]{26}$" },
+                "boot_epoch": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+              }
+            }
+          },
+          "gaps_truncated": { "type": "boolean" },
+          "next": { "type": "string", "pattern": "^[0-9a-f]{2,1024}$" }
+        }
+      },
       "RacksSnapshot": {
         "type": "object",
         "description": "A namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape), built by CP-020 from its baseline: schema nvstx.racks.snapshot.v1; scope the path's namespace and the caller's home tenant; baseline_epoch 16 hex digits; cursor the reliable cursor after the newest closed interval; retained the ring's actual range (null while it holds none); view the newest closed interval (null while none). generated_at is null and clock unavailable while CP-020 holds no qualified wall clock. topology, dictionary, assignment, placement and publishers are {state: unavailable, reason} until their sources exist, never an empty list",

@@ -286,6 +286,93 @@
         "required": ["policy_id", "dest_id", "repository_id", "destination"],
         "type": "object"
       },
+      "BillingUsageView": {
+        "additionalProperties": false,
+        "description": "One namespace's metered usage (S4.20 P1b-3c1; SEAM-25 §3.25, the owner's rulings of 19 November 2026): CP-023's IntervalUsage rows of the window [from_ms, to_ms), from_ms floored to the ledger interval interval_ms, in (interval_start_ms, meter ordinal, key) order, and the namespace's GapRecords that overlap the window (first page only, at most 256; gaps_truncated when more exist). provisional is always true: no interval is closed yet, and no watermark is answered until closure exists. A meter is its base-catalogue ID; bucket_id and principal_id are null when the row has none (principal_kind anonymous). Quantities are exact decimal strings in the meter's base unit, never numbers. A gap's to_ms is null when open-ended; producer_id and boot_epoch are null on a gap of no producer. next is the opaque cursor of the next page, absent at the end",
+        "properties": {
+          "from_ms": { "minimum": 0, "type": "integer" },
+          "gaps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "boot_epoch": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
+                "from_ms": { "type": "integer" },
+                "gap_id": { "pattern": "^bg_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "producer_id": { "pattern": "^tp_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
+                "reason": {
+                  "enum": [
+                    "producer-restart",
+                    "producer-silent",
+                    "cumulative-mismatch",
+                    "feed-reset",
+                    "metering-disabled",
+                    "restore-rebaseline",
+                    "attribution-overflow"
+                  ],
+                  "type": "string"
+                },
+                "reset_seen": { "type": "boolean" },
+                "to_ms": { "type": ["integer", "null"] }
+              },
+              "required": [
+                "gap_id",
+                "reason",
+                "from_ms",
+                "to_ms",
+                "reset_seen",
+                "producer_id",
+                "boot_epoch"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "gaps_truncated": { "type": "boolean" },
+          "interval_ms": { "minimum": 1, "type": "integer" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "next": { "pattern": "^[0-9a-f]{2,1024}$", "type": "string" },
+          "provisional": { "enum": [true], "type": "boolean" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "to_ms": { "minimum": 1, "type": "integer" },
+          "usage": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
+                "interval_start_ms": { "minimum": 0, "type": "integer" },
+                "meter": { "maxLength": 64, "type": "string" },
+                "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": ["string", "null"] },
+                "principal_kind": { "enum": ["principal", "anonymous"], "type": "string" },
+                "quantity": { "pattern": "^-?(0|[1-9][0-9]{0,38})$", "type": "string" }
+              },
+              "required": [
+                "interval_start_ms",
+                "meter",
+                "bucket_id",
+                "principal_kind",
+                "principal_id",
+                "quantity"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "namespace_id",
+          "interval_ms",
+          "from_ms",
+          "to_ms",
+          "provisional",
+          "usage",
+          "gaps",
+          "gaps_truncated"
+        ],
+        "type": "object"
+      },
       "ByteRange": {
         "additionalProperties": false,
         "properties": {
@@ -7846,6 +7933,85 @@
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
+    },
+    "/v1/tenants/{tenant_id}/billing/usage": {
+      "get": {
+        "operationId": "tenants.billing.usage.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "meter",
+            "required": false,
+            "schema": { "maxLength": 64, "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": { "pattern": "^[0-9a-f]{2,1024}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": { "default": 100, "maximum": 256, "minimum": 1, "type": "integer" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingUsageView" } }
+            },
+            "description": "The namespace's metered usage rows and gaps"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One namespace's metered usage, provisional (S4.20 P1b-3c1; SEAM-25 §3.25 and its owner's rulings of 19 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own IntervalUsage 0x16 and GapRecord 0x1A rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent's target is [path tenant, namespace_id]: another tenant's ID is 403 AUZ_DENIED before anything is sent, and a malformed namespace_id is the concealed 404. Only the tenant's Active root reads it, as tenants.limits.get (any other principal of the tenant is refused by CP-019's owner check); a namespace of another tenant is the concealed 404, never another scope's rows. from and to are epoch milliseconds, from floored to the ledger interval, at most 24 intervals; meter is one meter ID of the base catalogue; limit 1..=256 (default 100) usage rows a page, resumed with the opaque after cursor (bound to the namespace, window and meter; another is 400 MGT_INVALID_CURSOR). The cells (interval, meter) are walked in order, at most 64 store reads a page. GapRecords overlapping the window come on the first page only, at most 256 (gaps_truncated when cut). bucket_id, principal_id, granularity and state are 501 ERR_FEATURE_PLANNED; any other query word, a missing or malformed from, to or namespace_id, or a window over 24 intervals is 422 MGT_FIELD_INVALID (SEAM-17 §3.5: an unknown filter is validation_failed). Every row is provisional (nothing is closed yet) and no watermark is answered until interval closure exists",
+        "x-nv-stx-action": "mgmt:tenants.billing.usage.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/tenants/{tenant_id}/limits": {
       "get": {

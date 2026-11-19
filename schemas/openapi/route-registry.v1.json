@@ -2618,6 +2618,39 @@
       }
     },
     {
+      "operation": "tenants.billing.usage.get",
+      "method": "GET",
+      "path_template": "/v1/tenants/{tenant_id}/billing/usage",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.billing.usage.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B25",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "BillingUsageView",
+      "openapi": {
+        "summary": "One namespace's metered usage, provisional (S4.20 P1b-3c1; SEAM-25 §3.25 and its owner's rulings of 19 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own IntervalUsage 0x16 and GapRecord 0x1A rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent's target is [path tenant, namespace_id]: another tenant's ID is 403 AUZ_DENIED before anything is sent, and a malformed namespace_id is the concealed 404. Only the tenant's Active root reads it, as tenants.limits.get (any other principal of the tenant is refused by CP-019's owner check); a namespace of another tenant is the concealed 404, never another scope's rows. from and to are epoch milliseconds, from floored to the ledger interval, at most 24 intervals; meter is one meter ID of the base catalogue; limit 1..=256 (default 100) usage rows a page, resumed with the opaque after cursor (bound to the namespace, window and meter; another is 400 MGT_INVALID_CURSOR). The cells (interval, meter) are walked in order, at most 64 store reads a page. GapRecords overlapping the window come on the first page only, at most 256 (gaps_truncated when cut). bucket_id, principal_id, granularity and state are 501 ERR_FEATURE_PLANNED; any other query word, a missing or malformed from, to or namespace_id, or a window over 24 intervals is 422 MGT_FIELD_INVALID (SEAM-17 §3.5: an unknown filter is validation_failed). Every row is provisional (nothing is closed yet) and no watermark is answered until interval closure exists",
+        "success": { "status": 200, "description": "The namespace's metered usage rows and gaps" },
+        "problems": [400, 401, 403, 404, 421, 422, 500, 501, 503],
+        "query": [
+          { "name": "namespace_id", "required": true, "schema": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" } },
+          { "name": "from", "required": true, "schema": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" } },
+          { "name": "to", "required": true, "schema": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" } },
+          { "name": "meter", "required": false, "schema": { "type": "string", "maxLength": 64 } },
+          { "name": "after", "required": false, "schema": { "type": "string", "pattern": "^[0-9a-f]{2,1024}$" } },
+          { "name": "limit", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 256, "default": 100 } }
+        ]
+      }
+    },
+    {
       "operation": "namespaces.usage.get",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/usage",
