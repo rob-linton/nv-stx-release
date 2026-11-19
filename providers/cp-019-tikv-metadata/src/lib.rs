@@ -88,6 +88,9 @@ pub mod layout;
 pub mod lb_adapter;
 /// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
 pub mod meter_append;
+/// S3.6 slice 1b: a new namespace in a tenant, created by a super administrator under the kernel-minted NamespaceCreate
+/// grant scope, with its T2 audit event; and the namespace-authority lookup's NamespaceOwnership read.
+pub mod namespace_admin;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
 pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
