@@ -31,6 +31,18 @@
 //!   this node does not serve now, and the store refuses one where the consumer has no row (key and value naming it):
 //!   the same concealed `ERR_CONCEALED_NOT_FOUND` either way.
 //!
+//! - (S4.20 P1b-3a; SEAM-03 owner nv-stx5's C1-C6 of 19 November 2026) `records.read`: point or range reads of one
+//!   family of the provider's own administrative rows in the dispatch's namespace, under the read-only
+//!   `ProviderOwnedRead` scope (purpose 50) of a kernel grant minted for this dispatch. Which families a call reaches is
+//!   [`READS`], keyed by (provider, [`Caller`]): the TICK reads only its served namespaces (C5), a ROUTE call only a
+//!   namespace of the tenant its chain names, and a tenant-homed caller only its own tenant's. Keys, prefix and cursor
+//!   are family-relative suffixes checked through the family's key codec before any read (C2); at most 256 rows and
+//!   1 MiB (C3), at one read timestamp, each row decoded by the family's typed codec (C4). Under a ROUTE call every
+//!   scope refusal is the concealed not-found.
+//! - (P1b-3a, the lead's addendum) `outbox.consumer_read`, `outbox.consumer_ack`, `records.commit` and
+//!   `outbox.consumer_namespaces` are TICK-origin only ([`caller_of`]); any other caller is the concealed not-found
+//!   their wrong origin answers.
+//!
 //! Every refusal before the store answers one WARN naming its reason code and the origin, never a key or a value
 //! (B6). A refused grant is concealed (`ERR_CONCEALED_NOT_FOUND`).
 
@@ -40,11 +52,12 @@ use std::io;
 use nv_stx_errors::{ErrorCode, NvStxError, err, md};
 use nv_stx_kernel::authority::{DispatchOriginRef, LiveAuthority, LocalService};
 use nv_stx_metadata::authority::{
-    GuardedTxn, MAX_OUTBOX_READ, MdError, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
-    OutboxConsumerKey, OutboxPartitionHeadKey, TxnOptions,
+    GuardedTxn, MAX_OUTBOX_READ, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope,
+    OUTBOX_PARTITIONS, OutboxConsumerKey, OutboxPartitionHeadKey, ScopedRange, TxnOptions,
+    owned_namespace_lead,
 };
 use nv_stx_metadata::families::{tuple_id, validate_key};
-use nv_stx_metadata::key::{AdminScope, DomainClass};
+use nv_stx_metadata::key::{AdminScope, DomainClass, KeyBuf};
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxPartitionHead};
 use nv_stx_metadata::records::provider_owned::{
@@ -55,9 +68,10 @@ use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::provider_records::{
     AckAnswer, CommitAnswer, ConsumerAck, ConsumerNamespaces, ConsumerRead, ConsumerReadAnswer,
     MAX_COMMIT_BYTES, MAX_COMMIT_WRITES, MAX_NAMESPACES_PAGE, MAX_READ_BYTES, MAX_READ_EVENTS,
-    MIN_READ_BYTES, NamespacePair, NamespacesAnswer, OPERATION_CONSUMER_ACK,
-    OPERATION_CONSUMER_NAMESPACES, OPERATION_CONSUMER_READ, OPERATION_RECORDS_COMMIT,
-    PartitionPage, ReadEvent, RecordsCommit, WriteKind, hex, unhex,
+    MAX_RECORDS_READ, MAX_RECORDS_READ_BYTES, MIN_READ_BYTES, NamespacePair, NamespacesAnswer,
+    OPERATION_CONSUMER_ACK, OPERATION_CONSUMER_NAMESPACES, OPERATION_CONSUMER_READ,
+    OPERATION_RECORDS_COMMIT, OPERATION_RECORDS_READ, PartitionPage, ReadEvent, RecordRow,
+    RecordsCommit, RecordsRead, RecordsReadAnswer, WriteKind, hex, unhex,
 };
 use nv_stx_mgmt_api::scc::Origin;
 use nv_stx_types::NamespaceScope;
@@ -67,6 +81,7 @@ pub(crate) const OP_CONSUMER_READ: &str = OPERATION_CONSUMER_READ;
 pub(crate) const OP_CONSUMER_ACK: &str = OPERATION_CONSUMER_ACK;
 pub(crate) const OP_RECORDS_COMMIT: &str = OPERATION_RECORDS_COMMIT;
 pub(crate) const OP_CONSUMER_NAMESPACES: &str = OPERATION_CONSUMER_NAMESPACES;
+pub(crate) const OP_RECORDS_READ: &str = OPERATION_RECORDS_READ;
 
 // ---- the two static tables: the only provider-specific facts in storage ---------------------------------------------
 
@@ -190,6 +205,67 @@ fn families_of(provider: &str) -> Vec<u8> {
         .collect()
 }
 
+// ---- the caller: TICK or ROUTE (P1b-3a) ------------------------------------------------------------------------------
+
+/// (S4.20 P1b-3a; SEAM-03 owner nv-stx5's C1, C5) Who caused a forwarded provider dispatch, from the nested request
+/// storage receives. The agent's relays compare the nested request's principal (field 4) and principal state
+/// generation (field 14) with the open dispatch's byte for byte, so a provider can name neither: the tick's is the
+/// instance's own `ServiceIdentity` principal with no tenant home and no generation (P1b-2b's `tick_principal`), a
+/// route's the verified session's user principal at a nonzero generation. The outer operation (`provider.tick` or the
+/// route's) is not on the nested request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Caller {
+    /// The host's provider tick.
+    Tick,
+    /// A management route's dispatch.
+    Route,
+}
+
+/// The dispatch's [`Caller`]; `None` for a request that is neither (no principal, or a mix of the two shapes).
+pub(crate) fn caller_of(request: &DispatchRequest) -> Option<Caller> {
+    let p = request.principal.as_ref()?;
+    let service = p.kind == dispatch::PrincipalKind::ServiceIdentity as i32;
+    let unspecified = p.kind == dispatch::PrincipalKind::Unspecified as i32;
+    match (service, request.principal_state_generation) {
+        (true, 0) if p.home_tenant_id.is_empty() => Some(Caller::Tick),
+        (false, g) if g != 0 && !unspecified => Some(Caller::Route),
+        _ => None,
+    }
+}
+
+/// One `records.read` row: the families a (provider, caller) reads (nv-stx5's C1).
+#[derive(Debug)]
+pub(crate) struct ReadRow {
+    pub(crate) provider: &'static str,
+    pub(crate) caller: Caller,
+    pub(crate) families: &'static [u8],
+}
+
+/// (provider, caller) -> families. Every family is a [`FAMILIES`] row of the same provider (its typed decode). A new
+/// row is a reviewed PR.
+pub(crate) const READS: &[ReadRow] = &[
+    // the tick's intake reads its IntakeCursor rows only (the 0x15 batches are written, never read back)
+    ReadRow {
+        provider: super::CP_023,
+        caller: Caller::Tick,
+        families: &[0x14],
+    },
+    // `tenants.billing.usage.get`: IntervalUsage and GapRecord only
+    ReadRow {
+        provider: super::CP_023,
+        caller: Caller::Route,
+        families: &[0x16, 0x1A],
+    },
+];
+
+/// The families `provider` reads as `caller` (empty: none).
+fn read_families(provider: &str, caller: Caller) -> &'static [u8] {
+    READS
+        .iter()
+        .find(|r| r.provider == provider && r.caller == caller)
+        .map_or(&[], |r| r.families)
+}
+
 // ---- the served set --------------------------------------------------------------------------------------------------
 
 /// A served namespace's `(tenant_id, namespace_id)` bytes.
@@ -298,6 +374,10 @@ pub(crate) enum Refusal {
     NotServed,
     /// (P1b-2a C1) The read met no row of the consumer (key and value naming it) in the namespace (concealed).
     NotRegistered,
+    /// (P1b-3a) The dispatch's caller is not one the operation admits (concealed, as a wrong origin).
+    Caller,
+    /// (P1b-3a C5) A tenant-homed route caller named another tenant's namespace (concealed).
+    OtherTenant,
 }
 
 impl Refusal {
@@ -323,6 +403,8 @@ impl Refusal {
             Self::Grant => "grant_refused",
             Self::NotServed => "namespace_not_served",
             Self::NotRegistered => "consumer_not_registered",
+            Self::Caller => "caller_not_admitted",
+            Self::OtherTenant => "other_tenant",
         }
     }
 
@@ -335,9 +417,12 @@ impl Refusal {
             Self::Schema | Self::Undecodable => md::MD_VALUE_MALFORMED,
             Self::AckBackward => md::MD_CONFLICT,
             // SEAM-03 INV-MD-02: (nv-stx5's C1) not served and not registered answer alike, concealed
-            Self::Grant | Self::NotServed | Self::NotRegistered | Self::AckUnregistered => {
-                err::ERR_CONCEALED_NOT_FOUND
-            }
+            Self::Grant
+            | Self::NotServed
+            | Self::NotRegistered
+            | Self::AckUnregistered
+            | Self::Caller
+            | Self::OtherTenant => err::ERR_CONCEALED_NOT_FOUND,
             Self::OtherConsumer
             | Self::ClassOutsidePin
             | Self::FamilyNotOwned
@@ -903,6 +988,26 @@ fn target<'o>(
     Ok((provider, ns))
 }
 
+/// (P1b-3a, the lead's addendum) [`target`] for an operation of the tick only: any other caller is refused as a
+/// wrong origin is (concealed).
+// SEAM-16 INV-EXT-15: the intake's reads, acks and commits are the provider tick's, never a route caller's
+fn tick_only(request: &DispatchRequest) -> Result<(), Refusal> {
+    if caller_of(request) == Some(Caller::Tick) {
+        Ok(())
+    } else {
+        Err(Refusal::Caller)
+    }
+}
+
+fn tick_target<'o>(
+    origin: &'o Origin,
+    request: &DispatchRequest,
+) -> Result<(&'o str, NamespaceScope), Refusal> {
+    let t = target(origin, request)?;
+    tick_only(request)?;
+    Ok(t)
+}
+
 /// A refused mint: concealed, with one WARN (nv-stx5's B1).
 fn mint_refused(
     op: &str,
@@ -923,7 +1028,7 @@ pub(crate) fn answer_read<D: ProviderOpsDeps>(
     clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
 ) -> DispatchResponse {
     let op = OP_CONSUMER_READ;
-    let (provider, ns) = match target(origin, request) {
+    let (provider, ns) = match tick_target(origin, request) {
         Ok(t) => t,
         Err(r) => return refuse(op, "", r, id),
     };
@@ -974,7 +1079,7 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
     clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
 ) -> DispatchResponse {
     let op = request.operation.as_str();
-    let (provider, ns) = match target(origin, request) {
+    let (provider, ns) = match tick_target(origin, request) {
         Ok(t) => t,
         Err(r) => return refuse(op, "", r, id),
     };
@@ -1107,6 +1212,9 @@ pub(crate) fn answer_namespaces(
     let Some(provider) = provider_of(origin) else {
         return refuse(op, "", Refusal::Grant, id);
     };
+    if let Err(r) = tick_only(request) {
+        return refuse(op, provider, r, id);
+    }
     if !request.target_chain.is_empty() {
         return refuse(op, provider, Refusal::Shape, id);
     }
@@ -1127,6 +1235,374 @@ pub(crate) fn answer_namespaces(
         },
         id,
     )
+}
+
+// ---- records.read (P1b-3a) ------------------------------------------------------------------------------------------
+
+/// What a checked `records.read` reads: key suffixes in order, or one range under a suffix prefix.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    Keys(Vec<Vec<u8>>),
+    Range {
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+    },
+}
+
+/// A checked `records.read`: the family, its `header ‖ family` under the dispatch's tenant, what to read, the limit.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CheckedRecordsRead {
+    pub(crate) family: u8,
+    pub(crate) header: Vec<u8>,
+    pub(crate) mode: ReadMode,
+    pub(crate) limit: u32,
+}
+
+/// `key` is one whole row of administrative `family` under `ns`'s tenant header naming `ns`'s namespace, through the
+/// family's key codec (nv-stx5's C2).
+fn check_owned_key(key: &[u8], ns: &NamespaceScope, family: u8) -> Result<(), Refusal> {
+    // SEAM-03 INV-MD-06: the key is parsed against the registry, never ad hoc
+    let (h, _) = validate_key(key).map_err(|_| Refusal::KeyNotOwned)?;
+    if h.domain != DomainClass::Administrative
+        || h.family != family
+        || h.admin_scope != Some(AdminScope::Tenant(*ns.tenant.as_bytes()))
+    {
+        return Err(Refusal::KeyNotOwned);
+    }
+    if tuple_id(key, "namespace_id").ok() != Some(Some(*ns.namespace.as_bytes())) {
+        return Err(Refusal::OtherNamespace);
+    }
+    Ok(())
+}
+
+/// `records.read`'s checks (module docs), every one before any grant or read.
+pub(crate) fn check_records_read(
+    provider: &str,
+    caller: Caller,
+    ns: &NamespaceScope,
+    body: &[u8],
+) -> Result<CheckedRecordsRead, Refusal> {
+    let r: RecordsRead = serde_json::from_slice(body).map_err(|_| Refusal::Shape)?;
+    // SEAM-03 INV-MD-02: (nv-stx5's C1) a family of the (provider, origin) row, with its typed decode, or no read
+    if !read_families(provider, caller).contains(&r.family)
+        || !FAMILIES
+            .iter()
+            .any(|f| f.family == r.family && f.provider == provider)
+    {
+        return Err(Refusal::FamilyNotOwned);
+    }
+    // SEAM-03 INV-MD-08: (nv-stx5's C3) 1..=256 rows, refused past it, never clamped
+    if !(1..=MAX_RECORDS_READ).contains(&r.limit) {
+        return Err(Refusal::Bounds);
+    }
+    if unhex(&r.namespace_id).as_deref() != Some(ns.namespace.as_bytes().as_slice()) {
+        return Err(Refusal::OtherNamespace);
+    }
+    let header = KeyBuf::administrative(AdminScope::Tenant(*ns.tenant.as_bytes()), r.family)
+        .map_err(|_| Refusal::Shape)?
+        .as_bytes()
+        .to_vec();
+    let whole = |suffix: &[u8]| {
+        let mut k = header.clone();
+        k.extend_from_slice(suffix);
+        k
+    };
+    let mode = match (r.keys, r.prefix, r.after) {
+        (Some(keys), None, None) => {
+            if keys.is_empty() || keys.len() > MAX_RECORDS_READ as usize {
+                return Err(Refusal::Bounds);
+            }
+            let mut out = Vec::with_capacity(keys.len());
+            for k in &keys {
+                let s = unhex(k).ok_or(Refusal::Shape)?;
+                // SEAM-03 INV-MD-02: (C2) a suffix that does not decode as one own row is refused before any read
+                check_owned_key(&whole(&s), ns, r.family)?;
+                out.push(s);
+            }
+            ReadMode::Keys(out)
+        }
+        (None, Some(prefix), after) => {
+            let prefix = unhex(&prefix).ok_or(Refusal::Shape)?;
+            // SEAM-03 INV-MD-07: (C2) the prefix runs through the family's namespace_id, the dispatch's own
+            let lead = owned_namespace_lead(r.family).ok_or(Refusal::FamilyNotOwned)?;
+            if prefix.get(lead) != Some(ns.namespace.as_bytes().as_slice()) {
+                return Err(Refusal::OtherNamespace);
+            }
+            let after = match after {
+                None => None,
+                Some(a) => {
+                    let a = unhex(&a).ok_or(Refusal::Shape)?;
+                    check_owned_key(&whole(&a), ns, r.family)?;
+                    // SEAM-03 INV-MD-07: (C2) a cursor leaving the prefix is refused, never clamped
+                    if !a.starts_with(&prefix) {
+                        return Err(Refusal::KeyNotOwned);
+                    }
+                    Some(a)
+                }
+            };
+            ReadMode::Range { prefix, after }
+        }
+        _ => return Err(Refusal::Shape),
+    };
+    Ok(CheckedRecordsRead {
+        family: r.family,
+        header,
+        mode,
+        limit: r.limit,
+    })
+}
+
+/// What one row costs of the answer's budget: its hex key suffix and value and a fixed allowance for the rest.
+fn row_cost(suffix: &[u8], body: &[u8]) -> usize {
+    suffix
+        .len()
+        .saturating_add(body.len())
+        .saturating_mul(2)
+        .saturating_add(64)
+}
+
+/// The answer being built under C3's two bounds.
+struct ReadPage {
+    rows: Vec<RecordRow>,
+    budget: usize,
+    limit: usize,
+}
+
+impl ReadPage {
+    /// Adds a row after its typed decode (C4); `false` when the byte budget cannot take it.
+    fn push(
+        &mut self,
+        decode: fn(&[u8]) -> Result<(), &'static str>,
+        suffix: &[u8],
+        body: &[u8],
+        revision: u64,
+    ) -> Result<bool, Refusal> {
+        // SEAM-03 INV-MD-38: (nv-stx5's C4) one undecodable row fails the whole call
+        decode(body).map_err(|_| Refusal::Undecodable)?;
+        let cost = row_cost(suffix, body);
+        if cost > self.budget {
+            return Ok(false);
+        }
+        self.budget = self.budget.saturating_sub(cost);
+        self.rows.push(RecordRow {
+            key: hex(suffix),
+            value: hex(body),
+            revision,
+        });
+        Ok(true)
+    }
+
+    fn full(&self) -> bool {
+        self.rows.len() >= self.limit
+    }
+}
+
+/// The read of family `F` (body `S`) in `t`: module docs.
+async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
+    t: &mut T,
+    c: &CheckedRecordsRead,
+) -> Result<RecordsReadAnswer, Failure> {
+    let decode = FAMILIES
+        .iter()
+        .find(|r| r.family == F)
+        .ok_or(Refusal::FamilyNotOwned)?
+        .decode;
+    let limit = usize::try_from(c.limit).map_err(|_| Refusal::Bounds)?;
+    let mut page = ReadPage {
+        rows: Vec::new(),
+        budget: MAX_RECORDS_READ_BYTES,
+        limit,
+    };
+    let whole = |suffix: &[u8]| {
+        let mut k = c.header.clone();
+        k.extend_from_slice(suffix);
+        k
+    };
+    let hl = c.header.len();
+    let mut next = None;
+    match &c.mode {
+        ReadMode::Keys(keys) => {
+            for (i, s) in keys.iter().enumerate() {
+                let last = i.checked_sub(1).and_then(|p| keys.get(p));
+                if page.full() {
+                    next = last.map(|l| hex(l));
+                    break;
+                }
+                let key = ProviderOwnedKey::<F>::new(whole(s));
+                let Some(v) = t.get::<ProviderOwnedBody<F, S>>(&key).await? else {
+                    continue;
+                };
+                if !page.push(decode, s, v.record.as_bytes(), v.revision)? {
+                    next = Some(hex(last.ok_or(Refusal::Bounds)?));
+                    break;
+                }
+            }
+        }
+        ReadMode::Range { prefix, after } => {
+            let mut range = ScopedRange::<ProviderOwnedBody<F, S>>::provider_owned(prefix.clone());
+            if let Some(a) = after {
+                range = range.after(ProviderOwnedKey::new(whole(a)));
+            }
+            // one row past the limit says whether more follow; at the scan's own bound a probe of one says it
+            let want = c.limit.saturating_add(1).min(MAX_SCAN_READ);
+            let got = t.scan(&range, want).await?;
+            let mut more = got.len() > limit;
+            let mut last_key = None;
+            for (k, v) in got.iter().take(limit) {
+                let suffix = k.as_bytes().get(hl..).ok_or(Refusal::KeyNotOwned)?;
+                if !page.push(decode, suffix, v.record.as_bytes(), v.revision)? {
+                    more = true;
+                    break;
+                }
+                last_key = Some(k.clone());
+            }
+            if !more
+                && page.rows.len() == limit
+                && got.len() == limit
+                && let Some(k) = &last_key
+            {
+                let probe = ScopedRange::<ProviderOwnedBody<F, S>>::provider_owned(prefix.clone())
+                    .after(k.clone());
+                more = !t.scan(&probe, 1).await?.is_empty();
+            }
+            if more {
+                let k = last_key.ok_or(Refusal::Bounds)?;
+                next = Some(hex(k.as_bytes().get(hl..).ok_or(Refusal::KeyNotOwned)?));
+            }
+        }
+    }
+    Ok(RecordsReadAnswer {
+        rows: page.rows,
+        next,
+    })
+}
+
+/// The read under `scope` (`ProviderOwnedRead`): gets and the range at the ONE read timestamp of one read-only
+/// transaction, as `read_pages` reads (nv-stx5's C3).
+///
+/// # Errors
+/// [`Refusal::Undecodable`] for a row the typed codec refuses (C4); the store's.
+pub(crate) async fn read_records<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    c: &CheckedRecordsRead,
+) -> Result<RecordsReadAnswer, Failure> {
+    let mut t = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    // a row arm per FAMILIES row, written out by hand (no declarative macro in storage's product code)
+    let read = match c.family {
+        0x14 => read_family::<_, 0x14, INTAKE_CURSOR_SCHEMA_ID>(&mut t, c).await,
+        0x15 => read_family::<_, 0x15, USAGE_BATCH_SCHEMA_ID>(&mut t, c).await,
+        0x16 => read_family::<_, 0x16, INTERVAL_USAGE_SCHEMA_ID>(&mut t, c).await,
+        0x1A => read_family::<_, 0x1A, GAP_RECORD_SCHEMA_ID>(&mut t, c).await,
+        _ => Err(Refusal::FamilyNotOwned.into()),
+    };
+    // read only: nothing to commit
+    let _ = t.rollback().await;
+    read
+}
+
+/// A `records.read` refusal: one WARN naming the reason; under a ROUTE call a scope refusal is the concealed not-found
+/// (nv-stx5's C2, C5).
+fn refuse_read(provider: &str, caller: Caller, r: Refusal, id: &[u8; 16]) -> DispatchResponse {
+    let code = conceal(caller, r.code());
+    tracing::warn!(
+        operation = OP_RECORDS_READ,
+        provider,
+        reason = r.reason(),
+        code = %code,
+        "provider records: refused"
+    );
+    problem(code, id)
+}
+
+/// `code` as a `caller` is answered it: a ROUTE call learns no scope refusal.
+fn conceal(caller: Caller, code: ErrorCode) -> ErrorCode {
+    if caller == Caller::Route && code == md::MD_SCOPE_VIOLATION {
+        err::ERR_CONCEALED_NOT_FOUND
+    } else {
+        code
+    }
+}
+
+/// `records.read` (module docs), over `deps` and the kernel clock reading `clock`.
+pub(crate) fn answer_records_read<D: ProviderOpsDeps>(
+    deps: &D,
+    origin: &Origin,
+    id: &[u8; 16],
+    request: &DispatchRequest,
+    clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
+) -> DispatchResponse {
+    let op = OP_RECORDS_READ;
+    let (provider, ns) = match target(origin, request) {
+        Ok(t) => t,
+        Err(r) => return refuse(op, "", r, id),
+    };
+    let Some(caller) = caller_of(request) else {
+        return refuse(op, provider, Refusal::Caller, id);
+    };
+    let checked = match check_records_read(provider, caller, &ns, &request.body) {
+        Ok(c) => c,
+        Err(r) => return refuse_read(provider, caller, r, id),
+    };
+    match caller {
+        // SEAM-03 INV-MD-02: (nv-stx5's C5) the tick reads only the namespaces its consumer is served in here
+        Caller::Tick => {
+            let served = CONSUMERS
+                .iter()
+                .find(|r| r.provider == provider)
+                .is_some_and(|r| deps.served().serves(r.consumer, &ns));
+            if !served {
+                return refuse_read(provider, caller, Refusal::NotServed, id);
+            }
+        }
+        // SEAM-03 INV-MD-02: (C5) a tenant-homed caller reads its own tenant's namespaces only; the kernel's live view
+        // then re-checks the namespace is the chain's tenant's and Active
+        Caller::Route => {
+            let home = request
+                .principal
+                .as_ref()
+                .map_or(&[][..], |p| p.home_tenant_id.as_slice());
+            if !home.is_empty() && home != ns.tenant.as_bytes().as_slice() {
+                return refuse_read(provider, caller, Refusal::OtherTenant, id);
+            }
+        }
+    }
+    let deadline = match super::deadline_of(request.deadline_unix_ms, clock) {
+        Ok(d) => d,
+        Err(code) => return problem(code, id),
+    };
+    let live = match deps.live(ns) {
+        Ok(l) => l,
+        Err(code) => return problem(code, id),
+    };
+    // SEAM-03 INV-MD-02: purpose 50 from a kernel grant minted for the origin provider and this dispatch, capped at
+    // 5 s, never cached; an unknown or foreign namespace is concealed before any family read
+    let grant = match nv_stx_kernel::authority::mint_provider_owned_read_grant(
+        &live,
+        deps.local(),
+        origin_ref(origin),
+        ns,
+        deadline,
+    ) {
+        Ok(g) => g,
+        Err(e) => return mint_refused(op, provider, &e, id),
+    };
+    let scope = match MetadataScope::for_provider_owned_read(grant, read_families(provider, caller))
+    {
+        Ok(s) => s,
+        Err(e) => return problem(conceal(caller, e.code()), id),
+    };
+    match deps.block_on(read_records(deps.authority(), &scope, &checked)) {
+        Ok(a) => ok_json(&a, id),
+        Err(Failure::Refused(r)) => refuse_read(provider, caller, r, id),
+        Err(Failure::Store(e)) => {
+            let code = conceal(caller, e.code());
+            tracing::warn!(operation = op, provider, code = %code, "provider records: the store refused");
+            problem(code, id)
+        }
+    }
 }
 
 #[cfg(test)]

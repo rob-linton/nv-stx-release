@@ -17,6 +17,10 @@
 //!   namespaces this storage node serves now with the consumer registered, in the byte order of
 //!   `(tenant_id, namespace_id)`, paged. Its `target_chain` is empty: it names no namespace and reads no store.
 //!
+//! - (S4.20 P1b-3a; SEAM-03 owner nv-stx5's C1-C6 of 19 November 2026) [`OPERATION_RECORDS_READ`] `records.read`
+//!   [`RecordsRead`] -> [`RecordsReadAnswer`]: point or range reads of the provider's own administrative rows of one
+//!   family in one namespace (`target_chain` `[Tenant, Namespace]`), at one read timestamp, each row with its revision.
+//!
 //! Which consumer and which families belong to which provider is storage's static table, never this body's.
 
 use serde::{Deserialize, Serialize};
@@ -222,6 +226,63 @@ pub struct CommitAnswer {
     pub acked_order: Option<u64>,
 }
 
+/// (S4.20 P1b-3a) The read of a provider's own administrative rows (`records.read`).
+pub const OPERATION_RECORDS_READ: &str = "records.read";
+/// Most keys, and most rows, one `records.read` names or answers (SEAM-03 owner nv-stx5's C3).
+pub const MAX_RECORDS_READ: u32 = 256;
+/// Most answer bytes one `records.read` takes, hex included (nv-stx5's C3: 1 MiB): the bound reached first yields
+/// [`RecordsReadAnswer::next`].
+pub const MAX_RECORDS_READ_BYTES: usize = 1 << 20;
+
+/// (S4.20 P1b-3a; SEAM-03 owner nv-stx5's C1-C5 of 19 November 2026) `records.read`'s body: point reads of `keys`, or
+/// one range read under `prefix` resumed after `after`. Every key, prefix and cursor is a FAMILY-RELATIVE suffix, hex:
+/// the key bytes after `header ‖ family`, which storage builds from the verified scope (C2); full key bytes are never
+/// accepted. Exactly one of `keys` and `prefix` is present; `after` goes with `prefix` only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordsRead {
+    /// The administrative family tag.
+    pub family: u8,
+    /// The namespace read, hex: it must be the dispatch's own.
+    pub namespace_id: String,
+    /// At most [`MAX_RECORDS_READ`] key suffixes, hex, answered in this order (an absent row is skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// The range's suffix prefix, hex: it runs at least through the family's `namespace_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// The exclusive cursor, a previous answer's `next`: a key suffix under `prefix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Most rows to answer, `1..=`[`MAX_RECORDS_READ`].
+    pub limit: u32,
+}
+
+/// One row of a [`RecordsReadAnswer`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordRow {
+    /// The key suffix after `header ‖ family`, hex.
+    pub key: String,
+    /// The record body, hex, which the family's typed codec decoded (the store's value header, its owner checked
+    /// against the key, is not answered).
+    pub value: String,
+    /// The row's revision: a later `records.commit` replace's `expected_revision`.
+    pub revision: u64,
+}
+
+/// `records.read`'s 200 answer: every row read at ONE read timestamp.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordsReadAnswer {
+    /// The rows, in key order for a range read and in `keys` order for point reads.
+    pub rows: Vec<RecordRow>,
+    /// The last key suffix answered, when a bound cut the read: a range read resumes `after` it; a point read resumes
+    /// with the keys that follow it. Absent when the read is complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 /// `bytes` as lowercase hex.
 #[must_use]
 pub fn hex(bytes: &[u8]) -> String {
@@ -303,5 +364,31 @@ mod tests {
             next: None,
         };
         assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"namespaces":[]}"#);
+    }
+
+    #[test]
+    fn p1b3a_the_records_read_bodies_refuse_unknown_members() {
+        let r: RecordsRead =
+            serde_json::from_str(r#"{"family":20,"namespace_id":"00","prefix":"00","limit":1}"#)
+                .unwrap();
+        assert_eq!((r.keys, r.after, r.limit), (None, None, 1));
+        assert!(
+            serde_json::from_str::<RecordsRead>(
+                r#"{"family":20,"namespace_id":"00","limit":1,"key":"00"}"#
+            )
+            .is_err()
+        );
+        let a = RecordsReadAnswer {
+            rows: vec![RecordRow {
+                key: "01".into(),
+                value: "02".into(),
+                revision: 3,
+            }],
+            next: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            r#"{"rows":[{"key":"01","value":"02","revision":3}]}"#
+        );
     }
 }

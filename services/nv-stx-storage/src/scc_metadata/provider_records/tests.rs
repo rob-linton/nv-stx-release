@@ -131,13 +131,29 @@ impl GuardedTxn for StoreTxn<'_> {
     }
     async fn scan<R: Record>(
         &mut self,
-        _r: &nv_stx_metadata::authority::ScopedRange<R>,
-        _limit: u32,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
     ) -> Result<nv_stx_metadata::authority::ScanRows<R>, MdError>
     where
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
-        Err(refused())
+        // (P1b-3a) TikvTxn's order: the bounds under this scope, the purpose's gate with them, then the rows in key
+        // order, each key parsed back under the scope
+        let b = r.bounds(&self.scope)?;
+        self.gate.scan_range::<R>(&b)?;
+        let rows = self.store.rows.lock().unwrap();
+        rows.range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (body, revision))| {
+                Ok((
+                    <R::Key as nv_stx_metadata::authority::ScanKey>::decode_under(&self.scope, k)?,
+                    Versioned {
+                        record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                        revision: *revision,
+                    },
+                ))
+            })
+            .collect()
     }
     async fn get_for_update<R: Record>(
         &mut self,
@@ -524,10 +540,44 @@ fn cp023() -> Origin {
     provider(HOST_METHOD_METADATA_DISPATCH, "cp-023")
 }
 
+/// (P1b-3a) The tick's caller as the agent relays it (P1b-2b's `tick_principal`): `ServiceIdentity`, no tenant home,
+/// no principal state generation.
+fn tick_principal() -> dispatch::PrincipalContext {
+    dispatch::PrincipalContext {
+        principal_id: vec![0x71; 16],
+        kind: dispatch::PrincipalKind::ServiceIdentity as i32,
+        home_tenant_id: Vec::new(),
+        credential_id: vec![0x72; 16],
+        credential_generation: 1,
+        authority: None,
+    }
+}
+
+/// (P1b-3a) A route's caller: a local user homed in `home` (none: a system-homed operator).
+fn route_principal(home: Option<[u8; 16]>) -> dispatch::PrincipalContext {
+    dispatch::PrincipalContext {
+        principal_id: vec![0x73; 16],
+        kind: dispatch::PrincipalKind::LocalUser as i32,
+        home_tenant_id: home.map(|h| h.to_vec()).unwrap_or_default(),
+        credential_id: vec![0x74; 16],
+        credential_generation: 1,
+        authority: None,
+    }
+}
+
+/// `request` as a route dispatch of a caller homed in `home` relays it: the session's principal at generation 9.
+fn as_route(mut r: DispatchRequest, home: Option<[u8; 16]>) -> DispatchRequest {
+    r.principal = Some(route_principal(home));
+    r.principal_state_generation = 9;
+    r
+}
+
+/// A request of `op` as the tick sends it (P1b-3a: every test of the tick's operations carries the tick's caller).
 fn request(op: &str, scope: NamespaceScope, body: &serde_json::Value) -> DispatchRequest {
     DispatchRequest {
         request_id: RID.to_vec(),
         operation: op.into(),
+        principal: Some(tick_principal()),
         target_chain: vec![
             ScopeRef {
                 kind: ScopeKind::Tenant as i32,
@@ -1604,5 +1654,8 @@ fn p1b1_two_commits_racing_on_one_cursor_revision_exactly_one_wins() {
 }
 
 // (S4.20 P1b-2a) the product registration (purpose 49), the served list and C1, over this same store
+#[path = "tests_p1b3a.rs"]
+mod p1b3a;
+
 #[path = "tests_p1b2a.rs"]
 mod p1b2a;

@@ -214,6 +214,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             provider_records::OP_CONSUMER_NAMESPACES,
         ),
+        // S4.20 P1b-3a (nv-stx5's C1-C6): cp-023's reads of its own rows; which families is `provider_records::READS`,
+        // by (provider, caller), then the kernel's purpose-50 mint
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_RECORDS_READ,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -1781,6 +1788,14 @@ impl MetadataHandler for ProductHandler {
             provider_records::OP_CONSUMER_NAMESPACES => {
                 provider_records::answer_namespaces(&self.served, origin, &id, request)
             }
+            // S4.20 P1b-3a: admitted for CP-023 only (`allowed`), then its (provider, caller) table and the kernel's mint
+            provider_records::OP_RECORDS_READ => provider_records::answer_records_read(
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+            ),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
