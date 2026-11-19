@@ -732,15 +732,12 @@ pub struct ScopeGate {
     /// when the scope names an actor, that actor's Principal `0x04` under the same tenant.
     profile_admin: Vec<(u8, Vec<u8>)>,
     /// `BindingAdmin` (S2.7 task 3): the key prefix of the scope's bucket's PluginBinding `0x80` rows, head row included
-    /// (`header ‖ 0x80 ‖ bucket_id`), and the exact key of its BucketRecord `0x03`; `None` for every other purpose.
+    /// (`header ‖ 0x80 ‖ bucket_id`), and the exact key of its BucketRecord `0x03`. (S85) `BindingState`: its binding's
+    /// two key prefixes ([`state_prefixes`]). `None` for every other purpose.
     binding: Option<(Vec<u8>, Vec<u8>)>,
     /// `BindingAdmin` (nv-stx5's item 3): the scope tenant's TenantInstallation `0x07` key prefix
     /// (`01 20 01 ‖ tenant ‖ 07`); a key is admitted only as that prefix and one 16-byte `install_id`.
     installations: Option<Vec<u8>>,
-    /// `BindingState` (S85): the key prefix of the scope binding's `0x85` rows (`header ‖ 0x85 ‖ binding_id`), of its
-    /// `0x80` rows (`header ‖ 0x80 ‖ bucket_id ‖ binding_id`), and of its bucket's `0x80` rows (`header ‖ 0x80 ‖
-    /// bucket_id`, a range read's outer bound); `None` for every other purpose, and for a scope that names no binding.
-    state: Option<StatePrefixes>,
     /// `BindingAdmin` (nv-stx5's condition 5): the scope's deadline, checked at every gate call; `None` for every other
     /// purpose (their transactions check the deadline as before). (S85) `BindingState` too.
     deadline: Option<nv_stx_errors::Deadline>,
@@ -778,49 +775,35 @@ pub struct ScopeGate {
 /// A `0x28` row a revoke read: its value and revision (`None`: absent).
 type SessionSeen = Option<(ClusterSessionRecord, u64)>;
 
-/// (S85) A `BindingState` gate's key prefixes, each built from the verified scope alone.
-#[derive(Debug)]
-struct StatePrefixes {
-    /// `header ‖ 0x85 ‖ binding_id`: the binding's own state rows.
-    state: Vec<u8>,
-    /// `header ‖ 0x80 ‖ bucket_id ‖ binding_id`: the binding's own generations in its bucket.
-    binding: Vec<u8>,
-    /// `header ‖ 0x80 ‖ bucket_id`: the bucket's binding rows, a range read's outer bound.
-    bucket: Vec<u8>,
+/// (S85) A `BindingState` gate's two key prefixes, kept in the gate's `binding` pair (no new field: a gate is held
+/// across many awaits): `header ‖ 0x80 ‖ bucket_id ‖ binding_id` (the binding's own generations in its bucket; less its
+/// last 16 bytes, the bucket's `0x80` prefix, a range read's outer bound) and `header ‖ 0x85 ‖ binding_id` (the
+/// binding's own state rows). `None` for any other purpose or a scope without a bucket or binding (no product
+/// constructor builds one), which then reaches no row. Each is built from the verified scope alone.
+fn state_prefixes(scope: &MetadataScope, header: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (bucket, binding) = (scope.binding_bucket()?, scope.state_binding()?);
+    if scope.purpose() != ScopePurpose::BindingState || header.is_empty() {
+        return None;
+    }
+    let mut own = header.to_vec();
+    own.push(FAMILY_PLUGIN_BINDING);
+    own.extend_from_slice(bucket.as_bytes());
+    own.extend_from_slice(binding.as_bytes());
+    let mut state = header.to_vec();
+    state.push(FAMILY_BINDING_STATE);
+    state.extend_from_slice(binding.as_bytes());
+    Some((own, state))
 }
 
-impl StatePrefixes {
-    /// The prefixes of `scope`'s binding under `header`; `None` for any other purpose or a scope without a bucket or
-    /// binding (no product constructor builds one), which then reaches no row.
-    fn of(scope: &MetadataScope, header: &[u8]) -> Option<Self> {
-        let (bucket, binding) = (scope.binding_bucket()?, scope.state_binding()?);
-        if scope.purpose() != ScopePurpose::BindingState || header.is_empty() {
-            return None;
-        }
-        let mut state = header.to_vec();
-        state.push(FAMILY_BINDING_STATE);
-        state.extend_from_slice(binding.as_bytes());
-        let mut b = header.to_vec();
-        b.push(FAMILY_PLUGIN_BINDING);
-        b.extend_from_slice(bucket.as_bytes());
-        let mut own = b.clone();
-        own.extend_from_slice(binding.as_bytes());
-        Some(Self {
-            state,
-            binding: own,
-            bucket: b,
-        })
-    }
-
-    /// Whether `key` of `family` is one of the binding's own rows: under its prefix, with a tuple after it.
-    fn owns(&self, family: u8, key: &[u8]) -> bool {
-        let p = match family {
-            FAMILY_BINDING_STATE => &self.state,
-            FAMILY_PLUGIN_BINDING => &self.binding,
-            _ => return false,
-        };
-        key.len() > p.len() && key.starts_with(p)
-    }
+/// Whether `key` of `family` is one of a `BindingState` gate's binding's own rows ([`state_prefixes`]): under its
+/// prefix, with a tuple after it.
+fn state_owns(prefixes: &(Vec<u8>, Vec<u8>), family: u8, key: &[u8]) -> bool {
+    let p = match family {
+        FAMILY_PLUGIN_BINDING => &prefixes.0,
+        FAMILY_BINDING_STATE => &prefixes.1,
+        _ => return false,
+    };
+    key.len() > p.len() && key.starts_with(p)
 }
 
 /// An administrative key header (`01 20 scope [tenant]`): a family key under `scope` less its family byte.
@@ -1030,6 +1013,8 @@ impl ScopeGate {
                 p.extend_from_slice(bucket.as_bytes());
                 Some((p, BucketRecordKey { bucket: *bucket }.encode(scope)?))
             }
+            // SEAM-03 INV-MD-02: (S85) the binding's own rows only, built from the verified scope alone
+            (ScopePurpose::BindingState, _) => state_prefixes(scope, &header),
             _ => None,
         };
         let installations = match (scope.purpose(), scope.tenant_id()) {
@@ -1042,8 +1027,6 @@ impl ScopeGate {
             ),
             _ => None,
         };
-        // SEAM-03 INV-MD-02: (S85) the binding's own rows only, built from the verified scope alone
-        let state = StatePrefixes::of(scope, &header);
         let deadline = matches!(
             scope.purpose(),
             ScopePurpose::BindingAdmin
@@ -1151,7 +1134,6 @@ impl ScopeGate {
             profile_admin,
             binding,
             installations,
-            state,
             deadline,
             boot_tenant_header,
             bindings: Vec::new(),
@@ -1328,7 +1310,10 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (S85, nv-stx5's ruling) a BindingState scope names only its own binding's 0x85 rows and its
         // own binding's 0x80 rows in its bucket; another binding's, bucket's or namespace's key is refused
         if self.purpose == ScopePurpose::BindingState {
-            let own = self.state.as_ref().is_some_and(|s| s.owns(family, key));
+            let own = self
+                .binding
+                .as_ref()
+                .is_some_and(|p| state_owns(p, family, key));
             return if own { Ok(()) } else { Err(violation()) };
         }
         // SEAM-03 INV-MD-02: (S4.2-C) the System grant names exactly one System 0x06 row per key, its actor's or its
@@ -1653,12 +1638,14 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::BindingState {
             // SEAM-03 INV-MD-07: (S85) the Active check's range starts at the scope's own binding and ends inside its
             // bucket's 0x80 prefix: never another bucket's rows, never a range that starts at another binding
-            let Some(s) = &self.state else {
+            let Some((own, _)) = &self.binding else {
                 return Err(violation());
             };
-            let end = crate::key::strinc(&s.bucket)?;
+            // the binding's prefix less its 16-byte binding_id: the bucket's 0x80 prefix
+            let bucket = own.get(..own.len().saturating_sub(16)).unwrap_or_default();
+            let end = crate::key::strinc(bucket)?;
             if R::FAMILY != FAMILY_PLUGIN_BINDING
-                || !range.start.starts_with(s.binding.as_slice())
+                || !range.start.starts_with(own.as_slice())
                 || range.end.as_slice() > end.as_slice()
                 || range.start >= range.end
             {

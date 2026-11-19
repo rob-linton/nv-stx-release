@@ -612,9 +612,6 @@ pub struct MetadataScope {
     /// it reaches. `None` for every other scope. (S85) Also a `BindingState` scope's bucket, the one whose `0x80` rows
     /// its Active check reads.
     binding_bucket: Option<BucketId>,
-    /// (S85) A `BindingState` scope's binding, the broker session's verified binding: the only binding whose `0x85` and
-    /// `0x80` rows it reaches. `None` for every other scope.
-    state_binding: Option<BindingId>,
     /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject: the one other Principal `0x04` row (under the
     /// scope's tenant) it may point-get. `None` for every other scope, and for a revoke.
     binding_subject: Option<PrincipalId>,
@@ -624,9 +621,19 @@ pub struct MetadataScope {
     /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
-    /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts: the two administrative rows it reaches and the
-    /// values its transaction re-checks. `None` for every other scope.
-    ingress_write: Option<IngressWriteFacts>,
+    /// The facts only one purpose carries: (S5.8 slice 2) an `IngressGroupsWrite` scope's evaluated facts, the two
+    /// administrative rows it reaches and the values its transaction re-checks; (S85) a `BindingState` scope's binding,
+    /// the broker session's verified binding, the only binding whose `0x85` and `0x80` rows it reaches. `None` for every
+    /// other scope. One field, so the scope (held across many awaits) does not grow.
+    facts: PurposeFacts,
+}
+
+/// [`MetadataScope`]'s per-purpose facts (one at most).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PurposeFacts {
+    None,
+    IngressWrite(IngressWriteFacts),
+    BindingState(BindingId),
 }
 
 /// (S5.8 slice 2; nv-stx5's 0x04 guard and nv-stx7's binding-lock ruling) What an `IngressGroupsWrite` scope carries from
@@ -1004,11 +1011,10 @@ impl MetadataScope {
             self_marked: Some(commit),
             profile_actor: None,
             binding_bucket: None,
-            state_binding: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1123,11 +1129,10 @@ impl MetadataScope {
             self_marked: Some(commit),
             profile_actor: None,
             binding_bucket: None,
-            state_binding: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1249,11 +1254,10 @@ impl MetadataScope {
             self_marked: None,
             profile_actor: None,
             binding_bucket: None,
-            state_binding: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1282,11 +1286,10 @@ impl MetadataScope {
             self_marked: Some(grant.commit()),
             profile_actor: None,
             binding_bucket: None,
-            state_binding: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1475,7 +1478,7 @@ impl MetadataScope {
         );
         scope.self_marked = Some(commit);
         scope.binding_bucket = Some(bucket);
-        scope.state_binding = Some(binding);
+        scope.facts = PurposeFacts::BindingState(binding);
         scope
     }
 
@@ -1535,11 +1538,10 @@ impl MetadataScope {
             self_marked: Some(commit),
             profile_actor: Some(actor),
             binding_bucket: None,
-            state_binding: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1639,10 +1641,9 @@ impl MetadataScope {
             profile_actor: None,
             binding_subject: Some(subject),
             binding_bucket: None,
-            state_binding: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1753,7 +1754,7 @@ impl MetadataScope {
             purpose: ScopePurpose::IngressGroupsWrite,
             binding_subject: Some(facts.principal),
             self_marked: Some(commit),
-            ingress_write: Some(facts),
+            facts: PurposeFacts::IngressWrite(facts),
             ..Self::cluster_session_read(deadline)
         }
     }
@@ -1773,7 +1774,7 @@ impl MetadataScope {
             && of.domain == DomainClass::Infrastructure
             && of.tenant.is_none()
             && of.namespace.is_none()
-            && of.ingress_write.is_some();
+            && of.ingress_write().is_some();
         let Some(commit) = of.self_marked.filter(|_| system_mutator) else {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         };
@@ -1812,7 +1813,10 @@ impl MetadataScope {
 
     /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts; `None` for every other scope.
     pub fn ingress_write(&self) -> Option<&IngressWriteFacts> {
-        self.ingress_write.as_ref()
+        match &self.facts {
+            PurposeFacts::IngressWrite(f) => Some(f),
+            _ => None,
+        }
     }
 
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) The read-only `RoleBindingRead` scope of a
@@ -1908,11 +1912,10 @@ impl MetadataScope {
             self_marked: None,
             profile_actor: None,
             binding_bucket: None,
-            state_binding: None,
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1946,7 +1949,10 @@ impl MetadataScope {
     }
     /// (S85) A `BindingState` scope's binding; `None` for every other scope.
     pub fn state_binding(&self) -> Option<&BindingId> {
-        self.state_binding.as_ref()
+        match &self.facts {
+            PurposeFacts::BindingState(b) => Some(b),
+            _ => None,
+        }
     }
 
     /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject (the one other `0x04` row it reaches); `None` for
@@ -2069,11 +2075,10 @@ impl MetadataScope {
             self_marked: Some(commit),
             profile_actor: actor,
             binding_bucket: None,
-            state_binding: None,
             binding_subject: None,
             limits_namespace: namespace,
             meter_producer: None,
-            ingress_write: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -3959,7 +3964,7 @@ impl RecordKey for PrincipalKey {
         let ingress_write_principal = self.home.is_none()
             && scope.purpose == ScopePurpose::IngressGroupsWrite
             && scope
-                .ingress_write
+                .ingress_write()
                 .is_some_and(|f| f.principal == self.principal);
         // SEAM-03 INV-MD-02: (S4.2-C) a SystemRoleBindingAdmin scope names its own actor's and its subject's rows at the
         // system home (the grant's role check and its subject check): two exact keys, never another principal or home

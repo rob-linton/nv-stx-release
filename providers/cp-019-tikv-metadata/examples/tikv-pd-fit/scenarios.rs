@@ -3424,8 +3424,7 @@ pub(crate) async fn run(
     ));
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        // boxed: past clippy's large-future bound since the scope carries a BindingState binding (S85)
-        Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
+        s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
     ));
     out.push((
         "s35_distinct_keys_share_one_outbox_head",
@@ -3524,8 +3523,7 @@ pub(crate) async fn run(
     #[cfg(feature = "bed-config-source")]
     out.push((
         "s32_bed_replay_reads",
-        // boxed: past clippy's large-future bound since the scope carries a BindingState binding (S85)
-        Box::pin(s32_bed_replay_reads(auth, raw, bucket, &g1)).await,
+        s32_bed_replay_reads(auth, raw, bucket, &g1).await,
     ));
     // S42 (S6.23 J1): a joiner's window listing against DeleteBucket, the listing committed inside its transaction
     #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
