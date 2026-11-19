@@ -55,6 +55,9 @@ fn args(package: PathBuf, ctl: String, instance: Option<&str>, key: Option<&str>
         target: "nd_1".into(),
         package,
         instance: instance.map(str::to_owned),
+        bucket: Some(binding::Bucket::parse("ns_1/bk_1").unwrap()),
+        deadline_ms: Some(50),
+        cluster: v(&["--profile", "cl"]),
         wait_s: 60,
         key: key.map(str::to_owned),
         poll: Duration::from_millis(10),
@@ -67,17 +70,64 @@ fn args(package: PathBuf, ctl: String, instance: Option<&str>, key: Option<&str>
     }
 }
 
-/// A `nv-stxctl` stub answering `sessions show` with `session` and the create with `create`, then `shows` in turn.
+/// A `nv-stxctl` stub answering `sessions show` with `session` and the create with `create`, then `shows` in turn;
+/// the binding calls take [`BOUND`]'s answers.
 fn ctl_stub(d: &Path, session: &str, create: &str, show: &str) -> String {
     stub(
         d,
         "ctl",
         &format!(
             "case \"$*\" in *'sessions show'*) echo '{session}';; *'packages upload'*) exit 0;; \
-             *'deployments create'*) echo '{create}';; *'deployments show'*) echo '{show}';; esac"
+             *'deployments create'*) echo '{create}';; *'deployments show'*) echo '{show}';; {} esac",
+            binding_arms(d, BOUND)
         ),
     )
 }
+
+/// A completed install of the plugin on nd_1 as `in_4`.
+const INSTALLED: &str = r#"{"deployment_job_id": "dj_7", "state": "completed", "devices": [{"node_id": "nd_1", "state": "active", "installation_id": "in_4"}]}"#;
+
+/// The binding calls' shell answers: the create's, the enable's and the read's.
+struct Binding<'a> {
+    create: &'a str,
+    enable: &'a str,
+    get: &'a str,
+}
+
+/// The card binds, enables and reads `active`.
+const BOUND: Binding<'static> = Binding {
+    create: r#"echo '{"binding_id": "bd_5", "generation": "1"}'"#,
+    enable: r#"echo '{"binding_id": "bd_5", "generation": "2"}'"#,
+    get: r#"echo '{"binding_id": "bd_5", "generation": "2", "effective_state": "active"}'"#,
+};
+
+/// The `case` arms of the binding calls. The create's arm first keeps a copy of its `--file` body in `<d>/body.json`
+/// and the file's mode in `<d>/body.mode`.
+fn binding_arms(d: &Path, b: Binding<'_>) -> String {
+    let d = d.display();
+    format!(
+        "*'plugin_bindings.create'*) p=; for x in \"$@\"; do if [ \"$p\" = --file ]; then cp \"$x\" '{d}/body.json'; \
+         stat -c %a \"$x\" > '{d}/body.mode'; fi; p=$x; done; {};; *'plugin_bindings.enable'*) {};; \
+         *'plugin_bindings.get'*) {};;",
+        b.create, b.enable, b.get
+    )
+}
+
+/// A `nv-stxctl` stub whose install completes at once and whose binding calls answer `b`.
+fn bind_stub(d: &Path, b: Binding<'_>) -> String {
+    stub(
+        d,
+        "ctl",
+        &format!(
+            "case \"$*\" in *'sessions show'*) echo '{SESSION}';; *'packages upload'*) exit 0;; \
+             *'deployments create'*) echo '{INSTALLED}';; {} esac",
+            binding_arms(d, b)
+        ),
+    )
+}
+
+/// The cluster calls' prefix (`--cluster-profile cl`).
+const CLUSTER: &str = "--authority cluster --profile cl --output json api call";
 
 #[test]
 fn session_form_arguments() {
@@ -92,6 +142,12 @@ fn session_form_arguments() {
         "pdk",
         "--wait",
         "30",
+        "--bucket",
+        "ns_1/bk_1",
+        "--deadline-ms",
+        "250",
+        "--cluster-profile",
+        "cl",
     ]))
     .unwrap();
     assert_eq!(
@@ -99,6 +155,56 @@ fn session_form_arguments() {
         ("ds_9", "nd_1", 30)
     );
     assert_eq!(a.tools.console, v(&["--profile", "pdk"]));
+    assert_eq!(
+        a.bucket.as_ref().map(ToString::to_string).as_deref(),
+        Some("ns_1/bk_1")
+    );
+    assert_eq!(
+        (a.deadline_ms, a.cluster.clone()),
+        (Some(250), v(&["--profile", "cl"]))
+    );
+    // the explicit cluster form passes through as nv-stxctl's own options
+    let e = parse(&v(&[
+        "--session",
+        "ds_9",
+        "--target",
+        "nd_1",
+        "--deploy",
+        "p",
+        "--bucket",
+        "ns_1/bk_1",
+        "--cluster-endpoint",
+        "https://c:8443",
+        "--cluster-ca-file",
+        "/k/mk.pem",
+        "--cluster-token-file",
+        "/k/t",
+    ]))
+    .unwrap();
+    assert_eq!(
+        e.cluster,
+        v(&[
+            "--endpoint",
+            "https://c:8443",
+            "--ca-file",
+            "/k/mk.pem",
+            "--token-file",
+            "/k/t"
+        ])
+    );
+    // a provider names its instance and binds no bucket
+    let p = parse(&v(&[
+        "--session",
+        "ds_9",
+        "--target",
+        "nd_1",
+        "--deploy",
+        "p",
+        "--instance",
+        "cp-023",
+    ]))
+    .unwrap();
+    assert_eq!((p.bucket, p.cluster.len()), (None, 0));
     assert!(is_session(&v(&["--invoke", "x", "--session", "ds_9"])));
     assert!(!is_session(&v(&["--invoke", "object.committed"])));
     // DENY: malformed IDs, a missing member, a local mode's option, a bad instance, wait or key, a repeat
@@ -168,13 +274,127 @@ fn session_form_arguments() {
             "x",
         ],
     ] {
+        // each with a valid bucket binding, so that it is refused for its own reason
+        let mut bad = bad;
+        bad.extend(["--bucket", "ns_1/bk_1", "--cluster-profile", "cl"]);
         assert!(parse(&v(&bad)).is_err(), "{bad:?}");
     }
 }
 
+/// DENY (XO ruling, S2.6): a plugin's `--bucket` is required, and refused when malformed; the binding is a cluster call,
+/// so it needs the cluster profile or all three explicit cluster flags; a provider (`--instance`) binds no bucket, and
+/// `--deadline-ms` is 1-30000. Each is refused by the parse, before anything is read or sent.
+#[test]
+fn a_missing_bucket_is_refused_before_anything_is_done() {
+    let base = ["--session", "ds_9", "--target", "nd_1", "--deploy", "p"];
+    for (name, extra, says) in [
+        ("no bucket", vec!["--cluster-profile", "cl"], "--bucket"),
+        (
+            "no bucket nor cluster",
+            vec!["--profile", "pdk"],
+            "--bucket",
+        ),
+        (
+            "bucket without its namespace",
+            vec!["--bucket", "bk_1", "--cluster-profile", "cl"],
+            "--bucket",
+        ),
+        (
+            "bucket not bk_",
+            vec!["--bucket", "ns_1/nd_1", "--cluster-profile", "cl"],
+            "--bucket",
+        ),
+        (
+            "no cluster flags",
+            vec!["--bucket", "ns_1/bk_1"],
+            "--cluster-profile",
+        ),
+        (
+            "explicit cluster without a token file",
+            vec![
+                "--bucket",
+                "ns_1/bk_1",
+                "--cluster-endpoint",
+                "https://c",
+                "--cluster-ca-file",
+                "/k/mk.pem",
+            ],
+            "--cluster-profile",
+        ),
+        (
+            "provider with a bucket",
+            vec![
+                "--instance",
+                "cp-023",
+                "--bucket",
+                "ns_1/bk_1",
+                "--cluster-profile",
+                "cl",
+            ],
+            "--bucket",
+        ),
+        (
+            "provider with cluster flags",
+            vec!["--instance", "cp-023", "--cluster-profile", "cl"],
+            "--cluster-profile",
+        ),
+        (
+            "deadline 0",
+            vec![
+                "--bucket",
+                "ns_1/bk_1",
+                "--cluster-profile",
+                "cl",
+                "--deadline-ms",
+                "0",
+            ],
+            "--deadline-ms",
+        ),
+        (
+            "deadline above 30000",
+            vec![
+                "--bucket",
+                "ns_1/bk_1",
+                "--cluster-profile",
+                "cl",
+                "--deadline-ms",
+                "30001",
+            ],
+            "--deadline-ms",
+        ),
+    ] {
+        let mut argv = base.to_vec();
+        argv.extend(extra);
+        let e = parse(&v(&argv)).unwrap_err();
+        assert!(e.contains(says), "{name}: {e}");
+    }
+}
+
+/// DENY: a plugin with a `sync` hook (the fixture's `put.admit`) and no `--deadline-ms` is refused after the local
+/// verify and before any call: its binding could not be sent.
+#[test]
+fn a_sync_hook_without_a_deadline_is_refused_before_any_call() {
+    let d = scratch("nodeadline");
+    let ctl = ctl_stub(&d, SESSION, INSTALLED, "");
+    let mut a = args(fixture(PLUGIN), ctl, None, Some(KEY));
+    a.deadline_ms = None;
+    let f = run(&a).unwrap_err();
+    assert_eq!(
+        (f.kind, f.effect),
+        (ErrorKind::InvalidArgument, Effect::None),
+        "{}",
+        f.detail
+    );
+    assert!(f.detail.contains("put.admit") && f.detail.contains("--deadline-ms"));
+    assert!(!d.join("ctl.argv").exists(), "no console or cluster call");
+}
+
 /// ALLOW (task 3): a plugin package is verified, the session attached (read, never created), the package uploaded and
 /// the install created through `D/deployments` in the plugin form (`--kind plugin`, no `--instance`) with the given key,
-/// then read back until the target's row is `active` with its installation.
+/// then read back until the target's row is `active` with its installation. Then (S2.6) the installation is bound to
+/// `--bucket` at cluster authority: the create carries the installation, the release digest and the manifest's four
+/// hooks as subscriptions (the sync one with `--deadline-ms`, the others with none) in a 0600 file removed after the
+/// call, the enable follows, and the read sees `active`.
 #[test]
 fn a_plugin_installs_through_the_session_and_polls_to_active() {
     let d = scratch("ok");
@@ -190,8 +410,9 @@ fn a_plugin_installs_through_the_session_and_polls_to_active() {
              if [ \"$(wc -l < '{n}')\" -lt 2 ]; then echo '{{\"deployment_job_id\": \"dj_7\", \"state\": \"running\", \
              \"devices\": [{{\"node_id\": \"nd_1\", \"state\": \"installing\"}}]}}'; \
              else echo '{{\"deployment_job_id\": \"dj_7\", \"state\": \"completed\", \"devices\": [{{\"node_id\": \
-             \"nd_1\", \"state\": \"active\", \"installation_id\": \"in_4\"}}]}}'; fi;; esac",
-            n = n.display()
+             \"nd_1\", \"state\": \"active\", \"installation_id\": \"in_4\"}}]}}'; fi;; {arms} esac",
+            n = n.display(),
+            arms = binding_arms(&d, BOUND)
         ),
     );
     let out = run(&args(fixture(PLUGIN), ctl, None, Some(KEY))).unwrap();
@@ -201,6 +422,10 @@ fn a_plugin_installs_through_the_session_and_polls_to_active() {
     assert_eq!(out["artifact_kind"], "plugin");
     assert_eq!(out["session_id"], "ds_9");
     assert_eq!(out["idempotency_key"], KEY);
+    assert_eq!(out["bucket"], "ns_1/bk_1");
+    assert_eq!(out["binding_id"], "bd_5");
+    assert_eq!(out["binding_state"], "active");
+    assert_eq!(out["binding_generation"], "2");
     let argv = std::fs::read_to_string(d.join("ctl.argv")).unwrap();
     let lines: Vec<&str> = argv.lines().collect();
     let pre = "--authority console --profile pdk --output json console";
@@ -215,12 +440,58 @@ fn a_plugin_installs_through_the_session_and_polls_to_active() {
             "{pre} dev deployments create ds_9 {PLUGIN_DIGEST} --target nd_1 --kind plugin --idempotency-key {KEY}"
         )
     );
-    assert_eq!(lines.len(), 5, "{argv}");
+    // S2.6: create, enable and read at cluster authority, each write under a key derived from the run's
+    let create = format!("{CLUSTER} namespaces.buckets.plugin_bindings.create ns_1 bk_1 --file ");
+    assert!(lines[5].starts_with(&create), "{argv}");
+    assert!(
+        lines[5].ends_with(&format!(" --idempotency-key {KEY}.bind-create")),
+        "{argv}"
+    );
+    assert_eq!(
+        lines[6],
+        format!(
+            "{CLUSTER} namespaces.buckets.plugin_bindings.enable ns_1 bk_1 bd_5 --idempotency-key {KEY}.bind-enable"
+        )
+    );
+    assert_eq!(
+        lines[7],
+        format!("{CLUSTER} namespaces.buckets.plugin_bindings.get ns_1 bk_1 bd_5")
+    );
+    assert_eq!(lines.len(), 8, "{argv}");
     assert!(
         !argv.contains("sessions create") && !argv.contains("sessions start"),
         "attach only"
     );
     assert!(!argv.contains("--instance"), "a plugin names no instance");
+    assert!(!argv.contains("buckets.create"), "never creates a bucket");
+    // the body: the installation, the release and the manifest's hooks; a private file, gone after the call
+    let body: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("body.json")).unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "installation_id": "in_4",
+            "release_digest": PLUGIN_DIGEST,
+            "subscriptions": [
+                {"hook": "put.admit", "mode": "sync", "required": true, "deadline_ms": 50},
+                {"hook": "object.validate", "mode": "job", "required": true},
+                {"hook": "object.committed", "mode": "async", "required": false},
+                {"hook": "get.completed", "mode": "best-effort", "required": false},
+            ],
+        })
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("body.mode")).unwrap().trim(),
+        "600"
+    );
+    let path = lines[5]
+        .strip_prefix(create.as_str())
+        .and_then(|r| r.split(' ').next())
+        .unwrap();
+    assert!(
+        !Path::new(path).exists(),
+        "{path} is removed after the call"
+    );
 }
 
 /// ALLOW: without `--idempotency-key` a fresh key goes out and is reported.
@@ -360,5 +631,130 @@ fn a_lost_create_answer_is_outcome_unknown_with_the_replay() {
         )),
         "{}",
         f.detail
+    );
+}
+
+/// S2.6: a binding the card leaves `pending` past `--wait` is outcome unknown (SEAM-20 INV-ERR-14), never success, and
+/// names the re-read command; the install and the two binding writes happened.
+#[test]
+fn a_binding_still_pending_past_the_wait_is_outcome_unknown() {
+    let d = scratch("pending");
+    let ctl = bind_stub(
+        &d,
+        Binding {
+            get: r#"echo '{"binding_id": "bd_5", "generation": "2", "effective_state": "pending"}'"#,
+            ..BOUND
+        },
+    );
+    let mut a = args(fixture(PLUGIN), ctl, None, Some(KEY));
+    a.wait_s = 1;
+    let f = run(&a).unwrap_err();
+    assert_eq!(
+        (f.kind, f.effect),
+        (ErrorKind::OutcomeUnknown, Effect::Unknown),
+        "{}",
+        f.detail
+    );
+    assert!(
+        f.detail.contains("pending") && f.detail.contains("bd_5"),
+        "{}",
+        f.detail
+    );
+    assert!(
+        f.detail.contains(
+            "re-read: nv-stxctl --authority cluster --profile cl api call namespaces.buckets.plugin_bindings.get \
+             ns_1 bk_1 bd_5"
+        ),
+        "{}",
+        f.detail
+    );
+    let argv = std::fs::read_to_string(d.join("ctl.argv")).unwrap();
+    assert!(
+        argv.lines()
+            .filter(|l| l.contains("plugin_bindings.get"))
+            .count()
+            >= 2,
+        "read until the limit: {argv}"
+    );
+}
+
+/// S2.6 DENY: the card's refusal of the binding create (a 422 field refusal) or of its enable (the concealed 404 of a
+/// bucket the caller does not own) is a failure with the card's kind and code, and nothing after it is called.
+#[test]
+fn a_binding_refusal_is_a_failure_with_the_cards_code() {
+    let concealed = r#"echo '{"type": "urn:nv-stx:problem:not_found", "status": 404, "code": "not_found", "detail_code": "ERR_CONCEALED_NOT_FOUND"}'; exit 5"#;
+    let invalid = r#"echo '{"type": "urn:nv-stx:problem:validation_failed", "status": 422, "code": "validation_failed", "detail_code": "MGT_FIELD_INVALID"}'; exit 2"#;
+    for (name, b, kind, code, after) in [
+        (
+            "enable",
+            Binding {
+                enable: concealed,
+                ..BOUND
+            },
+            ErrorKind::NotFound,
+            "ERR_CONCEALED_NOT_FOUND",
+            "plugin_bindings.get",
+        ),
+        (
+            "create",
+            Binding {
+                create: invalid,
+                ..BOUND
+            },
+            ErrorKind::ValidationFailed,
+            "MGT_FIELD_INVALID",
+            "plugin_bindings.enable",
+        ),
+    ] {
+        let d = scratch(&format!("refused-{name}"));
+        let ctl = bind_stub(&d, b);
+        let f = run(&args(fixture(PLUGIN), ctl, None, Some(KEY))).unwrap_err();
+        assert_eq!(
+            (f.kind, f.effect),
+            (kind, Effect::None),
+            "{name}: {}",
+            f.detail
+        );
+        assert!(f.detail.contains(code), "{name}: {}", f.detail);
+        let argv = std::fs::read_to_string(d.join("ctl.argv")).unwrap();
+        assert!(
+            !argv.contains(after),
+            "{name}: nothing after the refusal: {argv}"
+        );
+    }
+}
+
+/// S2.6: an `nv-stxctl` that cannot make the binding read (its usage exit, nothing sent: the read route is not in its
+/// registry) ends the step at once as outcome unknown with the re-read command, without waiting out `--wait`.
+#[test]
+fn a_read_nv_stxctl_cannot_make_is_outcome_unknown_at_once() {
+    let d = scratch("noread");
+    let ctl = bind_stub(
+        &d,
+        Binding {
+            get: "echo 'nv-stxctl: namespaces.buckets.plugin_bindings.get is not an operation of the registry' >&2; \
+                  exit 2",
+            ..BOUND
+        },
+    );
+    let f = run(&args(fixture(PLUGIN), ctl, None, Some(KEY))).unwrap_err();
+    assert_eq!(
+        (f.kind, f.effect),
+        (ErrorKind::OutcomeUnknown, Effect::Unknown),
+        "{}",
+        f.detail
+    );
+    assert!(
+        f.detail.contains("unread") && f.detail.contains("not an operation of the registry"),
+        "{}",
+        f.detail
+    );
+    let argv = std::fs::read_to_string(d.join("ctl.argv")).unwrap();
+    assert_eq!(
+        argv.lines()
+            .filter(|l| l.contains("plugin_bindings.get"))
+            .count(),
+        1,
+        "{argv}"
     );
 }
