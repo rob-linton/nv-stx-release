@@ -27,6 +27,13 @@
 //!    `nvstx-agent` file with one link and the manifest's size; one read pass that hashes while it copies into an
 //!    `O_CREAT|O_EXCL|O_NOFOLLOW` 0600 file; the SHA-256 compared, `fsync`, then `fchown` to root and `fchmod` to the
 //!    manifest's 0444 or 0555, or 0644 for a native-dependency (the staged mode, setuid included, is never copied);
+//!    Then, for every kind but native-dependency (nv-stx3's SEAM-19 ruling B2, 15 November 2026), the pinned manifest
+//!    bytes of step 2 are written as the tree's top-level `manifest.json` (`O_CREAT|O_EXCL|O_NOFOLLOW`, `fsync`, root
+//!    0444), inside the tmp tree, so the release never appears without them. A manifest whose `files[]` lists
+//!    `manifest.json` is refused `DEP_ARTIFACT_LAYOUT_INVALID` before anything is written (every kind). Step 3's check
+//!    of an existing tree accepts a top-level `manifest.json` only with exactly those bytes, root 0444, one link; a tree
+//!    installed before the rule, without one, still verifies and is kept as it is (it is never written after the
+//!    release is visible);
 //! 6. every directory `fsync`ed, the tmp root `fchmod`ed 0755, `renameat2(.tmp-<leaf>, <leaf>, RENAME_NOREPLACE)`,
 //!    then the parent `fsync`ed. A `.tmp-` name is never 64 hex digits, so the reader never admits a partial tree;
 //!    `native-deps` is not 64 hex digits either, so the reader never takes it for a release (it opens only the name
@@ -130,7 +137,7 @@ use nv_stx_config::core_layout::{MAX_FRAGMENT_BYTES, RELEASE_SYSUSERS, parse_rel
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
 use nv_stx_package::manifest::{ArtifactKind, ExecutionClass, FileEntry, FileMode};
-use nv_stx_package::pinned::PinnedManifest;
+use nv_stx_package::pinned::{PinnedManifest, RELEASE_MANIFEST};
 use nv_stx_package::verify::MAX_MANIFEST_BYTES;
 use nv_stx_package::{ArtifactDigest, ArtifactManifest, DepCode};
 use rustix::fs::{
@@ -153,6 +160,10 @@ const MANIFEST_SUFFIX: &str = ".manifest.json";
 
 /// The code of a staged file or manifest that is not what the agent verified.
 pub(crate) const DIGEST_MISMATCH: &str = "DEP_ARTIFACT_DIGEST_MISMATCH";
+
+/// The code of a manifest whose `files[]` names the tree's own [`RELEASE_MANIFEST`] (nv-stx3's ruling B2: a typed
+/// refusal, never an overwrite of either).
+pub(crate) const LAYOUT_INVALID: &str = "DEP_ARTIFACT_LAYOUT_INVALID";
 
 /// The code of a stale expected generation (SEAM-19 §6; registered by S1.7, owner ruling Q5).
 pub(crate) const GENERATION_CONFLICT: &str = "DEP_GENERATION_CONFLICT";
@@ -200,6 +211,8 @@ pub(crate) struct Owners {
 pub(crate) enum Failpoint {
     /// InstallRelease: file `n` (manifest order, from 0) is complete in `.tmp-<hex>`.
     AfterFile(usize),
+    /// InstallRelease: the release's `manifest.json` is complete in `.tmp-<hex>` (ruling B2).
+    AfterManifest,
     /// InstallRelease: the tmp tree is complete and synced, before the rename.
     BeforeRename,
     /// ActivateGeneration: `active.tmp` names the new release.
@@ -432,6 +445,10 @@ struct Expect<'a> {
     files: BTreeMap<&'a str, &'a FileEntry>,
     dirs: BTreeSet<&'a str>,
     kind: ArtifactKind,
+    /// The pinned manifest bytes a release tree carries as its top-level [`RELEASE_MANIFEST`] (ruling B2): written by
+    /// InstallRelease, and when present in an existing tree they must be exactly these bytes, root 0444. `None` for a
+    /// native-dependency tree, which is named by `<name>/<release_id>`, not by a digest, and carries none.
+    manifest: Option<&'a [u8]>,
 }
 
 impl Expect<'_> {
@@ -495,6 +512,16 @@ fn expect(m: &PinnedManifest) -> Result<Expect<'_>, Refusal> {
                 f.path
             )));
         }
+        // ruling B2: the tree's top-level manifest.json is the pinned manifest itself, never a listed payload file (whose
+        // bytes could not be the bytes that hash to the digest), for every kind
+        if f.path == RELEASE_MANIFEST {
+            return Err(Refusal::coded(
+                LAYOUT_INVALID,
+                format!(
+                    "files[] lists {RELEASE_MANIFEST}, which the installed release reserves for its manifest"
+                ),
+            ));
+        }
         if files.insert(f.path.as_str(), f).is_some() {
             return Err(Refusal::refused(format!("{} is listed twice", f.path)));
         }
@@ -511,6 +538,7 @@ fn expect(m: &PinnedManifest) -> Result<Expect<'_>, Refusal> {
         files,
         dirs,
         kind: m.kind(),
+        manifest: (m.kind() != ArtifactKind::NativeDependency).then(|| m.bytes()),
     })
 }
 
@@ -605,6 +633,28 @@ fn walk(
                 let d = openat(dir, name, dir_flags(), Mode::empty())
                     .map_err(|e| format!("{rel}: {e}"))?;
                 walk(&d, &rel, exp, o, depth.saturating_add(1), seen)?;
+            }
+            FileType::RegularFile if prefix.is_empty() && name == RELEASE_MANIFEST => {
+                // ruling B2: present, the tree's manifest is exactly the pinned bytes, root 0444, one link; absent is a
+                // tree installed before the rule (kept as it is: a reader that needs the file refuses such a tree)
+                let want = exp.manifest.ok_or_else(|| format!("{rel} is not listed"))?;
+                let len = u64::try_from(want.len()).unwrap_or(u64::MAX);
+                if perm != 0o444 || u64::try_from(st.st_size).ok() != Some(len) || st.st_nlink != 1
+                {
+                    return Err(format!("{rel} differs in mode, size or links"));
+                }
+                let fd = openat(
+                    dir,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| format!("{rel}: {e}"))?;
+                let (n, d) = copy_hashed(&mut File::from(fd), None, len)
+                    .map_err(|e| format!("{rel}: {}", e.kind()))?;
+                if n != len || d != nv_stx_package::sha256(want) {
+                    return Err(format!("{rel} is not the pinned manifest"));
+                }
             }
             FileType::RegularFile => {
                 let f = exp
@@ -780,6 +830,24 @@ fn copy_tree(
         chown_root(&dst, o, &f.path)?;
         fchmod(&dst, Mode::from_raw_mode(exp.mode(f))).map_err(|e| errno(&f.path, e))?;
         ports.failpoint(Failpoint::AfterFile(i));
+    }
+    // ruling B2: the pinned manifest bytes, inside the tmp tree, so the release appears with them or not at all (the
+    // caller fsyncs `top` and renames it after this returns)
+    if let Some(bytes) = exp.manifest {
+        let dfd = openat(
+            top,
+            RELEASE_MANIFEST,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| errno(RELEASE_MANIFEST, e))?;
+        let mut dst = File::from(dfd);
+        dst.write_all(bytes)
+            .and_then(|()| dst.sync_all())
+            .map_err(|e| Refusal::transient(format!("{RELEASE_MANIFEST}: {}", e.kind())))?;
+        chown_root(&dst, o, RELEASE_MANIFEST)?;
+        fchmod(&dst, Mode::from_raw_mode(0o444)).map_err(|e| errno(RELEASE_MANIFEST, e))?;
+        ports.failpoint(Failpoint::AfterManifest);
     }
     for (rel, fd) in dirs.iter().rev() {
         fsync(fd).map_err(|e| errno(rel, e))?;

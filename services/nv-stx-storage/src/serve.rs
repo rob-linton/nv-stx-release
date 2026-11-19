@@ -995,6 +995,8 @@ pub(crate) async fn product_prestart(
                 // fallback: this server refuses every writer-lock acquire (`bench_ack::catalog_fallback`)
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
+                // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
+                let bench = crate::exec::bench_ack::product_reader_only(bench);
                 if let Some(ack) = &bench {
                     // S6.28 L1: group publication, off unless the product key turns it on
                     ack.set_group_publication(cfg.object_meta_group_publication);
@@ -1013,20 +1015,52 @@ pub(crate) async fn product_prestart(
                     )
                     .await
                     .apply(ack);
+                    // SKEW-STALE-READ: a product start keeps no NodeWindow rows: its META reads wait on its membership
+                    // gate (Unread until the first record read), set before the META host serves anything
+                    let weak = Arc::downgrade(ack);
+                    ack.set_windowless(Arc::new(crate::exec::membership::Windowless {
+                        gate: crate::exec::membership::PeerGate::unread(),
+                        flaggable: cfg.object_meta_one_sync,
+                        settled: Arc::new(move || {
+                            weak.upgrade()
+                                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+                        }),
+                    }));
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
                 }
-                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node; no record or no
-                // entry leaves it off: no lease, no fence, no thread. S6.23 L1: a transient read failure is retried
-                // with backoff until the record answers, so a joined node never starts with membership off
+                // SKEW-STALE-READ (P3 slice 1): membership runs on every one-sync product node (it seeds the record or
+                // adds itself); only a Removed entry (or a read error retrying cannot change) leaves it off, and then
+                // every PUT takes two-sync and the read gate stays shut. S6.23 L1: a transient read failure is retried
+                // with backoff until the record answers
                 let declared = bench.is_some()
-                    && crate::exec::membership::product_declared_retrying(
+                    && crate::exec::membership::product_membership_on_retrying(
                         || authority.authority().cluster_membership(),
                         service.issuer.node,
                         crate::product_meta::PD_CONNECT_TIMEOUT,
                     )
                     .await;
-                let e = e.with_bench(bench).with_product_membership(declared);
+                if !declared && let Some(ack) = &bench {
+                    ack.two_sync_process("the ClusterMembership record names this node Removed");
+                }
+                let holders = match &start.catalog {
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
+                        c.holder_nodes()
+                    }
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
+                };
+                let e = e
+                    .with_bench(bench)
+                    .with_product_membership(declared)
+                    .with_product_holders(holders);
+                // S2.7 3e: the plugin releases installed on this node (the helper's `releases/<hex>/` trees), read by
+                // the binding create routes and the binding resolver, which replaces the zero-plugin host here
+                // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
+                let releases: Arc<dyn crate::releases::ReleaseStore> =
+                    Arc::new(crate::releases::ReleaseTree::system());
+                let e = e.with_resolver(Arc::new(crate::exec::resolver::Resolver::product(
+                    Arc::clone(&releases),
+                )));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
@@ -1067,6 +1101,7 @@ pub(crate) async fn product_prestart(
                     crate::scc_metadata::Staged {
                         release: staged,
                         descriptor: staged_descriptor,
+                        releases: Some(releases),
                     },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
