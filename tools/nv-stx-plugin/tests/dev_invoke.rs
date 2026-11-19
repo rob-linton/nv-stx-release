@@ -133,7 +133,6 @@ const CONFIGURED_WORKER: &str = r#"#![forbid(unsafe_code)]
 use nv_stx_plugin_sdk::prelude::*;
 
 #[config]
-#[allow(dead_code, reason = "declared for the schema; the gate echoes the raw settings")]
 pub struct Settings {
     #[config(one_of = ["enforce", "observe"])]
     pub mode: String,
@@ -145,7 +144,17 @@ pub struct Settings {
 
 #[hook("put.admit")]
 fn echo_config(ctx: &MetadataContext) -> Decision {
-    Decision::deny(ctx.config_json())
+    // the raw settings, then the typed read of them (SDK slice C2)
+    match ctx.config::<Settings>() {
+        Ok(s) => Decision::deny(&format!(
+            "{} | mode={} max_id_len={} probe_key={:?}",
+            ctx.config_json(),
+            s.mode,
+            s.max_id_len,
+            s.probe_key
+        )),
+        Err(e) => Decision::deny(&e.to_string()),
+    }
 }
 
 nv_stx_plugin_sdk::plugin!("configured", config = Settings, echo_config);
@@ -170,9 +179,17 @@ fn dev_config_is_validated_against_the_worker_schema() {
     .unwrap();
     let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--config", cfg]);
     assert_eq!(code, 0, "{err}\n{j}");
+    // ALLOW: canonicalised, and read back typed by the worker (WP-D1-08 slice C2)
     assert_eq!(
         j["result"]["reason"],
-        r#"{"max_id_len":16,"mode":"observe","probe_key":"team"}"#
+        r#"{"max_id_len":16,"mode":"observe","probe_key":"team"} | mode=observe max_id_len=16 probe_key=Some("team")"#
+    );
+    std::fs::write(&file, r#"{"mode": "enforce", "max_id_len": 4}"#).unwrap();
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--config", cfg]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(
+        j["result"]["reason"],
+        r#"{"max_id_len":4,"mode":"enforce"} | mode=enforce max_id_len=4 probe_key=None"#
     );
     for (settings, pointer, reason, code_name) in [
         (

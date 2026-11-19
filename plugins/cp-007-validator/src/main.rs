@@ -13,13 +13,74 @@ mod schema;
 
 use nv_stx_plugin_sdk::prelude::*;
 
+/// The binding's settings (WP-D2-08 task 1; the package configuration schema `pack` writes, which the agent validates
+/// when the binding is written). Both are optional, so a binding with `{}` keeps CP-007's defaults.
+#[config]
+pub struct Settings {
+    /// `strict`: user metadata under a key the schema does not declare is unsupported content, so the gates answer
+    /// Indeterminate (which blocks publication as a Deny does). `lenient` (the default): such keys are ignored.
+    #[config(one_of = ["strict", "lenient"])]
+    pub mode: Option<String>,
+    /// The most user metadata fields an object may carry; more is invalid content (Deny). Absent: no bound beyond S3's.
+    #[config(min = 1, max = 64)]
+    pub max_fields: Option<u32>,
+}
+
+/// What CP-007 makes of one object's user metadata under its binding's settings.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// It matches the schema.
+    Conforms,
+    /// Invalid content: a Deny naming the constraint (a schema key, a bound), never a value or a client's key.
+    Invalid(String),
+    /// Unsupported content, or settings the worker cannot read: Indeterminate. Both block publication (the required
+    /// gates' failure policy is `deny`).
+    Unsupported(String),
+}
+
+/// The verdict on the user metadata `keys`/`get` under the binding's `settings` (canonical JSON): first the settings
+/// (unreadable ones fail closed), then the field bound, the schema ([`schema::DEFAULT`]) and, in `strict` mode, keys the
+/// schema does not declare.
+fn judge<'a>(
+    settings: &str,
+    keys: impl Iterator<Item = &'a str>,
+    get: impl Fn(&str) -> Option<&'a str>,
+) -> Verdict {
+    let Ok(s) = Settings::from_config_json(settings) else {
+        return Verdict::Unsupported("the binding's settings cannot be read".to_owned());
+    };
+    let keys: Vec<&str> = keys.collect();
+    if let Some(max) = s.max_fields
+        && keys.len() > max as usize
+    {
+        return Verdict::Invalid(format!("user metadata: at most {max} fields"));
+    }
+    if let Err(violation) = schema::check(schema::DEFAULT, get) {
+        return Verdict::Invalid(violation.to_string());
+    }
+    if s.mode.as_deref() == Some("strict")
+        && keys
+            .iter()
+            .any(|k| !schema::DEFAULT.iter().any(|f| f.key == *k))
+    {
+        return Verdict::Unsupported(
+            "user metadata: a key the schema does not declare (strict mode)".to_owned(),
+        );
+    }
+    Verdict::Conforms
+}
+
 /// Admits a PUT only when its user metadata matches CP-007's schema ([`schema::DEFAULT`]: required keys, their
-/// types and an enum). A mismatch is a veto whose reason names the key and the constraint, never the value.
+/// types and an enum) under the binding's settings ([`Settings`]). A mismatch is a veto whose reason names the key and
+/// the constraint, never the value; unsupported content is Indeterminate.
 #[hook("put.admit")]
 fn validate_metadata(ctx: &MetadataContext) -> Decision {
-    match schema::check(schema::DEFAULT, |key| ctx.user_metadata(key)) {
-        Ok(()) => Decision::Continue,
-        Err(violation) => Decision::deny(&violation.to_string()),
+    match judge(ctx.config_json(), ctx.user_metadata_keys(), |key| {
+        ctx.user_metadata(key)
+    }) {
+        Verdict::Conforms => Decision::Continue,
+        Verdict::Invalid(why) => Decision::deny(&why),
+        Verdict::Unsupported(why) => Decision::indeterminate(&why),
     }
 }
 
@@ -31,9 +92,14 @@ fn validate_metadata(ctx: &MetadataContext) -> Decision {
 #[hook("object.pre-publish")]
 fn confirm_and_version(ctx: &CandidateContext) -> Result<PrePublish, Reason> {
     Ok(
-        match schema::check(schema::DEFAULT, |key| ctx.user_metadata(key)) {
-            Ok(()) => PrePublish::metadata([(schema::SCHEMA_VERSION_NAME, schema::SCHEMA_VERSION)]),
-            Err(violation) => PrePublish::deny(&violation.to_string()),
+        match judge(ctx.config_json(), ctx.user_metadata_keys(), |key| {
+            ctx.user_metadata(key)
+        }) {
+            Verdict::Conforms => {
+                PrePublish::metadata([(schema::SCHEMA_VERSION_NAME, schema::SCHEMA_VERSION)])
+            }
+            Verdict::Invalid(why) => PrePublish::deny(&why),
+            Verdict::Unsupported(why) => PrePublish::indeterminate(&why),
         },
     )
 }
@@ -105,6 +171,7 @@ fn deny_unversioned_read(ctx: &MetadataContext) -> Decision {
 
 nv_stx_plugin_sdk::plugin!(
     "nv-stx-cp-007-validator",
+    config = Settings,
     validate_metadata,
     confirm_and_version,
     hide_embargoed,
@@ -314,6 +381,69 @@ mod author_unit_tests {
         assert_eq!(
             deny_unversioned_read(&c),
             Decision::deny("x-nvstx-plugin-dev-schema-version: must be 1")
+        );
+    }
+
+    /// The verdict on `metadata` under `settings`, as both required gates take it.
+    fn judged(settings: &str, metadata: &[(&str, &str)]) -> Verdict {
+        let md: BTreeMap<&str, &str> = metadata.iter().copied().collect();
+        judge(settings, md.keys().copied(), |k| md.get(k).copied())
+    }
+
+    const VALID: [(&str, &str); 2] = [("dataset-id", "ds-7"), ("classification", "public")];
+
+    /// WP-D2-08 task 1: the binding's settings. `{}` keeps the defaults (lenient, no field bound); `strict` makes a key
+    /// the schema does not declare unsupported (Indeterminate); `max_fields` makes more fields invalid (Deny); settings
+    /// the worker cannot read fail closed (Indeterminate). No reason carries a client's key or value.
+    #[test]
+    fn unit_settings_choose_the_mode_and_the_field_bound() {
+        let extra = [VALID[0], VALID[1], ("zz-client-key", "zz-value")];
+        // ALLOW: the defaults and lenient ignore an undeclared key; strict admits declared keys only
+        assert_eq!(judged("{}", &extra), Verdict::Conforms);
+        assert_eq!(judged(r#"{"mode":"lenient"}"#, &extra), Verdict::Conforms);
+        assert_eq!(judged(r#"{"mode":"strict"}"#, &VALID), Verdict::Conforms);
+        assert_eq!(judged(r#"{"max_fields":2}"#, &VALID), Verdict::Conforms);
+        // DENY: strict refuses the undeclared key as unsupported; the bound refuses a third field as invalid
+        let strict = judged(r#"{"max_fields":3,"mode":"strict"}"#, &extra);
+        assert!(
+            matches!(&strict, Verdict::Unsupported(w) if w.contains("strict")),
+            "{strict:?}"
+        );
+        assert_eq!(
+            judged(r#"{"max_fields":2}"#, &extra),
+            Verdict::Invalid("user metadata: at most 2 fields".to_owned())
+        );
+        // the schema still applies under any settings
+        assert_eq!(
+            judged(r#"{"mode":"lenient"}"#, &[VALID[0]]),
+            Verdict::Invalid("classification: required".to_owned())
+        );
+        // settings the worker cannot read (outside the enum, below the bound, an undeclared setting) fail closed
+        for bad in [
+            r#"{"mode":"loose"}"#,
+            r#"{"max_fields":0}"#,
+            r#"{"other":1}"#,
+        ] {
+            assert_eq!(
+                judged(bad, &VALID),
+                Verdict::Unsupported("the binding's settings cannot be read".to_owned()),
+                "{bad}"
+            );
+        }
+        for v in [strict, judged(r#"{"max_fields":2}"#, &extra)] {
+            assert!(
+                !format!("{v:?}").contains("zz-"),
+                "no client key or value: {v:?}"
+            );
+        }
+    }
+
+    /// The `#[config]` schema `pack` ships for CP-007's settings.
+    #[test]
+    fn unit_settings_schema_is_the_declared_subset() {
+        assert_eq!(
+            Settings::SCHEMA,
+            r#"{"additionalProperties":false,"properties":{"max_fields":{"maximum":64,"minimum":1,"type":"integer"},"mode":{"enum":["strict","lenient"],"maxLength":7,"type":"string"}},"type":"object"}"#
         );
     }
 }

@@ -17,7 +17,7 @@ use crate::host::{
 macro_rules! config_methods {
     () => {
         /// The binding's validated settings as canonical JSON (RFC 8785, JCS), or `{}` for a configless package.
-        /// Parse them with the JSON crate of your choice; a typed form arrives with the SDK's `#[config]`.
+        /// Read them typed with [`Self::config`].
         pub fn config_json(&self) -> &str {
             self.config.json()
         }
@@ -25,6 +25,15 @@ macro_rules! config_methods {
         /// SHA-256 of [`Self::config_json`]'s bytes: the `config_digest` the broker's receipts carry.
         pub fn config_digest(&self) -> [u8; 32] {
             self.config.digest()
+        }
+
+        /// (WP-D1-08 task 2, slice C2) The binding's settings as the `#[config]` struct `T`, read from
+        /// [`Self::config_json`] and checked against the constraints `T`'s schema states.
+        ///
+        /// # Errors
+        /// The field and the constraint it broke; never the value.
+        pub fn config<T: crate::Config>(&self) -> Result<T, crate::ConfigError> {
+            T::from_config_json(self.config_json())
         }
     };
 }

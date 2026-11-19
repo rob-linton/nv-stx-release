@@ -40,6 +40,9 @@ pub(crate) struct Field {
     pub(crate) name: String,
     pub(crate) node: String,
     pub(crate) required: bool,
+    /// (slice C2) The field's `nv_stx_plugin_sdk::settings::Rule` as a Rust expression: the same constraints `node`
+    /// states, which the generated `from_fields` checks the bound value against.
+    pub(crate) rule: String,
 }
 
 /// What `#[config(..)]` said about one field.
@@ -68,11 +71,20 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
     g.set_span(body.span());
     out.extend([TokenTree::Group(g)]);
     out.extend(tokens[body_at + 1..].iter().cloned());
+    // slice C2: each field taken from the settings object under its own rule (an unknown key is refused after)
+    let takes: Vec<String> = fields
+        .iter()
+        .map(|f| format!("{n}: fields.take({n:?}, &{r})?,", n = f.name, r = f.rule))
+        .collect();
     let impl_ = format!(
         "impl ::nv_stx_plugin_sdk::Config for {name} {{ \
          const SCHEMA: &'static str = {schema:?}; \
-         const EMBEDDED: &'static [u8] = {}; }}",
-        byte_literal(&embedded(&schema)?)
+         const EMBEDDED: &'static [u8] = {}; \
+         fn from_fields(fields: &mut ::nv_stx_plugin_sdk::settings::Fields) \
+         -> ::core::result::Result<Self, ::nv_stx_plugin_sdk::settings::ConfigError> {{ \
+         ::core::result::Result::Ok(Self {{ {} }}) }} }}",
+        byte_literal(&embedded(&schema)?),
+        takes.join(" ")
     );
     out.extend(
         impl_
@@ -345,11 +357,35 @@ fn field_node(tokens: &[TokenTree], o: Opts) -> Result<Field, String> {
             ));
         }
     };
+    let rule = rule_expr(&o);
     Ok(Field {
         name,
         node,
         required,
+        rule,
     })
+}
+
+/// (slice C2) `o` as a `nv_stx_plugin_sdk::settings::Rule` expression.
+fn rule_expr(o: &Opts) -> String {
+    let opt = |v: Option<String>| {
+        v.map_or_else(
+            || "::core::option::Option::None".to_owned(),
+            |v| format!("::core::option::Option::Some({v})"),
+        )
+    };
+    let one_of = o.one_of.as_ref().map(|set| {
+        let items: Vec<String> = set.iter().map(|s| format!("{s:?}")).collect();
+        format!("&[{}]", items.join(", "))
+    });
+    format!(
+        "::nv_stx_plugin_sdk::settings::Rule {{ max_len: {}, one_of: {}, min: {}, max: {}, step: {} }}",
+        opt(o.max_len.map(|n| format!("{n}u64"))),
+        opt(one_of),
+        opt(o.min.map(|n| format!("{n}i128"))),
+        opt(o.max.map(|n| format!("{n}i128"))),
+        opt(o.step.map(|n| format!("{n}i128"))),
+    )
 }
 
 fn valid_name(n: &str) -> bool {
@@ -501,6 +537,7 @@ mod tests {
             name: name.into(),
             node: node.into(),
             required,
+            rule: String::new(),
         }
     }
 

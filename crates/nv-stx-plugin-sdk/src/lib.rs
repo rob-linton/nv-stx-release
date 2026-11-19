@@ -30,6 +30,7 @@ pub mod decision;
 pub mod host;
 pub mod options;
 pub mod prepublish;
+pub mod settings;
 pub mod validate;
 
 pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
@@ -41,6 +42,7 @@ pub use nv_stx_plugin_sdk_macros::{callback, config, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use options::{Choice, OptionsPage, OptionsQuery};
 pub use prepublish::PrePublish;
+pub use settings::ConfigError;
 pub use validate::{Finding, ValidateQuery, ValidateVerdict};
 
 use decision::{Decision, Reason};
@@ -48,15 +50,34 @@ use decision::{Decision, Reason};
 /// A plugin's typed bucket-binding settings, declared with `#[config]` on a struct (SEAM-16 §3.13, §3.22.1). The
 /// macro implements it; authors never do.
 ///
-/// [DESIGN] interim (WP-D1-08 task 2, slice C1): the declaration only. `nv-stx-plugin pack` writes [`Self::SCHEMA`]
-/// as the package's `bucket_binding` scope schema; delivering the bound values to the worker (`MetadataContext<T>`)
-/// is slice C2.
-pub trait Config {
+/// `nv-stx-plugin pack` writes [`Self::SCHEMA`] as the package's `bucket_binding` scope schema (slice C1). (WP-D1-08
+/// task 2, slice C2) A handler reads the binding's values as the struct with a context's `config::<T>()` (or
+/// [`Self::from_config_json`] over `config_json`), checked again against the constraints the schema states.
+pub trait Config: Sized {
     /// The `bucket_binding` scope's JSON Schema, in the subset the agent admits (SEAM-16 V9), keys sorted.
     const SCHEMA: &'static str;
     /// The marker, length and schema `pack` finds in the built worker; not part of the author API.
     #[doc(hidden)]
     const EMBEDDED: &'static [u8];
+
+    /// Each declared field from `fields`, checked against its `#[config(..)]` constraints; the macro writes it.
+    ///
+    /// # Errors
+    /// The first field that is missing, of the wrong type or outside its constraints.
+    #[doc(hidden)]
+    fn from_fields(fields: &mut settings::Fields) -> Result<Self, settings::ConfigError>;
+
+    /// The struct read from the binding's settings `json` (canonical JSON, `config_json`): a flat object with exactly
+    /// the declared fields (optional ones may be absent), each within its declared constraints.
+    ///
+    /// # Errors
+    /// The field and the constraint it broke (an unknown key is `not a declared setting`); never the value.
+    fn from_config_json(json: &str) -> Result<Self, settings::ConfigError> {
+        let mut fields = settings::Fields::parse(json)?;
+        let value = Self::from_fields(&mut fields)?;
+        fields.finish()?;
+        Ok(value)
+    }
 }
 
 /// The signature of a metadata gate.
@@ -211,5 +232,5 @@ pub mod prelude {
         PermittedMetadata, PrePublish, ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict,
         WindowContext,
     };
-    pub use crate::{Config, callback, config, hook};
+    pub use crate::{Config, ConfigError, callback, config, hook};
 }
