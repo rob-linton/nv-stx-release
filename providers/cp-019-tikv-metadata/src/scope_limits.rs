@@ -322,6 +322,7 @@ async fn stage_put<T: BucketAdminTxn, F: ProfileAudit>(
             committed_unix_ms: idem.committed_unix_ms,
             // a limits change creates no resource: the field is empty (SEAM-03 IdempotencyRecord field 12)
             resource_id: Vec::new(),
+            answer: Vec::new(),
         },
         None,
     )?;
@@ -616,6 +617,7 @@ where
             audit_commit_order: at.seq,
             committed_unix_ms: idem.committed_unix_ms,
             resource_id: Vec::new(),
+            answer: Vec::new(),
         }),
         None,
     )?;

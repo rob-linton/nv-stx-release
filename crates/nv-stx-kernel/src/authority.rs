@@ -186,6 +186,12 @@ pub mod op {
     /// context's bucket, to verify it before repair. A request (`mint_request_context`) or a claim (`revalidate`)
     /// naming it is refused, and `nv-stx-metadata` opens only its read-only `ParityScrub` purpose for it.
     pub const SCRUB_OPEN: OperationCode = OperationCode(0x7F03);
+    /// (S4.3 slices (a)+(b); SEAM-14 owner nv-stx7's condition 3, pilot allocation; 0x7F01-0x7F03 are taken) internal,
+    /// no `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of [`super::mint_rewrap_context`] only,
+    /// its one minter: one key-rewrap step's rewrap of one object version of the context's bucket (its SupersedingEnvelope
+    /// `0x26` rows). A request (`mint_request_context`) or a claim (`revalidate`) naming it is refused. Equal to
+    /// `nv-stx-metadata`'s `OP_KEY_REWRAP`.
+    pub const KEY_REWRAP: OperationCode = OperationCode(0x7F04);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -432,7 +438,12 @@ pub fn mint_request_context(
     // operation; `nv-stx-metadata`'s maintenance scope tells a scrub context apart by that operation alone
     // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) nor the scrub-open operation, whose one minter is
     // `mint_scrub_open_context`
-    if req.operation == op::PARITY_SCRUB || req.operation == op::SCRUB_OPEN {
+    // SEAM-14 INV-AUZ-13: (S4.3, nv-stx7's condition 3) nor the key-rewrap operation, whose one minter is
+    // `mint_rewrap_context`
+    if req.operation == op::PARITY_SCRUB
+        || req.operation == op::SCRUB_OPEN
+        || req.operation == op::KEY_REWRAP
+    {
         return Err(DomainError::ScopeMismatch);
     }
     // SEAM-14 INV-AUZ-13: a node-maintenance (node authority) session never acts at tenant or namespace scope
@@ -1136,7 +1147,12 @@ pub fn revalidate(
     // `mint_scrub_context`, on the node that scrubs; it never crosses a hop, so a claim naming it is refused
     // SEAM-14 INV-AUZ-13: (S4.12b part (b), nv-stx7's condition 1) likewise the scrub-open operation: minted only by
     // `mint_scrub_open_context` on the node that scrubs, so a claim naming it is refused
-    if claim.operation == op::PARITY_SCRUB || claim.operation == op::SCRUB_OPEN {
+    // SEAM-14 INV-AUZ-13: (S4.3, nv-stx7's condition 3) likewise the key-rewrap operation, minted only by
+    // `mint_rewrap_context` on the node that runs the step
+    if claim.operation == op::PARITY_SCRUB
+        || claim.operation == op::SCRUB_OPEN
+        || claim.operation == op::KEY_REWRAP
+    {
         return Err(DomainError::ScopeMismatch);
     }
     // WP-D2-05 slice 1 (SEAM-14, nv-stx7): an extension job's principal is minted only by [`mint_job_context`], on the
@@ -1450,6 +1466,85 @@ pub fn mint_scrub_open_context(
             principal,
             operation: op::SCRUB_OPEN,
             access: AccessClass::Read,
+            bucket: Some(bucket),
+            object: None,
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// (S4.3 slices (a)+(b)) The longest deadline a rewrap context may carry: one object version's rewrap, never a step's.
+#[cfg(feature = "retire-census-mint")]
+pub const REWRAP_MAX_DEADLINE: core::time::Duration = core::time::Duration::from_secs(60);
+
+/// S4.3 slices (a)+(b) (SEAM-14 owner nv-stx7's condition 3; kernel feature `retire-census-mint`, the S4.3 key-retirement
+/// mints, enabled only by nv-stx-storage's `provider-cp-011`): the context one key-rewrap step rewraps ONE object version
+/// of `bucket` under, minted per version and never cached. Its only minter: `mint_request_context` and `revalidate`
+/// refuse [`op::KEY_REWRAP`]. Every authority value comes from the live view or this instance's own admission, as for
+/// [`mint_recovery_context`]: an admitted storage instance at its live admission, an `Active` namespace, and the bucket
+/// context the live view answers for a bucket this namespace owns (never another's, INV-DM-18). The principal is the
+/// step's caller, which the agent verified and CP-019's owner check admitted in the step's admit transaction; it must
+/// act under cluster authority (never a node's, INV-AUZ-13) and be homed in the scope's tenant. The operation is
+/// [`op::KEY_REWRAP`], access `Write` (it writes SupersedingEnvelope `0x26` rows, never a record), with no endpoint,
+/// object, range, writer fence or placement pin, and `deadline` is bounded by [`REWRAP_MAX_DEADLINE`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): not an admitted storage instance; the namespace unknown to the live view or not
+///   `Active`; a bucket the namespace does not own or the live view does not know; a principal under node authority,
+///   homed in another tenant or in the system; a deadline already passed or further than [`REWRAP_MAX_DEADLINE`].
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: a rewrap context takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-13: the cluster's authority, never a node's, at namespace scope
+#[cfg(feature = "retire-census-mint")]
+pub fn mint_rewrap_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    bucket: BucketId,
+    principal: PrincipalContext,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    // SEAM-14 INV-AUZ-13: a bounded deadline per version, never a standing context
+    match deadline.remaining(std::time::Instant::now()) {
+        Some(left) if left <= REWRAP_MAX_DEADLINE => {}
+        _ => return Err(DomainError::ScopeMismatch),
+    }
+    storage_admitted_now(live, local)?;
+    // SEAM-14 INV-AUZ-13: the caller acts under the cluster's authority, never a node's
+    if !matches!(principal.authority, AuthorityScope::Cluster(_)) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-02 INV-DM-30: the caller is homed in the scope's own tenant (a system principal never rewraps a tenant's key)
+    if !matches!(principal.home, PrincipalHome::Tenant(t) if t == scope.tenant) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    // SEAM-02 INV-DM-18: the live view answers only a bucket this namespace owns
+    let bucket = live
+        .bucket(&scope, bucket)
+        .ok_or(DomainError::ScopeMismatch)?;
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::KEY_REWRAP,
+            access: AccessClass::Write,
             bucket: Some(bucket),
             object: None,
             authorized_range: None,
@@ -3695,6 +3790,199 @@ mod tests {
             assert!(scrub_open(&other_ns, &local(), ns(3), 21, deadline()).is_ok());
             assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
             assert!(check(&claim(), &peer(), &live()).is_ok());
+        }
+
+        /// S4.3: the rewrap mint on the same live view, for bucket `bucket` and caller `principal`.
+        #[cfg(feature = "retire-census-mint")]
+        fn rewrap(
+            l: &Live,
+            local: &LocalService,
+            scope: NamespaceScope,
+            bucket: u8,
+            principal: PrincipalContext,
+            deadline: Deadline,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_rewrap_context(
+                l,
+                local,
+                scope,
+                BucketId::from_bytes([bucket; 16]).unwrap(),
+                principal,
+                RequestId::from_bytes([63; 16]).unwrap(),
+                deadline,
+            )
+        }
+
+        /// S4.3 slices (a)+(b) ALLOW (SEAM-14 owner nv-stx7's condition 3): an admitted storage instance mints a
+        /// rewrap context for its Active namespace's own bucket and the step's caller: the operation is KEY_REWRAP, a
+        /// literal 0x7F04 that is no SEAM-07 S3 operation and none of the other internal codes 0x7F01..0x7F03; access
+        /// Write; the bucket context the live view's; no endpoint, object or fence. It opens the request scope the
+        /// SupersedingEnvelope writes run under (ObjectIo), and nothing caches it (two mints, two contexts).
+        #[cfg(feature = "retire-census-mint")]
+        #[test]
+        fn s43_rewrap_context_is_the_callers_bound_to_the_namespaces_own_bucket() {
+            use nv_stx_metadata::authority::{MetadataScope, OP_KEY_REWRAP, ScopePurpose};
+            // independent oracle: the pilot allocation written as a literal; no S3 operation has it, nor 0x7F01-0x7F03
+            assert_eq!(op::KEY_REWRAP, OperationCode(0x7F04));
+            assert_eq!(op::KEY_REWRAP, OP_KEY_REWRAP);
+            for other in [0x7F01, 0x7F02, 0x7F03] {
+                assert_ne!(op::KEY_REWRAP, OperationCode(other));
+            }
+            assert_ne!(op::KEY_REWRAP, op::PARITY_SCRUB);
+            assert_ne!(op::KEY_REWRAP, op::SCRUB_OPEN);
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F04).is_none());
+            let caller = *authority(2, 1).principal();
+            let ctx = rewrap(&storage_live(), &local(), ns(2), 20, caller, deadline()).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            assert_eq!(ctx.operation(), op::KEY_REWRAP);
+            assert_eq!(ctx.access(), AccessClass::Write);
+            assert_eq!(ctx.bucket(), Some(&owned_bucket(2, 20).context));
+            assert_eq!(*ctx.principal(), caller);
+            assert!(ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            let s = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+            assert_eq!(s.operation(), Some(op::KEY_REWRAP));
+            let again = rewrap(&storage_live(), &local(), ns(2), 20, caller, deadline()).unwrap();
+            assert!(
+                !Arc::ptr_eq(&ctx, &again),
+                "a rewrap context is never cached"
+            );
+        }
+
+        /// S4.3 slices (a)+(b) DENY (nv-stx7's condition 3): a mint for another namespace's bucket (namespace 2 naming
+        /// namespace 3's), a bucket the live view does not know, an unbounded or passed deadline, another tenant's
+        /// namespace, an inactive namespace, a node-authority caller, a caller homed in another tenant or in the
+        /// system, a stale or absent admission and an lb mint nothing; a request or a claim naming KEY_REWRAP is
+        /// refused. PRESERVE on the same fixtures: the namespace's own bucket.
+        #[cfg(feature = "retire-census-mint")]
+        #[test]
+        fn s43_rewrap_context_is_refused_for_another_namespaces_bucket() {
+            let l = storage_live();
+            let mut other_ns = l.clone();
+            other_ns
+                .namespaces
+                .insert(ns(3), *l.namespaces.get(&ns(2)).unwrap());
+            other_ns.buckets.insert(
+                (ns(3), owned_bucket(3, 21).scope.bucket),
+                owned_bucket(3, 21).context,
+            );
+            let caller = *authority(2, 1).principal();
+            let mismatch = DomainError::ScopeMismatch;
+            let deny = |r: Result<Arc<RequestContext>, DomainError>, want, what: &str| {
+                assert_eq!(r.unwrap_err(), want, "{what}");
+            };
+            deny(
+                rewrap(&other_ns, &local(), ns(2), 21, caller, deadline()),
+                mismatch,
+                "another namespace's bucket",
+            );
+            deny(
+                rewrap(&l, &local(), ns(2), 22, caller, deadline()),
+                mismatch,
+                "a bucket the live view does not know",
+            );
+            let now = Instant::now();
+            deny(
+                rewrap(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    caller,
+                    Deadline::after(now, REWRAP_MAX_DEADLINE + Duration::from_secs(1)),
+                ),
+                mismatch,
+                "an unbounded deadline",
+            );
+            deny(
+                rewrap(
+                    &l,
+                    &local(),
+                    ns(2),
+                    20,
+                    caller,
+                    Deadline::after(now, Duration::ZERO),
+                ),
+                mismatch,
+                "a deadline already passed",
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([2; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            deny(
+                rewrap(&l, &local(), other_tenant, 20, caller, deadline()),
+                mismatch,
+                "another tenant's namespace of the same ID",
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            deny(
+                rewrap(&inactive, &local(), ns(2), 20, caller, deadline()),
+                mismatch,
+                "an inactive namespace",
+            );
+            let node = *authority_as(
+                2,
+                1,
+                AuthorityScope::Node(NodeId::from_bytes([8; 16]).unwrap()),
+            )
+            .principal();
+            deny(
+                rewrap(&l, &local(), ns(2), 20, node, deadline()),
+                mismatch,
+                "a node-authority caller",
+            );
+            for home in [
+                PrincipalHome::Tenant(TenantId::from_bytes([2; 16]).unwrap()),
+                PrincipalHome::System,
+            ] {
+                let mut p = caller;
+                p.home = home;
+                deny(
+                    rewrap(&l, &local(), ns(2), 20, p, deadline()),
+                    mismatch,
+                    "a caller homed elsewhere",
+                );
+            }
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            deny(
+                rewrap(&stale, &local(), ns(2), 20, caller, deadline()),
+                DomainError::StaleGeneration,
+                "a stale admission",
+            );
+            deny(
+                rewrap(&live(), &local(), ns(2), 20, caller, deadline()),
+                mismatch,
+                "storage not admitted",
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            deny(
+                rewrap(&lb_admitted, &lb(), ns(2), 20, caller, deadline()),
+                mismatch,
+                "an lb never mints a rewrap context",
+            );
+            let mut p = parts(2);
+            p.operation = op::KEY_REWRAP;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                mismatch,
+                "mint_request_context never mints KEY_REWRAP"
+            );
+            let mut c = claim();
+            c.operation = op::KEY_REWRAP;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                mismatch,
+                "a claim never carries KEY_REWRAP"
+            );
+            // PRESERVE
+            assert!(rewrap(&l, &local(), ns(2), 20, caller, deadline()).is_ok());
+            assert!(rewrap(&other_ns, &local(), ns(3), 21, caller, deadline()).is_ok());
         }
 
         /// S6.25 (F) ALLOW: an admitted storage instance mints a grant for an Active namespace; every value is the live

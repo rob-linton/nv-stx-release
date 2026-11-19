@@ -1705,6 +1705,75 @@ fn s47_5_a_grant_builds_only_its_own_operations_scope() {
     assert_eq!(r.binding_subject(), Some(&actor));
 }
 
+/// S4.3 slices (a)+(b), nv-stx7's condition 9 (SEAM-02 `NamespaceAdminOp::KeyRewrap`): DENY a key-rewrap grant
+/// building the profile update's or the role-binding write's scope, and a profile-update grant building the rewrap
+/// scope (`MD_SCOPE_VIOLATION`); ALLOW the key-rewrap grant building its own `KeyRewrapAdmin` scope (purpose 48).
+#[test]
+fn s43_a_key_rewrap_grant_builds_only_the_rewrap_scope() {
+    use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+    use nv_stx_types::context::NamespaceAdminOp;
+    let now = 1_800_000_000_000i128;
+    let local = grant_local();
+    let mint = |op| {
+        grant_for_op(
+            op,
+            grant_scope(),
+            1_800_000_002_000,
+            clock(now, 0),
+            |s| Ok(admitted_live(s)),
+            &local,
+        )
+        .unwrap()
+    };
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let actor = nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap();
+    let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+    let rewrap = mint(NamespaceAdminOp::KeyRewrap);
+    assert_eq!(rewrap.op(), NamespaceAdminOp::KeyRewrap);
+    assert_eq!(
+        MetadataScope::for_namespace_profile(rewrap, commit, actor)
+            .unwrap_err()
+            .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_role_binding_admin(
+            mint(NamespaceAdminOp::KeyRewrap),
+            commit,
+            actor,
+            Some(actor)
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_key_rewrap_admin(
+            mint(NamespaceAdminOp::SecurityProfileUpdate),
+            commit,
+            actor
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    assert_eq!(
+        MetadataScope::for_key_rewrap_admin(
+            mint(NamespaceAdminOp::RoleBindingWrite),
+            commit,
+            actor
+        )
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    // ALLOW: its own scope
+    let k = MetadataScope::for_key_rewrap_admin(mint(NamespaceAdminOp::KeyRewrap), commit, actor)
+        .unwrap();
+    assert_eq!(k.purpose(), ScopePurpose::KeyRewrapAdmin);
+    assert_eq!(k.purpose() as u8, 48);
+}
+
 /// S2.7 3e, the create routes' staging step with no `[dev_gate]` release: an installed plugin tree stages its release
 /// with its admitted descriptor, whose schema digest an installation pins (ALLOW); no store, a release not on this
 /// node, or a tree whose manifest is not the pin is refused (`EXT_PROVIDER_MISSING`, `EXT_PROVIDER_UNAVAILABLE`).

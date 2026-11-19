@@ -2683,6 +2683,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("namespaces.role_bindings.create", "RoleBindingView"),
     ("namespaces.role_bindings.revoke", "RoleBindingView"),
+    ("namespaces.keys.rewrap", "KeyRewrapStepResult"),
     ("namespaces.backup_policies.create", "BackupPolicyCreated"),
     (
         "namespaces.backup_policies.verify",

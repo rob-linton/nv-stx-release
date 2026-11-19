@@ -357,6 +357,7 @@ pub(crate) fn admin_apply(
         audit_commit_order: appended.seq,
         committed_unix_ms: d.committed_unix_ms,
         resource_id: node.to_vec(),
+        answer: Vec::new(),
     };
     writes.push((
         read.idem.0.to_vec(),

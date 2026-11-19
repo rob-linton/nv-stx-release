@@ -248,6 +248,15 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          slice 11",
     ),
+    // S4.3 slices (a)+(b): one key-rewrap step, cluster authority only
+    allow(
+        Registry,
+        "namespaces.keys.rewrap",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
     // S6.23 M9-2/M9-2b: the S/membership rows are cluster authority only (421 on agent.mgmt, INV-MGT-03), reachable
     // through `api call --authority cluster` (#2591/#2764) until S2.19 slice 11 adds their verbs
     allow(

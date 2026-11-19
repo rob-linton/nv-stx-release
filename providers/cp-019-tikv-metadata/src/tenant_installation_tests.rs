@@ -368,6 +368,7 @@ fn s27_s42b_a_key_committed_on_the_limits_route_is_reused_on_the_install_route()
             audit_commit_order: 1,
             committed_unix_ms: 1_800_000_000_000,
             resource_id: Vec::new(),
+            answer: Vec::new(),
         });
     let key = AdminIdempotencyKey {
         actor_id: *actor(ROOT_A).as_bytes(),

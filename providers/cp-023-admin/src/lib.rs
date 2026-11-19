@@ -12,6 +12,9 @@
 pub mod billing;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
+/// S4.3 slices (a)+(b): `POST /v1/namespaces/{namespace_id}/keys/{key_id}/rewrap`, one bounded rewrap step (CP-019
+/// decides and runs it).
+pub mod keys_rewrap;
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;

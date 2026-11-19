@@ -139,6 +139,8 @@ pub const CODES: &[(u32, &str)] = &[
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S4.3 slices (a)+(b): the key-rewrap step (the XO's number register)
+    (139, "namespaces.keys.rewrap"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

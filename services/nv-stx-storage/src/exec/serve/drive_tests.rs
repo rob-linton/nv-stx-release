@@ -718,6 +718,46 @@ impl ReadSnapshot for Snap {
         });
         std::future::ready(out)
     }
+    /// (S4.3 slices (a)+(b)) The census page read over the copied rows: the range builder's bounds, then the page
+    /// builder's checks and decode, as CP-019's.
+    fn scan_directory_census(
+        &mut self,
+        part: nv_stx_metadata::authority::CensusPart,
+        after: Option<nv_stx_metadata::authority::CensusCursor>,
+        limit: u32,
+    ) -> impl Future<Output = Result<nv_stx_metadata::authority::CensusPage, MdError>> + Send {
+        use nv_stx_metadata::authority::Record as _;
+        use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+        let out = nv_stx_metadata::authority::directory_census_range(
+            &self.scope,
+            part,
+            after.as_ref(),
+            limit,
+            std::time::Instant::now(),
+        )
+        .and_then(|range| {
+            let pairs = self
+                .rows
+                .range(range.start..range.end)
+                .take(limit as usize)
+                .map(|(k, (_, body))| (k.clone(), body.clone()))
+                .collect();
+            nv_stx_metadata::authority::directory_census_page(
+                &self.scope,
+                part,
+                pairs,
+                limit,
+                |_, body| {
+                    RecordDirectoryEntry::decode_body(body, RecordDirectoryEntry::SCHEMA_VERSION)
+                        .map(|record| Versioned {
+                            record,
+                            revision: 1,
+                        })
+                },
+            )
+        });
+        std::future::ready(out)
+    }
 }
 
 impl SnapshotSource for Snaps {

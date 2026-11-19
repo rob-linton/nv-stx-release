@@ -1179,3 +1179,7 @@ mod role_binding_admin;
 // S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
 #[path = "namespace_authz_tests.rs"]
 mod namespace_authz;
+
+// S4.3 slices (a)+(b): the key-rewrap step's decision, admit and finish (purpose 48), on these fixtures
+#[path = "key_rewrap_tests.rs"]
+mod key_rewrap;

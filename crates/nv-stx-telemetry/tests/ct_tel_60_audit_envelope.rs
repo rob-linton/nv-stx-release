@@ -759,6 +759,12 @@ impl Flat {
                     f.t(&format!("{p}first_grant"), x.first_grant);
                     f.u(&format!("{p}not_after_ns"), x.not_after_ns);
                 }
+                Some(Details::MgtNamespaceKeyRewrapStep(x)) => {
+                    let p = f.m("details.mgt_namespace_key_rewrap_step");
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}key_id"), &x.key_id);
+                    f.u(&format!("{p}to_version"), x.to_version);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {

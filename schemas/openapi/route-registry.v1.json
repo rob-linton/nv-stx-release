@@ -19,7 +19,8 @@
     "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
     "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
     "ingress_group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
-    "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+    "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+    "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
     {
@@ -2398,6 +2399,32 @@
         "summary": "Grant a principal of the tenant a built-in namespace role on this namespace (S4.7 slice 5; SEAM-14 §3.9 roles namespace.admin and namespace.key-admin; SEAM-03 NamespaceRoleBinding 0x43; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only. The tenant's root alone may call it (403 otherwise); the principal must be Active and homed in the tenant (404 otherwise); a namespace holds at most 255 bindings in its lifetime, revoked ones included (409 MD_BOUND_EXCEEDED). Every grant advances the namespace policy generation. Idempotency-Key is required",
         "success": { "status": 201, "description": "The binding as recorded: its ID, state active and revision 1" },
         "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.keys.rewrap",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/keys/{key_id}/rewrap",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.keys.rewrap" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 256 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 139,
+      "request_schema": "KeyRewrapStep",
+      "response_schema": "KeyRewrapStepResult",
+      "openapi": {
+        "summary": "One synchronous, bounded step of rewrapping this namespace's key to a newer version (S4.3 slices (a)+(b); SEAM-15 KeyId; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system principal or another tenant's is refused with nothing rewrapped (403 AUZ_DENIED, or the concealed 404 for a namespace of another tenant); who may call it (the namespace.key-admin action) is decided by CP-019 in the step's own transaction. The body is exactly {\"to_version\": <integer ≥ 1>}, at most 256 bytes (413 ERR_LIMIT_EXCEEDED above it, before any dispatch); any other shape, a to_version of 0 or a malformed key_id is 422 MGT_FIELD_INVALID. Each step rewraps at most 8 object versions (SupersedingEnvelope rows only; no stored byte changes) and answers how many records it rewrapped, how many it refused by reason, how many are outstanding and whether the rewrap is complete; the caller repeats the step until complete. A key_id that is no key of this namespace is the concealed 404, and a to_version other than the key's current Active version is 412 ERR_REVISION_CONFLICT, both before any rewrap work. The step's T1 audit row commits with its admission, before any rewrap work; a replay of the same Idempotency-Key answers the stored result, and one while that step is in progress is 503 MD_CONFLICT. Idempotency-Key is required",
+        "success": { "status": 200, "description": "The step's counts: rewrapped, refused by error code, outstanding, and whether the key's rewrap to to_version is complete" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 500, 501, 503, 504]
       }
     },
     {
