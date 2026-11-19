@@ -1,0 +1,21 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.12.1 and §3.24 `LevelCarry` (administrative family 0x18, tenant scope) value body v1, schema_id 0x1906
+// (OD-BIL-12). Key tuple after the family byte: `namespace_id`, `bucket_id`, `principal_id` (zero if anonymous),
+// `meter_ordinal:u16` (schemas/records/bil/families.v1.toml). One row per level series (`storage.*` meters): the level
+// L_open at the start of the next interval to close. The closer adds L_open × (t1 − t0) to that interval's
+// IntervalUsage and writes L_close = L_open + Σ δ with `through_interval_start_ms` = t0, compare-and-swap in the same
+// commit, so a partial close resumes (INV-BIL-39: exact i128 integration). Rust: `nv_stx_billing::records`.
+//
+// Rules (`nv_stx_billing::records::decode_level_carry`, refusals are MD_VALUE_MALFORMED): `principal_kind` is
+// 1 principal or 2 anonymous (the key has no kind); `through_interval_start_ms` <= i64::MAX.
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message LevelCarry {
+  sint64 level = 1;                          // the level in the meter's base unit (IntervalUsage.level_delta's type)
+  uint32 principal_kind = 2;                 // 1 principal, 2 anonymous
+  uint64 through_interval_start_ms = 3;      // the last interval integrated into this level (UTC epoch ms)
+}

@@ -1,7 +1,8 @@
-//! Intake ledger record bodies v1 (SEAM-25 §3.11, §3.12.1, §3.24): the value bodies of the administrative families
-//! `0x14` IntakeCursor, `0x15` UsageBatch, `0x16` IntervalUsage and `0x1A` GapRecord, hand-written with prost from
-//! `schemas/records/bil/{intake-cursor,usage-batch,interval-usage,gap-record}.v1.proto` (field numbers and types are
-//! those files'), with an `encode_*` and a `decode_*` per body that apply the files' rules.
+//! Intake ledger record bodies v1 (SEAM-25 §3.11, §3.12, §3.24): the value bodies of the administrative families
+//! `0x14` IntakeCursor, `0x15` UsageBatch, `0x16` IntervalUsage, `0x17` IntervalStatus, `0x18` LevelCarry and `0x1A`
+//! GapRecord, hand-written with prost from `schemas/records/bil/{intake-cursor,usage-batch,interval-usage,
+//! interval-status,level-carry,gap-record}.v1.proto` (field numbers and types are those files'), with an `encode_*` and
+//! a `decode_*` per body that apply the files' rules.
 //!
 //! - `schema_id`s are this seam's `0x19xx` range (SEAM-25 OD-BIL-12: `0x1900`-`0x19FF`, seam number as high byte), from
 //!   `0x1901` up (the first allocation of a range is `xx01`, as SEAM-03's `0x0301` and SEAM-21's `0x1501`).
@@ -29,6 +30,10 @@ pub const USAGE_BATCH_SCHEMA_ID: u16 = 0x1902;
 pub const INTERVAL_USAGE_SCHEMA_ID: u16 = 0x1903;
 /// `schema_id` of the `GapRecord` body (SEAM-25 OD-BIL-12).
 pub const GAP_RECORD_SCHEMA_ID: u16 = 0x1904;
+/// `schema_id` of the `IntervalStatus` body (SEAM-25 OD-BIL-12).
+pub const INTERVAL_STATUS_SCHEMA_ID: u16 = 0x1905;
+/// `schema_id` of the `LevelCarry` body (SEAM-25 OD-BIL-12).
+pub const LEVEL_CARRY_SCHEMA_ID: u16 = 0x1906;
 /// `schema_version` of every body in this module.
 pub const SCHEMA_VERSION: u16 = 1;
 /// The SEAM-03 value bound every body stays under.
@@ -40,6 +45,24 @@ pub const ROWS_DIGEST_LEN: usize = 32;
 pub const CURSOR_KIND_PARTITION: u32 = 1;
 /// `cursor_kind` of a producer-epoch cursor (§3.11).
 pub const CURSOR_KIND_PRODUCER: u32 = 2;
+/// `cursor_kind` of the namespace's closer cursor (§3.12.2): empty `cursor_key`, `last_interval_end_ms` = closed-through.
+pub const CURSOR_KIND_CLOSER: u32 = 3;
+
+/// `IntervalStatus.state` codes (§3.12.2).
+pub mod interval_state {
+    pub const OPEN: u32 = 1;
+    pub const CLOSING: u32 = 2;
+    pub const CLOSED: u32 = 3;
+    pub const CLOSED_WITH_GAPS: u32 = 4;
+}
+
+/// `IntervalStatus.reasons` codes (§3.12.2); append-only, never 0, listed in ascending order.
+pub mod close_reason {
+    pub const GAP: u32 = 1;
+    pub const PRODUCER_SILENT: u32 = 2;
+    pub const RECONCILIATION_NOT_RUN: u32 = 3;
+    pub const TIME_UNQUALIFIED: u32 = 4;
+}
 
 /// `GapRecord.reason` codes (§3.11 table order, then §3.24's overflow); append-only, never 0.
 pub mod gap_reason {
@@ -148,6 +171,93 @@ pub struct GapRecord {
     pub producer_id: Vec<u8>,
     #[prost(fixed64, tag = "6")]
     pub boot_epoch: u64,
+}
+
+/// `0x17` IntervalStatus.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct IntervalStatus {
+    /// [`interval_state`].
+    #[prost(uint32, tag = "1")]
+    pub state: u32,
+    /// [`close_reason`] codes, strictly ascending.
+    #[prost(uint32, repeated, tag = "2")]
+    pub reasons: Vec<u32>,
+    /// `read_time.lower_ms` the decision used; 0 = none.
+    #[prost(int64, tag = "3")]
+    pub barrier_time_ms: i64,
+    /// SEAM-06 `TimeQuality` of that read time (1 Qualified, 3 test clock); 0 = none.
+    #[prost(uint32, tag = "4")]
+    pub time_quality: u32,
+    /// Some applied evidence of the interval was not `Qualified`.
+    #[prost(bool, tag = "5")]
+    pub evidence_unqualified: bool,
+    /// Closed on the development test clock.
+    #[prost(bool, tag = "6")]
+    pub development_clock: bool,
+    /// The interval is a development-run interval.
+    #[prost(bool, tag = "7")]
+    pub development_interval: bool,
+    /// Set iff the state is Closed or ClosedWithGaps.
+    #[prost(int64, tag = "8")]
+    pub closed_at_ms: i64,
+}
+
+/// `0x18` LevelCarry.
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct LevelCarry {
+    /// The level at the start of the next interval to close (the `IntervalUsage.level_delta` type).
+    #[prost(sint64, tag = "1")]
+    pub level: i64,
+    /// `PRINCIPAL_KIND_PRINCIPAL` or `PRINCIPAL_KIND_ANONYMOUS` (the key's anonymous principal is the zero ID).
+    #[prost(uint32, tag = "2")]
+    pub principal_kind: u32,
+    /// The last interval whose integral this level was carried through.
+    #[prost(uint64, tag = "3")]
+    pub through_interval_start_ms: u64,
+}
+
+/// The namespace's closer cursor (`IntakeCursor` kind 3, empty `cursor_key`, §3.12.2): every interval ending at or
+/// before `closed_through_ms` is closed.
+///
+/// Not a [`CursorKey`] variant yet: CP-023's intake matches `CursorKey` exhaustively, so the variant lands with the
+/// closer that reads it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CloserCursor {
+    /// End of the last closed interval (UTC epoch ms).
+    pub closed_through_ms: i64,
+}
+
+impl CloserCursor {
+    /// The key's `cursor_kind:u8`.
+    pub const KIND: u8 = 3;
+    /// The key's `cursor_key:esc` raw bytes: empty.
+    pub const KEY: [u8; 0] = [];
+
+    /// The stored body.
+    #[must_use]
+    pub const fn to_record(&self) -> IntakeCursor {
+        IntakeCursor {
+            cursor_kind: CURSOR_KIND_CLOSER,
+            last_applied_order: 0,
+            last_applied_seq: 0,
+            last_interval_end_ms: self.closed_through_ms,
+            r#final: false,
+        }
+    }
+
+    /// From a stored body.
+    ///
+    /// # Errors
+    /// A body of another kind or one that breaks [`check_intake_cursor`].
+    pub fn from_record(c: &IntakeCursor) -> Result<CloserCursor, RecordError> {
+        check_intake_cursor(c)?;
+        if c.cursor_kind != CURSOR_KIND_CLOSER {
+            return Err(RecordError("not a closer cursor"));
+        }
+        Ok(CloserCursor {
+            closed_through_ms: c.last_interval_end_ms,
+        })
+    }
 }
 
 /// The key of an `IntervalUsage` row after the namespace (§3.24 `0x16`, minus `namespace_id`, which the caller adds),
@@ -296,8 +406,77 @@ pub fn check_intake_cursor(c: &IntakeCursor) -> Result<(), RecordError> {
             }
             Ok(())
         }
+        CURSOR_KIND_CLOSER => {
+            if c.last_applied_order != 0 || c.last_applied_seq != 0 || c.r#final {
+                return Err(RecordError("intake fields on the closer cursor"));
+            }
+            if c.last_interval_end_ms < 0 {
+                return Err(RecordError("a closer cursor before the epoch"));
+            }
+            Ok(())
+        }
         _ => Err(RecordError("unknown cursor_kind")),
     }
+}
+
+/// The file's rules on an `IntervalStatus`.
+///
+/// # Errors
+/// [`RecordError`].
+pub fn check_interval_status(s: &IntervalStatus) -> Result<(), RecordError> {
+    use interval_state::{CLOSED, CLOSED_WITH_GAPS, OPEN};
+    if !(OPEN..=CLOSED_WITH_GAPS).contains(&s.state) {
+        return Err(RecordError("unknown interval state"));
+    }
+    if s.reasons
+        .iter()
+        .any(|r| !(close_reason::GAP..=close_reason::TIME_UNQUALIFIED).contains(r))
+    {
+        return Err(RecordError("unknown close reason"));
+    }
+    if s.reasons.windows(2).any(|w| matches!(w, [a, b] if a >= b)) {
+        return Err(RecordError("reasons are not strictly ascending"));
+    }
+    if s.state == CLOSED && !s.reasons.is_empty() {
+        return Err(RecordError("a Closed interval with reasons"));
+    }
+    if s.state == CLOSED_WITH_GAPS && s.reasons.is_empty() {
+        return Err(RecordError("ClosedWithGaps without a reason"));
+    }
+    let closed = matches!(s.state, CLOSED | CLOSED_WITH_GAPS);
+    if closed != (s.closed_at_ms != 0) {
+        return Err(RecordError(
+            "closed_at_ms is set iff the interval is closed",
+        ));
+    }
+    if s.closed_at_ms < 0 || s.barrier_time_ms < 0 {
+        return Err(RecordError("a time before the epoch"));
+    }
+    if s.time_quality > 3 {
+        return Err(RecordError("time_quality outside 0..=3"));
+    }
+    // SEAM-25 INV-BIL-33: a development-clock label only on test-clock time (owner ruling R3 revised)
+    if s.development_clock && s.time_quality != 3 {
+        return Err(RecordError("development_clock without the test clock"));
+    }
+    Ok(())
+}
+
+/// The file's rules on a `LevelCarry`.
+///
+/// # Errors
+/// [`RecordError`].
+pub fn check_level_carry(c: &LevelCarry) -> Result<(), RecordError> {
+    if !matches!(
+        c.principal_kind,
+        PRINCIPAL_KIND_PRINCIPAL | PRINCIPAL_KIND_ANONYMOUS
+    ) {
+        return Err(RecordError("unknown principal_kind"));
+    }
+    if i64::try_from(c.through_interval_start_ms).is_err() {
+        return Err(RecordError("through_interval_start_ms above i64::MAX"));
+    }
+    Ok(())
 }
 
 /// The file's rules on a `UsageBatch` (and each row).
@@ -465,6 +644,20 @@ codec!(
     encode_gap_record,
     decode_gap_record,
     "GapRecord"
+);
+codec!(
+    IntervalStatus,
+    check_interval_status,
+    encode_interval_status,
+    decode_interval_status,
+    "IntervalStatus"
+);
+codec!(
+    LevelCarry,
+    check_level_carry,
+    encode_level_carry,
+    decode_level_carry,
+    "LevelCarry"
 );
 
 impl UsageBatch {
