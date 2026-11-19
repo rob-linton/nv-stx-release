@@ -71,7 +71,7 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 145);
+    assert_eq!(toml.len(), 146);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
@@ -222,7 +222,7 @@ fn ct_md_04_every_family_key_fixture() {
     assert_eq!(seen, 162, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        145,
+        146,
         "every registered family has a validating key fixture"
     );
 }
