@@ -203,6 +203,16 @@ pub fn route(
             &request, forward,
         )));
     }
+    // S4.20 P1b-3c1: the billing usage read, at the interval the product intake cuts (`Intake::new`, one hour)
+    if request.operation == crate::billing::usage_route::OPERATION {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::billing::usage_route::route(
+                &request,
+                forward,
+                nv_stx_billing::ledger::LedgerInterval::RELEASE,
+            ),
+        ));
+    }
     // S5.8 slice 1 part F: the S/ingress-groups reads
     if crate::ingress_groups::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(

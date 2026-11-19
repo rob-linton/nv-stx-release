@@ -53,7 +53,7 @@ pub const OP_TENANT_USAGE_GET: &str = "tenants.usage.get";
 
 /// The inner operations CP-019 serves for these routes (storage's allowlist rows for CP-023).
 const INNER_TENANT_GET: &str = "metadata.tenant_limits.get";
-const INNER_NAMESPACE_GET: &str = "metadata.namespace_limits.get";
+pub(crate) const INNER_NAMESPACE_GET: &str = "metadata.namespace_limits.get";
 const INNER_NAMESPACE_UPDATE: &str = "metadata.namespace_limits.update";
 /// (S4.2-B) storage's `scc_metadata::limits::OP_TENANT_LIMITS_UPDATE`.
 const INNER_TENANT_UPDATE: &str = "metadata.tenant_limits.update";
@@ -100,7 +100,10 @@ fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
 }
 
 /// The `(tenant, namespace)` a chain names: `[tenant]` for a tenant route, `[tenant, namespace]` for a namespace one.
-fn target_of(chain: &[ScopeRef], namespace: bool) -> Option<([u8; 16], Option<[u8; 16]>)> {
+pub(crate) fn target_of(
+    chain: &[ScopeRef],
+    namespace: bool,
+) -> Option<([u8; 16], Option<[u8; 16]>)> {
     let id = |s: &ScopeRef, kind: ScopeKind| {
         let b = <[u8; 16]>::try_from(s.id.as_slice()).ok()?;
         (s.kind == kind as i32 && b != [0; 16]).then_some(b)
@@ -120,7 +123,10 @@ fn target_of(chain: &[ScopeRef], namespace: bool) -> Option<([u8; 16], Option<[u
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` when fields 3 and 4 are absent or disagree (a host defect); `AUZ_DENIED` for a principal of
 /// another tenant or of the system.
-fn caller_in(request: &DispatchRequest, tenant: &[u8; 16]) -> Result<PrincipalContext, ErrorCode> {
+pub(crate) fn caller_in(
+    request: &DispatchRequest,
+    tenant: &[u8; 16],
+) -> Result<PrincipalContext, ErrorCode> {
     let authority = request
         .authority
         .as_ref()

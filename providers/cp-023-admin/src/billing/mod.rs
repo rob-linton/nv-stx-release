@@ -1,5 +1,6 @@
 //! CP-023 billing (SEAM-25): the pure [`model`] (no I/O, no clock, no float) and (S4.20 P1b-3b2) the host tick's
-//! [`intake`] over storage's generic provider-record operations; the closer and the `/billing/*` handlers come later.
+//! [`intake`] over storage's generic provider-record operations, and (P1b-3c1) the first `/billing/*` handler, the
+//! provisional [`usage_route`]; the closer and the other handlers come later.
 // SEAM-25 INV-BIL-06: billing code holds no floating-point type or arithmetic (CT-BIL-01)
 #![deny(
     clippy::float_arithmetic,
@@ -9,3 +10,4 @@
 
 pub mod intake;
 pub mod model;
+pub mod usage_route;

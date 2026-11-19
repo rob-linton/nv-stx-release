@@ -468,6 +468,23 @@ fn fake_with(namespaces: &[([u8; 16], [u8; 16])]) -> Fake {
     f
 }
 
+/// Every stored row: whole key -> (body, revision).
+pub(crate) type StoredRows = BTreeMap<Vec<u8>, (Vec<u8>, u64)>;
+
+/// (S4.20 P1b-3c1) What one tick writes for `(TA, NA)` over [`skipped_seq`] plus a 100-byte lifecycle delta, at the
+/// 60 s development interval, as the usage route's ALLOW test reads it back: every stored row (whole key -> (body,
+/// revision)), the tenant and the namespace. Its IntervalUsage rows are READS at `T0 + 1 min` and `T0 + 3 min` and
+/// STORAGE at `T0`; its GapRecords are producer-restart gaps under the lent IDs.
+pub(crate) fn intake_written() -> (StoredRows, [u8; 16], [u8; 16]) {
+    let f = fake_with(&[(TA, NA)]);
+    skipped_seq(&f);
+    f.m.borrow_mut().push(NA, 1, lifecycle(100));
+    let r = run(&f, &mut intake(), &lent(1, 16));
+    assert_eq!(r.conflicts, 0);
+    let rows = f.m.borrow().rows.clone();
+    (rows, TA, NA)
+}
+
 /// P1 epoch 1 seq 1, a skipped seq 2 (seq 3 arrives), then epoch 2 seq 1: the plan records gaps.
 fn skipped_seq(f: &Fake) {
     let mut m = f.m.borrow_mut();

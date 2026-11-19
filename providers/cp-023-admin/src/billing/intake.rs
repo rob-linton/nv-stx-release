@@ -1008,4 +1008,4 @@ fn encode_gap(g: &GapRecord) -> Result<Vec<u8>, Halt> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
