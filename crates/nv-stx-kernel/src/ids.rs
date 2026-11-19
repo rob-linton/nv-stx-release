@@ -233,10 +233,12 @@ pub enum Kms {}
 ///
 /// DENY: a non-kernel kind outside the pilot pair is refused by the type, here the tenant's 0x0001 and the namespace's
 /// 0x0002 (in every build without the kernel feature `bootstrap-mint`, which admits exactly that pair for the
-/// first-tenant funnel [`crate::bootstrap`]; P9 9b-2, nv-stx's SEAM-02 ruling):
+/// first-tenant funnel [`crate::bootstrap`]; P9 9b-2, nv-stx's SEAM-02 ruling). (S3.6 slice 1a, nv-stx's Q1 ruling) The
+/// tenant's 0x0001 is also admitted under the kernel feature `tenant-create-mint`, for the tenant-create funnel
+/// [`crate::tenant_create`] alone; the namespace's 0x0002 is not:
 ///
 #[cfg_attr(
-    not(feature = "bootstrap-mint"),
+    not(any(feature = "bootstrap-mint", feature = "tenant-create-mint")),
     doc = "```compile_fail,E0277
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_types::DomainError;
@@ -247,8 +249,30 @@ impl IdEntropy for E {
 }
 let _ = ids::mint::<Storage, TenantKind>(&mut E);
 ```
-
-```compile_fail,E0277
+"
+)]
+///
+/// ALLOW, the twin that differs only in the feature: under `tenant-create-mint` the tenant's 0x0001 mints (S3.6 slice
+/// 1a; check-layers still lets only [`crate::tenant_create`] draw it):
+///
+#[cfg_attr(
+    feature = "tenant-create-mint",
+    doc = "```
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_types::DomainError;
+use nv_stx_types::id::{IdEntropy, TenantKind};
+struct E;
+impl IdEntropy for E {
+    fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+}
+assert!(ids::mint::<Storage, TenantKind>(&mut E).is_ok());
+```
+"
+)]
+///
+#[cfg_attr(
+    not(feature = "bootstrap-mint"),
+    doc = "```compile_fail,E0277
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_types::DomainError;
 use nv_stx_types::id::{IdEntropy, NamespaceKind};
@@ -548,9 +572,10 @@ pub const STORAGE_BOOTSTRAP_ISSUED: &[u16] = &[
     <nv_stx_types::id::NamespaceKind as IdKind>::KIND_CODE,
 ];
 
-#[cfg(feature = "bootstrap-mint")]
+// (S3.6 slice 1a, nv-stx's Q1 ruling) and under `tenant-create-mint`, for the tenant-create funnel's draw alone
+#[cfg(any(feature = "bootstrap-mint", feature = "tenant-create-mint"))]
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::TenantKind {}
-#[cfg(feature = "bootstrap-mint")]
+#[cfg(any(feature = "bootstrap-mint", feature = "tenant-create-mint"))]
 impl IssuedBy<Storage> for nv_stx_types::id::TenantKind {}
 #[cfg(feature = "bootstrap-mint")]
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::NamespaceKind {}
