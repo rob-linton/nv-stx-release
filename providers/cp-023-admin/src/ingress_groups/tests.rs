@@ -543,12 +543,20 @@ fn s58_f_a_bad_stored_answer_is_internal_and_store_refusals_pass_through() {
 }
 
 /// The dispatcher routes both operations here and nothing else; the provider's `route` reaches this module for both.
+/// (S5.8 slice 2) The PUT's operation is served too; nothing else is.
 #[test]
 fn s58_f_both_operations_are_served() {
     assert!(serves(OP_GET) && serves(OP_FRONTEND_CONFIG));
-    assert!(!serves("system.ingress_groups.update") && !serves("system.ingress_groups"));
+    assert!(serves(OP_UPDATE) && OP_UPDATE == "system.ingress_groups.update");
+    assert!(!serves("system.ingress_groups.delete") && !serves("system.ingress_groups"));
     let fwd = Fwd::answering(ok(&stored(GROUP)));
     let body = prost::Message::encode_to_vec(&request(OP_GET));
     let out = crate::provider::route(1, dispatch::METHOD_ROUTE, &body, &fwd).unwrap();
     assert_eq!(dispatch::decode_response(&out).unwrap().status, 200);
 }
+
+/// S5.8 slice 2 part E: the PUT body parser, over this module's slice-1 groups.
+mod put_tests;
+
+/// S5.8 slice 2 part E: the PUT route, over the parser and a stand-in CP-019.
+mod put_route_tests;

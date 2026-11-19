@@ -19,7 +19,9 @@
 //!    check, the replay, the pin and the one transaction with the binding, its events, its T1 audit row
 //!    (`ext.binding.created`, action 107) and its idempotency record.
 //!
-//! A commit or a replay answers 201 `{"binding_id","generation":"1"}` with ETag 1 and the T1 row's `AuditRef`.
+//! A commit or a replay answers 201 `{"binding_id","generation":"1","effective_state"}` with ETag 1 and the T1 row's
+//! `AuditRef`; `effective_state` is `active` or `pending` on a create, the stored binding's state (its live row) on a
+//! replay.
 //!
 //! S2.7 task 3 slice 3: `metadata.plugin_bindings.enable` and `.disable`, the owner's
 //! `POST …/plugin-bindings/{plugin_binding_id}/enable` and `/disable`, take the same steps ([`change_input`], then the
@@ -33,7 +35,9 @@
 
 use nv_stx_cp_019_tikv_metadata::plugin_binding::ChangeAudit;
 use nv_stx_errors::{ErrorCode, err};
-use nv_stx_metadata::records::plugin_binding::{HookMode, PluginBinding, Subscription};
+use nv_stx_metadata::records::plugin_binding::{
+    EffectiveState, HookMode, PluginBinding, Subscription,
+};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind};
 use nv_stx_types::id::{BindingId, BucketId, InstallationId};
 
@@ -54,6 +58,30 @@ pub(crate) const RESOLVED_HOOKS: [u32; 3] = [
     crate::exec::binding_gate::PRE_PUBLISH,
     crate::exec::binding_gate::GET_ADMIT,
 ];
+
+/// (S3.3) The 201 body (`PluginBindingCreated`): the binding's ID, its generation as a JSON decimal string, and its
+/// SEAM-16 §3.7.3 effective state in lowercase, so a caller can tell an Active binding from a Pending one.
+pub(crate) fn created_body(
+    binding: BindingId,
+    generation: u64,
+    effective: EffectiveState,
+) -> Vec<u8> {
+    let state = match effective {
+        EffectiveState::Pending => "pending",
+        EffectiveState::Active => "active",
+        EffectiveState::Draining => "draining",
+        EffectiveState::Cancelling => "cancelling",
+        EffectiveState::Suspended => "suspended",
+        EffectiveState::Disabled => "disabled",
+        // a stored binding with no state is refused by `PluginBinding::effective`; never reached
+        EffectiveState::Unspecified => "pending",
+    };
+    format!(
+        "{{\"binding_id\":\"{}\",\"generation\":\"{generation}\",\"effective_state\":\"{state}\"}}",
+        binding.to_text()
+    )
+    .into_bytes()
+}
 
 /// (S2.7 3e) The first subscribed hook the binding resolver does not run ([`RESOLVED_HOOKS`]), if any.
 pub(crate) fn unresolved_hook(subscriptions: &[Subscription]) -> Option<u32> {
@@ -364,14 +392,17 @@ pub(super) fn answer(
                 audit.commit_order = c.audit.commit_order,
                 "SCC binding create: 0x80 binding committed with its T1 audit row and idempotency record"
             );
-            ok_answer(
+            let mut answer = ok_answer(
                 201,
                 scope,
                 c.binding,
                 c.generation,
                 c.audit,
                 c.audit_event_id,
-            )
+            );
+            // (S3.3) a create's body also names the binding's effective state
+            answer.body = created_body(c.binding, c.generation, c.effective);
+            answer
         }
         Err(e) => refusal_answer(e, id, commit),
     }
