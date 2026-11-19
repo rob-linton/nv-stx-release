@@ -33,6 +33,7 @@ const BODIES: &[(&str, u16)] = bodies![
     budget_grant::BudgetGrant,
     budget_grant::GrantInstance,
     cluster_bootstrap::ClusterBootstrap,
+    system_first_grant::SystemFirstGrant,
     cluster_membership::ClusterMembership,
     cluster_session::ClusterSessionRecord,
     cluster_session::CredentialHashIndexRecord,

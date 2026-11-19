@@ -167,6 +167,10 @@ impl Mem {
     pub(crate) fn insert_value(&self, key: Vec<u8>, bytes: Vec<u8>) {
         self.rows.lock().unwrap().insert(key, bytes);
     }
+    /// (S4.2-C) Drops the row at `key` (a fixture losing a row no CP-019 writer deletes).
+    pub(crate) fn remove_value(&self, key: &[u8]) {
+        self.rows.lock().unwrap().remove(key);
+    }
     pub(crate) fn begins(&self) -> usize {
         self.begins.load(Ordering::SeqCst)
     }
@@ -609,11 +613,12 @@ impl MetadataAuthority for Mem {
             f(self);
         }
         // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
-        // `TikvTxn` does, even on an ungated store; (S4.19 T3) so does every BudgetGrantAdmin transaction; other
-        // scopes are gated only on a `Mem::gated` store
+        // `TikvTxn` does, even on an ungated store; (S4.19 T3) so does every BudgetGrantAdmin transaction and (S4.2-C)
+        // the System grant's; other scopes are gated only on a `Mem::gated` store
         let gate = if self.gated
             || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
             || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::BudgetGrantAdmin
+            || nv_stx_metadata::admin_audit::is_system_role_binding_admin(scope)
         {
             Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
         } else {
