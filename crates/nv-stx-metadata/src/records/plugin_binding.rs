@@ -413,9 +413,12 @@ impl PluginBinding {
         if (effective == EffectiveState::Suspended) != reason.is_some() {
             return Err(bad("reason disagrees with effective_state"));
         }
+        // R22 (#2685 L1, XO MAJOR): a Suspended binding the owner disabled keeps its suspension and reason (desired
+        // Disabled with Drain), so a later enable still finds it suspended; only the host clears a suspension
         let ok = match effective {
-            EffectiveState::Pending | EffectiveState::Active | EffectiveState::Suspended => {
-                desired == DesiredState::Enabled
+            EffectiveState::Pending | EffectiveState::Active => desired == DesiredState::Enabled,
+            EffectiveState::Suspended => {
+                desired == DesiredState::Enabled || mode == Some(DisableMode::Drain)
             }
             EffectiveState::Draining => mode == Some(DisableMode::Drain),
             EffectiveState::Cancelling => mode == Some(DisableMode::Cancel),

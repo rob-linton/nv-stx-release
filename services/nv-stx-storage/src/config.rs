@@ -278,9 +278,9 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "one_sync_audit_reserve_default")]
     one_sync_audit_reserve_events: u64,
-    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): only a data-path build
-    /// (`bed-config-source`) accepts `[billing]` (every other build: unknown key, exit 78); absent or `false` is off.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): every `data-path` build accepts
+    /// `[billing]` since S4.19 (every other build: unknown key, exit 78); absent takes [`metering_enabled_default`].
+    #[cfg(feature = "data-path")]
     #[serde(default)]
     billing: BillingValues,
     /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
@@ -368,20 +368,38 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     Some(p)
 }
 
-/// `[billing]` (bed only, `bed-config-source` builds): SEAM-25's node switches.
-#[cfg(feature = "bed-config-source")]
-#[derive(Debug, Default, Deserialize)]
+/// `[billing]` (`data-path` builds): SEAM-25's node switches.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BillingValues {
-    /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
-    /// development-only lifecycle evidence (retained for the registered `cp023.metering` consumer, which nothing reads
-    /// yet; one WARN at start).
-    #[serde(default)]
+    /// SEAM-25 §3.22.4 `metering_enabled`: absent takes [`metering_enabled_default`] (off in every build until CP-023's
+    /// intake lands). `true` writes lifecycle evidence, retained for the registered `cp023.metering` consumer until CP-023's
+    /// intake reads it (one WARN at start).
+    #[serde(default = "metering_enabled_default")]
     metering_enabled: bool,
 }
 
+#[cfg(feature = "data-path")]
+impl Default for BillingValues {
+    fn default() -> Self {
+        Self {
+            metering_enabled: metering_enabled_default(),
+        }
+    }
+}
+
+/// (S4.19) The metering switch when `[billing] metering_enabled` is absent: off in every build. The XO's ruling of
+/// 19 November 2026: until CP-023's intake reads the evidence, the registered `cp023.metering` consumer holds each
+/// outbox partition's trim at its first unread event, so a default-on node's outbox would grow without bound. Plan
+/// #2861's default on lands with that intake (S4.20).
+#[cfg(feature = "data-path")]
+const fn metering_enabled_default() -> bool {
+    false
+}
+
 /// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
 
 /// `[membership]` (`data-path` builds): T of the release observer in every one (S6.23 L1), and the S6.23 C1 writer
@@ -2106,9 +2124,9 @@ pub(crate) struct StorageConfig {
     /// WP-M0-20 task 4c: the data-KMS storage's key provider dials ([`KMS_KEY`]); `None` keeps the provider `Absent`.
     #[cfg(feature = "data-path")]
     pub(crate) kms: Option<KmsConfig>,
-    /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
-    /// metering evidence.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.25 item 1(b), S4.19: `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` writes no metering
+    /// evidence. Absent: off in every build ([`metering_enabled_default`]).
+    #[cfg(feature = "data-path")]
     pub(crate) metering_enabled: bool,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
@@ -2830,7 +2848,7 @@ fn parse_inner(
         ec_provider,
         #[cfg(feature = "data-path")]
         kms: kms_config(v.kms.as_ref())?,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(feature = "provider-cp-018")]
         cp018_provider,
