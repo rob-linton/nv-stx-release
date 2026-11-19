@@ -320,6 +320,8 @@ message AuditDetails {
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
     ExtBindingCreated ext_binding_created = 524300;                   // 0x0008000C, SEAM-16 (S2.7 task 3)
     ExtTenantInstallationCreated ext_tenant_installation_created = 524301; // 0x0008000D, SEAM-16 (S2.7 task 3)
+    ExtBindingEnabled ext_binding_enabled = 524302;                   // 0x0008000E, SEAM-16 (S2.7 task 3 slice 3)
+    ExtBindingDisabled ext_binding_disabled = 524303;                 // 0x0008000F, SEAM-16 (S2.7 task 3 slice 3)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
@@ -966,6 +968,10 @@ enum TopMembershipStatus {
                                                 // rules as DECLARED
   TOP_MEMBERSHIP_STATUS_REMOVED = 5;            // S6.23 M9-2b (R28): a cluster administrator removed the member; field
                                                 // rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_SEEDED = 6;             // SKEW-STALE-READ (R38): a product node created the record from its
+                                                // catalog's holders[] (action 133, system actor); field rules as DECLARED
+  TOP_MEMBERSHIP_STATUS_SELF_ADDED = 7;         // SKEW-STALE-READ (R38): a product node added its own entry (action
+                                                // 134, system actor); field rules as DECLARED
 }
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
@@ -1115,6 +1121,30 @@ message ExtTenantInstallationCreated {
   bytes allowed_hooks = 4;                      // 1..=26 bytes, one SEAM-16 hook code (1..=27) each, strictly
                                                 // increasing (packed: §3.5 has no repeated field)
   uint64 generation = 5;                        // >= 1 (1 at create)
+}
+
+// ext.binding.enabled (0x0008000E, S2.7 task 3 slice 3): a bucket's plugin binding enabled in the CP-019 transaction that
+// wrote it (or found already enabled at that state, when the generations are unchanged and from_state = to_state). The
+// bucket is the envelope's target, never a details field. IDs, digest, codes and generations only.
+message ExtBindingEnabled {
+  bytes binding_id = 1;                         // 16 B, the SEAM-02 BindingId, never all-zero
+  bytes installation_id = 2;                    // 16 B, the tenant installation it pins, never all-zero
+  bytes release_digest = 3;                     // 32 B, the release it pins, never all-zero
+  uint32 from_state = 4;                        // R22's EffectiveState code before, 1..=6
+  uint32 to_state = 5;                          // R22's EffectiveState code after: 1 PENDING or 2 ACTIVE
+  uint64 binding_generation = 6;                // the binding's generation after, >= 1
+  uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
+}
+
+// ext.binding.disabled (0x0008000F, S2.7 task 3 slice 3): a bucket's plugin binding disabled, as ext.binding.enabled.
+message ExtBindingDisabled {
+  bytes binding_id = 1;                         // 16 B, the SEAM-02 BindingId, never all-zero
+  bytes installation_id = 2;                    // 16 B, the tenant installation it pins, never all-zero
+  bytes release_digest = 3;                     // 32 B, the release it pins, never all-zero
+  uint32 from_state = 4;                        // R22's EffectiveState code before, 1..=6
+  uint32 to_state = 5;                          // R22's EffectiveState code after: 3 DRAINING, 4 CANCELLING or 6 DISABLED
+  uint64 binding_generation = 6;                // the binding's generation after, >= 1
+  uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

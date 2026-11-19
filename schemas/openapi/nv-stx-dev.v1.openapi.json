@@ -268,7 +268,7 @@
           "loaded_digest": {"description": "The core the card reported loaded after its restart", "type": "string"},
           "node_id": {"type": "string"},
           "operation_id": {"type": "string"},
-          "state": {"type": "string", "enum": ["desired", "waiting", "downloading", "verifying", "staged", "installing", "active", "failed", "cancelled"]},
+          "state": {"type": "string", "enum": ["desired", "waiting", "downloading", "verifying", "staged", "installing", "active", "installed", "failed", "cancelled"]},
           "updated_at": {"description": "SEAM-17 §3.4 Rfc3339Millis; null when the stored time does not convert", "type": ["string", "null"]},
           "upgrade_id": {"description": "The card's CoreUpgrade operation (op_…), once planned", "type": "string"},
           "upload_id": {"type": "string"},

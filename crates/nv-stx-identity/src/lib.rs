@@ -22,6 +22,8 @@ pub mod endpoint;
 pub mod evidence;
 pub mod floors;
 pub mod keystore;
+// S5.4 P1 (WP-D4-04 task 0): the security-administrator approval of a new verifier member (INV-ID-40)
+pub mod member_approval;
 // P5 of the product data path (XO, 10 November 2026): storage's CP-019 meta-plane credential, checked against P2's bundle
 pub mod meta_identity;
 pub mod names;
@@ -44,4 +46,6 @@ pub mod svcadmit;
 pub mod tls;
 /// The signed trust bundle (§3.4): the product trust root.
 pub mod trust;
+// S5.4 P3 (WP-D4-04 task 2): the root-signed artefact that founds the verifier journal on its first member (§3.17)
+pub mod verifier_bootstrap;
 pub mod verifier_rpc;

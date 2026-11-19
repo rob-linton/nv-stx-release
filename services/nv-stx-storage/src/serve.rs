@@ -84,9 +84,59 @@ impl core::fmt::Display for StartError {
 }
 
 /// S4.2 (h) review M1 option (b): the start-time pass over the switched-off built-in index definitions is refused
-/// (the node does not start) past this long.
-#[cfg(feature = "bed-config-source")]
+/// (the node does not start) past this long; so is the metering consumer's registration (every `data-path` build).
+#[cfg(feature = "data-path")]
 const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// WP-D3-02 task 2 (the bed's start; S4.19: a product start with metering on too): CP-023's mandatory `cp023.metering`
+/// consumer (metering.evidence only) in every partition of `namespaces`, before anything is served, so their evidence
+/// is retained for CP-023; a stored registration is kept. A failure or a timeout refuses the start (fail closed).
+#[cfg(feature = "data-path")]
+pub(crate) async fn register_metering_consumer_at_start<
+    S: crate::exec::metering_consumer::StartRegister,
+>(
+    store: &S,
+    namespaces: &[nv_stx_types::NamespaceScope],
+) -> Result<(), StartError> {
+    let updated_ns = nv_stx_kernel_clock::read()
+        .ok()
+        .and_then(|r| i64::try_from(r.realtime_ns).ok())
+        .unwrap_or(0);
+    let pass = crate::exec::metering_consumer::register_at_start(store, namespaces, updated_ns);
+    match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
+        Ok(Ok(registered)) => {
+            tracing::info!(
+                registered,
+                namespaces = namespaces.len(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer is registered"
+            );
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            tracing::error!(
+                code = %e.code(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer could not be registered; not starting"
+            );
+            Err(StartError::Internal(format!(
+                "metering consumer: not registered ({})",
+                e.code()
+            )))
+        }
+        Err(_) => {
+            tracing::error!(
+                timeout_s = INDEX_START_TIMEOUT.as_secs(),
+                consumer = crate::exec::metering_consumer::CONSUMER,
+                "storage: the metering outbox consumer was not registered in time; not starting"
+            );
+            Err(StartError::Internal(format!(
+                "metering consumer: not registered within {} s",
+                INDEX_START_TIMEOUT.as_secs()
+            )))
+        }
+    }
+}
 
 fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
@@ -951,6 +1001,20 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
+                // S4.19: with `[billing] metering_enabled` on (absent: off until CP-023's intake), CP-023's mandatory
+                // consumer in every namespace of the signed catalog, before anything is served, so the evidence this
+                // node's PUTs write is retained for CP-023's intake; a failure or a timeout refuses the start
+                if cfg.metering_enabled {
+                    let namespaces = match &start.catalog {
+                        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
+                            c.namespaces()
+                        }
+                        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
+                    };
+                    // SEAM-03 INV-MD-05: (owner ruling, S4.19) a start-time registration for the signed catalog's
+                    // namespaces only, each row owner-stamped to its scope by the broker
+                    register_metering_consumer_at_start(authority.authority(), &namespaces).await?;
+                }
                 // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
                 // whose boot its T1 events name (ii-a2)
                 let scc_own = Arc::clone(&own);
@@ -982,6 +1046,10 @@ pub(crate) async fn product_prestart(
                 .with_scrub(cfg.scrub_bytes_per_s)
                 // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
                 .with_release_after(cfg.membership_release_after_ms)
+                // S4.19: `[billing] metering_enabled` (absent: on), one WARN when on, as on the bed
+                .with_metering(crate::exec::route_put::metering_at_start(
+                    cfg.metering_enabled,
+                ))
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -995,6 +1063,8 @@ pub(crate) async fn product_prestart(
                 // fallback: this server refuses every writer-lock acquire (`bench_ack::catalog_fallback`)
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
+                // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
+                let bench = crate::exec::bench_ack::product_reader_only(bench);
                 if let Some(ack) = &bench {
                     // S6.28 L1: group publication, off unless the product key turns it on
                     ack.set_group_publication(cfg.object_meta_group_publication);
@@ -1013,20 +1083,44 @@ pub(crate) async fn product_prestart(
                     )
                     .await
                     .apply(ack);
+                    // SKEW-STALE-READ: a product start keeps no NodeWindow rows: its META reads wait on its membership
+                    // gate (Unread until the first record read), set before the META host serves anything
+                    let weak = Arc::downgrade(ack);
+                    ack.set_windowless(Arc::new(crate::exec::membership::Windowless {
+                        gate: crate::exec::membership::PeerGate::unread(),
+                        flaggable: cfg.object_meta_one_sync,
+                        settled: Arc::new(move || {
+                            weak.upgrade()
+                                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+                        }),
+                    }));
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
                 }
-                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node; no record or no
-                // entry leaves it off: no lease, no fence, no thread. S6.23 L1: a transient read failure is retried
-                // with backoff until the record answers, so a joined node never starts with membership off
+                // SKEW-STALE-READ (P3 slice 1): membership runs on every one-sync product node (it seeds the record or
+                // adds itself); only a Removed entry (or a read error retrying cannot change) leaves it off, and then
+                // every PUT takes two-sync and the read gate stays shut. S6.23 L1: a transient read failure is retried
+                // with backoff until the record answers
                 let declared = bench.is_some()
-                    && crate::exec::membership::product_declared_retrying(
+                    && crate::exec::membership::product_membership_on_retrying(
                         || authority.authority().cluster_membership(),
                         service.issuer.node,
                         crate::product_meta::PD_CONNECT_TIMEOUT,
                     )
                     .await;
-                let e = e.with_bench(bench).with_product_membership(declared);
+                if !declared && let Some(ack) = &bench {
+                    ack.two_sync_process("the ClusterMembership record names this node Removed");
+                }
+                let holders = match &start.catalog {
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
+                        c.holder_nodes()
+                    }
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
+                };
+                let e = e
+                    .with_bench(bench)
+                    .with_product_membership(declared)
+                    .with_product_holders(holders);
                 // S2.7 3e: the plugin releases installed on this node (the helper's `releases/<hex>/` trees), read by
                 // the binding create routes and the binding resolver, which replaces the zero-plugin host here
                 // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
@@ -1425,45 +1519,7 @@ async fn start_and_serve(
         // WP-D3-02 task 2: CP-023's mandatory `cp023.metering` consumer (metering.evidence only) in every partition of
         // the same namespaces, before anything is served, so their evidence is retained for CP-023; a stored
         // registration is kept. A failure or a timeout refuses the start (fail closed)
-        let updated_ns = nv_stx_kernel_clock::read()
-            .ok()
-            .and_then(|r| i64::try_from(r.realtime_ns).ok())
-            .unwrap_or(0);
-        let pass = crate::exec::metering_consumer::register_at_start(
-            b.meta.authority(),
-            &namespaces,
-            updated_ns,
-        );
-        match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
-            Ok(Ok(registered)) => tracing::info!(
-                registered,
-                namespaces = namespaces.len(),
-                consumer = crate::exec::metering_consumer::CONSUMER,
-                "storage: the metering outbox consumer is registered"
-            ),
-            Ok(Err(e)) => {
-                tracing::error!(
-                    code = %e.code(),
-                    consumer = crate::exec::metering_consumer::CONSUMER,
-                    "storage: the metering outbox consumer could not be registered; not starting"
-                );
-                return Err(StartError::Internal(format!(
-                    "metering consumer: not registered ({})",
-                    e.code()
-                )));
-            }
-            Err(_) => {
-                tracing::error!(
-                    timeout_s = INDEX_START_TIMEOUT.as_secs(),
-                    consumer = crate::exec::metering_consumer::CONSUMER,
-                    "storage: the metering outbox consumer was not registered in time; not starting"
-                );
-                return Err(StartError::Internal(format!(
-                    "metering consumer: not registered within {} s",
-                    INDEX_START_TIMEOUT.as_secs()
-                )));
-            }
-        }
+        register_metering_consumer_at_start(b.meta.authority(), &namespaces).await?;
     }
     // step 5
     prepare_pools(cfg)?;
