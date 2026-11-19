@@ -99,18 +99,41 @@ fn keys(v: &Value) -> BTreeSet<String> {
     v.as_object().unwrap().keys().cloned().collect()
 }
 
-/// A JSON success body has exactly the members of its documented schema (a list: `items`, then each item's).
+/// The members `schema` requires.
+fn required(schema: &Value) -> BTreeSet<String> {
+    schema["required"]
+        .as_array()
+        .map(|r| r.iter().map(|x| x.as_str().unwrap().to_owned()).collect())
+        .unwrap_or_default()
+}
+
+/// `got`'s members are the schema's: every member it lists as required, and nothing it does not list (a member
+/// listed but not required, such as a captured bundle's `document`, may be absent). Where every member is required,
+/// as in every success view but `BundleView` and `DeploymentView`, this is exact equality.
+fn assert_members(got: &Value, schema: &Value, what: &str) {
+    let (have, props, need) = (keys(got), keys(&schema["properties"]), required(schema));
+    assert!(
+        have.is_subset(&props),
+        "{what}: {have:?} not within {props:?}"
+    );
+    assert!(
+        need.is_subset(&have),
+        "{what}: {need:?} not all in {have:?}"
+    );
+}
+
+/// A JSON success body has the members of its documented schema (a list: `items`, then each item's).
 fn assert_shape(doc: &Value, op: &Value, status: u16, body: &str, what: &str) {
     let r = &op["responses"][status.to_string()];
     assert!(r.is_object(), "{what}: {status} is not documented");
     let schema = resolve(doc, &r["content"]["application/json"]["schema"]);
     let got: Value = serde_json::from_str(body).unwrap();
     let props = keys(&schema["properties"]);
-    assert_eq!(keys(&got), props, "{what}");
+    assert_members(&got, schema, what);
     if props == BTreeSet::from(["items".to_owned()]) {
         let item = resolve(doc, &schema["properties"]["items"]["items"]);
         for x in got["items"].as_array().unwrap() {
-            assert_eq!(keys(x), keys(&item["properties"]), "{what} item");
+            assert_members(x, item, &format!("{what} item"));
         }
     }
 }
