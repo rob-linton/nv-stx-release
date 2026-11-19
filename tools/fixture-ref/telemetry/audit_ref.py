@@ -669,6 +669,13 @@ def validate_member(name, m):
         need(id16(m.get("principal_id", b"")), "details.principal_id")
         need(id16(m.get("role_id", b"")), "details.role_id")
         need(not (m.get("first_grant", False) and m.get("not_after_ns", 0) != 0), "details.not_after_ns")
+    elif name == "mgt_system_ingress_group_updated":
+        # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
+        # write from no record); never an address, hostname, alias or SNI
+        common_ok(m.get("common"))
+        need(id16(m.get("ingress_group_id", b"")), "details.ingress_group_id")
+        need(m.get("new_revision", 0) == m.get("prior_revision", 0) + 1, "details.new_revision")
+        need(m.get("created", False) == (m.get("prior_revision", 0) == 0), "details.created")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -1136,6 +1143,9 @@ K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
+# S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
+K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
+INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -2027,6 +2037,21 @@ def goldens():
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
         g[name] = ev
+    # S5.8 slice 2: CP-019 replaces ingress group record revision 1 with 2 for an infrastructure administrator's PUT
+    # /v1/system/ingress-groups/{ingress_group_id}, its T2 record appended in the write's transaction (the system's
+    # stream, partition 0); actor the dispatch's principal, target the group, action 136, the revisions in field 16 and
+    # in the details with the group's ID, the actor key digest in field 15
+    ev = base(87, K_INGRESS_GROUP_UPDATED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "ingress_group", "resource_id": INGRESS_GROUP},
+              action=SYSTEM_INGRESS_GROUPS_UPDATE, request_id=REQ, idempotency_digest=IDEM,
+              revisions={"old_revision": 1, "new_revision": 2})
+    ev["details"] = {"mgt_system_ingress_group_updated": {
+        "common": common("system.ingress_groups.update", origin=2), "ingress_group_id": INGRESS_GROUP,
+        "prior_revision": 1, "new_revision": 2, "created": False}}
+    g["kind-mgt-system-ingress-group-updated"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2520,6 +2545,14 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
+    igu = "mgt_system_ingress_group_updated"
+    mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",
+           "Invalid(details.ingress_group_id)", lambda e: e["details"][igu].update(ingress_group_id=bytes(16)))
+    mutate("refuse-ingress-group-updated-skipped-revision", "kind-mgt-system-ingress-group-updated",
+           "Invalid(details.new_revision)", lambda e: e["details"][igu].update(new_revision=3))
+    mutate("refuse-ingress-group-updated-created-on-replace", "kind-mgt-system-ingress-group-updated",
+           "Invalid(details.created)", lambda e: e["details"][igu].update(created=True))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

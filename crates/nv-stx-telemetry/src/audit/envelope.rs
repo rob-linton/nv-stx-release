@@ -349,6 +349,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
+        (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -472,6 +473,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
+        Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1399,6 +1401,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtDevFault(m) => {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
+        }
+        Details::MgtSystemIngressGroupUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.ingress_group_id), "details.ingress_group_id")?;
+            // SEAM-18 INV-TEL-43: the old and new record revisions; a group's revision is appended, never skipped, and
+            // a create is exactly the write from no record
+            ensure(
+                m.prior_revision.checked_add(1) == Some(m.new_revision),
+                "details.new_revision",
+            )?;
+            ensure(m.created == (m.prior_revision == 0), "details.created")
         }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;

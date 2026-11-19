@@ -33,7 +33,7 @@ pub mod bed_audit;
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;
 /// S5.8 slice 1 part J: the bed's IngressGroup `0x0B` and System RoleBinding `0x06` seeds, with the system principal's
-/// login rows (`0x05`, `0x25`): only with `bed-config-source`.
+/// login rows (`0x05`, `0x25`), and (S2.9) a second tenant's rows with its root's login: only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_system_seed;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
@@ -99,6 +99,9 @@ pub mod meter_append;
 pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
 pub mod namespace_profile;
+/// S4.21 5b-2: the record half of C2 `OwnMeterProducer`, an lb's own `LbRelay` producer found in or added to the
+/// TelemetryAssignment `0x11` family (IDs minted by the caller's issuer port).
+pub mod own_producer;
 /// S2.7 task 3 slice 1: a bucket's new PluginBinding `0x80`, under the kernel-minted BindingAdmin grant scope.
 pub mod plugin_binding;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).

@@ -657,6 +657,9 @@ pub(crate) enum Acting {
     /// (S4.2-B) The path's tenant, for a system principal on [`system::is_system_tenant_row`] only, after storage's
     /// System `ALLOW` ([`ClusterDispatch::run_system_on_tenant`]).
     SystemOnTenantRow,
+    /// (S5.8 slice 2) The cluster's `[System(cluster)]` target, for a system principal on a System write row
+    /// ([`system::is_system_write_row`]) only, after [`system::system_call`]'s checks ([`ClusterDispatch::run_system`]).
+    SystemRow,
     /// (S4.2-C) The cluster's System scope, for a system principal on [`system::is_system_grant_row`] only.
     SystemGrant,
 }
@@ -700,9 +703,12 @@ pub(crate) fn outer_request_acting(
     // (R19 as amended) on the declare row "r0" names no record yet; every other row's revisions start at 1 (M9-2b, R28:
     // a drain or remove needs an existing record, so its "r0" is 412 with nothing sent)
     let declare = row.operation.0 == MEMBERSHIP_DECLARE;
+    // (S5.8 slice 2, nv-stx3's ruling) an ingress group's PUT: "0" (or the ETag form "r0") creates only, "r<n>" replaces
+    // record revision n; CP-019 maps 0 to "expected absent"
+    let create_only = acting == Acting::SystemRow && system::is_system_write_row(row);
     let if_match = if_match_text
         .map(|t| {
-            if declare && t == "\"r0\"" {
+            if (declare && t == "\"r0\"") || (create_only && matches!(t, "\"0\"" | "\"r0\"")) {
                 Some(0)
             } else {
                 revision_of(t)
@@ -735,6 +741,17 @@ pub(crate) fn outer_request_acting(
         (chain, Vec::new(), ActorScope::System, body)
     } else if acting == Acting::SystemOnTenantRow {
         let chain = system_tenant_target(session, input)?;
+        (chain, Vec::new(), ActorScope::System, input.body.to_vec())
+    } else if acting == Acting::SystemRow {
+        // SEAM-17 INV-MGT-08: (S5.8 slice 2) the session's own cluster, never a path, header or body field; the caller
+        // checked the principal is system-home and fills the path parameters ([`system::system_call`])
+        if session.principal_home != PrincipalHome::System {
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
+        let chain = vec![ScopeRef {
+            kind: ScopeKind::System as i32,
+            id: cluster.as_bytes().to_vec(),
+        }];
         (chain, Vec::new(), ActorScope::System, input.body.to_vec())
     } else if acting == Acting::SystemGrant {
         let chain = system_grant_target(session, &cluster, input)?;

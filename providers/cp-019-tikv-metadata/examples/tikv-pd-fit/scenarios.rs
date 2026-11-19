@@ -3427,7 +3427,8 @@ pub(crate) async fn run(
     ));
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
+        // clippy large_futures (over 16 KiB once S4.18's ticket fields joined the authority): boxed, #3184's pattern
+        Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
         "s35_distinct_keys_share_one_outbox_head",
@@ -3442,7 +3443,7 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s17_one_phase_commit",
-            s17_one_phase_commit(auth, &a, bucket, p).await,
+            Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
         ));
         // S19 before S18: S18 leaves the namespace's head and version families in two regions
         out.push((

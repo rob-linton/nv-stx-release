@@ -120,6 +120,7 @@ use nv_stx_types::id::{CommitId, RecordId, SecurityDomainId, StagingLeaseId};
 use nv_stx_types::profile::{Selection, TrustClass};
 use nv_stx_types::repr::ReprTag;
 
+use super::codec::{Encoded, RecordCodec};
 use super::drive_io::{DriveFuture, DriveId, DynDriveIo, OwnedRecord, WriteDone, WriteJob};
 #[cfg(feature = "object-meta")]
 use super::engine::MAX_INLINE_RECORDS;
@@ -717,7 +718,9 @@ impl Payload {
 
     /// The bytes as one buffer (a copy for parts): for a record held for the caller, which a shared session never
     /// holds ([`PutSession::write_shared`]), and for an erasure-coded stripe's data fragments (S4.12 slice 1), whose
-    /// parity is computed over whole buffers.
+    /// parity is computed over whole buffers. Its callers are all `object-meta` (the held-record paths) or
+    /// `ec-provisional` (the stripe write) code, so the default build compiles it only with one of them.
+    #[cfg(any(feature = "object-meta", feature = "ec-provisional"))]
     fn into_flat(self) -> Vec<u8> {
         match self {
             Self::Flat(v) => v,
@@ -809,6 +812,21 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// (S4.3 C2, R-S43C1-c) The oldest lease deadline the sealer reported over the records it sealed
     /// ([`RecordSealer::last_lease_deadline_boottime_ns`]), kept next to `key_refs`.
     oldest_lease_deadline_ns: Option<u64>,
+    /// S4.8 task 3: the codec of a compressed bucket's PUT ([`Self::begin_compressed`]); `None` for every other PUT. A
+    /// compressed session writes each record from its own buffer through `store`, compressed when that shrinks it and
+    /// raw otherwise: never inline, never held, striped, erasure-coded, copied or gathered from shared windows.
+    codec: Option<std::sync::Arc<dyn RecordCodec>>,
+}
+
+/// Which transform a session applies to every record it writes ([`PutSession::begin_inner`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    /// Raw records: the bucket selects no transform.
+    Raw,
+    /// Sealed records: the bucket selects encryption only.
+    Sealed,
+    /// Compressed records: the bucket selects compression only.
+    Compressed,
 }
 
 /// S4.12 slice 1: the session half of one-stripe erasure coding (`set_ec`, the stripe's write, its rows).
@@ -932,9 +950,57 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         staging_lease: StagingLeaseId,
         sealer: Box<dyn RecordSealer + 's>,
     ) -> Result<Self, NvStxError> {
-        let mut s =
-            Self::begin_inner(ctx, store, scope, req, limits, staging_lease, &GATHER, true)?;
+        let mut s = Self::begin_inner(
+            ctx,
+            store,
+            scope,
+            req,
+            limits,
+            staging_lease,
+            &GATHER,
+            SessionKind::Sealed,
+        )?;
         s.sealer = Some(sealer);
+        Ok(s)
+    }
+
+    /// S4.8 task 3: [`Self::begin`] for a whole PUT into a compressed bucket (compression the only selected transform),
+    /// whose every record `codec` compresses before it is written, or writes raw when compression would not shrink it
+    /// (SEAM-05 W3 "compress"; SEAM-02 §3.11: the record says what was applied). Nothing is inline: a compressed
+    /// bucket's body is always written as records (SEAM-04 INV-PF-05). A part is never compressed (the multipart
+    /// carrier is raw), so storage never begins one for an UploadPart.
+    ///
+    /// # Errors
+    /// As [`Self::begin`]; `ERR_UNSUPPORTED` for a bucket that does not select compression, that selects it with
+    /// another codec tag than `codec`'s, or that also selects dedup or encryption.
+    pub fn begin_compressed(
+        ctx: &RequestContext,
+        store: &'s St,
+        scope: StoreScope,
+        req: &PutRequest,
+        limits: &EngineLimits,
+        staging_lease: StagingLeaseId,
+        codec: std::sync::Arc<dyn RecordCodec>,
+    ) -> Result<Self, NvStxError> {
+        // SEAM-05 INV-IO-09: the bucket's selected codec is the one this session writes, never another tag
+        let selected = ctx.bucket().and_then(|b| match &b.compression {
+            Selection::Selected(c) => Some(c.codec()),
+            Selection::None => None,
+        });
+        if selected != Some(codec.tag()) {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        let mut s = Self::begin_inner(
+            ctx,
+            store,
+            scope,
+            req,
+            limits,
+            staging_lease,
+            &GATHER,
+            SessionKind::Compressed,
+        )?;
+        s.codec = Some(codec);
         Ok(s)
     }
 
@@ -952,11 +1018,20 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         staging_lease: StagingLeaseId,
         budget: &'static GatherBudget,
     ) -> Result<Self, NvStxError> {
-        Self::begin_inner(ctx, store, scope, req, limits, staging_lease, budget, false)
+        Self::begin_inner(
+            ctx,
+            store,
+            scope,
+            req,
+            limits,
+            staging_lease,
+            budget,
+            SessionKind::Raw,
+        )
     }
 
-    /// The session, `sealed` or raw: a raw session refuses every selected transform; a sealed one requires an encrypted
-    /// bucket that selects no other transform.
+    /// The session of `kind`: a raw session refuses every selected transform; a sealed one requires an encrypted bucket
+    /// that selects no other transform, and a compressed one a compressed bucket that selects no other transform.
     #[allow(
         clippy::too_many_arguments,
         reason = "begin_with's inputs and the one switch"
@@ -969,7 +1044,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         limits: &EngineLimits,
         staging_lease: StagingLeaseId,
         budget: &'static GatherBudget,
-        sealed: bool,
+        kind: SessionKind,
     ) -> Result<Self, NvStxError> {
         let plan = admit_put(ctx, req, limits)?;
         bind_store_scope(ctx, &scope, StoreOps::WRITE)?;
@@ -977,11 +1052,13 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .bucket()
             .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
         let encrypted = !matches!(bucket.encryption.mode, EncryptionSummary::None);
+        let compressed = !matches!(bucket.compression, Selection::None);
         // SEAM-05 INV-IO-09: a selected transform is never silently written raw; only a sealed session writes an
-        // encrypted bucket, and a sealed session writes nothing else
+        // encrypted bucket and only a compressed one a compressed bucket, each writing nothing else (S4.8 task 3:
+        // compression together with encryption is not served)
         if !matches!(bucket.deduplication, Selection::None)
-            || !matches!(bucket.compression, Selection::None)
-            || encrypted != sealed
+            || encrypted != (kind == SessionKind::Sealed)
+            || compressed != (kind == SessionKind::Compressed)
         {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
@@ -1041,12 +1118,24 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             sealer: None,
             key_refs: Vec::new(),
             oldest_lease_deadline_ns: None,
+            codec: None,
         })
     }
 
     /// Whether this session seals its records (WP-M0-20 4c slice 2b, [`Self::begin_sealed`]).
     pub fn sealed(&self) -> bool {
         self.sealer.is_some()
+    }
+
+    /// S4.8 task 3: whether this session compresses its records ([`Self::begin_compressed`]).
+    pub fn compressed(&self) -> bool {
+        self.codec.is_some()
+    }
+
+    /// Whether this session transforms its records (sealed or compressed): each is then written from its own buffer,
+    /// never inline, held, chained, striped or gathered from shared windows.
+    fn transformed(&self) -> bool {
+        self.sealer.is_some() || self.codec.is_some()
     }
 
     /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page, unless
@@ -1217,7 +1306,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         }
         // a sealed record is encrypted in place, so it is cut into its own buffer as `write` cuts it (the windows'
         // frames are never written to)
-        if self.inline.is_some() || self.holds_record() || self.sealer.is_some() {
+        if self.inline.is_some() || self.holds_record() || self.transformed() {
             return self.write(&window, ids).await;
         }
         self.digest_window(&window);
@@ -1340,8 +1429,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.stripe.is_some()
             || self.inline.is_some()
             || self.holds_record()
-            // WP-M0-20 4c slice 2b: a sealed PUT writes through its own store, record by record
-            || self.sealer.is_some()
+            // WP-M0-20 4c slice 2b: a sealed PUT writes through its own store, record by record (S4.8 task 3: a
+            // compressed one too)
+            || self.transformed()
             || self.planned == 0
             || n == 0
             || self.cutter.received() > 0
@@ -1544,6 +1634,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         }
         if self.sealer.is_some() {
             return self.write_sealed(ids).await;
+        }
+        if self.codec.is_some() {
+            return self.write_compressed(ids).await;
         }
         if self.stripe.is_some() {
             return self.write_striped(ids).await;
@@ -1776,6 +1869,93 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(())
     }
 
+    /// S4.8 task 3: [`Self::write_pending`] for a compressed session. Each gathered record is compressed from its own
+    /// buffer by the session's codec and written under the codec's tag when that shrinks it, or raw (`compression =
+    /// none`, stored bytes = logical bytes) when it does not; the batch is then written in one `write_records` call (one
+    /// `fdatasync`). The record's `logical_length` is always its logical bytes'. A codec failure fails the session
+    /// before anything of the batch is written.
+    async fn write_compressed(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        let codec = self
+            .codec
+            .clone()
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let compressed = Representation {
+            compression: codec.tag(),
+            ..RAW
+        };
+        let payloads = core::mem::take(&mut self.pending);
+        let mut encoded: Vec<(RecordId, Representation, u64, Vec<u8>)> =
+            Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            // a compressed session is fed by `write` only (`write_shared` delegates), so each record is one owned buffer
+            let Payload::Flat(buf) = payload else {
+                return Err(refuse(err::ERR_INTERNAL));
+            };
+            let logical = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            let record_id = ids.record_id()?;
+            // SEAM-05 INV-IO-09: the representation is the one applied to this record, never the bucket's selection
+            // alone: a record the codec cannot shrink says `none`
+            match codec.encode(&buf) {
+                Ok(Encoded::Compressed(c)) if c.len() < buf.len() && !c.is_empty() => {
+                    encoded.push((record_id, compressed, logical, c));
+                }
+                Ok(Encoded::Incompressible) => encoded.push((record_id, RAW, logical, buf)),
+                Ok(Encoded::Compressed(_)) => {
+                    tracing::error!(
+                        err.code = "ERR_INTERNAL",
+                        "io.put: the record codec's output is not shorter than its input; nothing is written"
+                    );
+                    return Err(refuse(err::ERR_INTERNAL));
+                }
+                Err(e) => {
+                    tracing::warn!(error = ?e, "io.put: the record codec failed; the PUT fails, nothing is written");
+                    return Err(refuse(err::ERR_INTERNAL));
+                }
+            }
+        }
+        let tlvs = [self.profile_context.clone()];
+        let records: Vec<RecordWrite<'_>> = encoded
+            .iter()
+            .map(|(record_id, representation, logical, buf)| RecordWrite {
+                record_id: *record_id,
+                kind: RecordKind::DataChunk,
+                security_domain: self.security_domain,
+                representation: *representation,
+                logical_length: *logical,
+                payload: buf,
+                tlvs: &tlvs,
+                staging_lease: self.staging_lease,
+            })
+            .collect();
+        let receipts = self
+            .store
+            .write_records(
+                &self.scope,
+                WriteBatch {
+                    lane: LaneClass::LargeSequential,
+                    media: MediaClass::Nvme,
+                    records: &records,
+                    stream: self.stream,
+                    io: self.write_io,
+                },
+            )
+            .await?;
+        // SEAM-04 INV-PF-11: exactly one receipt per written record, in order, each as written, or the batch is not
+        // durable
+        if receipts.len() != records.len()
+            || receipts.iter().zip(&records).any(|(r, w)| {
+                r.record_id != w.record_id
+                    || r.representation != w.representation
+                    || r.logical_length != w.logical_length
+                    || u64::try_from(w.payload.len()).ok() != Some(r.stored_length)
+            })
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        self.receipts.extend(receipts);
+        Ok(())
+    }
+
     /// S6.27: [`Self::write_pending`] for records held as parts: one `write_records_gathered` call (one `fdatasync`),
     /// the parts handed to the store as they are.
     async fn write_pending_gathered(
@@ -1938,7 +2118,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     pub fn finish_keeping_lane(self) -> Result<(PutReady, Option<CommitLane<'s, St>>), NvStxError> {
         // SEAM-04 INV-PF-05: the commit lane writes raw carriers, so a sealed PUT keeps none
         let lane =
-            (self.inline.is_none() && self.stream.is_none() && self.sealer.is_none()).then(|| {
+            (self.inline.is_none() && self.stream.is_none() && !self.transformed()).then(|| {
                 CommitLane {
                     store: self.store,
                     scope: self.scope.clone(),
@@ -1956,8 +2136,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         // S6.21 (q79): an inline body (B4) is held too: its bytes are also written as the one record that carries the
         // OBJECT_META, so it is durable under one fdatasync before the answer, and it is still published inline
         if self.stream.is_none()
-            // the held record is written raw after the verdict; a sealed PUT never holds one
-            && self.sealer.is_none()
+            // the held record is written raw after the verdict; a sealed or compressed PUT never holds one
+            && !self.transformed()
             // Rob q125: a copied PUT is never held (its held record would be written on one pool only)
             && !self.copied()
             && self.planned == 1
@@ -1987,7 +2167,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         // q79 slice 3 option (a) (lane nv-stx's SEAM-05 ruling, condition 1: raw carriers only): a sealed session is
         // never held, so no OBJECT_META v7 entry ever names a keyed record (and its last record is never written raw)
         if !self.defer
-            && self.sealer.is_none()
+            && !self.transformed()
             && !coded
             && !self.copied()
             && self.stream.is_none()
@@ -2164,7 +2344,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         // q79 slice 3 option (a), ruling condition 1: raw carriers only, so a sealed session is never chained either
         if !self.defer
             && !self.defer_last
-            && self.sealer.is_none()
+            && !self.transformed()
             && !coded
             && !self.copied()
             && self.stream.is_some()

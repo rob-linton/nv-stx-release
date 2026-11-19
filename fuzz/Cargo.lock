@@ -319,6 +319,15 @@ name = "nv-stx-admission"
 version = "0.1.0"
 
 [[package]]
+name = "nv-stx-billing"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-telemetry",
+ "nv-stx-types",
+ "prost",
+]
+
+[[package]]
 name = "nv-stx-cp-021-s3"
 version = "0.1.0"
 dependencies = [
@@ -352,6 +361,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "libc",
+ "nv-stx-billing",
  "nv-stx-extension-api",
  "nv-stx-types",
  "prost",

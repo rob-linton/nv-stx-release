@@ -500,6 +500,7 @@
         "In production the agent has no kernel clock source and no storage launch token yet, so the check answers 503.",
         "A ProductDispatch row never makes its feature implemented and the served document omits it.",
         "encryption_default selected is refused 501 at the handler until a later slice.",
+        "S4.8 task 3 adds an optional compression_default (none, or the release of CP-010 the host links statically with lz4 version 3): CP-019 writes it as 0xC0 NamespaceDefaults field 2 and CreateBucket carries it in the new bucket's 0x03 BucketContext; any other provider is EXT_PROVIDER_MISSING, also in a build without CP-010, and nothing is stored.",
         "Planned: the dispatch, the CP-023 handler, custody and key lifecycle routes.",
         "S4.7 slice 5 adds POST /v1/namespaces/{namespace_id}/role-bindings and .../role-binding-revocations (namespaces.role_bindings.create and .revoke), ProductDispatch(ProductAdmin) at cluster authority on the same path: the tenant root grants or revokes a built-in namespace role (namespace.admin, namespace.key-admin), and CP-019 writes the 0x43 row with its NsPolicy bump, T1 audit row and idempotency record in one transaction.",
         "S4.2-C adds POST /v1/system/role-bindings (system.role_bindings.create), ProductDispatch(ProductAdmin) at cluster authority: a System-scope system.super-admin RoleBinding 0x06 for a system-home principal, granted by a super administrator or, once, by the system root (a single-use first-grant marker in the same CP-019 transaction), with its AdminIdempotency record and T2 administrative audit event (mgt.system.role_binding_created 0x00070019, audit_code 119)."
@@ -678,12 +679,15 @@
         "Managed is 501 ERR_FEATURE_PLANNED until agent-managed reload), renders the group at its IngressRevision and answers the text with its SHA-256;",
         "a group that does not render is NET_FRONTEND_RENDER_INVALID with no text.",
         "Planned, not user-callable outside a bed: the agent dispatches the System chain only on storage's System ALLOW (part H;",
-        "CONCEALED renders as the AUZ_DENIED 403), and records and the System 0x06 binding are written only by the bed seed (part J);",
-        "the PUT, member, routing-policy, capacity and health routes follow once a system audit stream exists."
+        "CONCEALED renders as the AUZ_DENIED 403), and the System 0x06 binding is written only by the bed seed (part J);",
+        "the member, routing-policy, capacity and health routes follow.",
+        "S5.8 slice 2 (WP-D4-08): PUT /v1/system/ingress-groups/{ingress_group_id} (system.ingress_groups.update, audit_code 136), If-Match and Idempotency-Key required (\"0\" or \"r0\" creates only, \"r<n>\" replaces at record revision n, missing 428), forwarded by CP-023 as metadata.ingress_group.put with the IngressGroupNet body parsed, validated and rendered first.",
+        "The agent's evaluate for mgmt:system.ingress_groups.write (system.infrastructure-admin only) is the edge gate; storage evaluates again, seals the allow on the granting binding, and CP-019 locks that binding and the principal, compares and puts the 0x0B row and appends mgt.system.ingress_group_updated to the system's T2 stream in one transaction."
       ],
       "operations": [
         "system.ingress_groups.frontend_config",
-        "system.ingress_groups.get"
+        "system.ingress_groups.get",
+        "system.ingress_groups.update"
       ],
       "requirement_refs": [
         "COV API-B19",
@@ -714,7 +718,9 @@
         "s58_h_deny_an_unbound_system_principal_is_the_denied_403_byte_for_byte",
         "s58_h_deny_another_path_param_is_planned_501",
         "s58_h_stale_re_resolves_once_and_asks_once_more",
-        "s58_path_params_query_and_the_system_chain"
+        "s58_path_params_query_and_the_system_chain",
+        "s58w_h_allow_an_infrastructure_administrator_writes_the_group",
+        "s58w_h_deny_who_and_the_rows_own_refusals_with_nothing_sent"
       ],
       "title": "storage-aware 1+N ingress"
     },
@@ -1716,6 +1722,11 @@
         "an enable re-pins its installation as on create (else 422 or 404) and is Active when the release is staged on the node, else Pending;",
         "a disable needs no installation and leaves it Disabled;",
         "each change writes a new generation, advances the bucket's binding set generation and emits binding.changed with its T1 ext.binding.enabled or ext.binding.disabled row in one transaction, and a request that changes nothing writes only its audit row and record.",
+        "GET .../plugin-bindings/{plugin_binding_id} (namespaces.buckets.plugin_bindings.get, ADMIN §5 L167, no audit code: a read) answers the owner's binding as PluginBindingView: binding_id, generation (also the ETag), desired_state, effective_state, release_digest and subscriptions, never settings;",
+        "the same BindingAdmin scope and scope check as the writes, the same owner check and the same live-row lookup as the change (one function), in one optimistic read-only transaction with every read unlocked;",
+        "the bucket and binding are checked in the key and in the record, and a non-owner, a system principal, another tenant's, namespace's or bucket's binding, an unknown or malformed ID are the one concealed 404 body.",
+        "Deny: no session 401, those concealed cases;",
+        "allow: the owner reads Pending after a create whose release is not staged, Active at the enable's generation once staged, Disabled after a disable.",
         "Unit tests over the in-memory store;",
         "not run on a card.",
         "GET /v1/system/plugin-installations (system.plugin_installations.list;",
@@ -1741,6 +1752,7 @@
         "namespaces.buckets.plugin_bindings.create",
         "namespaces.buckets.plugin_bindings.disable",
         "namespaces.buckets.plugin_bindings.enable",
+        "namespaces.buckets.plugin_bindings.get",
         "system.plugin_installations.create",
         "system.plugin_installations.delete",
         "system.plugin_installations.get",
