@@ -1357,13 +1357,13 @@ fn q150_p3_2_the_release_after_floor_is_60_s_in_a_product_build() {
     }
 }
 
-/// q150 P3-2 (the SEAM-11 co-owner's condition 3): on a sole-member product node (one-sync for an Unversioned bucket)
-/// a PUT to an Enabled-versioning bucket is still two-sync, with one holder or two (`OneSyncFallback::of_membership`
-/// then the versioning rule; S6.24 R0 keeps Enabled off product). Product build only: a bed build answers a single
-/// holder's Enabled PUTs one-sync (S6.24 slice 1).
+/// q150 P3-2 (the SEAM-11 co-owner's condition 3) as S6.24 slice 2 changes it: on a sole-member product node (one-sync
+/// for an Unversioned bucket) a PUT to an Enabled-versioning bucket is one-sync only when the catalog names one holder
+/// (`OneSyncFallback::of_membership` then the versioning rule: slice 2 lifts a single holder's Enabled PUTs in every
+/// data-path build, its Completes two-sync); with two holders it stays two-sync.
 #[cfg(not(feature = "bed-config-source"))]
 #[test]
-fn q150_p3_2_an_enabled_bucket_on_a_sole_member_node_is_two_sync() {
+fn q150_p3_2_an_enabled_bucket_on_a_sole_member_node_is_one_sync_only_on_one_holder() {
     use super::bench_ack::OneSyncFallback;
     use nv_stx_metadata::records::policy_state::Versioning;
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1387,9 +1387,12 @@ fn q150_p3_2_an_enabled_bucket_on_a_sole_member_node_is_two_sync() {
             }),
         );
         assert!(f.process.is_none());
-        assert!(
-            f.puts_only.is_empty(),
-            "{holders}: an Enabled bucket kept one-sync"
+        // S6.24 slice 2: one holder lifts an Enabled bucket's PUTs (its Completes two-sync); two keep it two-sync
+        let lifted = vec![bucket_of(0x0E)];
+        assert_eq!(
+            f.puts_only,
+            if holders == 1 { lifted } else { Vec::new() },
+            "{holders}: the Enabled bucket's PUT rule"
         );
         f.apply(&xa);
         let _ = renew_and_join(&xl, &Rows::default(), Some(&xj));
@@ -1401,9 +1404,10 @@ fn q150_p3_2_an_enabled_bucket_on_a_sole_member_node_is_two_sync() {
             xa.admit(bucket_of(0x0B), b"k").is_some(),
             "{holders}: harness: the sole member answers an Unversioned PUT one-sync"
         );
-        assert!(
-            xa.admit(bucket_of(0x0E), b"k").is_none(),
-            "{holders}: an Enabled bucket's PUT answered one-sync on a sole-member node"
+        assert_eq!(
+            xa.admit(bucket_of(0x0E), b"k").is_some(),
+            holders == 1,
+            "{holders}: an Enabled bucket's PUT on a sole-member node is one-sync only on one catalog holder"
         );
     }
 }

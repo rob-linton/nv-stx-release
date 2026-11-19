@@ -378,8 +378,8 @@ fn q150_p3_2_a_multi_holder_catalog_is_no_process_fallback_and_no_catalog_still_
 /// - ALLOW: one `holders[]` row and an Enabled bucket: its PUTs take an early place (one-sync, versioned at `T`), its
 ///   Completes take two-sync; a bucket of the same catalog changed to Enabled at run time is lifted by its known commit;
 /// - DENY: a Suspended bucket of the same start is two-sync;
-/// - DENY: two `holders[]` rows: every PUT of the process takes two-sync (no versioning read), so the Enabled bucket's
-///   too, and no run-time change lifts.
+/// - DENY: two `holders[]` rows: no process fallback (q150 P3-2: the membership record decides one-sync peers), but
+///   every versioned bucket takes two-sync, the Enabled one's PUTs included, and no run-time change lifts.
 #[cfg(feature = "data-path")]
 #[test]
 fn s624_slice2_a_product_start_keeps_an_enabled_bucket_one_sync_on_one_holder_only() {
@@ -463,8 +463,14 @@ fn s624_slice2_a_product_start_keeps_an_enabled_bucket_one_sync_on_one_holder_on
             // DENY: Suspended
             assert!(place(suspended).is_none(), "Suspended took an early place");
         } else {
-            assert!(f.process.is_some(), "two holders: a process fallback");
+            // q150 P3-2: the membership record, not the catalog's count, decides one-sync peers: no process fallback;
+            // the count still keeps every versioned bucket two-sync (`OneSyncFallback::of_membership`)
+            assert!(f.process.is_none(), "two holders: no process fallback");
             assert!(f.puts_only.is_empty());
+            assert!(
+                f.buckets.contains(&enabled),
+                "two holders: Enabled not two-sync"
+            );
             // DENY: every PUT two-sync, the Enabled bucket's included, and no lift
             assert!(place(enabled).is_none(), "Enabled one-sync on two holders");
             assert!(!lifted, "two holders: lifted");
