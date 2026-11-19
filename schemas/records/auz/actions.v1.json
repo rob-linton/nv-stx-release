@@ -125,6 +125,16 @@
       "data_access": false
     },
     {
+      "id": "mgmt:system.role_bindings.create",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:namespaces.observability.metrics.get",
       "plane": "mgmt",
       "scope_kind": "namespace",

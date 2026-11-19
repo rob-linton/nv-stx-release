@@ -21,6 +21,8 @@ pub mod plugin_binding;
 pub mod provider;
 pub mod role_bindings;
 pub mod security_profile;
+/// S4.2-C: `POST /v1/system/role-bindings`, one System `system.super-admin` binding (CP-019 decides and writes it).
+pub mod system_role_bindings;
 pub mod tenant_installation;
 /// S4.19 task 1: the tenant reads (`tenants.get`, `tenants.list`), decided by CP-019.
 pub mod tenants;

@@ -570,16 +570,22 @@ async fn commit_part_with<Md: MetadataAuthority>(
         }
         precheck_part(staged, req.leaves.len())?.bucket
     };
-    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body. S4.12 B1:
-    // a coded part is one stripe of at most 16 records, so it never stages leaf pages (a larger part is copied, B2)
-    if staged.inline.is_some() || (staged.ec.is_some() && !req.leaves.is_empty()) {
+    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body
+    if staged.inline.is_some() {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    // S4.12 B1: a coded part's StripeDescriptor `0x25` row commits with its part row and its members' directory rows
-    // (the parity entries and owners `staged_manifest` stamps), so a committed part is always rebuildable; checked
-    // against the part by `precheck` above (which, without `ec-provisional`, refuses any stripe)
+    // S4.12 B1, S4.12b B2: a coded part of one page (one stripe or several) commits every stripe's StripeDescriptor
+    // `0x25` row with its part row and its members' directory rows (the parity entries and owners `staged_manifest`
+    // stamps), so a committed part is always rebuildable; checked against the part by `precheck` above (which, without
+    // `ec-provisional`, refuses any stripe). SEAM-05 INV-IO-04: at most 16 data records, so at most 16 / k stripes. A
+    // coded part over one page commits each stripe's rows with the leaf page of its last data record instead
+    // (`stage_part_leaves`, as a chunked PUT's chunks do), so its part transaction writes none
     #[cfg(feature = "ec-provisional")]
-    let descriptors = super::publication::stripe::descriptor_rows(staged)?;
+    let descriptors = if req.leaves.is_empty() {
+        super::publication::stripe::descriptor_rows(staged)?
+    } else {
+        Vec::new()
+    };
     if !is_part_number(u32::from(req.part_number)) {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -767,7 +773,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
         for (k, v) in &owners {
             txn.put_if_revision(k, v, None)?;
         }
-        // S4.12 B1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
+        // S4.12 B1, S4.12b B2: each stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
         #[cfg(feature = "ec-provisional")]
         for (k, v) in &descriptors {
             txn.put_if_revision(k, v, None)?;
@@ -893,7 +899,25 @@ async fn stage_part_leaves<Md: MetadataAuthority>(
             .ok()
             .and_then(|i| i.checked_add(1))
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        let leaf = part_leaf(staged, page_number, start, receipts)?;
+        #[cfg_attr(not(feature = "ec-provisional"), allow(unused_mut))]
+        let mut leaf = part_leaf(staged, page_number, start, receipts)?;
+        // S4.12b B2 (A2's chunk rule for a part's leaf pages): the leaf's data entries name their stripes, and the
+        // stripes that close in it (their last data record is one of its records) commit their parity entries, owners
+        // and descriptors with it (SEAM-05 INV-IO-04: at most the leaf's 16 records' stripes per transaction). The page
+        // bytes hold no stripe, so its digest (the root's entry) is unchanged; a resumed leaf's parity keys join the
+        // locked Protected recheck (`skipped`)
+        #[cfg(feature = "ec-provisional")]
+        let descriptors = {
+            let first = index
+                .checked_mul(MAX_INLINE_RECORDS as usize)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            super::publication::stripe::stamp_records(staged, first, &mut leaf)?;
+            super::publication::stripe::descriptor_rows_closing(
+                staged,
+                first,
+                first.saturating_add(receipts.len()),
+            )?
+        };
         let page_key = ManifestPageKey {
             bucket,
             key: staged.put.key.clone(),
@@ -966,6 +990,14 @@ async fn stage_part_leaves<Md: MetadataAuthority>(
         }
         // D37 K2: the leaf's RecordOwner intents commit with its directory entries
         for (k, v) in &leaf.owners {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
+        // S4.12b B2: the descriptors of the stripes closing in this leaf, expected absent (fresh EcGroupIds), next to
+        // their members' rows
+        #[cfg(feature = "ec-provisional")]
+        for (k, v) in &descriptors {
             if wrote.is_ok() {
                 wrote = txn.put_if_revision(k, v, None);
             }

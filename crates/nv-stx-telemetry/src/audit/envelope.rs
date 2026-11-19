@@ -342,6 +342,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
+        (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -458,6 +459,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
+        Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1029,15 +1031,20 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
                 | proto::TopMembershipStatus::Final
                 | proto::TopMembershipStatus::Declared
                 | proto::TopMembershipStatus::Draining
-                | proto::TopMembershipStatus::Removed)
+                | proto::TopMembershipStatus::Removed
+                | proto::TopMembershipStatus::Seeded
+                | proto::TopMembershipStatus::SelfAdded)
         ),
         "details.status",
     )?;
+    // (SKEW-STALE-READ, nv-stx3's R38) SEEDED and SELF_ADDED, a product node's own seed or self-add, take DECLARED's rules
     if matches!(
         status,
         Ok(proto::TopMembershipStatus::Declared
             | proto::TopMembershipStatus::Draining
-            | proto::TopMembershipStatus::Removed)
+            | proto::TopMembershipStatus::Removed
+            | proto::TopMembershipStatus::Seeded
+            | proto::TopMembershipStatus::SelfAdded)
     ) {
         // SEAM-18 INV-TEL-54: (S6.23 M9-2; M9-2b, R28: drain and remove too) an administrator's change is no release: it
         // names the member and the record's epoch only
@@ -1316,6 +1323,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtDevFault(m) => {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
+        }
+        Details::MgtSystemRoleBindingCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S4.2-C) the granted principal and the role by their 16-byte IDs, never a name
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.role_id), "details.role_id")?;
+            // the root's first grant is unconditional (nv-stx7's ruling item 3): it never carries an expiry
+            ensure(
+                !(m.first_grant && m.not_after_ns != 0),
+                "details.not_after_ns",
+            )
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
