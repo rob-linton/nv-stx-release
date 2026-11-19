@@ -92,8 +92,10 @@ const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// consumer (metering.evidence only) in every partition of `namespaces`, before anything is served, so their evidence
 /// is retained for CP-023; a stored registration is kept. A failure or a timeout refuses the start (fail closed).
 #[cfg(feature = "data-path")]
-async fn register_metering_consumer_at_start(
-    store: &nv_stx_cp_019_tikv_metadata::authority::TikvAuthority,
+pub(crate) async fn register_metering_consumer_at_start<
+    S: crate::exec::metering_consumer::StartRegister,
+>(
+    store: &S,
     namespaces: &[nv_stx_types::NamespaceScope],
 ) -> Result<(), StartError> {
     let updated_ns = nv_stx_kernel_clock::read()
@@ -999,7 +1001,7 @@ pub(crate) async fn product_prestart(
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
-                // S4.19 (plan #2861, metering default on): with `[billing] metering_enabled` on, CP-023's mandatory
+                // S4.19: with `[billing] metering_enabled` on (absent: off until CP-023's intake), CP-023's mandatory
                 // consumer in every namespace of the signed catalog, before anything is served, so the evidence this
                 // node's PUTs write is retained for CP-023's intake; a failure or a timeout refuses the start
                 if cfg.metering_enabled {

@@ -2126,21 +2126,22 @@ fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
     assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
-/// S4.19 (plan #2861, metering default on): a product build (`data-path` without the bed's file identity) takes
-/// `[billing] metering_enabled`. ALLOW: absent and an empty `[billing]` are ON; `false` is off; `true` is on. DENY: a
-/// value that is not a boolean is refused, and another key inside `[billing]` is an unknown key; every refusal is
-/// `main::run`'s exit 78 (`EXIT_CONFIG`), never read as on or off.
+/// S4.19: a product build (`data-path` without the bed's file identity) takes `[billing] metering_enabled`. ALLOW:
+/// absent and an empty `[billing]` are OFF (the XO's ruling of 19 November 2026: off until CP-023's intake reads the
+/// evidence, or the held trim grows the outbox without bound); `false` is off; `true` is on. DENY: a value that is not
+/// a boolean is refused, and another key inside `[billing]` is an unknown key; every refusal is `main::run`'s exit 78
+/// (`EXIT_CONFIG`), never read as on or off.
 #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
 #[test]
-fn product_config_takes_the_metering_switch_default_on() {
+fn product_config_takes_the_metering_switch_default_off() {
     assert!(
-        parse_t(&file(values("p-meter-absent"), ROLE))
+        !parse_t(&file(values("p-meter-absent"), ROLE))
             .expect("valid")
             .metering_enabled,
-        "S4.19: absent is on in product"
+        "S4.19: absent is off in product until CP-023's intake lands"
     );
     for (tag, billing, on) in [
-        ("p-meter-empty", json!({}), true),
+        ("p-meter-empty", json!({}), false),
         ("p-meter-off", json!({ "metering_enabled": false }), false),
         ("p-meter-on", json!({ "metering_enabled": true }), true),
     ] {
