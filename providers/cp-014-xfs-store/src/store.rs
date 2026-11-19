@@ -249,6 +249,13 @@ fn mismatch() -> NvStxError {
     NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()
 }
 
+/// The process's open descriptors (`/proc/self/fd`, less the one this count holds); `None` when even that open fails.
+fn open_fds() -> Option<usize> {
+    std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|d| d.count().saturating_sub(1))
+}
+
 fn poisoned_lock() -> NvStxError {
     // a panic while a lane or the lane map was held; the store fails closed rather than reuse unknown state
     NvStxError::builder(pf::PF_IO).build()
@@ -1218,6 +1225,44 @@ impl XfsStore {
         Ok((receipt, rec.payload.len(), value))
     }
 
+    /// Operator order (Rob, 19 November 2026: "artificially throttling because of a file handle limit is crazy"): the
+    /// fd limit is handled here and never reaches a client as a throttle. This store's only cached descriptors are its
+    /// lanes' (three each: the segment, the sync `dup` and the zeroer's own open; a read holds one, or two in the
+    /// `direct` read mode, only for the call). When `f` fails at the fd limit ([`crate::lane::is_fd_limit`]), every
+    /// idle lane is sealed and closed ([`Self::seal_lanes_blocking`] with no idle floor) and `f` runs once more; a
+    /// second failure there is logged at error with the process's fd count and returned as the plain internal error it
+    /// is (no drive is failed, no backoff hint). `f` takes no lane or map lock the release needs (every caller runs it
+    /// before taking one).
+    fn fd_retry<T>(
+        &self,
+        during: &'static str,
+        mut f: impl FnMut() -> Result<T, PfError>,
+    ) -> Result<T, PfError> {
+        let e = match f() {
+            Err(e) if crate::lane::is_fd_limit(&e) => e,
+            r => return r,
+        };
+        let before = open_fds();
+        let sealed = self.seal_lanes_blocking(std::time::Duration::ZERO);
+        tracing::warn!(
+            during,
+            error = %e,
+            fds_before = ?before,
+            fds_after = ?open_fds(),
+            sealed = ?sealed.as_ref().ok(),
+            "cp-014: the process is at its fd limit; its idle lanes are sealed and closed and the call runs once more"
+        );
+        f().inspect_err(|e| {
+            if crate::lane::is_fd_limit(e) {
+                tracing::error!(
+                    during,
+                    fds = ?open_fds(),
+                    "cp-014: still at the fd limit after closing every idle lane; the call fails as an internal error (raise the unit's LimitNOFILE; storage logs the limit at start)"
+                );
+            }
+        })
+    }
+
     /// The segment reader for `req`, after the checks every read makes before it opens a segment.
     fn open_for_read(
         &self,
@@ -1232,7 +1277,19 @@ impl XfsStore {
             return Err(mismatch());
         }
         let owner = self.owner(scope, *req.security_domain.as_bytes());
-        let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
+        // the open retried once after idle lanes are closed when it met the fd limit (`fd_retry`)
+        let reader = self.fd_retry("read", || {
+            // `pf.read.open_emfile` (failpoints builds): this read's segment open fails as it does at the process's
+            // fd limit, through the reader's own errno mapping; only an `EncodedStore` read spends a hit
+            #[cfg(feature = "failpoints")]
+            if crate::failpoints::hit(
+                &req.locator.segment_id,
+                crate::failpoints::Failpoint::ReadOpenEmfile,
+            ) {
+                return Err(crate::lane::open_err(Errno::MFILE));
+            }
+            SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)
+        })?;
         // q121 `data_read_advice`, S6.18 L2 `data_random_below_bytes`: the file advice, once per reader at open, by the
         // record's span on disk (a large object's record keeps the pool's advice even when read in windows)
         let span = u64::from(req.locator.span_len);
@@ -1455,7 +1512,8 @@ fn parse_hex<const N: usize>(s: &[u8]) -> Option<[u8; N]> {
 /// The entry names of a directory, without `.` and `..`.
 fn dir_names(fd: &OwnedFd) -> Result<Vec<Vec<u8>>, PfError> {
     let io = |_| NvStxError::builder(pf::PF_IO).build();
-    let mut dir = rustix::fs::Dir::read_from(fd).map_err(io)?;
+    // `read_from` opens `.` for its own descriptor: at the fd limit the store's internal fd-limit error (`fd_err`)
+    let mut dir = rustix::fs::Dir::read_from(fd).map_err(crate::lane::fd_err)?;
     let mut out = Vec::new();
     while let Some(e) = dir.read() {
         let name = e.map_err(io)?.file_name().to_bytes().to_vec();
@@ -2316,7 +2374,9 @@ impl XfsStore {
         ) {
             Ok(_) => true,
             Err(Errno::NOENT) => false,
-            Err(e) => return Err(NvStxError::builder(pf::PF_IO).source(e).build()),
+            // at the fd limit the store's internal fd-limit error: no drive latches and nothing is rewritten (`fd_err`;
+            // the repair is retried by a later pass)
+            Err(e) => return Err(crate::lane::fd_err(e)),
         };
         if present {
             let lost = |e: &PfError| {
@@ -2467,7 +2527,9 @@ impl EncodedStore for XfsStore {
         scope: &StoreScope,
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
-        self.write_blocking(scope, batch)
+        // an fd-limit failure is a lane's or a segment's open, before any record byte: the batch runs once more after
+        // idle lanes are closed (`fd_retry`)
+        self.fd_retry("write", || self.write_blocking(scope, batch))
     }
 
     // S6.27: the parts as they are, never joined (the trait's default would copy them into one buffer)
@@ -2476,7 +2538,7 @@ impl EncodedStore for XfsStore {
         scope: &StoreScope,
         batch: GatherBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
-        self.write_gathered_blocking(scope, batch)
+        self.fd_retry("write", || self.write_gathered_blocking(scope, batch))
     }
 
     async fn read_record<'b>(

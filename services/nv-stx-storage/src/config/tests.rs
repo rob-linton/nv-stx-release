@@ -2148,6 +2148,41 @@ fn s419_prb_a_default_storage_config_starts_with_metering_off() {
     );
 }
 
+/// S4.19: a product build (`data-path` without the bed's file identity) takes `[billing] metering_enabled`. ALLOW:
+/// absent and an empty `[billing]` are OFF (the XO's ruling of 19 November 2026: off until CP-023's intake reads the
+/// evidence, or the held trim grows the outbox without bound); `false` is off; `true` is on. DENY: a value that is not
+/// a boolean is refused, and another key inside `[billing]` is an unknown key; every refusal is `main::run`'s exit 78
+/// (`EXIT_CONFIG`), never read as on or off.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn product_config_takes_the_metering_switch_default_off() {
+    assert!(
+        !parse_t(&file(values("p-meter-absent"), ROLE))
+            .expect("valid")
+            .metering_enabled,
+        "S4.19: absent is off in product until CP-023's intake lands"
+    );
+    for (tag, billing, on) in [
+        ("p-meter-empty", json!({}), false),
+        ("p-meter-off", json!({ "metering_enabled": false }), false),
+        ("p-meter-on", json!({ "metering_enabled": true }), true),
+    ] {
+        let mut v = values(tag);
+        v["billing"] = billing;
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").metering_enabled,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("p-meter-bad");
+    v["billing"] = json!({ "metering_enabled": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    let mut v = values("p-meter-unknown");
+    v["billing"] = json!({ "metering_enabled": true, "metering": true });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
 /// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
 /// the defaults (20 000 ms TTL, 5 000 ms renewal); tuned values inside the rule reach the validated config. DENY: a
 /// TTL plus 1 s at or above 60 s (SEAM-11 OD-TOP-07's failure-declaration minimum) is refused naming the TTL key; a renewal
@@ -2306,9 +2341,9 @@ fn s623_l1_a_product_build_takes_release_after_with_its_refusals_and_a_default()
     }
 }
 
-/// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
-/// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
-#[cfg(not(feature = "bed-config-source"))]
+/// S6.25 item 1(b) (owner ruling STOP-4; S4.19 opened it to every `data-path` build): a build without the data path
+/// refuses `[billing]` as an unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
+#[cfg(not(feature = "data-path"))]
 #[test]
 fn a_build_without_the_data_path_refuses_the_metering_switch() {
     for on in [true, false] {

@@ -25,7 +25,10 @@
 //! co-owner nv-stx3's condition on owners[]):
 //! - **Every shard.** A bucket's level is the sum of every UsageCounterShard `0x61` row present under its prefix (one
 //!   bounded range read, never an assumed shard count; a metered unlimited bucket counts on 8 shards). A sum below
-//!   zero is corruption: refused for that bucket (uncounted and logged), never clamped.
+//!   zero is corruption: refused for that bucket (uncounted and logged), never clamped. (S4.19 metering-on follow-up,
+//!   C1) plus every unfolded UsageDelta `0x64` row of the bucket (a metered growth not yet folded into shard 0), read in
+//!   the same snapshot; a bucket with more unfolded rows than one read takes (C4) is uncounted, its rows read a lower
+//!   bound.
 //! - **Coverage.** A bucket is counted only when its shard 0 says `coverage` SINCE_CREATE (it was created while
 //!   metering was on, and nothing since dropped it); any other bucket is uncounted, its sum only a lower bound.
 //! - **owners[].** Per `BucketRecord.owner_principal`, the sum of its buckets' levels, summed here at read time (no
@@ -44,8 +47,9 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::records::cluster_session::PrincipalRecord;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::quota::{
-    COVERAGE_SINCE_CREATE, MAX_SHARDS, UsageCounterShard, sum_shards,
+    COVERAGE_SINCE_CREATE, MAX_SHARDS, UsageCounterShard, sum_usage,
 };
+use nv_stx_metadata::usage_deltas;
 use nv_stx_types::id::{BucketId, PrincipalId, TenantId};
 
 use crate::bucket_admin::{BucketAdminTxn, integrity};
@@ -190,8 +194,41 @@ pub(crate) async fn level_of<T: BucketAdminTxn>(
         return Ok(None);
     }
     let shards = rows.iter().filter(|(k, _)| k.dimension == dimension);
+    // SEAM-21 INV-ADM-03: (S4.19 metering-on follow-up, C1) the bucket's unfolded UsageDelta 0x64 rows, read in this
+    // same snapshot: its usage is the shards plus the deltas
+    let deltas = match usage_deltas::snapshot_sum(txn, bucket, dimension).await {
+        Ok(d) => d,
+        // SEAM-21 INV-ADM-43: a delta that does not decode leaves its bucket uncounted, never 0
+        Err(e) if record_fault(&e) => {
+            tracing::error!(code = %e.code(), "md.usage: a bucket's usage deltas do not decode; reported uncounted");
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if !deltas.complete {
+        // C4: more unfolded deltas than one read takes: the rows read are a lower bound (every delta is > 0), never
+        // reported as exact
+        tracing::warn!(
+            rows = deltas.rows,
+            "md.usage: a bucket holds more unfolded usage deltas than one read takes; reported uncounted"
+        );
+        let committed = shards
+            .clone()
+            .map(|(_, v)| i128::from(v.record.committed))
+            .sum::<i128>()
+            .saturating_add(i128::from(deltas.sum))
+            .max(0);
+        let reserved = shards
+            .clone()
+            .fold(0u64, |r, (_, v)| r.saturating_add(v.record.reserved));
+        return Ok(Some(Level {
+            committed: u64::try_from(committed).unwrap_or(u64::MAX),
+            reserved,
+            counted: false,
+        }));
+    }
     // SEAM-21 INV-ADM-03: (nv-stx8 condition (d)) a sum below zero is corruption: refused, never clamped
-    let sum = match sum_shards(shards.clone().map(|(_, v)| &v.record)) {
+    let sum = match sum_usage(shards.clone().map(|(_, v)| &v.record), deltas.sum) {
         Ok(s) => s,
         Err(_) => {
             tracing::error!("md.usage: a bucket's usage shards sum below zero; reported uncounted");
