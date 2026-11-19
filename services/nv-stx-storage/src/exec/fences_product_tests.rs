@@ -235,6 +235,7 @@ fn p4b_the_skipped_set_is_the_set_activate_lets_pass() {
             instance_generation: 1,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         };
         let rec = ClusterMembership {
             cluster_epoch: 1,
