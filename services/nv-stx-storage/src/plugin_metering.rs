@@ -179,7 +179,7 @@ pub(crate) async fn assigned<S: AssignmentStore + ?Sized>(
     {
         Ok(a) => Some((a.producer_id, a.producer_index)),
         Err(e) => {
-            // SEAM-25 INV-BIL-04 (owner condition (3)): no assignment, no producer: nothing is counted, never guessed
+            // SEAM-25 INV-BIL-04: (owner condition (3)) no assignment, no producer: nothing is counted, never guessed
             tracing::warn!(
                 scope = "node",
                 code = %e.code(),
