@@ -47,12 +47,14 @@ const BINDING_OPERATION: &str = "namespaces.buckets.plugin_bindings.create";
 const BINDING_ACTION: u32 = 107;
 
 /// (S2.7 3e) The hooks the binding resolver runs on a product start, by code: `put.admit` (0x0001),
-/// `object.pre-publish` (0x0006) and `get.admit` (0x0009). With no `[dev_gate]` release staged, a binding that
+/// `object.pre-publish` (0x0006) and `get.admit` (0x0009); (S4.23 task 5 slice 1c) and `object.committed` (0x0008),
+/// delivered by the committed feed to the binding's own worker. With no `[dev_gate]` release staged, a binding that
 /// subscribes to any other hook is refused before anything is read.
-pub(crate) const RESOLVED_HOOKS: [u32; 3] = [
+pub(crate) const RESOLVED_HOOKS: [u32; 4] = [
     crate::exec::binding_gate::PUT_ADMIT,
     crate::exec::binding_gate::PRE_PUBLISH,
     crate::exec::binding_gate::GET_ADMIT,
+    crate::exec::binding_gate::OBJECT_COMMITTED,
 ];
 
 /// (S2.7 3e) The first subscribed hook the binding resolver does not run ([`RESOLVED_HOOKS`]), if any.
@@ -430,13 +432,78 @@ fn refusal_answer(
     refuse(e.code(), id)
 }
 
+/// A binding create once admitted: the kernel's grant, the namespace's live policy generation, and the settings that
+/// the staged descriptor and (S2.8) its declared validate callback accepted.
+pub(super) struct CreateAdmitted {
+    pub(super) grant: nv_stx_kernel::authority::BucketBindingGrant,
+    pub(super) policy_generation: u64,
+    pub(super) schema_digest: [u8; 32],
+    pub(super) settings: Option<Vec<u8>>,
+}
+
+/// (S2.8, review H1) A binding create's grant, then its settings, in that order. The live namespace and the kernel's
+/// bucket-binding grant come first, so a caller with no grant on the namespace (unknown, another tenant's or not
+/// Active; or this instance not admitted) is refused before the release's validate callback is ever asked. Only then
+/// are the settings (taken from `input`) checked against `descriptor` (SEAM-17 §3.16.6 step 7) and the declared
+/// callback run (step 8), under the grant's `[tenant, namespace, bucket]` and the live policy generation (§3.16.7).
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` (no live, Active namespace for the scope, or a scope mismatch at the grant),
+/// `ERR_DEPENDENCY_UNAVAILABLE` (any other grant refusal), then [`super::descriptor::binding_settings`]'s.
+pub(super) fn grant_then_settings(
+    live: &super::ProfileLive,
+    local: &nv_stx_kernel::authority::LocalService,
+    input: &mut CreateInput,
+    deadline: nv_stx_errors::Deadline,
+    descriptor: Option<&super::descriptor::StagedDescriptor>,
+    runner: Option<&dyn super::descriptor::SettingsCallback>,
+    release: [u8; 32],
+) -> Result<CreateAdmitted, ErrorCode> {
+    let Some(policy_generation) = live.namespace.as_ref().map(|n| n.policy_generation.get()) else {
+        // an unknown namespace, another tenant's or not Active (the kernel would refuse the grant the same way)
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    };
+    // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
+    let grant = match nv_stx_kernel::authority::mint_bucket_binding_grant(
+        live,
+        local,
+        input.scope,
+        input.bucket,
+        deadline,
+    ) {
+        Ok(g) => g,
+        Err(nv_stx_types::DomainError::ScopeMismatch) => return Err(err::ERR_CONCEALED_NOT_FOUND),
+        Err(e) => {
+            tracing::warn!(refusal = ?e, "SCC binding create: grant refused");
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        }
+    };
+    let (schema_digest, settings) = super::descriptor::binding_settings(
+        descriptor,
+        input.settings.take(),
+        &super::descriptor::CallbackSite {
+            runner,
+            release,
+            scope: input.scope,
+            bucket: *input.bucket.as_bytes(),
+            policy_generation,
+        },
+    )?;
+    Ok(CreateAdmitted {
+        grant,
+        policy_generation,
+        schema_digest,
+        settings,
+    })
+}
+
 impl super::ProductHandler {
     pub(super) fn create_binding(
         &self,
         id: &[u8; 16],
         request: &DispatchRequest,
     ) -> DispatchResponse {
-        let input = match create_input(request) {
+        let mut input = match create_input(request) {
             Ok(i) => i,
             Err(code) => return refuse(code, id),
         };
@@ -459,18 +526,32 @@ impl super::ProductHandler {
                 }
             }
         };
-        // (slice 2) SEAM-17 §3.16.6 step 7: the settings against the staged release's descriptor, before any read
-        let (schema_digest, settings) =
-            match super::descriptor::binding_settings(descriptor.as_deref(), input.settings) {
-                Ok(s) => s,
+        let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
+            return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
+        };
+        let deadline =
+            match super::deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read()) {
+                Ok(d) => d,
                 Err(code) => return refuse(code, id),
             };
-        let Admitted {
-            boot_epoch,
-            deadline,
-            policy_generation,
+        let live = match self.live(input.scope) {
+            Ok(l) => l,
+            Err(code) => return refuse(code, id),
+        };
+        let CreateAdmitted {
             grant,
-        } = match self.admit(input.scope, input.bucket, request.deadline_unix_ms) {
+            policy_generation,
+            schema_digest,
+            settings,
+        } = match grant_then_settings(
+            &live,
+            &self.local,
+            &mut input,
+            deadline,
+            descriptor.as_deref(),
+            self.callback.as_deref(),
+            staged,
+        ) {
             Ok(a) => a,
             Err(code) => return refuse(code, id),
         };

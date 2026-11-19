@@ -1454,7 +1454,7 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
 
 /// A binding create as CP-023 forwards it: `[tenant, namespace, bucket]`, no If-Match, fields 4, 9 and 14 filled,
 /// `body` verbatim.
-fn binding_request(body: &str) -> DispatchRequest {
+pub(super) fn binding_request(body: &str) -> DispatchRequest {
     let mut r = profile_request();
     r.operation = plugin_binding::OP_BINDING_CREATE.into();
     r.target_chain.push(ScopeRef {
@@ -1466,7 +1466,7 @@ fn binding_request(body: &str) -> DispatchRequest {
     r
 }
 
-fn binding_body(subs: &str) -> String {
+pub(super) fn binding_body(subs: &str) -> String {
     let install = nv_stx_types::id::InstallationId::from_bytes([0x17; 16])
         .unwrap()
         .to_text();
@@ -2134,11 +2134,12 @@ fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
         required: true,
         deadline_ms: 1_000,
     };
+    // (S4.23 task 5 slice 1c) object.committed (8) is delivered to the binding's own worker by the committed feed
     assert_eq!(
-        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(9)]),
+        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(8), sub(9)]),
         None
     );
-    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(8)]), Some(8));
+    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(3)]), Some(3));
     assert_eq!(plugin_binding::unresolved_hook(&[sub(2)]), Some(2));
 }
 
