@@ -94,9 +94,6 @@ pub enum Shape {
     /// Namespace `0x1A` ReadLease (#1140): the leased record's family byte, one of [`READ_LEASED`], then that record's
     /// own key remainder, which must validate as that family's key under the same header.
     ReadLease,
-    /// Administrative `0x2C` (S5.8 slice 3): the bare key (no tuple) is `system.super-admin`'s first-grant marker; a
-    /// 16-byte `role_id` suffix is the marker of that other role, never `system.super-admin` (one marker per role).
-    SystemFirstGrant,
 }
 
 /// The logical families an ObjectGroup `0xE7` key may carry (D37 key layout K1/K2); any other is `MD_KEY_MALFORMED`.
@@ -304,15 +301,6 @@ pub fn validate_key(key: &[u8]) -> Result<(KeyHeader, &'static Family), MdCodecE
                 if *name != "bucket_id" && *name != "key" {
                     read_comp(&mut r, *c)?;
                 }
-            }
-        }
-        Shape::SystemFirstGrant => {
-            // SEAM-03 INV-MD-06: 4 bytes (empty tuple) is super-admin's marker, 20 bytes the suffixed role's; the
-            // super-admin role is never suffixed, so no two keys stand for one role
-            if !r.remaining().is_empty()
-                && r.id()? == crate::records::system_first_grant::SUPER_ADMIN_ROLE_ID
-            {
-                return Err(bad("SystemFirstGrant suffixed with system.super-admin"));
             }
         }
         Shape::IdentityMapping => {

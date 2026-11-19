@@ -339,7 +339,8 @@ fn a_step_up_or_reason_action_is_never_an_allow() {
 }
 
 /// The catalogue as ruled: the action is System, system-only, at assurance 1, held by `system.infrastructure-admin`
-/// alone; the role is System, system-only, at its reserved ID, and holds exactly that action.
+/// and (nv-stx7 SEAM-14 ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) `system.super-admin`, by no other
+/// role; the role is System, system-only, at its reserved ID, and holds exactly that action.
 #[test]
 fn the_catalogue_rows_are_as_ruled() {
     let a = crate::catalogue::action(ACTION_SYSTEM_INGRESS_GROUPS_READ).unwrap();
@@ -351,7 +352,10 @@ fn the_catalogue_rows_are_as_ruled() {
         .filter(|r| r.allows(ACTION_SYSTEM_INGRESS_GROUPS_READ))
         .map(|r| r.name)
         .collect();
-    assert_eq!(holders, ["system.infrastructure-admin"]);
+    assert_eq!(
+        holders,
+        ["system.infrastructure-admin", "system.super-admin"]
+    );
     let r = crate::catalogue::builtin_role(&infra()).unwrap();
     assert_eq!(r.name, "system.infrastructure-admin");
     assert_eq!(r.scope_kind, ScopeKind::System);

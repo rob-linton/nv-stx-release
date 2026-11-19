@@ -7,14 +7,14 @@ use super::*;
 use crate::admin_audit::{AdminAuditEventKey, AdminAuditHeadKey, admin_audit_batch_range};
 use crate::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, FAMILY_SYSTEM_FIRST_GRANT, PrincipalKey,
-    RoleBindingKey, ScopedRange, SystemFirstGrantKey, SystemFirstGrantRoleKey,
+    RoleBindingKey, ScopedRange, SystemFirstGrantKey,
 };
 use crate::key::{AdminScope, KeyBuf};
 use crate::records::admin_audit::{AdminAuditBatch, AdminAuditEvent, AdminAuditHead};
 use crate::records::cluster_session::PrincipalRecord;
 use crate::records::idempotency::IdempotencyRecord;
 use crate::records::role_binding::RoleBinding;
-use crate::records::system_first_grant::{RoleFirstGrant, SystemFirstGrant};
+use crate::records::system_first_grant::SystemFirstGrant;
 use nv_stx_types::id::{CommitId, PrincipalId, RoleBindingId};
 
 const ACTOR: [u8; 16] = [0x5A; 16];
@@ -44,7 +44,6 @@ fn marker() -> SystemFirstGrant {
         principal_id: SUBJECT.to_vec(),
         granted_by: ACTOR.to_vec(),
         commit_id: vec![0xC2; 16],
-        role_id: Vec::new(),
     }
 }
 
@@ -272,133 +271,4 @@ fn s42c_only_the_system_grant_scope_reaches_the_marker_and_inserts_a_system_bind
         .unwrap()
         .put(&rb, &RoleBinding::default(), Some(None))
         .unwrap();
-}
-
-const INFRA: [u8; 16] = crate::records::system_first_grant::INFRASTRUCTURE_ADMIN_ROLE_ID;
-const SUPER: [u8; 16] = crate::records::system_first_grant::SUPER_ADMIN_ROLE_ID;
-/// `namespace.admin`, a role outside the one suffixed marker the gate admits.
-const NS_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0B];
-
-fn role_marker(role: [u8; 16]) -> RoleFirstGrant {
-    RoleFirstGrant(SystemFirstGrant {
-        role_id: role.to_vec(),
-        ..marker()
-    })
-}
-
-/// S5.8 slice 3. ALLOW: the System grant's scope reads and inserts the infrastructure-admin suffixed marker
-/// (`01 20 00 2C ‖ role_id`), exactly. DENY: every other role's suffixed key (read, insert), a forged key, an overwrite
-/// and a delete of the admitted one, the suffixed key of `system.super-admin` (never encodable: its marker is the bare
-/// key), and a scope of another purpose building it.
-#[test]
-fn s58_the_gate_pins_the_infrastructure_admin_marker_exactly() {
-    let s = grant_scope();
-    let infra = SystemFirstGrantRoleKey::new(INFRA).unwrap();
-    let k = infra.encode(&s).unwrap();
-    let mut want = vec![0x01, 0x20, 0x00, FAMILY_SYSTEM_FIRST_GRANT];
-    want.extend_from_slice(&INFRA);
-    assert_eq!(k, want);
-    let mut g = ScopeGate::new(&s).unwrap();
-    g.get::<RoleFirstGrant>(&k).unwrap();
-    g.put(&k, &role_marker(INFRA), Some(None)).unwrap();
-    // DENY: another role's suffixed key
-    let other = SystemFirstGrantRoleKey::new(NS_ADMIN)
-        .unwrap()
-        .encode(&s)
-        .unwrap();
-    scope_violation(
-        g.get::<RoleFirstGrant>(&other),
-        "another role's marker read",
-    );
-    scope_violation(
-        g.put(&other, &role_marker(NS_ADMIN), Some(None)),
-        "another role's marker insert",
-    );
-    // DENY: a forged suffix (one byte off), a 15-byte suffix and a super-admin suffix written out from the layout
-    for forged in [
-        [&want[..19], &[0x04][..]].concat(),
-        want[..19].to_vec(),
-        [&want[..4], &SUPER[..]].concat(),
-    ] {
-        scope_violation(g.get::<RoleFirstGrant>(&forged), "a forged marker read");
-    }
-    // DENY: overwrite and delete
-    scope_violation(
-        g.put(&k, &role_marker(INFRA), Some(Some(1))),
-        "a marker overwrite",
-    );
-    scope_violation(g.delete::<RoleFirstGrant>(&k), "a marker delete");
-    // DENY: super-admin has no suffixed key, and no other purpose builds the admitted one
-    assert!(SystemFirstGrantRoleKey::new(SUPER).is_err());
-    assert!(SystemFirstGrantRoleKey::new([0; 16]).is_err());
-    for p in EVERY_PURPOSE {
-        if p == ScopePurpose::SystemRoleBindingAdmin {
-            continue;
-        }
-        scope_violation(infra.encode(&scope(p, 2)).map(|_| ()), &format!("{p:?}"));
-    }
-}
-
-/// S5.8 slice 3, the codec. The bare key and the suffixed key never alias (different lengths, the bare one a strict
-/// prefix), each parses as SystemFirstGrant, and a body's role is checked against the key it is read or written under:
-/// a bare body (no role) only under the bare key, a suffixed body only under its own suffix, never super-admin's.
-#[test]
-fn s58_the_bare_and_the_suffixed_marker_never_alias_and_own_their_keys() {
-    use crate::authority::Record as _;
-    use crate::families::validate_key;
-    let s = grant_scope();
-    let bare = SystemFirstGrantKey.encode(&s).unwrap();
-    let infra = SystemFirstGrantRoleKey::new(INFRA)
-        .unwrap()
-        .encode(&s)
-        .unwrap();
-    let other = SystemFirstGrantRoleKey::new(NS_ADMIN)
-        .unwrap()
-        .encode(&s)
-        .unwrap();
-    assert_ne!(bare, infra);
-    assert_ne!(infra, other);
-    assert_eq!((bare.len(), infra.len()), (4, 20));
-    assert!(infra.starts_with(&bare));
-    for k in [&bare, &infra, &other] {
-        assert_eq!(validate_key(k).unwrap().1.name, "SystemFirstGrant");
-    }
-    // the shape refuses the super-admin suffix and a partial one
-    assert!(validate_key(&[&bare[..], &SUPER[..]].concat()).is_err());
-    assert!(validate_key(&infra[..19]).is_err());
-    // ownership in key and value
-    let bare_body = marker();
-    assert!(bare_body.owns_key(&bare).unwrap());
-    assert!(
-        !bare_body.owns_key(&infra).unwrap(),
-        "a bare body under a suffixed key"
-    );
-    let infra_body = role_marker(INFRA);
-    assert!(infra_body.owns_key(&infra).unwrap());
-    assert!(
-        !infra_body.owns_key(&other).unwrap(),
-        "a role body under another role's key"
-    );
-    assert!(
-        !infra_body.owns_key(&bare).unwrap(),
-        "a role body under the bare key"
-    );
-    // a suffixed body names its role and never super-admin; a bare body names none
-    let mut out = Vec::new();
-    assert!(role_marker(SUPER).encode_body(&mut out).is_err());
-    assert!(RoleFirstGrant(marker()).encode_body(&mut out).is_err());
-    assert!(
-        SystemFirstGrant {
-            role_id: INFRA.to_vec(),
-            ..marker()
-        }
-        .encode_body(&mut out)
-        .is_err()
-    );
-    infra_body.encode_body(&mut out).unwrap();
-    assert!(RoleFirstGrant::decode_body(&out, 1).is_ok());
-    assert!(
-        SystemFirstGrant::decode_body(&out, 1).is_err(),
-        "a role body is not a bare marker"
-    );
 }

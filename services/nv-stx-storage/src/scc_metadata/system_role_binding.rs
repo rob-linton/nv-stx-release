@@ -17,7 +17,8 @@
 //!   `AUZ_ESCALATION_REJECTED`. Otherwise the system root ([`crate::scc_session::SessionResolveDeps::system_root`]),
 //!   system-home, `Active` at its session's generation, allowed by the same decision with its closed implicit set
 //!   (S4.2-D: `rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`, this action only), is the first-grant ground, which CP-019 opens
-//!   only while its single-use marker is absent. Anything else is the tenant write's mapping (`AUZ_DENIED`, `AUZ_POLICY_CHANGED`,
+//!   only while its single-use marker is absent, and only for `system.super-admin` (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D
+//!   items 2-4: any other role there is `AUZ_ESCALATION_REJECTED`). Anything else is the tenant write's mapping (`AUZ_DENIED`, `AUZ_POLICY_CHANGED`,
 //!   `AUZ_TIME_UNTRUSTED`, a dependency code).
 //! - **Answer.** 201 with the binding ID as its 16-byte body, revision 1 and the encoded T2 `AuditRef` of its event in
 //!   the System administrative stream; a replay answers the same. `MD_AMBIGUOUS_COMMIT` carries the commit to reconcile
@@ -142,9 +143,10 @@ fn valid_now(h: &rbac::HeldBinding, now: Option<&ServedTime>) -> bool {
 
 /// SEAM-14 `may_grant` for a super administrator's grant of `role` to `subject` until `not_after_ns`, the real rule 6
 /// over the granter's bindings: every action of `role` must be covered by one DELEGABLE System binding of the granter
-/// (S5.8 slice 3). A `system.super-admin` grant is as #2942 had it; a `system.infrastructure-admin` grant needs the
-/// granter to hold a delegable infrastructure-admin binding too, since super-admin holds none of its actions (else
-/// `ActionsNotCovered`). The granter's own `Active` System bindings valid now (time-limited ones only on trusted time)
+/// (S5.8 slice 3). A `system.super-admin` grant is as #2942 had it; a `system.infrastructure-admin` grant is covered by a
+/// delegable super-admin binding, since super-admin holds every infrastructure-admin action (nv-stx7 SEAM-14 ruling
+/// 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas), and by nothing that lacks one (`ActionsNotCovered`) or is not
+/// delegable (`NonDelegableSource`). The granter's own `Active` System bindings valid now (time-limited ones only on trusted time)
 /// are the sources; an expiry travels as a `NotAfter` condition on both sides, so a time-bounded granter grants only to
 /// its own expiry.
 fn may_grant(
@@ -242,6 +244,14 @@ pub(crate) fn grant_grounds(
                     && p.record.state_generation == rq.principal_state_generation.get()
             }) =>
         {
+            // SEAM-14 INV-AUZ-17: (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4) the root's first grant is
+            // system.super-admin only; any other role is refused here, and CP-019 refuses it again before its marker
+            if role.as_bytes() != &nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN {
+                tracing::info!(
+                    "SCC system role binding: the root's first grant is system.super-admin only"
+                );
+                return Err(auz::AUZ_ESCALATION_REJECTED);
+            }
             Ok(SystemGrantGrounds::FirstGrant)
         }
         other => match super::limits::super_admin_answer(other) {

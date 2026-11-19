@@ -19,8 +19,10 @@
 //!     loser's `AUZ_POLICY_CHANGED`; present at the start is `AUZ_DENIED`. A first grant whose commit conflicts (the
 //!     marker or the T2 head inserted by a concurrent one) is `AUZ_POLICY_CHANGED` too, so of two concurrent first grants
 //!     exactly one commits.
-//! - **What** (ruling items 3 and 4). Role exactly `system.super-admin`, scope `System` with no tenant, namespace, bucket
-//!   or prefix, no conditions; a first grant carries no `not_after` either (a later grant may, decided on trusted time by
+//! - **What** (ruling items 3 and 4). Role one of [`GRANTABLE_ROLES`] (S5.8 slice 3: `system.infrastructure-admin` on
+//!   `SuperAdmin` grounds only), scope `System` with no tenant, namespace, bucket or prefix, no conditions. A first grant
+//!   names `system.super-admin` only (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4): any other role on the
+//!   first-grant ground is `AUZ_ESCALATION_REJECTED` before the marker is read; a first grant carries no `not_after` either (a later grant may, decided on trusted time by
 //!   `decide`). The target is an existing `Active` system-home principal other than the caller (its exact `0x04` read
 //!   locked, so a concurrent disable conflicts): self is `AUZ_ESCALATION_REJECTED`, anything else `AUZ_NOT_FOUND`.
 //! - **The binding.** Its ID is the dispatch's CommitId, a fresh CSPRNG Id128 the storage kernel drew (as
@@ -36,7 +38,7 @@ use nv_stx_metadata::admin_audit::{T2_PARTITION, is_system_role_binding_admin};
 use nv_stx_metadata::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, GuardedTxn, MAX_SCAN_READ, MdError,
     MetadataAuthority, MetadataScope, PrincipalKey, RoleBindingKey, ScopedRange,
-    SystemFirstGrantKey, SystemFirstGrantRoleKey, TxnOptions,
+    SystemFirstGrantKey, TxnOptions,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
@@ -44,7 +46,7 @@ use nv_stx_metadata::records::role_binding::{
     BindingBody as _, BindingCondition, BindingScope, BindingScopeKind, RoleBinding,
     RoleBindingState, binding_subject::Subject,
 };
-use nv_stx_metadata::records::system_first_grant::{RoleFirstGrant, SystemFirstGrant};
+use nv_stx_metadata::records::system_first_grant::SystemFirstGrant;
 use nv_stx_types::id::{PrincipalId, RoleBindingId, RoleId};
 
 use crate::audit_t2::{AdminAuditDraft, append_admin_audit};
@@ -182,7 +184,8 @@ fn checked(
 /// - `AUZ_DENIED`: no system-home `0x04` for the actor (before `decide`); `decide`'s code (`AUZ_DENIED`,
 ///   `AUZ_POLICY_CHANGED`, `AUZ_ESCALATION_REJECTED`, `AUZ_TIME_UNTRUSTED`, a dependency code); `AUZ_DEPENDENCY_UNAVAILABLE`
 ///   (or `MD_QUORUM_UNAVAILABLE`) when the System rows were not read whole.
-/// - A first grant: `AUZ_ESCALATION_REJECTED` with an expiry; `AUZ_DENIED` once the marker exists; `AUZ_POLICY_CHANGED`
+/// - A first grant: `AUZ_ESCALATION_REJECTED` for a role other than `system.super-admin` (no marker read or written)
+///   or with an expiry; `AUZ_DENIED` once the marker exists; `AUZ_POLICY_CHANGED`
 ///   when a concurrent first grant committed first (at the locked read or at the commit).
 /// - `AUZ_NOT_FOUND`: the subject is not an existing `Active` system-home principal.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`, `MD_BOUND_EXCEEDED`, `TEL_AUDIT_RESERVE_FULL`, the audit closure's refusal, `MD_CONFLICT`,
@@ -297,6 +300,14 @@ where
         return Err(refuse(auz::AUZ_DENIED));
     }
     let first_grant = grounds == SystemGrantGrounds::FirstGrant;
+    // SEAM-14 INV-AUZ-17: (nv-stx7 SEAM-14 ruling 19 Nov, S4.2-D items 2-4) the root's first grant is system.super-admin
+    // only; any other role on the first-grant ground is refused here, before the marker is read or written
+    if first_grant && spec.role.as_bytes() != &GRANTABLE {
+        tracing::info!(
+            "system first grant refused: the root's first grant is system.super-admin only"
+        );
+        return Err(refuse(auz::AUZ_ESCALATION_REJECTED));
+    }
     // (2) SEAM-20 INV-ERR-24: the key's first outcome, or a changed request refused, before the gate is read
     let idem_key = AdminIdempotencyKey {
         actor_id: *actor.as_bytes(),
@@ -331,26 +342,11 @@ where
             tracing::info!("system first grant refused: a first grant carries no expiry");
             return Err(refuse(auz::AUZ_ESCALATION_REJECTED));
         }
-        // SEAM-14 INV-AUZ-17: (S5.8 slice 3) one first grant per role, each behind its own marker: the bare key for
-        // system.super-admin, the role-suffixed key for system.infrastructure-admin; the other role's marker is never
-        // read or written, so the root's first grant of one role neither opens nor closes the other's
-        let (at_start, locked) = if spec.role.as_bytes() == &GRANTABLE {
-            (
-                txn.get::<SystemFirstGrant>(&SystemFirstGrantKey)
-                    .await?
-                    .is_some(),
-                txn.get_for_update::<SystemFirstGrant>(&SystemFirstGrantKey)
-                    .await?
-                    .is_some(),
-            )
-        } else {
-            let key = SystemFirstGrantRoleKey::new(*spec.role.as_bytes())?;
-            (
-                txn.get::<RoleFirstGrant>(&key).await?.is_some(),
-                txn.get_for_update::<RoleFirstGrant>(&key).await?.is_some(),
-            )
-        };
-        match (at_start, locked) {
+        let at_start = txn.get::<SystemFirstGrant>(&SystemFirstGrantKey).await?;
+        let locked = txn
+            .get_for_update::<SystemFirstGrant>(&SystemFirstGrantKey)
+            .await?;
+        match (at_start.is_some(), locked.is_some()) {
             (_, false) => {}
             (false, true) => {
                 tracing::info!("system first grant lost to a concurrent first grant; refused");
@@ -416,26 +412,16 @@ where
     txn.put_if_revision(&RoleBindingKey { binding }, &row, None)?;
     // (7) SEAM-14 INV-AUZ-17: (ruling item 2) the marker, inserted if absent and never removed: the gate never reopens
     if first_grant {
-        let marker = SystemFirstGrant {
-            binding_id: binding.as_bytes().to_vec(),
-            principal_id: subject.as_bytes().to_vec(),
-            granted_by: actor.as_bytes().to_vec(),
-            commit_id: commit.as_bytes().to_vec(),
-            role_id: Vec::new(),
-        };
-        if spec.role.as_bytes() == &GRANTABLE {
-            txn.put_if_revision(&SystemFirstGrantKey, &marker, None)?;
-        } else {
-            // SEAM-03 INV-MD-12: (S5.8 slice 3) insert-if-absent on the role's own key, in this transaction
-            txn.put_if_revision(
-                &SystemFirstGrantRoleKey::new(*spec.role.as_bytes())?,
-                &RoleFirstGrant(SystemFirstGrant {
-                    role_id: spec.role.as_bytes().to_vec(),
-                    ..marker
-                }),
-                None,
-            )?;
-        }
+        txn.put_if_revision(
+            &SystemFirstGrantKey,
+            &SystemFirstGrant {
+                binding_id: binding.as_bytes().to_vec(),
+                principal_id: subject.as_bytes().to_vec(),
+                granted_by: actor.as_bytes().to_vec(),
+                commit_id: commit.as_bytes().to_vec(),
+            },
+            None,
+        )?;
     }
     // (8) SEAM-18 INV-TEL-02: the grant's T2 event commits with it or not at all (SEAM-17 INV-MGT-12)
     let (draft, audit_event_id) = audit(&SystemGrantAudit {

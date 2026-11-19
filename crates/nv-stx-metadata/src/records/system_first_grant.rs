@@ -34,35 +34,11 @@ pub struct SystemFirstGrant {
     /// The CommitId of the writing transaction, 16 B.
     #[prost(bytes = "vec", tag = "4")]
     pub commit_id: Vec<u8>,
-    /// (S5.8 slice 3) The role first-granted, 16 B: empty exactly under the bare key (`system.super-admin`, the #2942
-    /// shape, byte for byte), the key's own suffix under a role-suffixed key.
-    #[prost(bytes = "vec", tag = "5")]
-    pub role_id: Vec<u8>,
 }
-
-/// The built-in `system.super-admin` RoleId (SEAM-14 §3.9 row 1): the role the bare marker key stands for, and the one
-/// role a suffixed key never names (this crate has no `nv-stx-auth` edge; CP-019 tests it against the catalogue).
-pub const SUPER_ADMIN_ROLE_ID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
-
-/// The built-in `system.infrastructure-admin` RoleId (SEAM-14 §3.9 row 3): the one suffixed marker the scope gate admits.
-pub const INFRASTRUCTURE_ADMIN_ROLE_ID: [u8; 16] =
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
-
-/// A role-suffixed first-grant marker (S5.8 slice 3): the same family and body as [`SystemFirstGrant`], under
-/// `01 20 00 2C ‖ role_id` ([`crate::authority::SystemFirstGrantRoleKey`]), its body naming that role. Never
-/// `system.super-admin`: that role's marker is the bare key.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct RoleFirstGrant(pub SystemFirstGrant);
 
 impl Body for SystemFirstGrant {
     const SCHEMA_ID: u16 = SYSTEM_FIRST_GRANT_SCHEMA_ID;
     fn check(&self) -> Result<(), MdCodecError> {
-        if !self.role_id.is_empty() {
-            id(
-                &self.role_id,
-                "first grant role_id is not a 16-byte non-zero id",
-            )?;
-        }
         id(
             &self.binding_id,
             "first grant binding_id is not a 16-byte non-zero id",
@@ -94,28 +70,6 @@ mod tests {
             principal_id: vec![0x5A; 16],
             granted_by: vec![0x70; 16],
             commit_id: vec![0xC0; 16],
-            role_id: Vec::new(),
-        }
-    }
-
-    /// (S5.8 slice 3) The grown body: a role_id is a 16-byte non-zero id or absent, and an absent one adds no byte, so
-    /// the bare marker's bytes are the #2942 bytes.
-    #[test]
-    fn the_role_field_is_absent_or_a_well_formed_id() {
-        let bare = encode_body(&marker()).unwrap();
-        let mut with_role = marker();
-        with_role.role_id = INFRASTRUCTURE_ADMIN_ROLE_ID.to_vec();
-        let suffixed = encode_body(&with_role).unwrap();
-        assert_eq!(suffixed.len(), bare.len() + 2 + 16);
-        assert!(suffixed.starts_with(&bare));
-        assert_eq!(
-            decode_body::<SystemFirstGrant>(&suffixed).unwrap(),
-            with_role
-        );
-        for bad in [vec![0; 16], vec![1; 15], vec![1; 17]] {
-            let mut m = marker();
-            m.role_id = bad;
-            assert!(encode_body(&m).is_err());
         }
     }
 
@@ -137,9 +91,9 @@ mod tests {
             f(&mut m);
             assert!(encode_body(&m).is_err());
         }
-        // R4: an unknown field (6, varint 1) appended to a valid body is refused, never stripped
+        // R4: an unknown field (5, varint 1) appended to a valid body is refused, never stripped
         let mut extra = encode_body(&marker()).unwrap();
-        extra.extend_from_slice(&[0x30, 0x01]);
+        extra.extend_from_slice(&[0x28, 0x01]);
         assert!(decode_body::<SystemFirstGrant>(&extra).is_err());
     }
 }

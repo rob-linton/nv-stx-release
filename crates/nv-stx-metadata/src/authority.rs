@@ -78,7 +78,6 @@ use crate::records::record_directory::{
     RECORD_DIRECTORY_SCHEMA_VERSION, RECORD_OWNER_SCHEMA_ID, RECORD_OWNER_SCHEMA_VERSION,
     RecordDirectoryEntry, RecordOwner,
 };
-use crate::records::system_first_grant::SystemFirstGrant as FirstGrantBody;
 use crate::value::FAMILY_MANIFEST_PAGE;
 
 /// Policy stripes per scope, S = K = 16 (§3.8; SEAM-14 §3.12).
@@ -3404,10 +3403,6 @@ impl Record for crate::records::system_first_grant::SystemFirstGrant {
         crate::records::system_first_grant::SYSTEM_FIRST_GRANT_SCHEMA_VERSION;
     type Key = SystemFirstGrantKey;
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
-        // SEAM-03 INV-MD-05: (S5.8 slice 3) the bare marker is super-admin's, whose body names no role
-        if !self.role_id.is_empty() {
-            return Err(NvStxError::builder(md::MD_VALUE_MALFORMED).build());
-        }
         out.extend_from_slice(&bodies::encode_body(self)?);
         Ok(())
     }
@@ -3416,88 +3411,7 @@ impl Record for crate::records::system_first_grant::SystemFirstGrant {
             schema_version,
             crate::records::system_first_grant::SYSTEM_FIRST_GRANT_SCHEMA_VERSION,
         )?;
-        let m: Self = bodies::decode_body(body)?;
-        if !m.role_id.is_empty() {
-            return Err(NvStxError::builder(md::MD_VALUE_MALFORMED).build());
-        }
-        Ok(m)
-    }
-    // SEAM-03 INV-MD-05: (S5.8 slice 3) the bare marker is read only under the bare key
-    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
-        let (_, r) = crate::key::read_header(key)?;
-        Ok(r.remaining().is_empty())
-    }
-}
-
-/// (S5.8 slice 3; SEAM-03 owner's ruling of 19 November 2026) The role-suffixed first-grant marker key: the bare
-/// SystemFirstGrant key `01 20 00 2C` followed by the full 16-byte RoleId of a role other than `system.super-admin`
-/// (whose marker is the bare key), so there is one marker per role. Only a `SystemRoleBindingAdmin` scope builds it,
-/// and the scope gate pins it exactly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SystemFirstGrantRoleKey {
-    role: [u8; 16],
-}
-
-impl SystemFirstGrantRoleKey {
-    /// The marker key of `role`.
-    ///
-    /// # Errors
-    /// `MD_KEY_MALFORMED` for an all-zero role and for `system.super-admin`, which has the bare key.
-    pub fn new(role: [u8; 16]) -> Result<Self, MdError> {
-        if role == [0; 16] || role == crate::records::system_first_grant::SUPER_ADMIN_ROLE_ID {
-            return Err(NvStxError::builder(md::MD_KEY_MALFORMED).build());
-        }
-        Ok(Self { role })
-    }
-}
-
-impl RecordKey for SystemFirstGrantRoleKey {
-    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (S5.8 slice 3) only the System grant's scope reaches a marker
-        if !crate::admin_audit::is_system_role_binding_admin(scope) {
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        }
-        let mut k =
-            KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_SYSTEM_FIRST_GRANT)?;
-        k.id(&self.role)?;
-        Ok(k.finish()?)
-    }
-}
-
-impl Record for crate::records::system_first_grant::RoleFirstGrant {
-    const DOMAIN: DomainClass = DomainClass::Administrative;
-    const FAMILY: u8 = FAMILY_SYSTEM_FIRST_GRANT;
-    const SCHEMA_ID: u16 = <FirstGrantBody as Body>::SCHEMA_ID;
-    const SCHEMA_VERSION: u16 =
-        crate::records::system_first_grant::SYSTEM_FIRST_GRANT_SCHEMA_VERSION;
-    type Key = SystemFirstGrantRoleKey;
-    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
-        // a suffixed marker names its role, never super-admin (that one is the bare key's)
-        SystemFirstGrantRoleKey::new(
-            <[u8; 16]>::try_from(self.0.role_id.as_slice())
-                .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?,
-        )
-        .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?;
-        out.extend_from_slice(&bodies::encode_body(&self.0)?);
-        Ok(())
-    }
-    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
-        check_schema_version(
-            schema_version,
-            crate::records::system_first_grant::SYSTEM_FIRST_GRANT_SCHEMA_VERSION,
-        )?;
-        let m: crate::records::system_first_grant::SystemFirstGrant = bodies::decode_body(body)?;
-        let role = <[u8; 16]>::try_from(m.role_id.as_slice())
-            .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?;
-        SystemFirstGrantRoleKey::new(role)
-            .map_err(|_| NvStxError::builder(md::MD_VALUE_MALFORMED).build())?;
-        Ok(Self(m))
-    }
-    // SEAM-03 INV-MD-05: (S5.8 slice 3) ownership in key and value: the body's role is the key's suffix, else the
-    // marker is refused (`MD_VALUE_MALFORMED`), never released under another role's key
-    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
-        let (_, r) = crate::key::read_header(key)?;
-        Ok(!self.0.role_id.is_empty() && r.remaining() == self.0.role_id.as_slice())
+        Ok(bodies::decode_body(body)?)
     }
 }
 

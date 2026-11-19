@@ -206,7 +206,7 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 /// existing role, not a new one): fourteen zero bytes, then `01 01`, its ID taken from its table position as
 /// `0x0103` (row 3, `system.infrastructure-admin`), `0x010B` (row 11) and `0x010D` (row 13) are (nv-stx7's SEAM-14
 /// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update` and (S4.2-C)
-/// `mgmt:system.role_bindings.create`.
+/// `mgmt:system.role_bindings.create`, and (S5.8 slice 3) `mgmt:system.ingress_groups.read`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
@@ -272,7 +272,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         never_combined_with: &[],
     },
     // (S4.2-B) the tenant limits change only, for now; the role's other §3.9 areas join route by route. Management only:
-    // no data action (§3.9: management roles imply no data rights). (S4.2-C) plus the System super-admin grant
+    // no data action (§3.9: management roles imply no data rights). (S4.2-C) plus the System super-admin grant; (S5.8
+    // slice 3) plus every system.infrastructure-admin action, so a super administrator grants that role (may_grant rule 6)
     BuiltinRole {
         id: ROLE_SYSTEM_SUPER_ADMIN,
         name: "system.super-admin",
@@ -281,6 +282,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
             ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+            // SEAM-14 §3.9 row 1 / [ARCH] ADMIN §2 L87; nv-stx7 ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas
+            ACTION_SYSTEM_INGRESS_GROUPS_READ,
         ],
         never_combined_with: &[],
     },
