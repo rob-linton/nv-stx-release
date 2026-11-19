@@ -208,7 +208,8 @@ pub(crate) struct GateRead<const N: usize> {
 /// A PutObject's read: the `put.admit` and `object.pre-publish` plans.
 pub(crate) type PutRead = GateRead<3>;
 
-/// A CompleteMultipartUpload's read: the `object.pre-publish` plan.
+/// A CompleteMultipartUpload's read: the `put.admit`, `put.inspect`, `multipart.part-ready` and `object.pre-publish`
+/// plans (S3.3: the first three refuse it, [`complete_pre_publish_resolved`]).
 pub(crate) type CompleteRead = GateRead<4>;
 
 /// (S3.4 T5, SEAM-21 INV-ADM-48) One records read for `hooks` and, when a plan runs a binding's worker, one of the
@@ -369,7 +370,8 @@ fn unhosted_on_uploads(plans: [Plan; 3]) -> Result<(), (RpcStatus, ErrorCode)> {
 }
 
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
-/// No hook covers a multipart upload yet (no part-ready, and a Complete runs only `object.pre-publish`), so an upload
+/// No hook covers a multipart upload's parts yet (no part-ready runner; a Complete runs `object.pre-publish` and refuses
+/// the other three), so an upload
 /// would carry bytes past `put.admit`: a bucket whose `put.admit` plan runs refuses the create with `EXT_UNSUPPORTED`
 /// (`NotImplemented` 501). S3.3: so does one whose `put.inspect` or `multipart.part-ready` plan runs, since neither
 /// runs on an upload's parts on a resolving host yet (a required gate never disappears from the pipeline). The plan's own refusal and a failed records read refuse too (SEAM-16 INV-EXT-18); an unbound
