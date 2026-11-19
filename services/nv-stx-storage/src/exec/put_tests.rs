@@ -16762,7 +16762,14 @@ mod put_inspect_w2 {
         let window = |body: &[u8]| {
             let mut fx = Fx::std();
             let store = MemStore::default();
-            let mut put = open(&mut fx, &store, body.len() as u64);
+            // the d93 reference's [0, 1 MiB) token: the standard one binds [0, 1024), short of a 16 KiB record
+            let mut put = open_crc32c_with(
+                &mut fx,
+                &store,
+                (pv("token-put-a-range-1m"), 1 << 20),
+                body.len() as u64,
+                &RECORD_PATH,
+            );
             put.set_put_inspect(Some(gate.clone()));
             let w = px::WindowPosted {
                 seq: 0,
