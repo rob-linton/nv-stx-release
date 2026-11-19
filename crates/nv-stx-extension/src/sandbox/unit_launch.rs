@@ -345,6 +345,11 @@ impl UnitWorker {
         self.digest
     }
 
+    /// (WP-D2-04 task 7) What the broker observed of the last invocation (`BrokerSession::last_usage`).
+    pub fn last_usage(&self) -> crate::broker::meters::InvocationUsage {
+        self.session.last_usage()
+    }
+
     /// The worker's pid in storage's pid namespace (diagnostics only).
     pub fn pid(&self) -> i32 {
         self.pid

@@ -84,6 +84,7 @@ use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
 use crate::broker::egress::{self, Egress};
 use crate::broker::handles::{self, Handle, HandleKind, HandleTable, SourceBytes};
 use crate::broker::job::{self, JobLease};
+use crate::broker::meters::InvocationUsage;
 use crate::broker::metrics::{
     DeclaredMetrics, METRIC_CALLS_PER_INVOCATION, METRIC_MAX_ARGS, METRIC_TARGET, MetricRate,
 };
@@ -231,6 +232,9 @@ pub struct BrokerSession<T: Transport> {
     egress_calls: u32,
     /// (S4.23 piece C) Whether an `egress_request` of the invocation in flight got anything but a 2xx answer.
     egress_undelivered: bool,
+    /// (WP-D2-04 task 7) What the broker observed of the last invocation: the output it staged and the egress bodies it
+    /// sent (SEAM-16 §3.25, INV-EXT-61); reset when an exchange starts.
+    usage: InvocationUsage,
 }
 
 /// The next session's `HandleRef` tag (never 0).
@@ -492,6 +496,7 @@ impl<T: Transport> BrokerSession<T> {
             egress: None,
             egress_calls: 0,
             egress_undelivered: false,
+            usage: InvocationUsage::default(),
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -566,6 +571,13 @@ impl<T: Transport> BrokerSession<T> {
     /// Whether the session is closed (after a timeout, a violation or a crash).
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// (WP-D2-04 task 7) What the broker observed of the last invocation, however it ended: the bytes of the derived
+    /// output it staged and the body bytes it sent through the binding's egress (SEAM-16 §3.25). Never a figure the
+    /// worker reported (INV-EXT-61).
+    pub fn last_usage(&self) -> InvocationUsage {
+        self.usage
     }
 
     /// Sets one fixed allowlist that every later exchange uses, whatever hook it invokes (`Allowlist::compute`, SEAM-16
@@ -865,6 +877,8 @@ impl<T: Transport> BrokerSession<T> {
         let invocation = self.exchanges;
         // S4.23 piece C: before any early return, so an earlier invocation's egress never marks this one
         self.egress_undelivered = false;
+        // WP-D2-04 task 7: likewise, an earlier invocation's usage is never this one's
+        self.usage = InvocationUsage::default();
         let r = self.exchange_in(
             invocation, invoked, context, input, window, lease, deadline, map,
         );
@@ -1119,6 +1133,7 @@ impl<T: Transport> BrokerSession<T> {
                             &mut self.gate,
                             self.send_until,
                             &mut self.egress_undelivered,
+                            &mut self.usage.egress_bytes,
                         ),
                         // WP-D2-02 slice 7: a name outside the approved set is a denial the gate counts
                         CallDecision::Allow if m == METHOD_READ_RANGE => {
@@ -1171,6 +1186,7 @@ impl<T: Transport> BrokerSession<T> {
                                 &mut self.output,
                                 self.max_body as usize,
                                 Instant::now(),
+                                &mut self.usage.output_bytes,
                             ))
                         }
                         CallDecision::Allow if m == METHOD_EMIT_METRIC => host_emit_metric(
@@ -1679,7 +1695,8 @@ fn host_job(
 /// Host methods 0x0003 `begin_output`, 0x0004 `write_output` and 0x0005 `finish_output` (S3.2 output methods; SEAM-16
 /// §3.12.4, `derived.create`): the one derived output a job invocation stages through its [`JobLease`], a proposal the
 /// host publishes through its `PublicationSink` after the job's answer (§3.15, INV-EXT-26). `slot` is the invocation's
-/// output; `max_args` is the session's `max_control_body`.
+/// output; `max_args` is the session's `max_control_body`; `staged` adds the length of each output the lease staged
+/// (the broker's own count of the bytes it holds, WP-D2-04 task 7).
 #[allow(clippy::too_many_arguments)]
 fn host_output(
     method: u16,
@@ -1691,11 +1708,12 @@ fn host_output(
     slot: &mut OutputSlot,
     max_args: usize,
     now: Instant,
+    staged: &mut u64,
 ) -> Result<Vec<u8>, ExtError> {
     match method {
         METHOD_BEGIN_OUTPUT => begin_output(args, inv, table, session_tag, lease, slot, now),
         METHOD_WRITE_OUTPUT => write_output(args, slot, max_args),
-        _ => finish_output(args, inv, lease, slot),
+        _ => finish_output(args, inv, lease, slot, staged),
     }
 }
 
@@ -1843,6 +1861,7 @@ fn finish_output(
     inv: &InFlight,
     lease: Option<&dyn JobLease>,
     slot: &mut OutputSlot,
+    staged: &mut u64,
 ) -> Result<Vec<u8>, ExtError> {
     if args.len() > FINISH_OUTPUT_MAX_ARGS {
         return Err(ExtError::WorkerResourceExceeded);
@@ -1881,6 +1900,8 @@ fn finish_output(
     // SEAM-16 INV-EXT-26: staged only, a proposal; the host publishes it through its PublicationSink, which rechecks
     // the grant, authority and the job fence inside the publication transaction (INV-EXT-33)
     lease.stage_output(out)?;
+    // SEAM-16 INV-EXT-61: the staged body's length as the broker holds it, never a length the worker claimed
+    *staged = staged.saturating_add(length);
     Ok(proto::FinishOutputValue {
         length,
         extensions: Default::default(),
@@ -2102,6 +2123,9 @@ fn target_of(m: u16, args: &[u8]) -> Option<&str> {
 /// S4.23 piece C: `undelivered` is set unless the destination answered a 2xx (Standard Webhooks v1's only delivery):
 /// every refusal, failure and other status leaves the invocation undelivered, and a later 2xx never clears an earlier
 /// failure.
+///
+/// WP-D2-04 task 7: `sent` adds the body bytes of each request the destination answered (the broker's own count of
+/// what it sent, `plugin.egress_bytes`).
 fn host_egress(
     args: &[u8],
     egress: Option<&dyn Egress>,
@@ -2109,6 +2133,7 @@ fn host_egress(
     gate: &mut CallGate,
     until: Option<Instant>,
     undelivered: &mut bool,
+    sent: &mut u64,
 ) -> Answer {
     let before = *undelivered;
     *undelivered = true;
@@ -2145,6 +2170,8 @@ fn host_egress(
     ) {
         Ok(status) => {
             *undelivered = before || !(200..=299).contains(&status);
+            // SEAM-16 INV-EXT-61: the bytes the broker itself sent and got an answer to, whatever the status
+            *sent = sent.saturating_add(u64::try_from(a.body.len()).unwrap_or(u64::MAX));
             Answer::Reply(Ok(proto::EgressRequestValue {
                 status: u32::from(status),
                 extensions: Default::default(),
@@ -2825,7 +2852,9 @@ mod egress_tests {
         gate: &mut CallGate,
     ) -> Result<u32, (ExtError, bool)> {
         let answer = match gate.check(allow, METHOD_EGRESS, target_of(METHOD_EGRESS, a)) {
-            CallDecision::Allow => host_egress(a, egress, calls, gate, Some(soon()), &mut false),
+            CallDecision::Allow => {
+                host_egress(a, egress, calls, gate, Some(soon()), &mut false, &mut 0)
+            }
             CallDecision::Deny(e) => Answer::Reply(Err(e)),
             CallDecision::Terminate(e) => Answer::Terminate(e),
         };
@@ -2884,7 +2913,8 @@ mod egress_tests {
                 &mut calls,
                 &mut gate,
                 Some(until),
-                &mut false
+                &mut false,
+                &mut 0
             )),
             Ok(204)
         );
@@ -2903,7 +2933,8 @@ mod egress_tests {
                     &mut calls,
                     &mut gate,
                     until,
-                    &mut false
+                    &mut false,
+                    &mut 0
                 )),
                 Err((ExtError::DependencyUnavailable, false))
             );
@@ -2939,7 +2970,15 @@ mod egress_tests {
         let one = |dest: &str, egress: Option<&dyn Egress>, undelivered: &mut bool| {
             let (mut calls, mut gate) = (0, CallGate::default());
             let a = args(PROFILE_HTTPS_WEBHOOK_V1, dest, "ev-1", b"{}");
-            let _ = host_egress(&a, egress, &mut calls, &mut gate, Some(soon()), undelivered);
+            let _ = host_egress(
+                &a,
+                egress,
+                &mut calls,
+                &mut gate,
+                Some(soon()),
+                undelivered,
+                &mut 0,
+            );
         };
         for dest in ["s200", "s204", "s299"] {
             let mut u = false;
@@ -2962,6 +3001,40 @@ mod egress_tests {
         one("s503", Some(&Statuses), &mut u);
         one("s204", Some(&Statuses), &mut u);
         assert!(u, "a later 2xx never clears an earlier failure");
+    }
+
+    /// WP-D2-04 task 7 (SEAM-16 §3.25, INV-EXT-61): `plugin.egress_bytes` is the body bytes the broker sent and got an
+    /// answer to, whatever the status. DENY: a request with no answer, no egress, a refused name or a body over the
+    /// bound adds nothing.
+    #[test]
+    fn egress_bytes_count_only_what_the_broker_sent_and_got_answered() {
+        let one = |dest: &str, egress: Option<&dyn Egress>, body: &[u8], sent: &mut u64| {
+            let (mut calls, mut gate) = (0, CallGate::default());
+            let a = args(PROFILE_HTTPS_WEBHOOK_V1, dest, "ev-1", body);
+            let _ = host_egress(
+                &a,
+                egress,
+                &mut calls,
+                &mut gate,
+                Some(soon()),
+                &mut false,
+                sent,
+            );
+        };
+        let mut sent = 0;
+        one("s204", Some(&Statuses), b"{\"a\":1}", &mut sent);
+        one("s500", Some(&Statuses), b"{}", &mut sent);
+        assert_eq!(sent, 7 + 2, "answered: counted, a 5xx too (the bytes left)");
+        one("silent", Some(&Statuses), b"{\"never\":1}", &mut sent);
+        one("s204", None, b"{\"never\":1}", &mut sent);
+        one("Not-A-Name", Some(&Statuses), b"{\"never\":1}", &mut sent);
+        one(
+            "s204",
+            Some(&Statuses),
+            &vec![b'x'; egress::MAX_BODY + 1],
+            &mut sent,
+        );
+        assert_eq!(sent, 9, "nothing answered: nothing counted");
     }
 
     #[test]
@@ -3537,6 +3610,17 @@ mod output_tests {
             args: &[u8],
             slot: &mut OutputSlot,
         ) -> Result<Vec<u8>, ExtError> {
+            self.run_counted(method, args, slot, &mut 0)
+        }
+
+        /// As [`Self::run`], adding the staged bytes to `staged` (WP-D2-04 task 7).
+        fn run_counted(
+            &self,
+            method: u16,
+            args: &[u8],
+            slot: &mut OutputSlot,
+            staged: &mut u64,
+        ) -> Result<Vec<u8>, ExtError> {
             host_output(
                 method,
                 args,
@@ -3547,6 +3631,7 @@ mod output_tests {
                 slot,
                 DEFAULT_MAX_CONTROL_BODY as usize,
                 Instant::now(),
+                staged,
             )
         }
 
@@ -3633,6 +3718,66 @@ mod output_tests {
             call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"!"), &mut slot),
             Err(ExtError::HandleInvalid)
         );
+    }
+
+    /// WP-D2-04 task 7 (SEAM-16 §3.25, INV-EXT-61): `plugin.output_bytes` is the length of the output the broker staged,
+    /// counted at a successful `finish_output` only. DENY: bytes written but never staged (a bad digest, a grant the
+    /// port's recheck refuses) add nothing.
+    #[test]
+    fn output_bytes_count_only_what_the_broker_staged() {
+        let (table, inv, _, job) = issued();
+        let job = handles::handle_ref(job, TAG);
+        let mut staged = 0u64;
+        let attempt = |lease: &Staging, body: &[u8], digest: &[u8], staged: &mut u64| {
+            let call = Call {
+                table: &table,
+                inv: &inv,
+                lease: Some(lease),
+            };
+            let mut slot = OutputSlot::Idle;
+            let out = call.begin(&job, &GRANT, &mut slot).unwrap();
+            call.run_counted(
+                METHOD_WRITE_OUTPUT,
+                &write_args(&out, body),
+                &mut slot,
+                staged,
+            )
+            .unwrap();
+            call.run_counted(
+                METHOD_FINISH_OUTPUT,
+                &finish_args(&out, digest),
+                &mut slot,
+                staged,
+            )
+        };
+        // ALLOW: a staged output counts its length
+        let lease = Staging::granted();
+        assert!(
+            attempt(
+                &lease,
+                b"hello, world",
+                &sha256(b"hello, world"),
+                &mut staged
+            )
+            .is_ok()
+        );
+        assert_eq!(staged, 12);
+        // DENY: a digest that does not match stages nothing and counts nothing
+        let lease = Staging::granted();
+        assert_eq!(
+            attempt(&lease, b"abc", &sha256(b"other"), &mut staged),
+            Err(ExtError::HookError)
+        );
+        // DENY: the port's recheck refuses the grant at finish: nothing staged, nothing counted
+        let lease = Staging::granted();
+        lease
+            .revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            attempt(&lease, b"abcd", &sha256(b"abcd"), &mut staged),
+            Err(ExtError::CapabilityDenied)
+        );
+        assert_eq!(staged, 12, "only the staged output was counted");
     }
 
     /// DENY: a worker never picks its grant. Another grant (or a short or empty one) is `EXT_CAPABILITY_DENIED` and

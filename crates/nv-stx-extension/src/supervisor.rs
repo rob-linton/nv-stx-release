@@ -44,8 +44,14 @@
 //!   be signalled (another account's unit) is killed through its own [`LiveWorker::kill`] before the call instead.
 //!
 //! A call whose hook and key match no arm, and every call in a build without the feature, runs unchanged.
+//!
+//! **Plugin-work counters** (WP-D2-04 task 7; SEAM-16 §3.25): with [`WorkerSupervisor::with_meters`], every call that
+//! reached a running worker (whatever it answered, but not an input the worker's wire could not carry) is counted in
+//! the broker's [`PluginMeters`] at the same one call site, keyed from the worker key (namespace, binding, generation)
+//! and the caller's [`InvocationCharge`], with what the broker observed of it ([`LiveWorker::usage`]). A call with no
+//! charge, or on a key with no namespace or binding (a fixed development key), is not counted.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::dispatch::{
@@ -55,6 +61,8 @@ use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
 
+pub use crate::broker::meters::InvocationCharge;
+use crate::broker::meters::{InvocationUsage, PluginMeters, PluginSeries};
 pub use crate::rpc::hello::BindingConfigOffer;
 use nv_stx_types::context::RequestContext;
 
@@ -231,6 +239,11 @@ pub trait LiveWorker: Send {
     fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
         let _ = request;
     }
+    /// (WP-D2-04 task 7) What the broker observed of the last call, from its session ([`InvocationUsage`]; nothing by
+    /// default). Never a figure the worker reported (SEAM-16 INV-EXT-61).
+    fn usage(&self) -> InvocationUsage {
+        InvocationUsage::default()
+    }
     /// Kills and reaps the process now. Idempotent.
     fn kill(&mut self);
 }
@@ -284,6 +297,8 @@ pub struct WorkerSupervisor<L> {
     /// The armed failpoints, each with its hook and object-key prefix (module docs, "Failpoints").
     #[cfg(feature = "dev-failpoints")]
     faults: Vec<FaultArm>,
+    /// (WP-D2-04 task 7) The broker's plugin-work counters; `None`: nothing is counted (module docs).
+    meters: Option<Arc<PluginMeters>>,
 }
 
 /// Whether `e` leaves the worker unusable: everything but a typed answer from the hook's author, the launcher's own
@@ -314,6 +329,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             requests: crate::broker::state::RequestContexts::new(),
             #[cfg(feature = "dev-failpoints")]
             faults: Vec::new(),
+            meters: None,
         }
     }
 
@@ -322,10 +338,17 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         self.requests.len()
     }
 
+    /// Counts every worker call in `meters`, the broker's plugin-work counters (module docs, "Plugin-work counters").
+    #[must_use]
+    pub fn with_meters(mut self, meters: Arc<PluginMeters>) -> Self {
+        self.meters = Some(meters);
+        self
+    }
+
     /// As [`Self::gate_configured`], for the request `ctx` (S3.8 correlated state): a `put.admit` is sent the request's
     /// correlation and reaches its context, opened here when it has none; any other gate (a GET's `get.admit`, which no
     /// pre-publish follows) opens none, so it never takes a slot from a PUT in flight. `ctx`'s object key is the
-    /// failpoints' key.
+    /// failpoints' key, and the call is charged to `ctx` ([`charge_of`]).
     ///
     /// # Errors
     /// As [`Self::gate`].
@@ -341,11 +364,21 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         let request = (hook.name() == "put.admit")
             .then(|| self.requests.open(correlation_of(ctx)))
             .flatten();
-        self.gate_on(key, config, object_key(ctx), hook, input, deadline, request)
+        let charge = charge_of(ctx);
+        self.gate_on(
+            key,
+            config,
+            object_key(ctx),
+            Some(&charge),
+            hook,
+            input,
+            deadline,
+            request,
+        )
     }
 
     /// As [`Self::pre_publish_configured`], for the request `ctx` (S3.8 correlated state): the request's last hook, so
-    /// it takes the request's context (what its `put.admit` stored there), which ends with this call.
+    /// it takes the request's context (what its `put.admit` stored there), which ends with this call. Charged to `ctx`.
     ///
     /// # Errors
     /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
@@ -359,15 +392,22 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
         let request = self.requests.take(correlation_of(ctx));
-        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
-            in_request(w, request, |w| w.pre_publish(hook, input, d))
-        })
+        let charge = charge_of(ctx);
+        self.serve(
+            key,
+            config,
+            hook,
+            Some(input.key),
+            Some(&charge),
+            deadline,
+            |w, d| in_request(w, request, |w| w.pre_publish(hook, input, d)),
+        )
     }
 
     /// Runs one `put.inspect` gate on one window of the request `ctx`'s body on the worker for `key` (S3.8 slice 8),
     /// starting or replacing it first when needed, as [`Self::gate`] does: the same worker that answers the binding's
     /// `put.admit` (INV-EXT-29). It reaches the request's context, which its `put.admit` opened (its pre-publish takes
-    /// it); it opens none.
+    /// it); it opens none. Charged to `ctx`.
     ///
     /// # Errors
     /// As [`Self::gate`]; every `Err` refuses the PUT, never a pass.
@@ -381,11 +421,17 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         let request = self.requests.find(correlation_of(ctx));
-        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
-            in_request(w, request, |w| w.inspect(hook, input, d))
-        })
+        let charge = charge_of(ctx);
+        self.serve(
+            key,
+            config,
+            hook,
+            Some(input.key),
+            Some(&charge),
+            deadline,
+            |w, d| in_request(w, request, |w| w.inspect(hook, input, d)),
+        )
     }
-
     /// Arms `faults`, each for the calls of its hook (or of every hook) whose object key starts with its (non-empty)
     /// prefix; an empty prefix arms nothing (module docs, "Failpoints").
     #[cfg(feature = "dev-failpoints")]
@@ -428,10 +474,18 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.gate_configured(key, &BindingConfigOffer::default(), hook, input, deadline)
+        self.gate_configured(
+            key,
+            &BindingConfigOffer::default(),
+            None,
+            hook,
+            input,
+            deadline,
+        )
     }
 
-    /// As [`Self::gate`], on the worker for `key` launched with the binding's settings `config` (S4.23 slice 1c).
+    /// As [`Self::gate`], on the worker for `key` launched with the binding's settings `config` (S4.23 slice 1c),
+    /// charged to `charge` when given (module docs, "Plugin-work counters").
     ///
     /// # Errors
     /// As [`Self::gate`].
@@ -439,27 +493,29 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
+        charge: Option<&InvocationCharge>,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.gate_on(key, config, None, hook, input, deadline, None)
+        self.gate_on(key, config, None, charge, hook, input, deadline, None)
     }
 
     /// As [`Self::gate_configured`], for the request on the object key `object`, when it names one (the failpoints'
-    /// key; module docs).
-    #[allow(clippy::too_many_arguments)] // the call's key, settings, failpoint key, hook, input, deadline and request
+    /// key; module docs), charged to `charge` when given (module docs, "Plugin-work counters").
+    #[allow(clippy::too_many_arguments)] // the call's key, settings, failpoint key, charge, hook, input, deadline and request
     fn gate_on(
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
         object: Option<&[u8]>,
+        charge: Option<&InvocationCharge>,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
         request: Option<crate::broker::state::RequestState>,
     ) -> Result<GateOutcome, ExtError> {
-        self.serve(key, config, hook, object, deadline, |w, d| {
+        self.serve(key, config, hook, object, charge, deadline, |w, d| {
             in_request(w, request, |w| w.gate(hook, input, d))
         })
     }
@@ -500,9 +556,30 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         deadline: Duration,
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
-        self.serve(key, config, hook, Some(object.key), deadline, |w, d| {
-            w.observe(hook, object, d, lease)
-        })
+        self.observe_on(key, config, None, hook, object, deadline, lease)
+    }
+
+    /// As [`Self::observe_configured`], charged to `charge` when given (module docs, "Plugin-work counters").
+    #[allow(clippy::too_many_arguments)]
+    fn observe_on(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        charge: Option<&InvocationCharge>,
+        hook: HookId,
+        object: ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        self.serve(
+            key,
+            config,
+            hook,
+            Some(object.key),
+            charge,
+            deadline,
+            |w, d| w.observe(hook, object, d, lease),
+        )
     }
 
     /// Runs one `object.pre-publish` gate on the worker for `key` (S3.8 slice 3), starting or replacing it first when
@@ -518,18 +595,32 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
+        self.pre_publish_on(key, None, hook, input, deadline)
+    }
+
+    /// As [`Self::pre_publish`], charged to `charge` when given (module docs, "Plugin-work counters").
+    fn pre_publish_on(
+        &self,
+        key: &WorkerKey,
+        charge: Option<&InvocationCharge>,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
         self.serve(
             key,
             &BindingConfigOffer::default(),
             hook,
             Some(input.key),
+            charge,
             deadline,
             |w, d| w.pre_publish(hook, input, d),
         )
     }
 
     /// As [`Self::pre_publish`], on the worker for `key` launched with the binding's settings `config` (S2.7 3e: the
-    /// same worker, and the same settings, as the binding's `put.admit`; INV-EXT-29).
+    /// same worker, and the same settings, as the binding's `put.admit`; INV-EXT-29), charged to `charge` when given
+    /// (module docs, "Plugin-work counters").
     ///
     /// # Errors
     /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
@@ -537,25 +628,35 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
+        charge: Option<&InvocationCharge>,
         hook: HookId,
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
-            w.pre_publish(hook, input, d)
-        })
+        self.serve(
+            key,
+            config,
+            hook,
+            Some(input.key),
+            charge,
+            deadline,
+            |w, d| w.pre_publish(hook, input, d),
+        )
     }
 
     /// Runs `call` with `deadline` on the worker for `key` with the settings `config`, starting or replacing it first
     /// when needed (module rules). `hook` and `object` (the object key the call is for, when it has one) name the call
     /// for the failpoints: one armed for them acts here, the one call site every hook shares (module docs,
-    /// "Failpoints").
+    /// "Failpoints"). With a `charge`, a call that reached the worker is counted here too (module docs, "Plugin-work
+    /// counters").
+    #[allow(clippy::too_many_arguments)]
     fn serve<O>(
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
         hook: HookId,
         object: Option<&[u8]>,
+        charge: Option<&InvocationCharge>,
         deadline: Duration,
         call: impl FnOnce(&mut dyn LiveWorker, Duration) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
@@ -619,6 +720,17 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             let _ = (hook, object);
             call(w.as_mut(), deadline)
         };
+        // WP-D2-04 task 7 (SEAM-16 §3.25): the admitted invocation ended on the worker, however it ended; an input the
+        // worker's wire could not carry never reached it and is not counted
+        if let (Some(meters), Some(charge)) = (&self.meters, charge)
+            && !matches!(out, Err(ExtError::ProviderUnavailable))
+            && let Some(series) =
+                PluginSeries::of(key.namespace, key.binding, key.generation, charge)
+        {
+            // SEAM-16 INV-EXT-61: the series from the broker's own worker key and charge, the amounts from what the
+            // broker observed of the call, never from the worker
+            meters.record(&series, w.usage());
+        }
         // SEAM-16 INV-EXT-80: a failed session is never reused; the next dispatch starts a fresh process
         match &out {
             Err(e) if worker_failed(e) => {
@@ -716,6 +828,13 @@ impl<L: WorkerLauncher> SupervisedGate<L> {
         self
     }
 
+    /// Counts the gate's worker calls in `meters` ([`WorkerSupervisor::with_meters`]).
+    #[must_use]
+    pub fn with_meters(mut self, meters: Arc<PluginMeters>) -> Self {
+        self.supervisor = self.supervisor.with_meters(meters);
+        self
+    }
+
     /// The supervisor (diagnostics and tests).
     pub fn supervisor(&self) -> &WorkerSupervisor<L> {
         &self.supervisor
@@ -759,21 +878,24 @@ impl<L: WorkerLauncher> SupervisedGate<L> {
 
     /// Delivers one `object.committed` event on the worker of the binding the event's bucket names, `key`, launched
     /// with that binding's settings `config` (S4.23 slice 1b). The gate's own key is left as it is: the binding
-    /// travels with the call, so a concurrent call for another bucket never runs under this binding's settings.
+    /// travels with the call, so a concurrent call for another bucket never runs under this binding's settings. The
+    /// delivery is charged to `charge`, what the event the broker read names (WP-D2-04 task 7).
     ///
     /// # Errors
     /// As [`WorkerSupervisor::observe`].
+    #[allow(clippy::too_many_arguments)]
     pub fn observe_bound(
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
+        charge: &InvocationCharge,
         hook: HookId,
         object: ObservedObject<'_>,
         deadline: Duration,
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
         self.supervisor
-            .observe_configured(key, config, hook, object, deadline, lease)
+            .observe_on(key, config, Some(charge), hook, object, deadline, lease)
     }
 }
 
@@ -890,6 +1012,17 @@ fn in_request<O>(
         w.set_request(None);
     }
     out
+}
+
+/// (WP-D2-04 task 7) What a kernel-minted request context charges a plugin call to: its bucket and its verified
+/// principal (the invoking principal; [`InvocationCharge`]). Public for a host's own [`HookDispatcher`] over the
+/// supervisor (storage's bound worker), so every route charges a call alike.
+#[must_use]
+pub fn charge_of(ctx: &RequestContext) -> InvocationCharge {
+    InvocationCharge {
+        bucket: ctx.bucket().map(|b| b.bucket),
+        principal: Some(ctx.principal().principal),
+    }
 }
 
 /// The request context's correlation (S3.8; SEAM-16 §3.11 "Request … ID"): the request's ID, which every hook of one
@@ -1060,6 +1193,10 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
         )
     }
 
+    fn usage(&self) -> InvocationUsage {
+        crate::sandbox::local_dev::LocalDevWorker::last_usage(self)
+    }
+
     fn kill(&mut self) {
         self.stop();
     }
@@ -1208,6 +1345,10 @@ impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
         let bytes = input.bytes;
         let (input, window) = inspect_input(input)?;
         crate::sandbox::unit_launch::UnitWorker::inspect(self, hook, input, window, bytes, deadline)
+    }
+
+    fn usage(&self) -> InvocationUsage {
+        crate::sandbox::unit_launch::UnitWorker::last_usage(self)
     }
 
     fn kill(&mut self) {

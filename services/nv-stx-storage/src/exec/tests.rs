@@ -4475,6 +4475,8 @@ mod put_admit_gate {
                     mode: "sync",
                     outcome,
                     binding_generation: None,
+                    receipt: None,
+                    release: None,
                 })
             );
         }
