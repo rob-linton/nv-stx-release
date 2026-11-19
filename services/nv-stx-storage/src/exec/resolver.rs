@@ -169,6 +169,8 @@ pub(crate) struct Resolver {
     /// The operator's grant (`[plugins] capabilities`; module doc).
     operator: Vec<String>,
     state: Mutex<State>,
+    /// S3.3 (WP-D2-03 task 1): the node bound gates mint receipts on ([`Self::with_node`]); `None` mints none.
+    node: Option<nv_stx_types::id::NodeId>,
     /// S3.4 (XO MAJOR, 19 November 2026): the broker's plugin-work counters, attached to every binding supervisor
     /// this resolver creates; `None` counts nothing (no assigned producer, SEAM-25 owner ruling B2 as amended).
     meters: Option<Arc<PluginMeters>>,
@@ -198,6 +200,7 @@ impl Resolver {
                 tick: 0,
                 stopped: false,
             }),
+            node: None,
             meters: None,
             jobs: super::put_admit::ProcessingSlots::default(),
             states: None,
@@ -237,6 +240,18 @@ impl Resolver {
             at,
             source: Arc::clone(source),
         })
+    }
+
+    /// S3.3 (WP-D2-03 task 1): bound `object.pre-publish` gates mint their receipts on `node` (this process's node).
+    #[must_use]
+    pub(crate) fn with_node(mut self, node: nv_stx_types::id::NodeId) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// The node bound gates mint receipts on; `None` mints none.
+    pub(crate) fn node(&self) -> Option<nv_stx_types::id::NodeId> {
+        self.node
     }
 
     /// Counts every binding worker's calls in `meters` (S3.4; each call charged by [`BoundWorker`] from the kernel's

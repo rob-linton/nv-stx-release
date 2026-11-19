@@ -445,6 +445,7 @@ fn bound(binding: [u8; 16], release: [u8; 32]) -> Bound {
         namespace: Some(NS),
         tenant: Some(TENANT),
         bucket: Some(BUCKET),
+        set_generation: 1,
     }
 }
 

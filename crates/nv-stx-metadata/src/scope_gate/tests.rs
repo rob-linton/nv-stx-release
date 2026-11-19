@@ -715,7 +715,10 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         for family in 0..=u8::MAX {
             for op in OPS {
                 let want = domain == DomainClass::Administrative
-                    && matches!(family, 0x2B | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x25)
+                    && matches!(
+                        family,
+                        0x2B | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x25 | 0x2D
+                    )
                     && matches!(op, Get | Put);
                 assert_eq!(
                     family_admitted(ScopePurpose::ClusterBootstrap, domain, family, op),
@@ -726,7 +729,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
             }
         }
     }
-    assert_eq!(admitted, 14);
+    assert_eq!(admitted, 16);
 
     let principal = PrincipalContext {
         principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
@@ -776,16 +779,25 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         g.get::<crate::records::tenant_record::TenantRecord>(&t01),
         "a tenant 0x01 under the latch scope",
     );
-    // (9b-3b) nor the realm row: 0x03 is reachable under a latched-tenant grant only
+    // (9b-3b) the realm row is written under a latched-tenant grant only; (S4.2-D) the latch scope, which the
+    // system-root step runs under, reads it (the root's step requires it Active) and never writes it
     let r03 = crate::authority::ProductRealmKey {
         realm_id: [0xB4; 16],
     }
     .key_bytes()
     .unwrap();
-    scope_violation(
-        g.get::<crate::records::local_account::ProductRealmBody>(&r03),
-        "a 0x03 under the latch scope",
-    );
+    let realm = crate::records::local_account::ProductRealmBody {
+        realm_id: vec![0xB4; 16],
+        state: crate::records::local_account::REALM_ACTIVE,
+    };
+    g.get::<crate::records::local_account::ProductRealmBody>(&r03)
+        .unwrap();
+    for exp in [Some(None), None, Some(Some(1))] {
+        scope_violation(
+            g.put(&r03, &realm, exp),
+            "a 0x03 write under the latch scope",
+        );
+    }
 }
 
 /// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) The tenant-rows bootstrap scope (latched tenant `t`): its
@@ -2027,6 +2039,11 @@ mod limits_tenant;
 // AdminIdempotency 0x0B and the System T2 append
 #[path = "tests_system_grant.rs"]
 mod system_grant;
+
+// (S4.2-D) the system-root step under the latch scope (no latched tenant): the system root's 0x04, 0x25, 0x05 and the
+// SystemRoot 0x2D under the System header, the realm read only; and what the tenant-rows scope still cannot reach
+#[path = "tests_system_root.rs"]
+mod system_root;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

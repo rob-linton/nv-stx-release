@@ -74,6 +74,7 @@ fn bound_in(n: u8, release: [u8; 32], ns: [u8; 16]) -> Bound {
         namespace: Some(ns),
         tenant: None,
         bucket: None,
+        set_generation: 1,
     }
 }
 
