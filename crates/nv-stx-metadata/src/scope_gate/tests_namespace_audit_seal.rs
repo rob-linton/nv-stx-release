@@ -439,3 +439,38 @@ fn b518_the_purpose_and_the_audit_seal_operation_are_paired_both_ways() {
     ScopeGate::new(&paired(ScopePurpose::GcPlanning, Some(OperationCode(20)))).unwrap();
     ScopeGate::new(&paired(ScopePurpose::ParityScrub, Some(OP_PARITY_SCRUB))).unwrap();
 }
+
+/// nv-stx5's SEAM-03 conditions of 19 November 2026 on the merge with main's `scan_range` -> `scan_of` check: the
+/// store's typed scan reaches the gate only through `scan_range`, and the sealer's typed scan is bound-checked there,
+/// not refused outright. DENY through that path: another family (the cursor 0x72, which the sealer only point-reads),
+/// another namespace's 0x70 partition, and a 0x70 range across two partitions. ALLOW: one of its own partitions.
+/// A direct `scan_of` call still refuses the sealer (the unchecked typed scan).
+#[test]
+fn b518_the_sealers_typed_scan_is_bound_checked_by_scan_range() {
+    let s = sealer(2);
+    let other = sealer(3);
+    let g = ScopeGate::new(&s).unwrap();
+    let range = |start: Vec<u8>, end: Vec<u8>| crate::key::KeyRange { start, end };
+    // DENY: another family, under its own namespace header
+    let ck = cursor_key(SEALER, 0).encode(&s).unwrap();
+    scope_violation(
+        g.scan_range::<OutboxConsumer>(&range(ck.clone(), crate::key::strinc(&ck).unwrap())),
+        "a typed 0x72 scan",
+    );
+    // DENY: another namespace's partition
+    scope_violation(
+        g.scan_range::<OutboxEvent>(&outbox_after_range(&other, 4, 0).unwrap()),
+        "a typed 0x70 scan of namespace 3",
+    );
+    // DENY: across two of its own partitions
+    let p4 = outbox_after_range(&s, 4, 0).unwrap();
+    let p5 = outbox_after_range(&s, 5, 0).unwrap();
+    scope_violation(
+        g.scan_range::<OutboxEvent>(&range(p4.start.clone(), p5.end.clone())),
+        "a typed 0x70 scan across partitions 4 and 5",
+    );
+    // the unchecked typed scan, asked directly, is still refused
+    scope_violation(g.scan_of::<OutboxEvent>(), "a direct 0x70 scan_of");
+    // ALLOW: one of its own partitions
+    g.scan_range::<OutboxEvent>(&p4).unwrap();
+}

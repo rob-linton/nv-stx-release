@@ -2031,9 +2031,12 @@ impl ScopeGate {
         // target's System 0x06 range read; S4.19 T3: a tenant target's 0x62 range read), so the store's typed scan,
         // which checks its range here, refuses what it refused through `scan_of`. The audit sealer is the exception:
         // `scan_of` refuses its UNCHECKED typed scan, while here its range is checked below (one partition of 0x70 or
-        // of T1 0x90 under its own namespace header), as for its named reads (`outbox_after`, `last_audit_batch`)
-        if !sealing {
-            self.scan_of::<R>()?;
+        // of T1 0x90 under its own namespace header), as for its named reads (`outbox_after`, `last_audit_batch`).
+        // nv-stx5's SEAM-03 yes of 19 November 2026: the exception names exactly NamespaceAuditSeal, so no later
+        // purpose inherits it; a direct `scan_of` call still refuses the sealer
+        match self.purpose {
+            ScopePurpose::NamespaceAuditSeal => {}
+            _ => self.scan_of::<R>()?,
         }
         // (S4.2-B) a tenant target's LimitsAdmin T2 append reads the newest batch under the same bound
         // (S4.2-C) and the System grant's, under the System header
