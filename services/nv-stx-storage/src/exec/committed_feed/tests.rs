@@ -2485,6 +2485,7 @@ mod derived_output {
             order: 1,
             output: output.map(|g| BindingOutput::of(DestinationGrantId::from_bytes(g).unwrap())),
             settings: None,
+            created_by: None,
         };
         let mut body = Vec::new();
         b.encode_body(&mut body).unwrap();
