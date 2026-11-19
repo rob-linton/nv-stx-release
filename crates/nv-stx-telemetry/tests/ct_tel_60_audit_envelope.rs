@@ -906,6 +906,32 @@ impl Flat {
                     f.b(&format!("{p}release_digest"), &x.release_digest);
                     f.u(&format!("{p}effective_state"), u64::from(x.effective_state));
                 }
+                Some(Details::ExtBindingEnabled(x)) => {
+                    let p = f.m("details.ext_binding_enabled");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.u(&format!("{p}to_state"), u64::from(x.to_state));
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(
+                        &format!("{p}binding_set_generation"),
+                        x.binding_set_generation,
+                    );
+                }
+                Some(Details::ExtBindingDisabled(x)) => {
+                    let p = f.m("details.ext_binding_disabled");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.u(&format!("{p}from_state"), u64::from(x.from_state));
+                    f.u(&format!("{p}to_state"), u64::from(x.to_state));
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(
+                        &format!("{p}binding_set_generation"),
+                        x.binding_set_generation,
+                    );
+                }
                 Some(Details::ExtTenantInstallationCreated(x)) => {
                     let p = f.m("details.ext_tenant_installation_created");
                     f.b(&format!("{p}installation_id"), &x.installation_id);

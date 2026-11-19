@@ -126,11 +126,16 @@ fn internal(stage: Stage) -> Failed {
 /// refused `ERR_UNSUPPORTED` (501 NotImplemented), after both decisions and before the source is resolved, read or
 /// written. Otherwise a copy out of an encrypted bucket would decrypt its records through the GET and write them as
 /// raw records, and a copy into one would reach a PUT or part path that does not reseal what it read. CopyObject and
-/// UploadPartCopy, either side, every pair of profiles.
+/// UploadPartCopy, either side, every pair of profiles. S4.8 task 3: a copy INTO a compressed bucket is refused alike
+/// (the copy path does not serve compression yet); a copy out of one reads decoded bytes and writes them as any PUT.
 fn refuse_encrypted(src: &Side, dst: &Side) -> Result<(), Failed> {
     let encrypted = |s: &Side| !matches!(s.decided.bucket.encryption.mode, EncryptionSummary::None);
+    let compressed = !matches!(
+        dst.decided.bucket.compression,
+        nv_stx_types::profile::Selection::None
+    );
     // interim until re-seal copy: encrypted-to-encrypted is refused too, as is either side encrypted
-    if encrypted(src) || encrypted(dst) {
+    if encrypted(src) || encrypted(dst) || compressed {
         return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
     }
     Ok(())

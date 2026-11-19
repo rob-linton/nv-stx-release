@@ -65,6 +65,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.failed {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        // S4.8 task 3: compression under an EC layout (copies) is not served; refused, never written uncopied
+        if self.codec.is_some() {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
         if !self.writes_records() {
             return Ok(false);
         }
