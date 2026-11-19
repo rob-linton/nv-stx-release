@@ -472,8 +472,8 @@ fn s58w_an_infrastructure_or_super_admin_binding_writes_an_ingress_group() {
         ask(SYS, false, &write(), &[held(ResourceScope::Tenant(t))]),
         DENIED
     );
-    // S4.2-D (#2957, nv-stx7 ruling 18 Nov): the root's implicit set is the first grant only. DENY: the system-home
-    // root with no binding is refused the write; ALLOW: the same principal through an Active System-scope binding
+    // S4.2-D (nv-stx7's SEAM-14 ruling of 18 November 2026): the system-home root's closed implicit set is the first
+    // grant only, so with no binding of its own it never writes an ingress group
     assert_eq!(ask(SYS, true, &write(), &[]), DENIED);
     assert_eq!(ask(SYS, true, &write(), &b), by_binding());
 }
