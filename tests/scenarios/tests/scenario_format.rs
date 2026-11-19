@@ -328,6 +328,10 @@ fn every_shipped_scenario_sits_under_a_registered_seam_code() {
         "the tier-B example was not discovered: {found:?}"
     );
     assert!(
+        found.contains(&"ext/plugin-binding-lifecycle".to_owned()),
+        "the plugin-binding configuration scenario was not discovered: {found:?}"
+    );
+    assert!(
         found.contains(&"ext/receipts-required-gates".to_owned()),
         "the S3.3 required-gate scenario was not discovered: {found:?}"
     );
@@ -868,5 +872,158 @@ fn mgmt_step_rules_are_enforced() {
     refused(
         &mgmt_edited("code = \"validation_failed\"", "code = \"bad-code\""),
         "step 2: expect.code `bad-code` is not an error code",
+    );
+}
+
+// The plugin-binding configuration scenario (S2.9 part A; S2.7 task 3 slice 1's routes). Its routes and codes are
+// checked against the management API's generated route registry and the error registry, both read as text and
+// independently of the scenario crate, so a renamed route or code turns this red before a bed run would.
+
+const BINDING: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/ext/plugin-binding-lifecycle/scenario.toml"
+);
+
+/// A path with each `{placeholder}` segment replaced by `{}`, so a scenario path and a route template compare.
+fn shape(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            if seg.starts_with('{') && seg.ends_with('}') {
+                "{}"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[test]
+fn the_plugin_binding_scenario_uses_registered_post_routes_and_codes() {
+    let sc = Scenario::load(Path::new(BINDING)).unwrap();
+    assert_eq!(sc.code, "ext");
+    let routes = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/nv-stx-mgmt-api/src/generated/routes.rs"
+    ))
+    .unwrap();
+    // every registered POST template, by shape
+    let lines: Vec<&str> = routes.lines().collect();
+    let posts: std::collections::BTreeSet<String> = lines
+        .windows(2)
+        .filter(|w| w[0].trim() == "method: crate::route::Method::Post,")
+        .filter_map(|w| {
+            w[1].trim()
+                .strip_prefix("path_template: \"")
+                .and_then(|r| r.strip_suffix("\","))
+                .map(shape)
+        })
+        .collect();
+    assert!(
+        posts.len() > 10,
+        "the registry parse found too few POST routes: {posts:?}"
+    );
+    // the problem document's `code` is the error kind and `detail_code` the registered name (SEAM-20 INV-ERR-06)
+    let (mut kinds, mut names) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
+    for f in ["err.v1.toml", "mgt.v1.toml", "ext.v1.toml"] {
+        let text = std::fs::read_to_string(format!(
+            "{}/../../schemas/errors/{f}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        for l in text.lines() {
+            let mut kv = l.splitn(2, '=').map(str::trim);
+            match (kv.next(), kv.next()) {
+                (Some("kind"), Some(v)) => kinds.insert(v.trim_matches('"').to_owned()),
+                (Some("name"), Some(v)) => names.insert(v.trim_matches('"').to_owned()),
+                _ => false,
+            };
+        }
+    }
+    let mgmt: Vec<_> = sc.steps.iter().filter(|s| s.op == Op::Mgmt).collect();
+    assert_eq!(
+        mgmt.len(),
+        sc.steps.len(),
+        "every step is a management step"
+    );
+    for (i, s) in mgmt.iter().enumerate() {
+        assert_eq!(s.method, Some(Method::Post), "step {}", i + 1);
+        let path = s.path.as_deref().unwrap();
+        assert!(
+            posts.contains(&shape(path)),
+            "step {}: {path} is no registered POST route",
+            i + 1
+        );
+        let e = s.expect.as_ref().unwrap();
+        let code = s
+            .negative
+            .as_ref()
+            .map(|n| n.guard.clone())
+            .or_else(|| e.code.clone());
+        let detail = e.json.get("/detail_code");
+        if e.status.unwrap() == 201 {
+            assert!(
+                code.is_none() && detail.is_none() && s.idempotency_key.is_some(),
+                "step {}",
+                i + 1
+            );
+            continue;
+        }
+        let code = code.unwrap_or_else(|| panic!("step {}: a refusal names its kind", i + 1));
+        assert!(
+            kinds.contains(&code),
+            "step {}: {code} is not a registered error kind",
+            i + 1
+        );
+        match (&s.negative, detail) {
+            // a concealed refusal names no detail code
+            (Some(_), d) => assert!(d.is_none(), "step {}", i + 1),
+            (None, Some(d)) => assert!(
+                names.contains(d),
+                "step {}: {d} is not a registered code",
+                i + 1
+            ),
+            (None, None) => panic!("step {}: a refusal names its detail_code", i + 1),
+        }
+        if path.ends_with("/plugin-bindings") {
+            for sub in s.body.as_ref().unwrap()["subscriptions"]
+                .as_array()
+                .unwrap()
+            {
+                let ms = sub["deadline_ms"].as_u64().unwrap_or(0);
+                assert!(
+                    (1..=30_000).contains(&ms),
+                    "step {}: a sync subscription's deadline_ms",
+                    i + 1
+                );
+            }
+        }
+    }
+    // both creates commit once (id + save), replay to the saved ID, and are refused to the other tenant
+    let saved: Vec<(&str, &str)> = mgmt
+        .iter()
+        .filter_map(|s| Some((s.id.as_deref()?, s.save.values().next()?.as_str())))
+        .collect();
+    assert_eq!(
+        saved,
+        [("install", "/installation_id"), ("bind", "/binding_id")]
+    );
+    let denied: Vec<(&str, &str, &str)> = mgmt
+        .iter()
+        .filter_map(|s| {
+            let n = s.negative.as_ref()?;
+            Some((
+                s.actor.as_deref()?,
+                n.paired_positive.as_str(),
+                n.guard.as_str(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        denied,
+        [("b", "install", "not_found"), ("b", "bind", "not_found")]
     );
 }
