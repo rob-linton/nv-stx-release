@@ -591,6 +591,15 @@ impl PoolIo {
                 self.refuse(e, "open");
                 return Ok(None);
             }
+            // operator order (19 November 2026): at the fd limit this one read is served buffered through the
+            // descriptor it already holds; the pool is not latched and no client sees an error
+            Err(e @ (Errno::MFILE | Errno::NFILE)) => {
+                tracing::warn!(
+                    errno = e.raw_os_error(),
+                    "cp-014: the process is at its fd limit; this read is served buffered without its O_DIRECT descriptor"
+                );
+                return Ok(None);
+            }
             Err(e) => return Err(open_err(e)),
         };
         let (a, b) = (
