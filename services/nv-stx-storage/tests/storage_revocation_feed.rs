@@ -563,8 +563,34 @@ fn hello(rpc: &Path, lb: &Lb, bundle_pem: &str, signers: &AdmissionSigners) -> H
     }
     let acked = i.check_ack(f, lb, bundle_pem, signers);
     i.send_finish(lb, &acked);
-    i.conn.ping(7);
-    Hello::Ready(i)
+    // Since CT-ID-12 (#3224) storage closes a live session within its watch tick once the feed revokes one of its
+    // decisions: a session Ready a moment before the delta lands gets GOAWAY REVOKED then SESSION_ERROR in place of the
+    // PONG. That is the revocation reaching storage, so it reads as the refusal the SESSION_ERROR carries.
+    i.conn.send(
+        FrameType::Ping,
+        0,
+        0,
+        &proto::Ping { nonce: 7 }.encode_to_vec(),
+    );
+    loop {
+        let f = i.conn.frame(Duration::from_secs(5));
+        match f.header.frame_type() {
+            FrameType::Pong => {
+                let p = proto::Ping::decode(f.body.as_slice()).expect("PONG");
+                assert_eq!(p.nonce, 7);
+                return Hello::Ready(i);
+            }
+            // storage's own liveness PING is answered and skipped
+            FrameType::Ping => i.conn.send(FrameType::Pong, 0, 0, &f.body),
+            // the SESSION_ERROR that follows names the status and code
+            FrameType::GoAway => {}
+            FrameType::SessionError => {
+                let e = proto::SessionError::decode(f.body.as_slice()).expect("SESSION_ERROR body");
+                return Hello::Refused(e.status, e.error.map_or(0, |s| s.code));
+            }
+            t => panic!("expected PONG, got {t:?}"),
+        }
+    }
 }
 
 /// HELLO until storage's answer is not `skip` (a refusal code), within 10 s.
