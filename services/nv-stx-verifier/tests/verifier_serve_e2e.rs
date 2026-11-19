@@ -18,6 +18,12 @@
 //! The own-node refusal on the service path is the signer's (no device decision for the verifier's own node can
 //! exist): `crates/nv-stx-identity/tests/ct_id_06_41_signer.rs`, `ct_id_06_41_signer_refuses_a_service_decision_...`.
 //!
+//! S5.4 P2 (SEAM-19 INV-DEP-45, CT-DEP-44, unit half). DENY: every admission request on a session of the verifier's
+//! own node (its `MK`'s `OpenChallenge` and `SubmitEvidence`, its agent leaf's `RequestServiceAdmission`) answers
+//! `ID_SELF_APPROVAL_FORBIDDEN` before any challenge, bundle or device decision is read. ALLOW: another card is still
+//! challenged and admitted on the same server. Under `--all-features` (which holds `generic`) this file is also the
+//! ALLOW half of the host-profile rule: a generic-host build serves a development trust domain.
+//!
 //! Slice (a) (the revocation feed, SEAM-13 §3.16, WP-D3-17 task 2). ALLOW: the agent session's snapshot verifies under
 //! the published member key and installs in a `RevocationView`; `WatchRevocations` sends a heartbeat, then the delta of
 //! the next admission. DENY: after a second `kms` admission of the same node, `RevocationView::verify_decision` refuses
@@ -391,11 +397,38 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
         );
         assert!(rv.decision.common.generation > v.decision.common.generation);
 
-        // DENY: the verifier's own node is never admitted by its own signer (INV-ID-41), and no decision bytes leave.
+        // DENY (S5.4 P2, SEAM-19 INV-DEP-45, CT-DEP-44; SEAM-13 INV-ID-41): the verifier's own card is never admitted
+        // by it, and the refusal comes first: no challenge is issued for it, a well-formed bundle for it is refused
+        // before the bundle is opened or its challenge looked up (an unknown challenge id would otherwise answer
+        // ID_CHALLENGE_*), and no decision bytes leave.
         let mut h = connect(&run, &root, &host).await.unwrap();
         let hc = call(&mut h, 1, &open(host.node_bytes())).await.unwrap();
-        let hr = call(&mut h, 2, &bundle(&host, &hc)).await.unwrap();
+        assert_eq!(refusal_code(&hc), "ID_SELF_APPROVAL_FORBIDDEN");
+        let hr = call(&mut h, 2, &bundle_for(&host, [0x77; 16]))
+            .await
+            .unwrap();
         assert_eq!(refusal_code(&hr), "ID_SELF_APPROVAL_FORBIDDEN");
+        // DENY: the own card's agent leaf asking service admission is refused first too, before its device decision is
+        // read (an empty one would otherwise answer ID_ADMISSION_MISSING) or the worker checks its proof
+        let mut ha = connect_as(&run, &root, agent_leaf(&root, &host.node))
+            .await
+            .unwrap();
+        let own_service = Message::ServiceAdmission(ServiceAdmissionRequest {
+            service_key: vec![4; 65],
+            pop: vec![5; 64],
+            role: u64::from(ServiceRole::Kms.code()),
+            qualifier: String::new(),
+            device_decision: Vec::new(),
+            config_generation: 1,
+        });
+        let hs = call(&mut ha, 1, &own_service).await.unwrap();
+        assert_eq!(refusal_code(&hs), "ID_SELF_APPROVAL_FORBIDDEN");
+        // ALLOW (same server, after the refusals): another card is still admitted
+        let again = call(&mut s, 7, &open(card.node_bytes())).await.unwrap();
+        assert!(matches!(again, Message::Challenge(_)), "{again:?}");
+        let Message::Decision(_) = call(&mut s, 8, &bundle(&card, &again)).await.unwrap() else {
+            panic!("expected the other card's decision");
+        };
 
         // DENY: an MK with no association gets no session (the server refuses its certificate at the handshake): no
         // call is answered, a challenge or (S4.17) a feed read alike.
