@@ -628,13 +628,40 @@ fn production_serve_refuses_to_start_without_its_safeguards() {
     assert_eq!(o.code, Some(EXIT_CONFIG), "{}", stderr(&o));
     assert!(stderr(&o).contains("--node"), "{}", stderr(&o));
 
-    // ALLOW (control): the same command line with the safeguards in place starts and binds
-    let mut server = Server(
-        production(&base, &pki, &host, &run_file, raft())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
+    // DENY (S5.4 P1, INV-ID-58): a --member-approvals directory open to group or others refuses the start
+    let admin = aws_lc_rs::signature::EcdsaKeyPair::generate(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+    )
+    .unwrap();
+    // a P-256 SubjectPublicKeyInfo: its fixed DER prefix, then the uncompressed point
+    let mut spki = unhex("3059301306072a8648ce3d020106082a8648ce3d030107034200");
+    spki.extend_from_slice(aws_lc_rs::signature::KeyPair::public_key(&admin).as_ref());
+    let admin_key = base.join("admin.pem");
+    fs::write(&admin_key, pem("PUBLIC KEY", &spki)).unwrap();
+    fs::set_permissions(&admin_key, fs::Permissions::from_mode(0o600)).unwrap();
+    let approvals = base.join("approvals");
+    fs::create_dir(&approvals).unwrap();
+    fs::set_permissions(&approvals, fs::Permissions::from_mode(0o755)).unwrap();
+    let with_approvals = || {
+        let mut c = production(&base, &pki, &host, &run_file, raft());
+        c.arg("--member-approvals")
+            .arg(&approvals)
+            .arg("--admin-approval-key")
+            .arg(&admin_key);
+        c
+    };
+    let o = refused(with_approvals(), &run_file);
+    assert_eq!(o.code, Some(EXIT_CONFIG), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("--member-approvals") && stderr(&o).contains("group or others"),
+        "{}",
+        stderr(&o)
     );
+    fs::set_permissions(&approvals, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // ALLOW (control): the same command line with the safeguards in place (a private approvals directory) starts and
+    // binds
+    let mut server = Server(with_approvals().stderr(Stdio::piped()).spawn().unwrap());
     let run = read_run_file(&run_file, &mut server);
     assert_eq!(run.mode, "production");
 }
