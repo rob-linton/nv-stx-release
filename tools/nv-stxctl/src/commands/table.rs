@@ -2768,6 +2768,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "MembershipMemberChanged",
     ),
     ("system.role_bindings.create", "RoleBindingView"),
+    // S3.6 slice 1a
+    ("tenants.create", "TenantCreated"),
 ];
 
 /// A value form.

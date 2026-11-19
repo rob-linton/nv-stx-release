@@ -2474,6 +2474,26 @@
           "not_after": { "type": "string", "format": "date-time" }
         }
       },
+      "TenantCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants (S3.6 slice 1a, API-B14; SEAM-03 TenantRecord 0x01, TenantNameIndex 0x02 and the root's Principal 0x04): the new tenant's name, the SEAM-02 §3.3 TenantName (lowercase, never folded). The tenant and root principal IDs are drawn by the storage kernel, never by the client",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+        }
+      },
+      "TenantCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant as created (S3.6 slice 1a, API-B14): its ID, its name and its root principal's ID. A replay of a committed create (the same Idempotency-Key and request) answers the tenant and its name without root_principal_id",
+        "required": ["tenant_id", "name"],
+        "properties": {
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 63 },
+          "root_principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
       "RoleBindingRevoke": {
         "type": "object",
         "additionalProperties": false,

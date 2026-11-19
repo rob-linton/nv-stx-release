@@ -36,6 +36,11 @@
 //!   binding of the action, so an evaluate would conceal it; CP-019 decides the grant (a super administrator's, or the
 //!   root's first) on the System rows and the first-grant marker it locks in the write's own transaction (nv-stx7's
 //!   SEAM-14 owner ruling of 18 November 2026).
+//! - **(S3.6 slice 1a) The tenant create.** `tenants.create` (`POST /v1/tenants`, also [`is_system_grant_row`]) is built
+//!   the same way: `Acting::SystemGrant`, the chain `[System(cluster)]`, a tenant-home principal (any tenant's root
+//!   included) `AUZ_DENIED` with nothing sent. Storage decides `mgmt:tenants.create` (super administrators only) on the
+//!   System rows CP-019 locks in the create's own transaction, where the tenant and its root are written with its T2
+//!   event; the agent asks no evaluate first.
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
@@ -112,9 +117,16 @@ pub(crate) fn is_system_tenant_row(row: &RouteSpec) -> bool {
 /// `POST S/role-bindings` (CP-023's `system_role_bindings::OPERATION`): the System super-admin grant (S4.2-C).
 pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.create";
 
-/// Whether `row` is the System super-admin grant (module docs, "The System super-admin grant").
+/// `POST /v1/tenants` (CP-023's `tenants::OPERATION`): a super administrator's tenant create (S3.6 slice 1a).
+pub(crate) const OP_TENANTS_CREATE: &str = "tenants.create";
+
+/// Whether `row` is a System row a system principal writes and CP-019 alone decides (module docs, "The System
+/// super-admin grant" and "The tenant create").
 pub(crate) fn is_system_grant_row(row: &RouteSpec) -> bool {
-    row.operation.0 == OP_SYSTEM_ROLE_BINDINGS_CREATE
+    matches!(
+        row.operation.0,
+        OP_SYSTEM_ROLE_BINDINGS_CREATE | OP_TENANTS_CREATE
+    )
 }
 
 /// What a System request checked before anything is sent.
