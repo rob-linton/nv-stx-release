@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_extension_api::publication::{
-    DerivedOutput, DerivedOutputProposal, JobFence, PublicationSink, PublishFailure,
+    DerivedOutput, DerivedOutputProposal, JobFence, OutputGrant, PublicationSink, PublishFailure,
 };
 use nv_stx_kernel::authority::OutboxScanGrant;
 use nv_stx_kernel::ids::{self, Storage};
@@ -949,6 +949,8 @@ impl CommittedFeed {
                 fence: lease.fence,
             },
             invoker: ev.invoker,
+            // S3.5 part (c): the grant pointer of the binding this job runs under, as the page read it
+            grant: output_grant(ev.binding.as_deref()),
         };
         match sink.publish_derived(ctx, &proposal).await {
             Ok(v) => {
@@ -2009,6 +2011,23 @@ async fn read_page<T: GuardedTxn + Send>(
     })
 }
 
+/// (S3.5 part (c)) The DestinationGrant pointer of a derived output whose job runs under `binding`: that PluginBinding's
+/// field 17 `output.destination_grant` (`None`: the binding publishes no derived output), or with no binding record the
+/// host's own (a development bed's configured pointer; a product sink has none).
+pub(crate) fn output_grant(binding: Option<&Bound>) -> OutputGrant {
+    match binding {
+        // SEAM-16 INV-EXT-14: a bound job's pointer is its binding's alone; the host's never stands in for it
+        // S4.23 t5 slice 2 (nv-stx6's ruling): with the binding and release the job's own record names, never the
+        // worker's
+        Some(b) => OutputGrant::Binding {
+            grant: b.output,
+            binding: b.binding,
+            release_digest: b.release,
+        },
+        None => OutputGrant::Host,
+    }
+}
+
 /// The registered name of `code`, for a job's outcome; `ERR_INTERNAL` for a code the registry lacks.
 fn code_name(code: nv_stx_errors::ErrorCode) -> &'static str {
     nv_stx_errors::registry::lookup(code).map_or("ERR_INTERNAL", |c| c.name())
@@ -2229,35 +2248,60 @@ pub(crate) struct WorkerDeliver {
 /// `derived.create` (SEAM-16 §3.4.1 and §3.30: ratio 8). [DESIGN] the dev worker's manifest and binding limits are not
 /// plumbed to the feed, so its `max_output_ratio` is this default; a worker calling the output methods holds
 /// `derived.create` (its allowlist refuses them otherwise).
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+    )
+)]
 pub(crate) const DEFAULT_OUTPUT_RATIO_PERMILLE: u64 = 8000;
 
 /// (S3.2 output methods) The worker port's output terms: the grant its outputs are published under and what bounds
 /// them.
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+    )
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OutputPort {
-    /// The DestinationGrant `[dev_worker] output_grant` names: the only grant the worker's `begin_output` may name. A
-    /// pointer only: the port reads its record at begin and at finish, and the sink again in the publication.
+    /// The DestinationGrant `[dev_worker] output_grant` names (S3.5 part (c): for a job under a binding record, that
+    /// binding's `output.destination_grant` instead): the only grant the worker's `begin_output` may name. A pointer
+    /// only: the port reads its record at begin and at finish, and the sink again in the publication.
     pub(crate) grant: nv_stx_types::id::DestinationGrantId,
     /// The sink's inline bound (`EngineLimits::inline_max`, `namespace_profiles.inline_max_bytes`): slice 1 publishes
     /// inline only, so a larger output could never be published.
     pub(crate) inline_max: u64,
     /// `max_output_ratio` in permille (output bytes per 1000 source bytes).
     pub(crate) ratio_permille: u64,
-    /// The grant check's clock, Unix ms (the sink's: `derived::bed_now_ms`).
+    /// The grant check's clock, Unix ms (the sink's: `derived::grant_clock` of the host's stamp clock).
     pub(crate) now_ms: fn() -> u64,
 }
 
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+    )
+)]
 impl OutputPort {
-    /// The terms of a port publishing under `grant` with the sink's `inline_max`, the default ratio and the bed's clock.
-    pub(crate) fn new(grant: nv_stx_types::id::DestinationGrantId, inline_max: u64) -> Self {
+    /// The terms of a port publishing under `grant` with the sink's `inline_max`, the default ratio and the grant
+    /// check's clock `now_ms` (S4.23 t5 slice 2: the host's [`super::derived::grant_clock`], the sink's own, so a
+    /// product port never reads the bed's system clock).
+    pub(crate) fn new(
+        grant: nv_stx_types::id::DestinationGrantId,
+        inline_max: u64,
+        now_ms: fn() -> u64,
+    ) -> Self {
         Self {
             grant,
             inline_max,
             ratio_permille: DEFAULT_OUTPUT_RATIO_PERMILLE,
-            now_ms: super::derived::bed_now_ms,
+            now_ms,
         }
     }
 
@@ -2307,8 +2351,15 @@ impl WorkerDeliver {
         lease: Option<&dyn FeedLease>,
     ) -> (Delivery, &'static str, Option<DerivedOutput>) {
         // S3.2 output methods: the job's lease, answering the host's grant, checking it at begin and finish, and holding
-        // the one output the worker stages
-        let staging = lease.map(|l| OutputLease::new(l, self.output, ev, self.package));
+        // the one output the worker stages. S3.5 part (c): under a binding record the port answers that binding's own
+        // output grant, the very pointer the sink publishes under (`output_grant`), and no port when it names none
+        let port = match output_grant(ev.binding.as_deref()) {
+            OutputGrant::Binding { grant, .. } => self
+                .output
+                .and_then(|p| grant.map(|grant| OutputPort { grant, ..p })),
+            OutputGrant::Host => self.output,
+        };
+        let staging = lease.map(|l| OutputLease::new(l, port, ev, self.package));
         let lease = staging.as_ref().map(|l| l as &dyn JobLease);
         let md: Vec<(&[u8], &[u8])> = ev
             .user_metadata
@@ -2356,7 +2407,13 @@ impl WorkerDeliver {
 /// checks the grant's record at `begin_output` and again before staging at `finish_output`, bounds the output, and
 /// keeps the one output the worker stages (INV-EXT-35, [DESIGN] min(max_fanout, 1): the feed publishes one output per
 /// job), refusing a second.
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+    )
+)]
 struct OutputLease<'a> {
     inner: &'a dyn FeedLease,
     port: Option<OutputPort>,
@@ -2366,6 +2423,10 @@ struct OutputLease<'a> {
     source_len: u64,
     /// The worker's release, which the grant must name.
     release: [u8; 32],
+    /// (S4.23 t5 slice 2, nv-stx6's SEAM-16 condition 1) The job's binding record pins this worker's release (or the
+    /// job runs under no binding). `false`: every output call is `EXT_CAPABILITY_DENIED` and nothing is staged, so a
+    /// worker never publishes under a binding pinned to another release.
+    pinned: bool,
     /// What `begin_output`'s check read of the grant, which `finish_output` rechecks.
     begun: Mutex<Option<GrantSeen>>,
     staged: Mutex<Option<DerivedOutput>>,
@@ -2373,7 +2434,13 @@ struct OutputLease<'a> {
 
 /// (S3.2 output methods) What the port read of the grant at `begin_output` (SEAM-16 owner's ruling Q1: at finish the
 /// grant must still be live with the same generation and binding), and the output's bound.
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+    )
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GrantSeen {
     generation: u64,
@@ -2382,7 +2449,13 @@ struct GrantSeen {
     bound: usize,
 }
 
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+    )
+)]
 impl<'a> OutputLease<'a> {
     fn new(
         inner: &'a dyn FeedLease,
@@ -2390,12 +2463,22 @@ impl<'a> OutputLease<'a> {
         ev: &CommittedEvent,
         release: [u8; 32],
     ) -> Self {
+        let pinned = match output_grant(ev.binding.as_deref()) {
+            OutputGrant::Binding { release_digest, .. } => release_digest == release,
+            OutputGrant::Host => true,
+        };
+        if !pinned {
+            tracing::warn!(
+                "object.committed feed: the job's binding pins another release than its worker's; its outputs are refused"
+            );
+        }
         Self {
             inner,
             port,
             bucket: ev.bucket_id,
             source_len: ev.size,
             release,
+            pinned,
             begun: Mutex::new(None),
             staged: Mutex::new(None),
         }
@@ -2429,7 +2512,6 @@ impl<'a> OutputLease<'a> {
     }
 }
 
-#[cfg(feature = "dev-worker")]
 impl JobLease for OutputLease<'_> {
     fn heartbeat(&self) -> Result<(), ExtError> {
         self.inner.heartbeat()
@@ -2450,6 +2532,10 @@ impl JobLease for OutputLease<'_> {
         content_type: &[u8],
     ) -> Result<usize, ExtError> {
         let _ = content_type;
+        // S4.23 t5 slice 2: a worker serving a binding pinned to another release opens nothing
+        if !self.pinned {
+            return Err(ExtError::CapabilityDenied);
+        }
         // no grant: nothing may be opened (the broker refuses begin_output first; this holds without it)
         let Some(port) = self.port else {
             return Err(ExtError::Unsupported);

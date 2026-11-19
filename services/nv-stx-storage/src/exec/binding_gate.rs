@@ -126,8 +126,9 @@ pub(crate) async fn resolved_plans<M: MetadataAuthority, const N: usize>(
 }
 
 /// (S4.23 slices 1b, 1c) The binding a hook runs under: the worker key's binding and generation, and the binding's
-/// validated settings (canonical JSON, field 32; `None` for a configless binding). `Debug` shows the settings' length
-/// only (tenant data).
+/// validated settings (canonical JSON, field 32; `None` for a configless binding). (S3.5 part (c)) With the
+/// DestinationGrant its field 17 `output` names, the pointer its derived outputs publish under (`None`: the binding
+/// publishes no derived output). `Debug` shows the settings' length only (tenant data).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub(crate) binding: [u8; 16],
@@ -135,10 +136,34 @@ pub(crate) struct Bound {
     /// (S2.7 3e) The release the binding pins: the worker key's digest.
     pub(crate) release: [u8; 32],
     pub(crate) settings: Option<Vec<u8>>,
+    pub(crate) output: Option<nv_stx_types::id::DestinationGrantId>,
     /// (S2.7 3e, S4.23 piece B) The namespace of the verified request scope the bindings were read under
     /// ([`resolved_plans`]): the worker key's namespace, which scopes the worker's egress grant (SEAM-16 INV-EXT-15).
     /// `None` until a scope names it; the resolver refuses a `None`, never defaults it.
     pub(crate) namespace: Option<[u8; 16]>,
+}
+
+impl Bound {
+    /// The binding `b` as a hook runs under it; `None` when a field fails its check. Every stored binding passed R22
+    /// on read, so this never fails; a failure is no binding, never a guess (an output grant that fails its check is
+    /// never read as "no output").
+    pub(crate) fn of(b: &PluginBinding) -> Option<Self> {
+        let release = b.release().ok()?;
+        let binding = <[u8; 16]>::try_from(b.binding_id.as_slice()).ok()?;
+        let output = match &b.output {
+            None => None,
+            Some(o) => Some(o.grant().ok()?),
+        };
+        Some(Self {
+            binding,
+            generation: b.generation,
+            release,
+            settings: b.settings.clone(),
+            output,
+            // the read's scope names it (`resolved_plans`); a binding row never does
+            namespace: None,
+        })
+    }
 }
 
 impl core::fmt::Debug for Bound {
@@ -149,6 +174,7 @@ impl core::fmt::Debug for Bound {
             .field("release", &self.release)
             .field("namespace", &self.namespace)
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
+            .field("output", &self.output)
             .finish()
     }
 }
@@ -208,20 +234,7 @@ fn bound_from(hook: u32, bindings: &[PluginBinding], serves: Serves) -> (Plan, O
     let of_release = |b: &&PluginBinding| {
         b.subscription(hook).is_some() && b.release().is_ok_and(|r| serves.serves(r))
     };
-    let bound_of = |b: &PluginBinding| {
-        // every stored binding passed R22 on read, so this never fails; a failure is no binding, never a guess
-        let release = b.release().ok()?;
-        <[u8; 16]>::try_from(b.binding_id.as_slice())
-            .ok()
-            .map(|binding| Bound {
-                binding,
-                generation: b.generation,
-                release,
-                settings: b.settings.clone(),
-                // the read's scope names it (`resolved_plans`); a binding row never does
-                namespace: None,
-            })
-    };
+    let bound_of = Bound::of;
     fn one<'a>(mut it: impl Iterator<Item = &'a PluginBinding>) -> Option<&'a PluginBinding> {
         match (it.next(), it.next()) {
             (Some(b), None) => Some(b),
@@ -381,6 +394,7 @@ mod tests {
                 deadline_ms: 2_000,
             }],
             order: 1,
+            output: None,
             settings: None,
         }
     }
@@ -548,6 +562,7 @@ mod tests {
                 generation: 3,
                 release: DEV,
                 settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
+                output: None,
                 namespace: None,
             })
         );

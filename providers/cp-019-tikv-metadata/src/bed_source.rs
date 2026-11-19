@@ -1001,6 +1001,7 @@ pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
         reason: 0,
         subscriptions: seed.subscriptions.clone(),
         order: 1,
+        output: None,
         settings: seed.settings.clone(),
     };
     let head = BindingSetHead {

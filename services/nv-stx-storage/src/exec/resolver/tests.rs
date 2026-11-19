@@ -16,6 +16,9 @@ pub(crate) enum Answer {
     Policy,
     /// Every call fails with this error (a crash, a missed deadline).
     Fail(ExtError),
+    /// (S4.23 t5 slice 2) An `object.committed` job worker that, as the broker does, opens its output under the grant
+    /// its lease names (if any) and stages one output for source `k1`, then acknowledges whatever the lease answered.
+    Output,
 }
 
 /// One launch: the slot, the key and the settings it was launched with.
@@ -96,6 +99,7 @@ impl LiveWorker for TestWorker {
     ) -> Result<GateOutcome, ExtError> {
         match self.answer {
             Answer::Fail(e) => Err(e),
+            Answer::Output => Ok(GateOutcome::Continue),
             Answer::Policy if has_dataset(input.user_metadata) => Ok(GateOutcome::Continue),
             Answer::Policy => Ok(GateOutcome::Deny {
                 reason: BoundedReason::new("dataset-id metadata is required"),
@@ -111,6 +115,9 @@ impl LiveWorker for TestWorker {
     ) -> Result<PrePublishOutcome, ExtError> {
         match self.answer {
             Answer::Fail(e) => Err(e),
+            Answer::Output => Ok(PrePublishOutcome::Publish {
+                metadata: Vec::new(),
+            }),
             Answer::Policy if has_dataset(input.user_metadata) => Ok(PrePublishOutcome::Publish {
                 metadata: Vec::new(),
             }),
@@ -129,6 +136,19 @@ impl LiveWorker for TestWorker {
     ) -> Result<(), ExtError> {
         match self.answer {
             Answer::Fail(e) => Err(e),
+            Answer::Output => {
+                if let Some(l) = _lease
+                    && let Some(grant) = l.output_grant()
+                {
+                    let _ = l.open_output(grant, b".nvstx-derived/k1.txt", b"text/plain");
+                    let _ = l.stage_output(nv_stx_extension_api::publication::DerivedOutput {
+                        key: b".nvstx-derived/k1.txt".to_vec(),
+                        content_type: b"text/plain".to_vec(),
+                        body: b"hi".to_vec(),
+                    });
+                }
+                Ok(())
+            }
             Answer::Policy if has_dataset(object.user_metadata) => Ok(()),
             Answer::Policy => Err(ExtError::HookDenied),
         }
@@ -177,6 +197,7 @@ pub(crate) fn bound(n: u8, generation: u64, release: [u8; 32], settings: Option<
         generation,
         release,
         settings: settings.map(<[u8]>::to_vec),
+        output: None,
         namespace: Some(NS),
     }
 }

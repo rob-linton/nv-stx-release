@@ -18,7 +18,8 @@ use nv_stx_extension::supervisor::ObservedObject;
 use nv_stx_extension_api::hooks::HookId;
 
 use super::{
-    CommittedEvent, Deliver, Delivery, DerivedOutput, FeedLease, JOB_PAGE_EXTRA, delivered,
+    CommittedEvent, Deliver, Delivery, DerivedOutput, FeedLease, JOB_PAGE_EXTRA, OutputGrant,
+    OutputLease, OutputPort, delivered, output_grant,
 };
 use crate::exec::binding_gate::Bound;
 use crate::exec::resolver::Resolver;
@@ -27,6 +28,9 @@ use crate::exec::resolver::Resolver;
 pub(crate) struct ResolverDeliver {
     resolver: Arc<Resolver>,
     hook: HookId,
+    /// (S4.23 t5 slice 2) The output terms every job's port is built on: the sink's inline bound and the grant check's
+    /// clock (the host's stamp clock, as the sink's). `None`: no output, every output call `EXT_UNSUPPORTED`.
+    output: Option<(u64, fn() -> u64)>,
 }
 
 // a job delivery ends within its page's extra budget (as the bed worker port's, S3.4 review H1)
@@ -41,7 +45,16 @@ impl ResolverDeliver {
         Some(Self {
             resolver,
             hook: HookId::from_name("object.committed")?,
+            output: None,
         })
+    }
+
+    /// (S4.23 t5 slice 2) This port with derived outputs: each job's worker may stage one output under its own
+    /// binding's field 17 `output.destination_grant` (none: no output), bounded by `inline_max` (the sink's), with the
+    /// grant checked on `now_ms` at begin and finish; the feed then publishes it through its sink.
+    pub(crate) fn with_output(mut self, inline_max: u64, now_ms: fn() -> u64) -> Self {
+        self.output = Some((inline_max, now_ms));
+        self
     }
 
     fn observe(
@@ -79,11 +92,23 @@ impl ResolverDeliver {
             content_type: &ev.content_type,
             user_metadata: &md,
         };
-        let lease = lease.map(|l| l as &dyn JobLease);
+        // S4.23 t5 slice 2 (S3.2 output methods, S3.5 part (c)): the job's port answers its own binding's grant only,
+        // and its lease pins the release the worker was resolved for (nv-stx6's SEAM-16 condition 1)
+        let port = match output_grant(Some(&binding)) {
+            OutputGrant::Binding { grant, .. } => self
+                .output
+                .zip(grant)
+                .map(|((inline_max, now_ms), grant)| OutputPort::new(grant, inline_max, now_ms)),
+            OutputGrant::Host => None,
+        };
+        let staging = lease.map(|l| OutputLease::new(l, port, ev, binding.release));
+        let lease = staging.as_ref().map(|l| l as &dyn JobLease);
+        // only an acknowledged job answers its staged output (SEAM-16 INV-EXT-26: staging is a proposal; the sink
+        // rechecks the grant and the job fence)
         delivered(
             worker
                 .observe(self.hook, object, Self::DEADLINE, lease)
-                .map(|()| None),
+                .map(|()| staging.and_then(OutputLease::take)),
         )
     }
 }

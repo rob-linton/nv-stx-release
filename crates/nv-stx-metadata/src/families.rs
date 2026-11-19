@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 144);
+        assert_eq!(all().len(), 145);
         assert_eq!(
             lookup(Domain::Namespace, 0x1C).unwrap().name,
             "UnstampedDeleteMark"
@@ -400,6 +400,10 @@ mod tests {
         assert_eq!(
             lookup(Domain::Infrastructure, 0x21).unwrap().name,
             "MemberLease"
+        );
+        assert_eq!(
+            lookup(Domain::Administrative, 0x2C).unwrap().name,
+            "SystemFirstGrant"
         );
         assert_eq!(
             lookup(Domain::Infrastructure, 0x22).unwrap().name,
