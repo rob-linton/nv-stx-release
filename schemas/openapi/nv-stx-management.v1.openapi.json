@@ -2131,6 +2131,16 @@
         "required": ["operations"],
         "type": "object"
       },
+      "PluginBindingChanged": {
+        "additionalProperties": false,
+        "description": "A plugin binding after an enable or disable (S2.7 task 3 slice 3, API-B29): its ID and its generation after the change, a JSON decimal string (also the ETag); the generation is unchanged when the binding already was in the asked state. A replay of the same request answers the same body",
+        "properties": {
+          "binding_id": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+        },
+        "required": ["binding_id", "generation"],
+        "type": "object"
+      },
       "PluginBindingCreate": {
         "additionalProperties": false,
         "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
@@ -2173,6 +2183,13 @@
           "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
         },
         "required": ["binding_id", "generation", "effective_state"],
+        "type": "object"
+      },
+      "PluginBindingDisable": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable (S2.7 task 3 slice 3, API-B29; SEAM-16 §3.7.3; SEAM-17 INV-MGT-50): the teardown the disable asks for. drain is served (no in-flight work exists yet, so the binding is Disabled at once); cancel is 501 ERR_FEATURE_PLANNED until the cancel of in-flight work exists. Another value or an unknown member is 422 MGT_FIELD_INVALID",
+        "properties": { "teardown": { "enum": ["drain", "cancel"], "type": "string" } },
+        "required": ["teardown"],
         "type": "object"
       },
       "PrincipalRef": {
@@ -3439,6 +3456,17 @@
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
         "type": "object"
       },
+      "SystemRoleBindingCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin only; an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
+        "properties": {
+          "not_after": { "format": "date-time", "type": "string" },
+          "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "role": { "enum": ["system.super-admin"], "type": "string" }
+        },
+        "required": ["principal_id", "role"],
+        "type": "object"
+      },
       "TelemetrySinksDocument": {
         "additionalProperties": false,
         "description": "The candidate export-sink document nv-stx.telemetry-sinks.v1 (SEAM-18 §3.29; WP-D3-22 task 3, owner rulings S4-S7), validated by nv_stx_telemetry::export::sink::SinkSet::configure; the full shape is schemas/telemetry/telemetry-sinks.v1.schema.json. The S2 audit rule (an audit sink is nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone) is checked after the shape and is not expressible here",
@@ -4497,6 +4525,139 @@
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-max-body-bytes": 8192,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "plugin_binding_id",
+          "required": true,
+          "schema": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.buckets.plugin_bindings.disable",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingDisable" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingChanged" } }
+            },
+            "description": "The binding's generation after the disable (unchanged when it was already disabled)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Disable a plugin binding of a bucket (S2.7 task 3 slice 3; SEAM-16 §3.7.3; SEAM-17 INV-MGT-50; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; plugin_binding_id is the plugin binding's bd_ ID, a sub-resource of the bucket: it is dispatched as a path parameter beside the [tenant, namespace, bucket] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. The body names the teardown: drain (no in-flight work exists yet, so the binding is Disabled at once); cancel, the cancel of in-flight work, is 501 ERR_FEATURE_PLANNED. Needs no installation, release or staged provider: a new generation, desired disabled with mode drain, effective Disabled, the bucket's binding set generation advanced and binding.changed in the same transaction, with its T1 ext.binding.disabled row; the bucket's put.admit plan no longer runs the binding. A binding already disabled is not changed; the answer still carries its audit reference. Nothing is erased. No If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.plugin_bindings.disable",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 256,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "plugin_binding_id",
+          "required": true,
+          "schema": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.buckets.plugin_bindings.enable",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingChanged" } }
+            },
+            "description": "The binding's generation after the enable (unchanged when it was already enabled)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Enable a plugin binding of a bucket (S2.7 task 3 slice 3; SEAM-16 §3.7.3; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; plugin_binding_id is the plugin binding's bd_ ID, a sub-resource of the bucket: it is dispatched as a path parameter beside the [tenant, namespace, bucket] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. A Suspended binding is 409 EXT_BINDING_SUSPENDED, nothing written: the host's reason is cleared by the host, never by an enable. The binding's pinned installation is checked again as on create: absent is the concealed 404; not Enabled, floored, of another release or schema, or no longer allowing a subscribed hook is 422 MGT_FIELD_INVALID, nothing written. A storage node with no staged release refuses 503 EXT_PROVIDER_MISSING. Otherwise the binding is desired enabled, Active when its release is staged on the node, else Pending: a new generation, the bucket's binding set generation advanced and binding.changed in the same transaction, with its T1 ext.binding.enabled row. A binding already enabled at that state is not changed (no new generation); the answer still carries its audit reference. No body; no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.plugin_bindings.enable",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
@@ -7362,6 +7523,55 @@
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/role-bindings": {
+      "post": {
+        "operationId": "system.role_bindings.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SystemRoleBindingCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RoleBindingView" } }
+            },
+            "description": "The binding as recorded: its ID, state active and revision 1"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Grant a system-home principal the built-in system.super-admin role at System scope (S4.2-C; SEAM-14 §3.9 row 1; SEAM-03 RoleBinding 0x06; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, a tenant's root included, is 403. Who may call it is decided inside the write's one CP-019 transaction on the System rows it locks: a super administrator (an Active System-scope system.super-admin binding; no self-grant, SEAM-14 may_grant), or the system root once, for the first super administrator, while the single-use first-grant marker is absent (403 after it; the losing one of two concurrent first grants is 409 AUZ_POLICY_CHANGED). The first grant carries no not_after. The principal must be an Active system-home principal other than the caller (404 otherwise). The binding and its T2 administrative audit event (mgt.system.role_binding_created) commit together. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:system.role_bindings.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
       }
     },
     "/v1/system/service-upgrades": {

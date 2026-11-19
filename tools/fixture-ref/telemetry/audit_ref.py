@@ -638,6 +638,12 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_system_role_binding_created":
+        # S4.2-C: the granted principal and the role by their 16-byte IDs; the root's first grant carries no expiry
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(id16(m.get("role_id", b"")), "details.role_id")
+        need(not (m.get("first_grant", False) and m.get("not_after_ns", 0) != 0), "details.not_after_ns")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -765,6 +771,18 @@ def validate_member(name, m):
         need(id16(m.get("installation_id", b"")), "details.installation_id")
         need(digest32(m.get("release_digest", b"")), "details.release_digest")
         need(m.get("effective_state", 0) in (1, 2), "details.effective_state")
+    elif name in ("ext_binding_enabled", "ext_binding_disabled"):
+        # S2.7 task 3 slice 3: the created shape with the states before (1..=6) and after (enabled: Pending 1 or Active
+        # 2; disabled: Draining 3, Cancelling 4, Suspended 5 (#2685 L1: a disable keeps a host suspension) or Disabled
+        # 6) and both generations (>= 1)
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
+        need(1 <= m.get("from_state", 0) <= 6, "details.from_state")
+        to = (1, 2) if name == "ext_binding_enabled" else (3, 4, 5, 6)
+        need(m.get("to_state", 0) in to, "details.to_state")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(m.get("binding_set_generation", 0) >= 1, "details.binding_set_generation")
     elif name == "ext_tenant_installation_created":
         # S2.7 task 3: the installation, its release (not all-zero) and schema digest (32 B), the allowed hook codes
         # packed one per byte (1..=26 of them, each 1..=27, strictly increasing) and the generation (>= 1)
@@ -1063,6 +1081,9 @@ K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
 K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 107
 K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 106
 PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
+# S2.7 task 3 slice 3: a bucket owner's plugin binding enable (action 108) and disable (109), T1 namespace stream
+K_BINDING_ENABLED, BUCKET_PLUGIN_BINDINGS_ENABLE = 0x0008000E, 108
+K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE = 0x0008000F, 109
 # S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
 K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
@@ -1075,6 +1096,9 @@ K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the ca
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 # S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
+# S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
+K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1804,6 +1828,30 @@ def goldens():
     ev["details"] = {"ext_binding_created": {
         "binding_id": PLUGIN_BINDING, "installation_id": INSTALLATION, "release_digest": ARTIFACT, "effective_state": 2}}
     g["kind-ext-binding-created"] = ev
+    # S2.7 task 3 slice 3: CP-019 enables that binding (Pending -> Active at generation 2, the bucket's binding set at 2)
+    # for POST .../plugin-bindings/{binding_id}/enable, then disables it (Active -> Disabled at generation 3, set 3) for
+    # .../disable; each its T1 record in outbox partition 0, actor the bucket owner, target the bucket
+    for gname, n, kind, action, member, states in (
+            ("kind-ext-binding-enabled", 85, K_BINDING_ENABLED, BUCKET_PLUGIN_BINDINGS_ENABLE, "ext_binding_enabled",
+             (1, 2, 2)),
+            ("kind-ext-binding-disabled", 86, K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE,
+             "ext_binding_disabled", (2, 6, 3)),
+            # (#2685 L1, nv-stx3 ruling R26) the owner disables a binding the host holds Suspended: only the desired
+            # state moves (to Disabled, Drain); effective stays Suspended (5 -> 5) with the host's reason kept, which
+            # this event never carries (generation 4, set 4)
+            ("kind-ext-binding-disabled-suspended", 88, K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE,
+             "ext_binding_disabled", (5, 5, 4))):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+                  action=action, request_id=REQ)
+        ev["details"] = {member: {
+            "binding_id": PLUGIN_BINDING, "installation_id": INSTALLATION, "release_digest": ARTIFACT,
+            "from_state": states[0], "to_state": states[1], "binding_generation": states[2],
+            "binding_set_generation": states[2]}}
+        g[gname] = ev
     # S2.7 task 3: CP-019 commits a tenant installation (0x07) for POST /v1/tenants/{tenant_id}/plugin-installations,
     # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
     # target the installation, action 106; allowed hooks put.admit (1) and object.committed (8), a configless release
@@ -1872,6 +1920,24 @@ def goldens():
               action=TENANT_LIMITS_UPDATE, request_id=REQ, idempotency_digest=IDEM,
               revisions={"old_revision": 1, "new_revision": 2})
     g["kind-mgt-tenant-limits-updated"] = ev
+    # S4.2-C: CP-019 commits a System-scope system.super-admin binding for POST /v1/system/role-bindings, its T2 record
+    # appended in the binding's transaction (the system's administrative stream, partition 0); actor the granter, target
+    # the binding, action 119, the actor key digest in field 15. The root's first grant names reason
+    # "first-super-admin" and no expiry; a super administrator's later grant may carry one
+    for n, name, first, not_after in ((87, "kind-mgt-system-role-binding-created-first", True, 0),
+                                      (88, "kind-mgt-system-role-binding-created", False, 1_900_000_000_000_000_000)):
+        ev = base(n, K_SYSTEM_ROLE_BINDING_CREATED)
+        ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "role_binding", "resource_id": eid(n + 100)},
+                  action=SYSTEM_ROLE_BINDINGS_CREATE, request_id=REQ, idempotency_digest=IDEM)
+        if first:
+            ev["reason"] = "first-super-admin"
+        ev["details"] = {"mgt_system_role_binding_created": {
+            "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
+            "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
+        g[name] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2336,6 +2402,14 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # S4.2-C: a System grant record naming no principal or role, or a first grant carrying an expiry
+    srb = "mgt_system_role_binding_created"
+    mutate("refuse-system-role-binding-no-principal", "kind-mgt-system-role-binding-created",
+           "Invalid(details.principal_id)", lambda e: e["details"][srb].update(principal_id=bytes(16)))
+    mutate("refuse-system-role-binding-no-role", "kind-mgt-system-role-binding-created",
+           "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
+    mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
+           "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (
@@ -2495,6 +2569,27 @@ def refusals(g):
            lambda e: e["details"][bcw].update(release_digest=bytes(32)))
     mutate("refuse-binding-created-state-disabled", bcv, "Invalid(details.effective_state)",
            lambda e: e["details"][bcw].update(effective_state=6))
+    # S2.7 task 3 slice 3: ExtBindingEnabled/Disabled's IDs, digest, states and generations
+    for v, w, bad_to in (("kind-ext-binding-enabled", "ext_binding_enabled", 6),
+                         ("kind-ext-binding-disabled", "ext_binding_disabled", 2)):
+        short = w.replace("ext_", "").replace("_", "-")
+        mutate(f"refuse-{short}-id-zero", v, "Invalid(details.binding_id)",
+               lambda e, w=w: e["details"][w].update(binding_id=bytes(16)))
+        mutate(f"refuse-{short}-installation-15", v, "Invalid(details.installation_id)",
+               lambda e, w=w: e["details"][w].update(installation_id=INSTALLATION[:15]))
+        mutate(f"refuse-{short}-release-zero", v, "Invalid(details.release_digest)",
+               lambda e, w=w: e["details"][w].update(release_digest=bytes(32)))
+        mutate(f"refuse-{short}-from-7", v, "Invalid(details.from_state)",
+               lambda e, w=w: e["details"][w].update(from_state=7))
+        mutate(f"refuse-{short}-to-state-{bad_to}", v, "Invalid(details.to_state)",
+               lambda e, w=w, t=bad_to: e["details"][w].update(to_state=t))
+        mutate(f"refuse-{short}-generation-zero", v, "Invalid(details.binding_generation)",
+               lambda e, w=w: e["details"][w].update(binding_generation=0))
+        mutate(f"refuse-{short}-set-generation-zero", v, "Invalid(details.binding_set_generation)",
+               lambda e, w=w: e["details"][w].update(binding_set_generation=0))
+    # (R26) a disabled to_state still undefined (7) stays refused next to the admitted 5
+    mutate("refuse-binding-disabled-to-state-7", "kind-ext-binding-disabled", "Invalid(details.to_state)",
+           lambda e: e["details"]["ext_binding_disabled"].update(to_state=7))
     tcv, tcw = "kind-ext-tenant-installation-created", "ext_tenant_installation_created"
     mutate("refuse-tenant-installation-created-id-zero", tcv, "Invalid(details.installation_id)",
            lambda e: e["details"][tcw].update(installation_id=bytes(16)))
