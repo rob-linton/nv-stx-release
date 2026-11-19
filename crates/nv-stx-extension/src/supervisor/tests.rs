@@ -69,6 +69,20 @@ impl LiveWorker for Fake {
             self.answers.remove(0)
         }
     }
+    fn pre_publish(
+        &mut self,
+        _hook: HookId,
+        _input: CandidateView<'_>,
+        _deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        assert!(
+            !self.killed.load(Ordering::SeqCst),
+            "a killed worker was asked"
+        );
+        Ok(PrePublishOutcome::Publish {
+            metadata: Vec::new(),
+        })
+    }
     fn kill(&mut self) {
         self.killed.store(true, Ordering::SeqCst);
     }
@@ -474,6 +488,84 @@ fn s34t7_each_call_that_reached_the_worker_is_counted_from_the_brokers_key_and_c
         assert_eq!(d.bucket_id, vec![0xBB; 16]);
         assert!(d.principal_id.is_empty(), "no principal: Anonymous");
     }
+}
+
+/// S3.4 follow-up to WP-D2-04 task 7 (XO MINOR on #3050): the binding route's calls, `put.admit` through
+/// `gate_configured` and `object.pre-publish` through `pre_publish_configured` (storage's bound worker), are counted as
+/// the supervised gate's are when the caller passes its charge. ALLOW: one of each with a charge is two invocations in
+/// the charge's series. DENY: the same calls with no charge count nothing.
+#[test]
+fn s34_the_binding_routes_gate_and_pre_publish_are_counted_with_the_callers_charge() {
+    use nv_stx_billing::evidence::{Body, decode};
+    use nv_stx_billing::producer::{ProducerEpoch, ProducerId};
+    use nv_stx_types::id::BucketId;
+
+    let l = Arc::new(Launcher::default());
+    let meters = Arc::new(
+        PluginMeters::new(
+            ProducerId::from_bytes([0x3D; 16]).unwrap(),
+            0,
+            ProducerEpoch {
+                boot_seq: 1,
+                boot_nonce: 1,
+            },
+            false,
+        )
+        .unwrap(),
+    );
+    let s = WorkerSupervisor::new(l.clone()).with_meters(meters.clone());
+    let mut k = key(5);
+    k.namespace = Some([0x4E; 16]);
+    let charge = InvocationCharge {
+        bucket: Some(BucketId::from_bytes([0xBC; 16]).unwrap()),
+        principal: None,
+    };
+    let config = BindingConfigOffer::default();
+    let candidate = CandidateView {
+        bucket: b"b",
+        key: b"in/a",
+        size: 1,
+        content_type: b"",
+        user_metadata: &[],
+    };
+    let pre = HookId::from_name("object.pre-publish").unwrap();
+    // DENY: no charge, nothing counted
+    assert_eq!(
+        s.gate_configured(&k, &config, None, hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert!(
+        s.pre_publish_configured(&k, &config, None, pre, candidate, DEADLINE)
+            .is_ok()
+    );
+    // ALLOW: the same two calls charged
+    assert_eq!(
+        s.gate_configured(&k, &config, Some(&charge), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(
+        s.pre_publish_configured(&k, &config, Some(&charge), pre, candidate, DEADLINE),
+        Ok(PrePublishOutcome::Publish {
+            metadata: Vec::new()
+        })
+    );
+    let sealed = meters.cut(false, true);
+    assert_eq!(sealed.len(), 1);
+    let Some(Body::Counter(c)) = decode(&sealed[0].parts[0]).unwrap().body else {
+        panic!("not a counter checkpoint");
+    };
+    let invocations: Vec<_> = c
+        .series
+        .iter()
+        .filter(|d| d.meter_ordinal == 0x0030)
+        .collect();
+    assert_eq!(invocations.len(), 1, "one series");
+    assert_eq!(
+        invocations[0].delta, 2,
+        "the two charged calls, not the two uncharged"
+    );
+    assert_eq!(invocations[0].bucket_id, vec![0xBC; 16]);
+    assert_eq!(invocations[0].binding_generation, 5);
 }
 
 /// The real SDK worker through the supervised gate: launched on first dispatch, answers ALLOW and DENY, killed from

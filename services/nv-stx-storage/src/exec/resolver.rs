@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use nv_stx_extension::sandbox::unit_launch::PinnedExecutable;
 use nv_stx_extension::supervisor::{
-    BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher, WorkerSupervisor,
+    BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher, WorkerSupervisor, charge_of,
 };
 use nv_stx_extension_api::dispatch::{
     BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
@@ -293,13 +293,20 @@ impl HookDispatcher for BoundWorker {
 
     fn metadata_gate(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.supervisor
-            .gate_configured(&self.key, &self.config, hook, input, deadline)
+        // WP-D2-04 task 7 (SEAM-16 INV-EXT-61): charged from the kernel's context, as the supervised gate charges
+        self.supervisor.gate_configured(
+            &self.key,
+            &self.config,
+            Some(&charge_of(ctx)),
+            hook,
+            input,
+            deadline,
+        )
     }
 
     fn metadata_gate_bound(
@@ -319,13 +326,19 @@ impl HookDispatcher for BoundWorker {
 
     fn pre_publish(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         hook: HookId,
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        self.supervisor
-            .pre_publish_configured(&self.key, &self.config, hook, input, deadline)
+        self.supervisor.pre_publish_configured(
+            &self.key,
+            &self.config,
+            Some(&charge_of(ctx)),
+            hook,
+            input,
+            deadline,
+        )
     }
 }
 
