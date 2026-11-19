@@ -178,7 +178,7 @@ fn run_callback(
         );
         return Err(unavailable);
     };
-    // SEAM-17 §3.16.7: the scope is the broker's (the verified chain), never the plugin's
+    // Rule (SEAM-17 §3.16.7): the scope is the broker's (the verified chain), never the plugin's
     let query = query.scope(CallbackScope {
         authority: 0,
         tenant_id: Some(*site.scope.tenant.as_bytes()),
@@ -240,7 +240,7 @@ pub(crate) fn binding_settings(
             tracing::info!(fields = ?pointers, "binding create: settings refused by the descriptor");
             field_code(&errors)
         })?;
-    // SEAM-17 INV-MGT-39 (S2.8): a declared validate callback runs on the schema-valid candidate before any value is
+    // SEAM-17 INV-MGT-39: (S2.8) a declared validate callback runs on the schema-valid candidate before any value is
     // accepted (§3.16.6 step 8); only its explicit VALID verdict lets the settings be stored
     if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
         run_callback(site, callback, d.schema_digest, &candidate)?;
