@@ -357,6 +357,9 @@ pub(crate) struct BenchAck {
     /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
     /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
     lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
+    /// SKEW-STALE-READ: a windowless (product) process's read gate and settled check ([`Self::set_windowless`]);
+    /// unset on a bed (every node keeps a window), where reads are never gated on it.
+    windowless: std::sync::OnceLock<Arc<super::membership::Windowless>>,
     /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
     no_lease_two_sync: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
@@ -931,30 +934,21 @@ pub(crate) const fn product_read_gate(ready: bool, multi_holder: bool) -> bool {
     ready && multi_holder
 }
 
-/// SEAM-05 S6.29-P4d: whether a product start's signed catalog (`stand_ins`) names more than one holder, as
-/// `node_window::product_multi_holder` decides it before any writer lease exists (catalog `holders[]` count only; no
-/// catalog: `false`). No metadata call.
-pub(crate) fn stand_ins_multi_holder(stand_ins: &ProductStandIns) -> bool {
-    let catalog = match stand_ins {
-        ProductStandIns::Catalog(c) => Some(c.holder_count()),
-        ProductStandIns::None => None,
-    };
-    super::node_window::product_multi_holder(catalog, None)
-}
-
-/// SEAM-05 S6.29-P4d: the product twin of [`reader_only`]. A product start with one-sync off has no `BenchAck`
-/// ([`object_meta_gate`] answers `None`), so its reads would wait on no other node. Behind [`product_read_gate`]
-/// (`gate`) it gets a reader-only one: every PUT of the process takes two-sync (no place, so its rows never list a
-/// bucket, and no early answer), and the exec start keeps its window (`ExecHost::start_product_window`). `gate` false,
-/// or a `BenchAck` already present: `ack` as given.
-pub(crate) fn product_reader_only(ack: Option<Arc<BenchAck>>, gate: bool) -> Option<Arc<BenchAck>> {
-    if ack.is_some() || !gate {
+/// SKEW-STALE-READ (pilot review HIGH-2): a product start with one-sync off has no `BenchAck` ([`object_meta_gate`]
+/// answers `None`), so it would run no membership and no read gate: it would never add itself (no lone one-sync node
+/// would demote for it) and would read past such a node's unpublished acks. It gets a reader-only one instead, as the
+/// bed's [`reader_only`]: every PUT of the process takes two-sync (no place), and the start sets its gate and runs
+/// membership with the flag never set. A `BenchAck` already present is left as is. SEAM-05 S6.29-P4d (XO ruling 19
+/// Nov, reconciled with SKEW-STALE-READ): unconditional on product, the superset of P4d's gated twin; behind
+/// [`product_read_gate`] the exec start also requires a window ([`BenchAck::require_window`]), so on a multi-holder
+/// node its reads wait on the other nodes' windows as well as the membership gate.
+pub(crate) fn product_reader_only(ack: Option<Arc<BenchAck>>) -> Option<Arc<BenchAck>> {
+    if ack.is_some() {
         return ack;
     }
     let ack = Arc::new(BenchAck::default());
     ack.two_sync_process(
-        "one-sync is off on a multi-holder product node: this node's PUTs take two-sync and its reads wait on the \
-         other nodes' windows",
+        "one-sync is off on a product node: its PUTs take two-sync and its reads wait on the cluster membership gate",
     );
     Some(ack)
 }
@@ -1261,9 +1255,29 @@ impl BenchAck {
     }
 
     /// S6.23 M9-2b: this node's own membership entry is Draining or Drained
-    /// ([`super::writer_lease::WriterLease::draining`]); never when no lease is set.
+    /// ([`super::writer_lease::WriterLease::draining`]); SKEW-STALE-READ: or this windowless node is not (or no longer)
+    /// the cluster's only member ([`super::writer_lease::WriterLease::one_sync_off`]); never when no lease is set.
     fn draining(&self) -> bool {
-        self.lease.get().is_some_and(|l| l.draining())
+        self.lease
+            .get()
+            .is_some_and(|l| l.draining() || l.one_sync_off())
+    }
+
+    /// SKEW-STALE-READ: sets this windowless process's gate and settled check (once; a second call is ignored). Set at
+    /// a product start, before any META read is served.
+    pub(crate) fn set_windowless(&self, w: Arc<super::membership::Windowless>) {
+        let _ = self.windowless.set(w);
+    }
+
+    /// SKEW-STALE-READ: whether no other member may hold one-sync acks this node's barriers cannot see: always when no
+    /// gate is set (a bed, whose every node keeps a window), else the gate's Clear.
+    pub(crate) fn peers_clear(&self) -> bool {
+        self.windowless.get().is_none_or(|w| w.gate.clear())
+    }
+
+    /// SKEW-STALE-READ: this windowless process's gate and settled check, once set.
+    pub(crate) fn windowless(&self) -> Option<Arc<super::membership::Windowless>> {
+        self.windowless.get().cloned()
     }
 
     /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT
@@ -1986,6 +2000,9 @@ impl BenchAck {
         match meta_read(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             Some(_) if self.replay_pending() => false,
+            // SKEW-STALE-READ: another member may hold one-sync acks no window lists (or this node's membership is not
+            // judged yet): refused as the replay's (retryable), never a stale answer
+            Some(_) if !self.peers_clear() => false,
             Some(r) => {
                 let bound = bound.min(READ_BARRIER);
                 // S6.25 (q77): this node's pending publications of the keys the read names, never the whole bucket
@@ -2476,8 +2493,12 @@ pub(crate) fn cross_node_barrier_within(
     bucket: BucketId,
     bound: Duration,
 ) -> bool {
-    // SEAM-05 S6.29-P4d: a multi-holder product node that should keep a window and has none never passes
-    if ack.windowless_refuses() {
+    // SEAM-05 S6.29-P4d: a multi-holder product node that should keep a window and has none never passes. SKEW-STALE-READ
+    // (pilot review HIGH-1): a windowless product node's peer gate: while another member may hold one-sync acks no
+    // window lists (or this node's membership is not judged), every Dispatch barrier refuses (a read, a DELETE, a
+    // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's. Either alone refuses
+    // (XO ruling 19 Nov: the stricter of the two)
+    if ack.windowless_refuses() || !ack.peers_clear() {
         return false;
     }
     ack.window

@@ -191,3 +191,16 @@ message        = "The record to be repaired still reads and verifies; nothing wa
 status         = "active"
 since          = "1.0"
 source         = "SEAM-04 §3.18 rewrite_record (S4.12b R1-S; SEAM-04 owner ruling, 16 November 2026: refuse when the replaced copy verifies; INV-PF-20)"
+
+[[code]]
+name           = "PF_BACKPRESSURE"
+ordinal        = 15
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "pf.backpressure"
+message        = "The storage process is at a local resource limit; nothing was read or written. Retry later."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-04 §3.21a open (arm main red, XO MAJOR, 19 November 2026; SEAM-04/SEAM-20 owner ruling: an open's EMFILE/ENFILE is the process's fd limit, never device-class, so no drive latches on it; S3 503 SlowDown by kind)"

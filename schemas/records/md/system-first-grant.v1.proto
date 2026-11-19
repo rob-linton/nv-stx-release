@@ -1,0 +1,23 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 2): the administrative
+// SystemFirstGrant `0x2C` marker (`schema_id` 0x0345, a pilot allocation in MD's 0x03xx range; `schema_version` 1),
+// system scope, tuple none: key `01 20 00 2C`. The system root's single-use first super-admin grant: written once,
+// insert-if-absent, by CP-019 in the same transaction as the first System `system.super-admin` RoleBinding 0x06, and
+// never mutated or deleted. While it exists the root's first-grant gate stays shut, even when no super-admin binding is
+// left. Of two concurrent first grants exactly one inserts it; the other's commit conflicts. Decode rules R1, R2 and R4
+// (§3.6.11); every refusal is MD_VALUE_MALFORMED. The value header's owner is all-zero (system scope, INV-MD-05). Field
+// numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0345, administrative family 0x2C.
+message SystemFirstGrant {
+  bytes binding_id = 1;    // the first System system.super-admin RoleBinding's ID (SEAM-02 0x00D4 `rb`), 16 B,
+                           // never all-zero
+  bytes principal_id = 2;  // the system-home principal it bound, 16 B, never all-zero
+  bytes granted_by = 3;    // the system root that granted it, 16 B, never all-zero
+  bytes commit_id = 4;     // the CommitId of the writing transaction, 16 B, never all-zero
+}

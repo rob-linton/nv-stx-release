@@ -123,6 +123,7 @@ fn membership(nodes: &[u8]) -> ClusterMembership {
                 instance_generation: 1,
                 protocol: 1,
                 fenced_at_generation: 0,
+                windowless_acks: false,
             })
             .collect(),
     }
@@ -181,7 +182,7 @@ fn p4c_the_fence_decision_reads_the_catalog_never_the_window() {
     let body = &src[at..at + src[at..].find("}").unwrap()];
     assert_eq!(
         body,
-        "fncatalog_multi_holder(&self)->bool{letcatalog=self.source.product_window().map(|(holders,_)|holders.len());\
+        "fncatalog_multi_holder(&self)->bool{letcatalog=self.source.product_holder_count();\
          letlease=self.bench.as_ref().and_then(|b|b.lease());\
          super::node_window::product_multi_holder(catalog,lease.as_deref())"
     );
@@ -235,6 +236,7 @@ fn p4b_the_skipped_set_is_the_set_activate_lets_pass() {
             instance_generation: 1,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         };
         let rec = ClusterMembership {
             cluster_epoch: 1,

@@ -602,10 +602,13 @@ pub(super) fn bind_stripes(
 
 /// Whether a failed read of a stripe member is worth a rebuild: the store refused it or its bytes failed their check.
 fn recoverable(e: &GetError) -> bool {
-    matches!(
-        e,
-        GetError::Store(_) | GetError::Integrity(Integrity::Record(_) | Integrity::WindowMismatch)
-    )
+    match e {
+        // arm main red (XO MAJOR, 19 November 2026): the process's fd limit says nothing about the record, and a rebuild
+        // would open k more files: the GET fails retryably (S3 503 SlowDown by kind), nothing rebuilt or offered
+        GetError::Store(s) => s.code() != nv_stx_errors::pf::PF_BACKPRESSURE,
+        GetError::Integrity(Integrity::Record(_) | Integrity::WindowMismatch) => true,
+        _ => false,
+    }
 }
 
 /// The read of an erasure-coded record's window: the record's own read, as any record's; when that fails recoverably,
@@ -683,6 +686,10 @@ pub(super) async fn scrub_stripe_of<R: StripeRows>(
 /// unverifiable this pass (budget, hold, a KMS refusal) is not returned. Without `open` such a member is returned and
 /// not offered, as before. `open`'s [`SupersedingSource`] is read only for a member about to be opened.
 ///
+/// Arm main red (XO MAJOR, 19 November 2026): a member the store cannot read for a drive-class reason
+/// ([`Unused::Device`]: an fd limit, a device error, a drive latched failed) is never returned and never offered: it is
+/// unverifiable this pass (counted in `open`'s budget when there is one) and read again next pass.
+///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace than `ctx`'s.
 pub(super) async fn scrub_read<S: EncodedStore>(
@@ -717,9 +724,17 @@ pub(super) async fn scrub_read<S: EncodedStore>(
         };
         match read_member(store, scope, member, stripe, i).await {
             // S4.12b R1h: a sealed parity record that checked out frames a lost sibling parity member's repair
-            Some((_, h, Some(_))) => stripe.keep_parity(i, &h),
-            Some(_) => {}
-            None => bad.push(i),
+            Ok((_, h, Some(_))) => stripe.keep_parity(i, &h),
+            Ok(_) => {}
+            Err(Unused::Record) => bad.push(i),
+            // arm main red (XO MAJOR, 19 November 2026): a drive-class read failure (an fd limit, a device error, a
+            // drive latched failed) says nothing about the record: unverifiable this pass, never scrub_bad, never
+            // offered, and read again next pass
+            Err(Unused::Device) => {
+                if let Some((open, _)) = open {
+                    open.budget.note_unverifiable();
+                }
+            }
         }
     }
     let Some(&first) = bad.first() else {
@@ -1517,7 +1532,7 @@ impl EcStripe {
                 return Err(GetError::Backpressure);
             }
             match read_member(store, scope, member, self, i).await {
-                Some((mut b, h, e)) => {
+                Ok((mut b, h, e)) => {
                     self.keep_sibling(i, &h);
                     if e.is_some() {
                         self.keep_parity(i, &h);
@@ -1539,10 +1554,13 @@ impl EcStripe {
                     }
                     have = have.saturating_add(1);
                 }
-                None => {
+                Err(Unused::Record) => {
                     missing.push(i);
                     unreadable.push(i);
                 }
+                // arm main red (XO MAJOR, 19 November 2026): not used, and never offered for repair (a drive-class
+                // failure says nothing about the record)
+                Err(Unused::Device) => missing.push(i),
             }
         }
         // a sealed stripe's member opens only with its escrow, which a rebuild of a data member always reads (k members
@@ -1718,8 +1736,20 @@ fn parity_escrow(h: &RecordHeaderV1, stripe: &EcStripe, index: usize) -> Option<
     .then_some(escrow)
 }
 
+/// Why a stripe member was not used (logged by [`read_member`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unused {
+    /// A finding about the record: it failed its descriptor check or its parity framing, or the store refused it for
+    /// its bytes, identity or ownership.
+    Record,
+    /// The store could not read it for a drive-class or local reason, which says nothing about the record: `PF_IO` (a
+    /// device error), `PF_POOL_UNAVAILABLE` (its drive latched failed, S6.27 R2) or `PF_BACKPRESSURE` (the open hit the
+    /// process's fd limit).
+    Device,
+}
+
 /// One member read whole under its own scope, checked against its identity, kind, span and descriptor CRC32C, with a
-/// sealed stripe's parity also checked against its stripe ([`parity_escrow`]); `None` (logged) when it is unusable.
+/// sealed stripe's parity also checked against its stripe ([`parity_escrow`]); why not (logged) when it is unusable.
 /// Returns its stored bytes and, for a sealed stripe's parity, the escrow it carries.
 async fn read_member<S: EncodedStore>(
     store: &S,
@@ -1727,7 +1757,7 @@ async fn read_member<S: EncodedStore>(
     member: &Member,
     stripe: &EcStripe,
     index: usize,
-) -> Option<(Vec<u8>, RecordHeaderV1, Option<Vec<EscrowEntry>>)> {
+) -> Result<(Vec<u8>, RecordHeaderV1, Option<Vec<EscrowEntry>>), Unused> {
     let mut buf = vec![0u8; member.span];
     // S4.12b C1: a sealed stripe's parity is kind 3 (StorageFormatVersion 2); every other member is kind 1
     let parity3 = stripe.sealed && index >= usize::from(stripe.k);
@@ -1753,7 +1783,7 @@ async fn read_member<S: EncodedStore>(
                     kind = ?rec.header.kind,
                     "io.get: a stripe member failed its descriptor check (identity, kind, span or CRC); it is not used"
                 );
-                return None;
+                return Err(Unused::Record);
             }
             let escrow = if parity3 {
                 let Some(e) = parity_escrow(&rec.header, stripe, index) else {
@@ -1761,21 +1791,31 @@ async fn read_member<S: EncodedStore>(
                         record = ?member.req.record_id,
                         "io.get: a sealed stripe's parity record does not name its stripe or its data members; it is not used"
                     );
-                    return None;
+                    return Err(Unused::Record);
                 };
                 Some(e)
             } else {
                 None
             };
-            Some((rec.payload.to_vec(), rec.header, escrow))
+            Ok((rec.payload.to_vec(), rec.header, escrow))
         }
         Err(e) => {
+            let code = e.code();
+            let why = if code == nv_stx_errors::pf::PF_IO
+                || code == nv_stx_errors::pf::PF_POOL_UNAVAILABLE
+                || code == nv_stx_errors::pf::PF_BACKPRESSURE
+            {
+                Unused::Device
+            } else {
+                Unused::Record
+            };
             tracing::warn!(
                 record = ?member.req.record_id,
-                store.code = %e.code(),
+                store.code = %code,
+                why = ?why,
                 "io.get: a stripe member could not be read; it is not used"
             );
-            None
+            Err(why)
         }
     }
 }
