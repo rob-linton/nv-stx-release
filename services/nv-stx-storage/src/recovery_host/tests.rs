@@ -132,6 +132,9 @@ fn counting_provider(
 /// CP-005's builder's answer to a `BuildCheckpoint` whose body names no policy (here: the empty body).
 const BUILDER_MALFORMED: &str = "ERR_MALFORMED_MESSAGE";
 
+// storage's recovery methods (`crate::recovery_methods`, `exec::repository_write`) are data-path only; the
+// zero-provider build (no data-path) has none to serve
+#[cfg(feature = "data-path")]
 #[test]
 fn allow_the_session_opens_on_cp005s_own_serve_and_build_checkpoint_runs_the_builder() {
     let d = tmp("allow");
