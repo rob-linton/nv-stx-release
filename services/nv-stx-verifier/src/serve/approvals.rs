@@ -13,7 +13,9 @@
 //!   per outcome (member ID, raft node, code; never key bytes). A file that does not verify is not tried again until it
 //!   changes; one the journal's rules refused, or whose step did not commit, is judged again at the next pass.
 //! * **Development (one member).** The admission record commits, and the candidate's voter step stays **pending**
-//!   (logged): a one-member group has no peer transport. Multi-card admission and the ceremony across cards are
+//!   (logged): a one-member group has no peer transport. Until S5.4 P3's v2 admission record, the journal's
+//!   single-member gate refuses every further admission (`ID_POLICY_UNAUTHORIZED`, logged as owed to P3) once the
+//!   registry holds a member besides this one. Multi-card admission and the ceremony across cards are
 //!   release-gate evidence (D24).
 
 use std::collections::HashMap;
@@ -381,9 +383,17 @@ mod tests {
             !control.registry().current.contains_key(&[0x03; 16]),
             "nothing applied"
         );
-        // PRESERVE: private again, the late approval applies
+        // private again, the pass runs: the late approval reaches the journal, whose single-member gate (XO ruling on
+        // #3143; member 2 is now in the registry) refuses it until S5.4 P3's v2 record, and it is judged again later
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(a.apply(NOW).unwrap().pending, 1);
+        let p = a.apply(NOW).unwrap();
+        assert_eq!((p.refused, p.pending), (1, 0));
+        assert!(!control.registry().current.contains_key(&[0x03; 16]));
+        assert_eq!(
+            a.apply(NOW).unwrap().refused,
+            1,
+            "judged again at the next pass"
+        );
         drop(a);
         drop(control);
         j.close().unwrap();

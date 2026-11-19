@@ -241,6 +241,9 @@ pub(crate) enum Refusal {
     NotAMember,
     /// A removal of the last current member.
     LastMember,
+    /// (XO ruling on #3143) An admission into a group with a peer transport or another member: refused until the v2
+    /// `MemberAdmitted` record (S5.4 P3) lets every member check the approval at apply.
+    MultiMemberNeedsVerifiedRecord,
 }
 
 impl Refusal {
@@ -252,7 +255,9 @@ impl Refusal {
             Refusal::AlreadyMember | Refusal::KeyInUse => IdCode::DeviceAssociationMismatch,
             Refusal::RemovedMember | Refusal::KeyRemoved => IdCode::AdmissionRevoked,
             Refusal::ApprovalReused => IdCode::EvidenceReplay,
-            Refusal::NotFounding => IdCode::PolicyUnauthorized,
+            Refusal::NotFounding | Refusal::MultiMemberNeedsVerifiedRecord => {
+                IdCode::PolicyUnauthorized
+            }
             Refusal::NotAMember => IdCode::AdmissionMissing,
         }
     }

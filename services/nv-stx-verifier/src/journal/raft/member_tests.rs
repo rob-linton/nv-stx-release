@@ -408,15 +408,18 @@ fn s54_p1_one_member_admission_stays_pending_and_new_members_cannot_admit_each_o
     let reg = c.registry();
     assert!(reg.current.contains_key(&mid(2)));
     assert_eq!(c.voters().unwrap(), BTreeSet::from([1]));
-    // DENY: the newly admitted member sponsors nobody, through the flow
-    let r = refused(c.admit(&admin.approve(3, 2, None)));
+    // DENY: the newly admitted member sponsors nobody, through the flow (the single-member gate lifted, so the rule
+    // behind it is reached; with the gate on, the gate refuses first: s54_p1_the_single_member_gate_*)
+    let lifted = c.clone().with_multi_member_gate_lifted();
+    let r = refused(lifted.admit(&admin.approve(3, 2, None)));
     assert_eq!(
         (r, r.code()),
         (Refusal::SponsorNotVoter, IdCode::RoleMismatch)
     );
     // DENY: nor a candidate sponsored by one that is not a member at all (3 admitting 2', 2' admitting 3)
-    let r = refused(c.admit(&admin.approve(5, 3, None)));
+    let r = refused(lifted.admit(&admin.approve(5, 3, None)));
     assert_eq!(r, Refusal::SponsorNotVoter);
+    drop(lifted);
     // DENY: the same rule at apply, on every member alike: a raw admission record naming sponsor 2 is refused
     assert_eq!(
         c.propose(MemberRecord::Admitted {
@@ -448,8 +451,77 @@ fn s54_p1_one_member_admission_stays_pending_and_new_members_cannot_admit_each_o
     j.close().unwrap();
 }
 
+fn last_index(c: &MemberControl) -> Option<u64> {
+    c.raft.metrics().borrow().last_log_index
+}
+
+/// The single-member gate (XO ruling on #3143), on by default in a handle built the production way
+/// (`ReplicatedJournal::open`, no peer transport). ALLOW: founding, and the one-member admission of member 2 (commit,
+/// voter step pending). DENY: with member 2 in the registry, the next admission (sponsored by the founder, a voter, so
+/// every journal rule holds) is refused with `MultiMemberNeedsVerifiedRecord` (`ID_POLICY_UNAUTHORIZED`) and nothing is
+/// committed: the registry and the log index are unchanged.
+#[test]
+fn s54_p1_the_single_member_gate_is_on_by_default_and_refuses_a_second_admission() {
+    let s = Scratch::new("p1-gate");
+    let admin = Admin::new();
+    let (j, _) = ReplicatedJournal::open(&s.member(1), TD, CL).unwrap();
+    let c = j.members().unwrap();
+    c.found(mid(1), key(1)).unwrap();
+    assert_eq!(c.admit(&admin.approve(2, 1, None)), Ok(Admitted::Pending));
+    let (reg, index) = (c.registry(), last_index(&c));
+    let r = refused(c.admit(&admin.approve(3, 1, None)));
+    assert_eq!(
+        (r, r.code()),
+        (
+            Refusal::MultiMemberNeedsVerifiedRecord,
+            IdCode::PolicyUnauthorized
+        )
+    );
+    assert_eq!(c.registry(), reg, "nothing applied");
+    assert_eq!(last_index(&c), index, "nothing proposed");
+    // the rule it guards holds behind it: lifted (test only), the same approval is admitted
+    let lifted = c.clone().with_multi_member_gate_lifted();
+    assert_eq!(
+        lifted.admit(&admin.approve(3, 1, None)),
+        Ok(Admitted::Pending)
+    );
+    drop((c, lifted));
+    j.close().unwrap();
+}
+
+/// The single-member gate with a peer transport. DENY: in a group whose members talk over the network (the founder
+/// alone in the registry, a second member started), an admission is refused with `MultiMemberNeedsVerifiedRecord` and
+/// nothing is committed: no member record, the log index unchanged, the candidate not a learner. ALLOW (control): the
+/// same approval through the test-only lifted handle is admitted to a voter.
+#[test]
+fn s54_p1_the_single_member_gate_refuses_admission_with_a_peer_transport() {
+    let g = founded(&[1, 2]);
+    let admin = Admin::new();
+    let c = g.journal(1, APPEND_TIMEOUT).members().unwrap();
+    let (reg, index) = (c.registry(), last_index(&c));
+    let r = refused(c.admit(&admin.approve(2, 1, None)));
+    assert_eq!(
+        (r, r.code()),
+        (
+            Refusal::MultiMemberNeedsVerifiedRecord,
+            IdCode::PolicyUnauthorized
+        )
+    );
+    assert_eq!(c.registry(), reg, "nothing applied");
+    assert_eq!(last_index(&c), index, "nothing proposed");
+    assert_eq!(
+        c.sm.nodes().unwrap(),
+        BTreeSet::from([1]),
+        "no learner added"
+    );
+    assert_eq!(
+        control(&g, 1).admit(&admin.approve(2, 1, None)),
+        Ok(Admitted::Voter)
+    );
+}
+
 // -------------------------------------------------------------------------------------------------------------
-// (d) several members in one process (engine evidence only)
+// (d) several members in one process (engine evidence only; the single-member gate lifted, test only)
 
 /// Members `ids` started; the first initialized alone and founding the registry.
 fn founded(ids: &[u64]) -> Group {
@@ -462,8 +534,12 @@ fn founded(ids: &[u64]) -> Group {
     g
 }
 
+/// Member `id`'s handle with the single-member gate lifted (test only), so the multi-member flow is exercised.
 fn control(g: &Group, id: u64) -> MemberControl {
-    g.journal(id, APPEND_TIMEOUT).members().unwrap()
+    g.journal(id, APPEND_TIMEOUT)
+        .members()
+        .unwrap()
+        .with_multi_member_gate_lifted()
 }
 
 /// The leader the members `ids` agree on, once each has applied its log.

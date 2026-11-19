@@ -69,7 +69,8 @@
 //! * **Member approvals** (S5.4 P1, SEAM-13 INV-ID-40; `serve/approvals.rs`). `--member-approvals DIR` with
 //!   `--admin-approval-key FILE` (both, and only with `--journal-raft`): each security-administrator approval in `DIR`
 //!   is applied once, at start and on every SIGHUP, through the journal's admission flow (sponsor a voter, admission
-//!   record, learner, voter). In a one-member group the voter step stays pending (no peer transport).
+//!   record, learner, voter). In a one-member group the voter step stays pending (no peer transport); until S5.4 P3's
+//!   v2 admission record, a group with a peer transport or a second member refuses every admission (fail closed).
 //!
 //! Out of slice: the unit, accounts and seccomp (SEAM-19), the journal's transport between members on several cards
 //! (OD-ID-03), the bootstrap ceremony and every production admission (WP-D4-04 task 2), `svc` feed readers in

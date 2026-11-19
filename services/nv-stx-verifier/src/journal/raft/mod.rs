@@ -42,7 +42,12 @@
 //! candidate as a learner, waits (bounded) for it to catch up and promotes it to a voter; a replacement then commits
 //! `MemberRemoved` for the old member and drops it from the membership. A removed member's votes and appends are
 //! refused by [`store::RedbStateMachine::peer_allowed`], which every peer transport calls. A one-member development
-//! group has no peer transport: the admission record commits and the voter step stays **pending**, logged. Several
+//! group has no peer transport: the admission record commits and the voter step stays **pending**, logged.
+//! **Single-member gate** (XO ruling on #3143): only the leader verifies an approval (the record carries its digest),
+//! so until the v2 `MemberAdmitted` record of S5.4 P3 (the COSE bytes, checked at apply under an admin key pinned in
+//! the journal) an admission is refused, before anything is proposed, whenever the group has a peer transport or the
+//! registry another member ([`members::Refusal::MultiMemberNeedsVerifiedRecord`], `ID_POLICY_UNAUTHORIZED`). Only a
+//! `#[cfg(test)]` switch lifts it, for the engine tests of the multi-member flow below. Several
 //! members in one process over the tests' in-memory network are engine evidence only; multi-card admission and the
 //! ceremony across cards are release-gate evidence (D24), never this module's.
 //!
@@ -450,6 +455,8 @@ impl ReplicatedJournal {
             peers: self.peers,
             timeout: self.timeout,
             catch_up: CATCH_UP_TIMEOUT,
+            #[cfg(test)]
+            multi_member_gate_lifted: false,
         })
     }
 
@@ -606,6 +613,9 @@ pub(crate) struct MemberControl {
     peers: bool,
     timeout: Duration,
     catch_up: Duration,
+    /// Test only ([`MemberControl::with_multi_member_gate_lifted`]); absent from every other build.
+    #[cfg(test)]
+    multi_member_gate_lifted: bool,
 }
 
 impl fmt::Debug for MemberControl {
@@ -689,6 +699,42 @@ impl MemberControl {
         }
     }
 
+    /// Test only: this handle with the single-member gate lifted, so the engine tests exercise the multi-member flow.
+    /// No non-test build has this function or the field it sets (no flag, variable or feature can lift the gate).
+    #[cfg(test)]
+    pub(crate) fn with_multi_member_gate_lifted(mut self) -> Self {
+        self.multi_member_gate_lifted = true;
+        self
+    }
+
+    /// The single-member gate (XO ruling on #3143, M1). Until the v2 `MemberAdmitted` record (S5.4 P3) carries the
+    /// approval's COSE bytes and every member checks them at apply under an admin key pinned in the journal, only the
+    /// leader verifies an approval; so an admission is refused, before anything is proposed, whenever another member
+    /// could have to trust that leader's word: the group has a peer transport, or the registry holds a member other
+    /// than this one. Founding and the one-member admission (commit, voter step pending) pass.
+    fn single_member_gate(&self, reg: &members::Registry) -> Result<(), MemberError> {
+        #[cfg(test)]
+        if self.multi_member_gate_lifted {
+            return Ok(());
+        }
+        let others = reg.current.values().any(|m| m.raft_node != self.node);
+        // SEAM-13 INV-ID-40: no multi-member admission rests on the leader's verification alone (fail closed until P3)
+        if self.peers || others {
+            tracing::warn!(
+                raft.node = self.node,
+                peers = self.peers,
+                other_members = others,
+                code = Refusal::MultiMemberNeedsVerifiedRecord.code().as_str(),
+                "verifier member admission refused: a group with more than this member needs the v2 MemberAdmitted \
+                 record, checked at apply on every member (owed: S5.4 P3)"
+            );
+            return Err(MemberError::Refused(
+                Refusal::MultiMemberNeedsVerifiedRecord,
+            ));
+        }
+        Ok(())
+    }
+
     /// Admits the candidate of `approval` (module docs, "Members"): the journal-state rules, then `MemberAdmitted`,
     /// then (with a peer transport) learner, catch-up within the bound and voter, then the replaced member's removal.
     /// An approval already applied resumes the steps its candidate has not reached.
@@ -700,7 +746,17 @@ impl MemberControl {
         let a = approval.approval();
         let digest = approval.payload_digest();
         let reg = self.sm.registry();
-        if reg.approvals.contains(&digest) {
+        let applied = reg.approvals.contains(&digest);
+        // a one-member group's approval applied before: nothing to propose, still pending
+        if applied && !self.peers {
+            return Ok(if reg.current.contains_key(&a.member_id) {
+                Admitted::Pending
+            } else {
+                Admitted::AlreadyApplied
+            });
+        }
+        self.single_member_gate(&reg)?;
+        if applied {
             if !reg
                 .current
                 .get(&a.member_id)
