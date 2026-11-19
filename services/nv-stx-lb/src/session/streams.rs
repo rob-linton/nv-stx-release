@@ -921,7 +921,7 @@ async fn run(
     }
 }
 
-// SEAM-13 CT-ID-12: the session tick is the revocation check's period, so it must not exceed the close budget
+// SEAM-13 INV-ID-11: (CT-ID-12) the session tick is the revocation check's period, so it must not exceed the close budget
 const _: () = assert!(
     TICK.as_millis() <= nv_stx_identity::revocation::watch::WATCH_TICK.as_millis(),
     "the session tick bounds CT-ID-12's close: it must not exceed watch::WATCH_TICK"

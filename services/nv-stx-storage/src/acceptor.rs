@@ -118,8 +118,8 @@ const PEER_AUDIENCE: &str = own_admission::PEER_AUDIENCE;
 /// How long a blocked wait sleeps before it re-checks the stop flag, the session timer and (CT-ID-12) the feed's
 /// revocation of the lb.
 const POLL_SLICE_MS: i64 = 200;
-// SEAM-13 CT-ID-12: the receive slice is the revocation check's period while a session waits, so it must not exceed the
-// close budget (`watch::WATCH_TICK`)
+// SEAM-13 INV-ID-11: (CT-ID-12) the receive slice is the revocation check's period while a session waits, so it must not
+// exceed the close budget (`watch::WATCH_TICK`)
 const _: () = assert!(
     POLL_SLICE_MS > 0 && (POLL_SLICE_MS as u128) <= watch::WATCH_TICK.as_millis(),
     "the receive slice bounds CT-ID-12's close: it must not exceed watch::WATCH_TICK"
@@ -4235,7 +4235,7 @@ fn send_terminal<S: Wire>(
     if keys.is_some_and(|k| conn.close_if_revoked(k)) {
         return false;
     }
-    // SEAM-08 §3.6 rule 12: a closed session (CT-ID-12's revocation close during the Dispatch) answers nothing more
+    // a closed session (SEAM-08 §3.6 rule 12; CT-ID-12's revocation close during the Dispatch) answers nothing more
     if conn.session.phase() == Phase::Closed {
         return false;
     }
