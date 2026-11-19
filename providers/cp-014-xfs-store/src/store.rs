@@ -1464,7 +1464,8 @@ fn parse_hex<const N: usize>(s: &[u8]) -> Option<[u8; N]> {
 /// The entry names of a directory, without `.` and `..`.
 fn dir_names(fd: &OwnedFd) -> Result<Vec<Vec<u8>>, PfError> {
     let io = |_| NvStxError::builder(pf::PF_IO).build();
-    let mut dir = rustix::fs::Dir::read_from(fd).map_err(io)?;
+    // `read_from` opens `.` for its own descriptor: at the fd limit `PF_BACKPRESSURE` (`fd_err`)
+    let mut dir = rustix::fs::Dir::read_from(fd).map_err(crate::lane::fd_err)?;
     let mut out = Vec::new();
     while let Some(e) = dir.read() {
         let name = e.map_err(io)?.file_name().to_bytes().to_vec();
@@ -2325,7 +2326,8 @@ impl XfsStore {
         ) {
             Ok(_) => true,
             Err(Errno::NOENT) => false,
-            Err(e) => return Err(NvStxError::builder(pf::PF_IO).source(e).build()),
+            // at the fd limit `PF_BACKPRESSURE`: no drive latches and nothing is rewritten (`fd_err`)
+            Err(e) => return Err(crate::lane::fd_err(e)),
         };
         if present {
             let lost = |e: &PfError| {
