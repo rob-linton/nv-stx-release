@@ -85,7 +85,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::scope::NamespaceScope;
 
-use super::binding_gate::{Bound, Plan, committed_plan_in};
+use super::binding_gate::{Bound, Plan, Serves, committed_plan_in, committed_plan_resolved_in};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
 use super::jobs::{Finish, JobInput, Jobs, Lease};
@@ -260,6 +260,20 @@ pub(crate) trait Deliver: Send + Sync {
     /// `ext.hook` span; `None` records no span.
     fn package(&self) -> Option<[u8; 32]> {
         None
+    }
+
+    /// (S4.23 task 5) The release `ev` is delivered to, named on its `ext.hook` span: the port's own
+    /// ([`Self::package`]), or, on a resolving port, the release of the event's own binding.
+    fn package_of(&self, ev: &CommittedEvent) -> Option<[u8; 32]> {
+        let _ = ev;
+        self.package()
+    }
+
+    /// (S4.23 task 5) Whether the port resolves each event's binding to its own release's worker (a product start's
+    /// [`ResolverDeliver`]): the feed then reads each bucket's plan over every release, keyed to the event's namespace,
+    /// and a bucket with no records is delivered nothing ([`super::binding_gate::committed_plan_resolved_in`]).
+    fn resolves(&self) -> bool {
+        false
     }
 
     /// (S3.4) Whether the port delivers an event as a job, so that its worker can heartbeat and checkpoint through the
@@ -811,7 +825,7 @@ impl CommittedFeed {
         ev: &CommittedEvent,
         job: JobStep<'_, M>,
     ) -> (Delivery, &'static str, Option<DerivedOutput>) {
-        let Some(package) = self.deliver.package() else {
+        let Some(package) = self.deliver.package_of(ev) else {
             return self.call_port(ev, job).await;
         };
         let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
@@ -1599,7 +1613,12 @@ impl CommittedFeed {
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
-        let page = read_page(&mut t, &ck, partition, self.deliver.package(), ns.1).await;
+        let serves = if self.deliver.resolves() {
+            Serves::Resolved
+        } else {
+            Serves::One(self.deliver.package())
+        };
+        let page = read_page(&mut t, &ck, partition, serves, ns.1).await;
         // S3.4: under a grant a full page with no object.committed event looks ahead in the same read for one; the
         // bucket is this namespace's own, read from its outbox under the page's FeedDelivery scope
         let ahead = match &page {
@@ -1865,13 +1884,14 @@ struct Page {
     first_bucket: Option<BucketId>,
 }
 
-/// Step 1 for `partition`; `package` is the release the feed's port delivers to (`binding_gate::committed_plan_in`),
-/// `namespace` the namespace whose outbox `t` reads (each event carries it).
+/// Step 1 for `partition`; `serves` is the release the feed's port delivers to (`binding_gate::committed_plan_in`), or
+/// (S4.23 task 5) every release, resolved per binding (`binding_gate::committed_plan_resolved_in`); `namespace` the
+/// namespace whose outbox `t` reads (each event carries it).
 async fn read_page<T: GuardedTxn + Send>(
     t: &mut T,
     ck: &OutboxConsumerKey,
     partition: u16,
-    package: Option<[u8; 32]>,
+    serves: Serves,
     namespace: [u8; 16],
 ) -> Result<Page, NvStxError> {
     let acked = t
@@ -1929,7 +1949,10 @@ async fn read_page<T: GuardedTxn + Send>(
         let (plan, binding) = match plans.get(c.bucket.as_bytes()) {
             Some(p) => p.clone(),
             None => {
-                let (p, b) = committed_plan_in(t, c.bucket, package).await?;
+                let (p, b) = match serves {
+                    Serves::One(package) => committed_plan_in(t, c.bucket, package).await?,
+                    Serves::Resolved => committed_plan_resolved_in(t, c.bucket, namespace).await?,
+                };
                 let p = (p, b.map(Arc::new));
                 plans.insert(*c.bucket.as_bytes(), p.clone());
                 p
@@ -2063,7 +2086,6 @@ impl GateDeliver {
 }
 
 /// The registered code name of a failed delivery, as `put.admit` refuses with it (`EXT_*`).
-#[cfg(feature = "dev-gate")]
 fn failure_name(e: ExtError) -> &'static str {
     nv_stx_errors::registry::lookup(super::put_admit::gate_failure(e))
         .map_or("ERR_INTERNAL", |c| c.name())
@@ -2110,7 +2132,6 @@ impl Deliver for GateDeliver {
 /// What a port's answer for one event comes to (the development gate's and, S3.4, the supervised worker's): the
 /// observer's acknowledgement (with its output), its own error (consumed), a provider's refusal for good
 /// (dead-lettered), or any other failure (delivered again; the PUT stands either way, SEAM-16 INV-EXT-24).
-#[cfg(feature = "dev-gate")]
 fn delivered(
     r: Result<Option<DerivedOutput>, ExtError>,
 ) -> (Delivery, &'static str, Option<DerivedOutput>) {
@@ -2624,6 +2645,10 @@ impl Deliver for WorkerDeliver {
         self.observe(ev, Some(lease))
     }
 }
+
+// S4.23 task 5 slice 1c: the product port, each event on its own binding's supervised worker
+mod resolver_deliver;
+pub(crate) use resolver_deliver::ResolverDeliver;
 
 // the run loop over an in-memory metadata double: deliver, stop and resume, advance the cursor
 #[cfg(test)]

@@ -43,7 +43,7 @@ pub(crate) const PUT_ADMIT: u32 = 1;
 /// The `object.pre-publish` hook code (SEAM-16 hook catalogue).
 pub(crate) const PRE_PUBLISH: u32 = 6;
 /// The `object.committed` hook code (SEAM-16 hook catalogue).
-const OBJECT_COMMITTED: u32 = 8;
+pub(crate) const OBJECT_COMMITTED: u32 = 8;
 /// The `get.admit` hook code (SEAM-16 hook catalogue).
 pub(crate) const GET_ADMIT: u32 = 9;
 
@@ -191,6 +191,34 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
     package: Option<[u8; 32]>,
 ) -> Result<(Plan, Option<Bound>), MdError> {
     plan_in(t, bucket, Serves::One(package), OBJECT_COMMITTED).await
+}
+
+/// (S4.23 task 5) Part 2 on a resolving host (a product start): the `object.committed` plan of `bucket` over every
+/// release, each resolved per binding from the node's release store ([`Serves::Resolved`]), with the binding it runs
+/// under keyed to `namespace`, the namespace whose outbox the event was read from (the worker key's namespace, which
+/// scopes its egress, SEAM-16 INV-EXT-15). A bucket with no records takes the empty plan: a product host has no
+/// `[dev_gate]` list, so nothing is looked up, launched or delivered for it (INV-EXT-38).
+///
+/// # Errors
+/// The read's own failure; the caller holds the event.
+pub(crate) async fn committed_plan_resolved_in<T: GuardedTxn>(
+    t: &mut T,
+    bucket: BucketId,
+    namespace: [u8; 16],
+) -> Result<(Plan, Option<Bound>), MdError> {
+    let (plan, b) = plan_in(t, bucket, Serves::Resolved, OBJECT_COMMITTED).await?;
+    let plan = if plan == Plan::NoRecords {
+        Plan::Empty
+    } else {
+        plan
+    };
+    Ok((
+        plan,
+        b.map(|b| Bound {
+            namespace: Some(namespace),
+            ..b
+        }),
+    ))
 }
 
 /// The `hook` plan of one page of a bucket's bindings, with the binding it runs under.

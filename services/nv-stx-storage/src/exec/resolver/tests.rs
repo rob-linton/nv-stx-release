@@ -32,6 +32,7 @@ impl SlotLaunch for TestSlots {
         &self,
         slot: u32,
         exe: PinnedExecutable,
+        _capabilities: &[String],
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
         Ok(Box::new(TestLauncher {
             slot,
@@ -116,6 +117,20 @@ impl LiveWorker for TestWorker {
             Answer::Policy => Ok(PrePublishOutcome::Deny {
                 reason: BoundedReason::new("dataset-id metadata is required"),
             }),
+        }
+    }
+    // (S4.23 slice 1c) an `object.committed` event: acknowledged under the same rule as the gates, a denial for good
+    fn observe(
+        &mut self,
+        _hook: HookId,
+        object: nv_stx_extension::supervisor::ObservedObject<'_>,
+        _deadline: Duration,
+        _lease: Option<&dyn nv_stx_extension::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        match self.answer {
+            Answer::Fail(e) => Err(e),
+            Answer::Policy if has_dataset(object.user_metadata) => Ok(()),
+            Answer::Policy => Err(ExtError::HookDenied),
         }
     }
     fn kill(&mut self) {}
@@ -329,6 +344,7 @@ fn s27_3e_a_binding_never_runs_another_bindings_release() {
     .launcher(
         of(0xA).0,
         ReleaseTree::at(&root, me()).plugin(&ra).unwrap().exe,
+        &[],
     )
     .unwrap();
     assert!(
@@ -378,7 +394,10 @@ fn s27_3e_slots_are_bounded_evicted_when_idle_and_reused_by_a_new_generation() {
 #[test]
 fn s27_3e_the_product_resolver_uses_storage_slots_only() {
     let root = scratch("product");
-    let r = Resolver::product(Arc::new(ReleaseTree::at(&root, me())));
+    let r = Resolver::product(
+        Arc::new(ReleaseTree::at(&root, me())),
+        SystemdSlots::default(),
+    );
     let s = r.state.lock().unwrap();
     let mut free = s.free.clone();
     free.sort_unstable();
@@ -389,4 +408,92 @@ fn s27_3e_the_product_resolver_uses_storage_slots_only() {
     assert!(free.iter().all(|u| crate::workers::POOL.unit(*u).is_some()));
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (S4.23 task 5) The operator's reach for the grant tests: one destination, `hook-a`, of namespace `A`, and no TLS
+/// configuration, so nothing is ever sent (no dial can leave a test).
+fn reach_of_a() -> super::WebhookReach {
+    use nv_stx_extension::broker::egress::{EgressNet, WebhookDestination, WebhookDestinations};
+    let set = WebhookDestinations::new(
+        nv_stx_types::generation::ConfigGeneration::new(1).unwrap(),
+        vec![
+            WebhookDestination::new(
+                "hook-a",
+                nv_stx_types::id::NamespaceId::from_bytes(NS_A).unwrap(),
+                "https://hooks.example.com/a",
+                vec![7; 32],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let net = EgressNet {
+        policy: Arc::new(nv_stx_net::egress::ProductionPolicy),
+        resolver: Arc::new(nv_stx_net::egress::SystemResolver),
+        tls: None,
+        now_s: Arc::new(|| 1_800_000_000),
+        io_timeout: std::time::Duration::from_secs(1),
+    };
+    (Arc::new(set), net)
+}
+
+const NS_A: [u8; 16] = [0xA1; 16];
+const NS_B: [u8; 16] = [0xB2; 16];
+
+fn key_in(namespace: Option<[u8; 16]>) -> WorkerKey {
+    WorkerKey {
+        binding: [0xBD; 16],
+        generation: 1,
+        digest: [9; 32],
+        namespace,
+    }
+}
+
+/// S4.23 task 5, the product host grant (SEAM-16 INV-EXT-14, -15, -60).
+/// - DENY: a release that does not declare `egress:https-webhook-v1` gets no egress and no such capability, whatever
+///   the operator configured; a worker of namespace B naming A's destination is refused `EXT_CAPABILITY_DENIED`
+///   before anything is dialled; a key with no namespace gets no egress; a node with no `[webhook_egress]` gives none;
+///   a declared capability outside the unit's set is never granted.
+/// - ALLOW: a release declaring it, keyed to namespace A, gets the capability and an egress that takes A's own
+///   destination past the namespace check (here it then ends `EXT_DEPENDENCY_UNAVAILABLE`: the test net has no TLS, so
+///   nothing is sent).
+#[test]
+fn s423_the_product_grant_is_the_releases_declared_capabilities_and_its_own_namespaces_egress() {
+    use nv_stx_extension::broker::egress::PROFILE_HTTPS_WEBHOOK_V1;
+    let declared = vec![
+        "log.emit".to_owned(),
+        super::EGRESS_CAPABILITY.to_owned(),
+        "native.op:dma".to_owned(),
+    ];
+    let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(1);
+    // ALLOW
+    let g = super::grant_resolver(&declared, Some(reach_of_a()))(&key_in(Some(NS_A))).unwrap();
+    assert!(g.capabilities.contains(super::EGRESS_CAPABILITY));
+    assert!(g.capabilities.contains("log.emit"));
+    assert!(
+        !g.capabilities.contains("native.op:dma"),
+        "outside the unit's set"
+    );
+    let e = g.egress.expect("A's worker has an egress");
+    assert_eq!(
+        e.request(PROFILE_HTTPS_WEBHOOK_V1, "hook-a", "d1", b"{}", deadline()),
+        Err(ExtError::DependencyUnavailable),
+        "A's own destination passes the namespace check (no TLS here: nothing sent)"
+    );
+    // DENY: B's worker naming A's destination
+    let g = super::grant_resolver(&declared, Some(reach_of_a()))(&key_in(Some(NS_B))).unwrap();
+    let e = g.egress.expect("B's worker has its own (empty) egress");
+    assert_eq!(
+        e.request(PROFILE_HTTPS_WEBHOOK_V1, "hook-a", "d1", b"{}", deadline()),
+        Err(ExtError::CapabilityDenied)
+    );
+    // DENY: not declared, no namespace, no reach
+    let undeclared = vec!["log.emit".to_owned()];
+    let g = super::grant_resolver(&undeclared, Some(reach_of_a()))(&key_in(Some(NS_A))).unwrap();
+    assert!(g.egress.is_none());
+    assert!(!g.capabilities.contains(super::EGRESS_CAPABILITY));
+    let g = super::grant_resolver(&declared, Some(reach_of_a()))(&key_in(None)).unwrap();
+    assert!(g.egress.is_none());
+    let g = super::grant_resolver(&declared, None)(&key_in(Some(NS_A))).unwrap();
+    assert!(g.egress.is_none());
 }
