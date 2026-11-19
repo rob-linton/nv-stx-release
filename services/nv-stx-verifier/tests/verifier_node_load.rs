@@ -102,8 +102,10 @@ const RECORD_ENV: &str = "NVSTX_VERIFIER_LOAD_RECORD";
 /// `CHALLENGE_BURST`): the first boot, the restart and these 3 make 5.
 const REFRESH_CYCLES: u64 = 3;
 /// The service decisions' validity (`--service-ttl-ms`, at least 1000). A renewal of the same key is a new decision
-/// only past the retry window, half of it (`serve/dev.rs` `retry_until`), so each cycle waits that long first.
-const SERVICE_TTL_MS: u64 = 1_200;
+/// only past the retry window, half of it (`serve/dev.rs` `retry_until`), so each cycle waits that long first. 6 s as in
+/// `verifier_serve_e2e.rs`: `not_after` counts from handler entry, before the worker spawn and the journal commit, and
+/// the client checks it with no skew allowance, so a short TTL flakes on a loaded builder (pilot review M1).
+const SERVICE_TTL_MS: u64 = 6_000;
 /// `--heartbeat-ms` at its maximum, so no time-driven heartbeat lands inside a measured phase.
 const HEARTBEAT_MS: u64 = 60_000;
 /// The roles the agent requests a service decision for. The agent's `HOSTED_ROLES` is storage and lb today; kms is
