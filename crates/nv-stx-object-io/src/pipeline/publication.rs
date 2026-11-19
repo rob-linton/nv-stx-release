@@ -975,6 +975,17 @@ fn precheck_with<'c>(
             ..RAW
         },
     };
+    // S4.8 task 3: a compressed bucket's records are each either compressed under its selected codec, with fewer stored
+    // than logical bytes, or raw (the codec could not shrink it); never compressed in any other bucket
+    let compressed = match &bucket.compression {
+        nv_stx_types::profile::Selection::Selected(c) => {
+            Some(nv_stx_encoded_store::store::Representation {
+                compression: c.codec(),
+                ..expected
+            })
+        }
+        nv_stx_types::profile::Selection::None => None,
+    };
     for (i, r) in req.receipts.iter().enumerate() {
         // SEAM-05 INV-IO-14: every record lives in the context's own namespace
         if r.tenant != scope.tenant || r.namespace != scope.namespace {
@@ -993,8 +1004,11 @@ fn precheck_with<'c>(
         }
         // SEAM-05 INV-IO-11: the reader decodes by the recorded representation; the GET serves raw, and a sealed
         // record of its bucket's suite through its opener, both with logical bytes as long as stored bytes (the tag is
-        // in AEAD_PARAMS), so anything else would publish a version no GET can serve
-        if r.representation != expected || r.stored_length != r.logical_length {
+        // in AEAD_PARAMS), and (S4.8 task 3) a compressed record of its bucket's codec through its decoder, with fewer
+        // stored than logical bytes; anything else would publish a version no GET can serve
+        let as_applied = (r.representation == expected && r.stored_length == r.logical_length)
+            || (Some(r.representation) == compressed && r.stored_length < r.logical_length);
+        if !as_applied {
             return Err(refuse(err::ERR_INTERNAL));
         }
     }

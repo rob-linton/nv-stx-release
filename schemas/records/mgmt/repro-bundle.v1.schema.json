@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/records/mgmt/repro-bundle.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-17",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx reproduction bundle document nv-stx.repro-bundle.v1 (SEAM-17 §3.18.6; OD-MGT-22 (a): MGT owns it)",
+  "description": "The document a PDK console captures for POST /dev/v1/sessions/{session_id}/bundles in an active session (S2.13 PR-4 slice 1): each bundle card's dev.bundles.capture contribution at its pinned development epoch, plus the console's own artifact and fault records. Built from typed values only (IDs, digests, counters, bounded printable-ASCII card facts and state words): no principal, token, key, password, fault selector or free-form card text (SEAM-18 CT-TEL-04). Every u64 is a decimal string, since a JSON number is a double. bundle_digest is sha256: and the lowercase hex SHA-256 of the document's RFC 8785 JCS text, which is at most 48 KiB (XO ruling OQ5: inline only, no export yet). Labelled crash_consistent (no real quiescing yet). Empty by construction in this slice: fixtures, grants (q78 retired grants), traces; workload, outcome and each card's storage are null. bundle_id is the bundle's seq within session_id (no BundleId ID kind in v1, OQ3 default). Every object is closed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "bundle_id",
+    "session_id",
+    "cards",
+    "artifacts",
+    "config_generations",
+    "fixtures",
+    "workload",
+    "faults",
+    "development_epochs",
+    "grants",
+    "traces",
+    "capture_classification",
+    "consistency",
+    "outcome",
+    "created_at"
+  ],
+  "properties": {
+    "schema": { "const": "nv-stx.repro-bundle.v1" },
+    "bundle_id": { "description": "The bundle's seq within session_id.", "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "session_id": { "$ref": "#/$defs/session_id" },
+    "cards": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/card" } },
+    "artifacts": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/artifact" } },
+    "config_generations": {
+      "description": "Each card's installed set: per hosted instance its deciding installation record.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/config_generation" }
+    },
+    "fixtures": { "type": "array", "maxItems": 0 },
+    "workload": { "description": "Needs runner records; null in this slice.", "type": "null" },
+    "faults": {
+      "description": "The session's faults armed on each card at capture, with the console's D/faults definition when it still holds the record.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/fault" }
+    },
+    "development_epochs": { "type": "array", "items": { "$ref": "#/$defs/development_epoch" } },
+    "grants": { "description": "Retired by q78.", "type": "array", "maxItems": 0 },
+    "traces": { "type": "array", "maxItems": 0 },
+    "capture_classification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["class", "contents", "may_contain_secrets"],
+      "properties": {
+        "class": { "const": "dev-bundle-metadata" },
+        "contents": { "type": "array", "maxItems": 0 },
+        "may_contain_secrets": { "const": false }
+      }
+    },
+    "consistency": { "description": "Never consistent until real quiescing exists.", "enum": ["crash_consistent"] },
+    "outcome": { "description": "A RunOutcome once runs are recorded; null in this slice.", "type": "null" },
+    "created_at": { "description": "SEAM-17 §3.4 Rfc3339Millis of the bundle's create; null when the stored time does not convert.", "type": ["string", "null"] }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "hex_digest": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "node_id": { "description": "SEAM-02 NodeId text form.", "type": "string", "pattern": "^nd_[0-9a-z]{26}$" },
+    "session_id": { "description": "SEAM-02 DevSessionId text form.", "type": "string", "pattern": "^ds_[0-9a-z]{26}$" },
+    "u64": { "description": "A u64 as its decimal string.", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+    "card_text": { "description": "1-128 bytes of printable ASCII.", "type": "string", "pattern": "^[ -~]{1,128}$" },
+    "optional_card_text": { "description": "1-128 bytes of printable ASCII, or null where the card has none (a generic host, or no DOCA; XO ruling OQ4).", "type": ["string", "null"], "pattern": "^[ -~]{1,128}$" },
+    "card": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "loaded_core", "core_generation", "platform", "storage"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/node_id" },
+        "loaded_core": { "description": "The loaded core's measured digest; null while the card does not know it.", "oneOf": [{ "$ref": "#/$defs/digest" }, { "type": "null" }] },
+        "core_generation": { "$ref": "#/$defs/u64" },
+        "platform": {
+          "description": "The card's admitted platform facts and the BOM that admitted them.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["card_slug", "part_number", "psid", "firmware", "bsp", "doca", "kernel", "execution_mode", "bom_digest"],
+          "properties": {
+            "card_slug": { "$ref": "#/$defs/optional_card_text" },
+            "part_number": { "$ref": "#/$defs/optional_card_text" },
+            "psid": { "$ref": "#/$defs/optional_card_text" },
+            "firmware": { "$ref": "#/$defs/optional_card_text" },
+            "bsp": { "$ref": "#/$defs/optional_card_text" },
+            "doca": { "$ref": "#/$defs/optional_card_text" },
+            "kernel": { "$ref": "#/$defs/card_text" },
+            "execution_mode": { "$ref": "#/$defs/optional_card_text" },
+            "bom_digest": { "$ref": "#/$defs/digest" }
+          }
+        },
+        "storage": { "description": "The storage attachment and its qualification label (OQ4: its source is open); null in this slice.", "type": "null" }
+      }
+    },
+    "artifact": {
+      "description": "A D/artifacts record the bundle names. A development artifact is never signed or provenance-checked here.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_digest", "package", "source_digest", "symbol_digest", "target", "abi", "build_seq", "signature_status", "provenance_status"],
+      "properties": {
+        "artifact_digest": { "$ref": "#/$defs/digest" },
+        "package": { "type": "string" },
+        "source_digest": { "$ref": "#/$defs/hex_digest" },
+        "symbol_digest": { "$ref": "#/$defs/hex_digest" },
+        "target": { "type": "string" },
+        "abi": { "type": "string" },
+        "build_seq": { "type": ["integer", "null"], "minimum": 1, "maximum": 4294967295 },
+        "signature_status": { "const": "not_required_development" },
+        "provenance_status": { "const": "unverified" }
+      }
+    },
+    "config_generation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "instance", "artifact_digest", "generation", "state"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/node_id" },
+        "instance": { "$ref": "#/$defs/card_text" },
+        "artifact_digest": { "$ref": "#/$defs/digest" },
+        "generation": { "$ref": "#/$defs/u64" },
+        "state": { "description": "The installation record's state word.", "$ref": "#/$defs/card_text" }
+      }
+    },
+    "fault": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "seq", "failpoint", "hits", "definition"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/node_id" },
+        "seq": { "description": "The D/faults seq.", "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "failpoint": { "$ref": "#/$defs/card_text" },
+        "hits": { "$ref": "#/$defs/u64" },
+        "definition": {
+          "description": "The D/faults record's target, action, trigger, lifetime and cleanup in their FaultView forms (nv-stx-dev.v1.openapi.json), every number as its decimal string; never the selector. null when the console no longer holds the record.",
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["target", "action", "trigger", "lifetime", "cleanup"],
+              "properties": {
+                "target": { "type": "object" },
+                "action": { "type": ["object", "string"] },
+                "trigger": { "type": ["object", "string"] },
+                "lifetime": { "type": "object" },
+                "cleanup": { "enum": ["auto", "on_session_stop"] }
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "development_epoch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "development_epoch"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/node_id" },
+        "development_epoch": { "description": "The epoch the session's start pinned, >= 1.", "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+      }
+    }
+  }
+}

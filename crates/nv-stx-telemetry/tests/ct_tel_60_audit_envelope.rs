@@ -804,6 +804,16 @@ impl Flat {
                     f.b(&format!("{p}request_id"), &x.request_id);
                     f.u(&format!("{p}removed"), u64::from(x.removed));
                 }
+                Some(Details::MgtSystemIngressGroupUpdated(x)) => {
+                    let p = f.m("details.mgt_system_ingress_group_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}ingress_group_id"), &x.ingress_group_id);
+                    f.u(&format!("{p}prior_revision"), x.prior_revision);
+                    f.u(&format!("{p}new_revision"), x.new_revision);
+                    f.t(&format!("{p}created"), x.created);
+                }
                 Some(Details::KmsUnsealShareSubmitted(x)) => {
                     let p = f.m("details.kms_unseal_share_submitted");
                     if let Some(c) = &x.common {

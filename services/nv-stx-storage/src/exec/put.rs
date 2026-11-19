@@ -849,7 +849,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
     ) -> Result<Self, PutRefused> {
         Self::accept_with(
-            session, admitted, store, scope, peer, timeouts, limits, entropy, at, None,
+            session, admitted, store, scope, peer, timeouts, limits, entropy, at, None, None,
         )
     }
 
@@ -857,8 +857,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// encrypted bucket of a `provider-cp-011` build, whose session then seals every record
     /// (`PutSession::begin_sealed`, never inline); `None` is [`Self::accept`].
     ///
+    /// S4.8 task 3: `codec` is `Some` exactly for a whole PUT into a compressed bucket of a `provider-cp-010` build,
+    /// whose session then compresses every record (`PutSession::begin_compressed`, never inline).
+    ///
     /// # Errors
-    /// As [`Self::accept`]; a sealer for an UploadPart is refused (`ERR_UNSUPPORTED`) before anything is written.
+    /// As [`Self::accept`]; a sealer or a codec for an UploadPart, or both together, is refused (`ERR_UNSUPPORTED`)
+    /// before anything is written.
     #[allow(clippy::too_many_arguments, reason = "the stream's inputs, one each")]
     pub(crate) fn accept_with(
         session: &ExecSession,
@@ -871,6 +875,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         mut entropy: E,
         at: Instant,
         sealer: Option<Box<dyn RecordSealer + 's>>,
+        codec: Option<std::sync::Arc<dyn nv_stx_object_io::pipeline::codec::RecordCodec>>,
     ) -> Result<Self, PutRefused> {
         let (generation, declared_len, part, metadata, expected_head, if_none_match_any) =
             match &admitted.target {
@@ -976,15 +981,26 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let lease = ids::mint::<Storage, StagingLeaseKind>(&mut entropy).map_err(minted)?;
         // B4: a whole PUT of at most 128 KiB carries its body inline in its version (no record write, no fdatasync:
         // it is durable with the publication's commit); a part is always written as records
-        let mut ingest = match sealer {
-            // WP-M0-20 4c slice 2b: multipart into an encrypted bucket is not served
-            Some(_) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
-            // SEAM-05 INV-IO-09: an encrypted body is sealed record by record, never inline as plaintext
-            Some(sealer) => {
-                PutSession::begin_sealed(&ctx, store, scope, &req, limits, lease, sealer)
+        let mut ingest = match (sealer, codec) {
+            // S4.8 task 3: compression with encryption, and a compressed part, are not served
+            (Some(_), Some(_)) => Err(code(err::ERR_UNSUPPORTED)),
+            (None, Some(_)) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
+            // SEAM-05 INV-IO-09: a compressed bucket's body is compressed record by record, never inline
+            (None, Some(codec)) => {
+                PutSession::begin_compressed(&ctx, store, scope, &req, limits, lease, codec)
             }
-            None if part.is_some() => PutSession::begin(&ctx, store, scope, &req, limits, lease),
-            None => PutSession::begin_object(&ctx, store, scope, &req, limits, lease),
+            (sealer, None) => match sealer {
+                // WP-M0-20 4c slice 2b: multipart into an encrypted bucket is not served
+                Some(_) if part.is_some() => Err(code(err::ERR_UNSUPPORTED)),
+                // SEAM-05 INV-IO-09: an encrypted body is sealed record by record, never inline as plaintext
+                Some(sealer) => {
+                    PutSession::begin_sealed(&ctx, store, scope, &req, limits, lease, sealer)
+                }
+                None if part.is_some() => {
+                    PutSession::begin(&ctx, store, scope, &req, limits, lease)
+                }
+                None => PutSession::begin_object(&ctx, store, scope, &req, limits, lease),
+            },
         }
         .map_err(engine)?;
         // q143 = B (16 November 2026): the whole-body SHA-256 is opt-in, and the permit form is the signal. A SHA-256

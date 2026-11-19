@@ -59,6 +59,11 @@ pub(in crate::exec) mod ec_tests;
 #[cfg(test)]
 pub(in crate::exec) mod cp011_e2e;
 
+// S4.8 task 3: CP-010 compressed PUT and GET over a real pool (no KMS)
+#[cfg(feature = "provider-cp-010")]
+#[cfg(test)]
+pub(in crate::exec) mod cp010_e2e;
+
 /// The one full literal of a [`PublishRequest`] in this crate's tests (the same values as object-io's own
 /// `PublishRequest::test_default`, which another crate cannot see): fixed non-zero test IDs, no records, `None` and
 /// `false` for every optional input. A test overrides only what it is about with `..publish_request_default(..)`.
@@ -359,10 +364,17 @@ impl Drop for Root {
 /// Segment IDs for the real stores (distinct, non-zero; a test source, never a CSPRNG claim).
 struct SegIds(AtomicU64);
 
+/// A process-wide draw number in every [`SegIds`] ID: beds count from the same start, and CP-014's failpoints are
+/// process-global keyed by segment ID, so without it a test arming one bed's segment shared its hits with any other
+/// test reading the same-numbered segment of its own bed (the fd-limit scrub test's two-hit case flaked 1 in 6).
+static SEG_DRAW: AtomicU64 = AtomicU64::new(0);
+
 impl SegmentIdSource for SegIds {
     fn segment_id(&self) -> Result<[u8; 16], PfError> {
         let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        let draw = SEG_DRAW.fetch_add(1, Ordering::Relaxed) + 1;
         let mut id = [0x5E; 16];
+        id[..8].copy_from_slice(&draw.to_le_bytes());
         id[8..].copy_from_slice(&n.to_le_bytes());
         Ok(id)
     }
