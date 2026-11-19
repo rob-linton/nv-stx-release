@@ -15,6 +15,7 @@
 //! dev-verifier-provision card DIR NODE
 //! dev-verifier-provision admit --run-file R --root DIR --card DIR --role lb|storage --out PREFIX [--new-key]
 //! dev-verifier-provision signers --run-file R --root DIR --card DIR --out FILE --trust-out FILE
+//! dev-verifier-provision feed --run-file R --root DIR --card DIR [--expect-node NODE] [--timeout-ms N]
 //! ```
 //!
 //! - `root DIR` creates a fresh development root (`DevRoot::create`) in the new directory DIR (an existing path is
@@ -43,14 +44,31 @@
 //! - `signers` writes the admission-signers file (`decision::signers`, the verifier's one member in the card's
 //!   development cluster) to `--out`, and the development root's certificate as a PEM trust bundle to `--trust-out`.
 //!   Line: `{"signers", "trust", "member_id", "cluster_hex"}`.
+//! - `feed` reads the verifier's revocation feed as the card (its `MK` session: the verifier serves the feed reads to an
+//!   associated, unrevoked node's `MK`, `serve.rs` `mk_feed_method`), through the crate's own consumer client
+//!   (`revocation::client::FeedClient`: the restart read, then the watch), every message verified under the run file's
+//!   member key and applied by `RevocationView`. The server check names the verifier's node, which a development
+//!   verifier's feed cluster is (`dev_cluster(node)`, the node's 128 bits; `serve/dev.rs` `identity`), under the
+//!   development root at `--root`. It waits (polling every 20 ms, at most `--timeout-ms`, default 5000, 1..=120000) for
+//!   the restart read and, with `--expect-node`, for an applied entry whose subject names that node (`Node` or
+//!   `Service`). Line: `{"card", "verifier_node", "member_id", "restart_read", "feed_generation", "last_applied_seq",
+//!   "entries", "expect_node", "seen", "matched", "t_start_ns", "t_seen_ns", "timeout_ms"}`, where each entry is
+//!   `{"id", "kind" (node | service | device_decision | certificate), "node", "node_hex", "role", "role_name",
+//!   "qualifier", "below_key_epoch", "below_generation", "admission_id", "serial", "reason", "effective_generation",
+//!   "effective_from_ms", "issued_by"}` (a field the kind does not carry is null; an entry has no sequence number of its
+//!   own: `effective_generation` is its place in the feed, `last_applied_seq` the generation the client last applied),
+//!   `matched` the IDs of the entries naming `--expect-node`, and `t_seen_ns` the bed clock (CLOCK_REALTIME ns) at the
+//!   first poll that saw what was waited for. Seen: exit 0. Not seen within the timeout: the same line with
+//!   `"seen": false` and `"t_seen_ns": null`, exit 3 (a missing read is never reported as an absent entry: check
+//!   `restart_read`).
 //!
 //! **Files and secrets.** Every file this tool writes is created 0600 with `O_EXCL` (`create_new`), so nothing is ever
 //! overwritten; `admit` creates its three outputs before it contacts the verifier and removes them on any failure. The
 //! service key is generated in memory, held in zeroizing buffers and written only to `PREFIX.key`. No secret is read
 //! from or written to argv, stdout or stderr. The `MK` and the root key stay in their key stores.
 //!
-//! **Output.** Exactly one JSON line on stdout on success (exit 0); on failure one line on stderr naming the step and
-//! never key bytes (exit 1), and on a usage error the usage (exit 2). The tool installs no log subscriber
+//! **Output.** Exactly one JSON line on stdout on success (exit 0) and on a `feed` timeout (exit 3); on failure one line
+//! on stderr naming the step and never key bytes (exit 1), and on a usage error the usage (exit 2). The tool installs no log subscriber
 //! (`tracing-subscriber` is confined to the services, `dependency-policy.toml`), so its only report is that line.
 //!
 //! **Time.** The bed system clock (SEAM-13 §3.15a's bed-only stand-in for SEAM-06 trusted time), read for the issue
@@ -73,12 +91,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, svc_pop_message};
-use nv_stx_identity::cert::{IssueTime, issue_mgmt_chain};
+use nv_stx_identity::cert::{IssueTime, issue_mgmt_chain, trust_anchors};
 use nv_stx_identity::decision::signers::{AdmissionSigners, encode_admission_signers};
 use nv_stx_identity::decision::{DecisionKind, MemberKey, VerifyContext, verify_decision};
 use nv_stx_identity::evidence::EvidenceFormat;
@@ -86,6 +104,8 @@ use nv_stx_identity::evidence::bundle::{BundleManifest, Collection, seal_bundle}
 use nv_stx_identity::evidence::wire::decode_challenge;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::revocation::client::{FeedClient, FeedClientConfig, FeedVoter};
+use nv_stx_identity::revocation::{RevocationEntry, Subject};
 use nv_stx_identity::tls::mgmt::{KeyStoreTlsKey, MgmtPin};
 use nv_stx_identity::tls::verifier_api::{VerifierServerCheck, verifier_api_client_config};
 use nv_stx_identity::verifier_rpc::{
@@ -104,7 +124,8 @@ const USAGE: &str = "usage:
   dev-verifier-provision root DIR
   dev-verifier-provision card DIR NODE
   dev-verifier-provision admit --run-file R --root DIR --card DIR --role lb|storage --out PREFIX [--new-key]
-  dev-verifier-provision signers --run-file R --root DIR --card DIR --out FILE --trust-out FILE";
+  dev-verifier-provision signers --run-file R --root DIR --card DIR --out FILE --trust-out FILE
+  dev-verifier-provision feed --run-file R --root DIR --card DIR [--expect-node NODE] [--timeout-ms N]";
 
 /// The `MK` key's name in a card's key store.
 const MK: &str = "mk";
@@ -122,12 +143,23 @@ const CONFIG_GENERATION: u64 = 1;
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The largest run file or card record read.
 const MAX_SMALL_FILE: u64 = 64 * 1024;
+/// `feed`: the default and the largest `--timeout-ms`, and the poll interval.
+const FEED_TIMEOUT_MS: u64 = 5_000;
+const FEED_TIMEOUT_MAX_MS: u64 = 120_000;
+const FEED_POLL: Duration = Duration::from_millis(20);
+/// `feed`'s client settings: the staleness the kit's `[identity.feed]` gives both roles (`max_staleness_s` 120), the
+/// skew the e2e test's storage reader uses, and the one trust-bundle generation a development verifier announces.
+const FEED_MAX_STALENESS_MS: u64 = 120_000;
+const FEED_MAX_SKEW_MS: u64 = 300_000;
+const FEED_BUNDLE_GENERATION: u64 = 1;
 
-/// Why a run stopped: a usage error (exit 2) or a failure (exit 1).
+/// Why a run stopped: a usage error (exit 2), a failure (exit 1), or a `feed` wait that timed out (exit 3, its line still
+/// printed on stdout).
 #[derive(Debug, PartialEq, Eq)]
 enum Fail {
     Usage(String),
     Run(String),
+    Timeout(Value),
 }
 
 fn run_err(what: &str, e: impl core::fmt::Display) -> Fail {
@@ -149,6 +181,11 @@ fn main() -> ExitCode {
         Err(Fail::Run(m)) => {
             eprintln!("dev-verifier-provision: {m}");
             ExitCode::from(1)
+        }
+        Err(Fail::Timeout(line)) => {
+            // the same one JSON line, `"seen": false`
+            println!("{line}");
+            ExitCode::from(3)
         }
     }
 }
@@ -176,13 +213,19 @@ fn run(args: &[String]) -> Result<Value, Fail> {
             &["--run-file", "--root", "--card", "--out", "--trust-out"],
             &[],
         )?),
+        "feed" => feed(&Flags::parse_with(
+            rest,
+            &["--run-file", "--root", "--card"],
+            &["--expect-node", "--timeout-ms"],
+            &[],
+        )?),
         other => Err(Fail::Usage(format!("unknown subcommand {other}"))),
     }
 }
 
 // ---- arguments
 
-/// `--flag value` pairs (each required, at most once) and value-less switches.
+/// `--flag value` pairs (each at most once; the required ones must be given) and value-less switches.
 #[derive(Debug)]
 struct Flags {
     values: HashMap<String, String>,
@@ -191,6 +234,15 @@ struct Flags {
 
 impl Flags {
     fn parse(args: &[String], required: &[&str], switches: &[&str]) -> Result<Flags, Fail> {
+        Self::parse_with(args, required, &[], switches)
+    }
+
+    fn parse_with(
+        args: &[String],
+        required: &[&str],
+        optional: &[&str],
+        switches: &[&str],
+    ) -> Result<Flags, Fail> {
         let mut values = HashMap::new();
         let mut on = Vec::new();
         let mut it = args.iter();
@@ -202,7 +254,7 @@ impl Flags {
                 on.push(k.clone());
                 continue;
             }
-            if !required.contains(&k.as_str()) {
+            if !required.contains(&k.as_str()) && !optional.contains(&k.as_str()) {
                 return Err(Fail::Usage(format!("unknown argument {k}")));
             }
             let v = it
@@ -223,6 +275,11 @@ impl Flags {
 
     fn get(&self, k: &str) -> &str {
         self.values.get(k).map_or("", String::as_str)
+    }
+
+    /// An optional flag's value, if given.
+    fn opt(&self, k: &str) -> Option<&str> {
+        self.values.get(k).map(String::as_str)
     }
 
     fn path(&self, k: &str) -> PathBuf {
@@ -879,6 +936,217 @@ fn signers(f: &Flags) -> Result<Value, Fail> {
     }))
 }
 
+// ---- feed
+
+/// The feed client's clock (`FeedClientConfig::now_ms`): the bed system clock in Unix milliseconds (module doc,
+/// "Time"). A clock before 1970 reads 0, so every message is future-dated and refused: nothing is applied (fail closed).
+fn bed_now_ms() -> u64 {
+    now_ns().map_or(0, |n| n / 1_000_000)
+}
+
+/// The node an entry's subject names (`Node` and `Service` name one; a device lineage or a serial names none).
+fn subject_node(s: &Subject) -> Option<&[u8; 16]> {
+    match s {
+        Subject::Node { node_id, .. } | Subject::Service { node_id, .. } => Some(node_id),
+        Subject::DeviceDecision { .. } | Subject::Certificate { .. } => None,
+    }
+}
+
+/// One applied entry as `feed` reports it (module doc); a field the subject's kind does not carry is null.
+fn entry_json(e: &RevocationEntry) -> Value {
+    let node = subject_node(&e.subject);
+    let (kind, role, qualifier, below_key_epoch, below_generation, admission_id, serial) =
+        match &e.subject {
+            Subject::Node {
+                below_key_epoch, ..
+            } => ("node", None, None, *below_key_epoch, None, None, None),
+            Subject::Service {
+                role,
+                qualifier,
+                below_generation,
+                ..
+            } => (
+                "service",
+                Some(*role),
+                qualifier.clone(),
+                None,
+                Some(*below_generation),
+                None,
+                None,
+            ),
+            Subject::DeviceDecision {
+                admission_id,
+                below_generation,
+            } => (
+                "device_decision",
+                None,
+                None,
+                None,
+                Some(*below_generation),
+                Some(hex(admission_id)),
+                None,
+            ),
+            Subject::Certificate { serial } => (
+                "certificate",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(hex(serial)),
+            ),
+        };
+    // the two roles this tool admits, by name; any other role code stays a number only
+    let role_name = role.and_then(|r| {
+        [(ServiceRole::Lb, "lb"), (ServiceRole::Storage, "storage")]
+            .into_iter()
+            .find(|(x, _)| u64::from(x.code()) == r)
+            .map(|(_, name)| name)
+    });
+    json!({
+        "id": hex(&e.id),
+        "kind": kind,
+        "node": node.and_then(|n| NodeId::from_bytes(*n).ok()).map(|n| n.to_text()),
+        "node_hex": node.map(|n| hex(n.as_slice())),
+        "role": role,
+        "role_name": role_name,
+        "qualifier": qualifier,
+        "below_key_epoch": below_key_epoch,
+        "below_generation": below_generation,
+        "admission_id": admission_id,
+        "serial": serial,
+        "reason": e.reason,
+        "effective_generation": e.effective_generation,
+        "effective_from_ms": e.effective_from_ms,
+        "issued_by": hex(&e.issued_by),
+    })
+}
+
+/// `--timeout-ms`: 1..=FEED_TIMEOUT_MAX_MS, default FEED_TIMEOUT_MS.
+fn feed_timeout_ms(v: Option<&str>) -> Result<u64, Fail> {
+    let Some(v) = v else {
+        return Ok(FEED_TIMEOUT_MS);
+    };
+    v.parse::<u64>()
+        .ok()
+        .filter(|t| (1..=FEED_TIMEOUT_MAX_MS).contains(t))
+        .ok_or_else(|| {
+            Fail::Usage(format!(
+                "--timeout-ms {v}: whole milliseconds, 1..={FEED_TIMEOUT_MAX_MS}"
+            ))
+        })
+}
+
+/// `feed`.
+fn feed(f: &Flags) -> Result<Value, Fail> {
+    // the usage first: nothing is read or dialled for a bad argument
+    let expect = f
+        .opt("--expect-node")
+        .map(|n| {
+            NodeId::parse_text(n).map_err(|e| {
+                Fail::Usage(format!("--expect-node {n} is not a SEAM-02 node ID: {e}"))
+            })
+        })
+        .transpose()?;
+    let timeout_ms = feed_timeout_ms(f.opt("--timeout-ms"))?;
+    let run = Run::load(&f.path("--run-file"))?;
+    let root = load_root(&f.path("--root"), &run)?;
+    let card = Card::open(&f.path("--card"))?;
+    // a development verifier's feed cluster is dev_cluster(its node), the node's 128 bits (serve/dev.rs `identity`):
+    // the node its leaf must name
+    let cluster: [u8; 16] = unhex(&run.feed_cluster_id, "feed_cluster_id")?;
+    let verifier_node =
+        NodeId::from_bytes(cluster).map_err(|e| run_err("the verifier's node", e))?;
+    let anchors = trust_anchors(pem("CERTIFICATE", root.certificate().as_ref()).as_bytes())
+        .map_err(|e| run_err("the development root as a trust anchor", e))?;
+    // the card's MK session (the feed reads an associated, unrevoked node's MK may make), checking the verifier's leaf
+    // under the development root and naming its node
+    let tls = verifier_api_client_config(
+        Arc::clone(&card.mk),
+        VerifierServerCheck::for_node(anchors, &run.trust_domain, verifier_node),
+    )
+    .map_err(|e| run_err("verifier.api client", e))?;
+    let t_start_ns = now_ns()?;
+    // the crate's consumer client, unchanged: the restart read, then the watch; every message verified under the run
+    // file's member key and applied by RevocationView (nothing is verified here)
+    let client = FeedClient::spawn(FeedClientConfig {
+        voters: vec![FeedVoter {
+            member_id: run.member_id,
+            node: verifier_node,
+            addr: run.addr,
+            public_key: run.member_public.to_vec(),
+            tls: Arc::new(tls),
+        }],
+        trust_domain: run.trust_domain.clone(),
+        cluster_id: cluster,
+        bundle_generation: FEED_BUNDLE_GENERATION,
+        max_staleness_ms: FEED_MAX_STALENESS_MS,
+        max_skew_ms: FEED_MAX_SKEW_MS,
+        now_ms: bed_now_ms,
+    })
+    .map_err(|e| run_err("revocation feed client", e))?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let waited_for = |read: bool, matched: usize| read && (expect.is_none() || matched > 0);
+    let mut t_seen_ns = None;
+    loop {
+        let (read, matched) = client.with_view(|v| {
+            (
+                v.generation().is_some(),
+                v.entries()
+                    .iter()
+                    .filter(|e| {
+                        expect
+                            .as_ref()
+                            .is_some_and(|n| subject_node(&e.subject) == Some(n.as_bytes()))
+                    })
+                    .count(),
+            )
+        });
+        if waited_for(read, matched) {
+            t_seen_ns = Some(now_ns()?);
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(FEED_POLL);
+    }
+    let last_applied_seq = client.last_applied_seq();
+    let line = client.with_view(|v| {
+        let matched: Vec<String> = v
+            .entries()
+            .iter()
+            .filter(|e| {
+                expect
+                    .as_ref()
+                    .is_some_and(|n| subject_node(&e.subject) == Some(n.as_bytes()))
+            })
+            .map(|e| hex(&e.id))
+            .collect();
+        json!({
+            "card": card.node.to_text(),
+            "verifier_node": verifier_node.to_text(),
+            "member_id": hex(&run.member_id),
+            "restart_read": v.generation().is_some(),
+            "feed_generation": v.generation(),
+            "last_applied_seq": last_applied_seq,
+            "entries": v.entries().iter().map(entry_json).collect::<Vec<_>>(),
+            "expect_node": expect.as_ref().map(NodeId::to_text),
+            "seen": t_seen_ns.is_some(),
+            "matched": matched,
+            "t_start_ns": t_start_ns,
+            "t_seen_ns": t_seen_ns,
+            "timeout_ms": timeout_ms,
+        })
+    });
+    drop(client);
+    if t_seen_ns.is_some() {
+        Ok(line)
+    } else {
+        Err(Fail::Timeout(line))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -908,6 +1176,128 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn optional_flags_may_be_left_out_but_never_repeated() {
+        let (req, opt) = (["--a"], ["--o"]);
+        let f = Flags::parse_with(&s(&["--a", "1"]), &req, &opt, &[]).unwrap();
+        assert_eq!((f.get("--a"), f.opt("--o")), ("1", None));
+        let f = Flags::parse_with(&s(&["--o", "2", "--a", "1"]), &req, &opt, &[]).unwrap();
+        assert_eq!(f.opt("--o"), Some("2"));
+        for bad in [
+            &["--o", "2"][..],
+            &["--a", "1", "--o", "2", "--o", "3"],
+            &["--a", "1", "--o"],
+            &["--a", "1", "--p", "3"],
+        ] {
+            assert!(
+                matches!(
+                    Flags::parse_with(&s(bad), &req, &opt, &[]),
+                    Err(Fail::Usage(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn feed_refuses_a_bad_argument_before_it_reads_or_dials_anything() {
+        // every path below is absent: a usage error must come first, never a file error
+        let base = [
+            "feed",
+            "--run-file",
+            "/nonexistent/r",
+            "--root",
+            "/nonexistent/root",
+            "--card",
+            "/nonexistent/card",
+        ];
+        let with = |extra: &[&str]| {
+            let mut v = s(&base);
+            v.extend(s(extra));
+            run(&v)
+        };
+        for extra in [
+            &["--expect-node", "not-a-node"][..],
+            &["--timeout-ms", "0"],
+            &["--timeout-ms", "120001"],
+            &["--timeout-ms", "-5"],
+            &["--timeout-ms", "1.5"],
+            &["--wait"],
+        ] {
+            assert!(matches!(with(extra), Err(Fail::Usage(_))), "{extra:?}");
+        }
+        assert!(matches!(
+            run(&s(&["feed", "--run-file", "/x", "--root", "/y"])),
+            Err(Fail::Usage(_))
+        ));
+        // well-formed arguments get as far as the run file
+        let node = NodeId::from_bytes([0x31; 16]).unwrap().to_text();
+        assert!(matches!(
+            with(&["--expect-node", &node, "--timeout-ms", "120000"]),
+            Err(Fail::Run(_))
+        ));
+        assert_eq!(feed_timeout_ms(None), Ok(FEED_TIMEOUT_MS));
+        assert_eq!(feed_timeout_ms(Some("1")), Ok(1));
+    }
+
+    #[test]
+    fn feed_entries_name_their_subject_and_only_node_and_service_name_a_node() {
+        let x = [0x31u8; 16];
+        let e = |subject| RevocationEntry {
+            id: [0x0e; 16],
+            subject,
+            reason: 4,
+            effective_generation: 1_795_400_806_000,
+            effective_from_ms: 1_795_400_806_000,
+            issued_by: [0x99; 16],
+        };
+        let node = e(Subject::Node {
+            node_id: x,
+            below_key_epoch: Some(2),
+        });
+        let j = entry_json(&node);
+        assert_eq!(j["kind"], "node");
+        assert_eq!(j["node"], NodeId::from_bytes(x).unwrap().to_text());
+        assert_eq!(j["node_hex"], "31".repeat(16));
+        assert_eq!(j["below_key_epoch"], 2);
+        assert_eq!(
+            (j["role"].is_null(), j["below_generation"].is_null()),
+            (true, true)
+        );
+        assert_eq!(j["id"], "0e".repeat(16));
+        assert_eq!(j["issued_by"], "99".repeat(16));
+        assert_eq!(j["effective_generation"], 1_795_400_806_000u64);
+        let svc = e(Subject::Service {
+            node_id: x,
+            role: u64::from(ServiceRole::Lb.code()),
+            qualifier: None,
+            below_generation: 7,
+        });
+        let j = entry_json(&svc);
+        assert_eq!(j["kind"], "service");
+        assert_eq!(j["role"], u64::from(ServiceRole::Lb.code()));
+        assert_eq!(j["role_name"], "lb");
+        assert_eq!(j["below_generation"], 7);
+        assert_eq!(j["node_hex"], "31".repeat(16));
+        assert_eq!(subject_node(&svc.subject), Some(&x));
+        let dev = e(Subject::DeviceDecision {
+            admission_id: x,
+            below_generation: 3,
+        });
+        let j = entry_json(&dev);
+        assert_eq!(j["kind"], "device_decision");
+        assert_eq!(j["admission_id"], "31".repeat(16));
+        // a lineage that happens to equal a node's bytes names no node: --expect-node never matches it
+        assert!(j["node"].is_null() && subject_node(&dev.subject).is_none());
+        let cert = e(Subject::Certificate { serial: vec![1, 2] });
+        let j = entry_json(&cert);
+        assert_eq!(
+            (j["kind"].as_str(), j["serial"].as_str()),
+            (Some("certificate"), Some("0102"))
+        );
+        assert!(subject_node(&cert.subject).is_none());
     }
 
     #[test]
