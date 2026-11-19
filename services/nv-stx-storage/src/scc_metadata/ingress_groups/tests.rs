@@ -44,7 +44,7 @@ use super::*;
 use crate::scc_metadata::{MetadataHandler, Next, SccLaunch, Session, allowed};
 use crate::scc_session::AdmissionLive;
 
-const CLUSTER: [u8; 16] = [0x09; 16];
+pub(super) const CLUSTER: [u8; 16] = [0x09; 16];
 const GROUP: [u8; 16] = [0x16; 16];
 const T0: u64 = 1_800_000_000_000;
 /// The seeded row's `record_revision`.
@@ -56,14 +56,14 @@ const REVISION: u64 = 4;
 type Row = (Vec<u8>, u64);
 
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     /// Record bodies and revisions by encoded key.
     rows: Mutex<BTreeMap<Vec<u8>, Row>>,
     begins: AtomicUsize,
     gets: AtomicUsize,
 }
 
-struct StoreTxn<'a> {
+pub(super) struct StoreTxn<'a> {
     store: &'a Store,
     scope: MetadataScope,
     gate: ScopeGate,
@@ -139,7 +139,7 @@ impl GuardedTxn for StoreTxn<'_> {
     }
 }
 
-struct NoSnap(MetadataScope);
+pub(super) struct NoSnap(MetadataScope);
 
 impl ReadSnapshot for NoSnap {
     fn scope(&self) -> &MetadataScope {
@@ -210,7 +210,7 @@ fn local() -> LocalService {
 }
 
 /// A synchronised kernel clock reading at `T0`.
-fn clock() -> io::Result<nv_stx_kernel_clock::KernelClockReading> {
+pub(super) fn clock() -> io::Result<nv_stx_kernel_clock::KernelClockReading> {
     Ok(nv_stx_kernel_clock::KernelClockReading {
         realtime_ns: i128::from(T0) * 1_000_000,
         state: 0,
@@ -220,7 +220,7 @@ fn clock() -> io::Result<nv_stx_kernel_clock::KernelClockReading> {
     })
 }
 
-struct Deps {
+pub(super) struct Deps {
     store: Store,
     cluster: Option<ClusterId>,
     local: LocalService,
@@ -230,7 +230,7 @@ struct Deps {
 }
 
 impl Deps {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             store: Store::default(),
             cluster: Some(ClusterId::from_bytes(CLUSTER).unwrap()),
@@ -242,7 +242,7 @@ impl Deps {
         }
     }
     /// (admission views, transactions, point gets)
-    fn counts(&self) -> (usize, usize, usize) {
+    pub(super) fn counts(&self) -> (usize, usize, usize) {
         (
             self.lives.load(Ordering::SeqCst),
             self.store.begins.load(Ordering::SeqCst),
@@ -324,7 +324,7 @@ impl MetadataHandler for Deps {
 // ---- fixtures and the session --------------------------------------------------------------------------------------
 
 /// A group that passes every §3.5 body rule.
-fn group(id: [u8; 16]) -> IngressGroup {
+pub(super) fn group(id: [u8; 16]) -> IngressGroup {
     IngressGroup {
         schema_version: 1,
         group_id: id.to_vec(),
@@ -357,7 +357,7 @@ fn group(id: [u8; 16]) -> IngressGroup {
     }
 }
 
-fn ig_text(id: [u8; 16]) -> String {
+pub(super) fn ig_text(id: [u8; 16]) -> String {
     IngressGroupId::from_bytes(id).unwrap().to_text()
 }
 
@@ -379,7 +379,7 @@ fn request(rid: [u8; 16], ig: &str) -> DispatchRequest {
     }
 }
 
-fn cp023() -> Origin {
+pub(super) fn cp023() -> Origin {
     Origin::Provider {
         code: nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
         provider: "cp-023".into(),
@@ -403,7 +403,7 @@ fn wire_host() -> DispatchOrigin {
     }
 }
 
-fn fresh() -> [u8; 16] {
+pub(super) fn fresh() -> [u8; 16] {
     static NEXT: AtomicUsize = AtomicUsize::new(0x20);
     [u8::try_from(NEXT.fetch_add(1, Ordering::Relaxed) % 250 + 1).unwrap(); 16]
 }
@@ -479,8 +479,9 @@ fn s58_e_the_allowlist_names_the_ingress_group_read_for_cp023_only() {
     };
     assert!(!allowed(&other_code, OP_INGRESS_GROUP_GET));
     assert!(!allowed(&Origin::Host, OP_INGRESS_GROUP_GET));
+    // (S5.8 slice 2) `metadata.ingress_group.put` is CP-023's now (its own test, `put::tests`); a near name is not
     for op in [
-        "metadata.ingress_group.put",
+        "metadata.ingress_group.delete",
         "metadata.ingress_group.list",
         "metadata.ingress_groups.get",
     ] {

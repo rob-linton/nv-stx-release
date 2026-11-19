@@ -93,6 +93,9 @@ fn local_family(argv: &[&str]) -> Option<(&'static str, Result<(), String>)> {
     if crate::local::is_local(argv) {
         return Some(("local", crate::local::parse_local(argv).map(drop)));
     }
+    if crate::package::is_package_verify(argv) {
+        return Some(("package", crate::package::parse_argv(argv).map(drop)));
+    }
     if crate::s3::is_grant(argv) {
         return Some(("grant", crate::s3::parse_argv(argv).map(drop)));
     }
@@ -368,6 +371,7 @@ fn usage_texts_name_only_table_commands_and_options() {
         crate::recovery::USAGE,
         crate::explain::USAGE,
         crate::traces::USAGE,
+        crate::package::USAGE,
         crate::s3::USAGE,
         crate::s3::identity::USAGE,
         crate::s3::folder::USAGE,

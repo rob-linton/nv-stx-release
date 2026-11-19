@@ -18,6 +18,8 @@ use nv_stx_types::name::ObjectKey;
 
 use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on, bucket, ctx, scope};
+use crate::exec::jobs::test_audit_node;
+use nv_stx_telemetry::audit::proto::{ExtJobFinished, audit_details::Details};
 
 const P: u16 = 9;
 
@@ -1114,7 +1116,33 @@ mod jobs {
             names.contains(&"Job"),
             "the scenario wrote its job: {names:?}"
         );
+        // (S3.7 task 4a) the one outbox write a job step makes: an ext.job.finished audit event in partition 0, decoded
+        // by the SEAM-18 codec; (ruling R45) or the ext.job.replayed event of the revive's replay; any other event the
+        // feed wrote is refused below
+        let audited: Vec<Vec<u8>> = mem
+            .outbox
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, e)| {
+                e.r#type == event_type(nv_stx_metadata::outbox::EventClass::AuditRequired)
+            })
+            .map(|(_, e)| {
+                use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, EXT_JOB_REPLAYED};
+                assert_eq!(e.partition, 0, "an audit event outside partition 0");
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                assert!(
+                    [EXT_JOB_FINISHED, EXT_JOB_REPLAYED].contains(&d.event().kind_code),
+                    "the feed's only audit kinds: {}",
+                    d.kind()
+                );
+                e.id.clone()
+            })
+            .collect();
         for (k, name) in rows.keys().zip(&names) {
+            if *name == "OutboxEvent" && audited.iter().any(|id| k.ends_with(id)) {
+                continue;
+            }
             assert!(
                 ALLOWED.contains(name),
                 "the feed wrote a {name} row: {k:02x?}"
@@ -1159,6 +1187,103 @@ mod jobs {
             None,
             "a succeeded job is forgotten"
         );
+        only_feed_records(&mem);
+    }
+
+    /// Each `ext.job.finished` audit event in the double's outbox: its partition, its order, its details and its bytes.
+    fn job_audits(mem: &Mem) -> Vec<(u16, u64, ExtJobFinished, Vec<u8>)> {
+        mem.outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (_, e))| e.r#type == event_type(EventClass::AuditRequired))
+            .map(|(&(p, o), (_, e))| {
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                let Some(Details::ExtJobFinished(x)) =
+                    d.event().details.as_ref().and_then(|x| x.details.clone())
+                else {
+                    panic!("an audit event other than ext.job.finished: {}", d.kind());
+                };
+                (p, o, x, e.data.clone())
+            })
+            .collect()
+    }
+
+    /// S3.7 task 4a, ALLOW (SEAM-18 conditions 1 and 3; SEAM-14 condition 5): a delivered event's job ends with exactly
+    /// one `ext.job.finished` event in partition 0 (the job's ID, `succeeded`, fence and attempt, its event's commit;
+    /// the system actor `storage` and this storage node as its source, the bucket its target; no byte of the object
+    /// key). DENY (hook loop): a later pass over partition 0, where that event sits, consumes it with no job enqueued
+    /// and no provider called, and writes no second audit event.
+    #[test]
+    fn s37_4a_a_finished_job_writes_one_audit_event_that_never_triggers_a_hook() {
+        use nv_stx_telemetry::audit::proto::{ExtJobOutcome, actor::Actor, audit_source::Source};
+        static NOW: AtomicU64 = AtomicU64::new(10_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        const KEY: &[u8] = b"s37-4a/private/object-key-0001";
+        let (mem, c) = (Mem::default(), ctx());
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::ObjectCommitted,
+            committed(KEY, 0x21, 5).encode().unwrap(),
+        );
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        let jobs = enqueued(&f);
+        assert_eq!(jobs.len(), 1);
+        let audits = job_audits(&mem);
+        assert_eq!(audits.len(), 1, "one event per job end");
+        let (p, order, x, data) = &audits[0];
+        assert_eq!(*p, 0, "the namespace-level partition");
+        assert_eq!(x.job_id, jobs[0].as_bytes().to_vec());
+        assert_eq!(x.outcome, ExtJobOutcome::Succeeded as i32);
+        assert_eq!(
+            (x.outcome_code.as_str(), x.lease_fence, x.attempts),
+            ("", 1, 1)
+        );
+        assert_eq!(x.hook, "object.committed");
+        assert_eq!(x.input_commit_id, vec![0x21; 16]);
+        let ev = nv_stx_telemetry::audit::decode(data).unwrap();
+        let ev = ev.event();
+        assert!(matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(Actor::System(s)) if s.service == "storage"
+        ));
+        assert!(matches!(
+            ev.source.as_ref().and_then(|s| s.source.as_ref()),
+            Some(Source::Live(l)) if l.node_id == c.issuer().node.as_bytes().to_vec()
+        ));
+        let target = ev.target.as_ref().unwrap();
+        assert_eq!(
+            (target.resource_kind.as_str(), target.resource_id.clone()),
+            ("bucket", bucket().as_bytes().to_vec())
+        );
+        assert!(
+            !data.windows(KEY.len()).any(|w| w == KEY),
+            "CT-TEL-12: no object key byte in the audit event"
+        );
+        // the hook loop: partition 0, where the audit event sits, is drained like any other
+        f.committed(&c, bucket(), 0);
+        let _ = block_on(f.run_once(&mem));
+        assert_eq!(enqueued(&f).len(), 1, "an audit event enqueues no job");
+        assert_eq!(keys(&s), vec![KEY.to_vec()], "and calls no provider");
+        assert_eq!(job_audits(&mem).len(), 1, "and writes no second event");
+        let acked0 = mem
+            .get::<OutboxConsumer>(
+                &scope(&c),
+                &OutboxConsumerKey {
+                    consumer_id: CONSUMER.into(),
+                    partition: 0,
+                },
+            )
+            .map_or(0, |r| r.acked_order);
+        assert!(acked0 >= *order, "the feed consumed partition 0 past it");
         only_feed_records(&mem);
     }
 
@@ -1274,7 +1399,7 @@ mod jobs {
         let j = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), j)).unwrap();
         block_on(jobs.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Done)).unwrap();
+        block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Done, test_audit_node())).unwrap();
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), j);
         f.committed(&c, bucket(), P);
         let run = block_on(f.run_once(&mem));
@@ -1529,7 +1654,8 @@ mod jobs {
             *s.during.lock().unwrap() = Some(Box::new(move || {
                 if let Some(j) = f.pending_job(ns_of(&c), P, 1) {
                     let other = Jobs::with_holder(B, now);
-                    block_on(other.cancel(&*mem, &scope(&c), bucket(), j)).unwrap();
+                    block_on(other.cancel(&*mem, &scope(&c), bucket(), j, test_audit_node()))
+                        .unwrap();
                 }
             }));
         }
@@ -1580,8 +1706,15 @@ mod jobs {
         let jid = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), jid)).unwrap();
         block_on(jobs.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        let st = block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED")))
-            .unwrap();
+        let st = block_on(jobs.finish(
+            &mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         assert_eq!(st, JobState::DeadLetter);
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), jid);
         f.committed(&c, bucket(), P);
@@ -1655,8 +1788,15 @@ mod jobs {
         let refused = block_on(jobs.enqueue(&*mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&*mem, &sc, bucket(), refused)).unwrap();
         block_on(jobs.heartbeat(&*mem, &sc, bucket(), &l)).unwrap();
-        block_on(jobs.finish(&*mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED")))
-            .unwrap();
+        block_on(jobs.finish(
+            &*mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), refused);
         {
             let (mem, c) = (mem.clone(), c.clone());
@@ -1744,7 +1884,15 @@ mod jobs {
         let jid = block_on(dead.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(dead.claim(&mem, &sc, bucket(), jid)).unwrap();
         block_on(dead.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        block_on(dead.finish(&mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED"))).unwrap();
+        block_on(dead.finish(
+            &mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         let (b, sb) = feed();
         let b = b.with_jobs(Jobs::with_holder(B, now));
         b.committed(&c, bucket(), P);
@@ -1836,6 +1984,52 @@ mod jobs {
             (Some(JobState::Succeeded), 1, 1)
         );
         assert_eq!(acked(&mem, &c), 2);
+        // (SEAM-18 ruling R45) k1's audit trail in partition 0's order: finished(0) as a dead-letter, replayed(1) by
+        // the revive (the system actor, the fence kept, the last outcome's code name), finished(1) as succeeded
+        let trail: Vec<(u32, u32, i32, String)> = mem
+            .outbox
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, e)| e.r#type == event_type(EventClass::AuditRequired))
+            .filter_map(|(_, e)| {
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                match d.event().details.as_ref().and_then(|x| x.details.clone()) {
+                    Some(Details::ExtJobFinished(x)) if x.job_id == j.job_id => {
+                        Some((d.event().kind_code, x.replays, x.outcome, x.outcome_code))
+                    }
+                    Some(Details::ExtJobReplayed(x)) if x.job_id == j.job_id => {
+                        assert_eq!(x.lease_fence, 5, "the dead-letter's fence, kept");
+                        Some((d.event().kind_code, x.replays, 0, x.last_outcome_code))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        {
+            use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, EXT_JOB_REPLAYED};
+            use nv_stx_telemetry::audit::proto::ExtJobOutcome;
+            let unavailable = trail[0].3.clone();
+            assert!(!unavailable.is_empty(), "the dead-letter's code name");
+            assert_eq!(
+                trail,
+                [
+                    (
+                        EXT_JOB_FINISHED,
+                        0,
+                        ExtJobOutcome::DeadLetter as i32,
+                        unavailable.clone()
+                    ),
+                    (EXT_JOB_REPLAYED, 1, 0, unavailable),
+                    (
+                        EXT_JOB_FINISHED,
+                        1,
+                        ExtJobOutcome::Succeeded as i32,
+                        String::new()
+                    ),
+                ]
+            );
+        }
         only_feed_records(&mem);
     }
     /// Slice 5 (XO, slice 5 review M1): a provider that answers EXT_BINDING_REVOKED refuses the delivery for good.
@@ -3007,7 +3201,8 @@ mod job_lease {
                 let jid = f.pending_job(ns_of(&c), P, 1).expect("the running job");
                 let mut r = vec![lease.heartbeat()];
                 let other = Jobs::with_holder(B, now);
-                block_on(other.cancel(&*mem, &scope(&c), bucket(), jid)).unwrap();
+                block_on(other.cancel(&*mem, &scope(&c), bucket(), jid, test_audit_node()))
+                    .unwrap();
                 let cancelled = job(&mem, &c, jid);
                 r.push(lease.heartbeat());
                 r.push(lease.checkpoint(b"late"));

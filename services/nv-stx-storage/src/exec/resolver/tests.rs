@@ -181,6 +181,7 @@ pub(crate) fn bound(n: u8, generation: u64, release: [u8; 32], settings: Option<
         release,
         settings: settings.map(<[u8]>::to_vec),
         output: None,
+        set_generation: 1,
         namespace: Some(NS),
     }
 }

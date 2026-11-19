@@ -206,6 +206,7 @@ pub(crate) mod spans;
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
 // SEAM-21 INV-ADM-01: (slice 2 W1) the process's cache of buckets last read as unlimited (the PUT arm skips W1 while it is fresh)
+pub(crate) mod hook_denied;
 #[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
 pub(crate) mod quota_cache;

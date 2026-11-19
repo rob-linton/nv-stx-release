@@ -73,6 +73,7 @@ fn bound_in(n: u8, release: [u8; 32], ns: [u8; 16]) -> Bound {
         settings: None,
         namespace: Some(ns),
         output: None,
+        set_generation: 1,
     }
 }
 
