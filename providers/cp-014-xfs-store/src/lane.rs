@@ -2942,6 +2942,11 @@ impl SegmentReader {
         owner: &SegmentOwner,
     ) -> Result<Self, NvStxError> {
         let path = segment_path(&owner.allocation_id, segment_id);
+        // `pf.read.open_emfile` (failpoints builds): the open fails as it does at the process's fd limit
+        #[cfg(feature = "failpoints")]
+        if crate::failpoints::hit(segment_id, crate::failpoints::Failpoint::ReadOpenEmfile) {
+            return Err(open_err(Errno::MFILE));
+        }
         let open = |noatime: OFlags| {
             openat2(
                 pool_root,

@@ -250,7 +250,9 @@ pub(crate) struct ReclaimRun {
     /// S3.4 (SEAM-21 F7): expired quota reservations released (an abandoned PUT's bytes no longer counted).
     pub(crate) quota_released: usize,
     /// S4.12b part (b): lost data members of sealed stripes the scrub could not verify this pass (its budget or hold, the
-    /// mint, a KMS refusal, a moved revocation sequence): not offered, not in `scrub_bad`, retried next pass.
+    /// mint, a KMS refusal, a moved revocation sequence), and (arm main red, 19 November 2026) members of a namespace with
+    /// a scrub opener whose read failed for a drive-class reason (an fd limit, a device error, a drive latched failed):
+    /// not offered, not in `scrub_bad`, retried next pass.
     pub(crate) scrub_unverifiable: usize,
 }
 
