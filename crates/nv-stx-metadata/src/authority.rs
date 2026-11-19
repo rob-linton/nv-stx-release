@@ -24,6 +24,7 @@ use nv_stx_types::context::ClusterSessionIssueGrant;
 use nv_stx_types::context::ClusterSessionReadGrant;
 use nv_stx_types::context::ClusterSessionRevokeGrant;
 use nv_stx_types::context::IngressGroupReadGrant;
+use nv_stx_types::context::IngressGroupWriteGrant;
 use nv_stx_types::context::LimitsAdminGrant;
 use nv_stx_types::context::NamespaceAdminOp;
 use nv_stx_types::context::NamespaceAuthzReadGrant;
@@ -49,6 +50,7 @@ use nv_stx_types::id::PrincipalId;
 use nv_stx_types::id::ProducerId;
 use nv_stx_types::id::RecordId;
 use nv_stx_types::id::ReservationId;
+use nv_stx_types::id::RoleBindingId;
 use nv_stx_types::id::StagingLeaseId;
 use nv_stx_types::id::TenantId;
 use nv_stx_types::id::UploadId;
@@ -363,6 +365,16 @@ pub enum ScopePurpose {
     /// IngressGroup `0x0B` rows only; every range read, write, delete, marker, other family or other domain is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     IngressGroups = 32,
+    /// (S5.8 slice 2, `PUT S/ingress-groups/{ig}`; nv-stx5's SEAM-03 rulings (A), (C), (D) and the 0x04 guard, with
+    /// nv-stx7's binding-lock ruling; 46 (SEAM-03 owner nv-stx5's ledger): 33-44 are held on main or by open branches
+    /// on 19 November 2026, the ruling's 33 by #2873's NamespaceAuditSeal, and 45 by nv-stx6's JobRequestMint) CP-023's ingress-group write under a kernel-minted [`IngressGroupWriteGrant`]
+    /// ([`MetadataScope::for_ingress_groups_write`]): a point get (for update) and a compare-and-put of infrastructure
+    /// IngressGroup `0x0B` rows, and point gets of exactly two administrative rows, the grant principal's system-home
+    /// Principal `0x04` and the System RoleBinding `0x06` row the evaluation decided on; never the audit families
+    /// `0x20`-`0x22` (its T2 event goes under a second, `AdminAudit` scope joined to the same transaction,
+    /// [`MetadataScope::for_admin_audit`], [`GuardedTxn::join_admin_audit`]). Every other family, key, range read,
+    /// delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
+    IngressGroupsWrite = 46,
     /// (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling of 14 November 2026) A tenant root's tenant installation
     /// create ([`MetadataScope::for_installation_admin`], from a kernel-minted `TenantInstallationGrant`): an
     /// Administrative scope of the grant's tenant that reaches only one TenantInstallation `0x07` row of that tenant
@@ -599,6 +611,25 @@ pub struct MetadataScope {
     /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
+    /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts: the two administrative rows it reaches and the
+    /// values its transaction re-checks. `None` for every other scope.
+    ingress_write: Option<IngressWriteFacts>,
+}
+
+/// (S5.8 slice 2; nv-stx5's 0x04 guard and nv-stx7's binding-lock ruling) What an `IngressGroupsWrite` scope carries from
+/// its kernel-minted grant: the principal the System evaluation allowed, its state generation, and the System
+/// RoleBinding `0x06` row (with its record revision) that granted. The write's transaction locks exactly that
+/// principal's system-home `0x04` and that `0x06` row and writes nothing unless both still stand as evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IngressWriteFacts {
+    /// The principal allowed.
+    pub principal: PrincipalId,
+    /// Its state generation at the evaluation (never 0).
+    pub principal_state_generation: u64,
+    /// The System binding that granted.
+    pub binding: RoleBindingId,
+    /// That row's record revision as the evaluation read it (never 0).
+    pub binding_revision: u64,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -963,6 +994,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            ingress_write: None,
         }
     }
 
@@ -1053,8 +1085,8 @@ impl MetadataScope {
         Self::admin_audit(ScopePurpose::AdminAuditSeal, tenant, commit, deadline)
     }
 
-    // SEAM-03 INV-MD-02: an Administrative scope of one tenant (or the system), never a namespace's
-    #[cfg(any(test, feature = "test-doubles"))]
+    // SEAM-03 INV-MD-02: an Administrative scope of one tenant (or the system), never a namespace's; (S5.8 slice 2) the
+    // product door is `for_admin_audit`, the system's scope of a system-authority mutation only
     fn admin_audit(
         purpose: ScopePurpose,
         tenant: Option<TenantId>,
@@ -1080,6 +1112,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            ingress_write: None,
         }
     }
 
@@ -1204,6 +1237,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            ingress_write: None,
         }
     }
 
@@ -1235,6 +1269,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            ingress_write: None,
         }
     }
 
@@ -1452,6 +1487,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            ingress_write: None,
         }
     }
 
@@ -1553,6 +1589,7 @@ impl MetadataScope {
             binding_bucket: None,
             limits_namespace: None,
             meter_producer: None,
+            ingress_write: None,
         }
     }
 
@@ -1619,6 +1656,110 @@ impl MetadataScope {
             purpose: ScopePurpose::IngressGroups,
             ..Self::cluster_session_read(deadline)
         }
+    }
+
+    /// (S5.8 slice 2; nv-stx5's SEAM-03 rulings (A), (D) and the 0x04 guard) The `IngressGroupsWrite` scope of a
+    /// kernel-minted [`IngressGroupWriteGrant`] (consumed: one grant, one dispatch): infrastructure domain, no tenant or
+    /// namespace, the grant's principal as the one principal whose system-home `0x04` it reaches, the grant's binding as
+    /// the one System `0x06` row it reaches, the grant's deadline, and `commit` (the dispatch's CommitId, drawn by the
+    /// storage kernel) as its reconcile identity: the commit is self-marked. The store admits under it only what
+    /// [`crate::scope_gate`] lists for the purpose; its T2 audit event goes under [`MetadataScope::for_admin_audit`].
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_ingress_groups_write(grant: IngressGroupWriteGrant, commit: CommitId) -> Self {
+        Self::ingress_groups_write(
+            IngressWriteFacts {
+                principal: grant.principal(),
+                principal_state_generation: grant.principal_state_generation(),
+                binding: grant.binding(),
+                binding_revision: grant.binding_revision(),
+            },
+            commit,
+            grant.deadline(),
+        )
+    }
+
+    /// (S5.8 slice 2) A test `IngressGroupsWrite` scope that no kernel minted, as
+    /// [`MetadataScope::for_ingress_groups_write`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_ingress_groups_write(
+        facts: IngressWriteFacts,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::ingress_groups_write(facts, commit, deadline)
+    }
+
+    fn ingress_groups_write(
+        facts: IngressWriteFacts,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Infrastructure,
+            purpose: ScopePurpose::IngressGroupsWrite,
+            binding_subject: Some(facts.principal),
+            self_marked: Some(commit),
+            ingress_write: Some(facts),
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (S5.8 slice 2; nv-stx5's SEAM-03 ruling (B), "the first wired mutator") The product `AdminAudit` scope of the
+    /// SYSTEM's administrative stream, for the T2 event of the system-authority mutation `of`: Administrative, no tenant,
+    /// no namespace, `of`'s CommitId and deadline. Only a system-authority mutator's scope builds it: today exactly an
+    /// `IngressGroupsWrite` scope (itself built only from a kernel-minted grant). The audit rows then stay under this
+    /// scope, joined to `of`'s transaction ([`GuardedTxn::join_admin_audit`]): two scopes, one transaction.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for any other scope: every tenant or namespace scope, every other purpose, and a scope with
+    /// no CommitId.
+    // SEAM-03 INV-MD-02: (ruling (B)) buildable only from system authority; no tenant or namespace authority reaches it
+    pub fn for_admin_audit(of: &MetadataScope) -> Result<Self, MdError> {
+        let system_mutator = of.purpose == ScopePurpose::IngressGroupsWrite
+            && of.domain == DomainClass::Infrastructure
+            && of.tenant.is_none()
+            && of.namespace.is_none()
+            && of.ingress_write.is_some();
+        let Some(commit) = of.self_marked.filter(|_| system_mutator) else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        Ok(Self::admin_audit(
+            ScopePurpose::AdminAudit,
+            None,
+            commit,
+            of.deadline,
+        ))
+    }
+
+    /// (S5.8 slice 2, ruling (A): two scopes in the SAME transaction) Whether `audit` may join `primary`'s transaction
+    /// as its administrative audit scope: `audit` must be the `AdminAudit` scope [`MetadataScope::for_admin_audit`]
+    /// builds of `primary` (the system's stream, `primary`'s CommitId), and `primary` a system-authority mutator's scope.
+    /// Both stores (`TikvTxn` and the test doubles) ask this one rule.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` otherwise.
+    // SEAM-03 INV-MD-02: an audit scope joins only the system mutation it was built for
+    pub fn check_admin_audit_join(
+        primary: &MetadataScope,
+        audit: &MetadataScope,
+    ) -> Result<(), MdError> {
+        let expected = Self::for_admin_audit(primary)?;
+        let same = audit.purpose == ScopePurpose::AdminAudit
+            && audit.domain == DomainClass::Administrative
+            && audit.tenant.is_none()
+            && audit.namespace.is_none()
+            && audit.self_marked == expected.self_marked;
+        if same {
+            Ok(())
+        } else {
+            Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build())
+        }
+    }
+
+    /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts; `None` for every other scope.
+    pub fn ingress_write(&self) -> Option<&IngressWriteFacts> {
+        self.ingress_write.as_ref()
     }
 
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) The read-only `RoleBindingRead` scope of a
@@ -1717,6 +1858,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
+            ingress_write: None,
         }
     }
 
@@ -1871,6 +2013,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: namespace,
             meter_producer: None,
+            ingress_write: None,
         }
     }
 
@@ -3729,6 +3872,13 @@ impl RecordKey for PrincipalKey {
         let limits_actor_system = self.home.is_none()
             && crate::admin_audit::is_tenant_limits_admin(scope)
             && scope.profile_actor() == Some(&self.principal);
+        // SEAM-03 INV-MD-02: (S5.8 slice 2, nv-stx5's 0x04 guard) an IngressGroupsWrite scope names exactly its grant
+        // principal's row at the system home, the one 0x04 its transaction locks: never another principal or home
+        let ingress_write_principal = self.home.is_none()
+            && scope.purpose == ScopePurpose::IngressGroupsWrite
+            && scope
+                .ingress_write
+                .is_some_and(|f| f.principal == self.principal);
         // SEAM-03 INV-MD-02: (S4.2-C) a SystemRoleBindingAdmin scope names its own actor's and its subject's rows at the
         // system home (the grant's role check and its subject check): two exact keys, never another principal or home
         let system_grant = self.home.is_none()
@@ -3744,6 +3894,7 @@ impl RecordKey for PrincipalKey {
             && !system_subject
             && !usage_owner
             && !limits_actor_system
+            && !ingress_write_principal
             && !system_grant
         {
             cluster_session_scope(scope)?;
@@ -7018,6 +7169,20 @@ pub trait GuardedTxn: Send {
     /// implementor that writes no withdrawal.
     fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
         let _ = m;
+        Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
+    }
+    /// (S5.8 slice 2; nv-stx5's SEAM-03 ruling (A): two scopes, one transaction) Joins `audit`, the `AdminAudit` scope
+    /// [`MetadataScope::for_admin_audit`] built of this transaction's own scope, as this transaction's administrative
+    /// audit scope: from then on the AuditEvent `0x20`, AuditHead `0x21` and AuditBatch `0x22` reads and writes are
+    /// built, gated and decoded under `audit` (its own `ScopeGate`), every other family still under the transaction's
+    /// scope, and everything commits or aborts together. Asked before the first audit read; joined at most once. The
+    /// default refuses.
+    ///
+    /// # Errors
+    /// [`MetadataScope::check_admin_audit_join`]'s refusal; `MD_SCOPE_VIOLATION` for a second join; `ERR_UNSUPPORTED`
+    /// from an implementor that joins no scope.
+    fn join_admin_audit(&mut self, audit: &MetadataScope) -> Result<(), MdError> {
+        let _ = audit;
         Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
     }
     /// S6.23 (the SEAM-03 owner's condition C1 on the md.cleared_at gate): the record revision of the infrastructure
