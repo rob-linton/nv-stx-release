@@ -30,6 +30,8 @@ use super::*;
 
 // S4.20 P2-4: the closer's tests, over this file's fake storage
 mod closer;
+// S4.20 P2-5: late evidence for a production-closed interval as UsageCorrections, over this file's fake storage
+mod corrections;
 // S4.20 P2-6: the closer run step by step, the usage route's watermark oracle
 pub(crate) use closer::closer_steps;
 
@@ -235,11 +237,14 @@ impl Model {
     }
 }
 
-/// Answers each nested call from the model; `hook` runs once, just before the first `records.commit` is answered.
+/// Answers each nested call from the model; `hook` runs once, just before the first `records.commit` is answered, and
+/// (S4.20 P2-5) `status_hook` once, just before the `n`-th `records.read` of family 0x17 is answered.
 #[derive(Default)]
 struct Fake {
     m: RefCell<Model>,
     hook: RefCell<Option<Hook>>,
+    status_hook: RefCell<Option<(u32, Hook)>>,
+    status_reads: std::cell::Cell<u32>,
 }
 
 /// A stored row: (body, revision).
@@ -264,6 +269,23 @@ impl MetadataForward for Fake {
             let hook = self.hook.borrow_mut().take();
             if let Some(h) = hook {
                 h(self);
+            }
+        }
+        if r.operation == OPERATION_RECORDS_READ
+            && serde_json::from_slice::<RecordsRead>(&r.body).is_ok_and(|b| b.family == 0x17)
+        {
+            let n = self.status_reads.get() + 1;
+            self.status_reads.set(n);
+            let due = self
+                .status_hook
+                .borrow()
+                .as_ref()
+                .is_some_and(|(at, _)| *at == n);
+            if due {
+                let hook = self.status_hook.borrow_mut().take();
+                if let Some((_, h)) = hook {
+                    h(self);
+                }
             }
         }
         let mut m = self.m.borrow_mut();

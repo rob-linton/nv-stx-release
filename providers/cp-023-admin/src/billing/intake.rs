@@ -43,11 +43,20 @@
 //! **Intake guard (S4.20 P2-3, SEAM-25 §3.12.2).** The plan's intervals (`Plan::intervals`) have their `0x17`
 //! IntervalStatus rows point-read twice: once after planning the whole page, and once with each commit's IntervalUsage
 //! rows.
-//! - A Closed or ClosedWithGaps row **holds** its interval: the page is cut, as for a gap past the lent IDs, before the
-//!   first event whose plan touches it. Nothing of that interval is applied, the events before it still are, and the
-//!   cursors and the ack stay below it. The event stays durably in the outbox and every later read returns it (XO Q10
-//!   condition 1), until P2-5's UsageCorrections. Each held interval gets one WARN per tick, with its start and a count
-//!   (condition 3), and no closed row is ever written (condition 2, INV-BIL-32).
+//! - (S4.20 P2-5, SEAM-25 §3.12.3) A PRODUCTION-closed row (Closed or ClosedWithGaps, not labelled
+//!   `development_clock`) takes late evidence as **UsageCorrections**: each batch row of the interval (one series of
+//!   one cursor's batch) that moves anything becomes one insert-only `0x1B` row under a lent `UsageCorrectionId` (kind
+//!   0x009C, never derived), linked to the closed interval, in the same commit as that cursor's CAS; the cursors and the
+//!   ack move past the evidence, and no closed IntervalUsage or IntervalStatus row is written (INV-BIL-32). Each commit
+//!   re-reads the row and refuses the whole commit unless it is still production-closed ([`correction_allowed`]:
+//!   production closures are monotonic, so the check-then-write has no race; Open, Closing, a development-clock closure
+//!   and an absent row are refused). Too few lent correction IDs cut the page before the event, as a hold (below).
+//! - A development-clock closure off production time, or a production closure past the tick's lent correction IDs,
+//!   **holds** its interval: the page is cut, as for a gap past the lent IDs, before the first event whose plan touches
+//!   it. Nothing of that interval is applied, the events before it still are, and the cursors and the ack stay below
+//!   it. The event stays durably in the outbox and every later read returns it (XO Q10 condition 1). Each held interval
+//!   gets one WARN per tick, with its start and a count (condition 3), and no closed row is ever written (condition 2,
+//!   INV-BIL-32).
 //! - Every commit carries the row of each interval its IntervalUsage rows fall in, in the same transaction as its
 //!   cursor CAS. An absent row is inserted Open. An Open or Closing row is replaced at its read revision: its
 //!   `evidence_unqualified` turns true if the plan's does, and never back. The replace also stands guard when nothing
@@ -63,9 +72,10 @@ use nv_stx_billing::ledger::{
     Batch, CheckpointCursor, Cursors, LedgerInterval, OutboxEvent, Plan, plan_batch,
 };
 use nv_stx_billing::records::{
-    self, CURSOR_KIND_PARTITION, CloserCursor, CursorKey, GAP_RECORD_SCHEMA_ID, GapRecord,
-    INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, IntakeCursor,
-    IntervalStatus, IntervalUsage, USAGE_BATCH_SCHEMA_ID, UsageKey, interval_state,
+    self, CURSOR_KIND_PARTITION, CURSOR_KIND_PRODUCER, CloserCursor, CursorKey,
+    GAP_RECORD_SCHEMA_ID, GapRecord, INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID,
+    INTERVAL_USAGE_SCHEMA_ID, IntakeCursor, IntervalStatus, IntervalUsage, USAGE_BATCH_SCHEMA_ID,
+    USAGE_CORRECTION_SCHEMA_ID, UsageBatch, UsageCorrection, UsageKey, interval_state,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
@@ -78,7 +88,7 @@ use nv_stx_mgmt_api::provider_records::{
     OPERATION_RECORDS_READ, PartitionPage, RecordRow, RecordWrite, RecordsCommit, RecordsRead,
     RecordsReadAnswer, TickBody, WriteKind, hex, unhex,
 };
-use nv_stx_types::id::{GapRecordKind, IdKind, ProducerId};
+use nv_stx_types::id::{GapRecordKind, IdKind, ProducerId, UsageCorrectionKind};
 use serde::de::DeserializeOwned;
 
 use crate::security_profile::{Forwarded, MetadataForward};
@@ -109,6 +119,9 @@ pub(super) const FAMILY_USAGE: u8 = 0x16;
 pub(super) const FAMILY_STATUS: u8 = 0x17;
 pub(super) const FAMILY_CARRY: u8 = 0x18;
 pub(super) const FAMILY_GAP: u8 = 0x1A;
+/// (S4.20 P2-5) The ADMINISTRATIVE UsageCorrection family (not the namespace-domain `0x1B` NodeWindow): written ONLY by
+/// [`NamespaceRun::correction_write`], read by the usage route.
+pub(super) const FAMILY_CORRECTION: u8 = 0x1B;
 
 /// The intake's state across ticks: the namespace cursor and the interval.
 #[derive(Debug)]
@@ -203,6 +216,8 @@ pub fn tick(
 ) -> TickReport {
     let mut report = TickReport::default();
     let mut gap_ids = lent_gap_ids(&request.body);
+    // (S4.20 P2-5) the tick's lent UsageCorrectionIds (kind 0x009C), shared by its namespaces like the gap IDs
+    let mut corr_ids = lent_ids(&request.body, <UsageCorrectionKind as IdKind>::KIND_CODE);
     let namespaces = match list(state, request, forward) {
         Ok(n) => n,
         Err(h) => {
@@ -226,7 +241,7 @@ pub fn tick(
             production: false,
             held: BTreeMap::new(),
         };
-        let outcome = ns.run(&mut gap_ids);
+        let outcome = ns.run(&mut gap_ids, &mut corr_ids);
         ns.warn_held();
         // an interval the closer closed before a later stop stays closed: it counts in every outcome
         report.closed = report.closed.saturating_add(ns.report.closed);
@@ -287,19 +302,25 @@ fn merge(into: &mut TickReport, r: &TickReport) {
 
 /// The tick body's lent GapRecordIds (kind 0x009B), in order; none for an empty or unreadable body.
 fn lent_gap_ids(body: &[u8]) -> Vec<[u8; 16]> {
+    lent_ids(body, <GapRecordKind as IdKind>::KIND_CODE)
+}
+
+/// The tick body's lent IDs of SEAM-02 kind `kind`, in order; none for an empty or unreadable body.
+fn lent_ids(body: &[u8], kind: u16) -> Vec<[u8; 16]> {
     if body.is_empty() {
         return Vec::new();
     }
     let Ok(b) = serde_json::from_slice::<TickBody>(body) else {
         tracing::warn!(
             provider = "cp-023",
-            "billing intake: the tick body does not decode; no gap IDs are lent"
+            kind,
+            "billing intake: the tick body does not decode; no IDs of this kind are lent"
         );
         return Vec::new();
     };
     b.lent_ids
         .iter()
-        .filter(|l| l.kind == <GapRecordKind as IdKind>::KIND_CODE)
+        .filter(|l| l.kind == kind)
         .flat_map(|l| l.ids.iter())
         .filter_map(|h| <[u8; 16]>::try_from(unhex(h)?).ok())
         .filter(|id| id.iter().any(|b| *b != 0))
@@ -443,6 +464,8 @@ struct Cut {
     /// The closed intervals the cut holds, and how many events of the page it keeps in the outbox.
     held: Vec<u64>,
     held_events: u64,
+    /// (S4.20 P2-5) The production-closed intervals whose evidence becomes UsageCorrections (module docs).
+    corrected: BTreeSet<u64>,
 }
 
 pub(super) fn closed_state(s: &IntervalStatus) -> bool {
@@ -450,6 +473,20 @@ pub(super) fn closed_state(s: &IntervalStatus) -> bool {
         s.state,
         interval_state::CLOSED | interval_state::CLOSED_WITH_GAPS
     )
+}
+
+/// (S4.20 P2-5) Whether a UsageCorrection may be written for the interval whose `0x17` row is `row` (`None`: absent):
+/// only for a PRODUCTION closure, Closed or ClosedWithGaps and not labelled `development_clock`. Open, Closing, a
+/// development-clock closure and an absent row (the namespace deleted, or never opened) are refused, never treated as
+/// closed.
+pub(super) fn correction_allowed(row: Option<&IntervalStatus>) -> bool {
+    // SEAM-25 INV-BIL-32: (XO ruling of 19 Nov 2026: no records.commit assert) a production closure is monotonic: it is
+    // never edited and never reopened (the only replace of a closed row is the development-clock re-close, of
+    // development_clock rows only). So reading the row in this tick and then writing the 0x1B insert has no race: closed
+    // once is closed forever, and anything not production-closed is refused here, so the check fails closed. The two
+    // non-exceptions: restore/PITR (SEAM-24) does not touch the administrative 0x10-0x1F families today, so it cannot
+    // roll a closed row back to Open; deletion removes the row, and an absent row is refused
+    row.is_some_and(|s| closed_state(s) && !s.development_clock)
 }
 
 /// The stored cursors of a namespace and each one's revision.
@@ -468,6 +505,8 @@ struct Group {
     usage: BTreeMap<UsageKey, (Quantity, i64)>,
     ack: Option<ConsumerAck>,
     bytes: usize,
+    /// (S4.20 P2-5) The intervals its UsageCorrection writes correct (re-checked at commit).
+    corrected: BTreeSet<u64>,
 }
 
 impl Group {
@@ -496,6 +535,21 @@ fn add_usage(
         e.1.checked_add(l)
             .ok_or(Halt::Failed("an IntervalUsage level sum leaves i64"))?;
     Ok(())
+}
+
+/// (S4.20 P2-5) Whether a batch row moves anything (a zero delta becomes no correction).
+fn nonzero(r: &records::UsageRow) -> bool {
+    r.level_delta != 0 || !matches!(Quantity::parse_canonical(&r.quantity), Ok(q) if q.0 == 0)
+}
+
+/// (S4.20 P2-5) The UsageCorrections `p` writes for the `corrected` intervals: one per batch row (a series of one
+/// cursor's batch) that falls in one of them and moves anything; each takes one lent ID.
+fn corrections_needed(p: &Plan, corrected: &BTreeSet<u64>) -> usize {
+    p.batches
+        .iter()
+        .flat_map(|(_, b)| b.rows.iter())
+        .filter(|r| corrected.contains(&r.interval_start_ms) && nonzero(r))
+        .count()
 }
 
 impl NamespaceRun<'_> {
@@ -599,6 +653,69 @@ impl NamespaceRun<'_> {
         })
     }
 
+    /// (S4.20 P2-5) The ADMINISTRATIVE `0x1B` key `namespace_id ‖ interval_start_ms ‖ correction_id`.
+    fn correction_key(&self, interval_start_ms: u64, id: &[u8; 16]) -> Result<Vec<u8>, Halt> {
+        let ns = self.namespace;
+        self.key(FAMILY_CORRECTION, |k| {
+            let bad = |_| Halt::Failed("a correction key ID");
+            k.id(&ns).map_err(bad)?.u64(interval_start_ms);
+            k.id(id).map_err(bad)?;
+            Ok(())
+        })
+    }
+
+    /// (S4.20 P2-5) The one write of a UsageCorrection (the only 0x1B write path of CP-023): an insert of `row`'s delta
+    /// under the lent `id`, linked to the closed interval `row` falls in, with the position of `batch` (the cursor
+    /// `source`) read from outbox partition `part`.
+    fn correction_write(
+        &self,
+        id: [u8; 16],
+        row: &records::UsageRow,
+        source: &CursorKey,
+        batch: &UsageBatch,
+        part: u16,
+    ) -> Result<RecordWrite, Halt> {
+        let (source_cursor_kind, producer_id, boot_epoch) = match source {
+            CursorKey::Partition(_) => (CURSOR_KIND_PARTITION, Vec::new(), 0),
+            CursorKey::Producer {
+                producer,
+                boot_epoch,
+            } => (
+                CURSOR_KIND_PRODUCER,
+                producer.as_bytes().to_vec(),
+                *boot_epoch,
+            ),
+            CursorKey::Closer => return Err(Halt::Failed("a closer cursor in an intake plan")),
+        };
+        let c = UsageCorrection {
+            namespace_id: self.namespace.to_vec(),
+            interval_start_ms: row.interval_start_ms,
+            correction_id: id.to_vec(),
+            meter_ordinal: row.meter_ordinal,
+            bucket_id: row.bucket_id.clone(),
+            principal_kind: row.principal_kind,
+            principal_id: row.principal_id.clone(),
+            quantity: row.quantity.clone(),
+            level_delta: row.level_delta,
+            source_cursor_kind,
+            producer_id,
+            boot_epoch,
+            seq: batch.to_position,
+            partition: u32::from(part),
+            development_interval: self.interval == LedgerInterval::DEVELOPMENT,
+        };
+        let body = records::encode_usage_correction(&c)
+            .map_err(|_| Halt::Failed("a UsageCorrection body"))?;
+        // SEAM-25 INV-BIL-32: (nv-stx5's Q4 (1)) insert only: a correction is appended, never replaced
+        Self::write(
+            &self.correction_key(row.interval_start_ms, &id)?,
+            USAGE_CORRECTION_SCHEMA_ID,
+            &body,
+            WriteKind::Insert,
+            None,
+        )
+    }
+
     /// The whole SEAM-03 value of `body` under `key`, owned as the key's (the tenant, no namespace).
     pub(super) fn write(
         key: &[u8],
@@ -649,7 +766,11 @@ impl NamespaceRun<'_> {
         }
     }
 
-    fn run(&mut self, gap_ids: &mut Vec<[u8; 16]>) -> Result<(), Halt> {
+    fn run(
+        &mut self,
+        gap_ids: &mut Vec<[u8; 16]>,
+        corr_ids: &mut Vec<[u8; 16]>,
+    ) -> Result<(), Halt> {
         let stored = self.read_cursors()?;
         let read = ConsumerRead {
             consumer: CONSUMER.to_owned(),
@@ -664,7 +785,7 @@ impl NamespaceRun<'_> {
         // still holds. The closer (P2-4) decodes the whole read time through SEAM-06's ReadTime::from_wire
         self.production = answer.read_time.as_ref().is_some_and(|t| !t.development);
         for page in &answer.partitions {
-            self.partition(page, &stored, gap_ids)?;
+            self.partition(page, &stored, gap_ids, corr_ids)?;
         }
         // SEAM-25 INV-BIL-33: (S4.20 P2-4) the closer runs only on a read that covered every partition and applied all
         // of it: nothing past a bound, no feed gap, no stopped cursor, no deferral and no held event
@@ -758,6 +879,7 @@ impl NamespaceRun<'_> {
         page: &PartitionPage,
         stored: &StoredCursors,
         gap_ids: &mut Vec<[u8; 16]>,
+        corr_ids: &mut Vec<[u8; 16]>,
     ) -> Result<(), Halt> {
         let part = page.partition;
         if page.feed_gap {
@@ -796,7 +918,13 @@ impl NamespaceRun<'_> {
             .report
             .events
             .saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
-        let cut = self.plan(part, page.through, &events, &stored.cursors, gap_ids.len())?;
+        let cut = self.plan(
+            part,
+            page.through,
+            &events,
+            &stored.cursors,
+            (gap_ids.len(), corr_ids.len()),
+        )?;
         if cut.deferred {
             self.report.deferred = self.report.deferred.saturating_add(1);
         }
@@ -807,7 +935,7 @@ impl NamespaceRun<'_> {
                 *n = n.saturating_add(cut.held_events);
             }
         }
-        let plan = cut.plan;
+        let (plan, corrected) = (cut.plan, cut.corrected);
         self.report.duplicates = self.report.duplicates.saturating_add(plan.duplicates);
         for s in &plan.stopped {
             self.report.stopped = self.report.stopped.saturating_add(1);
@@ -825,18 +953,18 @@ impl NamespaceRun<'_> {
         if plan.partitions.is_empty() && plan.producers.is_empty() {
             return Ok(());
         }
-        self.commit_plan(part, &plan, stored, gap_ids)
+        self.commit_plan(part, &plan, stored, gap_ids, corr_ids, &corrected)
     }
 
     /// The plan of one partition's `events` up to `through`, cut before the first event whose plan needs more gap IDs
-    /// than `avail`, a reconcile body or a closed interval (module docs).
+    /// or correction IDs than `(avail, avail_corr)`, a reconcile body or a held closed interval (module docs).
     fn plan(
         &self,
         part: u16,
         through: u64,
         events: &[OutboxEvent],
         cursors: &Cursors,
-        avail: usize,
+        (avail, avail_corr): (usize, usize),
     ) -> Result<Cut, Halt> {
         let cur = cursors.partitions.get(&part).copied().unwrap_or(0);
         let batch_of = |k: usize| -> Batch {
@@ -851,13 +979,27 @@ impl NamespaceRun<'_> {
             }
         };
         let full = plan_batch(&batch_of(events.len()), cursors, self.interval);
-        // SEAM-25 INV-BIL-32: (XO Q10 condition 1) evidence of a closed interval is held at its cursor, never applied
-        // to the closed rows and never discarded: the page is cut before it and the outbox keeps it
-        let closed = self.closed_intervals(&full.intervals.keys().copied().collect())?;
+        // SEAM-25 INV-BIL-32: never applied to a closed row. (S4.20 P2-5, §3.12.3) Evidence of a PRODUCTION-closed
+        // interval becomes UsageCorrections, one per series under a lent ID; a development-clock closure off production
+        // time is held at its cursor as before (XO Q10 condition 1): the page is cut before it and the outbox keeps it
+        let status = self.read_status(&full.intervals.keys().copied().collect())?;
+        let corrected: BTreeSet<u64> = status
+            .iter()
+            .filter(|(_, r)| correction_allowed(r.stored.as_ref().map(|(s, _)| s)))
+            .map(|(i, _)| *i)
+            .collect();
+        let closed: BTreeSet<u64> = status
+            .iter()
+            .filter(|(i, r)| {
+                !corrected.contains(i) && r.stored.as_ref().is_some_and(|(s, _)| self.holds(s))
+            })
+            .map(|(i, _)| *i)
+            .collect();
         let fits = |p: &Plan| {
             p.gaps.len() <= avail
                 && p.reconciliations.is_empty()
                 && p.intervals.keys().all(|i| !closed.contains(i))
+                && corrections_needed(p, &corrected) <= avail_corr
         };
         if fits(&full) {
             return Ok(Cut {
@@ -865,8 +1007,12 @@ impl NamespaceRun<'_> {
                 deferred: false,
                 held: Vec::new(),
                 held_events: 0,
+                corrected,
             });
         }
+        // SEAM-02 INV-DM-24: (S4.20 P2-5) a correction with no lent ID left holds its interval until the next tick's
+        // batch, as a hold (one WARN per interval), never a derived ID
+        let short = corrections_needed(&full, &corrected) > avail_corr;
         let deferred = full.gaps.len() > avail || !full.reconciliations.is_empty();
         if !full.reconciliations.is_empty() {
             tracing::warn!(
@@ -903,7 +1049,7 @@ impl NamespaceRun<'_> {
         let held: Vec<u64> = full
             .intervals
             .keys()
-            .filter(|i| closed.contains(i))
+            .filter(|i| closed.contains(i) || (short && corrected.contains(i)))
             .copied()
             .collect();
         let held_events = if held.is_empty() {
@@ -916,6 +1062,7 @@ impl NamespaceRun<'_> {
             deferred,
             held,
             held_events,
+            corrected,
         })
     }
 
@@ -947,16 +1094,6 @@ impl NamespaceRun<'_> {
             out.insert(*start, StatusRow { key, stored });
         }
         Ok(out)
-    }
-
-    /// The intervals of `starts` whose row holds intake's evidence.
-    fn closed_intervals(&self, starts: &BTreeSet<u64>) -> Result<BTreeSet<u64>, Halt> {
-        Ok(self
-            .read_status(starts)?
-            .into_iter()
-            .filter(|(_, r)| r.stored.as_ref().is_some_and(|(s, _)| self.holds(s)))
-            .map(|(i, _)| i)
-            .collect())
     }
 
     /// A Closed or ClosedWithGaps row holds intake's evidence, except a development-clock closure on production time.
@@ -1052,7 +1189,7 @@ impl NamespaceRun<'_> {
                 provider = "cp-023",
                 interval_start_ms = *start,
                 held_events = *events,
-                "billing intake: evidence for a closed interval is held at its cursor (no UsageCorrection yet)"
+                "billing intake: evidence for a closed interval is held at its cursor (no lent UsageCorrection ID left this tick, or a development-clock closure off production time)"
             );
         }
     }
@@ -1063,7 +1200,8 @@ impl NamespaceRun<'_> {
         part: u16,
         plan: &Plan,
         stored: &StoredCursors,
-        gap_ids: &mut Vec<[u8; 16]>,
+        (gap_ids, corr_ids): (&mut Vec<[u8; 16]>, &mut Vec<[u8; 16]>),
+        corrected: &BTreeSet<u64>,
     ) -> Result<Vec<Group>, Halt> {
         let mut by_producer: BTreeMap<ProducerId, Group> = BTreeMap::new();
         let mut tail = Group::default();
@@ -1119,8 +1257,23 @@ impl NamespaceRun<'_> {
                 let k = records::row_key(r).map_err(|_| Halt::Failed("a batch row"))?;
                 let q = Quantity::parse_canonical(&r.quantity)
                     .map_err(|_| Halt::Failed("a batch quantity"))?;
-                add_usage(&mut g.usage, k, q, r.level_delta)?;
                 add_usage(&mut total, k, q, r.level_delta)?;
+                if !corrected.contains(&r.interval_start_ms) {
+                    add_usage(&mut g.usage, k, q, r.level_delta)?;
+                    continue;
+                }
+                // SEAM-25 INV-BIL-32: (S4.20 P2-5, §3.12.3) a production-closed interval's row is never edited: the
+                // series' delta becomes one linked UsageCorrection, in this cursor's group (its CAS's commit)
+                if !nonzero(r) {
+                    continue;
+                }
+                // SEAM-02 INV-DM-24: the correction's ID is one the host's kernel lent to this tick, never derived
+                if corr_ids.is_empty() {
+                    return Err(Halt::Failed("a correction without a lent ID"));
+                }
+                let id = corr_ids.remove(0);
+                g.push(self.correction_write(id, r, key, batch, part)?);
+                g.corrected.insert(r.interval_start_ms);
             }
             let body = records::encode_usage_batch(&b)
                 .map_err(|_| Halt::Failed("a UsageBatch over its bound"))?;
@@ -1178,8 +1331,10 @@ impl NamespaceRun<'_> {
         plan: &Plan,
         stored: &StoredCursors,
         gap_ids: &mut Vec<[u8; 16]>,
+        corr_ids: &mut Vec<[u8; 16]>,
+        corrected: &BTreeSet<u64>,
     ) -> Result<(), Halt> {
-        let groups = self.groups(part, plan, stored, gap_ids)?;
+        let groups = self.groups(part, plan, stored, (gap_ids, corr_ids), corrected)?;
         // pack in order: a group never splits, and the last (the partition's, with the ack) closes the last commit
         let mut commits: Vec<Group> = Vec::new();
         let mut open = Group::default();
@@ -1211,6 +1366,7 @@ impl NamespaceRun<'_> {
             }
             open.bytes = open.bytes.saturating_add(g.bytes);
             open.writes.extend(g.writes);
+            open.corrected.extend(g.corrected);
             for (k, (q, l)) in g.usage {
                 add_usage(&mut open.usage, k, q, l)?;
             }
@@ -1258,7 +1414,19 @@ impl NamespaceRun<'_> {
         }
         // SEAM-25 INV-BIL-32: the 0x17 row of each interval this commit applies to, in the cursor CAS's transaction
         let starts: BTreeSet<u64> = c.usage.keys().map(|k| k.interval_start_ms).collect();
-        for (start, row) in self.read_status(&starts)? {
+        let all: BTreeSet<u64> = starts.union(&c.corrected).copied().collect();
+        for (start, row) in self.read_status(&all)? {
+            if c.corrected.contains(&start) {
+                // SEAM-25 INV-BIL-32: (S4.20 P2-5, condition (5)) a correction is written only for an interval this
+                // tick has just read production-closed (correction_allowed: monotonic, so no race); Open, Closing, a
+                // development-clock closure or an absent row refuses the whole commit, and no correction is written
+                if !correction_allowed(row.stored.as_ref().map(|(s, _)| s)) {
+                    return Err(Halt::Failed(
+                        "a correction for an interval that is not production-closed",
+                    ));
+                }
+                continue;
+            }
             let unq = unqualified.get(&start).copied().unwrap_or(false);
             if let Some(w) = self.status_write(&row, unq)? {
                 writes.push(w);
