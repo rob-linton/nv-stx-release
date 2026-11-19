@@ -9,7 +9,9 @@
 //!   classes a subset of the row's pin (empty = the pin), `limit` `1..=1000`, `max_bytes` 128 KiB..=4 MiB. The read runs
 //!   under the namespace's read-only `OutboxScan` scope, from a kernel grant minted for this dispatch (A1): partition by
 //!   partition, the events after the consumer row's `acked_order` (`GuardedTxn::outbox_consumer_after`; a partition
-//!   with no row is skipped), until a bound stops it.
+//!   with no row is skipped), until a bound stops it. A partition whose retained events start past the cursor with
+//!   nothing retained at or below it (`MD_FEED_GAP`) is answered `feed_gap`, except for a class-held consumer of the
+//!   retention trim (`exec::metering_consumer::HELD`), which resumes at its first retained event ([`held_resume`]).
 //! - `outbox.consumer_ack` and `records.commit`: one transaction under the `ProviderOwnedRecords` scope (purpose 47)
 //!   of a kernel grant minted for the origin provider and this dispatch, capped at 5 s (B1). A commit carries at most
 //!   256 writes and 4 MiB of keys and values (B2); every write names a [`FAMILIES`] row of the origin provider, is
@@ -732,6 +734,55 @@ pub(crate) async fn read_pages<M: MetadataAuthority>(
     read
 }
 
+/// The class `consumer` holds the retention trim for (`exec::metering_consumer::HELD`), when this read serves it that
+/// one class only (`served`, the row's registration narrowed by the request); `None` for every other consumer, and for
+/// a held one served any other class, so only a read the trim's class hold covers takes [`held_resume`].
+fn held_class(consumer: &str, served: &[EventClass]) -> Option<EventClass> {
+    let (_, class) = crate::exec::metering_consumer::HELD
+        .iter()
+        .find(|(id, _)| *id == consumer)?;
+    (!served.is_empty() && served.iter().all(|c| c == class)).then_some(*class)
+}
+
+/// A class-held consumer's read past a trimmed prefix (`MD_FEED_GAP`, S4.20 review H1): the partition's retained run
+/// from its first event past `acked` (CP-019's `outbox_from`, `from = acked + 1`, the same partition range under the
+/// same scope), answered as an ordinary page with no `feed_gap`.
+///
+/// SEAM-25 INV-BIL-04 SEAM-03 INV-MD-31: no evidence is missing from the skipped orders. Object-io `trim_outbox`, the
+/// only deleter of OutboxEvent `0x70` rows, takes this consumer in its class-held set (storage `exec::reclaim`'s
+/// `trim`, every build) and stops at the first event of the held class past the consumer's cursor (no row: cursor 0),
+/// so every event it deleted past `acked` was of another class: events this read would have passed over unserved
+/// anyway. Answering `feed_gap` instead would leave the cursor, the ack and the trim's hold where they are, and the
+/// outbox would grow without bound. One WARN per skip names the consumer, the partition and the skipped orders.
+async fn held_resume<T: GuardedTxn>(
+    t: &mut T,
+    consumer: &str,
+    partition: u16,
+    acked: u64,
+    limit: u32,
+) -> Result<
+    Vec<(
+        nv_stx_metadata::authority::OutboxEventKey,
+        nv_stx_metadata::records::outbox::OutboxEvent,
+    )>,
+    Failure,
+> {
+    let from = acked.saturating_add(1);
+    let run = t.outbox_from(partition, from, limit).await?;
+    if let Some((k, _)) = run.first() {
+        tracing::warn!(
+            consumer,
+            partition,
+            skipped_from = from,
+            skipped_through = k.commit_order.saturating_sub(1),
+            first_retained = k.commit_order,
+            "provider consumer read: a class-held consumer resumes at the first retained event past a trimmed prefix \
+             of other classes"
+        );
+    }
+    Ok(run)
+}
+
 async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerReadAnswer, Failure> {
     let (mut events_left, mut bytes_left) = (r.limit, r.max_bytes);
     let mut partitions = Vec::new();
@@ -764,6 +815,9 @@ async fn read_in<T: GuardedTxn>(t: &mut T, r: &CheckedRead) -> Result<ConsumerRe
         let limit = events_left.min(MAX_OUTBOX_READ);
         let run = match t.outbox_after(partition, acked, limit).await {
             Ok(run) => run,
+            Err(e) if e.code() == md::MD_FEED_GAP && held_class(r.consumer, &served).is_some() => {
+                held_resume(t, r.consumer, partition, acked, limit).await?
+            }
             Err(e) if e.code() == md::MD_FEED_GAP => {
                 tracing::warn!(
                     partition,

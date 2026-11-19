@@ -403,3 +403,113 @@ fn the_metering_consumer_never_holds_another_class() {
     assert_eq!(trim(&mem, &r, NOW), 1);
     assert!(retained(&mem).is_empty());
 }
+
+/// S4.20 review H1 ALLOW: `cp023.metering` registered at 0 by the product start, other-class events 1..=3 trimmed
+/// ahead of its evidence at 4 and 5. Its read resumes at the first retained event with no `feed_gap` and one WARN
+/// naming the skipped orders, loses no evidence, and its ack at 5 releases the trim, which then removes 4 and 5.
+#[test]
+fn s420_h1_the_metering_consumer_resumes_past_a_trimmed_prefix_of_other_classes_and_loses_no_evidence()
+ {
+    use crate::scc_metadata::provider_records::mem_ops::{MemOps, OneNamespace, tick_request};
+    use crate::scc_metadata::provider_records::{OP_CONSUMER_ACK, OP_CONSUMER_READ};
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    let c = ctx();
+    let mut ops = MemOps::new(&mem, OneNamespace::active(*c.scope()));
+    ops.register();
+    for o in 1..=3 {
+        event_of(&mem, o, OLD, EventClass::ObjectCommitted);
+    }
+    for o in 4..=5 {
+        event_of(&mem, o, OLD, EventClass::MeteringEvidence);
+    }
+    ops.set_head(P, 6);
+    cursor(&mem, SEALER, 5);
+    cursor(&mem, RECLAIM_CONSUMER, 5);
+    // the trim passes the other classes and holds at the first unread evidence
+    assert_eq!(trim(&mem, &r, NOW), 3);
+    assert_eq!(retained(&mem), vec![4, 5]);
+    let (a, log) = crate::exec::tests::captured(|| {
+        ops.dispatch(&tick_request(
+            OP_CONSUMER_READ,
+            *c.scope(),
+            &serde_json::json!({"consumer": METERING, "classes": ["metering.evidence"], "limit": 100,
+                "max_bytes": 1_048_576}),
+        ))
+    });
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    let answer: nv_stx_mgmt_api::provider_records::ConsumerReadAnswer =
+        serde_json::from_slice(&a.body).unwrap();
+    assert!(answer.partitions.iter().all(|p| !p.feed_gap));
+    let page = answer.partitions.iter().find(|p| p.partition == P).unwrap();
+    assert_eq!((page.acked_order, page.through, page.more), (0, 5, false));
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|e| (e.commit_order, e.class.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(4, "metering.evidence"), (5, "metering.evidence")]
+    );
+    let warns: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("class-held consumer resumes"))
+        .collect();
+    assert_eq!(warns.len(), 1, "{log}");
+    assert!(
+        warns[0].starts_with("WARN")
+            && warns[0].contains("cp023.metering")
+            && warns[0].contains(&format!("partition={P} "))
+            && warns[0].contains("skipped_from=1 skipped_through=3 first_retained=4"),
+        "{log}"
+    );
+    // CP-023 acks the page's end; the trim then removes the evidence it read
+    let a = ops.dispatch(&tick_request(
+        OP_CONSUMER_ACK,
+        *c.scope(),
+        &serde_json::json!({"consumer": METERING, "partition": P, "order": 5}),
+    ));
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert!(retained(&mem).is_empty());
+}
+
+/// S4.20 review H1 DENY (the gap semantics stay for everyone else): in the same layout (evidence at 4 and 5 retained,
+/// 1..=3 trimmed), a consumer outside the trim's class-held set, and the held consumer itself when its read is not
+/// narrowed to its one class, are still answered `feed_gap` with no events and the cursor where it was.
+#[test]
+fn s420_h1_deny_a_consumer_the_trim_does_not_class_hold_still_meets_the_feed_gap() {
+    use crate::scc_metadata::provider_records::{CheckedRead, read_pages};
+    let mem = Mem::default();
+    let c = ctx();
+    for o in 4..=5 {
+        event_of(&mem, o, OLD, EventClass::MeteringEvidence);
+    }
+    let read = |consumer: &'static str, classes: Vec<EventClass>| {
+        let r = CheckedRead {
+            consumer,
+            classes,
+            limit: 100,
+            max_bytes: 1 << 20,
+            start: P,
+        };
+        block_on(read_pages(&mem, &scope(&c), &r)).unwrap()
+    };
+    // a mandatory consumer that is not class-held (no class filter: every class)
+    cursor(&mem, SEALER, 0);
+    // the held consumer with a row of every class (the helper writes no class filter) and a read of every class
+    cursor(&mem, METERING, 0);
+    for (consumer, classes) in [
+        (SEALER, vec![EventClass::MeteringEvidence]),
+        (SEALER, Vec::new()),
+        (METERING, Vec::new()),
+    ] {
+        let answer = read(consumer, classes);
+        let page = answer.partitions.iter().find(|p| p.partition == P).unwrap();
+        assert!(page.feed_gap, "{consumer}");
+        assert!(page.events.is_empty(), "{consumer}");
+        assert_eq!((page.acked_order, page.through), (0, 0), "{consumer}");
+    }
+    assert_eq!(retained(&mem), vec![4, 5]);
+}

@@ -133,6 +133,13 @@ impl Model {
         events.push((order, payload));
     }
 
+    /// An event at `order`, past every one retained in the partition: the orders before it were trimmed.
+    fn push_at(&mut self, ns: [u8; 16], partition: u16, order: u64, payload: Vec<u8>) {
+        let events = self.outbox.entry((ns, partition)).or_default();
+        assert!(events.last().is_none_or(|(o, _)| *o < order));
+        events.push((order, payload));
+    }
+
     /// The rows of `family`.
     fn family(&self, family: u8) -> Vec<(&Vec<u8>, &Row)> {
         self.rows
@@ -761,6 +768,31 @@ fn p1b3b2_a_feed_gap_is_left_open_and_the_other_partitions_advance() {
     assert_eq!(m.acked.get(&(NA, 1)), None);
     assert_eq!(m.cursor(TA, NA, 0), Some(1));
     assert!(m.gap_ids().is_empty());
+}
+
+/// S4.20 review H1: a partition whose first retained evidence lies past order 1 (other-class events 1..=3 trimmed
+/// ahead of it, storage's class-held resume) is planned and acked like any other: the cursor and the ack move to its
+/// last order, and no gap is recorded, because nothing of the consumer's class is missing.
+#[test]
+fn s420_h1_a_partition_whose_first_retained_order_is_past_1_advances_the_cursor_and_acks() {
+    let f = fake_with(&[(TA, NA)]);
+    {
+        let mut m = f.m.borrow_mut();
+        m.push_at(NA, 1, 4, lifecycle(100));
+        m.push_at(NA, 1, 5, lifecycle(50));
+    }
+    let r = run(&f, &mut intake(), &lent(1, 16));
+    assert_eq!((r.feed_gaps, r.events, r.conflicts), (0, 2, 0));
+    let m = f.m.borrow();
+    assert_eq!(m.cursor(TA, NA, 1), Some(5));
+    assert_eq!(m.acked.get(&(NA, 1)), Some(&5));
+    assert!(m.gap_ids().is_empty());
+    assert!(m.commits.iter().all(|c| c.ack.is_some()));
+    // a second tick over nothing new changes nothing
+    drop(m);
+    let again = run(&f, &mut intake(), &lent(2, 16));
+    assert_eq!((again.events, again.committed), (0, 0));
+    assert_eq!(f.m.borrow().acked.get(&(NA, 1)), Some(&5));
 }
 
 /// The tick's lent IDs are the body's kind-0x009B entries only; another kind, a zero or malformed ID, and an empty or

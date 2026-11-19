@@ -13,8 +13,11 @@
 //!      kept with its revision;
 //!    - `outbox.consumer_read` (classes `[metering.evidence]`, at most 1000 events and 1 MiB);
 //!    - per partition page, in order: a [`Batch`] of that one partition, its [`Cursors`] and `plan_batch` with the
-//!      interval; then the plan's commits (below). A page with `feed_gap` is warned and left open: the read answers
-//!      no resume point past the trim, so no cursor can move past it with its GapRecord (P1b-3c).
+//!      interval; then the plan's commits (below). Storage never answers `cp023.metering` a `feed_gap` (S4.20 review
+//!      H1): the trim holds its class, so past a trimmed prefix of other classes its read resumes at the first
+//!      retained event, and a page whose first event lies past the cursor is planned and acked like any other. A
+//!      page with `feed_gap` is a defensive path only: warned (one WARN per partition per tick, no retry loop inside
+//!      the tick) and left open, since the read answers no resume point to move a cursor to with its GapRecord.
 //! 3. One INFO with namespaces, events, commits and conflicts. No audit row (the nested writes are the dispatch
 //!    audit path's, condition 2).
 //!
@@ -658,8 +661,11 @@ impl NamespaceRun<'_> {
     ) -> Result<(), Halt> {
         let part = page.partition;
         if page.feed_gap {
-            // SEAM-25 INV-BIL-04: the trim left no resume point past it, so no cursor can move past it with its
-            // GapRecord in the same commit; it stays open (and visible) until storage answers one (P1b-3c)
+            // SEAM-25 INV-BIL-04: defensive only (S4.20 review H1): storage resumes this consumer at its first retained
+            // event instead of answering feed_gap, because the trim never deletes its unacked class. Should one arrive,
+            // it names no resume point, so no cursor can move past it with its GapRecord in the same commit: it stays
+            // open and visible, one WARN per partition per tick, and the tick goes on with the other partitions
+            // (nothing loops on it within a tick, and the next tick reads it afresh)
             self.report.feed_gaps = self.report.feed_gaps.saturating_add(1);
             tracing::warn!(
                 provider = "cp-023",
