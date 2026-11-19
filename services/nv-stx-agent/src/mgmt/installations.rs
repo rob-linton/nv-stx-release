@@ -1289,28 +1289,55 @@ fn latest_op(frames: &[Frame], target: &str) -> Option<OperationRecord> {
     last
 }
 
-/// The `0x8032` records in journal order with their frame index; `Err` when one does not decode (fail closed).
+/// The `0x8032` records in journal order with their frame index; `Err` when one does not decode (fail closed). A
+/// record naming a provider this core does not host (well formed in every other rule: a newer core's, field row 43r3)
+/// is left out, so it is never listed, viewed, reconciled or activated; [`indexed_records_and_unknown`] keeps it.
 pub(crate) fn indexed_records(
     frames: &[Frame],
 ) -> Result<Vec<(usize, InstallationRecord)>, ErrorCode> {
-    frames
+    indexed_records_and_unknown(frames).map(|(known, _)| known)
+}
+
+/// [`indexed_records`], plus the records it leaves out because they name a provider this core does not host, with
+/// their frame index: for a reader that must still see what they reference (a staged release they pin).
+pub(crate) fn indexed_records_and_unknown(frames: &[Frame]) -> Result<IndexedRecords, ErrorCode> {
+    let mut known = Vec::new();
+    let mut unknown = Vec::new();
+    for (i, f) in frames
         .iter()
         .enumerate()
         .filter(|(_, f)| f.record_type == irec::RECORD_TYPE)
-        .map(|(i, f)| {
-            irec::decode(&f.payload, f.payload_version)
-                .map(|r| (i, r))
-                .map_err(|e| {
-                    tracing::warn!(
-                        f.seq = f.seq,
-                        error = e.class(),
-                        "installations: a 0x8032 record does not decode"
-                    );
-                    err::ERR_DEPENDENCY_UNAVAILABLE
-                })
-        })
-        .collect()
+    {
+        match irec::decode_classified(&f.payload, f.payload_version) {
+            Ok(irec::Decoded::Known(r)) => known.push((i, r)),
+            // SEAM-19 INV-DEP-62: a provider this core does not host is kept unread, never hosted or activated
+            Ok(irec::Decoded::UnknownInstance(u)) => {
+                tracing::warn!(
+                    f.seq = f.seq,
+                    instance = %u.instance,
+                    "installations: a 0x8032 record names a provider this core does not host; kept unread"
+                );
+                unknown.push((i, u));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    f.seq = f.seq,
+                    error = e.class(),
+                    "installations: a 0x8032 record does not decode"
+                );
+                return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+            }
+        }
+    }
+    Ok((known, unknown))
 }
+
+/// [`indexed_records_and_unknown`]'s answer: the records of this core's providers and plugins, and those naming a
+/// provider it does not host, each with its frame index, in journal order.
+pub(crate) type IndexedRecords = (
+    Vec<(usize, InstallationRecord)>,
+    Vec<(usize, irec::UnknownInstanceRecord)>,
+);
 
 /// The installation that holds `instance` now, with its generation (S2.2 task 5d-a): the one with the instance's
 /// highest-generation `active` record (the later one on a tie); `None` when none was ever active. One implementation,

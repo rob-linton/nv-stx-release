@@ -12,6 +12,7 @@ use nv_stx_mgmt_api::installation::{
 };
 use nv_stx_telemetry::audit::kinds;
 use nv_stx_telemetry::audit::proto::audit_details::Details;
+use nv_stx_types::id::InstallationId;
 
 use super::*;
 
@@ -240,13 +241,84 @@ fn create(h: &Arc<ClaimHost>, token: &str, key: &str, body: &[u8]) -> (u16, Stri
     )
 }
 
-/// The journal's `0x8032` records, in order.
+/// The journal's `0x8032` records, in order (a record naming a provider this core does not host, which only the
+/// field row 43r3 tests journal, is left out, as the store leaves it out; any other refusal panics).
 fn installs(h: &Arc<ClaimHost>) -> Vec<InstallationRecord> {
     journal_frames(h)
         .iter()
         .filter(|f| f.record_type == irec::RECORD_TYPE)
-        .map(|f| irec::decode(&f.payload, f.payload_version).unwrap())
+        .filter_map(
+            |f| match irec::decode_classified(&f.payload, f.payload_version).unwrap() {
+                irec::Decoded::Known(r) => Some(r),
+                irec::Decoded::UnknownInstance(_) => None,
+            },
+        )
         .collect()
+}
+
+/// Field row 43r3: the `0x8032` payload of installation `[id; 16]` in `state` at `generation` of `artifact`, well formed
+/// in every rule, whose key 2 names `nvi-99`, a provider a newer core hosts and this one does not. Written by encoding
+/// the same record for `cp-023` and renaming the one tstr of the same length, so no codec of this build produces it.
+fn unknown_instance_payload(
+    id: u8,
+    state: InstallationState,
+    generation: u64,
+    artifact: &ArtifactDigest,
+) -> Vec<u8> {
+    let rec = InstallationRecord {
+        installation_id: InstallationId::from_bytes([id; 16]).unwrap(),
+        instance: irec::Instance::Hosted("cp-023".parse().unwrap()),
+        artifact: artifact.0,
+        generation,
+        state,
+        dep_code: None,
+        floor: None,
+        desired: irec::DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    let known = irec::encode(&rec).unwrap();
+    let (from, to) = (b"\x66cp-023", b"\x66nvi-99");
+    let at: Vec<usize> = known
+        .windows(from.len())
+        .enumerate()
+        .filter(|(_, w)| *w == &from[..])
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1, "one instance tstr");
+    let mut out = known;
+    out.splice(at[0]..at[0] + to.len(), to.iter().copied());
+    assert_eq!(
+        irec::decode(&out, irec::PAYLOAD_VERSION),
+        Err(irec::RecordError::UnknownInstance)
+    );
+    out
+}
+
+/// Appends the [`unknown_instance_payload`]s `(id, state, generation)` of `artifact` to `h`'s journal, one batch.
+fn journal_unknown(
+    h: &Arc<ClaimHost>,
+    artifact: &ArtifactDigest,
+    recs: &[(u8, InstallationState, u64)],
+) {
+    let batch: Vec<_> = recs
+        .iter()
+        .map(|(id, state, generation)| {
+            (
+                irec::RECORD_TYPE,
+                irec::PAYLOAD_VERSION,
+                unknown_instance_payload(*id, *state, *generation, artifact),
+            )
+        })
+        .collect();
+    h.packages
+        .as_ref()
+        .unwrap()
+        .journal
+        .lock()
+        .unwrap()
+        .append_batch(&batch)
+        .unwrap();
 }
 
 /// The `ext.installation.*` audit records' (kind, details code), in order.

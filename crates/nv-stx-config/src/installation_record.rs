@@ -105,6 +105,15 @@
 //! frame with key 2 `"plugin"`) or as [`RecordError::UnknownPayloadVersion`]`(5)` before reading a byte; its journal
 //! store then opens `ReadOnly`, never unclaimed and never skipping the frame, until compaction drops it.
 //!
+//! **Unknown instance** (field row 43r3, 19 November 2026): a newer core's compiled `HOSTABLE_PROVIDERS` list can name
+//! a provider an older core's lacks (`nvi-11-bmc`), so one such record made the older core's whole installation store
+//! unreadable. A record whose key 2 is a tstr in the instance name grammar (`^[a-z0-9][a-z0-9-]{0,31}$`,
+//! [`crate::provider_desired::is_instance_name`]), is not `"plugin"` and is not in the compiled list, and which passes
+//! every other rule of its version (shape, key table, field and record rules, checked as for a provider record), is
+//! [`RecordError::UnknownInstance`] from [`decode`] and [`Decoded::UnknownInstance`] from [`decode_classified`]: a reader
+//! may skip it, and never hosts it (INV-DEP-62). Any other defect in the same record keeps its own refusal, and a name
+//! outside the grammar, a non-tstr key 2, or `"plugin"` in versions 1 and 2 stays [`RecordError::Rule`].
+//!
 //! The golden vectors come from the independent reference `tools/fixture-ref/installation_record_ref.py`, never from
 //! this codec (CT-DEP-76's method).
 
@@ -112,6 +121,7 @@ use nv_stx_dcbor::{DValue, DcborError, MAX_CAP};
 use nv_stx_types::id::{InstallationId, PrincipalId};
 
 use crate::helper::{HostedInstance, MAX_GENERATION};
+use crate::provider_desired::is_instance_name;
 
 /// Key 2's literal in a plugin installation's record (payload versions 3, 4 and 5 only): the record names no hosted
 /// instance.
@@ -471,6 +481,11 @@ pub enum RecordError {
     UnknownPayloadVersion(u16),
     /// A payload rule is broken; the text names it.
     Rule(&'static str),
+    /// A record that is well formed in every rule but one: key 2 is a provider instance name
+    /// (`^[a-z0-9][a-z0-9-]{0,31}$`, never `"plugin"`) this build's compiled `HOSTABLE_PROVIDERS` list lacks, as a newer
+    /// core writes (module doc, "Unknown instance"). [`decode_classified`] returns the record as
+    /// [`Decoded::UnknownInstance`]; [`decode`] refuses it with this.
+    UnknownInstance,
 }
 
 impl RecordError {
@@ -487,6 +502,7 @@ impl RecordError {
             RecordError::PluginState => "PluginState",
             RecordError::UnknownPayloadVersion(_) => "UnknownPayloadVersion",
             RecordError::Rule(_) => "Rule",
+            RecordError::UnknownInstance => "UnknownInstance",
         }
     }
 }
@@ -520,6 +536,10 @@ impl std::fmt::Display for RecordError {
                 write!(f, "0x8032 payload: unknown payload_version {v}")
             }
             RecordError::Rule(r) => write!(f, "0x8032 payload: {r}"),
+            RecordError::UnknownInstance => write!(
+                f,
+                "0x8032 payload: the instance is a provider this build does not host"
+            ),
         }
     }
 }
@@ -548,6 +568,42 @@ const K_REASON: u64 = 25;
 /// As [`decode_up_to`].
 pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, RecordError> {
     decode_up_to(bytes, payload_version, PAYLOAD_VERSION_PLUGIN)
+}
+
+/// The fields a reader may keep of a record whose one defect is a hosted instance this build does not host
+/// ([`RecordError::UnknownInstance`]; module doc, "Unknown instance"). Never an [`InstallationRecord`]: nothing built
+/// from it can name, start or activate a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownInstanceRecord {
+    /// Key 1.
+    pub installation_id: InstallationId,
+    /// Key 2: the name as stored, within the instance name grammar
+    /// ([`crate::provider_desired::is_instance_name`]), never `"plugin"`.
+    pub instance: String,
+    /// Key 3: the release's `ArtifactDigest` bytes.
+    pub artifact: [u8; 32],
+    /// Key 4.
+    pub generation: u64,
+    /// Key 5.
+    pub state: InstallationState,
+}
+
+/// A decoded `0x8032` payload: a record of this build, or one naming a provider it does not host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decoded {
+    /// A record [`decode`] returns.
+    Known(InstallationRecord),
+    /// A record well formed in every rule whose key 2 names a provider instance this build's compiled list lacks.
+    UnknownInstance(UnknownInstanceRecord),
+}
+
+/// Decodes a `0x8032` payload as [`decode`] does, except that a record whose only defect is a hosted instance outside
+/// this build's compiled list is [`Decoded::UnknownInstance`] rather than [`RecordError::UnknownInstance`].
+///
+/// # Errors
+/// As [`decode_up_to`], never [`RecordError::UnknownInstance`].
+pub fn decode_classified(bytes: &[u8], payload_version: u16) -> Result<Decoded, RecordError> {
+    decode_inner(bytes, payload_version, PAYLOAD_VERSION_PLUGIN)
 }
 
 /// Whether `key` is in the top-level key table of `payload_version` (1..7; 1..8; 1..8 and 20..24; 1..8 and 20..25;
@@ -596,12 +652,26 @@ fn v5_shape_ok<'a>(field: impl Fn(u64) -> Option<&'a DValue> + Copy) -> bool {
 /// removal shape ([`v3_shape_ok`]); [`RecordError::RevokedShape`] for a version-4 frame outside the revoked shape
 /// ([`v4_shape_ok`]); [`RecordError::VersionShape`] for a version-5 frame outside the plugin shape ([`v5_shape_ok`]);
 /// otherwise [`RecordError::Rule`] for the first field rule broken, or [`RecordError::PluginState`]
-/// ([`InstallationRecord::validate`]).
+/// ([`InstallationRecord::validate`]); [`RecordError::UnknownInstance`] for a record that passes every one of those
+/// but names a provider instance this build does not host.
 pub fn decode_up_to(
     bytes: &[u8],
     payload_version: u16,
     max_version: u16,
 ) -> Result<InstallationRecord, RecordError> {
+    match decode_inner(bytes, payload_version, max_version)? {
+        Decoded::Known(record) => Ok(record),
+        // SEAM-19 INV-DEP-62: a provider this build does not host is never decoded as one it does
+        Decoded::UnknownInstance(_) => Err(RecordError::UnknownInstance),
+    }
+}
+
+/// [`decode_up_to`]'s body, keeping an unknown-instance record's fields.
+fn decode_inner(
+    bytes: &[u8],
+    payload_version: u16,
+    max_version: u16,
+) -> Result<Decoded, RecordError> {
     // SEAM-19 INV-DEP-62: an unknown payload_version is a typed refusal, before any byte is parsed
     if !(PAYLOAD_VERSION..=max_version.min(PAYLOAD_VERSION_PLUGIN)).contains(&payload_version) {
         return Err(RecordError::UnknownPayloadVersion(payload_version));
@@ -648,6 +718,8 @@ pub fn decode_up_to(
         return Err(RecordError::DesiredShape);
     }
     let need = |key: u64, what: &'static str| field(key).ok_or(RecordError::Rule(what));
+    // key 2's text when it names a provider this build does not host (module doc, "Unknown instance")
+    let mut unknown: Option<String> = None;
 
     let record = InstallationRecord {
         // SEAM-19 INV-DEP-62: installation_id is an InstallationId, so an all-zero one is refused (SEAM-02 INV-DM-24)
@@ -663,11 +735,16 @@ pub fn decode_up_to(
             {
                 Instance::Plugin
             }
-            // SEAM-19 INV-DEP-62: the instance is an entry of the compiled hostable list, never free text or a path
-            DValue::Text(t) => Instance::Hosted(
-                t.parse::<HostedInstance>()
-                    .map_err(|_| RecordError::Rule("instance is not a hostable provider"))?,
-            ),
+            DValue::Text(t) => match t.parse::<HostedInstance>() {
+                Ok(h) => Instance::Hosted(h),
+                // SEAM-19 INV-DEP-62: a grammatical name outside the compiled list is kept unread, never hosted
+                Err(_) if t != PLUGIN_INSTANCE && is_instance_name(t) => {
+                    unknown = Some(t.clone());
+                    Instance::Hosted(stand_in()?)
+                }
+                // SEAM-19 INV-DEP-62: the instance is an entry of the compiled hostable list, never free text or a path
+                Err(_) => return Err(RecordError::Rule("instance is not a hostable provider")),
+            },
             _ => return Err(RecordError::Rule("instance is not a tstr")),
         },
         artifact: fixed(
@@ -728,7 +805,26 @@ pub fn decode_up_to(
         },
     };
     record.validate()?;
-    Ok(record)
+    // SEAM-19 INV-DEP-62: an unknown instance is reported only after every other rule passed, never as a record
+    Ok(match unknown {
+        None => Decoded::Known(record),
+        Some(instance) => Decoded::UnknownInstance(UnknownInstanceRecord {
+            installation_id: record.installation_id,
+            instance,
+            artifact: record.artifact,
+            generation: record.generation,
+            state: record.state,
+        }),
+    })
+}
+
+/// The hosted instance an unknown-instance record's rules are checked under: [`InstallationRecord::validate`] reads key
+/// 2 only as "a provider, not a plugin", alike for every entry of the compiled list. It never leaves [`decode_inner`].
+fn stand_in() -> Result<HostedInstance, RecordError> {
+    crate::bootstrap::HOSTABLE_PROVIDERS
+        .iter()
+        .find_map(|i| i.parse().ok())
+        .ok_or(RecordError::Rule("instance is not a hostable provider"))
 }
 
 /// Whether a version-4 frame (its top-level `field`s) has the revoked record's exact shape (module doc, "Version 4"):

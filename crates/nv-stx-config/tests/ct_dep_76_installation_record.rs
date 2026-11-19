@@ -6,10 +6,11 @@
 
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
 use nv_stx_config::installation_record::{
-    DesiredState, InstallationRecord, InstallationState, Instance, MAX_REASON_BYTES,
+    Decoded, DesiredState, InstallationRecord, InstallationState, Instance, MAX_REASON_BYTES,
     PAYLOAD_VERSION, PAYLOAD_VERSION_DESIRED, PAYLOAD_VERSION_PLUGIN, PAYLOAD_VERSION_REMOVED,
     PAYLOAD_VERSION_REVOKED, PLUGIN_INSTANCE, PLUGIN_REMOVABLE_PRIOR, RECORD_TYPE, RELEASE_KEPT,
-    REMOVABLE_PRIOR, RecordError, Removal, Teardown, decode, decode_up_to, encode, reason_ok,
+    REMOVABLE_PRIOR, RecordError, Removal, Teardown, UnknownInstanceRecord, decode,
+    decode_classified, decode_up_to, encode, reason_ok,
 };
 use nv_stx_types::id::{InstallationId, PrincipalId};
 
@@ -161,8 +162,154 @@ fn ct_dep_76_installation_record_deny_refuse_vectors_by_class() {
     // 37: S2.2 task 5b's desired-disabled-in-v1 and desired-enabled-in-v1 (key 8 is version 2's only); 39: S2.2 task
     // 5d-a's removed-by-in-v1 and removal-in-v1 (keys 20..23 are version 3's only); 42: the SEAM-19 owner's rule (b),
     // one vector per key (removal-key-, release-files- and teardown-in-v1); 43: key 24 (prior-state-in-v1); 47: S2.7
-    // 3e B1 (state 6 exists: state-6 is PluginState, provider-cp-023-installed; state-7; "plugin" in version 1 twice)
-    assert_eq!(n, 47, "refuse vectors read");
+    // 3e B1 (state 6 exists: state-6 is PluginState, provider-cp-023-installed; state-7; "plugin" in version 1 twice);
+    // 51: field row 43r3 (instance-cp-099 is UnknownInstance now; four lines keep another defect's class beside an
+    // unknown name, or a name outside the grammar)
+    assert_eq!(n, 51, "refuse vectors read");
+}
+
+/// `payload` (a `0x8032` map) with key `key` set to `value`, re-encoded through the generic codec, never this one.
+fn with_key(payload: &[u8], key: u64, value: nv_stx_dcbor::DValue) -> Vec<u8> {
+    let nv_stx_dcbor::DValue::Map(mut m) =
+        nv_stx_dcbor::decode(payload, nv_stx_dcbor::MAX_CAP).unwrap()
+    else {
+        panic!("not a map")
+    };
+    for (k, v) in &mut m {
+        if *k == nv_stx_dcbor::DValue::Uint(key) {
+            *v = value.clone();
+        }
+    }
+    nv_stx_dcbor::encode(&nv_stx_dcbor::DValue::Map(m)).unwrap()
+}
+
+fn text(s: &str) -> nv_stx_dcbor::DValue {
+    nv_stx_dcbor::DValue::Text(s.to_owned())
+}
+
+/// Field row 43r3 (SEAM-19 INV-DEP-62). ALLOW: a record well formed in every rule whose key 2 is a grammatical
+/// provider name outside the compiled list (a newer core's) is `UnknownInstance` from `decode` and keeps its fields
+/// from `decode_classified`, in versions 1, 2 and 3 alike; a hosted record is `Decoded::Known`. DENY: the same unknown
+/// name with any other defect keeps that defect's refusal (a 31-byte artifact `Rule`, state 6 `PluginState`, version 5
+/// `VersionShape`, version 3 without its removal keys `RemovalShape`); a non-tstr key 2, a name outside the grammar and
+/// `"plugin"` in versions 1 and 2 stay `Rule`.
+#[test]
+fn s19_unknown_instance_is_distinct_only_when_the_record_is_otherwise_well_formed() {
+    assert_eq!(RecordError::UnknownInstance.class(), "UnknownInstance");
+    let base = InstallationRecord {
+        installation_id: InstallationId::from_bytes([0x21; 16]).unwrap(),
+        instance: Instance::Hosted("cp-020".parse::<HostedInstance>().unwrap()),
+        artifact: [0x5e; 32],
+        generation: 3,
+        state: InstallationState::Active,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    let disabled = InstallationRecord {
+        desired: DesiredState::Disabled,
+        ..base.clone()
+    };
+    let removal = InstallationRecord {
+        state: InstallationState::Removed,
+        removal: Some(Removal {
+            by: PrincipalId::from_bytes([0x51; 16]).unwrap(),
+            key: "ik_remove-install.0001~".to_owned(),
+            teardown: Teardown::Drain,
+            prior: InstallationState::Active,
+        }),
+        ..base.clone()
+    };
+    for r in [&base, &disabled, &removal] {
+        let v = r.payload_version();
+        let known = encode(r).unwrap();
+        assert_eq!(
+            decode_classified(&known, v),
+            Ok(Decoded::Known(r.clone())),
+            "v{v}"
+        );
+        let unknown = with_key(&known, 2, text("nvi-12-new"));
+        assert_eq!(
+            decode(&unknown, v),
+            Err(RecordError::UnknownInstance),
+            "v{v}"
+        );
+        assert_eq!(
+            decode_classified(&unknown, v),
+            Ok(Decoded::UnknownInstance(UnknownInstanceRecord {
+                installation_id: r.installation_id,
+                instance: "nvi-12-new".to_owned(),
+                artifact: r.artifact,
+                generation: r.generation,
+                state: r.state,
+            })),
+            "v{v}"
+        );
+        // DENY: another defect beside the unknown name keeps its own refusal
+        let short = with_key(&unknown, 3, nv_stx_dcbor::DValue::Bytes(vec![0x5e; 31]));
+        assert_eq!(
+            decode_classified(&short, v),
+            Err(RecordError::Rule("artifact is not a 32-byte bstr")),
+            "v{v}"
+        );
+        // DENY: a non-tstr key 2 and a name outside the grammar are no provider names
+        for bad in [
+            nv_stx_dcbor::DValue::Bytes(b"cp-099".to_vec()),
+            nv_stx_dcbor::DValue::Uint(7),
+        ] {
+            assert_eq!(
+                decode_classified(&with_key(&known, 2, bad), v),
+                Err(RecordError::Rule("instance is not a tstr")),
+                "v{v}"
+            );
+        }
+        let too_long = "a".repeat(33);
+        for bad in ["CP-099", "../x", "-cp", "", too_long.as_str(), "cp 099"] {
+            assert_eq!(
+                decode_classified(&with_key(&known, 2, text(bad)), v),
+                Err(RecordError::Rule("instance is not a hostable provider")),
+                "v{v} {bad:?}"
+            );
+        }
+    }
+    // the longest grammatical name (32 bytes) is still a provider name
+    let long = with_key(&encode(&base).unwrap(), 2, text(&"a".repeat(32)));
+    assert_eq!(
+        decode(&long, PAYLOAD_VERSION),
+        Err(RecordError::UnknownInstance)
+    );
+    // DENY: "plugin" in versions 1 and 2 stays the unknown-instance Rule, never skippable
+    for r in [&base, &disabled] {
+        let v = r.payload_version();
+        let plugin = with_key(&encode(r).unwrap(), 2, text(PLUGIN_INSTANCE));
+        assert_eq!(
+            decode_classified(&plugin, v),
+            Err(RecordError::Rule("instance is not a hostable provider")),
+            "v{v}"
+        );
+    }
+    // DENY: a provider record in state 6 keeps PluginState, an unknown name or not
+    let installed = with_key(
+        &with_key(&encode(&base).unwrap(), 5, nv_stx_dcbor::DValue::Uint(6)),
+        2,
+        text("cp-099"),
+    );
+    assert_eq!(
+        decode_classified(&installed, PAYLOAD_VERSION),
+        Err(RecordError::PluginState)
+    );
+    // DENY: version 5 holds only "plugin"; version 3 only a removal: the shape refusals come first
+    let unknown_v1 = with_key(&encode(&base).unwrap(), 2, text("cp-099"));
+    assert_eq!(
+        decode_classified(&unknown_v1, PAYLOAD_VERSION_PLUGIN),
+        Err(RecordError::VersionShape)
+    );
+    assert_eq!(
+        decode_classified(&unknown_v1, PAYLOAD_VERSION_REMOVED),
+        Err(RecordError::RemovalShape)
+    );
 }
 
 /// S2.2 task 5b, PRESERVE: payload version 2 is a record whose desired state is `disabled` (key 8 = 2) in any
