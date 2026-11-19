@@ -24,7 +24,7 @@ use nv_stx_metadata::families::{tuple_id, validate_key};
 use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
 
 use super::*;
-use crate::billing::intake::tests::{StoredRows, intake_written};
+use crate::billing::intake::tests::{StoredRows, closer_steps, intake_written};
 
 const RID: [u8; 16] = [0x41; 16];
 const CLUSTER: [u8; 16] = [0x0c; 16];
@@ -947,6 +947,61 @@ fn s420p26_the_watermark_comes_from_the_closed_rows_not_a_clock() {
         marks.push(json(&r)["watermark_ms"].as_u64());
     }
     assert_eq!(marks, [Some(T0 + 2 * MINUTE); 2]);
+}
+
+/// The SEAM-17 co-owner nv-stx's oracle condition 1 (CT-BIL-10 read side): the closer itself is the oracle. Over the
+/// rows the closer really wrote, step by step (`intake::tests::closer_steps`: first interval not closed;
+/// development_clock closures from the window start; in-order closes; a producer-silent closed_with_gaps close;
+/// development_clock closures past production ones; the production re-close), every window's `watermark_ms` equals the
+/// 0x14 closer cursor's `closed_through_ms` (capped at the window's end), and is absent exactly when the cursor has not
+/// passed the window's start.
+#[test]
+fn s420p26_watermark_equals_the_closer_cursor() {
+    let (steps, tenant, ns) = closer_steps();
+    let mut seen = BTreeSet::new();
+    for step in &steps {
+        for from in [T0, T0 + MINUTE, T0 + 3 * MINUTE, T0 + 4 * MINUTE] {
+            let to = from + 6 * MINUTE;
+            let req = request(
+                tenant,
+                ns,
+                &[("from", from.to_string()), ("to", to.to_string())],
+            );
+            let s = Store {
+                rows: step.rows.clone(),
+                owner: BTreeMap::from([(ns, tenant)]),
+                roots: BTreeSet::from([ROOT]),
+                outer: req.clone(),
+                calls: RefCell::new(Vec::new()),
+                status_keys: RefCell::new(Vec::new()),
+            };
+            let r = route(&req, &s, LedgerInterval::DEVELOPMENT);
+            assert_eq!(
+                r.status,
+                200,
+                "{}: {}",
+                step.name,
+                String::from_utf8_lossy(&r.body)
+            );
+            let expect = step
+                .closed_through_ms
+                .filter(|c| *c > from)
+                .map(|c| c.min(to));
+            assert_eq!(
+                json(&r)["watermark_ms"].as_u64(),
+                expect,
+                "{} from {from}: cursor {:?}",
+                step.name,
+                step.closed_through_ms
+            );
+            seen.insert(expect.is_some());
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        2,
+        "present and absent watermarks both exercised"
+    );
 }
 
 /// Condition 3: a gap-labelled interval carries its count (the GapRecords of that kind overlapping it, by the

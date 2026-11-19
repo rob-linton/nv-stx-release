@@ -37,9 +37,14 @@
 //! - **Answer.** The view's `provisional` is false only when every interval of the window qualifies as above (a window
 //!   of no interval is provisional). `watermark_ms` is the end of the window's leading run of production-closed
 //!   intervals (closed or closed_with_gaps, not development_clock): the closer closes in order and moves its cursor
-//!   only on such closures, so it is the closer cursor as the window sees it, from storage's rows and trusted time,
-//!   never the wall clock; absent when the window's first interval is not production-closed. A row that does not
-//!   decode fails the read (`ERR_INTERNAL`, one ERROR line): a row is never skipped (INV-BIL-04).
+//!   only on such closures, so it is the closer cursor as the window sees it (capped at the window's end), from
+//!   storage's rows and trusted time, never the wall clock (`s420p26_watermark_equals_the_closer_cursor` checks it
+//!   against the 0x14 cursor the closer really writes). Absent means unknown: it is never answered as 0 or as the
+//!   window's start. It is absent when the window's first interval is not production-closed, including when that
+//!   interval's 0x17 row is missing or trimmed although the closer passed it: the derivation fails closed, below the
+//!   cursor, never above it. Its 0x17 read is bounded by the window's interval count (one by-key read of at most
+//!   [`MAX_INTERVALS`] keys), never an unbounded scan. A row that does not decode fails the read (`ERR_INTERNAL`, one
+//!   ERROR line): a row is never skipped (INV-BIL-04).
 
 use std::collections::BTreeMap;
 

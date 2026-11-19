@@ -30,6 +30,8 @@ use super::*;
 
 // S4.20 P2-4: the closer's tests, over this file's fake storage
 mod closer;
+// S4.20 P2-6: the closer run step by step, the usage route's watermark oracle
+pub(crate) use closer::closer_steps;
 
 const TA: [u8; 16] = [0x7A; 16];
 const NA: [u8; 16] = [0x4A; 16];

@@ -556,3 +556,75 @@ fn s420_p2_4_development_clock_closures_are_reclosed_once_on_production_time() {
     assert_eq!(run(&f, &mut i, &lent(4, 16)).closed, 0);
     assert_eq!(f.m.borrow().rows, after, "integrated once");
 }
+
+/// One step of [`closer_steps`]: what it exercised, every stored row after it, and the 0x14 closer cursor's
+/// `closed_through_ms` (`None`: no cursor row yet).
+pub(crate) struct CloserStep {
+    pub(crate) name: &'static str,
+    pub(crate) rows: StoredRows,
+    pub(crate) closed_through_ms: Option<u64>,
+}
+
+fn snap(f: &Fake, name: &'static str) -> CloserStep {
+    let m = f.m.borrow();
+    CloserStep {
+        name,
+        rows: m.rows.clone(),
+        closed_through_ms: m.closer().map(|(c, _)| u64::try_from(c).unwrap()),
+    }
+}
+
+/// (S4.20 P2-6; the SEAM-17 co-owner nv-stx's oracle condition 1) One fixture, `(TA, NA)` at the 60 s development
+/// interval, the closer run for real over it step by step: each step's rows and closer cursor, as the usage route's
+/// oracle test reads them. P1's checkpoint covers `[T0 + 1 min, T0 + 2 min)`, so P1 is silent from `T0 + 2 min`.
+pub(crate) fn closer_steps() -> (Vec<CloserStep>, [u8; 16], [u8; 16]) {
+    let f = fake_with(&[(TA, NA)]);
+    {
+        let mut m = f.m.borrow_mut();
+        m.push(NA, 0, ckpt(E1, 1, 5));
+        m.push(NA, 1, lifecycle(100));
+    }
+    let mut i = intake();
+    let mut steps = Vec::new();
+    // no read time: nothing closes, the window's first interval is open
+    assert_eq!(run(&f, &mut i, &lent(1, 16)).closed, 0);
+    assert_eq!(f.m.borrow().closer(), None);
+    steps.push(snap(&f, "first interval not closed"));
+    // the test clock: development_clock closures from the window start, the cursor guarded at T0, unmoved
+    set_time(&f, barrier(T0 + MS), TimeQuality::TestClock, true);
+    assert_eq!(run(&f, &mut i, &lent(2, 16)).closed, 2);
+    assert!(f.m.borrow().status(T0).unwrap().0.development_clock);
+    steps.push(snap(&f, "development_clock from the window start"));
+    // production time: T0 and T0 + 1 min re-closed in order; T0 + 2 min Closing (P1 incomplete)
+    qualified(&f, barrier(T0 + 2 * MS));
+    assert_eq!(run(&f, &mut i, &lent(3, 16)).closed, 2);
+    assert_eq!(f.m.borrow().closer().map(|(c, _)| c), Some(T0 + 2 * MS));
+    steps.push(snap(&f, "in-order closes"));
+    // past the close delay: T0 + 2 min closed_with_gaps producer-silent, T0 + 3 min deferred (one lent ID)
+    let late = T0 + 3 * MS + nv_stx_billing::ledger::MAX_CLOSE_DELAY_DEVELOPMENT_MS + MS;
+    qualified(&f, late);
+    let r = run(&f, &mut i, &lent(4, 1));
+    assert_eq!((r.closed, r.close_deferred), (1, 1), "{r:?}");
+    {
+        let m = f.m.borrow();
+        let (s, _) = m.status(T0 + 2 * MS).unwrap();
+        assert_eq!(s.state, interval_state::CLOSED_WITH_GAPS);
+        assert!(s.reasons.contains(&close_reason::PRODUCER_SILENT));
+    }
+    steps.push(snap(&f, "closed_with_gaps producer-silent"));
+    // the test clock again: development_clock closures past the production run, the cursor unmoved
+    set_time(&f, late + 2 * MS, TimeQuality::TestClock, true);
+    assert!(run(&f, &mut i, &lent(5, 16)).closed >= 1);
+    {
+        let m = f.m.borrow();
+        assert!(m.status(T0 + 3 * MS).unwrap().0.development_clock);
+        assert_eq!(m.closer().map(|(c, _)| c), Some(T0 + 3 * MS));
+    }
+    steps.push(snap(&f, "development_clock past production closes"));
+    // production re-entry: re-closed in order, the cursor moves past them
+    qualified(&f, late + 2 * MS);
+    assert!(run(&f, &mut i, &lent(6, 16)).closed >= 1);
+    assert!(f.m.borrow().closer().unwrap().0 > T0 + 3 * MS);
+    steps.push(snap(&f, "production re-close"));
+    (steps, TA, NA)
+}

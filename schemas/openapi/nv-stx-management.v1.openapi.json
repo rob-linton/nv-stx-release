@@ -391,7 +391,11 @@
             "maxItems": 256,
             "type": "array"
           },
-          "watermark_ms": { "minimum": 1, "type": "integer" }
+          "watermark_ms": {
+            "description": "The end of the window's leading run of production-closed intervals (closed or closed_with_gaps, not development_clock): the interval closer's cursor (closed_through_ms) as the window sees it, capped at to_ms, derived from the window's IntervalStatus rows and never the wall clock. Absent means unknown: never 0 and never from_ms. It is absent when the window's first interval is not production-closed, including when that interval's IntervalStatus row is missing or trimmed (fails closed, never above the closer's cursor). The IntervalStatus read is bounded by the window's interval count (at most 24 keys, read by key), never an unbounded scan",
+            "minimum": 1,
+            "type": "integer"
+          }
         },
         "required": [
           "tenant_id",
