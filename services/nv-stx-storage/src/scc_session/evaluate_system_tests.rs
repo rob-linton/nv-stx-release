@@ -505,8 +505,8 @@ fn ask_write(
 
 /// ALLOW: an Active System `system.infrastructure-admin` binding seals an allow naming the write action, this cluster,
 /// the principal at the request's generation, and that binding at the record revision read. DENY on the same subject
-/// (`CONCEALED`): no binding; the system-home root with no binding of its own (its implicit grant still reads: ALLOW
-/// beside it, and names no binding, so it never writes); a `system.super-admin`, a namespace-admin and an unknown
+/// (`CONCEALED`): no binding; the system-home root with no binding of its own (S4.2-D: its closed implicit set holds
+/// neither the read nor the write); a `system.super-admin`, a namespace-admin and an unknown
 /// (`system.read-only`'s, not built in) role bound at System; the infra-admin binding Revoked; another principal's.
 #[test]
 fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
@@ -537,17 +537,17 @@ fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
         Ok(SystemAnswer::Concealed)
     );
     d.make_root();
-    assert!(
-        matches!(
-            ask(&d, &srq(fresh(), READ, GEN)),
-            SystemAnswer::Allow { .. }
-        ),
-        "PRESERVE: the root reads implicitly"
+    // S4.2-D (nv-stx7's SEAM-14 ruling of 18 November 2026): the root's implicit set is the first grant only, so a
+    // root with no binding of its own reads nothing here either
+    assert_eq!(
+        ask(&d, &srq(fresh(), READ, GEN)),
+        SystemAnswer::Concealed,
+        "the root's closed implicit set holds no ingress-group read"
     );
     assert_eq!(
         ask_write(&d, &r, None).unwrap_err(),
         Ok(SystemAnswer::Concealed),
-        "the root's implicit grant names no binding"
+        "the root with no binding of its own never writes"
     );
     let read_only = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
     for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_NAMESPACE_ADMIN, read_only] {

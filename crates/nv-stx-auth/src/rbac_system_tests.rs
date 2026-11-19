@@ -466,12 +466,9 @@ fn s58w_only_an_infrastructure_admin_binding_writes_an_ingress_group() {
         ask(SYS, false, &write(), &[held(ResourceScope::Tenant(t))]),
         DENIED
     );
-    // the system-home root's implicit grant names no binding: the evaluator answers it, and storage's mint refuses
-    // grounds that are not a binding (services/nv-stx-storage evaluate_system)
-    assert_eq!(
-        ask(SYS, true, &write(), &[]),
-        Permission::Allow(Grounds::ImplicitSystemRoot)
-    );
+    // S4.2-D (nv-stx7's SEAM-14 ruling of 18 November 2026): the system-home root's closed implicit set is the first
+    // grant only, so with no binding of its own it never writes an ingress group
+    assert_eq!(ask(SYS, true, &write(), &[]), DENIED);
 }
 
 /// (S5.8 slice 2; nv-stx7's ruling, the read-only deny) A principal bound to a System read-only role holding the
