@@ -245,7 +245,8 @@ pub struct RecordsRead {
     pub family: u8,
     /// The namespace read, hex: it must be the dispatch's own.
     pub namespace_id: String,
-    /// At most [`MAX_RECORDS_READ`] key suffixes, hex, answered in this order (an absent row is skipped).
+    /// At most [`MAX_RECORDS_READ`] key suffixes, hex, answered in this order. An absent row is skipped, except under
+    /// the tick (S4.20 P1b-3b2, nv-stx5's C1 amendment), where it is answered as an explicit [`RecordRow::absent`] row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<String>>,
     /// The range's suffix prefix, hex: it runs at least through the family's `namespace_id`.
@@ -267,8 +268,38 @@ pub struct RecordRow {
     /// The record body, hex, which the family's typed codec decoded (the store's value header, its owner checked
     /// against the key, is not answered).
     pub value: String,
-    /// The row's revision: a later `records.commit` replace's `expected_revision`.
+    /// The row's revision: a later `records.commit` replace's `expected_revision`; 0 for an [`Self::absent`] row.
     pub revision: u64,
+    /// (S4.20 P1b-3b2, nv-stx5's C1 amendment) The named key holds no row: `value` is empty and `revision` 0, so the
+    /// caller inserts it if absent. Only a tick's point read answers one; a present row omits the member.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub absent: bool,
+}
+
+/// serde's `skip_serializing_if` for [`RecordRow::absent`] (it passes a reference).
+const fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// (S4.20 P1b-3b2; SEAM-02 owner nv-stx's and SEAM-16 owner nv-stx6's YES of 19 November 2026) The body of a host-driven
+/// tick's `DispatchRequest` (`provider.tick`): the IDs the host's kernel drew for this tick alone and lends to it, per
+/// the host's static tick ceiling. Fresh every tick; an ID the tick does not use is dropped, never lent again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TickBody {
+    /// One entry per lent ID kind.
+    #[serde(default)]
+    pub lent_ids: Vec<LentIds>,
+}
+
+/// One kind's lent IDs of a [`TickBody`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LentIds {
+    /// The SEAM-02 ID kind code.
+    pub kind: u16,
+    /// The IDs, 16 bytes each as hex.
+    pub ids: Vec<String>,
 }
 
 /// `records.read`'s 200 answer: every row read at ONE read timestamp.
@@ -383,12 +414,33 @@ mod tests {
                 key: "01".into(),
                 value: "02".into(),
                 revision: 3,
+                absent: false,
             }],
             next: None,
         };
         assert_eq!(
             serde_json::to_string(&a).unwrap(),
             r#"{"rows":[{"key":"01","value":"02","revision":3}]}"#
+        );
+    }
+
+    #[test]
+    fn p1b3b2_an_absent_row_and_the_tick_body_round_trip() {
+        let r: RecordRow =
+            serde_json::from_str(r#"{"key":"01","value":"","revision":0,"absent":true}"#).unwrap();
+        assert!(r.absent && r.revision == 0 && r.value.is_empty());
+        let b = TickBody {
+            lent_ids: vec![LentIds {
+                kind: 0x009B,
+                ids: vec!["00".repeat(15) + "01"],
+            }],
+        };
+        let s = serde_json::to_string(&b).unwrap();
+        assert_eq!(serde_json::from_str::<TickBody>(&s).unwrap(), b);
+        assert!(serde_json::from_str::<TickBody>(r#"{"lent_ids":[],"x":1}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<TickBody>("{}").unwrap(),
+            TickBody::default()
         );
     }
 }

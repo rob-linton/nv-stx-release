@@ -38,7 +38,9 @@
 //!   namespace of the tenant its chain names, and a tenant-homed caller only its own tenant's. Keys, prefix and cursor
 //!   are family-relative suffixes checked through the family's key codec before any read (C2); at most 256 rows and
 //!   1 MiB (C3), at one read timestamp, each row decoded by the family's typed codec (C4). Under a ROUTE call every
-//!   scope refusal is the concealed not-found.
+//!   scope refusal is the concealed not-found. (P1b-3b2, nv-stx5's C1 amendment) The TICK reads 0x14 in any shape and
+//!   0x16 by key only (a prefix or `after` on it is refused before the read); a tick's absent key is answered as an
+//!   explicit absent row (revision 0), never an error and never dropped.
 //! - (P1b-3a, the lead's addendum) `outbox.consumer_read`, `outbox.consumer_ack`, `records.commit` and
 //!   `outbox.consumer_namespaces` are TICK-origin only ([`caller_of`]); any other caller is the concealed not-found
 //!   their wrong origin answers.
@@ -233,37 +235,46 @@ pub(crate) fn caller_of(request: &DispatchRequest) -> Option<Caller> {
     }
 }
 
-/// One `records.read` row: the families a (provider, caller) reads (nv-stx5's C1).
+/// One `records.read` row: the families a (provider, caller) reads (nv-stx5's C1), and those of them it reads by key
+/// only (the C1 amendment: no prefix, no `after`).
 #[derive(Debug)]
 pub(crate) struct ReadRow {
     pub(crate) provider: &'static str,
     pub(crate) caller: Caller,
     pub(crate) families: &'static [u8],
+    pub(crate) keys_only: &'static [u8],
 }
 
 /// (provider, caller) -> families. Every family is a [`FAMILIES`] row of the same provider (its typed decode). A new
 /// row is a reviewed PR.
 pub(crate) const READS: &[ReadRow] = &[
-    // the tick's intake reads its IntakeCursor rows only (the 0x15 batches are written, never read back)
+    // the tick's intake reads its IntakeCursor rows in any shape, and (S4.20 P1b-3b2, nv-stx5's C1 amendment) the
+    // IntervalUsage rows its plan names, by key only (the 0x15 batches are written, never read back)
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Tick,
-        families: &[0x14],
+        families: &[0x14, 0x16],
+        keys_only: &[0x16],
     },
     // `tenants.billing.usage.get`: IntervalUsage and GapRecord only
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Route,
         families: &[0x16, 0x1A],
+        keys_only: &[],
     },
 ];
 
-/// The families `provider` reads as `caller` (empty: none).
-fn read_families(provider: &str, caller: Caller) -> &'static [u8] {
+/// The row of `provider` as `caller`, if any.
+fn read_row(provider: &str, caller: Caller) -> Option<&'static ReadRow> {
     READS
         .iter()
         .find(|r| r.provider == provider && r.caller == caller)
-        .map_or(&[], |r| r.families)
+}
+
+/// The families `provider` reads as `caller` (empty: none).
+fn read_families(provider: &str, caller: Caller) -> &'static [u8] {
+    read_row(provider, caller).map_or(&[], |r| r.families)
 }
 
 // ---- the served set --------------------------------------------------------------------------------------------------
@@ -378,6 +389,8 @@ pub(crate) enum Refusal {
     Caller,
     /// (P1b-3a C5) A tenant-homed route caller named another tenant's namespace (concealed).
     OtherTenant,
+    /// (P1b-3b2, the C1 amendment) A prefix or a cursor on a family the caller reads by key only.
+    KeysOnly,
 }
 
 impl Refusal {
@@ -405,6 +418,7 @@ impl Refusal {
             Self::NotRegistered => "consumer_not_registered",
             Self::Caller => "caller_not_admitted",
             Self::OtherTenant => "other_tenant",
+            Self::KeysOnly => "keys_only_family",
         }
     }
 
@@ -430,7 +444,8 @@ impl Refusal {
             | Self::KindNotAdmitted
             | Self::KeyNotOwned
             | Self::OtherNamespace
-            | Self::AckBeyond => md::MD_SCOPE_VIOLATION,
+            | Self::AckBeyond
+            | Self::KeysOnly => md::MD_SCOPE_VIOLATION,
         }
     }
 }
@@ -1249,13 +1264,15 @@ pub(crate) enum ReadMode {
     },
 }
 
-/// A checked `records.read`: the family, its `header ‖ family` under the dispatch's tenant, what to read, the limit.
+/// A checked `records.read`: the family, its `header ‖ family` under the dispatch's tenant, what to read, the limit,
+/// and whether an absent key is answered as an explicit absent row (the tick's point reads, nv-stx5's C1 amendment).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CheckedRecordsRead {
     pub(crate) family: u8,
     pub(crate) header: Vec<u8>,
     pub(crate) mode: ReadMode,
     pub(crate) limit: u32,
+    pub(crate) absent_rows: bool,
 }
 
 /// `key` is one whole row of administrative `family` under `ns`'s tenant header naming `ns`'s namespace, through the
@@ -1290,6 +1307,12 @@ pub(crate) fn check_records_read(
             .any(|f| f.family == r.family && f.provider == provider)
     {
         return Err(Refusal::FamilyNotOwned);
+    }
+    // SEAM-03 INV-MD-02: (nv-stx5's C1 amendment) a keys-only family of the row takes point reads by key, never a
+    // prefix or a cursor, refused before any read
+    let keys_only = read_row(provider, caller).is_some_and(|row| row.keys_only.contains(&r.family));
+    if keys_only && (r.prefix.is_some() || r.after.is_some()) {
+        return Err(Refusal::KeysOnly);
     }
     // SEAM-03 INV-MD-08: (nv-stx5's C3) 1..=256 rows, refused past it, never clamped
     if !(1..=MAX_RECORDS_READ).contains(&r.limit) {
@@ -1349,6 +1372,7 @@ pub(crate) fn check_records_read(
         header,
         mode,
         limit: r.limit,
+        absent_rows: caller == Caller::Tick,
     })
 }
 
@@ -1388,8 +1412,26 @@ impl ReadPage {
             key: hex(suffix),
             value: hex(body),
             revision,
+            absent: false,
         });
         Ok(true)
+    }
+
+    /// Adds the explicit absent row of a named key (nv-stx5's C1 amendment); `false` when the byte budget cannot take
+    /// it.
+    fn push_absent(&mut self, suffix: &[u8]) -> bool {
+        let cost = row_cost(suffix, &[]);
+        if cost > self.budget {
+            return false;
+        }
+        self.budget = self.budget.saturating_sub(cost);
+        self.rows.push(RecordRow {
+            key: hex(suffix),
+            value: String::new(),
+            revision: 0,
+            absent: true,
+        });
+        true
     }
 
     fn full(&self) -> bool {
@@ -1430,6 +1472,12 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
                 }
                 let key = ProviderOwnedKey::<F>::new(whole(s));
                 let Some(v) = t.get::<ProviderOwnedBody<F, S>>(&key).await? else {
+                    // SEAM-03 INV-MD-38: (nv-stx5's C1 amendment) under the tick an absent key is an explicit absent
+                    // row, never an error and never dropped; elsewhere it is skipped
+                    if c.absent_rows && !page.push_absent(s) {
+                        next = Some(hex(last.ok_or(Refusal::Bounds)?));
+                        break;
+                    }
                     continue;
                 };
                 if !page.push(decode, s, v.record.as_bytes(), v.revision)? {

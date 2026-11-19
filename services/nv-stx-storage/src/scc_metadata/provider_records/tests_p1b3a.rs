@@ -2,14 +2,15 @@
 //! in-memory store with the real `ScopeGate` and the kernel's real mint. Security-relevant (which caller reads which
 //! provider-owned rows of which namespace): every refusal is paired with the allowed case it must not break.
 //!
-//! - DENY: another provider; a family outside the (provider, caller) row (the tick reading 0x16, a route reading
-//!   0x14); a prefix off its namespace lead; a crafted key suffix or `after` stepping into another namespace; a suffix
+//! - DENY: another provider; a family outside the (provider, caller) row (the tick reading 0x1A, a route reading
+//!   0x14); (P1b-3b2, the C1 amendment) a tick prefix read of 0x16; a prefix off its namespace lead; a crafted key suffix or `after` stepping into another namespace; a suffix
 //!   that does not decode; a route read of another tenant's namespace (concealed); a tick read outside the served set
 //!   (concealed); an undecodable row (`MD_VALUE_MALFORMED`); a request with neither caller; (the lead's addendum) the
 //!   tick's operations under a route caller (concealed). A write under purpose 50 is the gate's test
 //!   (`scope_gate::provider_owned_read::p1b3a_every_write_is_refused`).
 //! - ALLOW: the tick's 0x14 cursor read with its revision; the route owner's 0x16 IntervalUsage read; paging, limit 1
-//!   over three rows: three pages, then no `next`.
+//!   over three rows: three pages, then no `next`; (P1b-3b2) the tick's 0x16 point read of a present key with its
+//!   revision and an absent key as an explicit absent row.
 
 use nv_stx_billing::records::{INTAKE_CURSOR_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID};
 use nv_stx_metadata::records::provider_owned::{ProviderOwnedBody, ProviderOwnedKey};
@@ -175,7 +176,8 @@ fn p1b3a_limit_one_over_three_rows_pages_three_times() {
 }
 
 /// DENY (C1): another provider (the allowlist, and the handler reached anyway), and a family outside the (provider,
-/// caller) row: the tick reading 0x16, a route reading 0x14 (concealed). None reaches the store.
+/// caller) row: the tick reading 0x1A (since the C1 amendment the tick reads 0x16 by key: the P1b-3b2 tests below), a
+/// route reading 0x14 (concealed). None reaches the store.
 #[test]
 fn p1b3a_another_provider_or_family_is_refused_before_any_read() {
     let d = Deps::new();
@@ -187,12 +189,12 @@ fn p1b3a_another_provider_or_family_is_refused_before_any_read() {
     let body = keys_body(0x14, ns(), &[suffix(0x14, &key)]);
     let r = read(&d, &other, &read_req(&body, ns()));
     assert_eq!(detail_code(&r), "MD_SCOPE_VIOLATION");
-    let usage = keys_body(0x16, ns(), &[suffix(0x16, &usage_key(ns()))]);
-    let r = read(&d, &cp023(), &read_req(&usage, ns()));
+    let gaps = keys_body(0x1A, ns(), &[suffix(0x1A, &gap_key(7))]);
+    let r = read(&d, &cp023(), &read_req(&gaps, ns()));
     assert_eq!(
         detail_code(&r),
         "MD_SCOPE_VIOLATION",
-        "the tick reading 0x16"
+        "the tick reading 0x1A"
     );
     let r = read(
         &d,
@@ -344,4 +346,84 @@ fn p1b3a_the_ticks_operations_refuse_a_route_caller() {
     let r = answer_commit(&d, &cp023(), &RID, &ack, clock(T0, 0));
     assert_eq!(r.status, 200, "the tick's own ack");
     assert_eq!(d.cursor(CONSUMER).0, ACKED + 1);
+}
+
+/// An IntervalUsage `0x16` key of `scope` at interval `interval` (meter 1, no bucket, the anonymous principal).
+fn usage_key_at(scope: NamespaceScope, interval: u64) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(AdminScope::Tenant(*scope.tenant.as_bytes()), 0x16).unwrap();
+    k.u64(interval).u16(1);
+    k.id(scope.namespace.as_bytes())
+        .unwrap()
+        .id_or_zero(None)
+        .unwrap()
+        .u8(0)
+        .id_or_zero(None)
+        .unwrap();
+    k.finish().unwrap()
+}
+
+/// DENY (S4.20 P1b-3b2, nv-stx5's C1 amendment): the tick reads 0x16 by key only: a prefix read, and a prefix read with
+/// `after`, are refused `MD_SCOPE_VIOLATION` before any read. None reaches the store.
+#[test]
+fn p1b3b2_a_tick_prefix_read_of_interval_usage_is_refused() {
+    let d = Deps::new();
+    let key = usage_key(ns());
+    d.put_row(
+        &ProviderOwnedKey::<0x16>::new(key.clone()),
+        &UsageRow::new(usage_body()),
+        5,
+    );
+    let prefix = serde_json::json!({"family": 0x16, "namespace_id": hex(ns().namespace.as_bytes()), "prefix": hex(&7u64.to_be_bytes()), "limit": 1});
+    let mut after = prefix.clone();
+    after["after"] = serde_json::Value::String(suffix(0x16, &key));
+    for (i, body) in [prefix, after].iter().enumerate() {
+        let r = read(&d, &cp023(), &read_req(body, ns()));
+        assert_eq!(detail_code(&r), "MD_SCOPE_VIOLATION", "case {i}");
+    }
+    assert_eq!(d.counts(), (0, 0, 0));
+}
+
+/// ALLOW (S4.20 P1b-3b2, nv-stx5's C1 amendment): the tick's point read of one present 0x16 key answers it with its
+/// revision and value, and of one absent key an explicit absent row (revision 0, no value), in `keys` order, never an
+/// error and never dropped. The same absent key under a route is skipped, as before (the ROUTE row is unchanged).
+#[test]
+fn p1b3b2_a_tick_point_read_answers_a_present_and_an_absent_key() {
+    let d = Deps::new();
+    let present = usage_key(ns());
+    let absent = usage_key_at(ns(), 8);
+    d.put_row(
+        &ProviderOwnedKey::<0x16>::new(present.clone()),
+        &UsageRow::new(usage_body()),
+        5,
+    );
+    let body = keys_body(
+        0x16,
+        ns(),
+        &[suffix(0x16, &absent), suffix(0x16, &present)],
+    );
+    let a = answer(&read(&d, &cp023(), &read_req(&body, ns())));
+    assert_eq!(a.rows.len(), 2);
+    assert_eq!(
+        (
+            &a.rows[0].key,
+            a.rows[0].value.as_str(),
+            a.rows[0].revision,
+            a.rows[0].absent
+        ),
+        (&suffix(0x16, &absent), "", 0, true)
+    );
+    assert_eq!(
+        (
+            &a.rows[1].key,
+            &a.rows[1].value,
+            a.rows[1].revision,
+            a.rows[1].absent
+        ),
+        (&suffix(0x16, &present), &hex(&usage_body()), 5, false)
+    );
+    assert_eq!(a.next, None);
+    let route = as_route(read_req(&body, ns()), Some(*ns().tenant.as_bytes()));
+    let a = answer(&read(&d, &cp023(), &route));
+    assert_eq!(a.rows.len(), 1, "a route skips the absent key");
+    assert!(!a.rows[0].absent);
 }
