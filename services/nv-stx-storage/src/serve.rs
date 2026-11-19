@@ -1752,7 +1752,12 @@ async fn start_and_serve(
                         // S3.2 output methods (SEAM-16 ruling Q4): the worker's outputs are bounded by the very
                         // inline bound the sink publishes under
                         let output = w.output_grant.map(|grant| {
-                            crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
+                            crate::exec::committed_feed::OutputPort::new(
+                                grant,
+                                host.inline_max(),
+                                // a bed worker's port: the bed's clock, as its sink's
+                                crate::exec::derived::bed_now_ms,
+                            )
                         });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,

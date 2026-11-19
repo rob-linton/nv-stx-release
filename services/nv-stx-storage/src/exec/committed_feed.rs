@@ -2221,12 +2221,24 @@ pub(crate) struct WorkerDeliver {
 /// `derived.create` (SEAM-16 §3.4.1 and §3.30: ratio 8). [DESIGN] the dev worker's manifest and binding limits are not
 /// plumbed to the feed, so its `max_output_ratio` is this default; a worker calling the output methods holds
 /// `derived.create` (its allowlist refuses them otherwise).
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+    )
+)]
 pub(crate) const DEFAULT_OUTPUT_RATIO_PERMILLE: u64 = 8000;
 
 /// (S3.2 output methods) The worker port's output terms: the grant its outputs are published under and what bounds
 /// them.
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+    )
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OutputPort {
     /// The DestinationGrant `[dev_worker] output_grant` names (S3.5 part (c): for a job under a binding record, that
@@ -2238,19 +2250,31 @@ pub(crate) struct OutputPort {
     pub(crate) inline_max: u64,
     /// `max_output_ratio` in permille (output bytes per 1000 source bytes).
     pub(crate) ratio_permille: u64,
-    /// The grant check's clock, Unix ms (the sink's: `derived::bed_now_ms`).
+    /// The grant check's clock, Unix ms (the sink's: `derived::grant_clock` of the host's stamp clock).
     pub(crate) now_ms: fn() -> u64,
 }
 
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+    )
+)]
 impl OutputPort {
-    /// The terms of a port publishing under `grant` with the sink's `inline_max`, the default ratio and the bed's clock.
-    pub(crate) fn new(grant: nv_stx_types::id::DestinationGrantId, inline_max: u64) -> Self {
+    /// The terms of a port publishing under `grant` with the sink's `inline_max`, the default ratio and the grant
+    /// check's clock `now_ms` (S4.23 t5 slice 2: the host's [`super::derived::grant_clock`], the sink's own, so a
+    /// product port never reads the bed's system clock).
+    pub(crate) fn new(
+        grant: nv_stx_types::id::DestinationGrantId,
+        inline_max: u64,
+        now_ms: fn() -> u64,
+    ) -> Self {
         Self {
             grant,
             inline_max,
             ratio_permille: DEFAULT_OUTPUT_RATIO_PERMILLE,
-            now_ms: super::derived::bed_now_ms,
+            now_ms,
         }
     }
 
@@ -2356,7 +2380,13 @@ impl WorkerDeliver {
 /// checks the grant's record at `begin_output` and again before staging at `finish_output`, bounds the output, and
 /// keeps the one output the worker stages (INV-EXT-35, [DESIGN] min(max_fanout, 1): the feed publishes one output per
 /// job), refusing a second.
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+    )
+)]
 struct OutputLease<'a> {
     inner: &'a dyn FeedLease,
     port: Option<OutputPort>,
@@ -2373,7 +2403,13 @@ struct OutputLease<'a> {
 
 /// (S3.2 output methods) What the port read of the grant at `begin_output` (SEAM-16 owner's ruling Q1: at finish the
 /// grant must still be live with the same generation and binding), and the output's bound.
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+    )
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GrantSeen {
     generation: u64,
@@ -2382,7 +2418,13 @@ struct GrantSeen {
     bound: usize,
 }
 
-#[cfg(feature = "dev-worker")]
+#[cfg_attr(
+    not(feature = "dev-worker"),
+    allow(
+        dead_code,
+        reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+    )
+)]
 impl<'a> OutputLease<'a> {
     fn new(
         inner: &'a dyn FeedLease,
@@ -2429,7 +2471,6 @@ impl<'a> OutputLease<'a> {
     }
 }
 
-#[cfg(feature = "dev-worker")]
 impl JobLease for OutputLease<'_> {
     fn heartbeat(&self) -> Result<(), ExtError> {
         self.inner.heartbeat()

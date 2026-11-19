@@ -1262,7 +1262,13 @@ impl<S: ExecSource> ExecHost<S> {
     /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
     /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
     /// after [`Self::with_config_limits`].
-    #[cfg(feature = "dev-worker")]
+    #[cfg_attr(
+        not(feature = "dev-worker"),
+        allow(
+            dead_code,
+            reason = "S4.23 t5 slice 2: product builds carry the output port; its product job port (slice 1c ResolverDeliver) wires it"
+        )
+    )]
     pub(crate) fn inline_max(&self) -> u64 {
         self.limits.inline_max
     }

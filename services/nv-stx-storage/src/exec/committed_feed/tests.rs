@@ -3132,7 +3132,11 @@ mod s32_output_port {
     fn terms(inline_max: u64) -> OutputPort {
         OutputPort {
             now_ms,
-            ..OutputPort::new(DestinationGrantId::from_bytes(GRANT).unwrap(), inline_max)
+            ..OutputPort::new(
+                DestinationGrantId::from_bytes(GRANT).unwrap(),
+                inline_max,
+                now_ms,
+            )
         }
     }
 
