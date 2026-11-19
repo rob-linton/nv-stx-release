@@ -436,10 +436,11 @@ pub fn verify_catalog(
     }
 }
 
-/// The one root-signature check of a bundle and a catalog: an untagged COSE_Sign1 within [`TRUST_BUNDLE_CAP`], ES384
-/// with exactly `content_type`, `x5chain` exactly one certificate whose SPKI digest is the pin, and the signature
-/// verifying under that P-384 key. Returns the payload.
-fn verify_root_signed(
+/// The one root-signature check of a bundle, a catalog and (S5.4 P3) a verifier bootstrap artefact
+/// ([`crate::verifier_bootstrap`]): an untagged COSE_Sign1 within [`TRUST_BUNDLE_CAP`], ES384 with exactly
+/// `content_type`, `x5chain` exactly one certificate whose SPKI digest is the pin, and the signature verifying under
+/// that P-384 key. Returns the payload.
+pub(crate) fn verify_root_signed(
     bytes: &[u8],
     root_spki_sha256: &[u8; 32],
     content_type: &str,

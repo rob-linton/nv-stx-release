@@ -12,7 +12,9 @@
 //!   alike (it is never stored and never reaches the feed); a snapshot carrying one is damage and is not installed.
 //!   (S5.4 P1) A member record ([`super::members`]) is applied only when it decodes and passes the registry's rules
 //!   against the membership applied before it; the state machine keeps the registry (the fold of the stored member
-//!   records) in memory beside the tables, rebuilt at open and on a snapshot install.
+//!   records) in memory beside the tables, rebuilt at open and on a snapshot install. (S5.4 P3) The rules read only
+//!   the record, the registry, the membership and this journal's trust domain and cluster, never configuration or a
+//!   clock: the ceremony's and every v2 admission's signature are re-verified here, on every member.
 
 // openraft's storage traits fix the error type to `openraft::StorageError`, which is large; boxing it in the helpers
 // would only be unboxed again at every trait boundary.
@@ -36,7 +38,7 @@ use openraft::{
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::codec::{self, SnapshotImage};
-use super::members::{MemberRecord, Registry, is_member_record};
+use super::members::{MemberRecord, Membership, Registry, Scope, is_member_record};
 use super::{Applied, VerifierRaft};
 use crate::journal::decode_record;
 
@@ -300,10 +302,12 @@ pub(crate) struct RedbStateMachine {
     registry: Arc<RwLock<Registry>>,
 }
 
-/// (S5.4 P1) The registry of `records` (the stored records, each checked when it applied): only the registry's own
-/// consistency is re-checked; a member record that does not decode or fold is damage.
+/// (S5.4 P1) The registry of `records` (the stored records, or a snapshot's) in the journal `scope`: every rule but the
+/// membership ones is re-checked, (P3) the ceremony's and v2 admissions' signatures included, so a snapshot carrying a
+/// forged member record is damage; a member record that does not decode or fold is damage.
 fn rebuild_registry<'a>(
     records: impl IntoIterator<Item = (&'a u64, &'a Vec<u8>)>,
+    scope: &Scope<'_>,
 ) -> Result<Registry, StoreError> {
     let mut reg = Registry::default();
     for (i, rec) in records {
@@ -312,7 +316,7 @@ fn rebuild_registry<'a>(
         }
         let folded = MemberRecord::decode(rec)
             .map_err(|e| e.to_string())
-            .and_then(|m| reg.apply(&m, None).map_err(|e| e.to_string()));
+            .and_then(|m| reg.apply(&m, scope, None).map_err(|e| e.to_string()));
         if let Err(e) = folded {
             tracing::error!(
                 journal.index = i,
@@ -359,8 +363,16 @@ impl RedbStateMachine {
             sm.check_image(&img)?;
             sm.load_image(&img)?;
         }
-        sm.set_registry(rebuild_registry(&sm.records()?)?);
+        sm.set_registry(rebuild_registry(&sm.records()?, &sm.scope())?);
         Ok(sm)
+    }
+
+    /// (S5.4 P3) The journal's trust domain and cluster, every member record's scope.
+    pub(crate) fn scope(&self) -> Scope<'_> {
+        Scope {
+            trust_domain: &self.trust_domain,
+            cluster_id: self.cluster_id,
+        }
     }
 
     fn set_registry(&self, reg: Registry) {
@@ -444,7 +456,7 @@ impl RedbStateMachine {
     /// Every record of `img` passes the apply checks; otherwise the image is damage and is not loaded.
     fn check_image(&self, img: &SnapshotImage) -> Result<(), StoreError> {
         // (S5.4 P1) the member records fold into a registry, or the image is damage
-        rebuild_registry(&img.applied)?;
+        rebuild_registry(&img.applied, &self.scope())?;
         for (i, rec) in &img.applied {
             if !is_member_record(rec)
                 && decode_record(rec, &self.trust_domain, self.cluster_id).is_err()
@@ -545,12 +557,21 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
             let mut applied = t.open_table(APPLIED).map_err(w)?;
             // (S5.4 P1) the voters before each entry: the applied membership, advanced by every membership entry of
             // this batch in log order
-            let mut voters: BTreeSet<u64> = match meta.get(KEY_MEMBERSHIP).map_err(r)? {
-                Some(v) => codec::decode_stored_membership(v.value())
-                    .map_err(r)?
-                    .voter_ids()
-                    .collect(),
-                None => BTreeSet::new(),
+            // (S5.4 P3) and every node (voters and learners), for the v1 admission rule
+            let (mut voters, mut nodes): (BTreeSet<u64>, BTreeSet<u64>) =
+                match meta.get(KEY_MEMBERSHIP).map_err(r)? {
+                    Some(v) => {
+                        let m = codec::decode_stored_membership(v.value()).map_err(r)?;
+                        (
+                            m.voter_ids().collect(),
+                            m.nodes().map(|(id, _)| *id).collect(),
+                        )
+                    }
+                    None => (BTreeSet::new(), BTreeSet::new()),
+                };
+            let scope = Scope {
+                trust_domain: &td,
+                cluster_id: cluster,
             };
             let mut out = Vec::new();
             for e in entries {
@@ -564,7 +585,13 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
                     EntryPayload::Normal(rec) if is_member_record(&rec.0) => {
                         let folded = MemberRecord::decode(&rec.0)
                             .map_err(|_| None)
-                            .and_then(|m| reg.apply(&m, Some(&voters)).map_err(Some));
+                            .and_then(|m| {
+                                let members = Membership {
+                                    voters: &voters,
+                                    nodes: &nodes,
+                                };
+                                reg.apply(&m, &scope, Some(&members)).map_err(Some)
+                            });
                         match folded {
                             Ok(()) => {
                                 applied.insert(index, rec.0.as_slice()).map_err(w)?;
@@ -595,6 +622,7 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
                     }
                     EntryPayload::Membership(m) => {
                         voters = m.voter_ids().collect();
+                        nodes = m.nodes().map(|(id, _)| *id).collect();
                         let sm = StoredMembership::new(Some(e.log_id), m.clone());
                         meta.insert(
                             KEY_MEMBERSHIP,
@@ -642,7 +670,7 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
         self.check_image(&img)?;
         write_snapshot_file(&self.dir, &codec::encode_snapshot(&img)).map_err(w)?;
         self.load_image(&img)?;
-        self.set_registry(rebuild_registry(&img.applied)?);
+        self.set_registry(rebuild_registry(&img.applied, &self.scope())?);
         Ok(())
     }
 
