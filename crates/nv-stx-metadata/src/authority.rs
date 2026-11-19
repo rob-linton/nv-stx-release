@@ -5079,14 +5079,14 @@ fn quota_scope(kind: u32, scope_id: &[u8]) -> Result<QuotaScope, MdError> {
 }
 
 /// The bucket a bucket-only quota body (UsageDelta `0x64`) names: scope kind Bucket (`0x04`) only; a namespace scope
-/// (or anything else) is `MD_VALUE_MALFORMED`.
+/// (or a principal-in-namespace scope, or anything else) is `MD_VALUE_MALFORMED`.
 fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
     match quota_scope(kind, scope_id)? {
         QuotaScope::Bucket(bucket) => Ok(bucket),
-        QuotaScope::Namespace(_) => Err(MdCodecError::ValueMalformed(
-            "quota record of a scope this release does not key",
-        )
-        .into()),
+        QuotaScope::Namespace(_) | QuotaScope::PrincipalInNamespace(_) => Err(
+            MdCodecError::ValueMalformed("quota record of a scope this release does not key")
+                .into(),
+        ),
     }
 }
 
