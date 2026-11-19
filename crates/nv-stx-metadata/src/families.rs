@@ -145,7 +145,8 @@ mod table;
 /// DeleteMarkFloor `0x24`; 145 with S4.19's UsageDelta `0x64` (146 with administrative SystemFirstGrant `0x2C`); 150
 /// with S4.20 P1b-1's administrative IntakeCursor `0x14`, UsageBatch `0x15`, IntervalUsage `0x16` and GapRecord
 /// `0x1A`, SEAM-25's first rows in its reserved range; 152 with S4.20 P2-2's administrative IntervalStatus `0x17` and
-/// LevelCarry `0x18`).
+/// LevelCarry `0x18`; 153 with S4.20 P2-5's administrative UsageCorrection `0x1B`, not the namespace-domain `0x1B`
+/// NodeWindow).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -158,7 +159,8 @@ pub fn lookup(domain: Domain, tag: u8) -> Option<&'static Family> {
 }
 
 /// Administrative tags `0x10`-`0x1F` are SEAM-25's billing families; a tag of the range with no registry row is still
-/// reserved (S4.20 P1b-1 registered `0x14`, `0x15`, `0x16` and `0x1A`; S4.20 P2-2 `0x17` and `0x18`).
+/// reserved (S4.20 P1b-1 registered `0x14`, `0x15`, `0x16` and `0x1A`; S4.20 P2-2 `0x17` and `0x18`; S4.20 P2-5
+/// `0x1B`).
 pub fn reserved(domain: Domain, tag: u8) -> Option<&'static str> {
     (domain == Domain::Administrative
         && (0x10..=0x1F).contains(&tag)
@@ -469,7 +471,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 152);
+        assert_eq!(all().len(), 153);
         assert_eq!(lookup(Domain::Namespace, 0x64).unwrap().name, "UsageDelta");
         assert_eq!(
             lookup(Domain::Namespace, 0x1C).unwrap().name,
@@ -501,7 +503,8 @@ mod tests {
             "EndpointRecord"
         );
         assert_eq!(lookup(Domain::Deployment, 0x02).unwrap().name, "SafePoint");
-        // S4.20 P1b-1, P2-2: six rows of SEAM-25's range are registered and no longer reserved; the rest stay reserved
+        // S4.20 P1b-1, P2-2, P2-5: seven rows of SEAM-25's range are registered and no longer reserved; the rest stay
+        // reserved
         for (tag, name) in [
             (0x14, "IntakeCursor"),
             (0x15, "UsageBatch"),
@@ -509,6 +512,7 @@ mod tests {
             (0x17, "IntervalStatus"),
             (0x18, "LevelCarry"),
             (0x1A, "GapRecord"),
+            (0x1B, "UsageCorrection"),
         ] {
             assert_eq!(lookup(Domain::Administrative, tag).unwrap().name, name);
             assert_eq!(reserved(Domain::Administrative, tag), None);
@@ -550,6 +554,34 @@ mod tests {
         let mut z = admin(0x17);
         z.id_or_zero(None).unwrap().u64(60_000);
         assert!(validate_key(&z.finish().unwrap()).is_err());
+    }
+
+    /// (S4.20 P2-5) The ADMINISTRATIVE UsageCorrection `0x1B` (not the namespace-domain `0x1B` NodeWindow): plain,
+    /// `namespace_id ‖ interval_start_ms ‖ correction_id`, neither ID zero; `tuple_id` reads both IDs and the namespace
+    /// leads the tuple, so a range read under `namespace ‖ interval` stays inside one namespace's interval.
+    #[test]
+    fn s420_p2_5_usage_correction_key() {
+        let uc = |ns: Option<&[u8; 16]>, id: Option<&[u8; 16]>| {
+            let mut k = admin(0x1B);
+            k.id_or_zero(ns).unwrap().u64(60_000);
+            k.id_or_zero(id).unwrap();
+            k.finish().unwrap()
+        };
+        let ok = uc(Some(&N), Some(&X));
+        let (h, f) = validate_key(&ok).unwrap();
+        assert_eq!(
+            (h.domain, f.name),
+            (DomainClass::Administrative, "UsageCorrection")
+        );
+        assert_eq!(tuple_id(&ok, "namespace_id").unwrap(), Some(N));
+        assert_eq!(tuple_id(&ok, "correction_id").unwrap(), Some(X));
+        assert_eq!(fixed_id_offset(f, "namespace_id"), Some(0));
+        assert_eq!(fixed_id_offset(f, "correction_id"), Some(24));
+        for bad in [uc(None, Some(&X)), uc(Some(&N), None)] {
+            assert_eq!(validate_key(&bad).unwrap_err().code(), "MD_KEY_MALFORMED");
+        }
+        // the namespace-domain 0x1B stays NodeWindow
+        assert_eq!(lookup(Domain::Namespace, 0x1B).unwrap().name, "NodeWindow");
     }
 
     fn admin(tag: u8) -> KeyBuf {

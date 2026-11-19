@@ -51,6 +51,13 @@
 //!   0x1A in any shape, and 0x16 by key or by exactly `interval_start_ms ‖ meter_ordinal ‖ namespace_id` (no other
 //!   prefix, no `after`); the ROUTE reads 0x17 by key only, a key naming another namespace answered exactly as an
 //!   absent one, unread.
+//! - (S4.20 P2-5; SEAM-03 owner nv-stx5's Q4 of 19 November 2026) [`FAMILIES`] gains the ADMINISTRATIVE UsageCorrection
+//!   0x1B (not the namespace-domain 0x1B NodeWindow), INSERT-ONLY: insert-if-absent, an existing key `MD_CONFLICT`, no
+//!   replace and no delete. Its value names its whole key (namespace, interval, correction ID), checked on write and on
+//!   read. The TICK and the ROUTE read it ONLY as a range under exactly `namespace_id ‖ interval_start_ms` (no point
+//!   read, no `after`, no wider or narrower prefix); under the ROUTE a prefix naming another namespace is answered as
+//!   no row, unread. Storage adds no other check for it: the interval being closed is CP-023's read (SEAM-25
+//!   INV-BIL-32, production closures are monotonic).
 //! - (P1b-3a, the lead's addendum) `outbox.consumer_read`, `outbox.consumer_ack`, `records.commit` and
 //!   `outbox.consumer_namespaces` are TICK-origin only ([`caller_of`]); any other caller is the concealed not-found
 //!   their wrong origin answers.
@@ -125,17 +132,26 @@ pub(crate) struct FamilyRow {
     /// (S4.20 P2-2; nv-stx5's Q2: ownership in key and value) The `namespace_id` the decoded body carries, for a family
     /// whose value names it; `None` for one whose value names none (its key alone carries it).
     pub(crate) body_namespace: Option<BodyNamespace>,
+    /// (S4.20 P2-5; nv-stx5's Q4 (2)) For a family whose value repeats its whole key: the check that the decoded body
+    /// names exactly the key's tuple (the bytes after the family byte); `None` for any other.
+    pub(crate) body_key: Option<BodyKey>,
 }
 
 /// (S4.20 P2-2) A family body's `namespace_id`, after its typed decode.
 pub(crate) type BodyNamespace = fn(&[u8]) -> Result<[u8; 16], &'static str>;
+/// (S4.20 P2-5) `Ok` when a body (second) names the key tuple (first).
+pub(crate) type BodyKey = fn(&[u8], &[u8]) -> Result<(), &'static str>;
 
 /// The two kinds the intake families admit (nv-stx5's B2): insert-if-absent and compare-and-set.
 const INSERT_OR_REPLACE: &[WriteKind] = &[WriteKind::Insert, WriteKind::Replace];
+/// (S4.20 P2-5; nv-stx5's Q4 (1)) The one kind an append-only family admits: insert-if-absent (an existing key is
+/// `MD_CONFLICT`, never replaced; there is no delete kind).
+const INSERT_ONLY: &[WriteKind] = &[WriteKind::Insert];
 
 use nv_stx_billing::records::{
     GAP_RECORD_SCHEMA_ID, INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID,
     INTERVAL_USAGE_SCHEMA_ID, LEVEL_CARRY_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID,
+    USAGE_CORRECTION_SCHEMA_ID, UsageCorrectionKey,
 };
 
 /// family -> (provider, write kinds, schema_id, typed decode). A new row is a reviewed PR, with its arm in [`put_row`]
@@ -149,6 +165,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         schema_id: INTAKE_CURSOR_SCHEMA_ID,
         decode: decode_intake_cursor,
         body_namespace: None,
+        body_key: None,
     },
     FamilyRow {
         family: 0x15,
@@ -157,6 +174,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         schema_id: USAGE_BATCH_SCHEMA_ID,
         decode: decode_usage_batch,
         body_namespace: None,
+        body_key: None,
     },
     FamilyRow {
         family: 0x16,
@@ -165,6 +183,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         schema_id: INTERVAL_USAGE_SCHEMA_ID,
         decode: decode_interval_usage,
         body_namespace: None,
+        body_key: None,
     },
     // (S4.20 P2-2; SEAM-03 owner nv-stx5's Q2) the interval closure rows: insert-if-absent and compare-and-set only, no
     // delete; the value names its key's namespace
@@ -175,6 +194,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         schema_id: INTERVAL_STATUS_SCHEMA_ID,
         decode: decode_interval_status,
         body_namespace: Some(interval_status_namespace),
+        body_key: None,
     },
     FamilyRow {
         family: 0x18,
@@ -183,6 +203,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         schema_id: LEVEL_CARRY_SCHEMA_ID,
         decode: decode_level_carry,
         body_namespace: Some(level_carry_namespace),
+        body_key: None,
     },
     FamilyRow {
         family: 0x1A,
@@ -191,6 +212,18 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         schema_id: GAP_RECORD_SCHEMA_ID,
         decode: decode_gap_record,
         body_namespace: None,
+        body_key: None,
+    },
+    // (S4.20 P2-5; SEAM-03 owner nv-stx5's Q4) the ADMINISTRATIVE UsageCorrection (not the namespace-domain 0x1B
+    // NodeWindow): INSERT-ONLY (no replace, no delete); the value names its whole key, the namespace included
+    FamilyRow {
+        family: 0x1B,
+        provider: super::CP_023,
+        kinds: INSERT_ONLY,
+        schema_id: USAGE_CORRECTION_SCHEMA_ID,
+        decode: decode_usage_correction,
+        body_namespace: Some(usage_correction_namespace),
+        body_key: Some(usage_correction_names_key),
     },
 ];
 
@@ -215,7 +248,30 @@ fn put_row<T: GuardedTxn>(t: &mut T, w: &CheckedWrite) -> Result<(), MdError> {
         0x17 => put_typed::<T, 0x17, INTERVAL_STATUS_SCHEMA_ID>(t, w),
         0x18 => put_typed::<T, 0x18, LEVEL_CARRY_SCHEMA_ID>(t, w),
         0x1A => put_typed::<T, 0x1A, GAP_RECORD_SCHEMA_ID>(t, w),
+        // SEAM-03 INV-MD-02: (S4.20 P2-5, nv-stx5's Q4 (1)) the row admits insert only (check_write), so this is
+        // insert-if-absent: an existing key is MD_CONFLICT and nothing of the commit applies
+        0x1B => put_typed::<T, 0x1B, USAGE_CORRECTION_SCHEMA_ID>(t, w),
         _ => Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
+    }
+}
+
+fn decode_usage_correction(b: &[u8]) -> Result<(), &'static str> {
+    nv_stx_billing::records::decode_usage_correction(b)
+        .map(|_| ())
+        .map_err(|e| e.0)
+}
+fn usage_correction_namespace(b: &[u8]) -> Result<[u8; 16], &'static str> {
+    let c = nv_stx_billing::records::decode_usage_correction(b).map_err(|e| e.0)?;
+    body_ns(&c.namespace_id)
+}
+/// (S4.20 P2-5; nv-stx5's Q4 (2)) A UsageCorrection body names its key's namespace, interval and correction ID.
+fn usage_correction_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    let c = nv_stx_billing::records::decode_usage_correction(b).map_err(|e| e.0)?;
+    let key = UsageCorrectionKey::from_tuple(tuple).map_err(|e| e.0)?;
+    if c.key().map_err(|e| e.0)? == key {
+        Ok(())
+    } else {
+        Err("the value names another key")
     }
 }
 
@@ -254,6 +310,17 @@ fn check_body_namespace(row: &FamilyRow, body: &[u8], namespace: &[u8; 16]) -> R
         Ok(_) => Err(Refusal::Ownership),
         Err(_) => Err(Refusal::Undecodable),
     }
+}
+
+/// (S4.20 P2-5; nv-stx5's Q4 (2)) `body`, of `row`'s family, names its key `tuple` (the bytes after the family byte),
+/// when the family's value repeats its key.
+fn check_body_key(row: &FamilyRow, tuple: &[u8], body: &[u8]) -> Result<(), Refusal> {
+    let Some(names) = row.body_key else {
+        return Ok(());
+    };
+    // SEAM-03 INV-MD-05: (nv-stx5's Q4 (2)) the same correction_id, interval and namespace in key and value; a value
+    // naming another key is refused on write and never released on read
+    names(tuple, body).map_err(|_| Refusal::Ownership)
 }
 
 fn decode_intake_cursor(b: &[u8]) -> Result<(), &'static str> {
@@ -324,6 +391,9 @@ pub(crate) struct ReadRow {
     pub(crate) families: &'static [u8],
     pub(crate) keys_only: &'static [u8],
     pub(crate) exact_prefix: &'static [u8],
+    /// (S4.20 P2-5, nv-stx5's Q4 (4)) Families read ONLY as a range under a prefix of exactly this many tuple bytes
+    /// (through the namespace and what follows it): no point read, no `after`, no shorter or longer prefix.
+    pub(crate) prefix_only: &'static [(u8, usize)],
 }
 
 /// (provider, caller) -> families. Every family is a [`FAMILIES`] row of the same provider (its typed decode). A new
@@ -333,21 +403,25 @@ pub(crate) const READS: &[ReadRow] = &[
     // IntervalUsage rows its plan names by key (the 0x15 batches are written, never read back). (S4.20 P2-2,
     // nv-stx5's Q3) The closer reads IntervalStatus, LevelCarry and GapRecord in any shape, and an interval's
     // IntervalUsage level series by exactly `interval_start_ms ‖ meter_ordinal ‖ namespace_id`
+    // (S4.20 P2-5, nv-stx5's Q4 (4)) and one interval's UsageCorrections by exactly `namespace_id ‖ interval_start_ms`
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Tick,
-        families: &[0x14, 0x16, 0x17, 0x18, 0x1A],
+        families: &[0x14, 0x16, 0x17, 0x18, 0x1A, 0x1B],
         keys_only: &[],
         exact_prefix: &[0x16],
+        prefix_only: &[(0x1B, UsageCorrectionKey::PREFIX_LEN)],
     },
     // `tenants.billing.usage.get`: IntervalUsage and GapRecord, and (S4.20 P2-2, nv-stx5's Q3) the window's
-    // IntervalStatus rows by key only
+    // IntervalStatus rows by key only; (S4.20 P2-5, nv-stx5's Q4 (4)) an interval's UsageCorrections by exactly
+    // `namespace_id ‖ interval_start_ms`
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Route,
-        families: &[0x16, 0x17, 0x1A],
+        families: &[0x16, 0x17, 0x1A, 0x1B],
         keys_only: &[0x17],
         exact_prefix: &[],
+        prefix_only: &[(0x1B, UsageCorrectionKey::PREFIX_LEN)],
     },
 ];
 
@@ -730,6 +804,13 @@ fn check_write(
     // SEAM-03 INV-MD-05: (S4.20 P2-2, nv-stx5's Q2) a family whose value names its namespace names the key's, the
     // dispatch's (checked above): ownership in key and value
     check_body_namespace(row, &v.body, ns.namespace.as_bytes())?;
+    if row.body_key.is_some() {
+        let hl = KeyBuf::administrative(AdminScope::Tenant(*ns.tenant.as_bytes()), w.family)
+            .map_err(|_| Refusal::Shape)?
+            .as_bytes()
+            .len();
+        check_body_key(row, key.get(hl..).ok_or(Refusal::KeyNotOwned)?, &v.body)?;
+    }
     Ok(CheckedWrite {
         family: w.family,
         key,
@@ -1454,6 +1535,9 @@ pub(crate) enum ReadMode {
         prefix: Vec<u8>,
         after: Option<Vec<u8>>,
     },
+    /// (S4.20 P2-5, nv-stx5's Q4 (4)) A ROUTE call's prefix-only range naming another namespace: answered exactly as a
+    /// range with no row, unread.
+    Absent,
 }
 
 /// A checked `records.read`: the family, its `header ‖ family` under the dispatch's tenant, the dispatch's namespace,
@@ -1515,6 +1599,14 @@ pub(crate) fn check_records_read(
     if exact_prefix && r.after.is_some() {
         return Err(Refusal::PrefixNotExact);
     }
+    // SEAM-03 INV-MD-02: (S4.20 P2-5, nv-stx5's Q4 (4)) a prefix-only family of the row is read only as a range under
+    // exactly its prefix (checked below): a point read or a cursor is refused before any read
+    let prefix_only = read_row(provider, caller)
+        .and_then(|row| row.prefix_only.iter().find(|(f, _)| *f == r.family))
+        .map(|(_, len)| *len);
+    if prefix_only.is_some() && (r.keys.is_some() || r.after.is_some()) {
+        return Err(Refusal::PrefixNotExact);
+    }
     // SEAM-03 INV-MD-08: (nv-stx5's C3) 1..=256 rows, refused past it, never clamped
     if !(1..=MAX_RECORDS_READ).contains(&r.limit) {
         return Err(Refusal::Bounds);
@@ -1561,7 +1653,25 @@ pub(crate) fn check_records_read(
             if exact_prefix && prefix.len() != lead.end {
                 return Err(Refusal::PrefixNotExact);
             }
+            // SEAM-03 INV-MD-07: (S4.20 P2-5, nv-stx5's Q4 (4)) a prefix-only family's prefix is exactly its length
+            // (`namespace_id ‖ interval_start_ms` for 0x1B): a wider (shorter) or narrower one is refused
+            if prefix_only.is_some_and(|len| prefix.len() != len || len < lead.end) {
+                return Err(Refusal::PrefixNotExact);
+            }
             if prefix.get(lead) != Some(ns.namespace.as_bytes().as_slice()) {
+                // SEAM-03 INV-MD-02: (S4.20 P2-5, nv-stx5's Q4 (4)) under a ROUTE call a prefix-only family's prefix
+                // naming another namespace is answered exactly as one with no row, unread: the foreign rows stay
+                // concealed
+                if caller == Caller::Route && prefix_only.is_some() {
+                    return Ok(CheckedRecordsRead {
+                        family: r.family,
+                        header,
+                        namespace: *ns.namespace.as_bytes(),
+                        mode: ReadMode::Absent,
+                        limit: r.limit,
+                        absent_rows: false,
+                    });
+                }
                 return Err(Refusal::OtherNamespace);
             }
             let after = match after {
@@ -1621,6 +1731,8 @@ impl ReadPage {
         (row.decode)(body).map_err(|_| Refusal::Undecodable)?;
         // SEAM-03 INV-MD-05: (S4.20 P2-2, nv-stx5's Q2) no row is released whose value names another namespace
         check_body_namespace(row, body, namespace)?;
+        // SEAM-03 INV-MD-05: (S4.20 P2-5, nv-stx5's Q4 (2)) nor one whose value names another key
+        check_body_key(row, suffix, body)?;
         let cost = row_cost(suffix, body);
         if cost > self.budget {
             return Ok(false);
@@ -1680,6 +1792,8 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
     let hl = c.header.len();
     let mut next = None;
     match &c.mode {
+        // SEAM-03 INV-MD-02: (S4.20 P2-5) a concealed foreign range is never read
+        ReadMode::Absent => {}
         ReadMode::Keys(keys) => {
             for (i, k) in keys.iter().enumerate() {
                 let s = &k.suffix;
@@ -1773,6 +1887,7 @@ pub(crate) async fn read_records<M: MetadataAuthority>(
         0x17 => read_family::<_, 0x17, INTERVAL_STATUS_SCHEMA_ID>(&mut t, c).await,
         0x18 => read_family::<_, 0x18, LEVEL_CARRY_SCHEMA_ID>(&mut t, c).await,
         0x1A => read_family::<_, 0x1A, GAP_RECORD_SCHEMA_ID>(&mut t, c).await,
+        0x1B => read_family::<_, 0x1B, USAGE_CORRECTION_SCHEMA_ID>(&mut t, c).await,
         _ => Err(Refusal::FamilyNotOwned.into()),
     };
     // read only: nothing to commit

@@ -105,7 +105,13 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
                 tuple=["namespace_id:id128", "bucket_id:id128", "principal_id:id128", "meter_ordinal:u16"], alt=[],
                 shape="level-carry", optional=False),
            dict(domain="administrative", tag=0x1A, name="GapRecord",
-                tuple=["namespace_id:id128", "gap_id:id128"], alt=[], shape="plain", optional=False)]
+                tuple=["namespace_id:id128", "gap_id:id128"], alt=[], shape="plain", optional=False),
+           # S4.20 P2-5 (SEAM-03 owner nv-stx5's Q4 yes, 19 Nov 2026): CP-023's late-evidence UsageCorrection, INSERT-ONLY
+           # (no replace, no delete), ADMINISTRATIVE domain (the namespace-domain 0x1B NodeWindow is another family);
+           # tuple from schemas/records/bil/families.v1.toml (SEAM-25 owner ruling: namespace first)
+           dict(domain="administrative", tag=0x1B, name="UsageCorrection",
+                tuple=["namespace_id:id128", "interval_start_ms:u64", "correction_id:id128"], alt=[], shape="plain",
+                optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -130,10 +136,12 @@ PENDING_BODIES = {
     # S4.20 P2-2: the interval closure bodies (S4.20 P2-1's 0x1905, 0x1906)
     ("administrative", 0x17): [(0x1905, 1, "IntervalStatus", "schemas/records/bil/interval-status.v1.proto")],
     ("administrative", 0x18): [(0x1906, 1, "LevelCarry", "schemas/records/bil/level-carry.v1.proto")],
+    # S4.20 P2-5: the UsageCorrection body
+    ("administrative", 0x1B): [(0x1907, 1, "UsageCorrection", "schemas/records/bil/usage-correction.v1.proto")],
 }
-# The administrative families whose pending bodies carry SEAM-25's high byte 0x19 (S4.20 P1b-1, P2-2), and nothing else
-# may.
-BILLING_BODIES = (0x14, 0x15, 0x16, 0x17, 0x18, 0x1A)
+# The administrative families whose pending bodies carry SEAM-25's high byte 0x19 (S4.20 P1b-1, P2-2, P2-5), and nothing
+# else may.
+BILLING_BODIES = (0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B)
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
@@ -218,9 +226,10 @@ def rows(exact=True):
     # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
     # metering-on follow-up); 150 with the pending administrative IntakeCursor 0x14, UsageBatch 0x15, IntervalUsage
     # 0x16 and GapRecord 0x1A (S4.20 P1b-1); 152 with the pending administrative IntervalStatus 0x17 and LevelCarry
-    # 0x18 (S4.20 P2-2). --check-lead lets the document lead: more rows there than in the code is not an error.
+    # 0x18 (S4.20 P2-2); 153 with the pending administrative UsageCorrection 0x1B (S4.20 P2-5). --check-lead lets the
+    # document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 152, f"expected 152 families, found {len(out)}"
+        assert len(out) == 153, f"expected 153 families, found {len(out)}"
     return out
 
 

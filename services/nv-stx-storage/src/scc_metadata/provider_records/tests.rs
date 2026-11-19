@@ -1289,23 +1289,31 @@ fn p1b1_deny_a_family_outside_the_table() {
             // (S4.20 P2-2, nv-stx5's Q2) the interval closure rows
             (0x17, "cp-023", 0x1905),
             (0x18, "cp-023", 0x1906),
-            (0x1A, "cp-023", 0x1904)
+            (0x1A, "cp-023", 0x1904),
+            // (S4.20 P2-5, nv-stx5's Q4) the insert-only UsageCorrection
+            (0x1B, "cp-023", 0x1907)
         ]
     );
-    // (S4.20 P2-2) only the closure rows' values name their namespace
+    // (S4.20 P2-2) only the closure rows' values name their namespace, and (P2-5) the correction's
     assert_eq!(
         FAMILIES
             .iter()
             .filter(|r| r.body_namespace.is_some())
             .map(|r| r.family)
             .collect::<Vec<_>>(),
-        [0x17, 0x18]
+        [0x17, 0x18, 0x1B]
     );
-    assert!(
-        FAMILIES
-            .iter()
-            .all(|r| r.kinds == [WriteKind::Insert, WriteKind::Replace])
-    );
+    // (S4.20 P2-5, nv-stx5's Q4 (1)) every row admits insert and replace, except the correction: insert only, and
+    // only its value repeats its whole key
+    for r in FAMILIES {
+        let want: &[WriteKind] = if r.family == 0x1B {
+            &[WriteKind::Insert]
+        } else {
+            &[WriteKind::Insert, WriteKind::Replace]
+        };
+        assert_eq!(r.kinds, want, "{:#04x}", r.family);
+        assert_eq!(r.body_key.is_some(), r.family == 0x1B, "{:#04x}", r.family);
+    }
     assert_eq!(families_of("cp-005"), Vec::<u8>::new());
     let r = call(
         &d,
@@ -1711,3 +1719,7 @@ mod p1b2a;
 // (S4.20 P2-2) read_time, families 0x17/0x18 and the records.read rows, over this same store
 #[path = "tests_p2_2.rs"]
 mod p2_2;
+
+// (S4.20 P2-5) the insert-only UsageCorrection 0x1B and its exact-prefix reads, over this same store
+#[path = "tests_p2_5.rs"]
+mod p2_5;
