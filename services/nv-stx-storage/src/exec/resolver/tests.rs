@@ -338,10 +338,12 @@ fn s27_3e_a_binding_never_runs_another_bindings_release() {
     let a_slot_launcher = TestSlots {
         launches: Launches::default(),
         answer: Answer::Policy,
+        grants: Grants::default(),
     }
     .launcher(
         of(0xA).0,
         ReleaseTree::at(&root, me()).plugin(&ra).unwrap().exe,
+        Vec::new(),
     )
     .unwrap();
     assert!(
