@@ -768,18 +768,26 @@ pub fn check_linked(bin: &str, crates: &BTreeSet<String>, layers: &Layers, f: &m
                 f.err(format!("INV-WS-09: {bin} contains code of {pkg}"));
             }
         }
-        if bin == "nv-stx-helper"
+        if let Some((_, owner)) = BIN_ARTIFACTS.iter().find(|(b, _)| *b == bin)
             && let Some(a) = &allowed
             && !a.contains(&pkg)
             && pkg != bin
-            && pkg != "nv-stx-agent"
+            && pkg != *owner
         {
             f.err(format!(
-                "INV-WS-09: nv-stx-helper contains code of {pkg}, outside its [artifacts] list"
+                "INV-WS-09: {bin} contains code of {pkg}, outside its [artifacts] list"
             ));
         }
     }
 }
+
+/// Bin targets shipped as artifacts of their own, each with its own `[artifacts]` row, and the package they are a bin
+/// of: nv-stx-helper (SEAM-01 0.53) and (S4.23 task 5 L6, nv-stx's ruling of 19 November 2026, answer 6) storage's
+/// trusted worker launcher. Their linked code is checked against that row, not their package's.
+const BIN_ARTIFACTS: &[(&str, &str)] = &[
+    ("nv-stx-helper", "nv-stx-agent"),
+    ("nv-stx-worker-launch", "nv-stx-storage"),
+];
 
 /// INV-WS-51: SBOM provenance of a vendored crate: the upstream repository and commit, and the registered tree
 /// digest (crates.io checksums do not exist for path packages).
@@ -2863,5 +2871,38 @@ mod tests {
             "the main binary's or the library's call does not count for the helper: {f:?}"
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// S4.23 task 5 L6 (nv-stx's SEAM-01 ruling of 19 November 2026, answer 6): storage's trusted worker launcher is
+    /// checked on its linked code against its own `[artifacts]` row. ALLOW: the launcher module, the slot pool, its own
+    /// crate and storage's. DENY: code of a crate outside the row (object-io, the kernel).
+    #[test]
+    fn s423_l6_the_worker_launcher_links_only_its_own_artifacts_row() {
+        let l = layers();
+        assert!(l.artifacts.contains_key("nv-stx-worker-launch"), "the row");
+        let linked = |names: &[&str]| {
+            let crates: BTreeSet<String> = names.iter().map(|s| (*s).to_owned()).collect();
+            let mut f = Findings::default();
+            check_linked("nv-stx-worker-launch", &crates, &l, &mut f);
+            f
+        };
+        let f = linked(&[
+            "nv_stx_worker_launch",
+            "nv_stx_storage",
+            "nv_stx_extension",
+            "nv_stx_config",
+            "nv_stx_cp_019_tikv_metadata",
+        ]);
+        assert!(f.ok(), "{f:?}");
+        for foreign in ["nv_stx_object_io", "nv_stx_kernel"] {
+            let f = linked(&["nv_stx_worker_launch", "nv_stx_extension", foreign]);
+            assert!(
+                f.has(&format!(
+                    "INV-WS-09: nv-stx-worker-launch contains code of {}",
+                    foreign.replace('_', "-")
+                )),
+                "{foreign}: {f:?}"
+            );
+        }
     }
 }

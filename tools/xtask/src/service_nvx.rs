@@ -46,6 +46,11 @@ pub struct Role {
     /// unit `packaging/` does not ship yet (the release then lists no `units`, which SEAM-19 §3.14 requires only of
     /// data-service and third-party releases).
     pub unit: Option<(&'static str, &'static [u8])>,
+    /// (S4.23 task 5; nv-stx2's SEAM-19 condition 12 of 19 November 2026) A second bin of the role's package that its
+    /// release carries beside the entrypoint, from its own `xtask dist --bin` output of the same build: storage's
+    /// trusted worker launcher, which the worker template execs from `roles/storage/active/bin/`. A release of a role
+    /// that names one is refused without it.
+    pub launcher: Option<&'static str>,
 }
 
 /// The roles `package-service` packages (SEAM-19 §3.2's process table: kind, class, entrypoint and unit). kms is the
@@ -69,6 +74,7 @@ pub const ROLES: [Role; 5] = [
             "nv-stx-kms.service",
             include_bytes!("../../../packaging/kms/systemd/nv-stx-kms.service"),
         )),
+        launcher: None,
     },
     Role {
         name: "storage",
@@ -80,6 +86,7 @@ pub const ROLES: [Role; 5] = [
             "nv-stx-storage.service",
             include_bytes!("../../../packaging/storage/systemd/nv-stx-storage.service"),
         )),
+        launcher: Some("nv-stx-worker-launch"),
     },
     Role {
         name: "lb",
@@ -91,6 +98,7 @@ pub const ROLES: [Role; 5] = [
             "nv-stx-lb.service",
             include_bytes!("../../../packaging/lb/systemd/nv-stx-lb.service"),
         )),
+        launcher: None,
     },
     Role {
         name: "verifier",
@@ -99,6 +107,7 @@ pub const ROLES: [Role; 5] = [
         kind: "management-service",
         class: "management-service",
         unit: None,
+        launcher: None,
     },
     Role {
         name: "console",
@@ -113,6 +122,7 @@ pub const ROLES: [Role; 5] = [
             "nv-stx-console.service",
             include_bytes!("../../../packaging/console/systemd/nv-stx-console.service"),
         )),
+        launcher: None,
     },
 ];
 
@@ -187,10 +197,62 @@ pub fn check_dist(d: &DistOutput, r: &Role, want_profile: Option<&str>) -> Findi
     f
 }
 
-/// The manifest template and the files, in `.nvx` order.
+/// (S4.23 task 5) Every reason `l` cannot be the launcher `r`'s release of `d` carries (empty when it can): a clean
+/// card release build of exactly `r`'s launcher bin of `r`'s package, from the same build as `d` (source revision and
+/// tree, lockfile, target, deployment profile and features all equal), so the launcher the worker template execs is
+/// never from another tree or feature set than the storage it serves. A role with no launcher takes none.
+pub fn check_launcher(d: &DistOutput, l: Option<&DistOutput>, r: &Role) -> Findings {
+    let mut f = Findings::default();
+    match (r.launcher, l) {
+        (None, None) => {}
+        (None, Some(_)) => f.err(format!(
+            "{}: a {} release carries no launcher; --launcher-dist is for storage only",
+            r.package, r.name
+        )),
+        (Some(bin), None) => f.err(format!(
+            "{bin}: a {} release carries its trusted worker launcher (the worker template execs it); pass \
+             --launcher-dist with the `xtask dist -p {} --bin {bin}` output of the same build",
+            r.name, r.package
+        )),
+        (Some(bin), Some(l)) => {
+            f.extend(check_release_dist(
+                l,
+                r.package,
+                bin,
+                None,
+                &format!("a {} release's launcher", r.kind),
+            ));
+            let (a, b) = (&d.record, &l.record);
+            let same = [
+                ("source revision", a.source.revision == b.source.revision),
+                ("source tree", a.source.tree_sha256 == b.source.tree_sha256),
+                ("lockfile", a.lockfile_sha256 == b.lockfile_sha256),
+                ("target", a.target == b.target),
+                (
+                    "deployment profile",
+                    a.deployment_profile == b.deployment_profile,
+                ),
+                ("features", a.features == b.features),
+            ];
+            for (what, ok) in same {
+                if !ok {
+                    f.err(format!(
+                        "{bin}: its {what} is not {}'s: the launcher comes from the same build as the role binary",
+                        r.package
+                    ));
+                }
+            }
+        }
+    }
+    f
+}
+
+/// The manifest template and the files, in `.nvx` order. `launcher` is the role's launcher dist ([`check_launcher`]),
+/// packed as a `tool` entrypoint under `bin/` with its own build record and SBOM.
 pub fn assemble(
     role: &Role,
     d: &DistOutput,
+    launcher: Option<&DistOutput>,
     ids: &Identities,
     o: &NvxOpts,
 ) -> Result<(ArtifactManifest, Vec<PackFile>)> {
@@ -212,6 +274,22 @@ pub fn assemble(
         .split(',')
         .filter(|s| !s.is_empty())
         .collect();
+    // (S4.23 task 5) the launcher beside the entrypoint, under `bin/` with its own record and SBOM
+    let launched = role.launcher.zip(launcher).map(|(name, l)| {
+        (
+            name,
+            format!("bin/{name}"),
+            format!("share/build-record.{name}.json"),
+            format!("share/sbom.{name}.cdx.json"),
+            l,
+        )
+    });
+    let mut entrypoints = vec![json!({"name": bin, "path": entry_path, "kind": "service"})];
+    let mut records = vec![json!({"entrypoint": bin, "path": record_path})];
+    if let Some((name, path, record, _, _)) = &launched {
+        entrypoints.push(json!({"name": name, "path": path, "kind": "tool"}));
+        records.push(json!({"entrypoint": name, "path": record}));
+    }
     let mut target = json!({
         "triple": r.target,
         "cpu_features": features,
@@ -232,7 +310,7 @@ pub fn assemble(
         "execution_class": role.class,
         "target": target,
         "abi": {},
-        "entrypoints": [{"name": bin, "path": entry_path, "kind": "service"}],
+        "entrypoints": entrypoints,
         // the role unit (SEAM-19 §3.14 `units`), bound by digest; the helper activates only a release listing it
         "units": unit.iter().map(|(name, path, text)| json!({"unit": name, "path": path, "sha256": sha256_hex(text)}))
             .collect::<Vec<_>>(),
@@ -249,7 +327,7 @@ pub fn assemble(
             "source_tree_sha256": r.source.tree_sha256,
             "lockfile_sha256": r.lockfile_sha256,
             "toolchain_rustc": r.toolchain.rustc,
-            "records": [{"entrypoint": bin, "path": record_path}]
+            "records": records
         },
         "sbom": {"path": sbom_path, "format": "cyclonedx-json"},
         "license": {"spdx": o.license_spdx, "redistribution": false},
@@ -272,6 +350,13 @@ pub fn assemble(
         (record_path, FileMode::ReadOnly, d.record_bytes.clone()),
         (sbom_path, FileMode::ReadOnly, d.sbom.clone()),
     ]);
+    if let Some((_, path, record, sbom, l)) = launched {
+        files.extend([
+            (path, FileMode::Executable, l.binary.clone()),
+            (record, FileMode::ReadOnly, l.record_bytes.clone()),
+            (sbom, FileMode::ReadOnly, l.sbom.clone()),
+        ]);
+    }
     Ok((m, files))
 }
 
@@ -282,6 +367,8 @@ pub struct Opts {
     pub dist: PathBuf,
     pub out: PathBuf,
     pub deployment_profile: Option<String>,
+    /// (S4.23 task 5) The `xtask dist --bin <launcher>` output of the role's launcher ([`Role::launcher`]).
+    pub launcher_dist: Option<PathBuf>,
     pub nvx: NvxOpts,
 }
 
@@ -304,12 +391,24 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         );
     };
     let d = read_dist(&o.dist, r.package)?;
-    let f = check_dist(&d, r, o.deployment_profile.as_deref());
+    let launcher = match (r.launcher, &o.launcher_dist) {
+        (Some(bin), Some(dir)) => Some(read_dist(dir, bin)?),
+        _ => None,
+    };
+    let mut f = check_dist(&d, r, o.deployment_profile.as_deref());
+    if o.launcher_dist.is_some() && r.launcher.is_none() {
+        f.err(format!(
+            "{}: a {} release carries no launcher; --launcher-dist is for storage only",
+            r.package, r.name
+        ));
+    } else {
+        f.extend(check_launcher(&d, launcher.as_ref(), r));
+    }
     if !f.ok() {
         return Ok(f.report("package-service"));
     }
     let ids = crate::core_nvx::load_identities(&o.nvx.trust_policy)?;
-    let (template, files) = assemble(r, &d, &ids, &o.nvx)?;
+    let (template, files) = assemble(r, &d, launcher.as_ref(), &ids, &o.nvx)?;
     let name = file_name(&template)?;
     std::fs::create_dir_all(&o.out).with_context(|| format!("creating {}", o.out.display()))?;
     crate::core_nvx::write_unsigned(&o.out, &name, template, &files, &ids, "package-service")?;

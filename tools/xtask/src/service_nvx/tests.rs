@@ -42,7 +42,8 @@ fn produce_role(
     edit: impl FnOnce(&mut Value),
 ) -> (Vec<u8>, Value, String) {
     let out = scratch(&format!("svc-{tag}"));
-    let (template, files) = assemble(r, d, &ids(), &opts()).unwrap();
+    let launcher = r.launcher.map(|bin| launcher_dist(r.package, bin, |_| {}));
+    let (template, files) = assemble(r, d, launcher.as_ref(), &ids(), &opts()).unwrap();
     let name = file_name(&template).unwrap();
     let mut v = serde_json::to_value(&template).unwrap();
     edit(&mut v);
@@ -54,6 +55,11 @@ fn produce_role(
         serde_json::from_slice(&std::fs::read(out.join("signing-request.json")).unwrap()).unwrap();
     let _ = std::fs::remove_dir_all(&out);
     (nvx, req, name)
+}
+
+/// (S4.23 task 5) A clean release record of `pkg`'s launcher `bin` from the same build as the harness's dist fixture.
+fn launcher_dist(pkg: &str, bin: &str, edit: impl FnOnce(&mut BuildRecord)) -> DistOutput {
+    dist_with((pkg, bin), inventory(bin, json!([]), json!([])), edit).dist
 }
 
 /// The kms row is the one `nv-stx-helper`'s `ROLE_UNITS` holds (spelled out here: xtask may not link the agent,
@@ -153,6 +159,24 @@ fn the_produced_and_signed_storage_release_is_admitted_and_its_mutants_are_not()
         serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap()).unwrap();
     assert_eq!(m["execution_class"], "data-service");
     assert_eq!(m["entrypoints"][0]["path"], "bin/nv-stx-storage");
+    // S4.23 task 5 (nv-stx2's condition 12): the trusted worker launcher beside it, executable, with its own record
+    assert_eq!(
+        m["entrypoints"][1],
+        json!({"name": "nv-stx-worker-launch", "path": "bin/nv-stx-worker-launch", "kind": "tool"})
+    );
+    assert!(
+        m["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "bin/nv-stx-worker-launch" && f["mode"] == "0555"),
+        "{}",
+        m["files"]
+    );
+    assert_eq!(
+        m["build"]["records"][1],
+        json!({"entrypoint": "nv-stx-worker-launch", "path": "share/build-record.nv-stx-worker-launch.json"})
+    );
     assert_eq!(
         m["units"],
         json!([{"unit": "nv-stx-storage.service", "path": "units/nv-stx-storage.service",
@@ -540,4 +564,67 @@ fn allow_a_dist_with_release_features_is_packaged_and_admitted() {
     let v =
         verdict(&sign(&req, &unsigned, &k), &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
     assert_eq!(v.signature_status, SignatureStatus::Verified);
+}
+
+/// S4.23 task 5 (nv-stx2's SEAM-19 condition 12, 19 November 2026): a storage release carries its trusted worker
+/// launcher from the same build. ALLOW: the launcher dist of the same revision, tree, lockfile, target, profile and
+/// features. DENY: no launcher; one from another revision, source tree, target, deployment profile or feature set;
+/// a dist of another bin in its place (the storage binary itself, or the lb's launcher); a dirty launcher build; a
+/// launcher for a role that carries none (kms).
+#[test]
+fn s423_a_storage_release_carries_its_own_builds_worker_launcher() {
+    const LAUNCH: &str = "nv-stx-worker-launch";
+    let r = role("storage").unwrap();
+    assert_eq!(r.launcher, Some(LAUNCH));
+    let d = dist_with(
+        (STORAGE, STORAGE),
+        inventory(STORAGE, json!([]), json!([])),
+        |_| {},
+    )
+    .dist;
+    // ALLOW
+    let l = launcher_dist(STORAGE, LAUNCH, |_| {});
+    let f = check_launcher(&d, Some(&l), r);
+    assert!(f.ok(), "{:?}", f.errors);
+    // DENY: none
+    let f = check_launcher(&d, None, r);
+    assert!(
+        f.errors.iter().any(|e| e.contains("--launcher-dist")),
+        "{:?}",
+        f.errors
+    );
+    // DENY: another build
+    let edits: [(&str, fn(&mut BuildRecord)); 6] = [
+        ("source revision", |b| b.source.revision = "f".repeat(40)),
+        ("source tree", |b| b.source.tree_sha256 = "e".repeat(64)),
+        ("target", |b| b.target = "aarch64-unknown-linux-gnu".into()),
+        ("deployment profile", |b| {
+            b.deployment_profile = Some("bluefield".into())
+        }),
+        ("features", |b| b.features.push("provider-fabric".into())),
+        ("lockfile", |b| b.lockfile_sha256 = "d".repeat(64)),
+    ];
+    for (what, edit) in edits {
+        let l = launcher_dist(STORAGE, LAUNCH, edit);
+        let f = check_launcher(&d, Some(&l), r);
+        assert!(
+            f.errors
+                .iter()
+                .any(|e| e.contains(&format!("its {what} is not"))),
+            "{what}: {:?}",
+            f.errors
+        );
+    }
+    // DENY: another bin in its place, and a dirty build
+    for (pkg, bin) in [(STORAGE, STORAGE), ("nv-stx-lb", "nv-stx-lb-worker-launch")] {
+        let l = launcher_dist(pkg, bin, |_| {});
+        assert!(!check_launcher(&d, Some(&l), r).ok(), "{pkg}/{bin}");
+    }
+    let dirty = launcher_dist(STORAGE, LAUNCH, |b| b.source.dirty = true);
+    assert!(!check_launcher(&d, Some(&dirty), r).ok());
+    // DENY: a role with no launcher takes none; PRESERVE: and needs none
+    let k = kms();
+    let kd = kms_dist();
+    assert!(!check_launcher(&kd, Some(&l), k).ok());
+    assert!(check_launcher(&kd, None, k).ok());
 }
