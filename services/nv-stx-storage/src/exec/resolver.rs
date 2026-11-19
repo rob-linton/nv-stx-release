@@ -18,6 +18,11 @@
 //! - **Grant** (S3.8, INV-EXT-14): a worker's host grant is the capabilities its release requests that the operator's
 //!   `[plugins] capabilities` also names, and the worker unit implements (`HostGrant::of`). No input adds one: an
 //!   unrequested or ungranted capability is never granted, and with none every host call is denied.
+//! - **Binding state** (S85, SEAM-16 §3.12.4): a worker granted `state.private` gets its own binding's product state
+//!   store ([`super::binding_state_store`]) in its grant, scoped to the tenant, namespace and bucket the request scope
+//!   read the binding under and to the binding itself; a launch for any other key gets none. Without a source (no
+//!   metadata authority) or without those names, the store is absent and a binding-private state call answers
+//!   `EXT_UNSUPPORTED`, as before.
 //!
 //! The resolver never reads metadata: the bucket's records decide which binding runs (`binding_gate`), and this module
 //! only turns that binding into its worker. Ending a replaced or evicted worker runs systemd's kill and stop while the
@@ -40,6 +45,7 @@ use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
 use nv_stx_types::context::RequestContext;
 
 use super::binding_gate::Bound;
+use super::binding_state_store::{StateBinding, StateSource};
 use crate::releases::ReleaseStore;
 
 /// The most workers storage runs at once: the 7-worker ceiling of packaging/README.md (storage's pool with lb gates
@@ -49,7 +55,7 @@ pub(crate) const MAX_WORKERS: usize = 7;
 /// Makes the launcher of one slot for one release's executable.
 pub(crate) trait SlotLaunch: Send + Sync {
     /// The launcher of slot `slot` serving `exe`, its workers granted `granted` (the release's requests the operator
-    /// grants; module doc).
+    /// grants; module doc) and (S85) `state`, their binding's private state when `state.private` is granted.
     ///
     /// # Errors
     /// Why no launcher exists for the slot (a uid outside the pool).
@@ -58,6 +64,7 @@ pub(crate) trait SlotLaunch: Send + Sync {
         slot: u32,
         exe: PinnedExecutable,
         granted: Vec<String>,
+        state: Option<StateGrant>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError>;
 }
 
@@ -70,10 +77,11 @@ impl SlotLaunch for SystemdSlots {
         slot: u32,
         exe: PinnedExecutable,
         granted: Vec<String>,
+        state: Option<StateGrant>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
         use nv_stx_extension::sandbox::unit_launch::systemd::{SystemdLauncher, WorkerUnits};
         SystemdLauncher::for_release(WorkerUnits::system(crate::workers::POOL), slot, exe)
-            .map(|l| match grant_of(granted) {
+            .map(|l| match grant_of(granted, state) {
                 Some(g) => l.with_grants(g),
                 None => l,
             })
@@ -85,17 +93,45 @@ impl SlotLaunch for SystemdSlots {
     }
 }
 
+/// (S85) A worker's binding state: the binding the store serves and the source that opens it at each launch.
+#[derive(Clone)]
+pub(crate) struct StateGrant {
+    at: StateBinding,
+    source: Arc<dyn StateSource>,
+}
+
+impl StateGrant {
+    /// The store of `key`'s worker: this grant's binding's own, only for a key of that binding in that namespace.
+    fn for_key(
+        &self,
+        key: &WorkerKey,
+    ) -> Option<Box<dyn nv_stx_extension::broker::state::StateStore>> {
+        // SEAM-16 INV-EXT-29: a worker serves one binding; another key never gets this binding's state
+        (key.binding == *self.at.binding.as_bytes()
+            && key.namespace == Some(*self.at.namespace.as_bytes()))
+        .then(|| self.source.open(self.at))
+    }
+}
+
 /// (S3.8) The unit's host grant of `granted` (the release's requests the operator grants): `None` when nothing is
-/// granted, so no grant is installed and every host call is denied, as before S3.8.
+/// granted, so no grant is installed and every host call is denied, as before S3.8. (S85) With `state`, a launch of
+/// that binding's key also gets its state store (installed only if `state.private` is granted, `HostGrant::with_state`).
 pub(crate) fn grant_of(
     granted: Vec<String>,
+    state: Option<StateGrant>,
 ) -> Option<nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver> {
     use nv_stx_extension::sandbox::unit_launch::HostGrant;
     if granted.is_empty() {
         return None;
     }
     // SEAM-16 INV-EXT-15: no egress on this route (no destinations are configured for it)
-    Some(Arc::new(move |_| Some(HostGrant::of(&granted, None))))
+    Some(Arc::new(move |key| {
+        let g = HostGrant::of(&granted, None);
+        Some(match state.as_ref().and_then(|s| s.for_key(key)) {
+            Some(store) => g.with_state(store),
+            None => g,
+        })
+    }))
 }
 
 /// A boxed launcher as the supervisor's launcher type.
@@ -138,6 +174,8 @@ pub(crate) struct Resolver {
     meters: Option<Arc<PluginMeters>>,
     /// S3.4 T5: each bound bucket's `plugin_jobs` held by PUTs in flight ([`super::put_admit::ProcessingSlots`]).
     jobs: super::put_admit::ProcessingSlots,
+    /// (S85) Opens a binding's product state store; `None` opens none (module doc).
+    states: Option<Arc<dyn StateSource>>,
 }
 
 impl Resolver {
@@ -162,7 +200,43 @@ impl Resolver {
             }),
             meters: None,
             jobs: super::put_admit::ProcessingSlots::default(),
+            states: None,
         }
+    }
+
+    /// (S85) Opens each `state.private` worker's binding state through `states` (module doc).
+    #[must_use]
+    pub(crate) fn with_state_source(mut self, states: Option<Arc<dyn StateSource>>) -> Self {
+        self.states = states;
+        self
+    }
+
+    /// (S85) The state grant of binding `b` granted `granted`: `Some` only with a source, `state.private` granted and
+    /// the tenant, namespace and bucket its request scope read it under (never defaulted).
+    fn state_grant(&self, b: &Bound, granted: &[String]) -> Option<StateGrant> {
+        use nv_stx_types::id::{BindingId, BucketId, NamespaceId, TenantId};
+        let source = self.states.as_ref()?;
+        if !granted.iter().any(|c| c == "state.private") {
+            return None;
+        }
+        let at = (|| {
+            Some(StateBinding {
+                tenant: TenantId::from_bytes(b.tenant?).ok()?,
+                namespace: NamespaceId::from_bytes(b.namespace?).ok()?,
+                bucket: BucketId::from_bytes(b.bucket?).ok()?,
+                binding: BindingId::from_bytes(b.binding).ok()?,
+            })
+        })();
+        let Some(at) = at else {
+            tracing::warn!(
+                "resolver: a binding granted state.private names no tenant or bucket; its worker gets no state store"
+            );
+            return None;
+        };
+        Some(StateGrant {
+            at,
+            source: Arc::clone(source),
+        })
     }
 
     /// Counts every binding worker's calls in `meters` (S3.4; each call charged by [`BoundWorker`] from the kernel's
@@ -287,7 +361,9 @@ impl Resolver {
             .into_iter()
             .filter(|c| self.operator.contains(c))
             .collect();
-        let launcher = match self.slots.launcher(slot, release.exe, granted) {
+        // (S85) its binding's state store when state.private is granted
+        let state = self.state_grant(b, &granted);
+        let launcher = match self.slots.launcher(slot, release.exe, granted, state) {
             Ok(l) => l,
             Err(e) => {
                 s.free.push(slot);

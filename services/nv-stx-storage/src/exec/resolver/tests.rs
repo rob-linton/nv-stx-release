@@ -24,11 +24,22 @@ pub(crate) type Launches = Arc<Mutex<Vec<(u32, WorkerKey, Vec<u8>)>>>;
 /// (S3.8) The capabilities each launcher was made with, by slot, in order.
 pub(crate) type Grants = Arc<Mutex<Vec<(u32, Vec<String>)>>>;
 
+/// (S85) The unit grant each launcher would install (`grant_of`, as the product slots build it), by slot, in order.
+pub(crate) type GrantResolvers = Arc<
+    Mutex<
+        Vec<(
+            u32,
+            Option<nv_stx_extension::sandbox::unit_launch::systemd::GrantResolver>,
+        )>,
+    >,
+>;
+
 /// The test slots: each launcher measures its executable and starts an in-process worker answering `answer`.
 pub(crate) struct TestSlots {
     pub(crate) launches: Launches,
     pub(crate) answer: Answer,
     pub(crate) grants: Grants,
+    pub(crate) resolvers: GrantResolvers,
 }
 
 impl SlotLaunch for TestSlots {
@@ -37,7 +48,12 @@ impl SlotLaunch for TestSlots {
         slot: u32,
         exe: PinnedExecutable,
         granted: Vec<String>,
+        state: Option<StateGrant>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
+        self.resolvers
+            .lock()
+            .unwrap()
+            .push((slot, grant_of(granted.clone(), state)));
         self.grants.lock().unwrap().push((slot, granted));
         Ok(Box::new(TestLauncher {
             slot,
@@ -161,6 +177,7 @@ fn granting(root: &std::path::Path, n: u32, answer: Answer) -> (Resolver, Launch
             launches: Arc::clone(&launches),
             answer,
             grants: Arc::clone(&grants),
+            resolvers: GrantResolvers::default(),
         }),
         1_000_000..1_000_000 + n,
     );
@@ -178,6 +195,8 @@ pub(crate) fn bound(n: u8, generation: u64, release: [u8; 32], settings: Option<
         release,
         settings: settings.map(<[u8]>::to_vec),
         namespace: Some(NS),
+        tenant: None,
+        bucket: None,
     }
 }
 
@@ -358,11 +377,13 @@ fn s27_3e_a_binding_never_runs_another_bindings_release() {
         launches: Launches::default(),
         answer: Answer::Policy,
         grants: Grants::default(),
+        resolvers: GrantResolvers::default(),
     }
     .launcher(
         of(0xA).0,
         ReleaseTree::at(&root, me()).plugin(&ra).unwrap().exe,
         Vec::new(),
+        None,
     )
     .unwrap();
     assert!(
@@ -453,17 +474,19 @@ fn s3_8_the_product_slots_install_the_granted_capabilities() {
         digest: [2; 32],
         namespace: Some(NS),
     };
-    let g = grant_of(vec![
-        "state.private".to_owned(),
-        "native.map-window".to_owned(),
-    ])
+    let g = grant_of(
+        vec!["state.private".to_owned(), "native.map-window".to_owned()],
+        None,
+    )
     .expect("a grant is installed");
     let h = g(&key).expect("every launch gets it");
     assert!(h.capabilities.contains("state.private"));
     assert!(!h.capabilities.contains("native.map-window"));
     assert_eq!(h.capabilities.len(), 1);
     assert!(h.egress.is_none());
-    assert!(grant_of(Vec::new()).is_none());
+    // (S85) no state source: no store, so a binding-private state call stays EXT_UNSUPPORTED
+    assert!(h.state.is_none());
+    assert!(grant_of(Vec::new(), None).is_none());
 }
 
 /// The product resolver's slots are storage's own, at most [`MAX_WORKERS`], from the first slot uid.

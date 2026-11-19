@@ -121,9 +121,20 @@ pub(crate) async fn resolved_plans<M: MetadataAuthority, const N: usize>(
     let read = read?;
     // SEAM-16 INV-EXT-15: the worker's egress namespace is the verified scope's, the one the bindings were read under
     let namespace = scope.namespace_id().map(|n| *n.as_bytes());
+    // (S85) and its state store's tenant and bucket: the same scope's, and the bucket the bindings were read from
+    let tenant = scope.tenant_id().map(|t| *t.as_bytes());
+    let bucket_id = Some(*bucket.as_bytes());
     Ok(hooks.map(|hook| {
         let (plan, b) = plans_of(&read, Serves::Resolved, hook);
-        (plan, b.map(|b| Bound { namespace, ..b }))
+        (
+            plan,
+            b.map(|b| Bound {
+                namespace,
+                tenant,
+                bucket: bucket_id,
+                ..b
+            }),
+        )
     }))
 }
 
@@ -141,6 +152,11 @@ pub(crate) struct Bound {
     /// ([`resolved_plans`]): the worker key's namespace, which scopes the worker's egress grant (SEAM-16 INV-EXT-15).
     /// `None` until a scope names it; the resolver refuses a `None`, never defaults it.
     pub(crate) namespace: Option<[u8; 16]>,
+    /// (S85) The tenant of that same scope, and the bucket the bindings were read from ([`resolved_plans`]): with the
+    /// namespace and the binding, what the binding's state store is scoped to. `None` until a scope names them; the
+    /// resolver then opens no state store, never a defaulted one.
+    pub(crate) tenant: Option<[u8; 16]>,
+    pub(crate) bucket: Option<[u8; 16]>,
 }
 
 impl core::fmt::Debug for Bound {
@@ -150,6 +166,8 @@ impl core::fmt::Debug for Bound {
             .field("generation", &self.generation)
             .field("release", &self.release)
             .field("namespace", &self.namespace)
+            .field("tenant", &self.tenant)
+            .field("bucket", &self.bucket)
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
             .finish()
     }
@@ -194,6 +212,8 @@ fn bound_from(hook: u32, bindings: &[PluginBinding], serves: Serves) -> (Plan, O
                 settings: b.settings.clone(),
                 // the read's scope names it (`resolved_plans`); a binding row never does
                 namespace: None,
+                tenant: None,
+                bucket: None,
             })
     };
     fn one<'a>(mut it: impl Iterator<Item = &'a PluginBinding>) -> Option<&'a PluginBinding> {
@@ -523,6 +543,8 @@ mod tests {
                 release: DEV,
                 settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
                 namespace: None,
+                tenant: None,
+                bucket: None,
             })
         );
         // a configless binding: no settings (the worker gets `{}`)

@@ -1182,7 +1182,14 @@ pub(crate) async fn product_prestart(
                         Arc::clone(&releases),
                         cfg.plugin_capabilities.clone(),
                     )
-                    .with_meters(plugin_meters.clone()),
+                    .with_meters(plugin_meters.clone())
+                    // S85: a state.private worker's binding state, on the one authority, from a helper thread
+                    .with_state_source(Some(Arc::new(
+                        crate::exec::binding_state_store::BindingStates::new(
+                            Arc::clone(&authority.0),
+                            tokio::runtime::Handle::current(),
+                        ),
+                    ))),
                 );
                 let e = e.with_resolver(Arc::clone(&resolver));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
