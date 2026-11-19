@@ -245,11 +245,11 @@ fn p4a_product_window_starts_after_the_lease_and_before_mark_replayed() {
     let src = serve_src();
     let lease = once(
         &src,
-        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b);}",
+        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b,product_release_list(product_window.as_ref()));}",
     );
     let window = once(
         &src,
-        "ifletSome(b)=self.bench.as_ref()&&letSome((holders,namespaces))=self.source.product_window(){self.start_product_window(b,holders,namespaces);}",
+        "ifletSome(b)=self.bench.as_ref()&&letSome((holders,namespaces))=product_window{self.start_product_window(b,holders,namespaces);}",
     );
     // the hosted start's own (the pool-less bed start has another)
     let replayed = window + src[window..].find("b.mark_replayed();").unwrap();
