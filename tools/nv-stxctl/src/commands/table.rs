@@ -1109,6 +1109,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[],
         "Disables the core's units (root on the card; no route).",
     ),
+    // S5.3 (WP-D4-03 task 2): SEAM-19 §3.15's target-independent steps over one .nvx, the console precheck path
+    offline(
+        "package.verify",
+        &["package", "verify"],
+        &[
+            Arg::pos("path"),
+            Arg::req("--trust-policy", "path"),
+            Arg::opt("--trust-timestamp", "path"),
+            OUTPUT,
+        ],
+        "Verifies a signed .nvx against a trust policy, offline (no node, no route): the signature, provenance, \
+         freshness and anti-rollback steps in production mode; steps 5-8 need a target and are left to the card.",
+    ),
     local(
         MgmtLocal,
         "recovery.policy.set",
