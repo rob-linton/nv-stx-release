@@ -72,7 +72,9 @@ use nv_stx_extension_api::provider_channel::host::{
 use nv_stx_platform::status::{METHOD_INTEGRATION_STATUS, ObservationReport, TELEMETRY_FAMILY};
 use nv_stx_telemetry::export::channel::{self as export_channel, BodyError};
 use nv_stx_telemetry::export::r2;
+use nv_stx_types::id::NodeId;
 
+use super::cluster_session::StorageScc;
 use super::metrics_read::SystemMetricSource;
 use super::observability_store::{ExportReport, ExportStatus, ObservabilityHost};
 
@@ -1213,6 +1215,8 @@ pub(crate) struct ProviderSet {
     stop_blocked_logged: Mutex<Option<Instant>>,
     /// A route's `0x8032` append asked for a reconcile the ticker runs at its next tick ([`Self::request_reconcile`]).
     reconcile_owed: AtomicBool,
+    /// (S4.20 P1b-2b) The host-driven tick schedulers ([`Self::start_ticks`]), one per tick-ceiling instance.
+    tickers: Mutex<Vec<(Arc<super::provider_tick::TickStop>, JoinHandle<()>)>>,
 }
 
 impl ProviderSet {
@@ -1234,6 +1238,48 @@ impl ProviderSet {
             drain_grace: REVOKE_DRAIN_GRACE,
             stop_blocked_logged: Mutex::new(None),
             reconcile_owed: AtomicBool::new(false),
+            tickers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// (S4.20 P1b-2b) Starts one host-driven tick scheduler per [`super::provider_tick::TICK_CEILING`] instance this
+    /// node hosts, each on its own thread holding the set weakly, until [`Self::stop_all`]. A scheduler ticks its
+    /// provider only while the provider is eligible and its running release declares a tick
+    /// ([`super::provider_tick`]); its nested `0x0101` calls go to `storage`. Once only.
+    pub(crate) fn start_ticks(self: &Arc<Self>, storage: Arc<dyn StorageScc>, node: NodeId) {
+        use super::provider_tick::{TICK_CEILING, TickCounters, TickSchedule, TickStop, os_draw};
+        let mut tickers = self.tickers.lock().unwrap_or_else(PoisonError::into_inner);
+        if !tickers.is_empty() {
+            return;
+        }
+        for (instance, _) in TICK_CEILING {
+            let Some(spec) = HOSTED.iter().copied().find(|s| s.instance == instance) else {
+                continue;
+            };
+            if !self.hosted.hosts(spec.instance) {
+                continue;
+            }
+            let stop = Arc::new(TickStop::default());
+            let schedule = TickSchedule {
+                instance: spec.instance,
+                unit: Duration::from_secs(1),
+                poll: Duration::from_secs(1),
+                storage: Arc::clone(&storage),
+                node,
+                counters: Arc::new(TickCounters::default()),
+                draw: os_draw(),
+                mint: Box::new(super::listener::mint_request_id),
+            };
+            let (weak, s) = (Arc::downgrade(self), Arc::clone(&stop));
+            match std::thread::Builder::new()
+                .name(format!("nvstx-tick-{}", spec.instance))
+                .spawn(move || schedule.run(&weak, &s))
+            {
+                Ok(t) => tickers.push((stop, t)),
+                Err(e) => {
+                    tracing::warn!(provider = spec.instance, error = %e, "providers: the tick scheduler did not start; the provider is not ticked");
+                }
+            }
         }
     }
 
@@ -1833,6 +1879,13 @@ impl ProviderSet {
     /// Ends the restart ticker and every supervisor (agent stop). Blocking; call it off the async runtime. A Start
     /// already handed to the helper is not withdrawn; its thread ends with its result or the helper wait.
     pub(crate) fn stop_all(&self) {
+        // S4.20 P1b-2b: the tick schedulers first, so no tick starts on a session being shut down
+        let tickers =
+            std::mem::take(&mut *self.tickers.lock().unwrap_or_else(PoisonError::into_inner));
+        for (stop, t) in tickers {
+            stop.signal();
+            let _ = t.join();
+        }
         let ticker = self
             .ticker
             .lock()
@@ -2170,6 +2223,118 @@ impl ProviderSet {
         )
     }
 }
+
+impl super::provider_tick::TickHost for ProviderSet {
+    fn eligible(&self, instance: &str) -> Option<[u8; 32]> {
+        let slot = HOSTED.iter().position(|s| s.instance == instance)?;
+        // nv-stx6's (1)d: none while a revoke or removal teardown is held or a drain runs
+        let stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = stops.get(slot)?;
+        if st.held.is_some() || st.drain.is_some() {
+            return None;
+        }
+        drop(stops);
+        // never before the provider is Ready: a session up from its verified HELLO
+        self.statuses.get(slot)?.running_release()
+    }
+
+    fn plan(
+        &self,
+        instance: &'static str,
+        digest: &[u8; 32],
+    ) -> Result<Option<super::provider_tick::TickPlan>, String> {
+        let spec = HOSTED
+            .iter()
+            .copied()
+            .find(|s| s.instance == instance)
+            .ok_or("not a hosted instance")?;
+        let cfg = (self.cfg)(spec);
+        let mut path = cfg.release_root.clone();
+        path.extend(cfg.release_state);
+        path.push("releases");
+        path.push(hex(digest));
+        path.push("manifest.json");
+        let bytes = read_manifest(&path)?;
+        super::provider_tick::plan_from_manifest(
+            instance,
+            &bytes,
+            digest,
+            &super::provider_tick::TICK_CEILING,
+        )
+    }
+
+    fn send(
+        &self,
+        instance: &'static str,
+        request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+        deadline: Duration,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> super::provider_tick::TickOutcome {
+        use super::provider_tick::TickOutcome;
+        let Some(slot) = HOSTED.iter().position(|s| s.instance == instance) else {
+            return TickOutcome::NotSent;
+        };
+        let Some(control) = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|s| Arc::clone(&s.control))
+        else {
+            return TickOutcome::NotSent;
+        };
+        // the wait for the session counts against the tick's deadline; a routed dispatch holding it is never queued behind
+        let started = Instant::now();
+        let Some(mut held) =
+            super::cluster_session::lock_within(&control.session, CP023_SESSION_WAIT.min(deadline))
+        else {
+            return TickOutcome::NotSent;
+        };
+        let Some(remaining) = deadline
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+        else {
+            return TickOutcome::NotSent;
+        };
+        let Some(digest) = self.running_release(instance) else {
+            return TickOutcome::NotSent;
+        };
+        let Some(session) = held.as_mut() else {
+            return TickOutcome::NotSent;
+        };
+        super::provider_tick::send_on(session, &digest, request, remaining, relay)
+    }
+}
+
+/// A release's `manifest.json`, opened without following a symlink and read up to a bound.
+fn read_manifest(path: &Path) -> Result<Vec<u8>, String> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(MAX_MANIFEST_READ + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_MANIFEST_READ {
+        return Err(format!(
+            "{}: over {MAX_MANIFEST_READ} bytes",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The largest release `manifest.json` the tick plan reads.
+const MAX_MANIFEST_READ: u64 = 4 << 20;
 
 /// S4.21: the racks routes' handler, CP-020's supervised management session (`provider-mgmt/cp-020/mgmt.sock`).
 pub(crate) struct RackTelemetryRoute(pub(crate) Arc<ProviderSet>);

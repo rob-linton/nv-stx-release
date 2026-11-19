@@ -55,8 +55,14 @@ pub const FAMILY_ID: &str = "nv-stx.mgmt-handler.v1";
 /// [`FAMILY_ID`]'s major version.
 pub const FAMILY_MAJOR: u32 = 1;
 /// (KMS 2e (ii-a2)) The `DISPATCH` method of one routed request on [`FAMILY_ID`]: the body is a [`DispatchRequest`],
-/// the result a [`DispatchResponse`]. The only method the agent dispatches on this family.
+/// the result a [`DispatchResponse`]. The only method the agent dispatches on this family besides the host tick.
 pub const METHOD_ROUTE: u16 = 1;
+/// (S4.20 P1b-2b) The operation of a host-driven tick's body on [`FAMILY_ID`]: the agent sends an encoded
+/// [`DispatchRequest`] of this operation as the body of the family-independent tick method (`nv-stx-extension-api`'s
+/// `provider_channel::METHOD_TICK`), with a fresh request ID, the provider instance's own service principal (no tenant
+/// home), no target chain and no idempotency binding. Every nested `0x0101` the provider makes inside it carries that
+/// request ID and principal; the agent relays only the per-installation granted tick operations.
+pub const OPERATION_PROVIDER_TICK: &str = "provider.tick";
 /// The family's one host method, `0x0101` `metadata.dispatch` (SEAM-16 §3.19.5), as an `nvpv/1` method number; the
 /// SCC origin carries the same code ([`crate::scc::HOST_METHOD_METADATA_DISPATCH`]).
 pub const METHOD_METADATA_DISPATCH: u16 = 0x0101;

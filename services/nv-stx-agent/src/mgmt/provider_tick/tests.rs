@@ -1,0 +1,685 @@
+//! S4.20 P1b-2b: the host-driven provider tick's grant, relay, dispatch and scheduler.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeSet;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nv_stx_extension_api::provider_channel::host::{
+    DispatchIds, FamilyRef, HostSession, NestedAnswer, NestedRequest, ProviderExpectation, Timeouts,
+};
+use nv_stx_mgmt_api::dispatch::{
+    self, DispatchRequest, DispatchResponse, IdempotencyBinding, ScopeKind, ScopeRef,
+};
+use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
+use nv_stx_package::extension::manifest::TICK_CAPABILITIES;
+use nv_stx_provider_sdk::nvpv::{
+    self, HandlerResult, ProviderHello, Requester, Session, TickContext,
+};
+use nv_stx_types::id::{NodeId, RequestId};
+use serde_json::json;
+
+use super::*;
+use crate::mgmt::cluster_session::{SccFailure, StorageScc};
+
+const DIGEST: [u8; 32] = [0x5A; 32];
+const CP023: &str = "cp-023";
+
+fn node() -> NodeId {
+    NodeId::from_bytes([3; 16]).unwrap()
+}
+
+fn rid() -> RequestId {
+    crate::mgmt::listener::mint_request_id().unwrap()
+}
+
+/// One recorded forward: the role, the request ID, the bytes and the origin.
+type Forward = (HandlerRole, [u8; 16], Vec<u8>, ProviderOrigin);
+
+/// Storage's stand-in: records each forward and answers 200.
+#[derive(Default)]
+struct Storage {
+    forwards: Mutex<Vec<Forward>>,
+}
+
+impl StorageScc for Storage {
+    fn dispatch(
+        &self,
+        _handler: HandlerRole,
+        _request: &DispatchRequest,
+    ) -> Result<DispatchResponse, SccFailure> {
+        panic!("a tick never dispatches under the host's origin")
+    }
+    fn forward(
+        &self,
+        handler: HandlerRole,
+        id: &[u8; 16],
+        encoded: &[u8],
+        origin: ProviderOrigin,
+    ) -> Result<DispatchResponse, SccFailure> {
+        self.forwards
+            .lock()
+            .unwrap()
+            .push((handler, *id, encoded.to_vec(), origin));
+        Ok(DispatchResponse {
+            status: 200,
+            body: b"{\"pages\":[]}".to_vec(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        })
+    }
+}
+
+fn chain() -> Vec<ScopeRef> {
+    vec![
+        ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: vec![0x11; 16],
+        },
+        ScopeRef {
+            kind: ScopeKind::Namespace as i32,
+            id: vec![0x22; 16],
+        },
+    ]
+}
+
+/// The provider's nested request inside `tick`, as P1b-3's CP-023 will build it: the tick's request ID, principal and
+/// deadline, no field 3, 9 or 14, a `[Tenant, Namespace]` chain.
+fn nested_of(tick: &DispatchRequest, operation: &str) -> DispatchRequest {
+    DispatchRequest {
+        request_id: tick.request_id.clone(),
+        operation: operation.into(),
+        principal: tick.principal.clone(),
+        target_chain: chain(),
+        body: b"{}".to_vec(),
+        deadline_unix_ms: tick.deadline_unix_ms,
+        ..DispatchRequest::default()
+    }
+}
+
+fn tick() -> DispatchRequest {
+    tick_request(&rid(), tick_principal(CP023, &DIGEST, node()))
+}
+
+/// Runs `nested` through the relay of `tick` under `grant`.
+fn relay_one(
+    storage: &Storage,
+    grant: &BTreeSet<String>,
+    tick: &DispatchRequest,
+    nested: &[u8],
+    method: u16,
+) -> NestedAnswer {
+    let own = OwnTick::of(tick);
+    let mut relay = tick_relay(storage, CP023, grant, &own);
+    let ids = DispatchIds::new(
+        nv_stx_errors::ReconcileRef::Operation { operation_id: 7 },
+        [0; 32],
+    )
+    .unwrap();
+    relay(
+        &DIGEST,
+        NestedRequest {
+            family: 0,
+            method,
+            body: nested,
+            deadline: Duration::from_secs(4),
+            ids,
+        },
+    )
+}
+
+fn granted(ops: &[&str]) -> BTreeSet<String> {
+    ops.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[track_caller]
+fn denied(a: &NestedAnswer) {
+    assert!(
+        matches!(a, NestedAnswer::Respond(Err(c)) if *c == CAPABILITY_DENIED),
+        "{a:?}"
+    );
+}
+
+#[test]
+fn s420_p1b2b_capability_denied_is_the_registered_ext_code() {
+    assert_eq!(
+        nv_stx_errors::ext::EXT_CAPABILITY_DENIED.name(),
+        Some(CAPABILITY_DENIED)
+    );
+    // nv-stx6's (1)c: a tick lists 0x0101 alone
+    assert_eq!(TICK_HOST_METHODS, [dispatch::METHOD_METADATA_DISPATCH]);
+}
+
+/// ALLOW (nv-stx6's (B), condition 1): a tick's nested `outbox.consumer_read` under the tick's own principal and request
+/// ID is relayed byte for byte to storage's Metadata role, origin `(0x0101, cp-023, the release digest)`.
+#[test]
+fn s420_p1b2b_relay_allows_a_ticks_granted_consumer_read() {
+    let storage = Storage::default();
+    let t = tick();
+    let body = nested_of(&t, "outbox.consumer_read").encode_to_vec();
+    let a = relay_one(
+        &storage,
+        &granted(&TICK_CAPABILITIES),
+        &t,
+        &body,
+        METHOD_METADATA_DISPATCH,
+    );
+    assert!(matches!(a, NestedAnswer::Respond(Ok(_))), "{a:?}");
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 1);
+    let (role, id, bytes, origin) = &f[0];
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(id.as_slice(), t.request_id.as_slice());
+    assert_eq!(bytes, &body);
+    assert_eq!(
+        *origin,
+        ProviderOrigin {
+            provider_code: HOST_METHOD_METADATA_DISPATCH,
+            provider: CP023.into(),
+            release_digest: DIGEST.to_vec(),
+        }
+    );
+}
+
+/// DENY (nv-stx6's (1)c): an operation the manifest did not declare is refused `EXT_CAPABILITY_DENIED` and nothing is
+/// forwarded; the declared one next to it still passes.
+#[test]
+fn s420_p1b2b_relay_denies_a_ticks_undeclared_op() {
+    let storage = Storage::default();
+    let declared: BTreeSet<&str> = ["outbox.consumer_read"].into_iter().collect();
+    let g = grant(CP023, &declared, &TICK_CEILING);
+    assert_eq!(g, granted(&["outbox.consumer_read"]));
+    let t = tick();
+    for op in ["records.commit", "outbox.consumer_ack"] {
+        let body = nested_of(&t, op).encode_to_vec();
+        denied(&relay_one(
+            &storage,
+            &g,
+            &t,
+            &body,
+            METHOD_METADATA_DISPATCH,
+        ));
+    }
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    let body = nested_of(&t, "outbox.consumer_read").encode_to_vec();
+    assert!(matches!(
+        relay_one(&storage, &g, &t, &body, METHOD_METADATA_DISPATCH),
+        NestedAnswer::Respond(Ok(_))
+    ));
+}
+
+/// DENY (nv-stx6's (B)): a capability the manifest declares but the installation's ceiling does not grant is refused;
+/// an instance with no ceiling row is granted nothing whatever it declares.
+#[test]
+fn s420_p1b2b_relay_denies_a_declared_but_ungranted_capability() {
+    let storage = Storage::default();
+    let declared: BTreeSet<&str> = ["outbox.consumer_read", "outbox.consumer_ack"]
+        .into_iter()
+        .collect();
+    let narrow: [(&str, &[&str]); 1] = [(CP023, &["outbox.consumer_read"])];
+    let g = grant(CP023, &declared, &narrow);
+    assert_eq!(g, granted(&["outbox.consumer_read"]));
+    let t = tick();
+    let body = nested_of(&t, "outbox.consumer_ack").encode_to_vec();
+    denied(&relay_one(
+        &storage,
+        &g,
+        &t,
+        &body,
+        METHOD_METADATA_DISPATCH,
+    ));
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    let all: BTreeSet<&str> = TICK_CAPABILITIES.into_iter().collect();
+    assert!(grant("cp-005", &all, &TICK_CEILING).is_empty());
+    assert_eq!(
+        grant(CP023, &all, &TICK_CEILING),
+        granted(&TICK_CAPABILITIES)
+    );
+}
+
+/// DENY (condition 1): a tick's nested call to a tenant-scoped operation outside the set (another family's write, a
+/// tenant read) is refused `EXT_CAPABILITY_DENIED`; a nested request that acts as anyone but the tick's own principal
+/// (a tenant-home principal, an idempotency binding, an authority, another request ID) is a protocol violation; and a
+/// nested request on another host method is one too. Nothing is forwarded.
+#[test]
+fn s420_p1b2b_relay_denies_tenant_scoped_ops_and_other_callers() {
+    let storage = Storage::default();
+    let g = granted(&TICK_CAPABILITIES);
+    let t = tick();
+    for op in [
+        "metadata.namespace_security_profile.update",
+        "tenants.limits.update",
+        "tenants.limits.get",
+        "metadata.backup_policy.get",
+    ] {
+        let body = nested_of(&t, op).encode_to_vec();
+        denied(&relay_one(
+            &storage,
+            &g,
+            &t,
+            &body,
+            METHOD_METADATA_DISPATCH,
+        ));
+    }
+    let mut tenant_home = nested_of(&t, "outbox.consumer_read");
+    tenant_home.principal.as_mut().unwrap().home_tenant_id = vec![0x11; 16];
+    let mut keyed = nested_of(&t, "records.commit");
+    keyed.idempotency = Some(IdempotencyBinding {
+        key_fingerprint: vec![1; 8],
+        binding_digest: vec![2; 32],
+        ..IdempotencyBinding::default()
+    });
+    let mut authority = nested_of(&t, "records.commit");
+    authority.authority = t.principal.as_ref().unwrap().authority.clone();
+    let mut other_id = nested_of(&t, "records.commit");
+    other_id.request_id = rid().as_bytes().to_vec();
+    let mut generation = nested_of(&t, "records.commit");
+    generation.principal_state_generation = 3;
+    for n in [tenant_home, keyed, authority, other_id, generation] {
+        let a = relay_one(
+            &storage,
+            &g,
+            &t,
+            &n.encode_to_vec(),
+            METHOD_METADATA_DISPATCH,
+        );
+        assert!(matches!(a, NestedAnswer::Violation(_)), "{a:?}");
+    }
+    let body = nested_of(&t, "outbox.consumer_read").encode_to_vec();
+    let a = relay_one(&storage, &g, &t, &body, dispatch::METHOD_REPOSITORY_GET);
+    assert!(matches!(a, NestedAnswer::Violation(_)), "{a:?}");
+    assert!(storage.forwards.lock().unwrap().is_empty());
+}
+
+/// The tick's body (nv-stx6's (1)b, condition 1): a `provider.tick` request whose principal is the instance's own
+/// service identity with no tenant home, at node authority, with no chain and no idempotency binding; it passes the
+/// dispatch checks; the principal is stable per instance and differs between instances.
+#[test]
+fn s420_p1b2b_the_tick_principal_is_the_instances_own_service_identity() {
+    let t = tick();
+    dispatch::check_request(&t).unwrap();
+    assert_eq!(t.operation, dispatch::OPERATION_PROVIDER_TICK);
+    assert!(t.target_chain.is_empty() && t.idempotency.is_none() && t.authority.is_none());
+    let p = t.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(
+        p.kind,
+        nv_stx_types::principal::PrincipalKind::ServiceIdentity
+    );
+    assert_eq!(p.home, nv_stx_types::principal::PrincipalHome::System);
+    assert_eq!(
+        p.authority,
+        nv_stx_types::principal::AuthorityScope::Node(node())
+    );
+    let again = tick_principal(CP023, &DIGEST, node());
+    assert_eq!(
+        again.principal_id,
+        t.principal.as_ref().unwrap().principal_id
+    );
+    assert_ne!(
+        tick_principal("cp-005", &DIGEST, node()).principal_id,
+        again.principal_id
+    );
+}
+
+fn manifest(ext_tick: Option<(u32, &[&str])>) -> Vec<u8> {
+    let mut ext = json!({"class": "product-service"});
+    if let Some((t, caps)) = ext_tick {
+        ext = serde_json::from_slice(
+            &std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                    "../../schemas/records/fixtures/ext/package-manifest/valid/product-service-provider-process.json",
+                ),
+            )
+            .unwrap(),
+        )
+        .map(|v: serde_json::Value| v["extension"].clone())
+        .unwrap();
+        ext["tick_s"] = json!(t);
+        ext["tick_capabilities"] = json!(
+            caps.iter()
+                .map(|n| json!({"name": n, "version": "1", "reason": "r"}))
+                .collect::<Vec<_>>()
+        );
+    }
+    let v = if ext_tick.is_some() {
+        json!({"artifact_kind": "provider", "extension": ext})
+    } else {
+        json!({"artifact_kind": "provider"})
+    };
+    nv_stx_package::json::jcs(&v).unwrap()
+}
+
+/// The plan source: a release manifest declaring `tick_s` 60 and the four capabilities gives CP-023 all four; a manifest
+/// that is not the running release's is refused; one with no tick or no grant gives no plan.
+#[test]
+fn s420_p1b2b_the_plan_is_the_running_releases_tick_and_its_grant() {
+    let bytes = manifest(Some((60, &TICK_CAPABILITIES)));
+    let digest = *nv_stx_package::artifact_digest(&bytes).as_bytes();
+    let plan = plan_from_manifest(CP023, &bytes, &digest, &TICK_CEILING)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.tick_s, 60);
+    assert_eq!(plan.grant, granted(&TICK_CAPABILITIES));
+    assert!(plan_from_manifest(CP023, &bytes, &DIGEST, &TICK_CEILING).is_err());
+    assert_eq!(
+        plan_from_manifest("cp-005", &bytes, &digest, &TICK_CEILING),
+        Ok(None)
+    );
+    let none = manifest(None);
+    let d = *nv_stx_package::artifact_digest(&none).as_bytes();
+    assert_eq!(
+        plan_from_manifest(CP023, &none, &d, &TICK_CEILING),
+        Ok(None)
+    );
+}
+
+/// ±10% jitter (condition 4) and a deadline below every jittered period, at most 30 units.
+#[test]
+fn s420_p1b2b_jitter_stays_within_ten_percent_and_the_deadline_below_the_period() {
+    let unit = Duration::from_secs(1);
+    for tick_s in [5, 6, 37, 60, 300, 3600] {
+        let base = unit * tick_s;
+        let lo = jittered(unit, tick_s, 0);
+        let hi = jittered(unit, tick_s, u32::MAX);
+        assert_eq!(lo, base * 9 / 10, "{tick_s}");
+        assert_eq!(hi, base * 11 / 10, "{tick_s}");
+        let mut draw = os_draw();
+        for _ in 0..200 {
+            let j = jittered(unit, tick_s, draw());
+            assert!(j >= lo && j <= hi, "{tick_s}: {j:?}");
+        }
+        let d = deadline_for(unit, tick_s);
+        assert!(d < lo, "{tick_s}: deadline {d:?} not below {lo:?}");
+        assert!(d <= Duration::from_secs(30));
+        assert_eq!(d, (base * 8 / 10).min(Duration::from_secs(30)));
+    }
+}
+
+// ---- the scheduler, over a fake host and a short time unit
+
+/// The supervised providers' stand-in: eligibility and plan as set, each tick recorded and held for `hold`.
+struct FakeHost {
+    eligible: Mutex<Option<[u8; 32]>>,
+    plan: Option<TickPlan>,
+    hold: Duration,
+    outcome: TickOutcome,
+    in_flight: AtomicBool,
+    overlapped: AtomicBool,
+    sent: Mutex<Vec<(Instant, DispatchRequest, Duration)>>,
+}
+
+impl FakeHost {
+    fn new(hold: Duration, outcome: TickOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            eligible: Mutex::new(Some(DIGEST)),
+            plan: Some(TickPlan {
+                tick_s: 5,
+                grant: granted(&TICK_CAPABILITIES),
+            }),
+            hold,
+            outcome,
+            in_flight: AtomicBool::new(false),
+            overlapped: AtomicBool::new(false),
+            sent: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl TickHost for FakeHost {
+    fn eligible(&self, _instance: &str) -> Option<[u8; 32]> {
+        *self.eligible.lock().unwrap()
+    }
+    fn plan(
+        &self,
+        _instance: &'static str,
+        _digest: &[u8; 32],
+    ) -> Result<Option<TickPlan>, String> {
+        Ok(self.plan.clone())
+    }
+    fn send(
+        &self,
+        _instance: &'static str,
+        request: &DispatchRequest,
+        deadline: Duration,
+        _relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
+    ) -> TickOutcome {
+        if self.in_flight.swap(true, Ordering::SeqCst) {
+            self.overlapped.store(true, Ordering::SeqCst);
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .push((Instant::now(), request.clone(), deadline));
+        thread::sleep(self.hold);
+        self.in_flight.store(false, Ordering::SeqCst);
+        self.outcome
+    }
+}
+
+const UNIT: Duration = Duration::from_millis(10);
+
+/// Runs a schedule over `host` (unit 10 ms, so `tick_s` 5 is a 45-55 ms period) for `for_` and returns its counters.
+fn run_for(host: &Arc<FakeHost>, for_: Duration) -> Arc<TickCounters> {
+    let counters = Arc::new(TickCounters::default());
+    let schedule = TickSchedule {
+        instance: CP023,
+        unit: UNIT,
+        poll: Duration::from_millis(5),
+        storage: Arc::new(Storage::default()),
+        node: node(),
+        counters: Arc::clone(&counters),
+        draw: os_draw(),
+        mint: Box::new(crate::mgmt::listener::mint_request_id),
+    };
+    let stop = Arc::new(TickStop::default());
+    let weak = Arc::downgrade(host);
+    let s = Arc::clone(&stop);
+    let t = thread::spawn(move || schedule.run(&weak, &s));
+    thread::sleep(for_);
+    stop.signal();
+    t.join().unwrap();
+    counters
+}
+
+/// Condition 4, nv-stx6's (1)d: ticks never overlap; a tick slower than the period skips the next slot(s), counted.
+#[test]
+fn s420_p1b2b_scheduler_never_overlaps_and_counts_a_skip() {
+    let host = FakeHost::new(Duration::from_millis(130), TickOutcome::Done);
+    let counters = run_for(&host, Duration::from_millis(700));
+    assert!(!host.overlapped.load(Ordering::SeqCst));
+    let sent = host.sent.lock().unwrap();
+    assert!(sent.len() >= 2, "{}", sent.len());
+    assert!(counters.skipped.load(Ordering::SeqCst) >= 1);
+    for w in sent.windows(2) {
+        assert!(w[1].0 - w[0].0 >= Duration::from_millis(130));
+    }
+}
+
+/// Condition 4: a tick cancelled at its deadline is counted; the deadline it is sent with is `0.8·tick_s`.
+#[test]
+fn s420_p1b2b_scheduler_counts_a_deadline_cancel() {
+    let host = FakeHost::new(Duration::ZERO, TickOutcome::Cancelled);
+    let counters = run_for(&host, Duration::from_millis(300));
+    let sent = host.sent.lock().unwrap();
+    assert!(!sent.is_empty());
+    assert_eq!(counters.cancelled.load(Ordering::SeqCst), sent.len() as u64);
+    assert!(sent.iter().all(|(_, _, d)| *d == UNIT * 4));
+}
+
+/// nv-stx6's (1)d, condition 4: no tick while the provider is not running (or draining, or held); none queued while it
+/// was down, and the first after it comes up is a jittered period later (no catch-up burst).
+#[test]
+fn s420_p1b2b_scheduler_skips_a_provider_that_is_not_running() {
+    let host = FakeHost::new(Duration::ZERO, TickOutcome::Done);
+    *host.eligible.lock().unwrap() = None;
+    let counters = Arc::new(TickCounters::default());
+    let schedule = TickSchedule {
+        instance: CP023,
+        unit: UNIT,
+        poll: Duration::from_millis(5),
+        storage: Arc::new(Storage::default()),
+        node: node(),
+        counters: Arc::clone(&counters),
+        draw: os_draw(),
+        mint: Box::new(crate::mgmt::listener::mint_request_id),
+    };
+    let stop = Arc::new(TickStop::default());
+    let (weak, s) = (Arc::downgrade(&host), Arc::clone(&stop));
+    let t = thread::spawn(move || schedule.run(&weak, &s));
+    thread::sleep(Duration::from_millis(300));
+    assert!(host.sent.lock().unwrap().is_empty());
+    let up = Instant::now();
+    *host.eligible.lock().unwrap() = Some(DIGEST);
+    thread::sleep(Duration::from_millis(200));
+    stop.signal();
+    t.join().unwrap();
+    let sent = host.sent.lock().unwrap();
+    assert!(!sent.is_empty());
+    assert!(sent[0].0 - up >= UNIT * 5 * 9 / 10, "{:?}", sent[0].0 - up);
+    assert!(sent.len() <= 5, "a burst: {}", sent.len());
+}
+
+/// Condition 5: every tick has a fresh request ID; each tick request carries the instance's principal.
+#[test]
+fn s420_p1b2b_scheduler_mints_a_fresh_request_id_per_tick() {
+    let host = FakeHost::new(Duration::ZERO, TickOutcome::Done);
+    run_for(&host, Duration::from_millis(400));
+    let sent = host.sent.lock().unwrap();
+    assert!(sent.len() >= 3, "{}", sent.len());
+    let ids: BTreeSet<Vec<u8>> = sent.iter().map(|(_, r, _)| r.request_id.clone()).collect();
+    assert_eq!(ids.len(), sent.len());
+    let p = tick_principal(CP023, &DIGEST, node());
+    assert!(sent.iter().all(|(_, r, _)| r.principal.as_ref() == Some(&p)
+        && r.operation == dispatch::OPERATION_PROVIDER_TICK));
+}
+
+// ---- the tick on a real nvpv/1 session, the provider played by the SDK's serve loop
+
+/// A provider whose tick holds for `hold`, then makes one nested `0x0101` of `op` as the tick's caller.
+struct Provider {
+    hold: Duration,
+    op: &'static str,
+}
+
+impl Session for Provider {
+    fn dispatch(&mut self, _f: u16, _m: u16, _b: &[u8]) -> HandlerResult {
+        Err("ERR_UNSUPPORTED")
+    }
+    fn config_apply(&mut self, _family: u16, _generation: u64, _body: &[u8]) {}
+    fn tick(&mut self, ctx: &TickContext<'_>, requester: &Requester) -> HandlerResult {
+        let tick = DispatchRequest::decode(ctx.body).map_err(|_| "ERR_MALFORMED_MESSAGE")?;
+        thread::sleep(self.hold);
+        let nested = nested_of(&tick, self.op).encode_to_vec();
+        match requester.request(ctx.family, 0x0101, &nested, Duration::from_secs(5)) {
+            Ok(r) if r.status.is_empty() => Ok(r.body),
+            Ok(r) if r.status == CAPABILITY_DENIED => Err(CAPABILITY_DENIED),
+            _ => Err("ERR_INTERNAL"),
+        }
+    }
+}
+
+/// A host session to a provider served on a thread.
+fn session_with(p: Provider) -> (HostSession, thread::JoinHandle<()>) {
+    let (mut a, b) = UnixStream::pair().unwrap();
+    let provider = thread::spawn(move || {
+        let hello = ProviderHello {
+            release_digest: DIGEST,
+            families: vec![(dispatch::FAMILY_ID.into(), dispatch::FAMILY_MAJOR, 0)],
+            service_identity_ref: "svc:cp-023".into(),
+        };
+        let requester = Requester::new();
+        let mut p = p;
+        let _ = nvpv::serve_session(&mut a, &hello, None, &mut p, &requester);
+    });
+    let expect = ProviderExpectation {
+        admitted_digest: DIGEST,
+        families: vec![FamilyRef {
+            id: dispatch::FAMILY_ID.into(),
+            major: dispatch::FAMILY_MAJOR,
+        }],
+        peer_uid: None,
+    };
+    (
+        HostSession::handshake(b, &expect, Timeouts::default()).unwrap(),
+        provider,
+    )
+}
+
+/// ALLOW, both ends real: the tick goes out as `METHOD_TICK`, the provider's nested `outbox.consumer_read` inside it is
+/// relayed to storage, and the tick completes. DENY on the same path: a nested `tenants.limits.update` is answered
+/// `EXT_CAPABILITY_DENIED` and nothing reaches storage.
+#[test]
+fn s420_p1b2b_a_tick_on_a_real_session_relays_its_granted_nested_read() {
+    let storage = Storage::default();
+    let g = granted(&TICK_CAPABILITIES);
+    let (mut s, provider) = session_with(Provider {
+        hold: Duration::ZERO,
+        op: "outbox.consumer_read",
+    });
+    let t = tick();
+    let own = OwnTick::of(&t);
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    assert_eq!(
+        send_on(&mut s, &DIGEST, &t, Duration::from_secs(4), &mut relay),
+        TickOutcome::Done
+    );
+    assert_eq!(storage.forwards.lock().unwrap().len(), 1);
+    let _ = s.shutdown(Duration::from_secs(5));
+    provider.join().unwrap();
+
+    let storage = Storage::default();
+    let (mut s, provider) = session_with(Provider {
+        hold: Duration::ZERO,
+        op: "tenants.limits.update",
+    });
+    let t = tick();
+    let own = OwnTick::of(&t);
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    assert_eq!(
+        send_on(&mut s, &DIGEST, &t, Duration::from_secs(4), &mut relay),
+        TickOutcome::Refused(nv_stx_errors::ext::EXT_CAPABILITY_DENIED)
+    );
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    let _ = s.shutdown(Duration::from_secs(5));
+    provider.join().unwrap();
+}
+
+/// Condition 4, both ends real: a tick still running at its deadline is cancelled (the host stops waiting at the
+/// deadline, not when the provider finishes), the session is closed, and the next tick on it sends nothing.
+#[test]
+fn s420_p1b2b_a_tick_past_its_deadline_is_cancelled_and_the_session_closed() {
+    let storage = Storage::default();
+    let g = granted(&TICK_CAPABILITIES);
+    let (mut s, provider) = session_with(Provider {
+        hold: Duration::from_millis(800),
+        op: "outbox.consumer_read",
+    });
+    let t = tick();
+    let own = OwnTick::of(&t);
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let started = Instant::now();
+    assert_eq!(
+        send_on(&mut s, &DIGEST, &t, Duration::from_millis(150), &mut relay),
+        TickOutcome::Cancelled
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        send_on(&mut s, &DIGEST, &tick(), Duration::from_secs(1), &mut relay),
+        TickOutcome::NotSent
+    );
+    drop(s);
+    provider.join().unwrap();
+    assert!(storage.forwards.lock().unwrap().is_empty());
+}

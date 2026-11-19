@@ -1007,6 +1007,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
+    // S4.20 P1b-2b: the host-driven provider ticks (a provider whose running release declares tick_s), their nested
+    // 0x0101 calls relayed over this same storage SCC under the per-installation tick grant
+    provider_set.start_ticks(
+        std::sync::Arc::clone(&storage_scc)
+            as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+        node.node_id,
+    );
     // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. On an lb card the lb
     // launcher below (S4.22, the lb an activated role) holds each launch's token here; until then it holds none, dials
     // nothing and the store stays empty
