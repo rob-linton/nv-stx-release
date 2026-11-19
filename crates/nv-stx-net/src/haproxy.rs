@@ -567,7 +567,7 @@ pub fn lint(text: &str) -> Result<(), Vec<LintViolation>> {
             if !check || port.is_none() || port == own {
                 flag(&mut v, *line, LintRule::ReadinessCheck);
             }
-            // SEAM-12 INV-NET-10 OD-NET-02, SEAM-13 INV-ID-48: the check presents the frontend leaf and verifies the
+            // SEAM-12 INV-NET-10 OD-NET-02: the check presents the frontend leaf (SEAM-13 INV-ID-48) and verifies the
             // lb's service-plane leaf; lb.readiness refuses a check without the one, and a check without the other
             // trusts any server
             if !check_tls(&s.default_toks, toks) {
