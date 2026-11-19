@@ -2657,6 +2657,45 @@ fn readiness_without_a_valid_allowed_sources_list_refuses_the_start() {
     assert!(matches!(refused(v), LbConfigError::Effective(_)));
 }
 
+/// S5.8 slice 8: `[readiness] drain_s` defaults to 10 s and takes 1 and `MAX_DRAIN_BOUND_S`; 0, past the ceiling or a
+/// value that is not a non-negative integer refuses the start (exit 78; `readiness.drain_s` for a range refusal).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn readiness_drain_s_defaults_to_10_and_is_bounded() {
+    use std::time::Duration;
+    let max = nv_stx_net::ingress::MAX_DRAIN_BOUND_S;
+    let c = parse_mapped(&file(with_readiness(values("rdy-drain-def")), ROLE)).expect("valid");
+    assert_eq!(
+        c.readiness.expect("readiness").drain,
+        Duration::from_secs(10)
+    );
+    for ok in [1, 30, max] {
+        let mut v = with_readiness(values("rdy-drain-ok"));
+        v["readiness"]["drain_s"] = json!(ok);
+        let c = parse_mapped(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            c.readiness.expect("readiness").drain,
+            Duration::from_secs(u64::from(ok))
+        );
+    }
+    for bad in [0, max + 1, u32::MAX] {
+        let mut v = with_readiness(values("rdy-drain-bad"));
+        v["readiness"]["drain_s"] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        match e {
+            LbConfigError::Field { key, .. } => assert_eq!(key, "readiness.drain_s", "{bad}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    // (a fraction never reaches the parser: the canonical effective config refuses non-integer numbers)
+    for bad in [json!(-1), json!("10")] {
+        let mut v = with_readiness(values("rdy-drain-type"));
+        v["readiness"]["drain_s"] = bad.clone();
+        assert!(matches!(refused(v), LbConfigError::Effective(_)), "{bad}");
+    }
+}
+
 /// S5.8 slice 4: a bed build refuses `[readiness]` (no frontend plane to verify a probe under).
 #[cfg(feature = "bed-file-identity")]
 #[test]

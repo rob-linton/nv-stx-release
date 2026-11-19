@@ -27,6 +27,8 @@ pub(crate) const LB_S3_DEFAULT_PORT: u16 = 443;
 pub(crate) const LB_READINESS: ListenerId = ListenerId(0x0012);
 /// SEAM-12 §3.3: `lb.readiness`'s default port.
 pub(crate) const LB_READINESS_DEFAULT_PORT: u16 = 7444;
+/// S5.8 slice 8: the default `[readiness] drain_s`, the stop's drain window bound in seconds.
+pub(crate) const DEFAULT_READINESS_DRAIN_S: u32 = 10;
 /// SEAM-19 §3.9: the runtime directory.
 pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
 /// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, the storage socket the lb dials for its sessions.
@@ -156,6 +158,11 @@ struct ReadinessValues {
     /// accepts TCP connections from. Required and non-empty: absent or empty is refused, never "allow all".
     #[serde(default)]
     allowed_sources: Option<Vec<String>>,
+    /// S5.8 slice 8: the bound, in seconds, of the stop's drain window, during which `lb.readiness` stays open
+    /// answering 404 `draining`: 1 to `nv_stx_net::ingress::MAX_DRAIN_BOUND_S`, default
+    /// [`DEFAULT_READINESS_DRAIN_S`].
+    #[serde(default)]
+    drain_s: Option<u32>,
 }
 
 /// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
@@ -915,6 +922,8 @@ pub(crate) struct ReadinessConfig {
     pub(crate) ingress_group: IngressGroupId,
     /// The approved HAProxy frontend source networks (S5.8 slice 7): never empty, never a /0.
     pub(crate) allowed_sources: Vec<IpNet>,
+    /// The stop's drain window bound (S5.8 slice 8): 1 s to `MAX_DRAIN_BOUND_S`.
+    pub(crate) drain: std::time::Duration,
 }
 
 /// The validated configuration.
@@ -1615,6 +1624,15 @@ fn readiness_config(
             .map(|s| source_net(s).map_err(|rule| field("readiness.allowed_sources", rule)))
             .collect::<Result<Vec<_>, _>>()?,
     };
+    // SEAM-12 INV-NET-12: the drain is bounded (§3.9 `drain_bound_s`'s ceiling); 0 or over the ceiling refuses the
+    // start, never an unbounded or skipped window
+    let drain_s = v.drain_s.unwrap_or(DEFAULT_READINESS_DRAIN_S);
+    if !(1..=nv_stx_net::ingress::MAX_DRAIN_BOUND_S).contains(&drain_s) {
+        return Err(field(
+            "readiness.drain_s",
+            "must be 1 to nv_stx_net::ingress::MAX_DRAIN_BOUND_S seconds",
+        ));
+    }
     Ok(Some(ReadinessConfig {
         management: PlaneBinding {
             plane: NetworkPlane::Management,
@@ -1634,6 +1652,7 @@ fn readiness_config(
         member: token(&v.member, "readiness.member")?,
         ingress_group,
         allowed_sources,
+        drain: std::time::Duration::from_secs(u64::from(drain_s)),
     }))
 }
 
