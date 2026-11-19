@@ -34,6 +34,13 @@
 //! `via` actor's endpoint (address, SNI/Host, bucket) signed with its own actor's credentials; the probes run once per
 //! distinct endpoint (address and name); cleanup sends each left key's `DELETE` the way its `put` went.
 //!
+//! Probes: `s3-endpoint-reachable` runs once per distinct S3 endpoint ([`S3EndpointReachable`]);
+//! `mgmt-endpoint-reachable` once per management binding ([`MgmtEndpointReachable`]: TCP and a verified TLS
+//! handshake, nothing sent), recorded `mgmt-endpoint-reachable` or `mgmt-endpoint-reachable:<actor>`. A scenario with
+//! no S3 step may run with no S3 binding through [`run_mgmt_only`]: it then lists only `mgmt-endpoint-reachable`
+//! ([`check_probes`]), cleans up nothing (no S3 key exists) and its record's `topology` is `mgmt-endpoint` (card and
+//! role), its raw `endpoint` null.
+//!
 //! Management steps (`op = "mgmt"`): each is one request through [`crate::mgmt::HttpsClient`] to the management
 //! endpoint bound to its actor ([`MgmtBinding`], `--mgmt` or `--mgmt-actor`), on its own connection, with the bearer
 //! token read from a 0600 file. Before anything is sent, its placeholders are filled from `--var` ([`Options::vars`])
@@ -57,6 +64,46 @@
 //! status and guard (or body) held: a `Retry-After` header present when it says `false`, or absent when `true`, is
 //! `ProductFailure`. Wait steps (`op = "wait"`) sleep `ms` and record no assertion.
 //!
+//! Fault steps (`op = "fault"`, `class = "tier-b"`; WP-D4-02 task 3): run through the external lab fault controller
+//! bound with [`Options::fault_controller`] (`--fault-controller <path>`), never through the product: precheck, action
+//! only on a matching precheck, postcheck ([`super::fault`] module docs). A fault step records no assertion; its
+//! `steps.json.raw` line carries `fault` ([`FaultReport`]: the precheck's command, expected and observed state and
+//! `ok`, the action's command, exit status and times, the postcheck, `dry_run` and `fired`). The outcome rules:
+//! - no controller bound: nothing is fired, `HarnessFailure` ([`StepResult::NotSent`]);
+//! - a precheck whose observed state is not `positive_precheck.state` fires nothing and is `HarnessFailure`
+//!   ([`StepResult::PrecheckFailed`]): the lab is not in the state the scenario needs, so the run shows nothing about
+//!   the product; never `NoData`, which the testkit reserves for health and guard reasons it can check;
+//! - the controller failing (not started, killed at the step timeout, a non-zero exit, no recognised state, or a
+//!   postcheck that does not show the action's state) is `HarnessFailure` ([`StepResult::ControllerFailed`]);
+//! - a fault verified by its postcheck is fired; a later step that then fails is `ProductFailure`, as always. The
+//!   record's `fault_injection` names every fired fault (`<controller> <action> <target>`, `; `-joined) and, as its
+//!   `positive_precheck`, the first fired fault's `positive_precheck.step` (SEAM-01 INV-WS-43); without a fired fault
+//!   it is absent.
+//!
+//! A dry run ([`Options::dry_run_faults`], `--dry-run-faults`) runs every precheck and fires nothing: each fault
+//! step is [`StepResult::DryRun`] with `fault.dry_run = true`, `steps.json.raw` says `"fault_dry_run": true`, and the
+//! run goes on. A dry run is never `Pass`: when nothing else decided the outcome it is `HarnessFailure` (NO DATA
+//! weight), its `harness_failure` saying it was a dry run and no fault fired, and the record has no `fault_injection`.
+//! A product failure, an unsupported step, an unhealthy probe or a failed precheck in a dry run keeps its own outcome.
+//! Whatever the outcome, a dry run's record carries the registered label [`FAULT_DRY_RUN_LABEL`] (XO, 17 Nov 2026),
+//! so the record itself, not only `steps.json.raw`, says that no fault fired.
+//! Under `class = "tier-b"` a `mgmt` path filled at run time is checked again ([`super::tier_b_path_refusal`]); a
+//! refused one sends nothing (`HarnessFailure`). The driver never undoes a fault on its own: a scenario restores what
+//! it faults with a later fault step (`start` after `stop`), and a run stopped between the two leaves the target as
+//! the last fired fault left it, recorded in `steps.json.raw`.
+//!
+//! `ctl` steps (`op = "ctl"`, `class = "tier-b"`; WP-D4-02 task 3): one allowlisted nv-stxctl command run by the
+//! program bound with [`Options::nvstxctl`] (`--nvstxctl <path>`), with the run's [`Options::nvstxctl_args`]
+//! (`--nvstxctl-arg`, its target and session, never written in a scenario) after the command words and before the
+//! step's own arguments; judged on its exit code ([`super::ctl`] module docs). Its arguments' placeholders are filled
+//! and checked again before anything runs. No program bound, a placeholder with no value or a filled argument tier B
+//! refuses runs nothing and is `HarnessFailure` ([`StepResult::NotSent`]); nv-stxctl not starting, a usage exit (2),
+//! a kill at the step timeout or a signal is `HarnessFailure` ([`StepResult::CtlFailed`]); exit 13 (transport failure,
+//! nothing done) is `HarnessFailure` ([`StepResult::NotReached`]); exit 9 where another was expected is `Unsupported`;
+//! any other unexpected exit is `ProductFailure`. A ctl step is a positive assertion. Its `steps.json.raw` line keeps
+//! the words as its `key` and carries `ctl` ([`CtlReport`]: the words, the argument counts, the expected and observed
+//! exit and the times), never an argument value, a bound argument, the program's path, stdout or stderr.
+//!
 //! Cleanup: a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
 //! a `put` that answered 2xx until a `delete` of it answers 2xx. A `put` answered 4xx wrote nothing, so its key is not
 //! live: an object already there belongs to someone else. A sent `put` with an ambiguous outcome (5xx, another status,
@@ -66,15 +113,17 @@
 //! for it; the record pins that file in `raw_results`). Cleanup is recorded, never judged: it adds no assertion and
 //! never changes the outcome. A scenario that deletes its keys, run to `Pass`, has an empty `cleanup`.
 
+use super::ctl::CtlReport;
+use super::fault::FaultReport;
 use super::{
-    BodyExpect, LockAction, NegativeFalsification, NegativePairing, Op, Probe, Scenario, Step,
-    fill, fill_json, object_index_for, valid_header_text,
+    BodyExpect, Class, LockAction, NegativeFalsification, NegativePairing, Op, Probe, Scenario,
+    Step, fill, fill_json, object_index_for, tier_b_path_refusal, valid_header_text,
 };
 use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
 use crate::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
 use nv_stx_testkit::evidence::{
-    AssertionRecord, BlobRef, Falsification, FixtureRef, HealthProbe, Level, NodeRef,
+    AssertionRecord, BlobRef, Falsification, FaultRecord, FixtureRef, HealthProbe, Level, NodeRef,
     OBSERVED_ACCEPTED, Outcome, Pairing, Polarity, ProbeRecord, ProbeResult, Purpose, RUN_RECORD,
     RunRecord, Timestamps,
 };
@@ -86,6 +135,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncWriteExt, BufStream};
 use tokio::net::TcpStream;
+
+/// The run label of a `--dry-run-faults` record (registered in the testkit's `LABELS`).
+pub const FAULT_DRY_RUN_LABEL: &str = "fault-dry-run";
 
 /// The block a PUT body is generated and written in.
 const BLOCK: usize = 1 << 20;
@@ -210,6 +262,18 @@ pub struct Options {
     /// `--probes <config.toml>` (WP-D3-01 task 5): the standard health probes, run before and after the scenario
     /// beside its own endpoint probes; `None` runs only the scenario's own.
     pub host_probes: Option<HostProbes>,
+    /// `--fault-controller <path>` (WP-D4-02 task 3): the external lab fault controller a `fault` step runs (an argv,
+    /// never a shell string); `None` sends no fault ([`StepResult::NotSent`]).
+    pub fault_controller: Option<PathBuf>,
+    /// `--dry-run-faults`: every fault step's precheck runs, no action ever does ([`StepResult::DryRun`]).
+    pub dry_run_faults: bool,
+    /// `--nvstxctl <path>` (WP-D4-02 task 3): the nv-stxctl a `ctl` step runs (an argv, never a shell string); `None`
+    /// runs none ([`StepResult::NotSent`]).
+    pub nvstxctl: Option<PathBuf>,
+    /// `--nvstxctl-arg <arg>`, repeatable: nv-stxctl's target and session arguments (`--profile <name>`, or an S3
+    /// command's `--endpoint`, `--sni`, `--ca`, `--credentials`), passed to every `ctl` step after its words and never
+    /// recorded.
+    pub nvstxctl_args: Vec<String>,
 }
 
 /// The future a [`HostProbes`] call returns: the probe records of one pass.
@@ -249,6 +313,17 @@ pub enum StepResult {
     /// A `mgmt` request could not be built (a placeholder with no value, no bound management endpoint): nothing was
     /// sent, a harness failure.
     NotSent,
+    /// A `fault` step's precheck observed another state than `positive_precheck.state`: nothing was fired, a harness
+    /// failure.
+    PrecheckFailed,
+    /// The lab fault controller failed (not started, timed out, a non-zero exit, no recognised state, or a postcheck
+    /// not showing the action's state): a harness failure.
+    ControllerFailed,
+    /// A dry run's `fault` step: prechecked, never fired. It does not stop the run, and the run is never `Pass`.
+    DryRun,
+    /// A `ctl` step's nv-stxctl could not be judged (not started, a usage exit, killed at the step timeout, or ended
+    /// by a signal): a harness failure.
+    CtlFailed,
     /// Not run: a probe or an earlier step stopped the run.
     NotRun,
 }
@@ -300,6 +375,12 @@ pub struct StepReport {
     pub expected_retry_after: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_retry_after: Option<bool>,
+    /// A `fault` step's record (its precheck, action, postcheck, `dry_run` and `fired`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fault: Option<FaultReport>,
+    /// A `ctl` step's record (its words, argument counts, exits and times; never an argument value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctl: Option<CtlReport>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -337,11 +418,28 @@ impl RunOutput {
         self.cleanup.iter().filter(|c| !c.deleted)
     }
 
-    /// The 1-based step that decided a non-`Pass` outcome, if a step did.
+    /// The 1-based step that decided a non-`Pass` outcome, if a step did: the first one that stopped the run, else
+    /// the first dry-run fault step (a dry run is never `Pass`).
     pub fn deciding_step(&self) -> Option<&StepReport> {
-        self.steps
-            .iter()
-            .find(|s| !matches!(s.result, StepResult::AsExpected | StepResult::NotRun))
+        stopping_step(&self.steps)
+            .or_else(|| self.steps.iter().find(|s| s.result == StepResult::DryRun))
+    }
+}
+
+/// The first step that stopped the run: not as expected, not a dry-run fault and not left unrun.
+fn stopping_step(steps: &[StepReport]) -> Option<&StepReport> {
+    steps.iter().find(|s| {
+        !matches!(
+            s.result,
+            StepResult::AsExpected | StepResult::DryRun | StepResult::NotRun
+        )
+    })
+}
+
+impl RunOutput {
+    /// The fault steps' records, in step order.
+    pub fn faults(&self) -> impl Iterator<Item = &FaultReport> {
+        self.steps.iter().filter_map(|s| s.fault.as_ref())
     }
 }
 
@@ -389,27 +487,110 @@ impl HealthProbe for S3EndpointReachable<'_> {
     }
 }
 
-/// Runs every probe against each endpoint in `eps`: (actor name, endpoint), the name `None` for the implicit actor.
-/// An actor's probe is recorded as `<probe>:<actor>`.
+/// [`Probe::MgmtEndpointReachable`]: a TCP connect and a TLS handshake that verifies the management endpoint (the
+/// [`HttpsClient`]'s own connect, under the run's `--ca`), within the timeout. Nothing is sent: no token, no request.
+pub struct MgmtEndpointReachable<'a> {
+    pub client: &'a HttpsClient,
+    pub timeout: Duration,
+}
+
+impl HealthProbe for MgmtEndpointReachable<'_> {
+    fn name(&self) -> &'static str {
+        "mgmt-endpoint-reachable"
+    }
+
+    #[allow(clippy::manual_async_fn)] // the trait's signature is `impl Future + Send`
+    fn probe(&self) -> impl std::future::Future<Output = ProbeResult> + Send {
+        async move {
+            match tokio::time::timeout(self.timeout, self.client.connect()).await {
+                Ok(Ok(mut c)) => {
+                    let _ = c.shutdown().await;
+                    ProbeResult::Healthy {}
+                }
+                Ok(Err(e)) => ProbeResult::Unreachable { transport: e },
+                Err(_) => ProbeResult::Unreachable {
+                    transport: format!("no TLS session within {:?}", self.timeout),
+                },
+            }
+        }
+    }
+}
+
+/// Refuses, before anything is sent, a run whose `[health]` lists a probe with no endpoint bound for it:
+/// `s3-endpoint-reachable` without the S3 binding (`s3_bound`), or `mgmt-endpoint-reachable` without a management
+/// binding (`--mgmt` or `--mgmt-actor`).
+pub fn check_probes(sc: &Scenario, s3_bound: bool, mgmt: &[MgmtBinding]) -> Result<(), String> {
+    for p in &sc.health.probes {
+        match p {
+            Probe::S3EndpointReachable if !s3_bound => {
+                return Err("[health] lists s3-endpoint-reachable but no S3 endpoint is bound \
+                     (--endpoint or --actor); a scenario with no S3 step probes mgmt-endpoint-reachable"
+                    .to_owned());
+            }
+            Probe::MgmtEndpointReachable if mgmt.is_empty() => {
+                return Err(
+                    "[health] lists mgmt-endpoint-reachable but no management endpoint is \
+                     bound (--mgmt or --mgmt-actor)"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Runs every probe: `s3-endpoint-reachable` against each endpoint in `eps` ((actor name, endpoint), the name `None`
+/// for the implicit actor), then `mgmt-endpoint-reachable` against each binding in `mgmt`. An actor's probe is
+/// recorded as `<probe>:<actor>`. A listed probe with nothing bound for it ([`check_probes`] refuses that up front) is
+/// recorded `Unreachable`, never skipped.
 async fn probes(
     sc: &Scenario,
     eps: &[(Option<&str>, &Endpoint)],
+    mgmt: &[MgmtBinding],
     timeout: Duration,
 ) -> Vec<ProbeRecord> {
+    let named = |base: &str, actor: Option<&str>| match actor {
+        None => base.to_owned(),
+        Some(a) => format!("{base}:{a}"),
+    };
+    let unbound = |name: &str, what: &str| ProbeRecord {
+        name: name.to_owned(),
+        result: ProbeResult::Unreachable {
+            transport: format!("no {what} endpoint is bound"),
+        },
+    };
+    let lists = |p: Probe| sc.health.probes.contains(&p);
     let mut out = Vec::new();
+    if lists(Probe::S3EndpointReachable) && eps.is_empty() {
+        out.push(unbound("s3-endpoint-reachable", "S3"));
+    }
     for (actor, ep) in eps {
         for p in &sc.health.probes {
-            let probe = match p {
-                Probe::S3EndpointReachable => S3EndpointReachable {
-                    endpoint: ep,
-                    timeout,
-                },
+            if *p != Probe::S3EndpointReachable {
+                continue;
+            }
+            let probe = S3EndpointReachable {
+                endpoint: ep,
+                timeout,
             };
             out.push(ProbeRecord {
-                name: match actor {
-                    None => probe.name().to_owned(),
-                    Some(a) => format!("{}:{a}", probe.name()),
-                },
+                name: named(probe.name(), *actor),
+                result: probe.probe().await,
+            });
+        }
+    }
+    if lists(Probe::MgmtEndpointReachable) {
+        if mgmt.is_empty() {
+            out.push(unbound("mgmt-endpoint-reachable", "management"));
+        }
+        for m in mgmt {
+            let probe = MgmtEndpointReachable {
+                client: &m.client,
+                timeout,
+            };
+            out.push(ProbeRecord {
+                name: named(probe.name(), m.actor.as_deref()),
                 result: probe.probe().await,
             });
         }
@@ -583,8 +764,11 @@ async fn talk(
             Some(l) => ("POST", Some(key), l.query().to_owned()),
             None => return Err("a lock step names no `lock`".to_owned()),
         },
-        // `run_bound` sends a mgmt step through `mgmt_step` and sleeps a wait, never here
-        Op::Mgmt | Op::Wait => return Err(format!("a {} step is not an S3 request", op.as_str())),
+        // `run_bound` sends a mgmt step through `mgmt_step`, a fault through `fault::fault_step`, a ctl step through
+        // `ctl::ctl_step` and sleeps a wait, never here
+        Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => {
+            return Err(format!("a {} step is not an S3 request", op.as_str()));
+        }
     };
     let body_len = match op {
         Op::Put => size,
@@ -942,13 +1126,15 @@ fn check_answer(
         .collect()
 }
 
-/// Runs one `mgmt` step into `r`; a step judged as expected adds its `save`s to `vars`. See the module docs.
+/// Runs one `mgmt` step into `r`; a step judged as expected adds its `save`s to `vars`. Under `tier_b` a filled path
+/// tier B refuses is not sent. See the module docs.
 async fn mgmt_step(
     s: &Step,
     r: &mut StepReport,
     client: Option<&HttpsClient>,
     vars: &mut BTreeMap<String, String>,
     timeout: Duration,
+    tier_b: bool,
 ) {
     let q = match mgmt_request(s, vars) {
         Ok(q) => q,
@@ -958,6 +1144,13 @@ async fn mgmt_step(
             return;
         }
     };
+    if tier_b && let Some(why) = tier_b_path_refusal(&q.path) {
+        r.result = StepResult::NotSent;
+        r.detail = Some(format!(
+            "class tier-b refuses the filled path: {why}; nothing was sent"
+        ));
+        return;
+    }
     let Some(client) = client else {
         r.result = StepResult::NotSent;
         r.detail = Some("no management endpoint is bound for the step's actor".to_owned());
@@ -1051,7 +1244,7 @@ async fn mgmt_step(
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for `t`, from [`amz_date`]'s `YYYYMMDDTHHMMSSZ`.
-fn utc(t: SystemTime) -> String {
+pub(crate) fn utc(t: SystemTime) -> String {
     let d = amz_date(t);
     format!(
         "{}-{}-{}T{}:{}:{}Z",
@@ -1079,6 +1272,7 @@ pub async fn run_actors(
 ) -> Result<RunOutput, String> {
     check_actors(sc, actors.iter().map(|a| a.name.as_str()))?;
     check_mgmt(sc, opts.mgmt.iter().map(|m| m.actor.as_deref()))?;
+    check_probes(sc, true, &opts.mgmt)?;
     let bound: Vec<(Option<&str>, Endpoint)> = actors
         .iter()
         .map(|a| (Some(a.name.as_str()), a.endpoint.clone()))
@@ -1086,7 +1280,26 @@ pub async fn run_actors(
     Ok(run_bound(sc, &bound, opts).await)
 }
 
-/// The run over `bound`: (actor name, endpoint), one `(None, ep)` entry for the implicit actor.
+/// Runs `sc`, a scenario with no S3 step ([`Scenario::has_s3_step`]), with no S3 binding: its `mgmt`, `ctl`, `fault`
+/// and `wait` steps only (WP-D4-02 task 3, a card that serves no S3). Refuses, before anything is sent, a scenario
+/// with an S3 step, a `[health]` that lists `s3-endpoint-reachable` or a probe with no endpoint bound
+/// ([`check_probes`]), and management bindings [`check_mgmt`] refuses. There is nothing to clean up (no S3 key), and
+/// the record's topology names the management endpoint (`mgmt-endpoint`), never an S3 endpoint the run never had.
+pub async fn run_mgmt_only(sc: &Scenario, opts: &Options) -> Result<RunOutput, String> {
+    if let Some((i, s)) = sc.steps.iter().enumerate().find(|(_, s)| s.op.is_s3()) {
+        return Err(format!(
+            "step {}: {} is an S3 step: bind the S3 endpoint (--endpoint, --creds, --bucket, or --actor)",
+            i + 1,
+            s.op.as_str()
+        ));
+    }
+    check_mgmt(sc, opts.mgmt.iter().map(|m| m.actor.as_deref()))?;
+    check_probes(sc, false, &opts.mgmt)?;
+    Ok(run_bound(sc, &[], opts).await)
+}
+
+/// The run over `bound`: (actor name, endpoint), one `(None, ep)` entry for the implicit actor, none for a scenario
+/// with no S3 step run without the S3 binding ([`run_mgmt_only`], which refuses an S3 step first).
 async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Options) -> RunOutput {
     // a step's actor's binding; the implicit actor (no name) has the only one
     let idx = |name: Option<&str>| bound.iter().position(|(n, _)| *n == name).unwrap_or(0);
@@ -1109,7 +1322,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     #[allow(clippy::disallowed_methods)]
     // the driver clock of the record (per SEAM-01 §3.20 `driver_clock`)
     let started = SystemTime::now();
-    let mut health_pre = probes(sc, &probed, opts.step_timeout).await;
+    let mut health_pre = probes(sc, &probed, &opts.mgmt, opts.step_timeout).await;
     // WP-D3-01 task 5: the standard probes join the scenario's own, before any step
     if let Some(h) = &opts.host_probes {
         health_pre.extend((h.0)().await);
@@ -1126,6 +1339,13 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             op: s.op.as_str(),
             key: match s.op {
                 Op::Mgmt => s.path.clone(),
+                Op::Fault => s.target.clone(),
+                // the command's words only: an argument may name an endpoint or a credential source
+                Op::Ctl => s
+                    .ctl
+                    .as_deref()
+                    .and_then(super::ctl::command)
+                    .map(|(w, _)| w.join(" ")),
                 _ => s.key.clone(),
             }
             .unwrap_or_default(),
@@ -1147,8 +1367,14 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             lock: s.lock.map(LockAction::as_str),
             expected_retry_after: s.expect.as_ref().and_then(|x| x.retry_after),
             observed_retry_after: None,
+            fault: None,
+            ctl: None,
         })
         .collect();
+    let tier_b = sc.class == Some(Class::TierB);
+    // a dry run's fault targets whose state an unfired fault was meant to change: (controller, target)
+    let mut unfired: std::collections::BTreeSet<(&'static str, String)> =
+        std::collections::BTreeSet::new();
     // the placeholder values: `--var`, then each `save`
     let mut vars = opts.vars.clone();
     // (actor, endpoint actor, key) a 2xx `put` created and no 2xx `delete` through the same endpoint has removed, in
@@ -1165,8 +1391,49 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     .find(|m| m.actor.as_deref() == s.actor.as_deref())
                     .map(|m| &*m.client);
                 let r = &mut steps[i];
-                mgmt_step(s, r, client, &mut vars, opts.step_timeout).await;
+                mgmt_step(s, r, client, &mut vars, opts.step_timeout, tier_b).await;
                 if r.result != StepResult::AsExpected {
+                    break;
+                }
+                continue;
+            }
+            if s.op == Op::Fault {
+                let key = (
+                    s.controller.map_or("", |c| c.as_str()),
+                    s.target.clone().unwrap_or_default(),
+                );
+                let unjudged = opts.dry_run_faults && unfired.contains(&key);
+                let (result, detail, report) = super::fault::fault_step(
+                    s,
+                    opts.fault_controller.as_deref(),
+                    opts.dry_run_faults,
+                    unjudged,
+                    opts.step_timeout,
+                )
+                .await;
+                let r = &mut steps[i];
+                (r.result, r.detail, r.fault) = (result, detail, report);
+                match result {
+                    StepResult::DryRun => {
+                        unfired.insert(key);
+                    }
+                    StepResult::AsExpected => {}
+                    _ => break,
+                }
+                continue;
+            }
+            if s.op == Op::Ctl {
+                let (result, detail, report) = super::ctl::ctl_step(
+                    s,
+                    opts.nvstxctl.as_deref(),
+                    &opts.nvstxctl_args,
+                    &vars,
+                    opts.step_timeout,
+                )
+                .await;
+                let r = &mut steps[i];
+                (r.result, r.detail, r.ctl) = (result, detail, report);
+                if result != StepResult::AsExpected {
                     break;
                 }
                 continue;
@@ -1334,7 +1601,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         };
         cleanup.push(report);
     }
-    let mut health_post = probes(sc, &probed, opts.step_timeout).await;
+    let mut health_post = probes(sc, &probed, &opts.mgmt, opts.step_timeout).await;
     // WP-D3-01 task 5: and again after the cleanup
     if let Some(h) = &opts.host_probes {
         health_post.extend((h.0)().await);
@@ -1345,15 +1612,43 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         .iter()
         .all(|p| matches!(p.result, ProbeResult::Healthy {}));
 
-    let stop = steps
+    let stop = stopping_step(&steps);
+    let dry_runs = steps
         .iter()
-        .find(|s| !matches!(s.result, StepResult::AsExpected | StepResult::NotRun));
+        .filter(|s| s.result == StepResult::DryRun)
+        .count();
     // per SEAM-01 §3.20: an unhealthy probe before or after makes the run NoData, whatever the steps did
     let (outcome, harness_failure) = if !pre_ok || !post_ok {
         (Outcome::NoData, None)
     } else {
         match stop.map(|s| (s.result, s)) {
+            // a dry run fired nothing, so it shows nothing about fault behaviour: never a Pass (module docs)
+            None if dry_runs > 0 => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "dry run (--dry-run-faults): {dry_runs} fault step(s) prechecked and never fired; no fault \
+                     happened, so the run is no evidence of fault behaviour"
+                )),
+            ),
             None => (Outcome::Pass, None),
+            Some((StepResult::PrecheckFailed | StepResult::ControllerFailed, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} (fault {}): the lab fault controller: {}",
+                    s.step,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
+            Some((StepResult::CtlFailed, s)) => (
+                Outcome::HarnessFailure,
+                Some(format!(
+                    "step {} (ctl {}): nv-stxctl: {}",
+                    s.step,
+                    s.key,
+                    s.detail.as_deref().unwrap_or("")
+                )),
+            ),
             Some((StepResult::Unsupported, _)) => (Outcome::Unsupported, None),
             // a negative step whose guard was not shown (another code, none, or no answer): the testkit's NoData
             // reasons (SEAM-01 INV-WS-25), never a product verdict
@@ -1385,8 +1680,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     let assertions = steps
         .iter()
         .zip(&sc.steps)
-        // a wait is a pause, not an assertion
-        .filter(|(_, s)| s.op != Op::Wait)
+        // a wait is a pause and a fault an action on the lab, neither an assertion
+        .filter(|(_, s)| !matches!(s.op, Op::Wait | Op::Fault))
         .filter_map(|(r, s)| {
             let passed = match r.result {
                 StepResult::AsExpected => true,
@@ -1394,6 +1689,10 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 StepResult::Unsupported
                 | StepResult::NotReached
                 | StepResult::NotSent
+                | StepResult::PrecheckFailed
+                | StepResult::ControllerFailed
+                | StepResult::CtlFailed
+                | StepResult::DryRun
                 | StepResult::NotRun => {
                     return None;
                 }
@@ -1436,6 +1735,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     let run_id = format!("{}.{}.{}", sc.code, sc.name, amz_date(started));
     // the endpoint by role only: its address or name may be a lab IP, which evidence never carries
     let endpoint_raw = match bound {
+        // no S3 binding (`run_mgmt_only`): no S3 endpoint to describe
+        [] => serde_json::Value::Null,
         [(None, ep)] => serde_json::json!({ "bucket": ep.bucket, "region": ep.region }),
         _ => serde_json::json!({
             "region": bound.first().map(|(_, ep)| ep.region.as_str()),
@@ -1445,15 +1746,39 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 .collect::<Vec<_>>(),
         }),
     };
-    let raw = serde_json::json!({
+    let mut raw = serde_json::json!({
         "kind": "nv-stx-scenarios.steps",
         "scenario": { "code": sc.code, "name": sc.name, "seed": sc.seed, "purpose": sc.purpose },
         "endpoint": endpoint_raw,
         "steps": steps,
         "cleanup": cleanup,
     });
+    // additive: present for a tier-b scenario only, so every other scenario's raw result is unchanged
+    if tier_b {
+        raw["class"] = serde_json::json!("tier-b");
+        raw["fault_dry_run"] = serde_json::json!(opts.dry_run_faults);
+    }
+    // SEAM-01 INV-WS-43: the faults the controller verified as fired, and the passing positive assertion before them
+    let fired: Vec<&FaultReport> = steps
+        .iter()
+        .filter_map(|s| s.fault.as_ref())
+        .filter(|f| f.fired)
+        .collect();
+    let fault_injection = fired.first().map(|first| FaultRecord {
+        fault: fired
+            .iter()
+            .map(|f| f.describe())
+            .collect::<Vec<_>>()
+            .join("; "),
+        positive_precheck: first.positive_precheck_step.clone(),
+    });
     let mut steps_raw = serde_json::to_vec_pretty(&raw).unwrap_or_default();
     steps_raw.push(b'\n');
+    let endpoint_role = if bound.is_empty() {
+        "mgmt-endpoint"
+    } else {
+        "s3-endpoint"
+    };
     let record = RunRecord {
         schema: RUN_RECORD.to_owned(),
         run_id: run_id.clone(),
@@ -1466,10 +1791,17 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         artifacts: Vec::new(),
         target: None,
         dev_limitations: opts.dev_limitations.clone(),
-        labels: Vec::new(),
+        // XO 17 Nov 2026 (#2902 M2, MAJOR): a dry run says so in the record itself, whatever its outcome
+        labels: if opts.dry_run_faults {
+            vec![FAULT_DRY_RUN_LABEL.to_owned()]
+        } else {
+            Vec::new()
+        },
+        // by role only, as the endpoint above; a run with no S3 binding names the management endpoint it did reach,
+        // never an S3 endpoint it never had
         topology: vec![NodeRef {
-            card: "s3-endpoint".to_owned(),
-            role: "s3-endpoint".to_owned(),
+            card: endpoint_role.to_owned(),
+            role: endpoint_role.to_owned(),
             fabric: None,
             ..Default::default()
         }],
@@ -1479,7 +1811,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             id: format!("scenario:{}/{}", sc.code, sc.name),
             seed: Some(sc.seed.to_string()),
         }],
-        fault_injection: None,
+        fault_injection,
         assertions,
         raw_results: vec![BlobRef {
             path: format!("evidence/runs/{run_id}/{STEPS_RAW}"),

@@ -963,7 +963,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         );
         // The KMS relay hop (SEAM-17 §3.21.3) is served on a KMS card only, to CP-023's svc leaf (its own tests are
         // crate::mgmt::kms_relay's); this host runs no KMS role, so the route is absent here (checked below)
-        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH) {
+        // WP-D3-14 task 5: so is the officer unseal-share route (its own tests are crate::mgmt::kms_unseal's)
+        // and so is its status read
+        if (method, path) == ("POST", crate::mgmt::kms_relay::ADMIN_REQUESTS_PATH)
+            || (method, path) == ("POST", nv_stx_mgmt_api::kms::UNSEAL_SHARES_PATH)
+            || (method, path) == ("GET", nv_stx_mgmt_api::kms::STATUS_PATH)
+        {
             kms_card_only.push((method.to_owned(), path.to_owned()));
             continue;
         }
@@ -994,6 +999,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/events",
         "GET /v1/health",
         "GET /v1/me",
+        // S4.22 task 2 slices 2-3: builtin at cluster authority only, so here (agent.mgmt) its 421 before any handler;
+        // its cluster answers are session::tests::cluster::ns_metrics's
+        "GET /v1/namespaces/{namespace_id}/observability/metrics",
         "GET /v1/openapi.json",
         "GET /v1/operations",
         "GET /v1/operations/{operation_id}",
@@ -1070,12 +1078,21 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
-    // 1 KMS-card-only row (WP-M0-20 task 4c slice 2d): absent on this host, the concealed 404 for a verified caller, a
+    // 3 KMS-card-only rows (WP-M0-20 task 4c slice 2d's relay, WP-D3-14 task 5's unseal share and its status read):
+    // absent on this host, the concealed 404 for a verified caller whose role passes (the administrator, one of the
+    // status row's four roles; for the share route a node.kms-officer account, its role on a production node), a
     // status its document lists
-    assert_eq!(kms_card_only.len(), 1, "{kms_card_only:?}");
+    assert_eq!(kms_card_only.len(), 3, "{kms_card_only:?}");
+    crate::mgmt::kms_unseal::tests::officer_account(&h);
+    let officer = format!("Bearer {}", login(&h, "officer"));
     for (method, path) in &kms_card_only {
+        let caller = if path == nv_stx_mgmt_api::kms::UNSEAL_SHARES_PATH {
+            &officer
+        } else {
+            &bearer
+        };
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {caller}\r\ncontent-length: 0\r\n\r\n"
         );
         let (status, _, body) = ask(&h, req.as_bytes());
         assert_eq!(status, 404, "{method} {path}: {body}");
@@ -1109,8 +1126,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // (B3a, ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), S5.8 slice 1's
     // ingress-group view and frontend-config (ProductAdmin) and S4.2's three CP-019 broker rows (Metadata, XO ruling A,
     // 17 November 2026; their served answers: cluster::broker), S4.18 B5's backup-policy get (Backup, CP-005) and S6.23
-    // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin). By name, one "METHOD path" per line in
-    // byte order, as SERVED above.
+    // M9-2/M9-2b's membership read, declare, drain and remove (ProductAdmin) and S4.2-C's System super-admin grant
+    // (ProductAdmin). By name, one "METHOD path" per line in byte order, as SERVED above.
     const DISPATCHED: &[&str] = &[
         "DELETE /v1/system/membership/members/{node_id}",
         "GET /v1/namespaces/{namespace_id}/backup-policies/{policy_id}",
@@ -1130,11 +1147,14 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "PATCH /v1/tenants/{tenant_id}/limits",
         "POST /v1/namespaces/{namespace_id}/backup-policies",
         "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+        "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings",
         "POST /v1/namespaces/{namespace_id}/observability/racks/sessions",
         "POST /v1/namespaces/{namespace_id}/role-binding-revocations",
         "POST /v1/namespaces/{namespace_id}/role-bindings",
         "POST /v1/search",
         "POST /v1/system/membership/members/{node_id}/drain",
+        "POST /v1/system/role-bindings",
+        "POST /v1/tenants/{tenant_id}/plugin-installations",
         "PUT /v1/system/membership/members/{node_id}",
     ];
     let mut dispatched: Vec<String> = dispatch
@@ -1529,9 +1549,13 @@ fn every_served_row_enforces_the_roles_it_declares() {
     let mut gated = 0;
     for r in &rows {
         assert!(
-            r.roles
-                .iter()
-                .all(|role| [NODE_ADMIN_ROLE, "node.operator", "node.read-only"].contains(role)),
+            r.roles.iter().all(|role| [
+                NODE_ADMIN_ROLE,
+                crate::mgmt::kms_unseal::KMS_OFFICER_ROLE,
+                "node.operator",
+                "node.read-only"
+            ]
+            .contains(role)),
             "{}: a role the agent has no gate for: {:?}",
             r.operation.0,
             r.roles
@@ -3011,6 +3035,7 @@ fn the_node_capabilities_show_the_installed_dts_integration() {
             }],
             missing: Vec::new(),
         },
+        inventory: None,
     });
     // DENY: not installed is no entry
     assert_eq!(get()["integrations"], serde_json::json!([]));
@@ -3078,6 +3103,231 @@ fn the_node_capabilities_show_the_installed_dts_integration() {
         (again.healthy.state, again.effective, again.blocking),
         (e.healthy.state, e.effective, e.blocking)
     );
+}
+
+/// S4.28 R2 (operator q147 option A; SEAM-26 §3.12, §3.16 `inventory.read`): node `/capabilities` shows the hosted
+/// BMC inventory adapter with its inventory summary. The report enters through the host method's own handler
+/// (`integration_answer`, the supervisor's path). DENY: with no installation record of `nvi-11-bmc` there is no
+/// entry although a report is kept; the DTS adapter, not installed, has none either. ALLOW: with its active `0x8032`
+/// record, a session up and a report kept, the one entry is `nvi-11-bmc` with every facet and the summary (model,
+/// power state, firmware names and versions, the BMC's firmware) decoded by the strict SEAM-17 type, and no serial or
+/// MAC. DENY: the next report, a poll stopped by a 401, shows `unhealthy` with the status code only (never a body),
+/// and the last complete inventory stays.
+#[test]
+fn the_node_capabilities_show_the_installed_bmc_integration_and_its_inventory() {
+    use super::super::providers::{
+        IntegrationContext, NVI11BMC, ProviderState, ProviderStatus, integration_answer,
+    };
+    use nv_stx_config::installation_record::{
+        self as irec, DesiredState, InstallationRecord, InstallationState, Instance,
+    };
+    use nv_stx_mgmt_api::node::{IntegrationEntry, IntegrationFirmware, capabilities_path};
+    use nv_stx_platform::status::{
+        FirmwareVersion, InventorySummary, Observation, ObservationReport,
+    };
+    let d = tmp("nodecaps-nvi11");
+    let (h, j) = packages_host(&d.0, 50, None);
+    let ctx = Arc::new(IntegrationContext::default());
+    let h = Arc::new(h.with_nvi11(
+        ProviderStatus::fixed(ProviderState::Running),
+        Arc::clone(&ctx),
+    ));
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let path = capabilities_path(&node(50).to_text());
+    let get = || {
+        let (status, _, body) = ask(&h, &with_auth("GET", &path, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let fw = |n: &str, v: &str| FirmwareVersion {
+        name: n.to_owned(),
+        version: Some(v.to_owned()),
+    };
+    let report = |latest: Observation, ok: u64, failed: u64| ObservationReport {
+        integration: "nvi-11-bmc".to_owned(),
+        declared_cadence_ms: 60_000,
+        measured_cadence_ms: Some(60_004),
+        last_success_age_ms: Some(30),
+        reads_ok: ok,
+        reads_failed: failed,
+        counter_resets: 0,
+        latest,
+        inventory: Some(InventorySummary {
+            system_model: Some("BlueField-3 DPU".to_owned()),
+            power_state: Some("On".to_owned()),
+            firmware: vec![
+                fw("BMC_Firmware", "BF-24.04-5"),
+                fw("Bluefield_FW_ERoT", "00.02.0182.0000_n02"),
+            ],
+            manager_firmware: vec![fw("Bluefield_BMC", "BF-24.04-5")],
+            truncated: false,
+            firmware_total: 2,
+        }),
+    };
+    ctx.set_up(Some(std::time::Instant::now()));
+    let first = report(
+        Observation::Observed {
+            families: Vec::new(),
+            missing: Vec::new(),
+        },
+        2,
+        0,
+    );
+    assert_eq!(
+        integration_answer(&NVI11BMC, &ctx, &first.encode().unwrap()),
+        Ok(Vec::new())
+    );
+    // DENY: not installed is no entry, whatever report is kept
+    assert_eq!(json(&get())["integrations"], serde_json::json!([]));
+
+    let rec = InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x11; 16]).unwrap(),
+        instance: Instance::Hosted("nvi-11-bmc".parse().unwrap()),
+        artifact: [0x5b; 32],
+        generation: 1,
+        state: InstallationState::Active,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            irec::RECORD_TYPE,
+            rec.payload_version(),
+            irec::encode(&rec).unwrap(),
+        )])
+        .unwrap();
+    // ALLOW: the installed adapter's entry with its inventory summary
+    let body = get();
+    let v = json(&body);
+    let list = v["integrations"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "only the installed adapter: {v}");
+    let e: IntegrationEntry = serde_json::from_value(list[0].clone()).unwrap();
+    assert_eq!(e.integration, "nvi-11-bmc");
+    assert_eq!(
+        e.installation.as_deref(),
+        Some(rec.installation_id.to_text().as_str())
+    );
+    for (name, f, source) in [
+        ("available", &e.available, "journal"),
+        ("installed", &e.installed, "journal"),
+        ("running", &e.running, "agent"),
+        ("admitted", &e.admitted, "journal"),
+        ("qualified", &e.qualified, "agent"),
+        ("healthy", &e.healthy, "adapter"),
+        ("ownership", &e.ownership, "agent"),
+    ] {
+        assert_eq!(f.source, source, "{name}");
+    }
+    assert_eq!(
+        (e.running.state.as_str(), e.healthy.state.as_str()),
+        ("running", "healthy")
+    );
+    assert_eq!(e.blocking, ["admitted", "qualified"]);
+    assert!(e.supported_operations.is_empty());
+    let inv = e.inventory.clone().expect("the inventory summary");
+    let wfw = |n: &str, v: &str| IntegrationFirmware {
+        name: n.to_owned(),
+        version: Some(v.to_owned()),
+    };
+    assert_eq!(inv.system_model.as_deref(), Some("BlueField-3 DPU"));
+    assert_eq!(inv.power_state.as_deref(), Some("On"));
+    assert_eq!(
+        inv.firmware,
+        [
+            wfw("BMC_Firmware", "BF-24.04-5"),
+            wfw("Bluefield_FW_ERoT", "00.02.0182.0000_n02")
+        ]
+    );
+    assert_eq!(inv.manager_firmware, [wfw("Bluefield_BMC", "BF-24.04-5")]);
+    // S4.28 R2b: a small inventory is whole, with its total
+    assert!(!inv.truncated);
+    assert_eq!(inv.firmware_total, 2);
+    let age: u64 = inv.age_ms.as_deref().unwrap().parse().unwrap();
+    assert!(age >= 30, "{age}");
+    // the summary's members are exactly these seven, and none of its texts has an identifier's shape
+    let shown = &v["integrations"][0]["inventory"];
+    let mut keys: Vec<&str> = shown
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "age_ms",
+            "firmware",
+            "firmware_total",
+            "manager_firmware",
+            "power_state",
+            "system_model",
+            "truncated"
+        ]
+    );
+    let texts = shown.to_string();
+    assert!(!texts.to_ascii_lowercase().contains("serial"), "{texts}");
+    for t in texts.split('"') {
+        assert!(!nv_stx_platform::status::looks_like_hardware_id(t), "{t}");
+    }
+    // DENY: a poll stopped by a 401 is shown by its status code only; the last complete inventory stays
+    let stopped = report(
+        Observation::Unavailable {
+            reason: "system: http_status: 401".to_owned(),
+        },
+        2,
+        1,
+    );
+    assert_eq!(
+        integration_answer(&NVI11BMC, &ctx, &stopped.encode().unwrap()),
+        Ok(Vec::new())
+    );
+    let body = get();
+    let e: IntegrationEntry =
+        serde_json::from_value(json(&body)["integrations"][0].clone()).unwrap();
+    assert_eq!(e.healthy.state, "unhealthy");
+    assert_eq!(
+        e.healthy.reasons,
+        ["source_unavailable: system: http_status: 401"]
+    );
+    assert_eq!(e.inventory.map(|i| i.firmware.len()), Some(2));
+    // S4.28 R2b (XO ruling): an oversize BMC (300 firmware items with long names) reaches the host as the capped
+    // summary, whose report fits REPORT_MAX, and /capabilities shows the first items, truncated, with the total 300
+    let long = |i: usize| fw(&format!("FW_{i}_{}", "n".repeat(56)), "1.0");
+    let mut big = report(
+        Observation::Observed {
+            families: Vec::new(),
+            missing: Vec::new(),
+        },
+        3,
+        1,
+    );
+    big.inventory = Some(InventorySummary::capped(
+        Some("BlueField-3 DPU".to_owned()),
+        Some("On".to_owned()),
+        (0..300).map(long).collect(),
+        300,
+        vec![fw("Bluefield_BMC", "BF-24.04-5")],
+    ));
+    let body = big.encode().unwrap();
+    assert!(body.len() <= nv_stx_platform::status::REPORT_MAX);
+    assert_eq!(integration_answer(&NVI11BMC, &ctx, &body), Ok(Vec::new()));
+    let e: IntegrationEntry =
+        serde_json::from_value(json(&get())["integrations"][0].clone()).unwrap();
+    let inv = e.inventory.expect("the inventory summary");
+    assert!(inv.truncated);
+    assert_eq!(inv.firmware_total, 300);
+    assert_eq!(
+        inv.firmware.len(),
+        nv_stx_platform::status::INVENTORY_FIRMWARE_MAX
+    );
+    assert_eq!(inv.firmware[0].name, long(0).name);
+    assert_eq!(inv.firmware.last().unwrap().name, long(31).name);
 }
 
 /// Ruling R24: without a packages store the integration list is unavailable, never empty (SEAM-17 INV-MGT-04), and
@@ -3912,7 +4162,14 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
         if row_dependency(r.operation.0).is_some() {
             table.push(r);
-        } else if r.feature == "API-B29" {
+        } else if r.feature == "API-B29"
+            && !matches!(
+                r.class,
+                nv_stx_mgmt_api::route::RouteClass::ProductDispatch { .. }
+            )
+        {
+            // S2.7 task 3 slice 1's two creates are CP-023's cluster rows (ct_mgt_35 checks their answers), not
+            // this node host's
             others.push(r);
         }
     }

@@ -214,6 +214,7 @@ message HostCall {
   bytes args = 3;           // the method's argument message, encoded (ReadRangeArgs for 0x0001, DescribeArgs for
                             // 0x0002, LogRecord for 0x000B, StateGetArgs for 0x0006, StateCasArgs for 0x0007,
                             // EmitMetricArgs for 0x000A, CheckpointArgs for 0x0008, HeartbeatArgs for 0x0009,
+                            // BeginOutputArgs for 0x0003, WriteOutputArgs for 0x0004, FinishOutputArgs for 0x0005,
                             // EgressRequestArgs for 0x0011)
   map<string, Extension> extensions = 100;
 }
@@ -224,7 +225,8 @@ message HostResult {
   string status = 1;  // "" = OK; otherwise an EXT_* code name (as SessionError.status)
   bytes value = 2;    // the method's result message, encoded; empty for log and emit_metric (ReadRangeValue for
                       // 0x0001, then DATA on the call's stream; PermittedMetadata for 0x0002, StateGetValue for
-                      // 0x0006, StateCasValue for 0x0007, EgressRequestValue for 0x0011); empty with every error
+                      // 0x0006, StateCasValue for 0x0007, BeginOutputValue for 0x0003, WriteOutputValue for 0x0004,
+                      // FinishOutputValue for 0x0005, EgressRequestValue for 0x0011); empty with every error
                       // status
   map<string, Extension> extensions = 100;
 }
@@ -373,6 +375,78 @@ message HeartbeatArgs {
 message CheckpointArgs {
   bytes job_handle = 1;  // the Job HandleRef of this invocation
   bytes progress = 2;    // at most 4096 bytes; replaces the job's last checkpoint
+  map<string, Extension> extensions = 100;
+}
+
+// Derived output (S3.2 last slice, WP-D2-02; SEAM-16 §3.12.4 0x0003 begin_output, 0x0004 write_output, 0x0005
+// finish_output, capability derived.create; §3.15 proposal only). A job invocation (one carrying a Job handle) stages at
+// most one output: begin_output opens it under the host's DestinationGrant, write_output appends bytes, finish_output
+// checks the bytes' SHA-256 and stages the output, which the host's feed then publishes through its PublicationSink
+// after the job's answer: the kernel rechecks the grant, authority, locks, retention, quota and the job fence inside the
+// publication transaction (INV-EXT-26/33). Staging is never publication.
+// [DESIGN] interim: at most min(the binding's max_fanout, 1) outputs per invocation, because the host's feed publishes
+// one output per job today (SEAM-16 owner's ruling Q5, 16 November 2026); content_type stands for §3.12.4's schema
+// ("schema (content_type)"); lineage is the host's (its sink's lineage setting), not a worker argument. The worker's
+// 32-byte idempotency_key only dedupes a repeated begin_output within one invocation; the published output's
+// idempotency key stays kernel-derived (the job's per-event key, ruling Q2). Rules, checked by the broker on every call:
+// - begin_output: args at most 2,048 bytes, with an idempotency_key of exactly 32 bytes (else
+//   EXT_WORKER_RESOURCE_EXCEEDED); only this invocation's own Job handle with a lease (any other handle, or an
+//   invocation that is not a job: EXT_HANDLE_INVALID); a host that names no grant: EXT_UNSUPPORTED (never a fake
+//   success); a destination_grant other than the host's, or one the host's grant record no longer covers:
+//   EXT_CAPABILITY_DENIED, and nothing is opened (the worker never picks its grant). A repeated begin_output with the
+//   same idempotency_key, grant, key and content_type answers the same output_handle and opens nothing; any other
+//   second begin_output in the invocation (open or finished): EXT_WORKER_RESOURCE_EXCEEDED.
+// - write_output: the output handle must be the open output's (else EXT_HANDLE_INVALID); a total past the output's
+//   bound, min(the host's inline bound, 1 MiB (nv-stx-extension-api publication::MAX_OUTPUT_BODY), max_output_ratio x
+//   the source's length), refused before the chunk is kept, or args over max_control_body:
+//   EXT_WORKER_RESOURCE_EXCEEDED.
+// - finish_output: the output handle as for write_output; a sha256 that is not the SHA-256 of the written bytes:
+//   EXT_HOOK_ERROR; an output outside DerivedOutput::check's bounds (a key under ".nvstx-derived/", never the source's,
+//   content type at most 256 printable ASCII bytes): EXT_PROVIDER_UNAVAILABLE, as the provider path refuses it; a
+//   grant revoked or changed (state, generation or binding) since begin_output: EXT_CAPABILITY_DENIED, nothing staged.
+//   The output closes whatever finish answers.
+// An output still open when the invocation ends is dropped; nothing is staged.
+
+// 0x0003 begin_output's args: at most 2,048 bytes encoded.
+message BeginOutputArgs {
+  bytes job_handle = 1;         // the Job HandleRef of this invocation
+  bytes destination_grant = 2;  // 16 bytes, the SEAM-14 §3.16 DestinationGrantId (0x00D8 gt) the host names
+  bytes key = 3;                // the output's object key (SEAM-02 ObjectKey bytes), under ".nvstx-derived/"
+  string content_type = 4;      // at most 256 printable ASCII bytes; "" for none
+  bytes idempotency_key = 5;    // 32 bytes, the worker's: dedupes a repeated begin_output in this invocation only
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0003 begin_output's value (HostResult.value when status is "").
+message BeginOutputValue {
+  bytes output_handle = 1;  // 16 opaque bytes, meaningful only in this invocation
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0004 write_output's args.
+message WriteOutputArgs {
+  bytes output_handle = 1;  // the open output's handle
+  bytes data = 2;           // appended to the output
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0004 write_output's value, the chunk receipt: where the chunk landed.
+message WriteOutputValue {
+  uint64 offset = 1;  // the output's length before this chunk
+  uint64 length = 2;  // this chunk's length
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0005 finish_output's args: at most 128 bytes encoded.
+message FinishOutputArgs {
+  bytes output_handle = 1;  // the open output's handle
+  bytes sha256 = 2;         // 32 bytes, the SHA-256 of every byte written
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0005 finish_output's value, the staged result.
+message FinishOutputValue {
+  uint64 length = 1;  // the staged output's length
   map<string, Extension> extensions = 100;
 }
 

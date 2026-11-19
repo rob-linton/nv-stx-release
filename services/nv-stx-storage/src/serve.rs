@@ -454,7 +454,7 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
         // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch, and first_tenant's realm
-        // start grows it further (train-20261114T234830Z)
+        // start grows it further (train-20261114T234830Z); the start future holds every scope the metadata paths build
         match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {
@@ -980,6 +980,8 @@ pub(crate) async fn product_prestart(
                 .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
                 .with_scrub(cfg.scrub_bytes_per_s)
+                // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
+                .with_release_after(cfg.membership_release_after_ms)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -993,6 +995,8 @@ pub(crate) async fn product_prestart(
                 // fallback: this server refuses every writer-lock acquire (`bench_ack::catalog_fallback`)
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
+                // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
+                let bench = crate::exec::bench_ack::product_reader_only(bench);
                 if let Some(ack) = &bench {
                     // S6.28 L1: group publication, off unless the product key turns it on
                     ack.set_group_publication(cfg.object_meta_group_publication);
@@ -1011,20 +1015,75 @@ pub(crate) async fn product_prestart(
                     )
                     .await
                     .apply(ack);
+                    // SKEW-STALE-READ: a product start keeps no NodeWindow rows: its META reads wait on its membership
+                    // gate (Unread until the first record read), set before the META host serves anything
+                    let weak = Arc::downgrade(ack);
+                    ack.set_windowless(Arc::new(crate::exec::membership::Windowless {
+                        gate: crate::exec::membership::PeerGate::unread(),
+                        flaggable: cfg.object_meta_one_sync,
+                        settled: Arc::new(move || {
+                            weak.upgrade()
+                                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+                        }),
+                    }));
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
                 }
-                // S6.23 M9-1: membership runs only when the ClusterMembership record names this node (read once,
-                // bounded); no record, a failed read or no entry leaves it off: no lease, no fence, no thread
+                // SKEW-STALE-READ (P3 slice 1): membership runs on every one-sync product node (it seeds the record or
+                // adds itself); only a Removed entry (or a read error retrying cannot change) leaves it off, and then
+                // every PUT takes two-sync and the read gate stays shut. S6.23 L1: a transient read failure is retried
+                // with backoff until the record answers
                 let declared = bench.is_some()
-                    && crate::exec::membership::product_declared(
-                        authority.authority().cluster_membership(),
+                    && crate::exec::membership::product_membership_on_retrying(
+                        || authority.authority().cluster_membership(),
                         service.issuer.node,
                         crate::product_meta::PD_CONNECT_TIMEOUT,
                     )
                     .await;
-                let e = e.with_bench(bench).with_product_membership(declared);
+                if !declared && let Some(ack) = &bench {
+                    ack.two_sync_process("the ClusterMembership record names this node Removed");
+                }
+                let holders = match &start.catalog {
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
+                        c.holder_nodes()
+                    }
+                    nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
+                };
+                let e = e
+                    .with_bench(bench)
+                    .with_product_membership(declared)
+                    .with_product_holders(holders);
+                // S2.7 3e: the plugin releases installed on this node (the helper's `releases/<hex>/` trees), read by
+                // the binding create routes and the binding resolver, which replaces the zero-plugin host here
+                // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
+                let releases: Arc<dyn crate::releases::ReleaseStore> =
+                    Arc::new(crate::releases::ReleaseTree::system());
+                let e = e.with_resolver(Arc::new(crate::exec::resolver::Resolver::product(
+                    Arc::clone(&releases),
+                )));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
+                #[cfg(feature = "dev-gate")]
+                let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
+                #[cfg(not(feature = "dev-gate"))]
+                let staged = None;
+                // S2.7 task 3 slice 2: its descriptor, admitted now; a refused one stops the start (never configless)
+                #[cfg(feature = "dev-gate")]
+                let staged_descriptor = match &cfg.dev_gate_descriptor {
+                    None => None,
+                    Some(path) => {
+                        let bytes = std::fs::read(path).map_err(|e| {
+                            product_refused(format!("{}: {e}", crate::config::DESCRIPTOR_KEY))
+                        })?;
+                        let d = crate::scc_metadata::descriptor::StagedDescriptor::admit(&bytes)
+                            .map_err(|e| {
+                                product_refused(format!("{}: {e}", crate::config::DESCRIPTOR_KEY))
+                            })?;
+                        Some(Arc::new(d))
+                    }
+                };
+                #[cfg(not(feature = "dev-gate"))]
+                let staged_descriptor = None;
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
                 // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
                 let capability = crate::capability::at_activation(
@@ -1039,6 +1098,11 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    crate::scc_metadata::Staged {
+                        release: staged,
+                        descriptor: staged_descriptor,
+                        releases: Some(releases),
+                    },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start
@@ -1649,12 +1713,54 @@ async fn start_and_serve(
                             host
                         };
                         // S3.4 (`[dev_worker] committed`): the same worker observes object.committed, each event a job
-                        // whose lease it heartbeats and checkpoints; no derived output is published (no sink)
+                        // whose lease it heartbeats and checkpoints. S3.2 output methods: with `[dev_worker]
+                        // output_grant`, the job's one staged derived output is published through a sink built exactly
+                        // as the dev-gate host's (the grant rechecked in each publication); without it, no sink and no
+                        // output, as before
+                        let sink = w.output_grant.map(|grant| {
+                            // SEAM-14 INV-AUZ-62: as the dev-gate host's sink (above), the evaluator only from the
+                            // admitted cp-018 release, and the folder window from the bed's qualified time
+                            let time = bed_time.clone();
+                            #[cfg(feature = "provider-cp-018")]
+                            let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                            #[cfg(not(feature = "provider-cp-018"))]
+                            let authz = None;
+                            let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> =
+                                host.derived_sink(
+                                    Some(grant),
+                                    crate::exec::derived::ExtensionRef {
+                                        release_digest: w.release_digest,
+                                        // the account the worker runs as: its slot's uid under the systemd unit
+                                        // route (`User=<slot uid>`), else the local-development launch's, which is
+                                        // this process's real uid (the broker requires that peer uid of the worker)
+                                        provider_uid: w.slot.map_or_else(
+                                            || rustix::process::getuid().as_raw(),
+                                            nv_stx_config::worker_slots::SlotUid::get,
+                                        ),
+                                        binding: [0u8; 16],
+                                    },
+                                    // no lineage: `[dev_gate] lineage` has no `[dev_worker]` counterpart yet
+                                    None,
+                                    Arc::new(move || {
+                                        let (q, _) = time.as_ref()?.now().ok()?;
+                                        Some(crate::exec::derived::window_of(&q))
+                                    }),
+                                    authz,
+                                );
+                            sink
+                        });
+                        // S3.2 output methods (SEAM-16 ruling Q4): the worker's outputs are bounded by the very
+                        // inline bound the sink publishes under
+                        let output = w.output_grant.map(|grant| {
+                            crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
+                        });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
                             w.release_digest,
                         ) {
-                            Some(d) if w.committed => host.with_committed(Box::new(d), None),
+                            Some(d) if w.committed => {
+                                host.with_committed(Box::new(d.with_output(output)), sink)
+                            }
                             _ => host,
                         }
                     }

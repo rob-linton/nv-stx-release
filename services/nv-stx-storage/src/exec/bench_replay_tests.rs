@@ -69,7 +69,7 @@ use super::bench_replay::{
 mod committed_once;
 // MASTER_PLAN S6.23: a crashed cluster node's restart replay, over the real publication and the q90 window rows
 #[cfg(feature = "bed-config-source")]
-mod restart_cluster;
+pub(super) mod restart_cluster;
 
 fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
@@ -149,6 +149,7 @@ fn live() -> RecoveryLive {
             namespace_epoch: NamespaceEpoch::new(1).unwrap(),
         }),
         buckets: HashMap::from([(tid(BUCKET), bucket_ctx(BUCKET))]),
+        versioned: Default::default(),
     }
 }
 
@@ -295,12 +296,24 @@ struct Md {
     chunk_jobs: RefCell<Vec<(Vec<ChunkIds>, bool)>>,
     /// q79 C5: the quarantined v6 carriers the replay handed over for their DELETE's chunk withdrawal.
     given_up_chains: Cell<u32>,
+    /// S6.24 slice 1 (d): the port spy, every `seen` the replay made, `(bucket, key)` in call order.
+    seen: RefCell<Vec<(BucketId, Vec<u8>)>>,
+    /// S6.24 slice 1 (d): every bucket the replay noted as left unpublished for a later start.
+    left: RefCell<Vec<BucketId>>,
 }
 
 /// A v6 carrier's walked chain, as `walk_chain` returns it.
 type ChainWalk = (Vec<DurabilityReceipt>, Vec<ChunkIds>);
 
 impl ReplayPort for Md {
+    fn seen(&self, _: &RequestContext, bucket: BucketId, key: &ObjectKey) {
+        self.seen
+            .borrow_mut()
+            .push((bucket, key.as_bytes().to_vec()));
+    }
+    fn left_unpublished(&self, bucket: BucketId) {
+        self.left.borrow_mut().push(bucket);
+    }
     fn given_up(
         &self,
         bucket: BucketId,
@@ -417,7 +430,7 @@ impl ReplayPort for Md {
         Ok(())
     }
 
-    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+    fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
         if let Some(c) = &job.complete {
             self.completes.borrow_mut().push(c.root_page.clone());
         }
@@ -457,7 +470,7 @@ impl ReplayPort for Md {
         self.contexts
             .borrow_mut()
             .push((*job.ctx.scope(), job.put.bucket, *job.ctx.principal()));
-        Ok(())
+        Ok(crate::exec::bench_ack::Published::Committed)
     }
 
     fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
@@ -499,6 +512,33 @@ fn run(md: &Md, metas: Vec<(ObjectMetaV1, DurabilityReceipt)>) -> Result<Replaye
         ))
     };
     replay_namespace(md, &live(), metas, &dl, &mut ids, &mut |_| false)
+}
+
+/// [`run`] over `live`.
+fn run_on(
+    md: &Md,
+    live: &RecoveryLive,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+) -> Result<Replayed, NvStxError> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    replay_namespace(md, live, metas, &dl, &mut ids, &mut |_| false)
+}
+
+/// S6.24 slice 1 (d): [`live`] with BUCKET's versioning Enabled (any state but Unversioned takes the versioned rule).
+fn versioned_live() -> RecoveryLive {
+    RecoveryLive {
+        versioned: std::collections::HashSet::from([tid(BUCKET)]),
+        ..live()
+    }
 }
 
 fn gen_id(g: u8) -> [u8; 16] {
@@ -585,7 +625,7 @@ impl ReplayPort for OrphanLock<'_> {
         self.locked("head")?;
         self.md.head(ctx, bucket, key)
     }
-    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+    fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
         self.locked("publish")?;
         self.md.publish(job)
     }
@@ -1141,7 +1181,7 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
         ) -> Result<Option<Head>, NvStxError> {
             Ok(None)
         }
-        fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        fn publish(&self, job: &Job) -> Result<crate::exec::bench_ack::Published, NvStxError> {
             self.0.set(Some(Job {
                 tso_ordered: false,
                 ctx: job.ctx.clone(),
@@ -1169,8 +1209,9 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 staged_event_id: job.staged_event_id,
                 part: job.part.clone(),
                 complete: job.complete.clone(),
+                disposition: job.disposition,
             }));
-            Ok(())
+            Ok(crate::exec::bench_ack::Published::Committed)
         }
         fn marker(&self, _: &Job) -> Result<MarkerState, NvStxError> {
             Ok(MarkerState::Absent)
@@ -1212,6 +1253,8 @@ struct Guarded {
     /// The store refuses a transaction whose deadline has passed with `MD_DEADLINE`, as CP-019's `begin` does
     /// (`TikvAuthority::begin`: `scope.deadline().expired(now)`), once it answers again.
     deadline_bound: std::sync::atomic::AtomicBool,
+    /// (S4.3 C2) Each publication's `(answered, lease-guarded)`, as object-io's guard reads them.
+    seen: std::sync::Mutex<Vec<(bool, bool)>>,
 }
 
 impl Guarded {
@@ -1223,6 +1266,10 @@ impl Guarded {
     ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::engine::PutCondition;
         use std::sync::atomic::Ordering;
+        self.seen
+            .lock()
+            .unwrap()
+            .push((req.answered, req.lease_guard.is_some()));
         if self.fatal.load(Ordering::SeqCst) {
             return Err(NvStxError::builder(io::IO_GENERATION_EXISTS).build());
         }
@@ -4028,5 +4075,193 @@ fn q79_c5_given_up_chunks_are_returned_only_for_the_withdrawn_commits() {
     assert_eq!(
         g.chunks_of(&[(c2, generation)]),
         vec![(c2, tid(0x71), vec![chunk_ids(1).manifest_id], Some(part))]
+    );
+}
+
+/// S4.3 C2 restart (R-S43C1-b, R-S43C1-c): after a restart, an answered one-sync record that is sealed under a key the
+/// replay cannot name (its `key_ref` is not recovered) holds the census back while the start's replay is pending
+/// (`BenchAck::pending_sealed_under`); the replay then publishes it as an answered publication with no lease guard,
+/// so it is never refused for its lease, and once the replay finished nothing holds the census.
+#[test]
+fn s43c2_a_replayed_answered_record_publishes_unguarded_after_a_restart() {
+    use super::bench_ack::{object_meta_gate, publish_settled};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let ack = object_meta_gate(None, true).unwrap();
+    let (m, mut r) = meta(BUCKET, b"sealed", 1, 100);
+    // aes-256-gcm v1: a sealed carrier whose key the replay does not recover
+    r.representation.encryption = ReprTag {
+        code: 0x0202,
+        version: 1,
+    };
+    let job = job_of((m, r));
+    assert!(job.ready.key_refs().is_empty());
+    assert_eq!(job.ready.oldest_lease_deadline_ns(), None);
+    let ns = *job.ctx.scope();
+    let any_key = [0x11u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN];
+    assert!(
+        ack.pending_sealed_under(&any_key, &ns),
+        "unknown keys block while the replay is pending"
+    );
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &job).unwrap();
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "published");
+    assert_eq!(
+        *md.seen.lock().unwrap(),
+        vec![(true, false)],
+        "answered, never lease-guarded"
+    );
+    ack.mark_replayed();
+    assert!(!ack.pending_sealed_under(&any_key, &ns));
+}
+
+/// S6.24 slice 1 (d): `md`'s head of `key` in BUCKET is generation `g`, committed at `at`.
+fn plant_head(md: &Md, key: &[u8], g: u8, at: i64) {
+    md.heads.borrow_mut().insert(
+        (tid(BUCKET), key.to_vec()),
+        Head {
+            generation: gen_id(g),
+            committed_at_ns: Some(at),
+        },
+    );
+}
+
+/// S6.24 slice 1 (d), the versioned replay rule, marker Committed: a carrier of a versioned bucket reads its marker
+/// before any Superseded verdict. Under a newer head, and with no head at all (that version DELETEd after it
+/// published), a Committed marker is settled: never published again, never resurrected. PRESERVE: an unversioned
+/// bucket's carrier under the same newer head is Superseded, unchanged.
+#[test]
+fn s624_d_a_versioned_carrier_whose_marker_is_committed_is_settled_never_republished() {
+    for head in [Some(200), None] {
+        let md = Md::default();
+        if let Some(at) = head {
+            plant_head(&md, b"k", 2, at);
+        }
+        let m = meta(BUCKET, b"k", 1, 100);
+        md.markers.borrow_mut().insert(m.0.commit_id);
+        let n = run_on(&md, &versioned_live(), vec![m]).unwrap();
+        assert_eq!(
+            (n.settled, n.published, n.superseded, n.kept_versioned),
+            (1, 0, 0, 0),
+            "head {head:?}"
+        );
+        assert!(
+            md.published.borrow().is_empty(),
+            "head {head:?}: never published again"
+        );
+    }
+    // PRESERVE: unversioned, the old rule
+    let md = Md::default();
+    plant_head(&md, b"k", 2, 200);
+    let m = meta(BUCKET, b"k", 1, 100);
+    md.markers.borrow_mut().insert(m.0.commit_id);
+    let n = run(&md, vec![m]).unwrap();
+    assert_eq!((n.superseded, n.settled, n.published), (1, 0, 0));
+}
+
+/// S6.24 slice 1 (d), marker Absent under an older head or none: published, as before (its own generation and commit).
+#[test]
+fn s624_d_a_versioned_carrier_absent_under_an_older_or_no_head_is_published() {
+    for head in [Some(50), None] {
+        let md = Md::default();
+        if let Some(at) = head {
+            plant_head(&md, b"k", 2, at);
+        }
+        let n = run_on(&md, &versioned_live(), vec![meta(BUCKET, b"k", 1, 100)]).unwrap();
+        assert_eq!((n.published, n.kept_versioned), (1, 0), "head {head:?}");
+        assert_eq!(md.published.borrow()[0].1, gen_id(1), "head {head:?}");
+        assert_eq!(
+            md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+            gen_id(1)
+        );
+    }
+}
+
+/// S6.24 slice 1 (d), marker Absent under a NEWER head: fail closed. DENY of a drop: the carrier is kept (counted,
+/// never published over the newer version, never called Superseded), its bucket noted as left unpublished and the
+/// namespace's floor not advanced (every later start reads it again), with one ERROR alarm naming bucket, key
+/// (redacted) and generation. PRESERVE: an unversioned bucket's carrier under the same head is Superseded and the floor
+/// advances, no alarm.
+#[test]
+fn s624_d_a_versioned_carrier_absent_under_a_newer_head_is_kept_with_an_alarm() {
+    let md = Md::default();
+    plant_head(&md, b"k", 2, 200);
+    let (n, log) = crate::exec::tests::captured(|| {
+        run_on(&md, &versioned_live(), vec![meta(BUCKET, b"k", 1, 100)]).unwrap()
+    });
+    assert_eq!(
+        (n.kept_versioned, n.superseded, n.published, n.settled),
+        (1, 0, 0, 0)
+    );
+    assert!(
+        md.published.borrow().is_empty(),
+        "never published over the newer version"
+    );
+    assert_eq!(*md.left.borrow(), vec![tid(BUCKET)], "left unpublished");
+    assert!(
+        !super::bench_replay::floor_may_advance(&n),
+        "the floor holds"
+    );
+    assert!(
+        log.contains("ERROR")
+            && log.contains("S6.24 INTEGRITY ALARM")
+            && log.contains("bucket=")
+            && log.contains("key=<redacted len=1>")
+            && log.contains("generation="),
+        "{log}"
+    );
+    // PRESERVE: unversioned
+    let md = Md::default();
+    plant_head(&md, b"k", 2, 200);
+    let (n, log) =
+        crate::exec::tests::captured(|| run(&md, vec![meta(BUCKET, b"k", 1, 100)]).unwrap());
+    assert_eq!((n.superseded, n.kept_versioned), (1, 0));
+    assert!(md.left.borrow().is_empty());
+    assert!(super::bench_replay::floor_may_advance(&n));
+    assert!(!log.contains("S6.24"), "{log}");
+}
+
+/// S6.24 slice 1 (d), the carrier ruling (nv-stx3): `seen` is reached for every versioned carrier, whatever the
+/// decision. A port spy counts one `seen` per carrier, each its own key, over a replay holding one carrier of each
+/// outcome: current, settled (marker Committed under a newer head), published (no head) and kept (marker Absent under a
+/// newer head).
+#[test]
+fn s624_d_seen_is_reached_once_for_each_versioned_carrier_in_every_outcome() {
+    let md = Md::default();
+    // current: the head is the carrier's own version
+    plant_head(&md, b"c", 1, 100);
+    // settled: a newer head, its marker Committed
+    plant_head(&md, b"s", 0x22, 300);
+    let settled = meta(BUCKET, b"s", 2, 100);
+    md.markers.borrow_mut().insert(settled.0.commit_id);
+    // kept: a newer head, its marker absent
+    plant_head(&md, b"x", 0x24, 300);
+    let metas = vec![
+        meta(BUCKET, b"c", 1, 100),
+        settled,
+        meta(BUCKET, b"p", 3, 100),
+        meta(BUCKET, b"x", 4, 100),
+    ];
+    let n = run_on(&md, &versioned_live(), metas).unwrap();
+    assert_eq!(
+        (
+            n.current,
+            n.settled,
+            n.published,
+            n.kept_versioned,
+            n.superseded
+        ),
+        (1, 1, 1, 1, 0)
+    );
+    let seen = md.seen.borrow().clone();
+    assert!(seen.iter().all(|(b, _)| *b == tid(BUCKET)));
+    let mut keys: Vec<Vec<u8>> = seen.into_iter().map(|(_, k)| k).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![b"c".to_vec(), b"p".to_vec(), b"s".to_vec(), b"x".to_vec()],
+        "one `seen` per carrier, in every outcome"
     );
 }

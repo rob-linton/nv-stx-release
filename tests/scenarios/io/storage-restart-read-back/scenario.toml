@@ -1,0 +1,87 @@
+# The tier-B driver class example (WP-D4-02 task 3). Format: tests/scenarios/src/scenario/mod.rs; the fault steps' run
+# rules: tests/scenarios/src/scenario/run.rs and fault.rs.
+# Layout (per SEAM-01 §3.19): tests/scenarios/<seam-code>/<scenario>/scenario.toml; `io` is SEAM-05's code (a published
+# object survives a storage process stop and start).
+# Public interfaces only: S3, the /v1 management API, one allowlisted read-only nv-stxctl command (readiness show) and
+# the external lab fault controller for the os-service stop and start; no /dev/v1 and no failpoints (class = "tier-b").
+# Run: nv-stx-scenarios scenario run <this file> --endpoint <ip:port> --host <sni> --ca <ca.pem> --creds <0600 file>
+#      --bucket <b> --mgmt <https://host[:port]>,<0600 token file> --fault-controller <path>
+#      --nvstxctl <path> --nvstxctl-arg --profile --nvstxctl-arg <node profile> --out <dir>
+# A development dry-run (DEV-4, D24): add --dry-run-faults and --dev-limitation development-mode (with the card's
+# other limitations); every precheck runs, nothing is stopped, and the run is HarnessFailure ("dry run"), never Pass.
+schema  = "nv-stx.scenario.v1"
+class   = "tier-b"
+code    = "io"
+name    = "storage-restart-read-back"
+seed    = 20261117
+purpose = "A 1 MiB object PUT before nv-stx-storage is stopped and started again by the lab fault controller reads back byte-identical after the restart."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+id   = "put-before"
+op   = "put"
+key  = "scenarios/io/storage-restart-read-back/object-1"
+size = 1048576
+
+[[step]]
+id     = "get-before"
+op     = "get"
+key    = "scenarios/io/storage-restart-read-back/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id     = "health-before"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/health"
+expect = { status = 200, json = { "/status" = "pass" } }
+
+[[step]]
+id                = "stop-storage"
+op                = "fault"
+controller        = "os-service"
+target            = "nv-stx-storage.service"
+action            = "stop"
+positive_precheck = { step = "get-before", state = "running" }
+
+[[step]]
+op = "wait"
+ms = 5000
+
+[[step]]
+id                = "start-storage"
+op                = "fault"
+controller        = "os-service"
+target            = "nv-stx-storage.service"
+action            = "start"
+positive_precheck = { step = "get-before", state = "stopped" }
+
+[[step]]
+op = "wait"
+ms = 30000
+
+[[step]]
+id     = "get-after"
+op     = "get"
+key    = "scenarios/io/storage-restart-read-back/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id     = "health-after"
+op     = "mgmt"
+method = "GET"
+path   = "/v1/health"
+expect = { status = 200, json = { "/status" = "pass" } }
+
+[[step]]
+id     = "readiness-after"
+op     = "ctl"
+ctl    = ["readiness", "show"]
+expect = { exit = 0 }
+
+[[step]]
+op     = "delete"
+key    = "scenarios/io/storage-restart-read-back/object-1"
+expect = { status = 204 }

@@ -593,6 +593,43 @@ pub(crate) async fn read_body<S: AsyncRead + Unpin>(
     Ok(body)
 }
 
+/// [`read_body`] for a secret body (an officer unseal share, `super::kms_unseal`): at most `cap` bytes (413 over it,
+/// before a byte of it is read), read straight into one zeroizing buffer of exactly `declared` bytes, never through a
+/// staging chunk; the bytes read with the head are moved in and wiped from `head`, which is consumed.
+pub(crate) async fn read_secret_body<S: AsyncRead + Unpin>(
+    s: &mut S,
+    mut head: Head,
+    cap: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Refusal> {
+    use zeroize::Zeroize as _;
+    let declared = head.declared;
+    if declared > cap {
+        head.prefix.zeroize();
+        return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    // a byte received after the declared body (a pipelined request)
+    if head.prefix.len() > declared {
+        head.prefix.zeroize();
+        return Err(Refusal::problem(err::ERR_MALFORMED_MESSAGE));
+    }
+    let mut body = zeroize::Zeroizing::new(vec![0u8; declared]);
+    let mut at = head.prefix.len();
+    body.get_mut(..at)
+        .ok_or(Refusal::Close)?
+        .copy_from_slice(&head.prefix);
+    // SEAM-22 INV-KMS-13: no second copy of a share outlives this read
+    head.prefix.zeroize();
+    while at < declared {
+        let buf = body.get_mut(at..).ok_or(Refusal::Close)?;
+        let n = s.read(buf).await.map_err(|_| Refusal::Close)?;
+        if n == 0 {
+            return Err(Refusal::Close);
+        }
+        at = at.saturating_add(n);
+    }
+    Ok(body)
+}
+
 /// `head` with its body, at most [`MAX_BODY_BYTES`].
 async fn small<S: AsyncRead + Unpin>(s: &mut S, head: Head) -> Result<Request, Refusal> {
     let body = read_body(s, &head, MAX_BODY_BYTES).await?;
@@ -666,6 +703,14 @@ async fn route<S: AsyncRead + Unpin>(
             return Answer::Unauthenticated(code);
         }
     };
+    // WP-D3-14 task 5: the officer unseal share checks its role and the KMS role before it reads its secret body
+    if super::kms_unseal::is_route(&head) {
+        return super::kms_unseal::route(s, head, &session, host, request).await;
+    }
+    // WP-D3-14 task 5: the KMS status read checks its roles before the KMS role and reads no body
+    if super::kms_unseal::is_status_route(&head) {
+        return super::kms_unseal::status_route(&session, host).await;
+    }
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
         return package::route(s, head, &session, host).await;
@@ -891,6 +936,10 @@ async fn route<S: AsyncRead + Unpin>(
         // served above, before any session, on a KMS card only (SEAM-17 §3.21.3); off one, or with a query string, the
         // route is absent
         "system.kms.admin_requests.create" => concealed(),
+        // served above, before the body is read (WP-D3-14 task 5); a target with a query string is not that route
+        "system.kms.unseal_shares.create" => concealed(),
+        // served above, without a body (WP-D3-14 task 5); a target with a query string is not that route
+        "system.kms.status.get" => concealed(),
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -1123,7 +1172,7 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
 }
 
 /// Whether the node is in development now (the development state machine's mode; production without one).
-fn in_development(host: &ClaimHost) -> bool {
+pub(crate) fn in_development(host: &ClaimHost) -> bool {
     host.devmode
         .as_deref()
         .is_some_and(|d| d.state().mode == nv_stx_config::devmode::NodeMode::Development)
@@ -1421,17 +1470,25 @@ fn node_capabilities(
     let Some(packages) = host.packages.as_deref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    // S4.28 slice 1: the DTS adapter's deciding installation record; an unreadable journal is unavailable, never `[]`
-    let record = match packages.deciding_installation(super::providers::NVI06DTS.instance) {
-        Ok(r) => r,
-        Err(why) => {
-            tracing::warn!(
-                reason = why,
-                "capabilities: the installation records cannot be read"
-            );
-            return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    // S4.28 slice 1, R2: each adapter's deciding installation record; an unreadable journal is unavailable, never `[]`
+    let records = super::providers::INTEGRATION_ADAPTERS.map(|spec| {
+        packages
+            .deciding_installation(spec.instance)
+            .map(|r| (spec, r))
+    });
+    let mut adapters = Vec::with_capacity(records.len());
+    for r in records {
+        match r {
+            Ok(r) => adapters.push(r),
+            Err(why) => {
+                tracing::warn!(
+                    reason = why,
+                    "capabilities: the installation records cannot be read"
+                );
+                return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+            }
         }
-    };
+    }
     // ruling R24 (amended): the re-entry list is the local development view's (`reentry_states`, one source), never a
     // second rule; a node with no development state machine never entered development and owes nothing
     let production_reentry = match host.devmode.as_deref().map(crate::devmode::DevMode::view) {
@@ -1448,20 +1505,37 @@ fn node_capabilities(
     };
     let development = development_summary(host);
     // SEAM-26 INV-NVP-12: every facet from the agent's own state with its source and freshness; reading it never calls
-    // the adapter or DTS (§3.12)
-    let dts = super::integrations::dts_status(&super::integrations::DtsInputs {
-        node: host.node,
-        record,
-        state: host.nvi06.get(),
-        ctx: &host.nvi06_ctx,
-        development_mode: development.mode
-            == nv_stx_config::devmode::NodeMode::Development.as_str(),
-        boot_now_ns: super::idempotency::boottime_now_ns(),
-        now: std::time::Instant::now(),
-    });
+    // an adapter, DTS or the BMC (§3.12)
+    let development_mode =
+        development.mode == nv_stx_config::devmode::NodeMode::Development.as_str();
+    let (boot_now_ns, now) = (
+        super::idempotency::boottime_now_ns(),
+        std::time::Instant::now(),
+    );
+    let integrations = adapters
+        .into_iter()
+        .filter_map(|(spec, record)| {
+            // each adapter's own supervisor state and report context; never another's
+            let (state, ctx) = if *spec == super::providers::NVI11BMC {
+                (host.nvi11.get(), &host.nvi11_ctx)
+            } else {
+                (host.nvi06.get(), &host.nvi06_ctx)
+            };
+            super::integrations::adapter_entry(&super::integrations::AdapterInputs {
+                spec,
+                node: host.node,
+                record,
+                state,
+                ctx,
+                development_mode,
+                boot_now_ns,
+                now,
+            })
+        })
+        .collect();
     json_200(
         &node::NodeCapabilities::new(own, development, production_reentry)
-            .with_integrations(dts.iter().map(super::integrations::entry).collect()),
+            .with_integrations(integrations),
     )
 }
 
@@ -2183,6 +2257,12 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         )
         .await;
     }
+    // S4.22 task 2 slices 2-3: the namespace metrics row (builtin, cluster only): the racks rows' membership check
+    // first, then the agent's own namespace metric store, only on storage's explicit ALLOW
+    if row.operation.0 == super::ns_metrics_route::OPERATION {
+        let query = rq.target.split_once('?').map(|(_, q)| q.to_owned());
+        return ns_metrics_route(host, row, params, path, query, session, request, reverify).await;
+    }
     // S4.2 (XO ruling A, 17 November 2026): the CP-019 broker rows, ProductDispatch(Metadata), are the agent's own:
     // the verified cluster session's principal goes to storage's broker, whose membership check is the tenancy check
     if super::broker_dispatch::is_broker_row(row) {
@@ -2401,8 +2481,31 @@ async fn racks_route(
         Ok(Ok(Racks::Routed(Routed::Problem(status, body)))) => {
             Answer::Text(status, "application/problem+json", body)
         }
-        // a re-resolve that refused the session, or a second STALE: the 401 of its code, as the session check's own
-        Ok(Err(Refused::Code(code)))
+        Ok(Err(
+            refused @ (Refused::Code(_)
+            | Refused::Status(..)
+            | Refused::Field(_)
+            | Refused::Unauthenticated(_)),
+        )) => namespace_route_refusal(refused),
+        Ok(Err(Refused::Unknown(_))) | Err(_) => {
+            tracing::warn!(
+                f.status = 503,
+                "racks route: the dispatch task ended without an answer; 503 EXT_PROVIDER_UNAVAILABLE"
+            );
+            Answer::Refused(Refusal::problem(
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            ))
+        }
+    }
+}
+
+/// The answer of a namespace route's refusal (the racks rows and the namespace metrics row alike): a re-resolve that
+/// refused the session, or a second STALE, is the 401 of its code, as the session check's own; any other code its
+/// problem. [`super::cluster_dispatch::Refused::Unknown`] (a dispatch whose answer never came) is the caller's to map.
+fn namespace_route_refusal(refused: super::cluster_dispatch::Refused) -> Answer {
+    use super::cluster_dispatch::Refused;
+    match refused {
+        Refused::Code(code)
             if [
                 auz::AUZ_TOKEN_INVALID,
                 auz::AUZ_TOKEN_EXPIRED,
@@ -2413,18 +2516,80 @@ async fn racks_route(
         {
             Answer::Unauthenticated(code)
         }
-        Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
-        Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
-        Ok(Err(Refused::Field(name))) => Answer::Refused(Refusal::field(name)),
-        Ok(Err(Refused::Unauthenticated(code))) => Answer::Unauthenticated(code),
-        Ok(Err(Refused::Unknown(_))) | Err(_) => {
-            tracing::warn!(
-                f.status = 503,
-                "racks route: the dispatch task ended without an answer; 503 EXT_PROVIDER_UNAVAILABLE"
+        Refused::Code(code) => Answer::Refused(Refusal::problem(code)),
+        Refused::Status(code, status) => Answer::Refused(Refusal::status(code, status)),
+        Refused::Field(name) => Answer::Refused(Refusal::field(name)),
+        Refused::Unauthenticated(code) => Answer::Unauthenticated(code),
+        Refused::Unknown(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    }
+}
+
+/// S4.22 task 2 slices 2-3: `GET /v1/namespaces/{namespace_id}/observability/metrics` of a verified cluster session
+/// ([`super::ns_metrics_route`]): the path's namespace and the session only, the racks rows' membership check
+/// (storage's evaluate) first, the agent's namespace metric store only on its explicit ALLOW. The query is checked only
+/// after the ALLOW; the body is never read.
+#[allow(clippy::too_many_arguments)] // the racks route's inputs plus the query
+async fn ns_metrics_route(
+    host: &Arc<ClaimHost>,
+    row: &'static nv_stx_mgmt_api::route::RouteSpec,
+    params: Vec<(&'static str, &str)>,
+    path: &str,
+    query: Option<String>,
+    session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
+    request: &nv_stx_types::id::RequestId,
+    reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+) -> Answer {
+    // no storage SCC: the membership check cannot be asked, so nothing is answered (as the evaluate's own 503)
+    let Some(storage) = host.storage_scc.clone() else {
+        tracing::warn!(
+            f.route = row.path_template,
+            f.status = 503,
+            "namespace metrics route: no storage SCC on this host; 503 AUZ_DEPENDENCY_UNAVAILABLE"
+        );
+        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    };
+    let store = host.ns_metrics.clone();
+    let (session, request, path) = (*session, *request, path.to_owned());
+    let params: Vec<(&'static str, String)> =
+        params.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
+    let subscriber = tracing::dispatcher::get_default(Clone::clone);
+    let answered = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&subscriber, || {
+            let params: Vec<(&'static str, &str)> =
+                params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let input = super::cluster_dispatch::RouteInput {
+                row,
+                path: &path,
+                params: &params,
+                if_match: Ok(None),
+                idempotency_key: Ok(None),
+                body: &[],
+                query: query.as_deref(),
+            };
+            let (verifier, presented) = reverify;
+            super::ns_metrics_route::run(
+                &*storage,
+                store.as_deref(),
+                &session,
+                || verifier.reverify(presented.as_deref(), &request),
+                &input,
+                &request,
+            )
+        })
+    })
+    .await;
+    match answered {
+        Ok(Ok(answer)) => {
+            let (media_type, body) = answer.into_text();
+            Answer::Text(200, media_type, body)
+        }
+        Ok(Err(refused)) => namespace_route_refusal(refused),
+        Err(_) => {
+            tracing::error!(
+                f.route = row.path_template,
+                "namespace metrics route: the read task ended without an answer; 500"
             );
-            Answer::Refused(Refusal::problem(
-                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
-            ))
+            Answer::Refused(Refusal::problem(err::ERR_INTERNAL))
         }
     }
 }

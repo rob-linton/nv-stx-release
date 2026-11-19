@@ -14,8 +14,11 @@ use nv_stx_types::error::DomainError;
 use crate::lease_cbe::LeaseCbeError;
 use crate::state::families::Family;
 
-/// The schema version of every record this module writes.
+/// The schema version of every record this module writes, unless the record names a later one.
 pub const SCHEMA_V1: u16 = 1;
+
+/// Schema version 2: `KeyVersionRecord` with `decrypt_only_since_ms` (S4.3 C1).
+pub const SCHEMA_V2: u16 = 2;
 
 /// Why bytes were refused, or a value could not be encoded. The class order is the decoder's refusal order: struct
 /// code, schema version, malformed DM-CBE, unknown variant, then each field's own rules.
@@ -75,8 +78,11 @@ pub trait Record: Sized {
     const FAMILY: Family;
     /// Its DM-CBE struct code (`0x22xx`).
     const STRUCT_CODE: u16;
-    /// Its schema version.
+    /// Its schema version: the one it writes.
     const SCHEMA_VERSION: u16 = SCHEMA_V1;
+    /// The schema versions it reads (each sealed under its own `StoreValueContext`): the written one, plus earlier
+    /// ones a later schema still decodes.
+    const READ_SCHEMA_VERSIONS: &'static [u16] = &[Self::SCHEMA_VERSION];
 
     /// The canonical bytes.
     ///
@@ -128,6 +134,23 @@ pub(crate) fn reader_for<R: Record>(bytes: &[u8]) -> Result<Reader<'_>, RecordEr
         return Err(RecordError::SchemaVersion(version));
     }
     Ok(r)
+}
+
+/// A reader positioned after the checked struct header of `R`, for any of `R`'s [`Record::READ_SCHEMA_VERSIONS`],
+/// with the version it found.
+pub(crate) fn reader_for_versions<R: Record>(
+    bytes: &[u8],
+) -> Result<(Reader<'_>, u16), RecordError> {
+    let mut r = Reader::new(bytes);
+    let code = prim(r.u16())?;
+    if code != R::STRUCT_CODE {
+        return Err(RecordError::StructCode(code));
+    }
+    let version = prim(r.u16())?;
+    if !R::READ_SCHEMA_VERSIONS.contains(&version) {
+        return Err(RecordError::SchemaVersion(version));
+    }
+    Ok((r, version))
 }
 
 /// No trailing bytes.

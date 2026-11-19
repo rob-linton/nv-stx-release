@@ -150,3 +150,165 @@ fn the_racks_read_row_is_as_ruled_and_only_namespace_admin_holds_it() {
         .collect();
     assert_eq!(json_holders, ["namespace.admin"]);
 }
+
+/// (S4.2-B, nv-stx7's SEAM-14 ruling C) `system.super-admin` is row 1 of the §3.9 built-in role table, ID `0x…0101`, in
+/// the JSON and the Rust catalogue alike: System scope, system only, exactly the catalogue action
+/// `mgmt:tenants.limits.update` and no wildcard. The action: System scope, system only, no reason, assurance 1, held by
+/// that role alone (never by `system.infrastructure-admin`).
+#[test]
+fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
+    const LIMITS: &str = "mgmt:tenants.limits.update";
+    assert_eq!(catalogue::ACTION_TENANT_LIMITS_UPDATE, LIMITS);
+    let mut id = [0u8; 16];
+    id[14] = 0x01;
+    id[15] = 0x01;
+    assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
+    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant, exactly these two
+    const GRANT: &str = "mgmt:system.role_bindings.create";
+    let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
+    assert_eq!(rust.name, "system.super-admin");
+    assert_eq!(rust.scope_kind.as_str(), "system");
+    assert!(rust.system_only);
+    assert_eq!(rust.actions, [LIMITS, GRANT]);
+    let roles = load("roles-builtin.v1.json");
+    let row = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "system.super-admin")
+        .unwrap();
+    assert_eq!(row["id"], "00000000000000000000000000000101");
+    assert_eq!(row["scope_kind"], "system");
+    assert_eq!(row["system_only"], true);
+    assert_eq!(row["actions"], serde_json::json!([LIMITS, GRANT]));
+    assert!(
+        !row["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().unwrap().contains('*')),
+        "no wildcard"
+    );
+    let action = catalogue::action(LIMITS).unwrap();
+    assert_eq!(action.scope_kind.as_str(), "system");
+    assert!(action.system_only && !action.requires_reason && !action.data_access);
+    assert_eq!(action.min_assurance, 1);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(LIMITS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+}
+
+/// (S4.2-C, nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) `mgmt:system.role_bindings.create` is `mgmt:` +
+/// the operation name SEAM-17's route registry gives `POST /v1/system/role-bindings` (read from the registry file, the
+/// codegen's own source, never copied from the catalogue), in both catalogue files with the ruled fields; row 1
+/// (`system.super-admin`) holds it and no other built-in role does, `system.infrastructure-admin` (the root's implicit
+/// role) included.
+#[test]
+fn s42c_the_system_grant_action_is_the_registry_operation_and_only_super_admin_holds_it() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/openapi/route-registry.v1.json");
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let row = registry["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["method"] == "POST" && r["path_template"] == "/v1/system/role-bindings")
+        .expect("the route is in the registry");
+    let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
+    assert_eq!(catalogue::ACTION_SYSTEM_ROLE_BINDINGS_CREATE, want);
+    assert_eq!(row["action"]["fixed"], want.as_str());
+    let rust = catalogue::action(&want).expect("in the Rust catalogue");
+    assert_eq!(rust.scope_kind.as_str(), "system");
+    assert!(rust.system_only && !rust.requires_reason && !rust.data_access);
+    assert!(!rust.separation_of_duties);
+    assert_eq!(rust.min_assurance, 1);
+    let json = load("actions.v1.json");
+    let j = json["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == want.as_str())
+        .expect("in actions.v1.json");
+    assert_eq!(j["scope_kind"], "system");
+    assert_eq!(j["system_only"], true);
+    assert_eq!(j["requires_reason"], false);
+    assert_eq!(j["min_assurance"], 1);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(&want))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+    let infra = catalogue::builtin_role(
+        &RoleId::from_bytes(catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !infra.allows(&want),
+        "the root's implicit role never holds it"
+    );
+}
+
+/// (S4.22 task 2 slices 2-3) the namespace metrics read, `mgmt:` + the SEAM-17 operation of `GET
+/// /v1/namespaces/{namespace_id}/observability/metrics` (spelled here from the operation name): the racks read's row
+/// fields in both files; held by `namespace.admin` alone (ALLOW), never by `namespace.key-admin` or a system role (DENY).
+#[test]
+fn the_namespace_metrics_row_is_the_racks_reads_twin_and_only_namespace_admin_holds_it() {
+    const RACKS: &str = "mgmt:namespaces.observability.racks.read";
+    let metrics = format!("mgmt:{}", "namespaces.observability.metrics.get");
+    let actions = load("actions.v1.json");
+    let rows = actions["actions"].as_array().unwrap();
+    let row_of = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+    let mut row = row_of(&metrics);
+    let mut racks = row_of(RACKS);
+    row.as_object_mut().unwrap().remove("id");
+    racks.as_object_mut().unwrap().remove("id");
+    assert_eq!(row, racks, "every field but the id is the racks read's");
+    let rust = catalogue::action(&metrics).unwrap();
+    assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_METRICS_GET);
+    let racks_rust = catalogue::action(RACKS).unwrap();
+    assert_eq!(
+        (
+            rust.scope_kind,
+            rust.system_only,
+            rust.requires_reason,
+            rust.min_assurance,
+            rust.separation_of_duties,
+            rust.data_access
+        ),
+        (
+            racks_rust.scope_kind,
+            racks_rust.system_only,
+            racks_rust.requires_reason,
+            racks_rust.min_assurance,
+            racks_rust.separation_of_duties,
+            racks_rust.data_access
+        )
+    );
+    let id: ActionId = metrics.parse().unwrap();
+    assert_eq!(id.plane(), "mgmt");
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(&metrics))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["namespace.admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == metrics.as_str())
+        })
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["namespace.admin"]);
+}

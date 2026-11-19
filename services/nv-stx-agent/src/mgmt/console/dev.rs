@@ -8,6 +8,10 @@
 //! current epoch, within the shorter of the two TTLs. Reads are exempt from check 9 (`operation_key`): a key a read
 //! carries is ignored and no idempotency record is written. No dev read is audited (nv-stx3's ruling).
 //!
+//! `dev.processes.list` (S2.11 WP-D1-11) is a read ([`processes`]): the card's hosted provider processes, providers
+//! only in this build (plugin workers are not listed), as the provider set's statuses hold them at the request, one
+//! entry per hosted instance in instance order.
+//!
 //! `dev.faults.arm` (WP-D1-11) is a write: check 9 applies, and its handler is [`super::faults::arm`]. So is
 //! `dev.faults.disarm` (S2.13 WP-D1-13), handled by [`super::faults::disarm`].
 //!
@@ -22,18 +26,25 @@ use std::num::NonZeroU64;
 
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelRequest, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_FAULTS_ARM_OP,
-    DEV_FAULTS_DISARM_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP,
-    DevCapabilities, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
+    BodyDescriptor, ChannelRequest, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP,
+    DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP,
+    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
+    DevProcess, DevProcesses, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
+    MAX_DEV_PROCESSES,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::{ErrorCode, con, err};
+use nv_stx_types::ArtifactDigest;
 use tokio::time::Instant;
 
 use super::delegation::refusal;
 use super::faults;
 use crate::devmode::DevMode;
 use crate::mgmt::console_channel::ChannelTarget;
+use crate::mgmt::providers::{HOSTED, HOSTED_N, ProviderSet, ProviderState, ProviderStatus};
+
+// the hosted set always fits one dev.processes.list answer
+const _: () = assert!(HOSTED_N <= MAX_DEV_PROCESSES);
 
 /// What serves a listed op.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,22 +53,30 @@ pub(crate) enum Handler {
     Capabilities,
     /// [`snapshot`] (T6d).
     Snapshot,
+    /// [`processes`] (S2.11 WP-D1-11).
+    Processes,
     /// [`faults::arm`] (WP-D1-11).
     FaultsArm,
     /// [`faults::disarm`] (S2.13 WP-D1-13).
     FaultsDisarm,
     /// [`workspace`] (WP-D1-04 task 5): `reseed` for `dev.workspace.reseed`.
     Workspace { reseed: bool },
+    /// [`dumps`] (S2.11 slice 2): `dev.dumps.capture`, through the helper.
+    DumpsCapture,
+    /// [`dumps`] (S2.11 slice 2): `dev.dumps.list`.
+    DumpsList,
 }
 
 /// What an op reads at the request: the binding as the journal holds it now (generations, revision, key epoch,
-/// journal high seq), the node's mode and epoch now, and the node's development-mode state (`dev.faults.arm` re-checks
-/// the mode under its lock and arms into its registry; `None` on a card without one).
+/// journal high seq), the node's mode and epoch now, the node's development-mode state (`dev.faults.arm` re-checks
+/// the mode under its lock and arms into its registry; `None` on a card without one), and the agent's provider set
+/// (`dev.processes.list` reads its statuses; `None` when the packages store has none, a test's store).
 pub(crate) struct DevContext<'a> {
     pub(crate) target: &'a ChannelTarget,
     pub(crate) mode: ModeCode,
     pub(crate) development_epoch: NonZeroU64,
     pub(crate) devmode: Option<&'a DevMode>,
+    pub(crate) providers: Option<&'a ProviderSet>,
 }
 
 /// One `dev.*` operation this card build serves.
@@ -82,6 +101,11 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         handler: Handler::Snapshot,
     },
     DevOp {
+        name: DEV_PROCESSES_LIST_OP,
+        read: true,
+        handler: Handler::Processes,
+    },
+    DevOp {
         name: DEV_FAULTS_ARM_OP,
         read: false,
         handler: Handler::FaultsArm,
@@ -100,6 +124,16 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         name: DEV_WORKSPACE_RESEED_OP,
         read: false,
         handler: Handler::Workspace { reseed: true },
+    },
+    DevOp {
+        name: DEV_DUMPS_CAPTURE_OP,
+        read: false,
+        handler: Handler::DumpsCapture,
+    },
+    DevOp {
+        name: DEV_DUMPS_LIST_OP,
+        read: true,
+        handler: Handler::DumpsList,
     },
 ];
 
@@ -136,6 +170,40 @@ pub(crate) fn snapshot(ctx: &DevContext<'_>) -> DevStateSnapshot {
     }
 }
 
+/// The `dev.processes.list` answer (S2.11 WP-D1-11): one entry per hosted provider instance ([`HOSTED`]), sorted by
+/// instance, read from `providers`' statuses at `now`: the state word the services list uses, and while a session is
+/// up its admitted release and whole seconds since it came up (`null` otherwise). Providers only in this build: plugin
+/// workers are not listed. Without a provider set every instance is `not_installed`, which is what a fresh set reports
+/// before its first run set.
+pub(crate) fn processes(providers: Option<&ProviderSet>, now: std::time::Instant) -> DevProcesses {
+    let statuses = providers.map(ProviderSet::statuses);
+    let mut processes: Vec<DevProcess> = HOSTED
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let st = statuses.as_ref().and_then(|s| s.get(i));
+            DevProcess {
+                instance: spec.instance.to_owned(),
+                state: st
+                    .map_or(ProviderState::NotInstalled, ProviderStatus::get)
+                    .as_str()
+                    .to_owned(),
+                running_release: st
+                    .and_then(ProviderStatus::running_release)
+                    .map(ArtifactDigest),
+                up_for_s: st
+                    .and_then(ProviderStatus::up_since)
+                    .map(|at| now.saturating_duration_since(at).as_secs()),
+            }
+        })
+        .collect();
+    processes.sort_by(|a, b| a.instance.cmp(&b.instance));
+    DevProcesses {
+        processes,
+        critical_keys: Vec::new(),
+    }
+}
+
 /// The RESPONSE of `req` (received at `received`, answered at `now`) for `op`, which passed the §3.12 checks, reading
 /// `ctx`.
 pub(crate) fn answer(
@@ -149,6 +217,7 @@ pub(crate) fn answer(
     let body = match op.handler {
         Handler::Capabilities => capabilities().encode(),
         Handler::Snapshot => snapshot(ctx).encode(),
+        Handler::Processes => processes(ctx.providers, std::time::Instant::now()).encode(),
         Handler::FaultsArm => {
             match faults::arm(req, received, now, ctx.target.node_id, ctx.devmode) {
                 Ok(a) => a.encode(),
@@ -163,7 +232,16 @@ pub(crate) fn answer(
             Ok(r) => r.encode(),
             Err(code) => return refusal(request_id, code),
         },
+        // served by [`dumps`], off the channel's task; never reaches here
+        Handler::DumpsCapture | Handler::DumpsList => {
+            return refusal(request_id, err::ERR_INTERNAL);
+        }
     };
+    ok(request_id, body)
+}
+
+/// The 200 RESPONSE of an encoded body; an encoding failure is `ERR_INTERNAL`.
+fn ok<E>(request_id: nv_stx_types::id::RequestId, body: Result<Vec<u8>, E>) -> ChannelResponse {
     match body {
         Ok(b) => ChannelResponse {
             request_id,
@@ -175,6 +253,52 @@ pub(crate) fn answer(
             critical_keys: Vec::new(),
         },
         Err(_) => refusal(request_id, err::ERR_INTERNAL),
+    }
+}
+
+/// `dev.dumps.capture` and `dev.dumps.list` of `req`, which passed the §3.12 checks ([`crate::mgmt::dev_dumps`]): the
+/// binding's console delegate is the owner; the helper wait and the directory read run on a blocking thread. A card
+/// without a packages store answers `ERR_UNSUPPORTED`.
+pub(crate) async fn dumps(
+    op: &DevOp,
+    req: &ChannelRequest,
+    binding: nv_stx_types::id::ConsoleBindingId,
+    packages: Option<&std::sync::Arc<crate::mgmt::package::PackageHost>>,
+) -> ChannelResponse {
+    use crate::mgmt::dev_dumps;
+    let request_id = req.request_id;
+    let Some(p) = packages.cloned() else {
+        return refusal(request_id, err::ERR_UNSUPPORTED);
+    };
+    let Some(owner) = super::dispatch::delegate_principal(binding) else {
+        return refusal(request_id, err::ERR_INTERNAL);
+    };
+    let Some(dev) = req.dev.clone() else {
+        return refusal(request_id, err::ERR_MALFORMED_MESSAGE);
+    };
+    let capture = op.handler == Handler::DumpsCapture;
+    let body = match &req.body {
+        BodyDescriptor::Inline(b) => b.clone(),
+        _ if capture => return refusal(request_id, err::ERR_MALFORMED_MESSAGE),
+        _ => Vec::new(),
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        if capture {
+            dev_dumps::capture(&p, owner, &dev, &body, dev_dumps::CAPTURE_WAIT).map(|c| c.encode())
+        } else {
+            dev_dumps::list(
+                &p,
+                owner,
+                std::path::Path::new(nv_stx_config::dev_dump::DEV_DUMPS_DIR),
+            )
+            .map(|l| l.encode())
+        }
+    })
+    .await;
+    match done {
+        Ok(Ok(body)) => ok(request_id, body),
+        Ok(Err(code)) => refusal(request_id, code),
+        Err(_) => refusal(request_id, err::ERR_OUTCOME_UNKNOWN),
     }
 }
 

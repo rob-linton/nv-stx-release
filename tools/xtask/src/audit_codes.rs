@@ -111,6 +111,10 @@ pub const CODES: &[(u32, &str)] = &[
     (104, "system.console_bindings.credentials_renew"),
     // S5.5 (WP-D4-05): the XO's number register, 15 November 2026 (102 went to S4.21)
     (105, "local.development.requalify"),
+    // S2.7 task 3 slice 1 (106 free on main and every open PR head on 15 November 2026; 105 is nv-stx7's
+    // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
+    (106, "tenants.plugin_installations.create"),
+    (107, "namespaces.buckets.plugin_bindings.create"),
     // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
@@ -128,6 +132,13 @@ pub const CODES: &[(u32, &str)] = &[
     // system.membership.members.drain and .remove
     (114, "membership.drain"),
     (115, "membership.remove"),
+    // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
+    // (16 November 2026)
+    (116, "system.kms.unseal_shares.create"),
+    // S4.2-C: POST /v1/system/role-bindings (the System super-admin grant). 116-118 are held on open PR branches
+    // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
+    // the XO's number register
+    (119, "system.role_bindings.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

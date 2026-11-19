@@ -17,6 +17,10 @@ use nv_stx_platform::status::{
     Qualified, REPORT_MAX, ReasonCode, ReportError, Running, TELEMETRY_FAMILY,
     is_optional_observability,
 };
+use nv_stx_platform::status::{
+    FirmwareVersion, INVENTORY_FIRMWARE_MAX, INVENTORY_MANAGER_FIRMWARE_MAX, INVENTORY_TEXT_MAX,
+    InventorySummary,
+};
 use nv_stx_types::id::NodeId;
 
 fn facet<T>(value: T) -> Facet<T> {
@@ -379,6 +383,7 @@ fn report(latest: Observation) -> ObservationReport {
         reads_failed: 0,
         counter_resets: 1,
         latest,
+        inventory: None,
     }
 }
 
@@ -497,4 +502,212 @@ fn ct_nvp_15_the_observe_only_descriptor_has_no_operation() {
         d.operations.is_empty(),
         false
     ));
+}
+
+/// S4.28 R2, the report's inventory summary. ALLOW: a bounded summary (model, power state, firmware names and versions)
+/// round-trips; a report without one (the DTS adapter's, written before the member existed) still decodes, and encodes
+/// without the member. DENY: a MAC, EUI-64 or UUID-shaped text anywhere in it, a text over the bound, an empty or
+/// non-printable text, a list over its cap (S4.28 R2b: [`INVENTORY_FIRMWARE_MAX`], [`INVENTORY_MANAGER_FIRMWARE_MAX`]),
+/// a `firmware_total` below the items listed, or an unknown member refuses the whole report.
+#[test]
+fn the_report_inventory_summary_is_bounded_and_never_an_identifier() {
+    let fw = |n: &str, v: &str| FirmwareVersion {
+        name: n.to_owned(),
+        version: Some(v.to_owned()),
+    };
+    let summary = InventorySummary {
+        system_model: Some("BlueField-3 DPU".to_owned()),
+        power_state: Some("On".to_owned()),
+        firmware: vec![
+            fw("BMC_Firmware", "BF-24.04-5"),
+            fw("Bluefield_FW_ERoT", "00.02.0182.0000_n02"),
+        ],
+        manager_firmware: vec![fw("Bluefield_BMC", "BF-24.04-5")],
+        truncated: false,
+        firmware_total: 2,
+    };
+    let mut r = report(observed(&[]));
+    r.integration = "nvi-11-bmc".to_owned();
+    r.inventory = Some(summary.clone());
+    let body = r.encode().unwrap();
+    assert_eq!(ObservationReport::decode(&body).unwrap(), r);
+    // no inventory: the member is absent, and a body without it decodes
+    let plain = report(observed(&[]));
+    let text = String::from_utf8(plain.encode().unwrap()).unwrap();
+    assert!(!text.contains("inventory"), "{text}");
+    assert_eq!(ObservationReport::decode(text.as_bytes()).unwrap(), plain);
+    // DENY: identifiers and bounds
+    let refused = |s: InventorySummary| {
+        let mut r = r.clone();
+        r.inventory = Some(s);
+        assert_eq!(r.encode(), Err(ReportError::OverBound), "{:?}", r.inventory);
+        let raw = serde_json::to_vec(&r).unwrap();
+        assert_eq!(ObservationReport::decode(&raw), Err(ReportError::OverBound));
+    };
+    for bad in [
+        "a0:88:c2:01:02:03",
+        "A0-88-C2-01-02-03",
+        "NIC_a088c2010203",
+        "3d65e173-9468-4d7b-927e-b074a6685e9e",
+        "00:11:22:ff:fe:33:44:55",
+        "",
+        "tab\there",
+    ] {
+        let mut s = summary.clone();
+        s.system_model = Some(bad.to_owned());
+        refused(s);
+        let mut s = summary.clone();
+        s.firmware.push(fw(bad, "1"));
+        refused(s);
+        let mut s = summary.clone();
+        s.manager_firmware.push(fw("BMC", bad));
+        refused(s);
+    }
+    let mut s = summary.clone();
+    s.power_state = Some("x".repeat(INVENTORY_TEXT_MAX + 1));
+    refused(s);
+    let mut s = summary.clone();
+    s.firmware = (0..=INVENTORY_FIRMWARE_MAX)
+        .map(|i| fw(&format!("fw{i}"), "1"))
+        .collect();
+    s.firmware_total = 1000;
+    refused(s);
+    let mut s = summary.clone();
+    s.manager_firmware = (0..=INVENTORY_MANAGER_FIRMWARE_MAX)
+        .map(|i| fw(&format!("bmc{i}"), "1"))
+        .collect();
+    refused(s);
+    // S4.28 R2b: the total counts at least the items listed
+    let mut s = summary.clone();
+    s.firmware_total = 1;
+    refused(s);
+    let mut v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    v["inventory"]["serial_number"] = serde_json::json!("SN-1");
+    assert_eq!(
+        ObservationReport::decode(&serde_json::to_vec(&v).unwrap()),
+        Err(ReportError::Malformed)
+    );
+}
+
+/// S4.28 R2b (XO ruling), the size proof by encoding, not arithmetic: the worst BMC adapter report the checks admit
+/// encodes within [`REPORT_MAX`] with at least 1 KiB to spare. Worst means every inventory text at
+/// [`INVENTORY_TEXT_MAX`] made of `"` (each JSON-escaped to two bytes), both lists full at their caps with versions,
+/// model and power state set, every counter and age at `u64::MAX`, and the latest read either `Observed` with the
+/// adapter's six document families named at the report's 128-byte text bound (escaped too) or `Unavailable` with a
+/// 128-byte reason. It decodes back unchanged. DENY: one firmware item past the cap is refused, so no larger summary
+/// can reach the encoder.
+#[test]
+fn ct_nvp_15_a_worst_case_inventory_report_fits_report_max() {
+    let text = "\"".repeat(INVENTORY_TEXT_MAX);
+    let long = "\"".repeat(128);
+    let item = || FirmwareVersion {
+        name: text.clone(),
+        version: Some(text.clone()),
+    };
+    let summary = InventorySummary {
+        system_model: Some(text.clone()),
+        power_state: Some(text.clone()),
+        firmware: (0..INVENTORY_FIRMWARE_MAX).map(|_| item()).collect(),
+        manager_firmware: (0..INVENTORY_MANAGER_FIRMWARE_MAX)
+            .map(|_| item())
+            .collect(),
+        truncated: true,
+        firmware_total: u32::MAX,
+    };
+    let families = Observation::Observed {
+        families: (0..6)
+            .map(|_| FamilyObservation {
+                name: long.clone(),
+                series: u32::MAX,
+                resets: u64::MAX,
+                update_interval_ms: Some(u64::MAX),
+            })
+            .collect(),
+        missing: Vec::new(),
+    };
+    let unavailable = Observation::Unavailable {
+        reason: long.clone(),
+    };
+    for latest in [families, unavailable] {
+        let r = ObservationReport {
+            integration: "nvi-11-bmc".to_owned(),
+            declared_cadence_ms: u64::MAX,
+            measured_cadence_ms: Some(u64::MAX),
+            last_success_age_ms: Some(u64::MAX),
+            reads_ok: u64::MAX,
+            reads_failed: u64::MAX,
+            counter_resets: u64::MAX,
+            latest,
+            inventory: Some(summary.clone()),
+        };
+        let body = r.encode().expect("the worst case encodes");
+        assert!(
+            body.len() + 1024 <= REPORT_MAX,
+            "{} bytes leave under 1 KiB of {REPORT_MAX}",
+            body.len()
+        );
+        assert_eq!(ObservationReport::decode(&body).unwrap(), r);
+        // DENY: past the cap the summary never encodes
+        let mut over = r.clone();
+        if let Some(s) = over.inventory.as_mut() {
+            s.firmware.push(item());
+        }
+        assert_eq!(over.encode(), Err(ReportError::OverBound));
+    }
+}
+
+/// S4.28 R2b: `InventorySummary::capped` keeps the first items in document order and drops the rest. ALLOW: 300
+/// firmware items (the source reporting 300) become the first [`INVENTORY_FIRMWARE_MAX`], `truncated`, total 300; a
+/// small inventory is kept whole, not truncated, with the source's count as its total (a member the reader dropped for
+/// another reason still counts). Manager items past their cap truncate too; a source count below the items given is
+/// raised to them, and a count past `u32::MAX` saturates.
+#[test]
+fn ct_nvp_15_capped_keeps_the_first_items_and_reports_the_total() {
+    let fw = |i: usize| FirmwareVersion {
+        name: format!("FW_{i}_{}", "n".repeat(50)),
+        version: Some(format!("v{i}")),
+    };
+    let s = InventorySummary::capped(
+        Some("BlueField-3 DPU".into()),
+        Some("On".into()),
+        (0..300).map(fw).collect(),
+        300,
+        vec![fw(0)],
+    );
+    assert!(s.truncated);
+    assert_eq!(s.firmware_total, 300);
+    assert_eq!(
+        s.firmware,
+        (0..INVENTORY_FIRMWARE_MAX).map(fw).collect::<Vec<_>>()
+    );
+    assert_eq!(s.manager_firmware, [fw(0)]);
+    let mut r = report(observed(&[]));
+    r.integration = "nvi-11-bmc".to_owned();
+    r.inventory = Some(s);
+    let body = r.encode().unwrap();
+    assert!(body.len() <= REPORT_MAX);
+    let small = InventorySummary::capped(None, None, vec![fw(1), fw(2)], 3, Vec::new());
+    assert!(!small.truncated);
+    assert_eq!(small.firmware_total, 3);
+    assert_eq!(small.firmware, [fw(1), fw(2)]);
+    let managers = InventorySummary::capped(
+        None,
+        None,
+        Vec::new(),
+        0,
+        (0..=INVENTORY_MANAGER_FIRMWARE_MAX).map(fw).collect(),
+    );
+    assert!(managers.truncated);
+    assert_eq!(
+        managers.manager_firmware.len(),
+        INVENTORY_MANAGER_FIRMWARE_MAX
+    );
+    assert_eq!(
+        InventorySummary::capped(None, None, vec![fw(1), fw(2)], 0, Vec::new()).firmware_total,
+        2
+    );
+    assert_eq!(
+        InventorySummary::capped(None, None, Vec::new(), u64::MAX, Vec::new()).firmware_total,
+        u32::MAX
+    );
 }

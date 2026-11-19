@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -609,6 +609,12 @@ pub mod audit_details {
         /// 0x0008000B `ext.installation.revoked` (SEAM-16; the revoke writer).
         #[prost(message, tag = "524299")]
         ExtInstallationRevoked(super::ExtInstallationRevoked),
+        /// 0x0008000C `ext.binding.created` (SEAM-16; S2.7 task 3).
+        #[prost(message, tag = "524300")]
+        ExtBindingCreated(super::ExtBindingCreated),
+        /// 0x0008000D `ext.tenant_installation.created` (SEAM-16; S2.7 task 3).
+        #[prost(message, tag = "524301")]
+        ExtTenantInstallationCreated(super::ExtTenantInstallationCreated),
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
@@ -669,6 +675,9 @@ pub mod audit_details {
         /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
         #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
+        /// 0x00070019 `mgt.system.role_binding_created` (SEAM-17; S4.2-C).
+        #[prost(message, tag = "458777")]
+        MgtSystemRoleBindingCreated(super::MgtSystemRoleBindingCreated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -744,6 +753,9 @@ pub mod audit_details {
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
+        /// 0x00040002 `kms.unseal.share_submitted` (SEAM-22; WP-D3-14 task 5).
+        #[prost(message, tag = "262146")]
+        KmsUnsealShareSubmitted(super::KmsUnsealShareSubmitted),
     }
 }
 
@@ -1035,6 +1047,53 @@ pub struct MgtNamespaceLimitsUpdated {
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `KmsUnsealShareSubmitted` (WP-D3-14 task 5): an officer unseal share submitted at node authority; never a share
+/// byte, its length or anything derived from it (SEAM-22 §3.14).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct KmsUnsealShareSubmitted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1 accepted, 2 malformed_share, 3 not_an_officer, 4 already_submitted, 5 commitment_mismatch,
+    /// 6 already_unsealed, 7 unseal_failed (the KMS answered); 8 dependency_unavailable, 9 answer_invalid.
+    #[prost(uint32, tag = "2")]
+    pub outcome: u32,
+    /// Outcome 1-7: the distinct shares the KMS holds (0..=threshold, 0 when unsealed); else 0.
+    #[prost(uint32, tag = "3")]
+    pub held: u32,
+    /// Outcome 1-7: the manifest's threshold k (1-16); else 0.
+    #[prost(uint32, tag = "4")]
+    pub threshold: u32,
+    /// Outcome 1-7: 1 sealed, 2 unsealed; else 0.
+    #[prost(uint32, tag = "5")]
+    pub seal_state: u32,
+    /// The KMS member (16 bytes) when known; else empty.
+    #[prost(bytes = "vec", tag = "6")]
+    pub member_id: Vec<u8>,
+}
+
+/// `MgtSystemRoleBindingCreated` (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope
+/// RoleBinding `0x06` created for a system-home principal, committed by CP-019 in the binding's own transaction (T2).
+/// The binding is the envelope's target; the actor is the granter.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtSystemRoleBindingCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the system-home principal granted, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: the built-in role bound, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub role_id: Vec<u8>,
+    /// The system root's single-use first grant.
+    #[prost(bool, tag = "4")]
+    pub first_grant: bool,
+    /// The binding's expiry, Unix ns on trusted time; 0: none.
+    #[prost(uint64, tag = "5")]
+    pub not_after_ns: u64,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
@@ -1684,6 +1743,13 @@ pub enum TopMembershipStatus {
     Draining = 4,
     /// (S6.23 M9-2b, R28) Written by a cluster administrator's remove of the member: field rules as `Declared`.
     Removed = 5,
+    /// (SKEW-STALE-READ, nv-stx3's R38) Written by a product storage node that found no record and created it from its
+    /// signed catalog's `holders[]` (action 133 `membership.seed`, a system actor, the member the writing node): field
+    /// rules as `Declared`.
+    Seeded = 6,
+    /// (SKEW-STALE-READ, R38) Written by a product storage node that added its own entry to a record that did not name it
+    /// (action 134 `membership.self_add`, a system actor, the member the writing node): field rules as `Declared`.
+    SelfAdded = 7,
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another
@@ -1715,6 +1781,15 @@ pub struct TopMembershipChanged {
     /// whose return found no PROVISIONAL may omit the release's fields, M6b-2).
     #[prost(bytes = "vec", tag = "8")]
     pub released_by: Vec<u8>,
+    /// FINAL only: covered acks withdrawn because a newer committed version superseded them (CP-019 commit order); 0
+    /// in every other record.
+    #[prost(uint32, tag = "9")]
+    pub superseded: u32,
+    /// FINAL only: covered acks held unpublished because their key's head was emptied by a DELETE with no order stamp
+    /// (an older binary's), so they cannot be ordered against it; 0 in every other record. Each covered ack is counted
+    /// exactly once across `late_published`, `superseded`, `dropped` and this.
+    #[prost(uint32, tag = "10")]
+    pub held_unresolved: u32,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.
@@ -1923,6 +1998,45 @@ pub struct ExtInstallationRevoked {
     /// [`ExtTeardownMode`]: the revoke's `mode` as asked for (`Drain` or `Cancel`); recorded only, no stop path yet.
     #[prost(enumeration = "ExtTeardownMode", tag = "5")]
     pub mode: i32,
+}
+
+/// `ExtBindingCreated` (SEAM-16; S2.7 task 3 slice 1): the details of `ext.binding.created`, a bucket's plugin binding
+/// created at generation 1. The bucket is the envelope's target, never a details field.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtBindingCreated {
+    /// 16 bytes, the SEAM-02 `BindingId` created, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// 16 bytes, the tenant installation the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the release the installation pins, never all-zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+    /// R22's `EffectiveState` code at create: 1 `Pending` or 2 `Active`.
+    #[prost(uint32, tag = "4")]
+    pub effective_state: u32,
+}
+
+/// `ExtTenantInstallationCreated` (SEAM-16; S2.7 task 3 slice 1): the details of `ext.tenant_installation.created`, a
+/// tenant installation (`0x07`) created; the tenant is the stream's scope.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtTenantInstallationCreated {
+    /// 16 bytes, the SEAM-02 `InstallationId` created, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the admitted release pinned, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub release_digest: Vec<u8>,
+    /// 32 bytes; all-zero only for a configless release.
+    #[prost(bytes = "vec", tag = "3")]
+    pub schema_digest: Vec<u8>,
+    /// 1..=26 bytes, one SEAM-16 hook code (1..=27) each, strictly increasing (packed: §3.5 has no repeated field).
+    #[prost(bytes = "vec", tag = "4")]
+    pub allowed_hooks: Vec<u8>,
+    /// The installation's generation, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

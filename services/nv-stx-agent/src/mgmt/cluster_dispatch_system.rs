@@ -18,18 +18,34 @@
 //!   ([`evaluate::authorize_system`]); its request carries no path parameter and no query. Only an explicit `ALLOW`
 //!   whose echo matched dispatches. `CONCEALED` is rendered exactly as the tenant-principal deny, the same
 //!   `AUZ_DENIED` 403 problem byte for byte (nv-stx7's addition (b)): the log row keeps the real cause, never the
-//!   client. `STALE` re-resolves the session once and asks once more (a second is 401 `AUZ_TOKEN_INVALID`), as the
-//!   racks route does; `UNAVAILABLE` is its 503.
+//!   client. `STALE` re-resolves the session once and asks once more; a second comes after the re-resolve validated the
+//!   token again, so it is a generation race, not a token fault: 409 `AUZ_POLICY_CHANGED`, and the token stays usable
+//!   (nv-stx7's SEAM-14 owner ruling of 18 November 2026, as #2923's tenant row); `UNAVAILABLE` is its 503.
+//! - **(S4.2-B) The tenant limits change.** `tenants.limits.update` ([`is_system_tenant_row`]) is a tenant row a
+//!   system principal acts on: the outer `DISPATCH` is the tenant row's ([`super::outer_request_acting`]: `If-Match`,
+//!   key, body bound, the chain `[the path's tenant]`, field 9 bound to the system actor), then storage's evaluate for
+//!   `mgmt:tenants.limits.update` on the System target, refused and re-resolved as here, except that a second `STALE`
+//!   is 409 `AUZ_POLICY_CHANGED` (nv-stx7's ruling F), never the 401; field 14 is the generation the `ALLOW` answered
+//!   for. The decision is a pre-check: CP-019 decides again on the System rows it locks in the write's
+//!   own transaction.
+//! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
+//!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
+//!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
+//!   the session's audience, field 9 bound to the system actor, field 14 the session's generation; a tenant-home
+//!   principal is `AUZ_DENIED` with nothing sent. Storage is NOT asked first: the root's single-use first grant holds no
+//!   binding of the action, so an evaluate would conceal it; CP-019 decides the grant (a super administrator's, or the
+//!   root's first) on the System rows and the first-grant marker it locks in the write's own transaction (nv-stx7's
+//!   SEAM-14 owner ruling of 18 November 2026).
 //! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
 //!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
 
-use nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_READ;
+use nv_stx_auth::catalogue::{ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_TENANT_LIMITS_UPDATE};
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
 use nv_stx_types::id::IngressGroupId;
 
-use super::super::cluster_session::evaluate::{self, SystemRefused};
+use super::super::cluster_session::evaluate::{self, SystemPermit, SystemRefused};
 use super::*;
 
 /// `GET S/ingress-groups/{ingress_group_id}` (CP-023's `ingress_groups::OP_GET`).
@@ -63,6 +79,22 @@ fn query_rule(operation: &str) -> Option<QueryRule> {
 /// Whether `row` is a System row this module serves.
 pub(crate) fn is_system_row(row: &RouteSpec) -> bool {
     query_rule(row.operation.0).is_some()
+}
+
+/// `PATCH T/limits` (CP-023's `limits::OP_TENANT_UPDATE`): the one tenant row a system principal acts on (S4.2-B).
+pub(crate) const OP_TENANT_LIMITS_UPDATE: &str = "tenants.limits.update";
+
+/// Whether `row` is the tenant limits change (module docs, "The tenant limits change").
+pub(crate) fn is_system_tenant_row(row: &RouteSpec) -> bool {
+    row.operation.0 == OP_TENANT_LIMITS_UPDATE
+}
+
+/// `POST S/role-bindings` (CP-023's `system_role_bindings::OPERATION`): the System super-admin grant (S4.2-C).
+pub(crate) const OP_SYSTEM_ROLE_BINDINGS_CREATE: &str = "system.role_bindings.create";
+
+/// Whether `row` is the System super-admin grant (module docs, "The System super-admin grant").
+pub(crate) fn is_system_grant_row(row: &RouteSpec) -> bool {
+    row.operation.0 == OP_SYSTEM_ROLE_BINDINGS_CREATE
 }
 
 /// What a System request checked before anything is sent.
@@ -167,36 +199,16 @@ impl ClusterDispatch {
         request: &RequestId,
     ) -> Result<Routed, Refused> {
         let call = system_call(session, input)?;
-        let action: ActionId = ACTION_SYSTEM_INGRESS_GROUPS_READ
-            .parse()
-            .map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
-        // SEAM-14 INV-AUZ-22: only storage's explicit ALLOW, its echo checked, is permission; nothing goes to CP-023
-        // before it
-        let permit = match evaluate::authorize_system(
-            &*self.storage,
-            request,
+        let permit = self.system_permit(
             session,
             reresolve,
-            &action,
+            ACTION_SYSTEM_INGRESS_GROUPS_READ,
             call.cluster,
-        ) {
-            Ok(p) => p,
-            Err(SystemRefused::Concealed) => {
-                // nv-stx7's addition (b): the client sees the tenant-principal deny byte for byte; the cause stays here
-                tracing::info!(
-                    cause = "evaluate_concealed",
-                    evaluate_outcome = "CONCEALED",
-                    action = %action.as_str(),
-                    code = %auz::AUZ_DENIED,
-                    "cluster dispatch: storage refused the system row; answered as the deny"
-                );
-                return Err(Refused::Code(auz::AUZ_DENIED));
-            }
-            Err(SystemRefused::Code(code)) if is_session_refusal(code) => {
-                return Err(Refused::Unauthenticated(code));
-            }
-            Err(SystemRefused::Code(code)) => return Err(Refused::Code(code)),
-        };
+            request,
+            // SEAM-14 INV-AUZ-22: (nv-stx7's owner ruling, 18 November 2026) a second STALE follows a re-resolve that
+            // validated the token again: a generation race, 409 AUZ_POLICY_CHANGED, never the token's 401
+            Refused::Code(auz::AUZ_POLICY_CHANGED),
+        )?;
         tracing::debug!(
             snapshot_ts = permit.snapshot_ts(),
             "cluster dispatch: storage allowed the system row; dispatching to CP-023"
@@ -239,6 +251,102 @@ impl ClusterDispatch {
             );
             return Err(Refused::Code(err::ERR_INTERNAL));
         }
+        self.send(session, input.row, &outer)
+    }
+}
+
+impl ClusterDispatch {
+    /// Storage's System decision for `action` over `[System(cluster)]` (module docs, "Authorization"); a second
+    /// `STALE` is answered `stale`.
+    ///
+    /// # Errors
+    /// [`Refused`]: `AUZ_DENIED` for `CONCEALED`, `stale`, a session refusal's 401, a 503.
+    fn system_permit(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        action: &str,
+        cluster: nv_stx_types::id::ClusterId,
+        request: &RequestId,
+        stale: Refused,
+    ) -> Result<SystemPermit, Refused> {
+        let action: ActionId = action
+            .parse()
+            .map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
+        // SEAM-14 INV-AUZ-22: only storage's explicit ALLOW, its echo checked, is permission; nothing goes to CP-023
+        // before it
+        match evaluate::authorize_system(
+            &*self.storage,
+            request,
+            session,
+            reresolve,
+            &action,
+            cluster,
+        ) {
+            Ok(p) => Ok(p),
+            Err(SystemRefused::Concealed) => {
+                // nv-stx7's addition (b): the client sees the tenant-principal deny byte for byte; the cause stays here
+                tracing::info!(
+                    cause = "evaluate_concealed",
+                    evaluate_outcome = "CONCEALED",
+                    action = %action.as_str(),
+                    code = %auz::AUZ_DENIED,
+                    "cluster dispatch: storage refused the system row; answered as the deny"
+                );
+                Err(Refused::Code(auz::AUZ_DENIED))
+            }
+            Err(SystemRefused::Stale) => {
+                tracing::info!(
+                    action = %action.as_str(),
+                    "cluster dispatch: the principal moved twice during the system decision"
+                );
+                Err(stale)
+            }
+            Err(SystemRefused::Code(code)) if is_session_refusal(code) => {
+                Err(Refused::Unauthenticated(code))
+            }
+            Err(SystemRefused::Code(code)) => Err(Refused::Code(code)),
+        }
+    }
+
+    /// (S4.2-B) The tenant limits change for a system-principal `session` (module docs, "The tenant limits change");
+    /// `reresolve` verifies the session again after a `STALE`.
+    ///
+    /// # Errors
+    /// [`Refused`].
+    pub(super) fn run_system_on_tenant(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Result<Routed, Refused> {
+        // the tenant row's own refusals (If-Match, key, body, the path's tenant) before storage is asked
+        let mut outer = outer_request_acting(
+            session,
+            input,
+            request,
+            self.development_epoch(),
+            Acting::SystemOnTenantRow,
+        )?;
+        let Audience::ClusterMgmt(cluster) = session.audience else {
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        };
+        let permit = self.system_permit(
+            session,
+            reresolve,
+            ACTION_TENANT_LIMITS_UPDATE,
+            cluster,
+            request,
+            // (S4.2-B, nv-stx7's ruling F) the principal moved under the change: 409 AUZ_POLICY_CHANGED, retried fresh
+            Refused::Code(auz::AUZ_POLICY_CHANGED),
+        )?;
+        tracing::debug!(
+            snapshot_ts = permit.snapshot_ts(),
+            "cluster dispatch: storage allowed the tenant limits change; dispatching to CP-023"
+        );
+        // field 14: the generation the ALLOW answered for (the re-resolved session's after a STALE)
+        outer.principal_state_generation = permit.principal_state_generation();
         self.send(session, input.row, &outer)
     }
 }

@@ -75,6 +75,12 @@ pub(crate) const OFF_NETWORK: [&str; 2] = ["local_only", "recovery"];
 /// The node roles a row may require (WP-M0-07 task 7; SEAM-14 node roles the host enforces today): `node.admin`, and
 /// the two a node administrator grants to node-local accounts (`system.accounts.create`).
 const NODE_ROLES: [&str; 3] = ["node.admin", "node.operator", "node.read-only"];
+/// `node.kms-officer` (SEAM-14 §3.19): granted only on a KMS card, from the unseal manifest, so only a KMS card's own
+/// rows (operations under [`KMS_OFFICER_OPERATIONS`]) may require it (the SEAM-17 owner's ruling on #2723, 16 November
+/// 2026: the officer unseal-share route).
+const KMS_OFFICER_ROLE: &str = "node.kms-officer";
+/// The operation prefix of the rows that may require [`KMS_OFFICER_ROLE`].
+const KMS_OFFICER_OPERATIONS: &str = "system.kms.";
 /// SEAM-17 §3.2 `ProviderRole`: (wire name, `nv_stx_mgmt_api::discovery::ProviderRole` variant), in §3.2 order. A
 /// `product_dispatch` row names one of these; the test `provider_roles_match_the_mgmt_api_enum` reads the enum's
 /// `as_str` arms from its source, so this table cannot drift from it.
@@ -465,8 +471,12 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         }
         // WP-M0-07 task 7: the role column names only roles the host knows, each once
         for (i, r) in row.roles.iter().enumerate() {
-            if !NODE_ROLES.contains(&r.as_str()) {
-                err(format!("role {r:?} is not a node role ({NODE_ROLES:?})"));
+            let officer = r == KMS_OFFICER_ROLE && op.starts_with(KMS_OFFICER_OPERATIONS);
+            if !NODE_ROLES.contains(&r.as_str()) && !officer {
+                err(format!(
+                    "role {r:?} is not a node role ({NODE_ROLES:?}, or {KMS_OFFICER_ROLE} on a \
+                     {KMS_OFFICER_OPERATIONS}* row)"
+                ));
             }
             if row.roles[..i].contains(r) {
                 err(format!("role {r:?} is listed twice"));
@@ -506,8 +516,28 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         if !["required", "optional", "not_applicable"].contains(&row.idempotency.as_str()) {
             err(format!("unknown idempotency {}", row.idempotency));
         }
-        if !["if_match_required", "none"].contains(&row.revision.as_str()) {
+        if !["if_match_required", "none", "create"].contains(&row.revision.as_str()) {
             err(format!("unknown revision {}", row.revision));
+        }
+        // (S2.7 task 3; SEAM-17 owners nv-stx3 and nv-stx, 14 November 2026) a create makes a new resource, so it has
+        // no revision to match: a POST to a collection (last segment a literal), with a required Idempotency-Key, so a
+        // retry returns the first result, and an audit code
+        if row.revision == "create" {
+            let collection = row
+                .path_template
+                .rsplit('/')
+                .next()
+                .is_some_and(|s| !s.is_empty() && !s.starts_with('{'));
+            if row.method != "POST"
+                || !collection
+                || row.idempotency != "required"
+                || row.audit_code.is_none()
+            {
+                err(
+                    "revision create needs method POST, a collection path, idempotency required and an audit_code"
+                        .into(),
+                );
+            }
         }
         if row
             .async_kind
@@ -745,10 +775,10 @@ fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
         _ => "NotApplicable",
     };
     writeln!(b, "        idempotency: {p}IdempotencyRule::{idem},")?;
-    let rev = if row.revision == "if_match_required" {
-        "IfMatchRequired"
-    } else {
-        "None"
+    let rev = match row.revision.as_str() {
+        "if_match_required" => "IfMatchRequired",
+        "create" => "Create",
+        _ => "None",
     };
     writeln!(b, "        revision: {p}RevisionRule::{rev},")?;
     match &row.async_kind {
@@ -822,6 +852,9 @@ fn openapi_operation(row: &Row) -> Value {
             ("ProductDispatch", "agent.mgmt.cluster")
         }
         "product_dispatch" => ("ProductDispatch", "agent.mgmt"),
+        // (S4.22 task 2 slices 2-3) a builtin row served at cluster authority only is agent.mgmt.cluster's too, as a
+        // ProductDispatch one is (agent.mgmt answers it 421)
+        _ if !row.authorities.iter().any(|a| a == "node") => ("Builtin", "agent.mgmt.cluster"),
         _ => ("Builtin", "agent.mgmt"),
     };
     op.insert("x-nv-stx-listener".into(), json!(listener));
@@ -1328,6 +1361,46 @@ mod tests {
     }
 
     /// DENY: a duplicate operation, and a duplicate (method, path) even under another parameter name.
+    /// S2.7 task 3 (SEAM-17 owners, 14 November 2026): `revision: "create"` renders `RevisionRule::Create` on a POST
+    /// to a collection with a required key and an audit code (ALLOW), and is refused at load anywhere else (DENY).
+    #[test]
+    fn a_create_row_is_a_keyed_audited_post_to_a_collection() {
+        let create = |method: &str, path: &str| {
+            row("things.create", method, path)
+                .replace(
+                    "\"idempotency\":\"not_applicable\",\"revision\":\"none\"",
+                    "\"idempotency\":\"required\",\"revision\":\"create\"",
+                )
+                .replace("\"audit_code\":null", "\"audit_code\":7")
+        };
+        let mut rows = good();
+        rows.push(create("POST", "/v1/things"));
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        assert!(
+            out[0]
+                .1
+                .contains("revision: crate::route::RevisionRule::Create,")
+        );
+        for (bad, what) in [
+            (create("GET", "/v1/things"), "a GET"),
+            (create("PUT", "/v1/things"), "a PUT"),
+            (create("POST", "/v1/things/{item_id}"), "an item path"),
+            (
+                create("POST", "/v1/things").replace("\"audit_code\":7", "\"audit_code\":null"),
+                "no audit code",
+            ),
+            (
+                create("POST", "/v1/things").replace("\"required\"", "\"optional\""),
+                "an optional key",
+            ),
+        ] {
+            assert!(
+                errs(&[bad]).contains("revision create needs"),
+                "{what} is refused"
+            );
+        }
+    }
+
     #[test]
     fn duplicates_are_refused() {
         let mut rows = good();
@@ -1419,11 +1492,24 @@ mod tests {
         );
         let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.admin\",\"node.admin\"]")]);
         assert!(e.contains("role \"node.admin\" is listed twice"), "{e}");
-        // a role no route may require: node.kms-officer is granted only on a KMS card (SEAM-14 §3.19)
+        // node.kms-officer is granted only on a KMS card (SEAM-14 §3.19): refused on any row but a system.kms.* one
         let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.kms-officer\"]")]);
         assert!(
             e.contains("role \"node.kms-officer\" is not a node role"),
             "{e}"
+        );
+        // ALLOW: a KMS card's row may require it (the officer unseal-share route)
+        let kms = row(
+            "system.kms.unseal_shares.create",
+            "POST",
+            "/v1/system/kms/unseal-shares",
+        );
+        let e = errs(&[kms.replace("[\"node.admin\"]", "[\"node.kms-officer\"]")]);
+        assert!(!e.contains("not a node role"), "{e}");
+        assert_eq!(
+            e,
+            errs(&[kms]),
+            "the officer role adds no finding on a KMS row"
         );
         let mut rows = good();
         rows[0] = rows[0].replace(
@@ -2082,6 +2168,36 @@ mod tests {
                 "{wire}"
             );
         }
+    }
+
+    /// S4.22 task 2 slices 2-3: a builtin row served at cluster authority only is documented on `agent.mgmt.cluster`
+    /// (the namespace metrics row: the agent serves it itself, at cluster authority). PRESERVE: a builtin row with node
+    /// authority, alone or with cluster, stays on `agent.mgmt`.
+    #[test]
+    fn a_cluster_only_builtin_row_is_documented_on_the_cluster_listener() {
+        let at = |authorities: &str| {
+            let raw = row("namespaces.x.get", "GET", "/v1/namespaces/{item_id}/x")
+                .replacen(r#""authorities":["node"]"#, authorities, 1)
+                .replacen(r#""roles":["node.admin"]"#, r#""roles":[]"#, 1);
+            let r: Row = serde_json::from_value(serde_json::from_str(&raw).unwrap()).unwrap();
+            let op = openapi_operation(&r);
+            (
+                op["x-nv-stx-route-class"].clone(),
+                op["x-nv-stx-listener"].clone(),
+            )
+        };
+        assert_eq!(
+            at(r#""authorities":["cluster"]"#),
+            (json!("Builtin"), json!("agent.mgmt.cluster"))
+        );
+        assert_eq!(
+            at(r#""authorities":["node"]"#),
+            (json!("Builtin"), json!("agent.mgmt"))
+        );
+        assert_eq!(
+            at(r#""authorities":["node","cluster"]"#),
+            (json!("Builtin"), json!("agent.mgmt"))
+        );
     }
 
     /// KMS 2e (ii-a2) DENY: a `product_dispatch` row with an unknown role, with no role, or with a stage is refused; a
