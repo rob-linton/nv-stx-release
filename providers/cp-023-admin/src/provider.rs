@@ -12,8 +12,10 @@ use std::time::Duration;
 
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, METHOD_METADATA_DISPATCH, METHOD_ROUTE};
 use nv_stx_provider_sdk::nvpv::{
-    self, HandlerResult, ProviderHello, RequestError, Requester, ServeEnd,
+    self, HandlerResult, ProviderHello, RequestError, Requester, ServeEnd, TickContext,
 };
+
+use crate::billing::intake::{self, Intake};
 
 use crate::security_profile::{self, Forwarded, MetadataForward, TenantHomePrecheck};
 
@@ -268,17 +270,22 @@ const NOT_SENT: [&str; 3] = [
     "ERR_LIMIT_EXCEEDED",
 ];
 
-/// CP-023's side of one agent session: [`route`] for each `DISPATCH`, forwarding through the session's [`Requester`].
+/// CP-023's side of one agent session: [`route`] for each `DISPATCH`, forwarding through the session's [`Requester`],
+/// and (S4.20 P1b-3b2) the billing [`intake`] for each host tick.
 #[derive(Debug)]
 pub struct RouteSession {
     requester: Requester,
+    intake: Intake,
 }
 
 impl RouteSession {
     /// A session forwarding through `requester` (the one [`nvpv::serve_session`] serves).
     #[must_use]
     pub const fn new(requester: Requester) -> Self {
-        Self { requester }
+        Self {
+            requester,
+            intake: Intake::new(),
+        }
     }
 }
 
@@ -289,6 +296,22 @@ impl nvpv::Session for RouteSession {
             family,
         };
         route(family, method, body, &forward)
+    }
+
+    /// (S4.20 P1b-3b2) One host tick: the billing intake, its nested calls through `requester` inside the open tick.
+    fn tick(&mut self, ctx: &TickContext<'_>, requester: &Requester) -> HandlerResult {
+        let Ok(request) = <DispatchRequest as prost::Message>::decode(ctx.body) else {
+            return Err("ERR_MALFORMED_MESSAGE");
+        };
+        if request.operation != dispatch::OPERATION_PROVIDER_TICK {
+            return Err("ERR_MALFORMED_MESSAGE");
+        }
+        let forward = HostForward {
+            requester,
+            family: ctx.family,
+        };
+        intake::tick(&mut self.intake, &request, &forward);
+        Ok(Vec::new())
     }
 
     fn config_apply(&mut self, _family: u16, generation: u64, _body: &[u8]) {
