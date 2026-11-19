@@ -135,13 +135,15 @@ pub(crate) trait SettingsCallback: Send + Sync {
 }
 
 /// (S2.8) Where a binding's declared callback runs: the release the binding pins, the broker-derived scope of the
-/// create (the request's verified `[tenant, namespace, bucket]` chain) and the runner (`None`: no runner in this
-/// build, every write under a declared callback is refused `MGT_VALIDATION_UNAVAILABLE`).
+/// create (the `[tenant, namespace, bucket]` the kernel's grant was minted for, over the live view) with the
+/// namespace's live policy generation, and the runner (`None`: no runner in this build, every write under a declared
+/// callback is refused `MGT_VALIDATION_UNAVAILABLE`).
 pub(crate) struct CallbackSite<'a> {
     pub(crate) runner: Option<&'a dyn SettingsCallback>,
     pub(crate) release: [u8; 32],
     pub(crate) scope: nv_stx_types::NamespaceScope,
     pub(crate) bucket: [u8; 16],
+    pub(crate) policy_generation: u64,
 }
 
 /// (S2.8) Runs the declared callback on `candidate` (one value per top-level field, as JSON text) under the
@@ -183,7 +185,7 @@ fn run_callback(
         namespace_id: Some(*site.scope.namespace.as_bytes()),
         bucket_id: Some(site.bucket),
         schema_digest: Some(schema_digest),
-        policy_generation: 0,
+        policy_generation: site.policy_generation,
         development_epoch: 0,
     });
     match runner.validate(site.release, *site.scope.namespace.as_bytes(), &query) {
@@ -213,9 +215,9 @@ fn run_callback(
 ///
 /// # Errors
 /// `MGT_FIELD_INVALID` (settings where none are taken, or a refused field), `MGT_FIELD_NOT_INTEGER` (the first
-/// refused field needs an integer, or (S2.8) the declared validate callback refused the settings),
-/// `MGT_VALIDATION_UNAVAILABLE` (the release declares a `validate` callback for the scope that `site` cannot run or
-/// that did not answer; 503, retry with backoff). The problem never echoes a value (SEAM-17 §3.8).
+/// refused field needs an integer), `MGT_FIELD_INVALID` too when (S2.8) the declared validate callback refused the
+/// settings, `MGT_VALIDATION_UNAVAILABLE` (the release declares a `validate` callback for the scope that `site`
+/// cannot run or that did not answer; 503, retry with backoff). The problem never echoes a value (SEAM-17 §3.8).
 pub(crate) fn binding_settings(
     descriptor: Option<&StagedDescriptor>,
     settings: Option<Value>,

@@ -394,20 +394,6 @@ impl super::ProductHandler {
                 }
             }
         };
-        // (slice 2) SEAM-17 §3.16.6 step 7: the settings against the staged release's descriptor, before any read
-        let (schema_digest, settings) = match super::descriptor::binding_settings(
-            descriptor.as_deref(),
-            input.settings,
-            &super::descriptor::CallbackSite {
-                runner: self.callback.as_deref(),
-                release: staged,
-                scope: input.scope,
-                bucket: *input.bucket.as_bytes(),
-            },
-        ) {
-            Ok(s) => s,
-            Err(code) => return refuse(code, id),
-        };
         let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
             return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
         };
@@ -441,6 +427,24 @@ impl super::ProductHandler {
                 tracing::warn!(refusal = ?e, "SCC binding create: grant refused");
                 return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
             }
+        };
+        // (slice 2) SEAM-17 §3.16.6 steps 7-8: the settings against the staged release's descriptor, then (S2.8) its
+        // declared validate callback, before any binding read or write. Only after the kernel's grant: the callback
+        // runs for a live, Active namespace of the caller's tenant, under the grant's verified scope and the live
+        // policy generation (§3.16.7: the scope from the authorized parent, never from the request alone)
+        let (schema_digest, settings) = match super::descriptor::binding_settings(
+            descriptor.as_deref(),
+            input.settings,
+            &super::descriptor::CallbackSite {
+                runner: self.callback.as_deref(),
+                release: staged,
+                scope: input.scope,
+                bucket: *input.bucket.as_bytes(),
+                policy_generation,
+            },
+        ) {
+            Ok(s) => s,
+            Err(code) => return refuse(code, id),
         };
         // BindingId (0x0043), CommitId, AuditEventId and OutboxEventId are the storage kernel's to mint (SEAM-02)
         use nv_stx_kernel::ids::Storage;

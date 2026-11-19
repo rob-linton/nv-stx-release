@@ -22,6 +22,7 @@ fn bed() -> CallbackSite<'static> {
         release: RELEASE,
         scope: chain(),
         bucket: BUCKET,
+        policy_generation: 7,
     }
 }
 
