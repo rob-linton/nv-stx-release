@@ -34,8 +34,11 @@
 //! (a later full mark, DEV-3); a segment holding one live record keeps its dead neighbours until compaction (SEAM-04
 //! §3.18 [ARCH], DEV-3 full CP-017); an overwritten version's ObjectVersion, order, release and ManifestPage rows, and
 //! the `Retiring` RecordDirectory rows of an unlinked segment, stay (metadata only; nothing reads them for an object).
-//! S4.12 B1: a reclaimed stripe's StripeDescriptor `0x25` row does not stay (it stayed under M3); a part over one page
-//! (kind 7/9 handoffs) is not coded yet (B2), so that path finds no parity. S4.12b A2: a chunked PUT's stripes may span
+//! S4.12 B1: a reclaimed stripe's StripeDescriptor `0x25` row does not stay (it stayed under M3). S4.12b B2: a coded
+//! part over one page commits each stripe's parity rows and descriptor with the leaf page of its last data record, so
+//! its unreferenced staged leaves (kind 7/9 handoffs) retire that parity with their data and drop those descriptors, as
+//! a replaced part does; a committed one is walked from its Interior root wherever its records retire (Abort, a
+//! replacement, its completion's version). S4.12b A2: a chunked PUT's stripes may span
 //! its chunk groups, so a version's stripes are owned against all its records; an unpublished chunked PUT's staged
 //! stripes (kind 4/6 handoffs) retire their parity with their data, and their `0x25` rows stay, as under M3.
 //! PR-2: an orphan is a record a PUT or UploadPart wrote and never committed (cancelled, failed, or its process
@@ -4005,6 +4008,7 @@ async fn part_pages_step<M: MetadataAuthority>(
     {
         return Ok(Step::Wait);
     }
+    let mut stripes = StripeRows::default();
     let records = {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -4014,22 +4018,30 @@ async fn part_pages_step<M: MetadataAuthority>(
                 PartRef::Named if referenced_part_is_whole(&mut txn, p).await? => Ok(Kept::Named),
                 PartRef::Named => Err(refuse(err::ERR_INTERNAL)),
                 PartRef::Held => Ok(Kept::Held),
-                PartRef::Free => part_page_records(&mut txn, scope, p).await.map(Kept::Free),
+                PartRef::Free => {
+                    let records = part_page_records(&mut txn, scope, p).await?;
+                    // S4.12b B2: a coded part's staged leaves committed the parity rows and descriptors of the stripes
+                    // closing in them (`multipart::stage_part_leaves`); that parity, which no leaf page names, retires
+                    // with the leaves' data. A stripe whose closing leaf never committed has no descriptor, and its
+                    // parity no row (an orphan for the sweep)
+                    stripes =
+                        part_stripes(&mut txn, Recheck::PartPages(p).obj(), &records, &records)
+                            .await?;
+                    Ok::<_, NvStxError>(Kept::Free(records))
+                }
             }
         }
         .await;
         let _ = txn.rollback().await;
         match found? {
-            Kept::Free(mut r) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
+            Kept::Free(r) => stripes.with_parity(r),
             Kept::Named => return Ok(Step::Named),
             Kept::Held => return Ok(Step::Held),
         }
     };
     let flipped = flip(md, scope, &records, now_ms, mint, Recheck::PartPages(p)).await?;
+    // S4.12b B2: the staged stripes' descriptors, after their members' flips (as a replaced part's)
+    drop_stripes(md, scope, &stripes, mint, Recheck::PartPages(p)).await?;
     if flipped > 0 {
         tracing::info!(
             rows = flipped,
@@ -4093,6 +4105,7 @@ pub async fn retire_answered_part_pages<M: MetadataAuthority>(
     if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
         return Ok(None);
     }
+    let mut stripes = StripeRows::default();
     let records = {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -4104,9 +4117,18 @@ pub async fn retire_answered_part_pages<M: MetadataAuthority>(
             match part_names_manifest(&mut txn, p.at()).await? {
                 PartRef::Named => Ok(Some(Kept::Named)),
                 PartRef::Held => Ok(Some(Kept::Held)),
-                PartRef::Free => part_page_records(&mut txn, scope, p)
-                    .await
-                    .map(|r| Some(Kept::Free(r))),
+                PartRef::Free => {
+                    let records = part_page_records(&mut txn, scope, p).await?;
+                    // S4.12b B2: the staged stripes' parity, which no leaf page names (as `part_pages_step`)
+                    stripes = part_stripes(
+                        &mut txn,
+                        Recheck::AnsweredPart(p, commit).obj(),
+                        &records,
+                        &records,
+                    )
+                    .await?;
+                    Ok::<_, NvStxError>(Some(Kept::Free(records)))
+                }
             }
         }
         .await;
@@ -4135,11 +4157,7 @@ pub async fn retire_answered_part_pages<M: MetadataAuthority>(
                 };
                 return record_held_attempt(md, scope, p.at(), a, &mut mint).await;
             }
-            Some(Kept::Free(mut r)) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
+            Some(Kept::Free(r)) => stripes.with_parity(r),
         }
     };
     let flipped = flip(
@@ -4147,6 +4165,15 @@ pub async fn retire_answered_part_pages<M: MetadataAuthority>(
         scope,
         &records,
         now_ms,
+        &mut mint,
+        Recheck::AnsweredPart(p, commit),
+    )
+    .await?;
+    // S4.12b B2: the staged stripes' descriptors, after their members' flips
+    drop_stripes(
+        md,
+        scope,
+        &stripes,
         &mut mint,
         Recheck::AnsweredPart(p, commit),
     )
