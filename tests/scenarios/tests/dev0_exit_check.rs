@@ -263,7 +263,14 @@ fn the_committed_ex_d0_07_card_half_names_its_owed_clauses() {
     let (rc, rep, err) = check(&[]);
     assert_eq!(rc, 0, "stderr: {err}");
     let h = &row(&rep, "EX-D0-07")["halves"][1];
-    assert_eq!(h["result"], "Partial");
+    // DCR-01c r2 step 09 (fsp01-bf3 lab BFB image ships a toolchain): the card half is NOT MET, never rounded up
+    assert_eq!(h["result"], "Fail");
+    assert_eq!(row(&rep, "EX-D0-07")["result"], "Fail");
+    assert_eq!(
+        h["failed"][0]["path"],
+        "evidence/runs/dev0-dcr01c2-09-nocompiler/run-record.json"
+    );
+    assert_eq!(h["failed"].as_array().unwrap().len(), 1);
     let owed: Vec<&str> = h["clauses"]
         .as_array()
         .unwrap()
