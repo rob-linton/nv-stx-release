@@ -3195,6 +3195,149 @@ mod job_lease {
         );
         assert_eq!(acked(&mem, &c), 0);
     }
+
+    /// (S4.24 slice 2, #3174 review M1) A catalog host whose page 1 ends past its last row: row `a`, resume key `m`;
+    /// after `m`, row `x` and the end.
+    struct Resuming {
+        mem: Mem,
+        /// Each page's cursor, and how long its context was minted to live.
+        asked: Mutex<Vec<(Option<Vec<u8>>, std::time::Duration)>>,
+    }
+
+    impl CatalogRead for Resuming {
+        fn page<'a>(
+            &'a self,
+            _source: Option<&'a RequestContext>,
+            _bucket: BucketId,
+            _at: Option<nv_stx_metadata::authority::ReadTs>,
+            after: Option<&'a [u8]>,
+            bound: PageBound,
+        ) -> core::pin::Pin<
+            Box<
+                dyn core::future::Future<
+                        Output = Result<
+                            (nv_stx_metadata::authority::ReadTs, CatalogPage),
+                            CatalogReadError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            use nv_stx_metadata::authority::ReadSnapshot as _;
+            Box::pin(async move {
+                let live = bound
+                    .until
+                    .saturating_duration_since(std::time::Instant::now());
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .push((after.map(<[u8]>::to_vec), live));
+                let scope = MetadataScope::from_verified(
+                    &ctx(),
+                    nv_stx_metadata::authority::ScopePurpose::ObjectIo,
+                )
+                .map_err(|_| CatalogReadError::Refused)?;
+                let at = self
+                    .mem
+                    .read_snapshot(&scope, None)
+                    .await
+                    .map_err(|_| CatalogReadError::Retry)?
+                    .read_ts();
+                let row = |k: &str| nv_stx_extension::broker::job::CatalogRow {
+                    key: k.as_bytes().to_vec(),
+                    logical_length: 1,
+                    etag: b"\"e\"".to_vec(),
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                };
+                let page = match after {
+                    None => CatalogPage {
+                        rows: vec![row("a")],
+                        done: false,
+                        resume: Some(b"m".to_vec()),
+                    },
+                    Some(_) => CatalogPage {
+                        rows: vec![row("x")],
+                        done: true,
+                        resume: None,
+                    },
+                };
+                Ok((at, page))
+            })
+        }
+    }
+
+    /// (S4.24 slice 2, #3174 review M1) The real feed keeps a page's resume key as its snapshot's cursor, through the
+    /// job's lease port as the broker calls it. ALLOW: the next scan after the resume key `m` is served (row `x`, the
+    /// end). DENY: a scan naming page 1's last row `a` (no longer the cursor) is `EXT_HANDLE_INVALID` and reads
+    /// nothing. And each page's context lives for the snapshot's lease (min(hold, the job's lease): 55 s here), not the
+    /// 10 s publication bound, so the snapshot's first timestamp is held as long as the worker was told.
+    #[test]
+    fn s424_a_resume_key_is_the_feeds_next_cursor() {
+        static NOW: AtomicU64 = AtomicU64::new(230_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        let s = Arc::new(JobScript::default());
+        let cat = Arc::new(Resuming {
+            mem: Mem::default(),
+            asked: Mutex::new(Vec::new()),
+        });
+        let f = Arc::new(
+            CommittedFeed::new(
+                Box::new(JobPort(s.clone())),
+                Arc::default(),
+                crate::stamp::tests::ANY,
+            )
+            .with_jobs(Jobs::with_holder(A, now))
+            .with_catalog(cat.clone()),
+        );
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        {
+            let pages = pages.clone();
+            *s.act.lock().unwrap() = Some(Box::new(move |lease| {
+                let mut r = vec![lease.catalog_open().map(|_| ())];
+                let mut scan = |after: Option<&[u8]>| {
+                    let p = lease.catalog_scan(after, 256, 64 * 1024);
+                    r.push(p.as_ref().map(|_| ()).map_err(|e| *e));
+                    if let Ok(p) = p {
+                        pages.lock().unwrap().push(p);
+                    }
+                };
+                scan(None);
+                scan(Some(b"a"));
+                scan(Some(b"m"));
+                lease.catalog_close();
+                r
+            }));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.retried), (1, 0));
+        assert_eq!(
+            *s.answered.lock().unwrap(),
+            vec![Ok(()), Ok(()), Err(ExtError::HandleInvalid), Ok(())],
+            "open; page 1; DENY the last row as a cursor; ALLOW the resume key"
+        );
+        let pages = pages.lock().unwrap();
+        assert_eq!(pages[0].resume.as_deref(), Some(&b"m"[..]));
+        assert_eq!(pages[1].rows[0].key, b"x".to_vec());
+        assert!(pages[1].done);
+        let asked = cat.asked.lock().unwrap();
+        assert_eq!(
+            asked.iter().map(|(a, _)| a.clone()).collect::<Vec<_>>(),
+            vec![None, Some(b"m".to_vec())],
+            "the refused scan read nothing; the next page was asked after the resume key"
+        );
+        assert!(
+            asked
+                .iter()
+                .all(|(_, live)| *live > std::time::Duration::from_secs(50)),
+            "each page's context lives for the snapshot's lease (55 s), not 10 s: {asked:?}"
+        );
+    }
 }
 
 /// S3.2 output methods: the worker port's `OutputLease`, the output port of the SEAM-16 owner's rulings of 16 November
