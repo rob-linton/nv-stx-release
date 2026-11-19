@@ -4087,7 +4087,8 @@ mod s32_output_port {
             .map(|i| CatalogRow {
                 key: format!("obj-{i:03}").into_bytes(),
                 logical_length: i * 10,
-                etag: vec![u8::try_from(i % 256).unwrap(), 0xee],
+                // the stored S3 ETag text (`put::etag_of`): `"` + 32 lower-case hex + `"`
+                etag: format!("\"{i:032x}\"").into_bytes(),
                 last_modified_ns: 1_700_000_000_000_000_000 + i64::try_from(i).unwrap(),
                 storage_class: 0,
             })
@@ -4095,8 +4096,7 @@ mod s32_output_port {
         let oracle: String = (0..300u64)
             .map(|i| {
                 format!(
-                    "{{\"etag\":\"{:02x}ee\",\"key\":\"obj-{i:03}\",\"last_modified_ns\":{},\"size\":{},\"storage_class\":0}}\n",
-                    i % 256,
+                    "{{\"etag\":\"{i:032x}\",\"key\":\"obj-{i:03}\",\"last_modified_ns\":{},\"size\":{},\"storage_class\":0}}\n",
                     1_700_000_000_000_000_000i64 + i64::try_from(i).unwrap(),
                     i * 10
                 )

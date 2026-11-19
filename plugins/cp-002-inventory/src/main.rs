@@ -3,7 +3,8 @@
 //!
 //! The job opens a catalog snapshot of its own bucket (0x0010 `catalog_snapshot`, capability `catalog.snapshot`; the
 //! host chooses the bucket, the worker never names it), pages it in key order, and writes one line per object:
-//! `{"etag","key","last_modified_ns","size","storage_class"}` (members in RFC 8785 order, the ETag as lower-case hex).
+//! `{"etag","key","last_modified_ns","size","storage_class"}` (members in RFC 8785 order; the ETag as the S3 ETag text
+//! without its surrounding quotes, as S3 Inventory writes it: `d41d8cd9…`, or `…-N` for a multipart object).
 //! The output is the job's one derived output under the grant the host names, at
 //! `.nvstx-derived/cp-002/<request key>/v<seq>.inventory.jsonl`. Every refusal is an author error and writes nothing:
 //! an inventory is never partial. A snapshot that expires mid-read (`ERR_SNAPSHOT_EXPIRED`) fails the job, which the
@@ -84,7 +85,7 @@ fn read_inventory(job: &JobHandle) -> Result<String, Reason> {
         for r in &rows {
             let Some(line) = line(r) else {
                 let _ = snap.close();
-                return Err(Reason::new("an object key is not UTF-8"));
+                return Err(Reason::new("an object key or ETag is not UTF-8"));
             };
             if body.len().saturating_add(line.len()) > INVENTORY_MAX {
                 let _ = snap.close();
@@ -111,15 +112,19 @@ fn output_key(key: &str, seq: u64) -> Vec<u8> {
     format!("{GENERATED_PREFIX}{OUTPUT_DIR}{key}/v{seq}{OUTPUT_SUFFIX}").into_bytes()
 }
 
-/// One object's line (members in RFC 8785 order), or `None` for a key that is not UTF-8.
+/// One object's line (members in RFC 8785 order), or `None` for a key or ETag that is not UTF-8. The host's ETag is the
+/// S3 ETag text (`"` + lower-case hex + `"`, `-N` for a multipart object); its one surrounding pair of quotes is dropped.
 fn line(r: &CatalogEntry) -> Option<String> {
     let key = std::str::from_utf8(&r.key).ok()?;
     let mut out = String::with_capacity(key.len() + 128);
-    out.push_str("{\"etag\":\"");
-    for b in &r.etag {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out.push_str("\",\"key\":");
+    let etag = std::str::from_utf8(&r.etag).ok()?;
+    let etag = etag
+        .strip_prefix('"')
+        .and_then(|e| e.strip_suffix('"'))
+        .unwrap_or(etag);
+    out.push_str("{\"etag\":");
+    push_string(&mut out, etag);
+    out.push_str(",\"key\":");
     push_string(&mut out, key);
     out.push_str(",\"last_modified_ns\":");
     out.push_str(&r.last_modified_ns.to_string());
@@ -157,23 +162,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_a_line_is_one_jcs_object_with_the_etag_in_hex() {
+    fn unit_a_line_is_one_jcs_object_with_the_s3_etag_text() {
         let r = CatalogEntry {
             key: "a \"b\"/c.txt".as_bytes().to_vec(),
             size: 42,
-            etag: vec![0xab, 0x01],
+            etag: b"\"d41d8cd98f00b204e9800998ecf8427e\"".to_vec(),
             last_modified_ns: 1_700_000_000_000_000_000,
             storage_class: 0,
         };
         assert_eq!(
             line(&r).unwrap(),
-            "{\"etag\":\"ab01\",\"key\":\"a \\\"b\\\"/c.txt\",\"last_modified_ns\":1700000000000000000,\"size\":42,\"storage_class\":0}\n"
+            "{\"etag\":\"d41d8cd98f00b204e9800998ecf8427e\",\"key\":\"a \\\"b\\\"/c.txt\",\"last_modified_ns\":1700000000000000000,\"size\":42,\"storage_class\":0}\n"
+        );
+        let multipart = CatalogEntry {
+            etag: b"\"9b2cf535f27731c974343645a3985328-3\"".to_vec(),
+            ..r.clone()
+        };
+        assert!(
+            line(&multipart)
+                .unwrap()
+                .starts_with("{\"etag\":\"9b2cf535f27731c974343645a3985328-3\",\"key\"")
         );
         let bad = CatalogEntry {
             key: vec![0xff],
-            ..r
+            ..r.clone()
         };
         assert!(line(&bad).is_none());
+        let bad_etag = CatalogEntry {
+            etag: vec![0xff],
+            ..r
+        };
+        assert!(line(&bad_etag).is_none());
     }
 
     #[test]
