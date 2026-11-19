@@ -701,7 +701,7 @@ async fn boot(m: &mut Meter, c: &Ctx, card: &Card, agent: &Arc<CertifiedKey>) ->
     let mut readers = vec![("agent", Arc::clone(agent))];
     let mut held = Vec::new();
     for role in SERVICE_ROLES {
-        // SEAM-13: a fresh key per issuance
+        // A fresh service key per issuance, as SEAM-13 requires.
         let key = ServiceKey::new();
         let (decision, leaf) = service_admission(m, c, card, agent, role, &key, &device).await;
         readers.push((role.1, key.certified(&leaf)));
