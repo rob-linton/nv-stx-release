@@ -196,9 +196,14 @@ fn the_committed_map_reads_open_and_no_row_passes_before_its_clause_review() {
         .map(|k| rep["counts"][k].as_u64().unwrap())
         .sum();
     assert_eq!(total, 15);
-    // every link is a record's own declaration of one step: Partial until a reviewer confirms the clauses
-    assert_eq!(rep["counts"]["Pass"], 0);
-    assert_eq!(row(&rep, "EX-D0-02")["result"], "Partial");
+    // every link is a record's own declaration of one step: Partial until a reviewer confirms the clauses. The one
+    // Pass is EX-D0-02, whose card half every clause covers after nv-stx's non-author review (19 Nov 2026)
+    assert_eq!(rep["counts"]["Pass"], 1);
+    assert_eq!(row(&rep, "EX-D0-02")["result"], "Pass");
+    assert_eq!(row(&rep, "EX-D0-02")["halves"][0]["result"], "Partial");
+    assert_eq!(row(&rep, "EX-D0-02")["halves"][1]["result"], "Pass");
+    // the counted task 6 fit stays Partial until its own clause review (`missing` names it)
+    assert_eq!(row(&rep, "EX-D0-12")["result"], "Partial");
     // the EX-D0-02 r1 enable failure is shown as superseded, never dropped
     assert_eq!(
         row(&rep, "EX-D0-02")["superseded"][0]["path"],
