@@ -84,6 +84,9 @@ fn code(e: &NvStxError) -> ErrorCode {
     e.code()
 }
 
+/// Segment IDs `test_id(0x5B, n)`. Every store counts from its own start, so two stores starting at 0 seal the same IDs
+/// (the direct/buffered comparisons rely on it). A test that arms a failpoint keyed by its segment starts its store in
+/// [`FAILPOINT_IDS`] instead (see [`sealed_three_at`]).
 struct Counter(AtomicU64);
 impl SegmentIdSource for Counter {
     fn segment_id(&self) -> Result<[u8; 16], NvStxError> {
@@ -4410,6 +4413,14 @@ fn ct_pf_19_scrub_reports_exactly_the_corrupt_record_of_a_sealed_segment() {
     }
 }
 
+/// The segment-ID range of a store whose test arms a failpoint keyed by its segment: no other store in this binary
+/// counts from here. The failpoint registry is process-global and keyed by that ID, so with the default start (0)
+/// `s44_scrub_reports_eio_...`'s armed `pf.scrub.read_eio` fired in the concurrent
+/// `s44_scrub_reports_a_bad_segment_header_...`, which sealed the same ID (arm-main-red, 19 Nov s44_scrub failpoint
+/// collision).
+#[cfg(all(feature = "object-meta", feature = "failpoints"))]
+const FAILPOINT_IDS: u64 = 0xF417 << 32;
+
 /// S4.4 slice 3: three records (3 blocks + 100 B each) in one segment of `pool`, sealed.
 #[cfg(feature = "object-meta")]
 fn sealed_three(
@@ -4419,7 +4430,24 @@ fn sealed_three(
     StoreScope,
     Vec<nv_stx_encoded_store::receipt::DurabilityReceipt>,
 ) {
-    let st = store(pool);
+    sealed_three_at(pool, 0)
+}
+
+/// [`sealed_three`] over a store whose segment IDs count from `first`.
+#[cfg(feature = "object-meta")]
+fn sealed_three_at(
+    pool: &Pool,
+    first: u64,
+) -> (
+    XfsStore,
+    StoreScope,
+    Vec<nv_stx_encoded_store::receipt::DurabilityReceipt>,
+) {
+    let st = store_with(
+        pool,
+        Arc::new(Counter(AtomicU64::new(first))),
+        Arc::new(RawCodes),
+    );
     let sc = scope(&OWNER, rw());
     let tlvs = [profile_context()];
     let ps: Vec<Vec<u8>> = (0..3).map(|i| pattern(70 + i, 3 * 4096 + 100)).collect();
@@ -4511,7 +4539,8 @@ fn s44_scrub_reports_nothing_for_a_segment_whose_header_never_became_durable() {
 fn s44_scrub_reports_eio_and_nothing_for_a_file_replaced_under_the_walk() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
     let pool = pool_with(AllocationState::Active);
-    let (st, sc, rs) = sealed_three(&pool);
+    // its own segment IDs: the armed failpoint and recheck hooks are keyed by the segment (FAILPOINT_IDS)
+    let (st, sc, rs) = sealed_three_at(&pool, FAILPOINT_IDS);
     let seg = rs[0].locator.segment_id;
     failpoints::arm(seg, Failpoint::ScrubReadEio, 2);
     let v = st.verify_segment_blocking(&sc, &seg).unwrap();
@@ -4672,4 +4701,28 @@ fn rewrite_record_repairs_only_a_lost_copy_keeping_its_identity() {
     assert_eq!(lost.copy.record_id, receipts[1].record_id);
     assert_ne!(lost.copy.locator.segment_id, receipts[1].locator.segment_id);
     assert_eq!(read_all(&st, &sc, &lost.copy), b);
+}
+
+/// Test isolation (arm-main-red, 19 Nov s44_scrub failpoint collision): two stores in this binary never seal the same
+/// segment ID, so a failpoint armed for one test's segment cannot fire in another test running at the same time.
+/// - DENY: a `pf.scrub.read_eio` hit armed for store A's segment leaves store B's clean segment whole (3, 0, false) and
+///   is still there for A. Before the fix both stores sealed `test_id(0x5B, 1)` and B's verify spent A's hit:
+///   (0, 1, false) with `PF_IO`, and A's armed hit was gone.
+#[cfg(all(feature = "object-meta", feature = "failpoints"))]
+#[test]
+fn s44_a_failpoint_armed_for_one_tests_segment_never_fires_in_another() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    // A: a failpoint test's store (its own slot in FAILPOINT_IDS, apart from s44_scrub_reports_eio_...'s); B: a default
+    // store, as every other test in this binary uses
+    let pool_a = pool_with(AllocationState::Active);
+    let (_st_a, _sc_a, rs_a) = sealed_three_at(&pool_a, FAILPOINT_IDS + (1 << 16));
+    let pool_b = pool_with(AllocationState::Active);
+    let (st_b, sc_b, rs_b) = sealed_three(&pool_b);
+    let (seg_a, seg_b) = (rs_a[0].locator.segment_id, rs_b[0].locator.segment_id);
+    assert_ne!(seg_a, seg_b);
+    failpoints::arm(seg_a, Failpoint::ScrubReadEio, 1);
+    let v = st_b.verify_segment_blocking(&sc_b, &seg_b).unwrap();
+    assert_eq!((v.records_ok, v.corrupt.len(), v.changed), (3, 0, false));
+    assert_eq!(failpoints::remaining(seg_a, Failpoint::ScrubReadEio), 1);
+    failpoints::disarm(seg_a);
 }

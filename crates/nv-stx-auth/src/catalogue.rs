@@ -50,6 +50,14 @@ pub const ACTION_NAMESPACE_METRICS_GET: &str = "mgmt:namespaces.observability.me
 /// ([`crate::rbac::Grounds::ImplicitSystemRoot`]).
 pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.read";
 
+/// (S5.8 slice 2; nv-stx7's SEAM-14 owner ruling, 16 November 2026: §3.9 L1372 "ingress", the §3.22 route row
+/// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group write (`PUT
+/// S/ingress-groups/{ingress_group_id}`): scope System, system-only, held by the built-in `system.infrastructure-admin`
+/// ALONE (ruling (a): never `system.read-only`, whose `*.get`/`*.list` it is not, nor any tenant or namespace role). Its
+/// write authority is the evaluator's sealed allow on a binding (`SystemWriteAllow`), so the system-home root's implicit
+/// grant, which names no binding, never writes.
+pub const ACTION_SYSTEM_INGRESS_GROUPS_WRITE: &str = "mgmt:system.ingress_groups.write";
+
 /// (S4.2-B, WP-D3-02 task 5; SEAM-21 §3.5 INV-ADM-19, SEAM-14 INV-AUZ-59: super administrators set tenant ceilings)
 /// A tenant's limits change, `PATCH /v1/tenants/{tenant_id}/limits`: `mgmt:` + SEAM-17 `tenants.limits.update`. Scope
 /// System, system-only (a tenant-home principal, its tenant's root included, never holds it, INV-AUZ-17). Held by the
@@ -164,6 +172,16 @@ pub static ACTIONS: &[ActionRow] = &[
     },
     ActionRow {
         id: ACTION_SYSTEM_INGRESS_GROUPS_READ,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S5.8 slice 2) the read's fields (no reason, assurance 1: nv-stx7's ruling (c), the evaluation stays as slice 1's)
+    ActionRow {
+        id: ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
         scope_kind: ScopeKind::System,
         system_only: true,
         requires_reason: false,
@@ -287,7 +305,11 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "system.infrastructure-admin",
         scope_kind: ScopeKind::System,
         system_only: true,
-        actions: &[ACTION_SYSTEM_INGRESS_GROUPS_READ],
+        // (S5.8 slice 2) plus the ingress-group write, to this role alone (nv-stx7's ruling (a))
+        actions: &[
+            ACTION_SYSTEM_INGRESS_GROUPS_READ,
+            ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
+        ],
         never_combined_with: &[],
     },
     // (S4.2-B) the tenant limits change only, for now; the role's other §3.9 areas join route by route. Management only:

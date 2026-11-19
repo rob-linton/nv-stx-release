@@ -1041,11 +1041,31 @@ pub(crate) const COMMANDS: &[Command] = &[
         "development.explain",
         &["development", "explain"],
         &[
-            Arg::req("--request", "request_id"),
+            Arg::opt("--request", "request_id").cond(),
+            Arg::opt("--job", "processing_job_id").cond(),
             Arg::req("--mount", "path"),
         ],
-        "A request's causal explanation, read from the local span spools (no route).",
-    ),
+        "A request's causal explanation (--request), or a processing job's attempts and origin request (--job), \
+         read from the local span spools (no route).",
+    )
+    .ex(&[
+        &[
+            "development",
+            "explain",
+            "--request",
+            "rq_0123456789abcdefghijklmnop",
+            "--mount",
+            "/var/tmp/nv-stxctl-example",
+        ],
+        &[
+            "development",
+            "explain",
+            "--job",
+            "jb_00000000000000000000000001",
+            "--mount",
+            "/var/tmp/nv-stxctl-example",
+        ],
+    ]),
     offline(
         "development.traces",
         &["development", "traces"],
@@ -1088,6 +1108,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         &["core", "disable"],
         &[],
         "Disables the core's units (root on the card; no route).",
+    ),
+    // S5.3 (WP-D4-03 task 2): SEAM-19 §3.15's target-independent steps over one .nvx, the console precheck path
+    offline(
+        "package.verify",
+        &["package", "verify"],
+        &[
+            Arg::pos("path"),
+            Arg::req("--trust-policy", "path"),
+            Arg::opt("--trust-timestamp", "path"),
+            OUTPUT,
+        ],
+        "Verifies a signed .nvx against a trust policy, offline (no node, no route): the signature, provenance, \
+         freshness and anti-rollback steps in production mode; steps 5-8 need a target and are left to the card.",
     ),
     local(
         MgmtLocal,
@@ -2457,6 +2490,11 @@ pub(crate) const VALUES: &[Value] = &[
         "a principal ID (pr_…)",
         "pr_0000000000000000000000000z",
     ),
+    v(
+        "processing_job_id",
+        "a processing job ID (jb_ and 26 of [0-9a-z]): a hook delivery job",
+        "jb_00000000000000000000000001",
+    ),
     v("profile", "a profile name", "lab"),
     v(
         "profile_install",
@@ -2676,6 +2714,18 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "namespaces.buckets.plugin_bindings.create",
         "PluginBindingCreated",
     ),
+    (
+        "namespaces.buckets.plugin_bindings.enable",
+        "PluginBindingChanged",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.disable",
+        "PluginBindingChanged",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.get",
+        "PluginBindingView",
+    ),
     ("namespaces.buckets.version_counts.get", "VersionCounts"),
     (
         "namespaces.security_profile.update",
@@ -2710,6 +2760,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.ingress_groups.frontend_config",
         "FrontendConfigView",
     ),
+    ("system.ingress_groups.update", "IngressGroupView"),
     ("system.membership.get", "MembershipView"),
     ("system.membership.members.declare", "MembershipDeclared"),
     ("system.membership.members.drain", "MembershipMemberChanged"),

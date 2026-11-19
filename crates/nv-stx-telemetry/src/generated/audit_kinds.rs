@@ -130,6 +130,9 @@ pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 /// `mgt.system.role_binding_created` (owner SEAM-17).
 pub const MGT_SYSTEM_ROLE_BINDING_CREATED: u32 = 0x0007_0019;
 
+/// `mgt.system.ingress_group_updated` (owner SEAM-17).
+pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
+
 /// `mgt.namespace.key_rewrap_step` (owner SEAM-17).
 pub const MGT_NAMESPACE_KEY_REWRAP_STEP: u32 = 0x0007_001E;
 
@@ -171,6 +174,12 @@ pub const EXT_BINDING_CREATED: u32 = 0x0008_000C;
 
 /// `ext.tenant_installation.created` (owner SEAM-16).
 pub const EXT_TENANT_INSTALLATION_CREATED: u32 = 0x0008_000D;
+
+/// `ext.binding.enabled` (owner SEAM-16).
+pub const EXT_BINDING_ENABLED: u32 = 0x0008_000E;
+
+/// `ext.binding.disabled` (owner SEAM-16).
+pub const EXT_BINDING_DISABLED: u32 = 0x0008_000F;
 
 /// `ext.installation.installed` (owner SEAM-16).
 pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
@@ -707,6 +716,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: MGT_SYSTEM_INGRESS_GROUP_UPDATED,
+        name: "mgt.system.ingress_group_updated",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtSystemIngressGroupUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
         code: MGT_NAMESPACE_KEY_REWRAP_STEP,
         name: "mgt.namespace.key_rewrap_step",
         streams: &[Stream::Namespace],
@@ -829,6 +847,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Administrative],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtTenantInstallationCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_BINDING_ENABLED,
+        name: "ext.binding.enabled",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingEnabled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_BINDING_DISABLED,
+        name: "ext.binding.disabled",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingDisabled",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },

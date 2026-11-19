@@ -311,7 +311,7 @@ fn sdk_abi(text: &str) -> Result<String, Failure> {
 
 /// Runs the full `pack --dir` form: check, build, assemble, self-verify, write.
 pub(crate) fn run_pack(b: &BuildArgs, o: &PackOpts) -> Result<Value, Failure> {
-    crate::build::check_target(&b.target)?; // Q6, before anything is read or built
+    crate::build::check_target(&b.target, b.deployment_profile.as_deref())?; // Q6, before anything is read or built
     let dir = std::fs::canonicalize(&b.dir).map_err(|e| Failure::io(&b.dir, &e))?;
     let (name, _) = crate::build::identity(&dir)?; // Q4
     let text = String::from_utf8(read(&dir, "nv-stx-plugin.toml")?)
@@ -574,6 +574,57 @@ mod tests {
         // a record profile outside the enum, or not a string, never packs
         assert!(assemble("demo", &bin, &with(json!("dpu")), EMPTY_INV, &c).is_err());
         assert!(assemble("demo", &bin, &with(json!(1)), EMPTY_INV, &c).is_err());
+    }
+
+    /// An x86_64 generic-host plugin (D35 item 2, generic x86 production): the record of an x86_64-native build packs
+    /// a package that an x86_64 generic host's verifier admits (the loader and `e_machine` keyed by the triple, SEAM-19
+    /// 0.16 §3.28.2), and an aarch64 package is still refused on that host at step 5.
+    #[test]
+    fn an_x86_64_generic_host_record_packs_a_plugin_an_x86_64_host_admits() {
+        let mut bin = elf();
+        bin[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        let c = checked("demo");
+        let mut r: Value = serde_json::from_slice(&record("demo", &bin)).unwrap();
+        r["target"] = json!(crate::build::GENERIC_X86_TARGET);
+        r["deployment_profile"] = json!("generic-host");
+        r["cpu_baseline"] = json!("fxsr,sse,sse2");
+        r["toolchain"]["host"] = json!("x86_64-unknown-linux-gnu");
+        r["builder"]["kind"] = json!("x86_64-native");
+        r["binary"]["elf_machine"] = json!("X86_64");
+        let pkg = assemble(
+            "demo",
+            &bin,
+            &serde_json::to_vec(&r).unwrap(),
+            EMPTY_INV,
+            &c,
+        )
+        .unwrap();
+        assert_eq!(pkg.manifest.target.triple, "x86_64-unknown-linux-gnu");
+        // the record's comma-joined baseline (`rustc --print cfg` on x86_64) is one manifest feature each
+        assert_eq!(pkg.manifest.target.cpu_features, ["fxsr", "sse", "sse2"]);
+        let (bytes, digest, m) = bytes_of(pkg);
+        let x86 = crate::declared_platform(&m);
+        assert_eq!(x86.triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(x86.host_class.as_deref(), Some("generic-x86_64-nvme"));
+        // ALLOW: the x86_64 generic host admits the x86_64 package, steps 2-14
+        assert_eq!(verify_on(&bytes, digest, &x86), Ok(()));
+        // DENY: an aarch64 generic-host package is refused on the same x86_64 host (verify.rs step 5: triple)
+        let mut a: Value = serde_json::from_slice(&record("demo", &elf())).unwrap();
+        a["deployment_profile"] = json!("generic-host");
+        let arm = assemble(
+            "demo",
+            &elf(),
+            &serde_json::to_vec(&a).unwrap(),
+            EMPTY_INV,
+            &c,
+        )
+        .unwrap();
+        let (abytes, adigest, am) = bytes_of(arm);
+        assert_eq!(verify(&abytes, adigest, &am), Ok(())); // admissible on its own aarch64 host
+        assert_eq!(
+            verify_on(&abytes, adigest, &x86),
+            Err(DepCode::TargetMismatch)
+        );
     }
 
     /// `verify` against a given node platform instead of the manifest's own.

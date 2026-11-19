@@ -273,3 +273,127 @@ fn a_forwarded_default_decodes_only_through_the_record_rules() {
     no_sd.security_domain_id.clear();
     assert!(malformed(&no_sd.encode_to_vec()));
 }
+
+/// S4.8 task 3: the built-in CP-010 compression default as a body (the value the `compression-builtin-v2.hex` and
+/// `update-compression-builtin.hex` fixtures lay by hand).
+fn builtin_compression() -> CompressionDefaultBody {
+    CompressionDefaultBody::of(&Selection::Selected(
+        CodecSelection::new(
+            nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+            nv_stx_types::profile::BUILTIN_CP010_CODEC,
+        )
+        .unwrap(),
+    ))
+}
+
+fn none_encryption() -> EncryptionDefaultBody {
+    EncryptionDefaultBody {
+        kind: ENCRYPTION_KIND_NONE,
+        ..EncryptionDefaultBody::default()
+    }
+}
+
+/// S4.8 task 3 ALLOW: field 2 decodes to the built-in selection and re-encodes byte for byte against the independent
+/// encoder; a body written before the field (every earlier fixture) reads as compression none.
+#[test]
+fn s48_golden_compression_default_round_trips_and_pre_field_bodies_read_none() {
+    let bytes = fixture("compression-builtin-v2.hex");
+    let built = NamespaceSecurityProfile::new(2, Some(none_encryption()), NONE)
+        .with_compression(Some(builtin_compression()));
+    let got: NamespaceSecurityProfile = decode_body(&bytes).unwrap();
+    assert_eq!(got, built);
+    assert_eq!(encode_body(&built).unwrap(), bytes);
+    let Selection::Selected(c) = got.compression_default().unwrap() else {
+        panic!("a selected compression default decoded as none")
+    };
+    assert_eq!(c.provider(), &nv_stx_types::profile::BUILTIN_CP010_PROVIDER);
+    assert_eq!(c.codec(), nv_stx_types::profile::BUILTIN_CP010_CODEC);
+    for name in ["none-v1.hex", "selected-v2.hex", "mvp-none-v1.hex"] {
+        let got: NamespaceSecurityProfile = decode_body(&fixture(name)).unwrap();
+        assert_eq!(
+            got.compression_default().unwrap(),
+            Selection::None,
+            "{name}"
+        );
+    }
+    // an explicit none is written as kind 1 and reads as none
+    let none = NamespaceSecurityProfile::new(2, Some(none_encryption()), NONE)
+        .with_compression(Some(CompressionDefaultBody::of(&Selection::None)));
+    let back: NamespaceSecurityProfile = decode_body(&encode_body(&none).unwrap()).unwrap();
+    assert_eq!(back.compression_default().unwrap(), Selection::None);
+}
+
+/// S4.8 task 3 DENY: every compression default the rules refuse fails the record on both paths (never read as none):
+/// kind 0 and an unknown kind, a none with selection fields, a selected default without its provider or with a
+/// zero ID, and a codec SEAM-02 does not admit (lz4 version 4, compression `none` 0x0101 as a "codec").
+#[test]
+fn s48_a_refused_compression_default_fails_the_record() {
+    let edits: [fn(&mut CompressionDefaultBody); 7] = [
+        |c| c.kind = 0,
+        |c| c.kind = 3,
+        |c| {
+            c.kind = COMPRESSION_KIND_NONE;
+        },
+        |c| c.provider = None,
+        |c| c.provider.as_mut().unwrap().package = vec![0; 16],
+        |c| c.codec_version = 4,
+        |c| {
+            c.codec_code = 0x0101;
+            c.codec_version = 1;
+        },
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let mut c = builtin_compression();
+        edit(&mut c);
+        let p = NamespaceSecurityProfile::new(2, Some(none_encryption()), NONE)
+            .with_compression(Some(c));
+        assert!(refused(&p), "edit {i}");
+    }
+}
+
+/// S4.8 task 3: the forwarded update's two forms. ALLOW: the fixture laid by the independent encoder decodes to the
+/// built-in selection and [`DefaultsUpdate::encode`] lays the same bytes; an update naming no compression is the
+/// encryption default's own encoding, byte for byte (the form before the field). DENY: a NamespaceDefaults naming one
+/// field only, a non-canonical body, garbage, and a refused compression default.
+#[test]
+fn s48_a_forwarded_defaults_update_decodes_only_in_its_two_forms() {
+    use prost::Message;
+    let bytes = fixture("update-compression-builtin.hex");
+    let want = DefaultsUpdate {
+        encryption: none_encryption(),
+        compression: Some(builtin_compression()),
+    };
+    assert_eq!(decode_defaults_update(&bytes).unwrap(), want);
+    assert_eq!(want.encode(), bytes);
+    let legacy = DefaultsUpdate::from(none_encryption());
+    assert_eq!(legacy.encode(), none_encryption().encode_to_vec());
+    assert_eq!(decode_defaults_update(&legacy.encode()).unwrap(), legacy);
+    let malformed = |b: &[u8]| {
+        matches!(
+            decode_defaults_update(b),
+            Err(MdCodecError::ValueMalformed(_))
+        )
+    };
+    let only = |e: Option<EncryptionDefaultBody>, c: Option<CompressionDefaultBody>| {
+        NamespaceDefaults {
+            encryption: e,
+            compression: c,
+        }
+        .encode_to_vec()
+    };
+    assert!(malformed(&only(Some(none_encryption()), None)));
+    assert!(malformed(&only(None, Some(builtin_compression()))));
+    let mut trailing = bytes.clone();
+    trailing.extend_from_slice(&[0x98, 0x06, 0x01]);
+    assert!(malformed(&trailing));
+    assert!(malformed(&[0xff, 0xff, 0xff]));
+    let mut bad = builtin_compression();
+    bad.codec_version = 9;
+    assert!(malformed(
+        &DefaultsUpdate {
+            encryption: none_encryption(),
+            compression: Some(bad),
+        }
+        .encode()
+    ));
+}

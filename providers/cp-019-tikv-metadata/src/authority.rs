@@ -115,13 +115,10 @@ use nv_stx_metadata::value::{
 use nv_stx_types::generation::NamespaceEpoch;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
-#[cfg(any(test, feature = "test-doubles", feature = "bed-config-source"))]
-use tikv_client::Transaction;
-use tikv_client::{CheckLevel, TimestampExt, TransactionClient, TransactionOptions};
+use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
 
-/// The most IndexDefinition rewrites one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`];
-/// inside SEAM-03's 256 mutations, INV-MD-08).
-#[cfg(feature = "bed-config-source")]
+/// The most keys one start-time transaction holds (the bed's `TikvAuthority::bed_rewrite_index_definitions` and every
+/// build's [`TikvAuthority::register_outbox_consumer`]; inside SEAM-03's 256 mutations, INV-MD-08).
 pub const START_REWRITE_BATCH: usize = 128;
 
 /// One transaction's part of [`TikvAuthority::bed_rewrite_index_definitions`]: each key of `chunk` read locked, judged
@@ -173,9 +170,8 @@ async fn rewrite_chunk(
     Ok(n)
 }
 
-/// One transaction's part of [`TikvAuthority::bed_register_outbox_consumer`]: each consumer row of `chunk` read
+/// One transaction's part of [`TikvAuthority::register_outbox_consumer`]: each consumer row of `chunk` read
 /// locked and judged by `consumer_registration`; an absent one is written at revision 1. Returns how many it wrote.
-#[cfg(feature = "bed-config-source")]
 async fn register_chunk(
     txn: &mut Transaction,
     scope: &NamespaceScope,
@@ -1109,6 +1105,11 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         // SEAM-03 INV-MD-05: a system administrative value's owner is all-zero, which the read path checks against
         // the key header (`value::check_ownership`)
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
+            ([0u8; 16], [0u8; 16])
+        }
+        // SEAM-03 INV-MD-05: (S5.8 slice 2) an infrastructure value (the IngressGroup 0x0B the write scope puts) is owned
+        // by no tenant: all-zero, as `encode_ingress_group_record` stamps it
+        (DomainClass::Infrastructure, None, None) if R::DOMAIN == DomainClass::Infrastructure => {
             ([0u8; 16], [0u8; 16])
         }
         // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
@@ -4126,10 +4127,11 @@ impl TikvAuthority {
         Ok(rewritten)
     }
 
-    /// BED ONLY (WP-D3-02 task 2): registers `consumer_id` for `classes` in every outbox partition of `scope`
-    /// (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A storage node runs it once at
-    /// its start, beside [`Self::bed_rewrite_index_definitions`], for the consumers whose events must be retained before
-    /// their reader first runs (`cp023.metering`). The rule is `nv_stx_metadata::authority::consumer_registration`, the
+    /// WP-D3-02 task 2 (every build since S4.19): registers `consumer_id` for `classes` in every outbox partition of
+    /// `scope` (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A storage node runs it
+    /// once at its start, before it serves (a bed node beside `bed_rewrite_index_definitions`, a product node for the
+    /// signed catalog's namespaces), for the consumers whose events must be retained before their reader first runs
+    /// (`cp023.metering`). The rule is `nv_stx_metadata::authority::consumer_registration`, the
     /// one `GuardedTxn::register_outbox_consumer` applies: an absent row is written at revision 1 (cursor 0, fence 1), a
     /// row of the same classes is kept (its cursor and fence are never reset), a row of other classes is `MD_CONFLICT`.
     /// The rows commit in pessimistic transactions of at most [`START_REWRITE_BATCH`] keys (INV-MD-08), each read locked
@@ -4139,8 +4141,7 @@ impl TikvAuthority {
     /// # Errors
     /// The key codec's refusal of `scope` or `consumer_id`; `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row that does not
     /// decode; the broker lease's refusal; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_register_outbox_consumer(
+    pub async fn register_outbox_consumer(
         &self,
         scope: &NamespaceScope,
         consumer_id: &str,
@@ -4288,6 +4289,11 @@ pub struct TikvTxn<'a> {
     /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked before every typed get, range read,
     /// put and delete and before the marker; it restricts only the two outbox-grant purposes.
     gate: ScopeGate,
+    /// (S5.8 slice 2; nv-stx5's ruling (A): two scopes, one transaction) The joined administrative audit scope and its
+    /// own gate ([`GuardedTxn::join_admin_audit`]): the T2 audit families `0x20`-`0x22` are built, gated and decoded
+    /// under it; every other family under `scope`. `None` until joined. Boxed: every transaction's future carries this
+    /// field, and only the one write that joins an audit scope fills it.
+    audit: Option<Box<(MetadataScope, ScopeGate)>>,
     buf: WriteBuffer,
     /// Keys `Guard::NoWriterLock` requires absent, and (S4.6 slice 3) the keys `Guard::WriterLockHeld` requires held by
     /// the publisher: locked and checked in `apply`'s one batch, with no write.
@@ -4449,6 +4455,7 @@ impl MetadataAuthority for TikvAuthority {
                 .with_x_at(t),
             scope: scope.clone(),
             gate,
+            audit: None,
             buf: WriteBuffer::new(&opts),
             absent: Vec::new(),
             held: std::collections::HashMap::new(),
@@ -4749,17 +4756,42 @@ impl TikvTxn<'_> {
         }
     }
 
+    /// (S5.8 slice 2) Whether `R` is built, gated and decoded under the joined audit scope: a T2 audit family, once a
+    /// scope was joined ([`GuardedTxn::join_admin_audit`]).
+    fn audit_lane<R: Record>(&self) -> bool {
+        self.audit.is_some()
+            && nv_stx_metadata::admin_audit::is_admin_audit_family(R::DOMAIN, R::FAMILY)
+    }
+
+    /// The scope `R`'s keys are built and decoded under (`scope`, or the joined audit scope for its families).
+    fn scope_of<R: Record>(&self) -> &MetadataScope {
+        match self.audit.as_deref() {
+            Some((s, _)) if self.audit_lane::<R>() => s,
+            _ => &self.scope,
+        }
+    }
+
+    /// The gate `R`'s reads and writes pass (`gate`, or the joined audit scope's for its families).
+    fn gate_of<R: Record>(&mut self) -> &mut ScopeGate {
+        let lane = self.audit_lane::<R>();
+        match self.audit.as_deref_mut() {
+            Some((_, g)) if lane => g,
+            _ => &mut self.gate,
+        }
+    }
+
     async fn read<R: Record>(
         &mut self,
         k: &R::Key,
         lock: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
-        // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
-        let key = k.encode(&self.scope)?;
+        // SEAM-03 INV-MD-02: the key is built under this transaction's scope (S5.8 slice 2: or, for the T2 audit
+        // families, its joined audit scope), never from a caller's bytes
+        let key = k.encode(self.scope_of::<R>())?;
         // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
-        self.gate.get::<R>(&key)?;
+        self.gate_of::<R>().get::<R>(&key)?;
         let got = self.read_at::<R>(key.clone(), lock).await?;
-        self.gate.read::<R>(&key, got.as_ref());
+        self.gate_of::<R>().read::<R>(&key, got.as_ref());
         Ok(got)
     }
 
@@ -4769,7 +4801,7 @@ impl TikvTxn<'_> {
         lock: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
         let got = self.read_raw(key.clone(), lock).await?;
-        got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
+        got.map(|bytes| decode::<R>(self.scope_of::<R>(), &key, &bytes))
             .transpose()
     }
 
@@ -4970,11 +5002,11 @@ impl TikvTxn<'_> {
         v: Option<&R>,
         expect: Expect,
     ) -> Result<(), MdError> {
-        let key = k.encode(&self.scope)?;
+        let key = k.encode(self.scope_of::<R>())?;
         // SEAM-03 INV-MD-02: S6.25 (F) D3, every put and delete passes the purpose's family gate here, the one point
-        // `put`, `put_if_revision`, `delete` and `emit` share
+        // `put`, `put_if_revision`, `delete` and `emit` share (S5.8 slice 2: the joined audit scope's for its families)
         match v {
-            Some(v) => self.gate.put(
+            Some(v) => self.gate_of::<R>().put(
                 &key,
                 v,
                 match &expect {
@@ -4983,12 +5015,12 @@ impl TikvTxn<'_> {
                     Expect::Revision(r) => Some(Some(*r)),
                 },
             )?,
-            None => self.gate.delete::<R>(&key)?,
+            None => self.gate_of::<R>().delete::<R>(&key)?,
         }
         let (op, size) = match v {
             Some(v) => {
                 // §3.6.11 R9 (0.13): a writer never stores a body under a key other than the one it names
-                check_self_key(&self.scope, v, &key)?;
+                check_self_key(self.scope_of::<R>(), v, &key)?;
                 let mut body = Vec::new();
                 v.encode_body(&mut body)?;
                 let size = key.len().saturating_add(body.len());
@@ -4998,7 +5030,7 @@ impl TikvTxn<'_> {
                             required_caps: v.required_caps(),
                             // (S4.19 PR-A) the body's own version: an older one when it needs no newer field
                             schema_version: v.schema_version(),
-                            ..header_of::<R>(&self.scope)?
+                            ..header_of::<R>(self.scope_of::<R>())?
                         },
                         body,
                     },
@@ -5504,6 +5536,21 @@ impl GuardedTxn for TikvTxn<'_> {
         self.queue(m.key(), Some(m.body()), Expect::Absent)
     }
 
+    fn join_admin_audit(&mut self, audit: &MetadataScope) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S5.8 slice 2, nv-stx5's ruling (A)) only the AdminAudit scope built of this transaction's
+        // own system-authority scope joins it, once; its own gate then answers for the T2 audit families
+        if self.audit.is_some() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        MetadataScope::check_admin_audit_join(&self.scope, audit)?;
+        if audit.deadline().expired(Instant::now()) {
+            return Err(NvStxError::builder(md::MD_DEADLINE).build());
+        }
+        let gate = ScopeGate::new(audit)?;
+        self.audit = Some(Box::new((audit.clone(), gate)));
+        Ok(())
+    }
+
     async fn guard(&mut self, g: Guard) -> Result<(), MdError> {
         // S6.25 (F) D3: a guard's key enters the write set; refused under a grant scope
         self.gate.unchecked()?;
@@ -5859,10 +5906,13 @@ impl GuardedTxn for TikvTxn<'_> {
         partition: u16,
     ) -> Result<Option<(AdminAuditBatchKey, AdminAuditBatch)>, MdError> {
         // SEAM-03 INV-MD-07: one partition of this transaction's own Administrative 0x22 range, newest first, one row,
-        // read at the start timestamp (never locked: a stale read over-reports the T2 lag, so the bound fails closed)
-        let r = admin_audit_batch_range(&self.scope, partition)?;
+        // read at the start timestamp (never locked: a stale read over-reports the T2 lag, so the bound fails closed).
+        // (S5.8 slice 2) Under the joined audit scope when there is one
+        let scope = self.scope_of::<AdminAuditBatch>().clone();
+        let r = admin_audit_batch_range(&scope, partition)?;
         // SEAM-03 INV-MD-02: (S1.18 (C)) the purpose's family gate and its partition-prefix bound, before the store
-        self.gate.scan_range::<AdminAuditBatch>(&r)?;
+        self.gate_of::<AdminAuditBatch>()
+            .scan_range::<AdminAuditBatch>(&r)?;
         let mut pairs = self
             .txn
             .scan_reverse(r.start..r.end, 1)
@@ -5874,9 +5924,9 @@ impl GuardedTxn for TikvTxn<'_> {
         let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
         let k = Vec::<u8>::from(k);
         // SEAM-03 INV-MD-02: the key's header is proven to be the scope's before its tuple is parsed
-        let key = AdminAuditBatchKey::decode_under(&self.scope, &k)?;
+        let key = AdminAuditBatchKey::decode_under(&scope, &k)?;
         // SEAM-03 INV-MD-05: the §3.5 owner check before the body is released
-        let body = decode::<AdminAuditBatch>(&self.scope, &k, &v)?.record;
+        let body = decode::<AdminAuditBatch>(&scope, &k, &v)?.record;
         if key.partition != partition {
             return Err(
                 MdCodecError::ValueMalformed("admin audit batch row outside its range").into(),

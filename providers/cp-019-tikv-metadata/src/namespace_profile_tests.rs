@@ -1183,3 +1183,6 @@ mod namespace_authz;
 // S4.3 slices (a)+(b): the key-rewrap step's decision, admit and finish (purpose 48), on these fixtures
 #[path = "key_rewrap_tests.rs"]
 mod key_rewrap;
+// S4.8 task 3 slice B: the compression default, from the forwarded update to the new bucket's context
+#[path = "namespace_profile_compression_tests.rs"]
+mod compression;
