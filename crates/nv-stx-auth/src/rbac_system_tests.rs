@@ -408,7 +408,9 @@ fn s36_only_a_super_admin_binding_creates_a_tenant() {
 /// ID, grants nothing); a Revoked or expired super-admin binding; a super-admin binding at Tenant scope.
 #[test]
 fn s36_only_a_super_admin_binding_creates_a_namespace_in_a_tenant() {
-    let create: ActionId = crate::catalogue::ACTION_TENANTS_NAMESPACES_CREATE.parse().unwrap();
+    let create: ActionId = crate::catalogue::ACTION_TENANTS_NAMESPACES_CREATE
+        .parse()
+        .unwrap();
     let sup = |scope| HeldBinding {
         role: RoleId::from_bytes(crate::catalogue::ROLE_SYSTEM_SUPER_ADMIN).unwrap(),
         ..held(scope)
