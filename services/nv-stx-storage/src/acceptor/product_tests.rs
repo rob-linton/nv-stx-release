@@ -3285,18 +3285,23 @@ struct Ct12Live {
     /// Set by [`Ct12Exec`] once a later Dispatch waits on the lb, and once that wait ended with the session.
     waiting: Arc<AtomicBool>,
     cut: Arc<AtomicBool>,
+    /// With [`Ct12Exec::local`]: set by the test to let the held Dispatch answer.
+    release: Arc<AtomicBool>,
 }
 
 /// CT-ID-12's exec server: every Dispatch is counted and answered OK; with `wait`, every Dispatch after the first one
 /// first waits on the lb for one of its stream's events (`StreamIo::recv_event`, the wait a PUT takes for its windows),
-/// noting that it waits and whether the wait ended with the session instead.
+/// noting that it waits and whether the wait ended with the session instead. With `local`, every Dispatch after the first
+/// one instead works locally, never reading from the lb (a long CompleteMultipartUpload), until `release` is set.
 #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
 #[derive(Clone)]
 struct Ct12Exec {
     seen: Arc<ExecSeen>,
     wait: bool,
+    local: bool,
     waiting: Arc<AtomicBool>,
     cut: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
 }
 
 #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
@@ -3331,10 +3336,19 @@ impl super::ExecConn for Ct12Exec {
         io: &mut dyn crate::exec::route_put::StreamIo,
     ) -> proto::ResponseEnvelope {
         use std::sync::atomic::Ordering::SeqCst;
-        if self.seen.dispatched.fetch_add(1, SeqCst) > 0 && self.wait {
+        let later = self.seen.dispatched.fetch_add(1, SeqCst) > 0;
+        if later && self.wait {
             self.waiting.store(true, SeqCst);
             if io.recv_event().is_err() {
                 self.cut.store(true, SeqCst);
+            }
+        }
+        if later && self.local {
+            self.waiting.store(true, SeqCst);
+            // bounded: a test that never releases fails on its own wait, never hangs here
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !self.release.load(SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
         proto::ResponseEnvelope {
@@ -3354,6 +3368,11 @@ fn ct_id_12_dispatch() -> proto::Envelope {
 
 #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
 fn ct_id_12_live(tag: &str, wait: bool) -> Ct12Live {
+    ct_id_12_live_with(tag, wait, false)
+}
+
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+fn ct_id_12_live_with(tag: &str, wait: bool, local: bool) -> Ct12Live {
     let w = World::new(tag);
     let s = w.storage(&w.content());
     let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
@@ -3368,10 +3387,16 @@ fn ct_id_12_live(tag: &str, wait: bool) -> Ct12Live {
     let exec = Ct12Exec {
         seen: Arc::clone(&seen),
         wait,
+        local,
         waiting: Arc::new(AtomicBool::new(false)),
         cut: Arc::new(AtomicBool::new(false)),
+        release: Arc::new(AtomicBool::new(false)),
     };
-    let (waiting, cut) = (Arc::clone(&exec.waiting), Arc::clone(&exec.cut));
+    let (waiting, cut, release) = (
+        Arc::clone(&exec.waiting),
+        Arc::clone(&exec.cut),
+        Arc::clone(&exec.release),
+    );
     let ctx = Arc::new(
         crate::serve::product_process_ctx(
             ident,
@@ -3411,6 +3436,7 @@ fn ct_id_12_live(tag: &str, wait: bool) -> Ct12Live {
         seen,
         waiting,
         cut,
+        release,
     }
 }
 
@@ -3587,6 +3613,107 @@ fn ct_id_12_storage_cuts_a_dispatch_in_flight_when_its_lb_is_revoked() {
         live.cut.load(SeqCst),
         "DENY: the Dispatch's wait ended with the session"
     );
+    live.storage.join().unwrap();
+    let _ = fs::remove_dir_all(&live.w.dir);
+}
+
+/// Reads the revocation close CT-ID-12 expects on `sock`: GOAWAY `REVOKED` (4) naming `last` as the last accepted
+/// stream, SESSION_ERROR `FAILED` `ID_ADMISSION_REVOKED` (never a RESPONSE), then EOF.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+fn ct_id_12_expect_close(sock: &SeqpacketSocket, last: u64, what: &str) {
+    let (h, body) = ct_id_12_next(sock).unwrap_or_else(|| panic!("{what}: a GOAWAY"));
+    assert_eq!(h.frame_type(), FrameType::GoAway, "{what}: GOAWAY first");
+    let g = proto::GoAway::decode(body.as_slice()).unwrap();
+    assert_eq!(g.reason, 4, "{what}: SEAM-08 GOAWAY reason 4 REVOKED");
+    assert_eq!(g.last_accepted_stream, last, "{what}: the last accepted");
+    let (h, body) = ct_id_12_next(sock).unwrap_or_else(|| panic!("{what}: a SESSION_ERROR"));
+    assert_eq!(
+        h.frame_type(),
+        FrameType::SessionError,
+        "{what}: never the RESPONSE"
+    );
+    let e = proto::SessionError::decode(body.as_slice()).unwrap();
+    assert_eq!(e.status, nv_stx_rpc::status::RpcStatus::Failed.to_wire());
+    assert_eq!(
+        e.error.map_or(0, |s| s.code),
+        nv_stx_errors::id::ID_ADMISSION_REVOKED.get(),
+        "{what}: the revoked code"
+    );
+    assert!(ct_id_12_next(sock).is_none(), "{what}: EOF");
+}
+
+/// SEAM-13 CT-ID-12 (storage's half; INV-ID-11, review MED 2), DENY: an entry revoking storage's OWN node, applied by
+/// storage's feed mid-session, closes the live lb session within the budget `watch::WATCH_TICK` with no request of the
+/// lb to trigger it (storage fences itself; the lb's feed never applied the entry), and nothing more reaches the exec
+/// server. The ALLOW pair is `ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover` (another node's entry).
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn ct_id_12_storage_closes_its_live_sessions_when_its_own_decision_is_revoked() {
+    use nv_stx_identity::revocation::watch::WATCH_TICK;
+    let live = ct_id_12_live("ct-id-12-own", false);
+    let applied = std::time::Instant::now();
+    live.feed
+        .client
+        .test_enforce(&[revoke_node(STORAGE_NODE)])
+        .unwrap();
+    ct_id_12_expect_close(&live.lb_sock, 1, "DENY own");
+    // measured after the EOF too (the helper reads it), which follows the SESSION_ERROR at once
+    let took = applied.elapsed();
+    assert!(
+        took <= WATCH_TICK,
+        "DENY own: closed within the budget ({took:?} > {WATCH_TICK:?})"
+    );
+    assert!(
+        ct_id_12_ended_within(&live.storage, Duration::from_secs(5)),
+        "DENY own: storage's session ended on its own"
+    );
+    assert_eq!(
+        live.seen
+            .dispatched
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "DENY own: nothing after the revocation reached the exec server"
+    );
+    live.storage.join().unwrap();
+    let _ = fs::remove_dir_all(&live.w.dir);
+}
+
+/// SEAM-13 CT-ID-12 (storage's half; review MED 1), DENY with a Dispatch that never waits on the lb: the lb's second
+/// Dispatch (stream 3) works locally (a long CompleteMultipartUpload) when an entry revoking the lb's node is applied;
+/// once its work ends, its OK answer is never sent: the session closes at the answer instead (GOAWAY `REVOKED` naming
+/// stream 3, SESSION_ERROR `ID_ADMISSION_REVOKED`, EOF). The ALLOW pair is
+/// `ct_id_12_storage_keeps_a_live_session_the_entry_does_not_cover` (the same Dispatch answered OK).
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn ct_id_12_storage_never_answers_a_local_dispatch_after_its_lb_is_revoked() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let live = ct_id_12_live_with("ct-id-12-local", false, true);
+    send(
+        &live.lb_sock,
+        FrameType::Request,
+        END_STREAM,
+        3,
+        &ct_id_12_dispatch().encode_to_vec(),
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !live.waiting.load(SeqCst) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        live.waiting.load(SeqCst),
+        "harness: the Dispatch works locally"
+    );
+    live.feed
+        .client
+        .test_enforce(&[revoke_node(LB_NODE)])
+        .unwrap();
+    live.release.store(true, SeqCst);
+    ct_id_12_expect_close(&live.lb_sock, 3, "DENY local");
+    assert!(
+        ct_id_12_ended_within(&live.storage, Duration::from_secs(5)),
+        "DENY local: storage's session ended on its own"
+    );
+    assert_eq!(live.seen.dispatched.load(SeqCst), 2);
     live.storage.join().unwrap();
     let _ = fs::remove_dir_all(&live.w.dir);
 }

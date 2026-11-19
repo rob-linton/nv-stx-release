@@ -942,6 +942,8 @@ async fn close_revoked(conn: &mut Conn, gate: &super::PeerGate, open: usize) -> 
     tracing::warn!(
         side = "lb",
         peer = "storage",
+        // INV-ID-11: the lb's own decision revoked closes it too (the lb fences itself)
+        revoked = if gate.own_revoked() { "lb" } else { "storage" },
         peer_node = %super::hex(&d.node_id),
         peer_admission = %super::hex(&d.admission_id),
         peer_admission_generation = d.generation,
@@ -954,7 +956,9 @@ async fn close_revoked(conn: &mut Conn, gate: &super::PeerGate, open: usize) -> 
     let goaway = conn.session.start_drain(GoAwayReason::Revoked, now);
     let _ = conn.run_actions(goaway).await;
     conn.refuse_identity((
-        "storage's admission decision is revoked",
+        gate.check()
+            .err()
+            .unwrap_or("storage's admission decision is revoked"),
         super::registered(IdCode::AdmissionRevoked),
     ))
     .await

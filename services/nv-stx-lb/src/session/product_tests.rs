@@ -359,6 +359,7 @@ fn l2b_med2_a_revoked_storage_gets_no_request_on_its_established_session() {
     let gate = Arc::new(super::PeerGate {
         feed: Arc::clone(&feed),
         check: nv_stx_identity::revocation::watch::RevocationCheck::new(v.decision.clone()),
+        own: None,
         logged: std::sync::atomic::AtomicBool::new(false),
     });
     let (client, mut queue) = Client::test_gated(Arc::clone(&gate));
@@ -703,6 +704,59 @@ fn ct_id_12_lb_closes_a_live_session_whose_storage_decision_is_revoked() {
         r.meta.len(),
         1,
         "DENY: only the request before the revocation reached storage"
+    );
+}
+
+/// SEAM-13 CT-ID-12 (the lb's half; INV-ID-11, review MED 2), DENY: an entry revoking the lb's OWN node, applied by the
+/// lb's feed mid-session, closes the live storage session within the budget `watch::WATCH_TICK` with no request to
+/// trigger it (the lb fences itself; storage's feed never applied the entry): the task ends `Lost` with
+/// `ID_ADMISSION_REVOKED`, storage received GOAWAY then SESSION_ERROR `ID_ADMISSION_REVOKED`, and the next request on the
+/// session is refused `NotAdmitted` with nothing sent. The ALLOW pair is
+/// `ct_id_12_lb_keeps_a_live_session_the_entry_does_not_cover` (another node's entry).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn ct_id_12_lb_closes_its_live_sessions_when_its_own_decision_is_revoked() {
+    use super::streams::OpenError;
+    use super::{Held, SessionError};
+    use nv_stx_identity::revocation::watch::WATCH_TICK;
+    let r = ct_id_12_live("ct-id-12-lb-own", async |feed, client, mut task, _stop| {
+        let applied = std::time::Instant::now();
+        feed.client
+            .test_enforce(&[l2b_revoke_node(crate::admission::product_tests::LB_NODE)])
+            .unwrap();
+        let held = tokio::time::timeout(WATCH_TICK, &mut task)
+            .await
+            .unwrap_or_else(|_| panic!("DENY own: not closed within {WATCH_TICK:?}"));
+        let took = applied.elapsed();
+        assert!(
+            matches!(&held, Held::Lost(SessionError::Identity { code, .. }) if *code == registered(IdCode::AdmissionRevoked)),
+            "DENY own: closed as revoked: {held:?}"
+        );
+        assert!(took <= WATCH_TICK, "DENY own: {took:?}");
+        let next = client
+            .open_unary(
+                zeroize::Zeroizing::new(vec![0xA0]),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        assert!(
+            matches!(next, Err(OpenError::NotAdmitted)),
+            "DENY own: the next request is refused NotAdmitted"
+        );
+    });
+    assert!(r.goaway, "DENY own: storage received the GOAWAY: {r:?}");
+    assert_eq!(
+        r.lb_session_error,
+        Some((
+            nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+            nv_stx_errors::id::ID_ADMISSION_REVOKED.get()
+        )),
+        "DENY own: storage received the revoked code"
+    );
+    assert_eq!(
+        r.meta.len(),
+        1,
+        "DENY own: only the request before the revocation reached storage"
     );
 }
 

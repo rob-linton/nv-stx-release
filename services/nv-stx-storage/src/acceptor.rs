@@ -432,7 +432,23 @@ pub(crate) struct OwnDecision {
     not_after_ms: u64,
     /// Whether the agent served it (never a provisioned file).
     served: bool,
+    /// (CT-ID-12) The feed's revocation check of this decision, built with it ([`ExecAdmission::own_revoked`]); `None`
+    /// only for the unit tests' hand-built decisions.
+    revocation: OwnRevocation,
 }
+
+/// The revocation check of storage's own decision. Two are equal when they hold the same decision (the check's latch and
+/// cache are not part of the decision's identity).
+#[derive(Clone, Debug)]
+pub(crate) struct OwnRevocation(Option<Arc<RevocationCheck>>);
+
+impl PartialEq for OwnRevocation {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref().map(|c| c.decision()) == other.0.as_ref().map(|c| c.decision())
+    }
+}
+
+impl Eq for OwnRevocation {}
 
 impl core::fmt::Debug for OwnDecision {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -462,6 +478,7 @@ impl OwnDecision {
             issued_at_ms: c.issued_at_ms,
             not_after_ms: c.not_after_ms,
             served,
+            revocation: OwnRevocation(Some(Arc::new(RevocationCheck::new(v.decision.clone())))),
         })
     }
 
@@ -734,6 +751,7 @@ impl OwnAdmission {
                 issued_at_ms: 0,
                 not_after_ms: 0,
                 served: false,
+                revocation: OwnRevocation(None),
             })),
             peers: PeerTrust::bed(&signers),
             clock: bed_system_clock,
@@ -2766,9 +2784,14 @@ impl<S: Wire> Conn<S> {
     /// keepalive), at least every [`POLL_SLICE_MS`] while the thread waits on the lb, so the close follows the apply within
     /// that slice; the budget is `watch::WATCH_TICK` (1 s; SEAM-13 and SEAM-08 name no detection budget, see its
     /// documentation). Logged at warn with the side, the lb's node, its decision (admission id and generation) and the
-    /// session's lb instance; never a key or the decision's bytes.
+    /// session's lb instance; never a key or the decision's bytes. An entry revoking storage's own current decision
+    /// closes the session the same way (INV-ID-11: the affected role drains and fences itself, whatever the lb's feed
+    /// has applied), logged with `revoked = "storage"` and storage's own admission id and generation. Every send of a
+    /// Dispatch's answer or event looks too ([`send_terminal`], `send_event`), so a Dispatch that never waits on the lb
+    /// still answers nothing after the apply.
     fn close_if_revoked(&mut self, keys: &ReadyKeys) -> bool {
-        if !keys.admitted.peer_revoked() {
+        let peer = keys.admitted.peer_revoked();
+        if !peer && !keys.admitted.own_revoked() {
             return false;
         }
         // already closed here (a Dispatch cut mid-wait, then the Ready loop's next turn): nothing more is sent
@@ -2776,17 +2799,21 @@ impl<S: Wire> Conn<S> {
             return true;
         }
         let decision = keys.admitted.peer_decision().map(|d| &d.common);
+        let (own_admission, own_generation) = keys.admitted.own_generation();
         tracing::warn!(
             side = "storage",
             peer = "lb",
+            revoked = if peer { "lb" } else { "storage" },
             peer_node = %keys.lb_node.to_text(),
             peer_admission = %hex_id(decision.map_or(&[0; 16], |d| &d.admission_id)),
             peer_admission_generation = decision.map_or(0, |d| d.generation),
+            own_admission = %hex_id(&own_admission),
+            own_admission_generation = own_generation,
             lb_instance = %hex_id(&keys.lb.instance.instance_id),
             lb_instance_generation = keys.lb.instance.generation,
             code = IdCode::AdmissionRevoked.as_str(),
-            "the lb's admission decision of this session is revoked by the feed: GOAWAY REVOKED and the session is \
-             closed (CT-ID-12)"
+            "an admission decision of this session is revoked by the feed: GOAWAY REVOKED and the session is closed \
+             (CT-ID-12)"
         );
         let now = self.now();
         let goaway = self.session.start_drain(GoAwayReason::Revoked, now);
@@ -3127,12 +3154,16 @@ pub(crate) enum ExecExpired {
     Peer,
     /// (L2b) An entry the revocation feed applied revokes the lb's decision of this session.
     PeerRevoked,
+    /// (CT-ID-12) An entry the revocation feed applied revokes storage's own current decision: storage fences itself
+    /// (SEAM-13 INV-ID-11), whether or not the lb's feed has applied the entry yet.
+    OwnRevoked,
 }
 
 impl ExecExpired {
     fn reason(self) -> &'static str {
         match self {
             Self::Own => "storage's own admission decision expired",
+            Self::OwnRevoked => "the revocation feed revoked storage's own admission decision",
             Self::NoTrustedTime => "no trusted time: the identity's clock is unsynchronised",
             Self::Peer => "the lb's admission decision of this session expired",
             Self::PeerRevoked => {
@@ -3148,7 +3179,7 @@ impl ExecExpired {
     fn code(self) -> IdCode {
         match self {
             Self::Own | Self::Peer => IdCode::AdmissionExpired,
-            Self::PeerRevoked => IdCode::AdmissionRevoked,
+            Self::PeerRevoked | Self::OwnRevoked => IdCode::AdmissionRevoked,
             Self::NoTrustedTime => IdCode::TimeUntrusted,
         }
     }
@@ -3210,10 +3241,35 @@ impl ExecAdmission {
         self.peer_at(now_ms)
     }
 
-    /// [`exec_peer_admitted_at`] at `now_ms`, with the feed's O(1) revocation check when a feed runs.
+    /// [`exec_peer_admitted_at`] at `now_ms`, with the feed's O(1) revocation checks when a feed runs: storage's own
+    /// current decision first (CT-ID-12: a revoked storage fences itself, INV-ID-11), then the lb's.
     fn peer_at(&self, now_ms: u64) -> Result<(), ExecExpired> {
+        if self.own_revoked() {
+            return Err(ExecExpired::OwnRevoked);
+        }
         // SEAM-13 INV-ID-31: loads and a clock read, no signature check per request
         exec_peer_admitted_at(self.peer_not_after_ms, now_ms, || self.peer_revoked())
+    }
+
+    /// Whether an entry the running feed applied revokes storage's own current decision (the one a refresh last
+    /// installed; its [`RevocationCheck`] is built with it, so O(1) while the applied set has not grown); `false`
+    /// without a feed. Storage's own feed is the session's (`peer_revocation`'s), so the lb's feed lagging never keeps a
+    /// revoked storage serving (SEAM-13 INV-ID-11: the affected role drains and fences itself).
+    fn own_revoked(&self) -> bool {
+        self.peer_revocation.as_ref().is_some_and(|(f, _)| {
+            self.own
+                .current()
+                .revocation
+                .0
+                .as_ref()
+                .is_some_and(|c| c.revoked(&f.client))
+        })
+    }
+
+    /// Storage's own current decision, for CT-ID-12's log line when it is the revoked one.
+    fn own_generation(&self) -> ([u8; 16], u64) {
+        let d = self.own.current();
+        (d.admission_id, d.generation)
     }
 
     /// Whether an entry the running feed applied revokes the lb's decision of this session (O(1) while the applied set
@@ -4165,13 +4221,20 @@ impl MetaInflight {
     }
 }
 
-/// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended.
+/// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended. With
+/// the session's `keys`, a revocation applied while the Dispatch ran closes the session here instead (CT-ID-12): a
+/// Dispatch that never waited on the lb answers nothing after the apply.
 #[cfg(feature = "data-path")]
 fn send_terminal<S: Wire>(
     conn: &mut Conn<S>,
+    keys: Option<&ReadyKeys>,
     stream_id: u64,
     resp: &proto::ResponseEnvelope,
 ) -> bool {
+    // SEAM-13 INV-ID-11: the answer is the last send of a Dispatch, so it looks at the feed too
+    if keys.is_some_and(|k| conn.close_if_revoked(k)) {
+        return false;
+    }
     // SEAM-08 §3.6 rule 12: a closed session (CT-ID-12's revocation close during the Dispatch) answers nothing more
     if conn.session.phase() == Phase::Closed {
         return false;
@@ -4215,6 +4278,9 @@ fn answer_exec<S: Wire>(
     let passed = conn.passed_fd.take();
     // WP-D3-17 L2: storage's own current decision and the lb's of this session, both unexpired now (O(1))
     let expired = keys.admitted.check().err();
+    // (CT-ID-12) whether the request's work ran: only then is its answer cut by a revocation applied meanwhile (a
+    // refusal, which ran nothing, still goes out as the refusal it is)
+    let mut ran = false;
     let resp = match validate_envelope(env, keys.negotiated) {
         Err(e) => {
             let status = e.status();
@@ -4231,7 +4297,10 @@ fn answer_exec<S: Wire>(
         Ok(ExecRequest::ReserveCredits(_) | ExecRequest::Dispatch(..)) if expired.is_some() => {
             exec_expired_answer(expired)
         }
-        Ok(ExecRequest::ReserveCredits(r)) => exec.reserve(env, r),
+        Ok(ExecRequest::ReserveCredits(r)) => {
+            ran = true;
+            exec.reserve(env, r)
+        }
         // SEAM-13 INV-ID-11: (L2b review HIGH 1) a revoked or expired lb binds no relay pool on its established session;
         // the descriptor its packet carried is closed (dropped) with the refusal, and the session stays on inline windows
         Ok(ExecRequest::BindRelayPool(b)) => match keys.admitted.check_peer() {
@@ -4240,9 +4309,13 @@ fn answer_exec<S: Wire>(
                 drop(passed);
                 exec_expired_answer(Some(why))
             }
-            Ok(()) => conn.bind_relay(b, passed),
+            Ok(()) => {
+                ran = true;
+                conn.bind_relay(b, passed)
+            }
         },
         Ok(ExecRequest::Dispatch(d, kind)) => {
+            ran = true;
             let mut io = ConnStream {
                 conn: &mut *conn,
                 id: stream_id,
@@ -4268,7 +4341,12 @@ fn answer_exec<S: Wire>(
             body: None,
         },
     };
-    send_then_answered(|r| send_terminal(conn, stream_id, r), exec, env, &resp)
+    send_then_answered(
+        |r| send_terminal(conn, ran.then_some(keys), stream_id, r),
+        exec,
+        env,
+        &resp,
+    )
 }
 
 /// WP-D3-17 L2: the terminal answer of an exec request refused by [`ExecAdmission::check`]: `FAILED` with SEAM-13's
@@ -4548,7 +4626,7 @@ impl<S: Wire> ConnStream<'_, S> {
                 required: None,
                 body: None,
             };
-            if !send_terminal(self.conn, other, &busy) {
+            if !send_terminal(self.conn, Some(self.keys), other, &busy) {
                 return Err(StreamClosed);
             }
         }
@@ -4736,6 +4814,10 @@ impl<S: Wire> crate::exec::route_put::StreamIo for ConnStream<'_, S> {
     }
 
     fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
+        // SEAM-13 INV-ID-11: (CT-ID-12) a Dispatch that never waits on the lb still sends nothing after the apply
+        if self.conn.close_if_revoked(self.keys) {
+            return false;
+        }
         // an inline window goes out in place; a relay post (operator q44 R-E: `window` is the 12-byte slot reference,
         // `len` the slot's bytes) is encoded as built, never with `len` recomputed from the reference
         if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &ev.event
@@ -5935,6 +6017,7 @@ mod tests {
                     issued_at_ms: 0,
                     not_after_ms: u64::MAX,
                     served: false,
+                    revocation: OwnRevocation(None),
                 })),
                 clock: || (1, UnixTime::since_unix_epoch(Duration::from_millis(1))),
                 peer_not_after_ms: u64::MAX,
@@ -6741,7 +6824,7 @@ mod tests {
             required: None,
             body: None,
         };
-        let _ = send_terminal(&mut conn, id, &resp);
+        let _ = send_terminal(&mut conn, None, id, &resp);
         lb_side.join().expect("the lb side")
     }
 
