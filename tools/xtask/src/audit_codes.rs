@@ -146,6 +146,10 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
     (136, "system.ingress_groups.update"),
+    // Test-clock slice (c) (owner ruling "(C)" and the XO, 19 November 2026, ledger row 143): the console's PUT
+    // /dev/v1/sessions/{ds}/cards/{nd}/test-clock, the action of the card agent's mgt.devmode.test_clock_script_set
+    // record. 137-139 are on open PR branches (lane nv-stx8's re-check, 20 November 2026)
+    (143, "dev.sessions.cards.test_clock.set"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

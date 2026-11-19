@@ -754,6 +754,13 @@ impl Flat {
                     f.u(&format!("{p}generation"), x.generation);
                     f.b(&format!("{p}node"), &x.node);
                 }
+                Some(Details::MgtDevmodeTestClockScriptSet(x)) => {
+                    let p = f.m("details.mgt_devmode_test_clock_script_set");
+                    f.b(&format!("{p}node"), &x.node);
+                    f.u(&format!("{p}epoch"), x.epoch);
+                    f.u(&format!("{p}step_count"), u64::from(x.step_count));
+                    f.i(&format!("{p}offset_ms"), x.offset_ms);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {

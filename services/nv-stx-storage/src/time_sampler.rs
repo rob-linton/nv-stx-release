@@ -243,6 +243,9 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
             self.active_epoch = active;
             self.development = active.is_some();
             self.generation = None;
+            // the old evaluator goes now, before the store read below can fail and return early: a reading admitted
+            // under the ended epoch is never served until the next good tick rebuilds it (review M1)
+            *self.time.lock() = Evaluator::new(None, self.development);
         }
         let state = match self.store.read() {
             Ok(s) => s,

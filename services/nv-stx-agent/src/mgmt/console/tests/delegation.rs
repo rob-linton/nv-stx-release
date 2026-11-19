@@ -2468,14 +2468,23 @@ mod test_clock {
     use nv_stx_errors::mgt;
 
     use super::*;
-    use crate::devmode::test_clock::{ScriptSink, ScriptSpec};
+    use nv_stx_telemetry::audit::kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET;
+    use nv_stx_telemetry::audit::proto::{
+        AuditEvent, actor::Actor as ActorForm, audit_details::Details, mode_stamp::Mode,
+    };
+
+    use crate::devmode::test_clock::{ScriptSink, ScriptSpec, SpecStep};
     use crate::mgmt::console::delegation::refusal;
 
-    /// Storage's script operation: holds one script and records each call.
+    /// Storage's script operation: holds one script and records each call; `refuse` set, a set is refused with it
+    /// (storage's own fail-closed answer) and nothing changes.
     #[derive(Default)]
     struct FakeScripts {
         held: Mutex<Option<ScriptSpec>>,
         calls: Mutex<Vec<String>>,
+        refuse: Mutex<Option<ErrorCode>>,
+        /// Set: what storage holds (and answers) for a set instead of the script sent.
+        holds: Mutex<Option<ScriptSpec>>,
     }
 
     impl FakeScripts {
@@ -2487,8 +2496,17 @@ mod test_clock {
     impl ScriptSink for FakeScripts {
         fn set(&self, epoch: NonZeroU64, spec: &ScriptSpec) -> Result<ScriptSpec, ErrorCode> {
             self.calls.lock().unwrap().push(format!("set {epoch}"));
-            *self.held.lock().unwrap() = Some(spec.clone());
-            Ok(spec.clone())
+            if let Some(code) = *self.refuse.lock().unwrap() {
+                return Err(code);
+            }
+            let held = self
+                .holds
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| spec.clone());
+            *self.held.lock().unwrap() = Some(held.clone());
+            Ok(held)
         }
         fn get(&self) -> Result<Option<ScriptSpec>, ErrorCode> {
             self.calls.lock().unwrap().push("get".into());
@@ -2654,5 +2672,138 @@ mod test_clock {
             assert_eq!(code_of(&resp), Some(con::CON_MODE_EPOCH_STALE));
         }
         assert!(scripts.calls().is_empty(), "{:?}", scripts.calls());
+        // owner ruling "(C)", condition 3: no refused set is audited
+        assert!(script_set_records(&c).is_empty());
+    }
+
+    /// The card's `mgt.devmode.test_clock_script_set` records in journal order, decoded.
+    fn script_set_records(c: &FaultsCard) -> Vec<AuditEvent> {
+        c.dev
+            .frames()
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            .map(|f| {
+                nv_stx_telemetry::audit::decode(&f.payload)
+                    .unwrap()
+                    .event()
+                    .clone()
+            })
+            .filter(|ev| ev.kind_code == MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET)
+            .collect()
+    }
+
+    /// ALLOW (owner ruling "(C)", 19 November 2026): an accepted set writes exactly one
+    /// `mgt.devmode.test_clock_script_set` record before it is answered, saying only what storage confirmed (storage
+    /// here holds a script other than the one sent, and the record and the answer carry storage's): the node, the epoch
+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its
+    /// session (request key 14), action 143, the nvcc/1 request, mode `Development` at the epoch. A get writes none.
+    #[tokio::test]
+    async fn tclk_c_allow_an_accepted_set_writes_one_audit_record_of_what_storage_holds() {
+        let (c, scripts) = card("tclk-c-audit-allow");
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let holds = ScriptSpec {
+            offset_ms: 7,
+            uncertainty_ms: 250,
+            steps: vec![SpecStep {
+                at_ms: 1_000,
+                jump_ms: -2_000,
+            }],
+        };
+        *scripts.holds.lock().unwrap() = Some(holds);
+        let sent = script(vec![(1_000, -2_000), (3_000, 120_000)], 250);
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(1, BodyDescriptor::Inline(sent.encode().unwrap())),
+        )
+        .await;
+        let got = answered(&resp);
+        assert_eq!((got.offset_ms, got.steps.len()), (7, 1));
+        let recs = script_set_records(&c);
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        let ev = &recs[0];
+        match ev.details.as_ref().and_then(|d| d.details.clone()) {
+            Some(Details::MgtDevmodeTestClockScriptSet(m)) => {
+                assert_eq!(
+                    (m.node, m.epoch, m.step_count, m.offset_ms),
+                    (crate::devmode::tests::NODE.to_vec(), 2, 1, 7)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match ev.actor.as_ref().and_then(|x| x.actor.clone()) {
+            Some(ActorForm::Principal(p)) => {
+                assert_eq!(
+                    (p.principal_id, p.session_id),
+                    (vec![0x61; 16], vec![0x62; 16])
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((ev.action, ev.request_id.clone()), (143, vec![1; 16]));
+        match ev.mode.as_ref().and_then(|m| m.mode.clone()) {
+            Some(Mode::Development(d)) => assert_eq!(d.epoch, 2),
+            other => panic!("{other:?}"),
+        }
+        // a read is never audited
+        let _ = answered(&run(&c, &mut a, &get_req(2)).await);
+        assert_eq!(script_set_records(&c).len(), 1);
+    }
+
+    /// DENY (owner ruling "(C)", condition 3): a set storage refuses (outside its own development epoch,
+    /// `MGT_DEV_MODE_REQUIRED`, its fail-closed answer) is answered with storage's code, writes no record and leaves the
+    /// script storage holds as it was. (The sets refused before storage write none either: the test above.)
+    #[tokio::test]
+    async fn tclk_c_deny_a_set_storage_refuses_writes_no_record_and_leaves_the_clock() {
+        let (c, scripts) = card("tclk-c-audit-deny");
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let first = script(vec![(1_000, 5)], 1);
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(1, BodyDescriptor::Inline(first.encode().unwrap())),
+        )
+        .await;
+        assert_eq!(answered(&resp), first);
+        assert_eq!(script_set_records(&c).len(), 1);
+        *scripts.refuse.lock().unwrap() = Some(mgt::MGT_DEV_MODE_REQUIRED);
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(
+                2,
+                BodyDescriptor::Inline(script(vec![], 9).encode().unwrap()),
+            ),
+        )
+        .await;
+        assert_eq!(code_of(&resp), Some(mgt::MGT_DEV_MODE_REQUIRED));
+        assert_eq!(script_set_records(&c).len(), 1, "no record of the refusal");
+        assert_eq!(scripts.calls(), ["set 2", "set 2"]);
+        *scripts.refuse.lock().unwrap() = None;
+        assert_eq!(answered(&run(&c, &mut a, &get_req(3)).await), first);
+    }
+
+    /// No unaudited script stays installed (owner ruling "(C)", condition 2): storage accepted the set but the audit
+    /// record cannot be written (the journal's audit share is full), so storage is sent the clear at once, the set is
+    /// answered `ERR_DEPENDENCY_UNAVAILABLE` and no record exists.
+    #[tokio::test]
+    async fn tclk_c_an_unwritten_audit_record_clears_storages_script_and_answers_unavailable() {
+        let (c, scripts) = card("tclk-c-audit-fail");
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        c.dev.journal.lock().unwrap().audit_full = true;
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(
+                1,
+                BodyDescriptor::Inline(script(vec![(1_000, 5)], 1).encode().unwrap()),
+            ),
+        )
+        .await;
+        assert_eq!(code_of(&resp), Some(err::ERR_DEPENDENCY_UNAVAILABLE));
+        assert_eq!(scripts.calls(), ["set 2", "clear"]);
+        assert!(scripts.held.lock().unwrap().is_none());
+        c.dev.journal.lock().unwrap().audit_full = false;
+        assert!(script_set_records(&c).is_empty());
     }
 }

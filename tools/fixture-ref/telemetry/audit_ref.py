@@ -642,6 +642,12 @@ def validate_member(name, m):
         # test-clock slice (a), nv-stx3's condition 4: the discarded frontier's generation and the node only
         need(m.get("generation", 0) >= 1, "details.generation")
         need(id16(m.get("node", b"")), "details.node")
+    elif name == "mgt_devmode_test_clock_script_set":
+        # test-clock slice (c), owner ruling "(C)": only what storage confirmed, the node, the development epoch, the
+        # held script's step count (the script's bound, 16) and offset
+        need(id16(m.get("node", b"")), "details.node")
+        need(m.get("epoch", 0) >= 1, "details.epoch")
+        need(m.get("step_count", 0) <= 16, "details.step_count")
     elif name == "mgt_system_role_binding_created":
         # S4.2-C: the granted principal and the role by their 16-byte IDs; the root's first grant carries no expiry
         common_ok(m.get("common"))
@@ -1116,6 +1122,9 @@ K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
 # test-clock slice (a): a production re-entry's discard of the test-clock TimeFrontier, CP-019's T2 record in the
 # discard's transaction, action 105 local.development.requalify (the re-entry it is part of)
 K_TEST_CLOCK_FRONTIER_DISCARDED = 0x0007001F
+# test-clock slice (c): the card agent's J1 record of an accepted dev.test_clock.set, after storage's answer and before
+# the route's; action 143 dev.sessions.cards.test_clock.set (SEAM-17 MGT audit_code, the console's PUT D/cards/{nd}/test-clock)
+K_TEST_CLOCK_SCRIPT_SET, DEV_SESSIONS_CARDS_TEST_CLOCK_SET = 0x00070022, 143
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
@@ -1983,6 +1992,18 @@ def goldens():
               action=LOCAL_DEVELOPMENT_REQUALIFY, request_id=b"",
               details={"mgt_devmode_test_clock_frontier_discarded": {"generation": 7, "node": NODE}})
     g["kind-mgt-devmode-test-clock-frontier-discarded"] = ev
+    # test-clock slice (c): the card agent records a development session's test-clock script its storage accepted for
+    # development epoch 3 (2 steps, offset -5 ms, as storage answered), on its J1 node stream through the audit-only
+    # door; actor the session's principal with the session (request key 14), target the node, action 143, the nvcc/1
+    # request as field 12, RuntimeObserved, mode Development at the epoch
+    ev = base(143, K_TEST_CLOCK_SCRIPT_SET)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "session_id": DEV_SESSION}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node", "resource_id": NODE},
+              action=DEV_SESSIONS_CARDS_TEST_CLOCK_SET, request_id=REQ, claim_class=3,
+              mode={"development": {"epoch": 3, "signature_policy": 2}},
+              details={"mgt_devmode_test_clock_script_set": {"node": NODE, "epoch": 3, "step_count": 2,
+                                                             "offset_ms": -5}})
+    g["kind-mgt-devmode-test-clock-script-set"] = ev
     # S5.8 slice 2: CP-019 replaces ingress group record revision 1 with 2 for an infrastructure administrator's PUT
     # /v1/system/ingress-groups/{ingress_group_id}, its T2 record appended in the write's transaction (the system's
     # stream, partition 0); actor the dispatch's principal, target the group, action 136, the revisions in field 16 and
@@ -2476,6 +2497,14 @@ def refusals(g):
            "Invalid(details.generation)", lambda e: e["details"][tcf].update(generation=0))
     mutate("refuse-test-clock-frontier-discarded-no-node", "kind-mgt-devmode-test-clock-frontier-discarded",
            "Invalid(details.node)", lambda e: e["details"][tcf].update(node=bytes(16)))
+    # test-clock slice (c): a script-set record naming no node, epoch 0, or more steps than a script holds
+    tcs = "mgt_devmode_test_clock_script_set"
+    mutate("refuse-test-clock-script-set-no-node", "kind-mgt-devmode-test-clock-script-set",
+           "Invalid(details.node)", lambda e: e["details"][tcs].update(node=bytes(16)))
+    mutate("refuse-test-clock-script-set-epoch-zero", "kind-mgt-devmode-test-clock-script-set",
+           "Invalid(details.epoch)", lambda e: e["details"][tcs].update(epoch=0))
+    mutate("refuse-test-clock-script-set-17-steps", "kind-mgt-devmode-test-clock-script-set",
+           "Invalid(details.step_count)", lambda e: e["details"][tcs].update(step_count=17))
     # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
     igu = "mgt_system_ingress_group_updated"
     mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",

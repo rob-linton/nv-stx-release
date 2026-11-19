@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 458783, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 458783, 458786, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -690,6 +690,9 @@ pub mod audit_details {
         /// 0x0007001F `mgt.devmode.test_clock_frontier_discarded` (SEAM-17; test-clock slice (a)).
         #[prost(message, tag = "458783")]
         MgtDevmodeTestClockFrontierDiscarded(super::MgtDevmodeTestClockFrontierDiscarded),
+        /// 0x00070022 `mgt.devmode.test_clock_script_set` (SEAM-17; test-clock slice (c)).
+        #[prost(message, tag = "458786")]
+        MgtDevmodeTestClockScriptSet(super::MgtDevmodeTestClockScriptSet),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1141,6 +1144,25 @@ pub struct MgtDevmodeTestClockFrontierDiscarded {
     /// 16 B: the node whose storage discarded it, never all zero.
     #[prost(bytes = "vec", tag = "2")]
     pub node: Vec<u8>,
+}
+
+/// `MgtDevmodeTestClockScriptSet` (test-clock slice (c); owner ruling "(C)" of 19 November 2026): a development
+/// session's test-clock script, accepted by the card's storage, written by the agent on its J1 node stream after
+/// storage's answer and before the route's. Only what storage confirmed: never the steps themselves.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtDevmodeTestClockScriptSet {
+    /// 16 B: the node whose storage holds the script, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node: Vec<u8>,
+    /// The development epoch storage holds it for, at least 1.
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    /// The held script's steps, at most 16.
+    #[prost(uint32, tag = "3")]
+    pub step_count: u32,
+    /// The held script's offset from the real clock, ms (0 is a real value).
+    #[prost(int64, tag = "4")]
+    pub offset_ms: i64,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a

@@ -958,6 +958,28 @@ impl DevMode {
         true
     }
 
+    /// Test clock (c): writes the card's J1 `mgt.devmode.test_clock_script_set` record of a set storage accepted,
+    /// through the audit-only door (owner ruling "(C)", 19 November 2026). Blocking: one `fdatasync`. Logs nothing: the
+    /// caller clears storage's script on an error and logs once.
+    ///
+    /// # Errors
+    /// Why no record was written (the event did not build, the journal lock is poisoned, or the journal refused it).
+    pub(crate) fn audit_test_clock_script_set(
+        &self,
+        s: &crate::mgmt::console_audit::TestClockScriptSet,
+    ) -> Result<(), String> {
+        let ev =
+            crate::mgmt::console_audit::test_clock_script_set_decoded(self.node, self.now_ns(), s)
+                .map_err(|e| e.to_string())?;
+        let mut j = self
+            .journal
+            .lock()
+            .map_err(|_| crate::journal::store::PersistError::Locked.to_string())?;
+        j.append_audit_event(&ev)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn now_ns(&self) -> i64 {
         crate::mgmt::claim_audit::unix_ns(self.now_ms()).unwrap_or(0)
     }

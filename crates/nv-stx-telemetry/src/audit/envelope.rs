@@ -347,6 +347,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED, &LEAF),
+        (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -470,6 +471,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtDevmodeTestClockFrontierDiscarded(_) => {
             kinds::MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED
         }
+        Details::MgtDevmodeTestClockScriptSet(_) => kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1358,6 +1360,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             // SEAM-18 INV-TEL-54: (test-clock slice (a), nv-stx3's condition 4) the generation and the node only
             ensure(m.generation >= 1, "details.generation")?;
             ensure(id16(&m.node), "details.node")
+        }
+        Details::MgtDevmodeTestClockScriptSet(m) => {
+            // SEAM-18 INV-TEL-54: (test-clock slice (c), owner ruling "(C)") only what storage confirmed: the node, the
+            // development epoch, the held script's step count (the script's bound, 16) and offset
+            ensure(id16(&m.node), "details.node")?;
+            ensure(m.epoch >= 1, "details.epoch")?;
+            ensure(m.step_count <= 16, "details.step_count")
         }
         Details::MgtSystemIngressGroupUpdated(m) => {
             common_ok(m.common.as_ref())?;

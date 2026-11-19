@@ -635,6 +635,97 @@ pub(crate) fn storage_fault_decoded(
     decode(&bytes).map_err(CoreAuditError::Codec)
 }
 
+/// `action` of the card's `mgt.devmode.test_clock_script_set` record: SEAM-17 MGT audit_code 143,
+/// `dev.sessions.cards.test_clock.set` (test-clock slice (c); the console's `PUT D/cards/{node_id}/test-clock`).
+pub(crate) const ACTION_DEV_TEST_CLOCK_SET: u32 = 143;
+
+/// What the card's J1 `mgt.devmode.test_clock_script_set` record of one accepted `dev.test_clock.set` records
+/// (test-clock slice (c); owner ruling "(C)", 19 November 2026): the development session's principal and session ID
+/// (request key 14), the nvcc/1 request, the epoch storage holds the script for, and the held script's step count and
+/// offset as storage answered them, never more than storage confirmed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TestClockScriptSet {
+    /// Request key 14.3: the development session's principal.
+    pub(crate) principal: [u8; 16],
+    /// Request key 14.4: the development session.
+    pub(crate) dev_session: [u8; 16],
+    /// Request key 1.
+    pub(crate) request_id: [u8; 16],
+    /// The development epoch storage accepted the script for.
+    pub(crate) epoch: std::num::NonZeroU64,
+    /// The held script's steps.
+    pub(crate) step_count: u32,
+    /// The held script's offset, ms.
+    pub(crate) offset_ms: i64,
+}
+
+/// The `mgt.devmode.test_clock_script_set` event of `s`, unencoded: the card's J1 node stream, actor the development
+/// session's principal (with its session), target the node, the nvcc/1 request as field 12, mode stamp `Development`
+/// at the epoch.
+pub(crate) fn test_clock_script_set_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    s: &TestClockScriptSet,
+) -> AuditEvent {
+    let mut ev = system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        nv_stx_telemetry::audit::kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
+        node,
+        Some(Details::MgtDevmodeTestClockScriptSet(
+            proto::MgtDevmodeTestClockScriptSet {
+                node: node.to_vec(),
+                epoch: s.epoch.get(),
+                step_count: s.step_count,
+                offset_ms: s.offset_ms,
+            },
+        )),
+    );
+    ev.action = ACTION_DEV_TEST_CLOCK_SET;
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::Principal(proto::PrincipalActor {
+            principal_id: s.principal.to_vec(),
+            session_id: s.dev_session.to_vec(),
+            ..Default::default()
+        })),
+    });
+    if let Some(t) = ev.target.as_mut() {
+        t.resource_kind = "node".into();
+    }
+    ev.request_id = s.request_id.to_vec();
+    ev.mode = Some(proto::ModeStamp {
+        mode: Some(Mode::Development(proto::Development {
+            epoch: s.epoch.get(),
+            signature_policy: proto::SignaturePolicy::Bypassed as i32,
+        })),
+    });
+    ev
+}
+
+/// [`test_clock_script_set_event`] under a fresh event ID, encoded and decoded (validated) for the journal's
+/// audit-only door.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn test_clock_script_set_decoded(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    s: &TestClockScriptSet,
+) -> Result<DecodedAuditEvent, CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let bytes = encode(&test_clock_script_set_event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        s,
+    ))
+    .map_err(CoreAuditError::Codec)?;
+    decode(&bytes).map_err(CoreAuditError::Codec)
+}
+
 /// The `con.binding.reauth_requested` event (0x000B0023, the XO's number of 15 November 2026) of a local
 /// re-authorization of `binding_id` (S5.5 slice 2, `console renew`; SEAM-23 §3.6.3): action 104, the node-root `peer`
 /// as the actor, `request_id` as field 12, no idempotency digest (the route takes no key) and no details. A
@@ -950,6 +1041,30 @@ mod tests {
         assert_eq!(
             encode(&ev).unwrap(),
             vector("kind-con-binding-reauth-requested")
+        );
+    }
+
+    /// Test-clock slice (c): the card's `mgt.devmode.test_clock_script_set` event is byte-identical to the reference
+    /// golden built from the same inputs (an independent encoder).
+    #[test]
+    fn tclk_c_the_script_set_event_matches_the_reference_golden() {
+        const T0: i64 = 1_793_000_000_123_456_789;
+        let ev = test_clock_script_set_event(
+            eid(143),
+            id(*b"nd", 1),
+            T0 + 143,
+            &TestClockScriptSet {
+                principal: id(*b"pr", 7),
+                dev_session: id(*b"ds", 0x15),
+                request_id: id(*b"rq", 5),
+                epoch: std::num::NonZeroU64::new(3).unwrap(),
+                step_count: 2,
+                offset_ms: -5,
+            },
+        );
+        assert_eq!(
+            encode(&ev).unwrap(),
+            vector("kind-mgt-devmode-test-clock-script-set")
         );
     }
 

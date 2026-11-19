@@ -26,6 +26,8 @@ struct Store {
     frontier: Mutex<Option<(TimeFrontier, u64)>>,
     cas: Mutex<Vec<(Option<Vec<u8>>, TimeFrontier)>>,
     lose_next: Mutex<bool>,
+    /// Every read fails while set (an unreachable metadata store).
+    fail_read: Mutex<bool>,
 }
 
 fn bytes(f: &(TimeFrontier, u64)) -> Vec<u8> {
@@ -34,6 +36,9 @@ fn bytes(f: &(TimeFrontier, u64)) -> Vec<u8> {
 
 impl TimeStore for &Store {
     fn read(&self) -> Result<TimeStateRead, String> {
+        if *self.fail_read.lock().unwrap() {
+            return Err("MD_UNAVAILABLE".into());
+        }
         let f = self.frontier.lock().unwrap().clone();
         Ok(TimeStateRead {
             read_ts: 1,
@@ -103,6 +108,7 @@ fn store(policy: Option<TimePolicy>) -> Store {
         frontier: Mutex::new(None),
         cas: Mutex::new(Vec::new()),
         lose_next: Mutex::new(false),
+        fail_read: Mutex::new(false),
     }
 }
 
@@ -648,4 +654,54 @@ fn tclk_c_allow_the_ops_script_is_test_clock_until_the_epoch_ends() {
         (got["status"].clone(), got["script"].clone()),
         (200.into(), serde_json::Value::Null)
     );
+}
+
+/// DENY (review M1): the epoch ends on a tick whose store read fails. The tick returns early on the failed read, yet
+/// the evaluator admitted under the ended epoch is already gone, so the request path's time is never `TestClock` (it
+/// is not qualified at all) although the last test-clock reading is well inside its evidence age.
+#[test]
+fn tclk_c_deny_an_ended_epoch_with_an_unreadable_store_is_never_test_clock() {
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let s = store(Some(tc_policy()));
+    let state = Arc::new(Mutex::new(Some(crate::node_mode::NodeState {
+        mode: nv_stx_config::devmode::NodeMode::Development,
+        epoch: DevelopmentEpoch::new(2).unwrap(),
+    })));
+    let read = Arc::clone(&state);
+    let slot = Arc::new(ScriptSlot::new(Arc::new(move || *read.lock().unwrap())));
+    let time = TimeHandle::new(Evaluator::new(None, true), Arc::new(clock.clone()), slot);
+    let status = Arc::new(TimeStatus::new(String::new()));
+    let mut t = Sampler::with_time(
+        &s,
+        Fake { dead: vec![] },
+        time.clone(),
+        NodeId::from_bytes(NODE).unwrap(),
+        true,
+        Arc::clone(&status),
+    );
+    let h = OpHost(time.clone());
+    let script = format!(r#"{{"offset_ms":{T0_MS},"uncertainty_ms":5,"steps":[]}}"#);
+    let set = op(
+        &h,
+        &format!(r#"{{"verb":"set","development_epoch":"2","script":{script}}}"#),
+    );
+    assert_eq!(set["status"], 200, "{set}");
+    t.tick();
+    assert_eq!(time.now().unwrap().1, TimeQuality::TestClock);
+    // the epoch ends and, on that same tick, the metadata store is unreachable
+    *state.lock().unwrap() = Some(crate::node_mode::PILOT_NODE);
+    *s.fail_read.lock().unwrap() = true;
+    clock.0.store(2_000_000_000, Ordering::SeqCst);
+    t.tick();
+    assert!(
+        status
+            .text()
+            .starts_with("time=unqualified time_policy=unreadable("),
+        "{}",
+        status.text()
+    );
+    let now = time.now();
+    assert!(!matches!(now, Ok((_, TimeQuality::TestClock))), "{now:?}");
+    assert!(now.is_err(), "{now:?}");
 }

@@ -18,7 +18,10 @@
 //! `dev.test_clock.set` (a write) and `dev.test_clock.get` (a read) (SEAM-06 test-clock slice (c)) are answered by
 //! [`test_clock`], off the channel's task: the node in `Development` at the request's epoch, a set's script within the
 //! one constructor's bounds (`MGT_FIELD_INVALID` otherwise), then storage's `system.time.test_clock_script`, which
-//! checks its own epoch again and holds the script in memory for that epoch only.
+//! checks its own epoch again and holds the script in memory for that epoch only. An accepted set is audited
+//! (owner ruling "(C)", 19 November 2026): the card's J1 `mgt.devmode.test_clock_script_set` record is written after
+//! storage's answer and before the route's; if it cannot be written, storage's script is cleared and the set is
+//! answered `ERR_DEPENDENCY_UNAVAILABLE`. A refused set and every get write no record.
 //!
 //! `dev.faults.arm` (WP-D1-11) is a write: check 9 applies, and its handler is [`super::faults::arm`]. So is
 //! `dev.faults.disarm` (S2.13 WP-D1-13), handled by [`super::faults::disarm`].
@@ -50,6 +53,7 @@ use super::delegation::refusal;
 use super::faults;
 use crate::devmode::DevMode;
 use crate::devmode::test_clock::{self, ScriptSpec, SpecStep};
+use crate::mgmt::console_audit::TestClockScriptSet;
 use crate::mgmt::console_channel::ChannelTarget;
 use crate::mgmt::providers::{HOSTED, HOSTED_N, ProviderSet, ProviderState, ProviderStatus};
 
@@ -443,8 +447,9 @@ fn test_clock_checks(
 
 /// `dev.test_clock.set` and `dev.test_clock.get` of `req`, which passed the §3.12 checks (SEAM-06 test-clock slice
 /// (c); [`crate::devmode::test_clock`]): [`test_clock_checks`], then storage's `system.time.test_clock_script` on a
-/// blocking thread. The set answers the script storage holds; the get answers it, or `ERR_CONCEALED_NOT_FOUND` when
-/// storage holds none. A card without storage's script operation answers `ERR_DEPENDENCY_UNAVAILABLE`.
+/// blocking thread. The set answers the script storage holds once its audit record is written (module doc); the get
+/// answers it, or `ERR_CONCEALED_NOT_FOUND` when storage holds none. A card without storage's script operation, and a
+/// set whose audit record was not written (storage's script then cleared), answer `ERR_DEPENDENCY_UNAVAILABLE`.
 pub(crate) async fn test_clock(
     op: &DevOp,
     req: &ChannelRequest,
@@ -461,13 +466,43 @@ pub(crate) async fn test_clock(
     let Some(dm) = devmode else {
         return refusal(request_id, con::CON_MODE_EPOCH_STALE);
     };
+    let Some(dev) = req.dev.as_ref() else {
+        return refusal(request_id, err::ERR_MALFORMED_MESSAGE);
+    };
+    let (principal, dev_session, req_id) = (
+        *dev.principal.as_bytes(),
+        *dev.dev_session_id.as_bytes(),
+        *request_id.as_bytes(),
+    );
     let done = tokio::task::spawn_blocking(move || {
         let sink = dm
             .test_clock_scripts()
-            .ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+            .ok_or(Refused::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?;
         match spec {
             Some(spec) => {
-                let held = sink.set(epoch, &spec)?;
+                let held = sink.set(epoch, &spec).map_err(Refused::Code)?;
+                // owner ruling "(C)": the record follows storage's acceptance and precedes the answer, and it says
+                // only what storage confirmed (the script it holds, for the epoch it accepted)
+                let audit = TestClockScriptSet {
+                    principal,
+                    dev_session,
+                    request_id: req_id,
+                    epoch,
+                    step_count: u32::try_from(held.steps.len()).unwrap_or(u32::MAX),
+                    offset_ms: held.offset_ms,
+                };
+                if let Err(why) = dm.audit_test_clock_script_set(&audit) {
+                    // no unaudited script stays installed: storage is asked to clear it at once
+                    let cleared = sink.clear();
+                    tracing::warn!(
+                        f.development_epoch = epoch.get(),
+                        f.reason = why.as_str(),
+                        f.cleared = ?cleared,
+                        "dev.test_clock.set: the audit record was not written; storage's script is cleared and the \
+                         set is answered ERR_DEPENDENCY_UNAVAILABLE"
+                    );
+                    return Err(Refused::Unaudited);
+                }
                 tracing::info!(
                     f.development_epoch = epoch.get(),
                     f.steps = held.steps.len(),
@@ -476,18 +511,31 @@ pub(crate) async fn test_clock(
                 );
                 Ok(held)
             }
-            None => sink.get()?.ok_or(err::ERR_CONCEALED_NOT_FOUND),
+            None => sink
+                .get()
+                .map_err(Refused::Code)?
+                .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND)),
         }
     })
     .await;
     match done {
         Ok(Ok(held)) => ok(request_id, body_of(&held).encode()),
-        Ok(Err(code)) => {
+        Ok(Err(Refused::Code(code))) => {
             tracing::warn!(f.op = op.name, f.code = %code, "dev.test_clock: refused");
             refusal(request_id, code)
         }
+        // logged where it happened, once
+        Ok(Err(Refused::Unaudited)) => refusal(request_id, err::ERR_DEPENDENCY_UNAVAILABLE),
         Err(_) => refusal(request_id, err::ERR_OUTCOME_UNKNOWN),
     }
+}
+
+/// Why a `dev.test_clock.*` past [`test_clock_checks`] was not answered 200.
+enum Refused {
+    /// Storage's refusal or no answer, or no script held (a get): the code answered.
+    Code(ErrorCode),
+    /// Storage accepted a set whose audit record was not written; its script was cleared (owner ruling "(C)").
+    Unaudited,
 }
 
 /// `dev.workspace.reset|reseed` of `req` after the §3.12 checks (module doc): the body decodes, else
