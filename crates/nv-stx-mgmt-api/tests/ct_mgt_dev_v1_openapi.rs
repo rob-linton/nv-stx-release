@@ -107,7 +107,7 @@ fn seam_text() -> Vec<(&'static str, String, Option<bool>)> {
 /// Routes the console serves that SEAM-17 §3.18.5 does not list: the SSH/OS action records of SEAM-23 §3.20.4
 /// (`services/nv-stx-console/src/api/dev.rs` module doc). A disagreement between text and code, reported to the
 /// SEAM-17 owner; the document follows the code.
-const CODE_ONLY: [(&str, &str); 6] = [
+const CODE_ONLY: [(&str, &str); 8] = [
     ("POST", "/os-actions"),
     ("GET", "/os-actions"),
     // WP-D1-04 task 3: the readiness projection (SEAM-17 §3.18.5's session family names "readiness")
@@ -119,6 +119,10 @@ const CODE_ONLY: [(&str, &str); 6] = [
     // (§3.18.5 has no route for them yet)
     ("GET", "/cards/{node_id}/dumps"),
     ("POST", "/cards/{node_id}/dumps"),
+    // Test-clock slice (c) of SEAM-06 (nv-stx3's ruling (i), 20 November 2026): the card's development test-clock
+    // script, relaying `dev.test_clock.get` and `dev.test_clock.set` (§3.18.5 has no route for them yet; a docs-PR line)
+    ("GET", "/cards/{node_id}/test-clock"),
+    ("PUT", "/cards/{node_id}/test-clock"),
 ];
 
 fn is_planned(op: &Value) -> bool {
@@ -363,6 +367,37 @@ fn the_card_views_are_the_seam_text_s() {
         "DumpCaptureRequest",
         "DumpCapturedView",
     ] {
+        assert_eq!(s[n]["additionalProperties"], false, "{n}");
+    }
+    // Test-clock slice (c) of SEAM-06 (code only, see CODE_ONLY): `/test-clock` GET and PUT answer, and PUT
+    // takes, `{offset_ms, uncertainty_ms, steps: [{at_ms, jump_ms}]}`: the 64-bit members decimal strings (signed for
+    // the i64s), `uncertainty_ms` a JSON integer (u32)
+    assert_eq!(
+        schema_of("/cards/{node_id}/test-clock"),
+        "#/components/schemas/TestClockView"
+    );
+    let put = &paths[format!("{D}/cards/{{node_id}}/test-clock").as_str()]["put"];
+    for r in [
+        &put["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        &put["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+    ] {
+        assert_eq!(r, "#/components/schemas/TestClockView");
+    }
+    assert_eq!(
+        props("TestClockView"),
+        set(&["offset_ms", "uncertainty_ms", "steps"])
+    );
+    assert_eq!(props("TestClockStepView"), set(&["at_ms", "jump_ms"]));
+    let i64_form = "^(0|-?[1-9][0-9]{0,18})$";
+    assert_eq!(id("TestClockView", "offset_ms"), i64_form);
+    assert_eq!(id("TestClockStepView", "jump_ms"), i64_form);
+    assert_eq!(id("TestClockStepView", "at_ms"), "^(0|[1-9][0-9]{0,19})$");
+    let unc = &s["TestClockView"]["properties"]["uncertainty_ms"];
+    assert_eq!(
+        (unc["type"].clone(), unc["maximum"].clone()),
+        ("integer".into(), u32::MAX.into())
+    );
+    for n in ["TestClockView", "TestClockStepView"] {
         assert_eq!(s[n]["additionalProperties"], false, "{n}");
     }
 }

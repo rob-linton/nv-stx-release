@@ -643,13 +643,15 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
             r.operation_key = Some(format!("con-dev-write-{i:032x}"));
         }
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        // dev.dumps.list and dev.bundles.capture are answered off the channel's task by `dev::dumps` and `dev::bundle`
-        // (their tests: mgmt::dev_dumps's and mgmt::dev_bundles's)
+        // dev.dumps.list, dev.bundles.capture and dev.test_clock.get are answered off the channel's task by
+        // `dev::dumps`, `dev::bundle` and `dev::test_clock` (their tests: mgmt::dev_dumps's, mgmt::dev_bundles's and
+        // the test-clock tests at the end of this file)
         if op.read
             && !matches!(
                 op.handler,
                 crate::mgmt::console::dev::Handler::DumpsList
                     | crate::mgmt::console::dev::Handler::BundleCapture
+                    | crate::mgmt::console::dev::Handler::TestClockGet
             )
         {
             let resp = answer(op, &r, Instant::now(), Instant::now(), &ctx);
@@ -2451,5 +2453,206 @@ mod storage_faults {
         };
         let d = DevFaultDisarmed::decode(b).unwrap();
         assert_eq!((d.state, d.hits), (FaultDisarmState::Ended, 0));
+    }
+}
+
+// ---- SEAM-06 test-clock slice (c): dev.test_clock.set and dev.test_clock.get (nv-stx3's rulings (i), (iv)(b))
+
+mod test_clock {
+    use std::sync::{Arc, Mutex};
+
+    use nv_stx_console_proto::envelope::{
+        ChannelResponse, DEV_TEST_CLOCK_GET_OP, DEV_TEST_CLOCK_SET_OP, DevTestClock,
+        DevTestClockStep,
+    };
+    use nv_stx_errors::mgt;
+
+    use super::*;
+    use crate::devmode::test_clock::{ScriptSink, ScriptSpec};
+    use crate::mgmt::console::delegation::refusal;
+
+    /// Storage's script operation: holds one script and records each call.
+    #[derive(Default)]
+    struct FakeScripts {
+        held: Mutex<Option<ScriptSpec>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeScripts {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ScriptSink for FakeScripts {
+        fn set(&self, epoch: NonZeroU64, spec: &ScriptSpec) -> Result<ScriptSpec, ErrorCode> {
+            self.calls.lock().unwrap().push(format!("set {epoch}"));
+            *self.held.lock().unwrap() = Some(spec.clone());
+            Ok(spec.clone())
+        }
+        fn get(&self) -> Result<Option<ScriptSpec>, ErrorCode> {
+            self.calls.lock().unwrap().push("get".into());
+            Ok(self.held.lock().unwrap().clone())
+        }
+        fn clear(&self) -> Option<bool> {
+            self.calls.lock().unwrap().push("clear".into());
+            Some(self.held.lock().unwrap().take().is_some())
+        }
+    }
+
+    /// A card in `Development` at epoch 2 (the faults tests' card) whose storage script operation is `scripts`.
+    fn card(tag: &str) -> (FaultsCard, Arc<FakeScripts>) {
+        let c = FaultsCard::new(tag);
+        let scripts = Arc::new(FakeScripts::default());
+        c.dev
+            .dev
+            .set_test_clock_scripts(Arc::clone(&scripts) as Arc<dyn ScriptSink>);
+        (c, scripts)
+    }
+
+    fn script(steps: Vec<(u64, i64)>, uncertainty_ms: u32) -> DevTestClock {
+        DevTestClock {
+            offset_ms: -5,
+            uncertainty_ms,
+            steps: steps
+                .into_iter()
+                .map(|(at_ms, jump_ms)| DevTestClockStep { at_ms, jump_ms })
+                .collect(),
+            critical_keys: Vec::new(),
+        }
+    }
+
+    /// `dev.test_clock.set` of `body` (a mutation: an operation key) at epoch 2.
+    fn set_req(id: u8, body: BodyDescriptor) -> ChannelRequest {
+        let mut r = dev_req(id);
+        r.op = ChannelOp::Named(DEV_TEST_CLOCK_SET_OP.to_owned());
+        r.operation_key = Some(format!("con-tclk-{id:032x}"));
+        r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(2).unwrap();
+        r.body = body;
+        r
+    }
+
+    /// `dev.test_clock.get` (a read) at epoch 2.
+    fn get_req(id: u8) -> ChannelRequest {
+        let mut r = dev_req(id);
+        r.op = ChannelOp::Named(DEV_TEST_CLOCK_GET_OP.to_owned());
+        r.dev.as_mut().unwrap().development_epoch = NonZeroU64::new(2).unwrap();
+        r
+    }
+
+    /// `r` through the §3.12 checks with `a` and, if they pass, the card's `dev::test_clock`, as the channel runs it.
+    async fn run(c: &FaultsCard, a: &mut SessionAuth, r: &ChannelRequest) -> ChannelResponse {
+        let at = Instant::now();
+        match a.authorize(r, at, at, c.mode()) {
+            Ok(ConsoleOp::Dev(op)) => {
+                crate::mgmt::console::dev::test_clock(op, r, Some(Arc::clone(&c.dev.dev))).await
+            }
+            Ok(other) => panic!("not a dev op: {other:?}"),
+            Err(code) => refusal(r.request_id, code),
+        }
+    }
+
+    fn answered(resp: &ChannelResponse) -> DevTestClock {
+        assert_eq!(
+            (resp.http_status, resp.error.as_ref()),
+            (200, None),
+            "{resp:?}"
+        );
+        let BodyDescriptor::Inline(b) = &resp.body else {
+            panic!("an inline answer")
+        };
+        DevTestClock::decode(b).unwrap()
+    }
+
+    /// ALLOW: a dev session (a negotiated `pdk` binding, `dev` delegated) on a card in `Development` at the session's
+    /// epoch sets the script (storage is asked once, naming that epoch) and is answered with it; a get round-trips it;
+    /// with no script held, the get is `ERR_CONCEALED_NOT_FOUND` (404).
+    #[tokio::test]
+    async fn tclk_c_allow_a_dev_session_in_its_epoch_sets_and_gets_the_script() {
+        let (c, scripts) = card("tclk-c-allow");
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let sent = script(vec![(1_000, -2_000), (3_000, 120_000)], 250);
+        let resp = run(
+            &c,
+            &mut a,
+            &set_req(1, BodyDescriptor::Inline(sent.encode().unwrap())),
+        )
+        .await;
+        assert_eq!(answered(&resp), sent);
+        assert_eq!(scripts.calls(), ["set 2"]);
+        assert_eq!(answered(&run(&c, &mut a, &get_req(2)).await), sent);
+        assert_eq!(scripts.clear(), Some(true));
+        let resp = run(&c, &mut a, &get_req(3)).await;
+        assert_eq!(
+            (resp.http_status, code_of(&resp)),
+            (404, Some(err::ERR_CONCEALED_NOT_FOUND))
+        );
+    }
+
+    /// DENY, each before storage is asked (its calls stay empty): a production card (the card disabled: check 8's
+    /// `CON_MODE_EPOCH_STALE`, and the handler's own recheck answers the same when called past the checks); a non-dev
+    /// session (`channel.dev` not negotiated, or a `production` console binding: `CON_ACTION_NOT_DELEGATED`); a
+    /// malformed body (not CBOR, no body, a missing key) and a body out of the script's bounds (17 steps, an
+    /// uncertainty above 60 000 ms, a zero jump, steps out of order), each `MGT_FIELD_INVALID`.
+    #[tokio::test]
+    async fn tclk_c_deny_production_a_non_dev_session_and_bad_bodies_before_storage() {
+        let (c, scripts) = card("tclk-c-deny");
+        let ok_body = || BodyDescriptor::Inline(script(vec![], 1).encode().unwrap());
+        // a non-dev session
+        for (role, negotiated) in [(ConsoleRole::Pdk, false), (ConsoleRole::Production, true)] {
+            let mut d = c.deleg.dev_auth(role, negotiated);
+            for r in [set_req(10, ok_body()), get_req(11)] {
+                let resp = run(&c, &mut d, &r).await;
+                assert_eq!(
+                    code_of(&resp),
+                    Some(con::CON_ACTION_NOT_DELEGATED),
+                    "{role:?} {negotiated}"
+                );
+            }
+        }
+        // a malformed or out-of-bounds body
+        let mut a = c.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let seventeen: Vec<(u64, i64)> = (1..=17).map(|i| (i, 1)).collect();
+        // another op's body: key 1 only, so keys 2 and 3 are missing
+        let missing = nv_stx_console_proto::envelope::DevWorkspaceReset {
+            generation: NonZeroU64::new(2).unwrap(),
+            critical_keys: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        let mut id = 20u8;
+        for body in [
+            BodyDescriptor::Inline(b"not cbor".to_vec()),
+            BodyDescriptor::Empty,
+            BodyDescriptor::Inline(missing),
+            BodyDescriptor::Inline(script(seventeen, 1).encode().unwrap()),
+            BodyDescriptor::Inline(script(vec![], 60_001).encode().unwrap()),
+            BodyDescriptor::Inline(script(vec![(1, 0)], 1).encode().unwrap()),
+            BodyDescriptor::Inline(script(vec![(2, 1), (1, 1)], 1).encode().unwrap()),
+        ] {
+            id += 1;
+            let resp = run(&c, &mut a, &set_req(id, body)).await;
+            assert_eq!(code_of(&resp), Some(mgt::MGT_FIELD_INVALID), "body {id}");
+        }
+        assert!(scripts.calls().is_empty(), "{:?}", scripts.calls());
+        // production: the card leaves development
+        c.dev
+            .dev
+            .disable(crate::devmode::tests::ROOT, "done")
+            .unwrap();
+        for r in [set_req(40, ok_body()), get_req(41)] {
+            let resp = run(&c, &mut a, &r).await;
+            assert_eq!(code_of(&resp), Some(con::CON_MODE_EPOCH_STALE));
+            // past the checks, the handler's own recheck of the mode refuses the same
+            let op = crate::mgmt::console::dev::lookup(match &r.op {
+                ChannelOp::Named(n) => n,
+                _ => panic!(),
+            })
+            .unwrap();
+            let resp =
+                crate::mgmt::console::dev::test_clock(op, &r, Some(Arc::clone(&c.dev.dev))).await;
+            assert_eq!(code_of(&resp), Some(con::CON_MODE_EPOCH_STALE));
+        }
+        assert!(scripts.calls().is_empty(), "{:?}", scripts.calls());
     }
 }

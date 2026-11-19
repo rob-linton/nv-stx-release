@@ -537,3 +537,115 @@ fn deny_a_scripted_forward_jump_blocks_the_sampler() {
         "only the write before the jump"
     );
 }
+
+// Test-clock slice (c): the script the agent sets over `system.time.test_clock_script` is the one the sampler reads.
+
+/// The storage side of the op over one time handle, as `ProductHandler` serves it.
+struct OpHost(TimeHandle);
+
+impl crate::scc_metadata::test_clock_script::ScriptHost for OpHost {
+    fn slot(&self) -> &ScriptSlot {
+        self.0.script_slot()
+    }
+    fn boottime_ns(&self) -> u64 {
+        self.0.boottime_ns()
+    }
+    fn node(&self) -> NodeId {
+        NodeId::from_bytes(NODE).unwrap()
+    }
+}
+
+/// One agent dispatch of the op with `body`.
+fn op(h: &OpHost, body: &str) -> serde_json::Value {
+    use crate::scc_metadata::test_clock_script::{OP_TEST_CLOCK_SCRIPT, answer};
+    let rq = nv_stx_mgmt_api::dispatch::DispatchRequest {
+        request_id: vec![0x3c; 16],
+        operation: OP_TEST_CLOCK_SCRIPT.into(),
+        body: body.as_bytes().to_vec(),
+        deadline_unix_ms: nv_stx_mgmt_api::dispatch::DEADLINE_NO_WALL_CLOCK,
+        ..Default::default()
+    };
+    let r = answer(h, &nv_stx_mgmt_api::scc::Origin::Host, &[0x3c; 16], &rq);
+    let mut v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    v["status"] = r.status.into();
+    v
+}
+
+/// ALLOW, end to end on storage (nv-stx3's condition (iv)(a), nv-stx's conditions): in an active development epoch the
+/// agent's set (through the op, not a test setter) makes the admitted test-clock source read the script, so the request
+/// path's time is `TestClock` at the scripted instant; when the epoch ends the evaluator is rebuilt without the test
+/// clock (no reading is `TestClock`, time is not qualified) and the op's get answers no script. A set refused for
+/// another epoch left the sampler as it was.
+#[test]
+fn tclk_c_allow_the_ops_script_is_test_clock_until_the_epoch_ends() {
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let s = store(Some(tc_policy()));
+    let state = Arc::new(Mutex::new(Some(crate::node_mode::NodeState {
+        mode: nv_stx_config::devmode::NodeMode::Development,
+        epoch: DevelopmentEpoch::new(2).unwrap(),
+    })));
+    let read = Arc::clone(&state);
+    let slot = Arc::new(ScriptSlot::new(Arc::new(move || *read.lock().unwrap())));
+    let time = TimeHandle::new(Evaluator::new(None, true), Arc::new(clock.clone()), slot);
+    let status = Arc::new(TimeStatus::new(String::new()));
+    let mut t = Sampler::with_time(
+        &s,
+        Fake { dead: vec![] },
+        time.clone(),
+        NodeId::from_bytes(NODE).unwrap(),
+        true,
+        Arc::clone(&status),
+    );
+    let h = OpHost(time.clone());
+    let script = format!(r#"{{"offset_ms":{T0_MS},"uncertainty_ms":5,"steps":[]}}"#);
+    // DENY first: another epoch is refused, and the admitted source has nothing to read
+    let refused = op(
+        &h,
+        &format!(r#"{{"verb":"set","development_epoch":"3","script":{script}}}"#),
+    );
+    assert_eq!(refused["detail_code"], "MGT_DEV_MODE_REQUIRED");
+    t.tick();
+    assert_eq!(
+        status.text(),
+        "time=qualifying policy_gen=1 sampled=0/1 test_clock=true frontier_ms=none"
+    );
+    assert!(time.now().is_err());
+    let set = op(
+        &h,
+        &format!(r#"{{"verb":"set","development_epoch":"2","script":{script}}}"#),
+    );
+    assert_eq!(set["status"], 200, "{set}");
+    t.tick();
+    assert!(
+        status
+            .text()
+            .starts_with("time=qualified policy_gen=1 sampled=1/1 test_clock=true"),
+        "{}",
+        status.text()
+    );
+    let (q, quality) = time.now().unwrap();
+    assert_eq!(quality, TimeQuality::TestClock);
+    let mid_ms = T0_MS + 1_000;
+    assert_eq!(
+        (q.lower().as_millis(), q.upper().as_millis()),
+        (mid_ms - 5, mid_ms + 5)
+    );
+    // the epoch ends: storage's own mode leaves development
+    *state.lock().unwrap() = Some(crate::node_mode::PILOT_NODE);
+    clock.0.store(2_000_000_000, Ordering::SeqCst);
+    t.tick();
+    assert!(
+        status
+            .text()
+            .starts_with("time=unqualified policy_gen=1 sampled=0/0 test_clock=false"),
+        "{}",
+        status.text()
+    );
+    assert!(time.now().is_err());
+    let got = op(&h, r#"{"verb":"get"}"#);
+    assert_eq!(
+        (got["status"].clone(), got["script"].clone()),
+        (200.into(), serde_json::Value::Null)
+    );
+}

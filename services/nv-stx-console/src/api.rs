@@ -1238,6 +1238,16 @@ async fn route<S: AsyncRead + Unpin>(
                 None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
             }
         }
+        // Test-clock slice (c) of SEAM-06: PUT D/cards/{node_id}/test-clock sends dev.test_clock.set (its GET is a card
+        // read above, dev.test_clock.get)
+        ("PUT", _) if matches!(dev_card_read, Some((_, _, dev::CardRead::TestClock))) => {
+            match dev_card_read {
+                Some((ds, node, _)) => {
+                    dev::set_test_clock(ds, node, &body, &session, console).await
+                }
+                None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+            }
+        }
         // the D/deployments routes (SEAM-17 §3.18.5; S2.6): a core deployment is an ordinary deployment job, so its
         // create takes the request's one Idempotency-Key as S/deployment-jobs does
         (method, _) if dev_deployment.is_some() => match (method, dev_deployment) {

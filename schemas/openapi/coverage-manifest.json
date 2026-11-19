@@ -2056,6 +2056,8 @@
         "dev.sessions.cards.dumps.list",
         "dev.sessions.cards.processes.get",
         "dev.sessions.cards.state.get",
+        "dev.sessions.cards.test_clock.get",
+        "dev.sessions.cards.test_clock.set",
         "dev.sessions.checkpoints.create",
         "dev.sessions.checkpoints.export",
         "dev.sessions.checkpoints.get",

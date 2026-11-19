@@ -78,7 +78,8 @@ const CP_023: &str = "cp-023";
 
 /// CP-019's dispatch allowlist (the SEAM-17 owners' ruling, 13 November 2026): deny by default, keyed by origin, a
 /// provider by `(provider_code, provider)` and never by its release digest. Adding an entry is a row here in a reviewed
-/// PR. The agent's own (host) dispatches are served one operation, the test-clock frontier's (`test_clock_frontier`).
+/// PR. The agent's own (host) dispatches are served two operations, the test-clock frontier's (`test_clock_frontier`)
+/// and the test-clock script's (`test_clock_script`).
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     const PROVIDER: &[(u32, &str, &str)] = &[
@@ -224,7 +225,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     ];
     // test-clock slice (a) (nv-stx3's SCC-op ruling, 19 November 2026): the local agent's production re-entry inspects
     // and discards a development test clock's TimeFrontier; the only operation served to the agent's own dispatches
-    const HOST: &[&str] = &[test_clock_frontier::OP_TEST_CLOCK_FRONTIER];
+    // test-clock slice (c) (nv-stx3's ruling (ii), 20 November 2026): the agent's development test-clock script set,
+    // read and clear
+    const HOST: &[&str] = &[
+        test_clock_frontier::OP_TEST_CLOCK_FRONTIER,
+        test_clock_script::OP_TEST_CLOCK_SCRIPT,
+    ];
     match origin {
         Origin::Host => HOST.contains(&operation),
         Origin::Provider { code, provider, .. } => PROVIDER
@@ -1784,6 +1790,10 @@ impl MetadataHandler for ProductHandler {
             test_clock_frontier::OP_TEST_CLOCK_FRONTIER => {
                 test_clock_frontier::answer(self, origin, &id, request)
             }
+            // test-clock slice (c): admitted for the host origin only (`allowed`); the handler rechecks the caller
+            test_clock_script::OP_TEST_CLOCK_SCRIPT => {
+                test_clock_script::answer(self, origin, &id, request)
+            }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
                 dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
@@ -1944,6 +1954,8 @@ mod ingress_groups;
 mod membership;
 // test-clock slice (a): the production re-entry's test-clock frontier inspect and discard
 mod test_clock_frontier;
+// test-clock slice (c): the development test clock's script set, read and clear (the sampler's tests drive it too)
+pub(crate) mod test_clock_script;
 
 #[cfg(test)]
 mod tests;

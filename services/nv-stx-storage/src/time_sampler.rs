@@ -34,6 +34,7 @@ pub(crate) use crate::time_status::TimeStatus;
 
 use nv_stx_locks::time::nts::{self, KeResponse, Request, Sample, SivKey};
 use nv_stx_locks::time::qualify::{SourceSample, TimePolicyParams};
+#[cfg(test)]
 use nv_stx_locks::time::test_clock::Script;
 use nv_stx_locks::time::{
     Evaluator, MonotonicClock, QualifiedNow, SourceKind, TimeQuality, TimeSource, TimeState,
@@ -42,8 +43,13 @@ use nv_stx_locks::time::{
 use nv_stx_metadata::records::time_state::{
     TimeFrontier, TimePolicy, TimePolicySource, TimeSourceKind,
 };
-use nv_stx_types::generation::TimePolicyGeneration;
+use nv_stx_types::generation::{DevelopmentEpoch, TimePolicyGeneration};
 use nv_stx_types::id::NodeId;
+
+pub(crate) use script_slot::{NodeStateSource, ScriptSlot};
+
+// test-clock slice (c): the development test-clock script slot
+pub(crate) mod script_slot;
 
 /// How long one KE connect, read or write, or one NTP reply, may take.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -91,20 +97,38 @@ pub(crate) trait Probe {
 }
 
 /// The node's one time evaluator, shared by the sampler thread (which feeds it) and the request path (which reads it:
-/// `internal.auz.session_resolve`, XO ruling TT-A1), with the boottime clock both read.
+/// `internal.auz.session_resolve`, XO ruling TT-A1), with the boottime clock both read and the development test-clock
+/// script slot (test-clock slice (c): the agent's `system.time.test_clock_script` installs into it, the sampler reads
+/// it).
 #[derive(Clone)]
 pub(crate) struct TimeHandle {
     evaluator: Arc<Mutex<Evaluator>>,
     clock: Arc<dyn MonotonicClock>,
+    script: Arc<ScriptSlot>,
 }
 
 impl TimeHandle {
-    /// A handle over `evaluator`, read on `clock`.
-    pub(crate) fn new(evaluator: Evaluator, clock: Arc<dyn MonotonicClock>) -> Self {
+    /// A handle over `evaluator`, read on `clock`, with the script slot `script`.
+    pub(crate) fn new(
+        evaluator: Evaluator,
+        clock: Arc<dyn MonotonicClock>,
+        script: Arc<ScriptSlot>,
+    ) -> Self {
         Self {
             evaluator: Arc::new(Mutex::new(evaluator)),
             clock,
+            script,
         }
+    }
+
+    /// The development test-clock script slot.
+    pub(crate) fn script_slot(&self) -> &ScriptSlot {
+        &self.script
+    }
+
+    /// `CLOCK_BOOTTIME` now, on the handle's clock.
+    pub(crate) fn boottime_ns(&self) -> u64 {
+        self.clock.boottime_ns()
     }
 
     fn lock(&self) -> MutexGuard<'_, Evaluator> {
@@ -132,13 +156,14 @@ pub(crate) struct Sampler<S, P> {
     probe: P,
     node: NodeId,
     development: bool,
+    /// The active development epoch the evaluator was built for (test-clock slice (c): read from the script slot's
+    /// node-state source each tick; a change rebuilds the evaluator).
+    active_epoch: Option<DevelopmentEpoch>,
     generation: Option<u64>,
-    /// The evaluator and its clock, shared with the request path; never locked across a probe or a store call.
+    /// The evaluator, its clock and the development test-clock script slot (the admitted `development_test_clock`
+    /// sources read it), shared with the request path; never locked across a probe or a store call.
     time: TimeHandle,
     status: Arc<TimeStatus>,
-    /// The development test-clock script the admitted `development_test_clock` sources read; none until one is
-    /// supplied (only by code or tests so far: there is no route or config key).
-    test_clock: Option<Script>,
 }
 
 impl<S: TimeStore, P: Probe> Sampler<S, P> {
@@ -152,7 +177,17 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
         development: bool,
         status: Arc<TimeStatus>,
     ) -> Self {
-        let time = TimeHandle::new(Evaluator::new(None, development), Arc::from(clock));
+        // a fixed node state: Development at the first epoch, or the pilot's production node
+        let state = if development {
+            crate::node_mode::NodeState {
+                mode: nv_stx_config::devmode::NodeMode::Development,
+                epoch: DevelopmentEpoch::FIRST,
+            }
+        } else {
+            crate::node_mode::PILOT_NODE
+        };
+        let slot = Arc::new(ScriptSlot::new(Arc::new(move || Some(state))));
+        let time = TimeHandle::new(Evaluator::new(None, development), Arc::from(clock), slot);
         Self::with_time(store, probe, time, node, development, status)
     }
 
@@ -166,23 +201,25 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
         development: bool,
         status: Arc<TimeStatus>,
     ) -> Self {
+        let active_epoch = time.script.active_epoch();
         Self {
             store,
             probe,
             node,
             development,
+            active_epoch,
             generation: None,
             time,
             status,
-            test_clock: None,
         }
     }
 
-    /// Supplies (or, with `None`, removes) the development test-clock script. It is read only for a
-    /// `development_test_clock` source the evaluator admitted.
+    /// Supplies (or, with `None`, removes) the development test-clock script with no checks, under the active epoch:
+    /// a test's wrapper over the slot (the product installs through [`ScriptSlot::install`]). It is read only for a
+    /// `development_test_clock` source the evaluator admitted, and only in that epoch.
     #[cfg(test)]
     pub(crate) fn set_test_clock(&mut self, script: Option<Script>) {
-        self.test_clock = script;
+        self.time.script.put_raw(script);
     }
 
     /// The handle the request path reads.
@@ -193,6 +230,20 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
 
     /// One tick (module documentation); returns how long to wait before the next.
     pub(crate) fn tick(&mut self) -> Duration {
+        // SEAM-06 INV-LK-47: (test-clock slice (c)) the evaluator follows this node's development epoch as read now: when
+        // the epoch ends (or changes, or the mode is unreadable) it is rebuilt, so a test clock admitted in epoch N is
+        // never admitted, and never TestClock, outside it
+        let active = self.time.script.active_epoch();
+        if active != self.active_epoch {
+            tracing::info!(
+                from = self.active_epoch.map(DevelopmentEpoch::get),
+                to = active.map(DevelopmentEpoch::get),
+                "storage: the development epoch changed; the time evaluator is rebuilt"
+            );
+            self.active_epoch = active;
+            self.development = active.is_some();
+            self.generation = None;
+        }
         let state = match self.store.read() {
             Ok(s) => s,
             Err(code) => {
@@ -262,9 +313,14 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
             .filter(|s| s.kind == SourceKind::DevelopmentTestClock)
             .map(|s| s.id.clone())
             .collect();
+        // the slot answers a script only in its own active epoch
+        let script = if scripted.is_empty() {
+            None
+        } else {
+            self.time.script.script()
+        };
         for id in &scripted {
-            let reading = self
-                .test_clock
+            let reading = script
                 .as_ref()
                 .and_then(|script| script.sample(self.time.clock.as_ref()));
             match reading {
@@ -275,7 +331,7 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
                 }
                 None => tracing::warn!(
                     time.source = %id,
-                    script = self.test_clock.is_some(),
+                    script = script.is_some(),
                     "storage: development test clock not sampled (no script, or its reading is out of range)"
                 ),
             }
@@ -617,7 +673,13 @@ fn start(
     development: bool,
     status: Arc<TimeStatus>,
 ) -> TimeHandle {
-    let time = TimeHandle::new(Evaluator::new(None, development), Arc::new(BoottimeClock));
+    // test-clock slice (c): storage's own node state, read at each use (the pilot constant until slice (d))
+    let node_state: NodeStateSource = Arc::new(|| Some(crate::node_mode::at_start()));
+    let time = TimeHandle::new(
+        Evaluator::new(None, development),
+        Arc::new(BoottimeClock),
+        Arc::new(ScriptSlot::new(node_state)),
+    );
     let fed = time.clone();
     let spawned = std::thread::Builder::new()
         .name("nvstx-time".into())

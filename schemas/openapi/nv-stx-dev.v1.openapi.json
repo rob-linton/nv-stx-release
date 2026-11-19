@@ -746,6 +746,27 @@
           "truncated_bytes": {"description": "u64, decimal string: readable bytes the size cap left out", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
         },
         "additionalProperties": false
+      },
+      "TestClockView": {
+        "description": "A development test-clock script (SEAM-06 test-clock slice (c)): the PUT body and both answers of D/cards/{node_id}/test-clock. The card's storage reads boottime + offset_ms, moved by each step from at_ms after it installed the script, +/- uncertainty_ms. The console checks this form only; the card checks the bounds (at most 16 steps, strictly increasing at_ms, no zero jump_ms, uncertainty_ms at most 60000, every reading within the Unix-nanosecond range) and refuses a script out of them with MGT_FIELD_INVALID",
+        "type": "object",
+        "required": ["offset_ms", "steps", "uncertainty_ms"],
+        "properties": {
+          "offset_ms": {"description": "i64, decimal string: the reading's offset from the card's boottime before any step, ms", "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,18})$"},
+          "uncertainty_ms": {"description": "u32: the half-width of every reading, ms", "type": "integer", "minimum": 0, "maximum": 4294967295},
+          "steps": {"type": "array", "items": {"$ref": "#/components/schemas/TestClockStepView"}}
+        },
+        "additionalProperties": false
+      },
+      "TestClockStepView": {
+        "description": "One step of a TestClockView",
+        "type": "object",
+        "required": ["at_ms", "jump_ms"],
+        "properties": {
+          "at_ms": {"description": "u64, decimal string: when the step takes effect, ms after the card's storage installed the script", "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+          "jump_ms": {"description": "i64, decimal string: the move, ms (forward when positive, a rollback when negative)", "type": "string", "pattern": "^(0|-?[1-9][0-9]{0,18})$"}
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -1028,6 +1049,52 @@
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/cards/{node_id}/test-clock": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/node_id"}],
+      "get": {
+        "operationId": "dev.sessions.cards.test_clock.get",
+        "summary": "The card's dev.test_clock.get over its live channel, under the same checks and outcomes as /capabilities (SEAM-06 test-clock slice (c)): the development test-clock script the card's storage holds in its current development epoch. None held is the card's concealed 404; a card out of Development is CON_MODE_EPOCH_STALE",
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/TestClockView"}}}, "description": "The script the card's storage holds"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"},
+          "504": {"$ref": "#/components/responses/Problem"},
+          "default": {
+            "description": "A card refusal, passed through with the card's code and its SEAM-20 status",
+            "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}
+          }
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
+      },
+      "put": {
+        "operationId": "dev.sessions.cards.test_clock.set",
+        "summary": "Set the card's development test-clock script (SEAM-06 test-clock slice (c)): relayed under the same checks as /capabilities to the card's dev.test_clock.set (a mutation with a fresh operation key, TTL 5 s). The card refuses it unless it is in Development at the session's pinned epoch (CON_MODE_EPOCH_STALE) and the script is within bounds (MGT_FIELD_INVALID), both before its storage is asked; its storage refuses it outside its own development epoch (MGT_DEV_MODE_REQUIRED). Accepted, the storage holds the script in memory for that development epoch only, replacing any other, and the answer is the script it holds. A body out of the TestClockView form is 422 MGT_FIELD_INVALID with nothing sent; a card refusal is answered with the card's code unchanged; no answer within the TTL is CON_REQUEST_EXPIRED. The console stores no record of it",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TestClockView"}}}},
+        "responses": {
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/TestClockView"}}}, "description": "The script the card's storage holds now"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
           "500": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"},
           "504": {"$ref": "#/components/responses/Problem"},

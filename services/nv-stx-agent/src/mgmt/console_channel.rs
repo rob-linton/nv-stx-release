@@ -1423,6 +1423,12 @@ impl Session {
                                     Ok(ConsoleOp::Dev(op)) if op.handler == dev::Handler::BundleCapture => {
                                         dev::bundle(&req, self.packages.as_ref()).await
                                     }
+                                    // test-clock slice (c) of SEAM-06: storage's script operation, off this task
+                                    Ok(ConsoleOp::Dev(op))
+                                        if matches!(op.handler, dev::Handler::TestClockSet | dev::Handler::TestClockGet) =>
+                                    {
+                                        dev::test_clock(op, &req, self.devmode.clone()).await
+                                    }
                                     Ok(ConsoleOp::Dev(op)) => {
                                         // T6d: the binding as the journal holds it now (this session's view if the
                                         // binding is no longer active), the mode and epoch check 8 just read

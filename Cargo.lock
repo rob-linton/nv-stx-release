@@ -2028,6 +2028,7 @@ dependencies = [
  "nv-stx-journal",
  "nv-stx-kernel",
  "nv-stx-kms-proto",
+ "nv-stx-locks",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
  "nv-stx-net",
