@@ -133,7 +133,10 @@ impl CatalogRow {
     /// The bytes the row counts against a page's budget: its key and etag, and 48 for the other fields and the encoding.
     #[must_use]
     pub fn size(&self) -> usize {
-        self.key.len().saturating_add(self.etag.len()).saturating_add(48)
+        self.key
+            .len()
+            .saturating_add(self.etag.len())
+            .saturating_add(48)
     }
 }
 

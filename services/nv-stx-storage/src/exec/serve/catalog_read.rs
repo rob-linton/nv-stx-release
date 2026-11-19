@@ -48,10 +48,24 @@ pub(in crate::exec) fn catalog_row(key: &ObjectKey, head: &ObjectHead) -> Option
     })
 }
 
+/// The `ObjectIo` scope a catalog page of `bucket` reads under: `ctx` must be the job's context for that bucket
+/// (SEAM-03 owner's condition C3); a context of any other bucket is refused unread, since the scope itself bounds only
+/// the namespace.
+pub(crate) fn job_scope(
+    ctx: &RequestContext,
+    bucket: BucketId,
+) -> Result<MetadataScope, CatalogReadError> {
+    if ctx.bucket().map(|b| b.bucket) != Some(bucket) {
+        tracing::warn!("exec: a catalog page under a context of another bucket; refused");
+        return Err(CatalogReadError::Refused);
+    }
+    MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).map_err(|_| CatalogReadError::Refused)
+}
+
 /// One page of `bucket`'s current objects in `md` under `scope` (the job's `ObjectIo` scope, whose context the caller
 /// checked names `bucket`: C3), at `at` (`None`: a fresh timestamp), strictly after `after`, within `limit` rows and
 /// `max_bytes` bytes. The scope's namespace bounds every key (INV-MD-07), the bucket lead bounds the range.
-pub(in crate::exec) async fn read_page<M: MetadataAuthority>(
+pub(crate) async fn read_page<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
     bucket: BucketId,
@@ -63,9 +77,12 @@ pub(in crate::exec) async fn read_page<M: MetadataAuthority>(
     if !(1..=MAX_CATALOG_ROWS).contains(&limit) {
         return Err(CatalogReadError::Refused);
     }
-    let mut snap = md.read_snapshot(scope, at).await.map_err(snapshot_failure)?;
+    let mut snap = md
+        .read_snapshot(scope, at)
+        .await
+        .map_err(snapshot_failure)?;
     let ts = snap.read_ts();
-    // SEAM-03 owner's condition C2: the cursor is re-derived as a key of this bucket and lies inside its range
+    // Condition C2 of the SEAM-03 owner: the cursor is re-derived as a key of this bucket and lies inside its range
     let mut range = ScopedRange::<ObjectHead>::lead(&bucket);
     if let Some(k) = after {
         let key = ObjectKey::from_wire_bytes(k).map_err(|_| CatalogReadError::Refused)?;
@@ -138,27 +155,39 @@ impl ExecCatalogRead {
         max_bytes: usize,
     ) -> Result<(ReadTs, CatalogPage), CatalogReadError> {
         let Some(source) = source else {
-            tracing::warn!("exec: a job's catalog page under an outbox grant (no source context); retried");
+            tracing::warn!(
+                "exec: a job's catalog page under an outbox grant (no source context); retried"
+            );
             return Err(CatalogReadError::Retry);
         };
         if self.data.get().is_none() {
             return Err(CatalogReadError::Retry);
         }
         // SEAM-02 INV-DM-09: the job's own context, kernel-minted for the event's bucket, with the key provider's admit
-        let ctx = job_read_context(&self.reads, &self.service, &self.ext, &self.keys, source, bucket)
-            .await
-            .map_err(|f| match f {
-                PublishFailure::Retry(_) => CatalogReadError::Retry,
-                PublishFailure::Refused(_) | PublishFailure::Fenced => CatalogReadError::Refused,
-            })?;
-        // SEAM-03 owner's condition C3: the context is the job's, for the job's own bucket; any other is refused unread
-        if ctx.bucket().map(|b| b.bucket) != Some(bucket) {
-            tracing::warn!("exec: a catalog page under a context of another bucket; refused");
-            return Err(CatalogReadError::Refused);
-        }
-        let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo)
-            .map_err(|_| CatalogReadError::Refused)?;
-        read_page(self.meta.authority(), &scope, bucket, at, after, limit, max_bytes).await
+        let ctx = job_read_context(
+            &self.reads,
+            &self.service,
+            &self.ext,
+            &self.keys,
+            source,
+            bucket,
+        )
+        .await
+        .map_err(|f| match f {
+            PublishFailure::Retry(_) => CatalogReadError::Retry,
+            PublishFailure::Refused(_) | PublishFailure::Fenced => CatalogReadError::Refused,
+        })?;
+        let scope = job_scope(&ctx, bucket)?;
+        read_page(
+            self.meta.authority(),
+            &scope,
+            bucket,
+            at,
+            after,
+            limit,
+            max_bytes,
+        )
+        .await
     }
 }
 
@@ -194,5 +223,86 @@ impl<S: ExecSource<StandIns = SharedBedSource>> ExecHost<S> {
             keys: self.keys.clone(),
             ext,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+    use nv_stx_metadata::records::publication::HeadSummary;
+
+    /// (S4.24 slice 1, SEAM-20 owner's condition 1; SEAM-03 owner's rider (b)) The metadata hold past
+    /// (`MD_SNAPSHOT_TOO_OLD`, or the hold-bounded deadline) is the snapshot's end, never passed through as the MD code;
+    /// a malformed row fails the page for good (C4); an outage is retried.
+    #[test]
+    fn s424_the_hold_past_is_the_snapshots_end_and_a_bad_row_fails_the_page() {
+        let e = |c| nv_stx_errors::NvStxError::builder(c).build();
+        assert_eq!(
+            snapshot_failure(e(nv_stx_errors::md::MD_SNAPSHOT_TOO_OLD)),
+            CatalogReadError::Expired
+        );
+        assert_eq!(
+            snapshot_failure(e(nv_stx_errors::md::MD_DEADLINE)),
+            CatalogReadError::Expired
+        );
+        assert_eq!(
+            snapshot_failure(e(nv_stx_errors::md::MD_VALUE_MALFORMED)),
+            CatalogReadError::Refused
+        );
+        assert_eq!(
+            snapshot_failure(e(nv_stx_errors::md::MD_OWNERSHIP_MISMATCH)),
+            CatalogReadError::Refused
+        );
+        assert_eq!(
+            snapshot_failure(e(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)),
+            CatalogReadError::Retry
+        );
+    }
+
+    /// (S4.24 slice 1, C6) A head whose current version is an object is one row of exactly key, length, ETag,
+    /// last-modified and storage class; a delete marker, a cleared head and a head without a summary are none.
+    #[test]
+    fn s424_only_an_object_head_is_a_row() {
+        let key = ObjectKey::from_wire_bytes(b"k/1").unwrap();
+        let head = ObjectHead {
+            current: vec![0x31; 16],
+            current_kind: EntryKind::Object as i32,
+            last_version_seq: 1,
+            summary: Some(HeadSummary {
+                logical_length: 9,
+                etag: b"e1".to_vec(),
+                last_modified_ns: 5,
+                storage_class: 2,
+                tso_ordered: false,
+            }),
+            ..ObjectHead::default()
+        };
+        assert_eq!(
+            catalog_row(&key, &head),
+            Some(CatalogRow {
+                key: b"k/1".to_vec(),
+                logical_length: 9,
+                etag: b"e1".to_vec(),
+                last_modified_ns: 5,
+                storage_class: 2,
+            })
+        );
+        let marker = ObjectHead {
+            current_kind: EntryKind::DeleteMarker as i32,
+            ..head.clone()
+        };
+        let cleared = ObjectHead {
+            current: Vec::new(),
+            ..head.clone()
+        };
+        let bare = ObjectHead {
+            summary: None,
+            ..head
+        };
+        for h in [marker, cleared, bare] {
+            assert_eq!(catalog_row(&key, &h), None);
+        }
     }
 }

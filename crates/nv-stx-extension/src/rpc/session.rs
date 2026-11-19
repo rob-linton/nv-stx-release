@@ -1215,18 +1215,16 @@ impl<T: Transport> BrokerSession<T> {
                             ))
                         }
                         // S4.24 slice 1: the job's catalog snapshot, through its lease
-                        CallDecision::Allow if m == METHOD_CATALOG => {
-                            Answer::Reply(host_catalog(
-                                c.args,
-                                inv,
-                                &self.handles,
-                                self.session_tag,
-                                lease,
-                                &mut self.snapshot,
-                                self.max_body as usize,
-                                Instant::now(),
-                            ))
-                        }
+                        CallDecision::Allow if m == METHOD_CATALOG => Answer::Reply(host_catalog(
+                            c.args,
+                            inv,
+                            &self.handles,
+                            self.session_tag,
+                            lease,
+                            &mut self.snapshot,
+                            self.max_body as usize,
+                            Instant::now(),
+                        )),
                         CallDecision::Allow if m == METHOD_EMIT_METRIC => host_emit_metric(
                             c.args,
                             self.metrics.as_ref(),
@@ -1865,7 +1863,9 @@ fn host_catalog(
             for r in &page.rows {
                 bytes = bytes.saturating_add(r.size());
                 if last.is_some_and(|l| r.key.as_slice() <= l) {
-                    tracing::error!("nvwk/1: a catalog page was not in key order after its cursor; refused");
+                    tracing::error!(
+                        "nvwk/1: a catalog page was not in key order after its cursor; refused"
+                    );
                     return Err(ExtError::DependencyUnavailable);
                 }
                 last = Some(r.key.as_slice());
@@ -4622,13 +4622,17 @@ mod catalog_tests {
         };
         let now = Instant::now();
         let mut slot = SnapshotSlot::Idle;
-        let open = run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).unwrap();
+        let open = run
+            .call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+            .unwrap();
         assert_eq!(open.snapshot_handle.len(), 16);
         assert_eq!(open.expires_in_ms, 60_000);
         let h = open.snapshot_handle;
         let mut seen = Vec::new();
         loop {
-            let p = run.call(&args(job, CATALOG_SCAN, &h, 2), &mut slot, now).unwrap();
+            let p = run
+                .call(&args(job, CATALOG_SCAN, &h, 2), &mut slot, now)
+                .unwrap();
             seen.extend(keys(&p));
             if p.done {
                 break;
@@ -4639,12 +4643,22 @@ mod catalog_tests {
             *lease.cursors.lock().unwrap(),
             vec![None, Some(b"b".to_vec()), Some(b"d".to_vec())]
         );
-        let again = run.call(&args(job, CATALOG_SCAN, &h, 2), &mut slot, now).unwrap();
+        let again = run
+            .call(&args(job, CATALOG_SCAN, &h, 2), &mut slot, now)
+            .unwrap();
         assert!(again.entries.is_empty() && again.done);
-        assert_eq!(lease.cursors.lock().unwrap().len(), 3, "an exhausted snapshot asks nothing");
-        run.call(&args(job, CATALOG_CLOSE, &h, 0), &mut slot, now).unwrap();
+        assert_eq!(
+            lease.cursors.lock().unwrap().len(),
+            3,
+            "an exhausted snapshot asks nothing"
+        );
+        run.call(&args(job, CATALOG_CLOSE, &h, 0), &mut slot, now)
+            .unwrap();
         assert_eq!(*lease.closed.lock().unwrap(), 1);
-        assert!(run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).is_ok());
+        assert!(
+            run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+                .is_ok()
+        );
     }
 
     /// S4.24 slice 1, DENY (tenancy and replay): the snapshot reads only through the invocation's own Job handle and
@@ -4673,12 +4687,15 @@ mod catalog_tests {
             lease: &lease,
         };
         assert_eq!(
-            not_job.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).err(),
+            not_job
+                .call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+                .err(),
             Some(ExtError::HandleInvalid)
         );
         // another invocation's Job handle
         assert_eq!(
-            run.call(&args(other, CATALOG_OPEN, &[], 0), &mut slot, now).err(),
+            run.call(&args(other, CATALOG_OPEN, &[], 0), &mut slot, now)
+                .err(),
             Some(ExtError::HandleInvalid)
         );
         assert_eq!(*lease.opened.lock().unwrap(), 0);
@@ -4688,21 +4705,25 @@ mod catalog_tests {
             .snapshot_handle;
         // a handle this invocation never opened
         assert_eq!(
-            run.call(&args(job, CATALOG_SCAN, &[0x5A; 16], 1), &mut slot, now).err(),
+            run.call(&args(job, CATALOG_SCAN, &[0x5A; 16], 1), &mut slot, now)
+                .err(),
             Some(ExtError::HandleInvalid)
         );
         assert_eq!(
-            run.call(&args(job, CATALOG_CLOSE, &[0x5A; 16], 0), &mut slot, now).err(),
+            run.call(&args(job, CATALOG_CLOSE, &[0x5A; 16], 0), &mut slot, now)
+                .err(),
             Some(ExtError::HandleInvalid)
         );
         // bounds
         assert_eq!(
-            run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).err(),
+            run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+                .err(),
             Some(ExtError::WorkerResourceExceeded)
         );
         for limit in [0, 257] {
             assert_eq!(
-                run.call(&args(job, CATALOG_SCAN, &h, limit), &mut slot, now).err(),
+                run.call(&args(job, CATALOG_SCAN, &h, limit), &mut slot, now)
+                    .err(),
                 Some(ExtError::WorkerResourceExceeded)
             );
         }
@@ -4712,12 +4733,17 @@ mod catalog_tests {
         );
         assert!(lease.cursors.lock().unwrap().is_empty(), "nothing was read");
         // a replayed (closed) handle
-        run.call(&args(job, CATALOG_CLOSE, &h, 0), &mut slot, now).unwrap();
+        run.call(&args(job, CATALOG_CLOSE, &h, 0), &mut slot, now)
+            .unwrap();
         assert_eq!(
-            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now).err(),
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now)
+                .err(),
             Some(ExtError::HandleInvalid)
         );
-        assert!(lease.cursors.lock().unwrap().is_empty(), "a replay reads nothing");
+        assert!(
+            lease.cursors.lock().unwrap().is_empty(),
+            "a replay reads nothing"
+        );
     }
 
     /// S4.24 slice 1 (SEAM-20 owner's conditions 1-3; the XO's lease condition). DENY: a scan past the snapshot's
@@ -4739,22 +4765,32 @@ mod catalog_tests {
         };
         let now = Instant::now();
         let mut slot = SnapshotSlot::Idle;
-        let open = run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).unwrap();
+        let open = run
+            .call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+            .unwrap();
         assert_eq!(open.expires_in_ms, 50);
         let h = open.snapshot_handle;
         // ALLOW: within the lease
-        let p = run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now).unwrap();
+        let p = run
+            .call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now)
+            .unwrap();
         assert_eq!(keys(&p), ["a"]);
         // DENY: past it
         let late = now + Duration::from_millis(50);
         assert_eq!(
-            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, late).err(),
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, late)
+                .err(),
             Some(ExtError::SnapshotExpired)
         );
-        assert_eq!(lease.cursors.lock().unwrap().len(), 1, "no read past the lease");
+        assert_eq!(
+            lease.cursors.lock().unwrap().len(),
+            1,
+            "no read past the lease"
+        );
         assert_eq!(*lease.closed.lock().unwrap(), 1);
         assert_eq!(
-            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, late).err(),
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, late)
+                .err(),
             Some(ExtError::HandleInvalid),
             "an expired snapshot's handle is never served again"
         );
@@ -4774,11 +4810,15 @@ mod catalog_tests {
             .unwrap()
             .snapshot_handle;
         assert_eq!(
-            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now).err(),
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now)
+                .err(),
             Some(ExtError::SnapshotExpired)
         );
         assert_eq!(*held.closed.lock().unwrap(), 1);
-        assert_eq!(ExtError::SnapshotExpired.code_name(), "ERR_SNAPSHOT_EXPIRED");
+        assert_eq!(
+            ExtError::SnapshotExpired.code_name(),
+            "ERR_SNAPSHOT_EXPIRED"
+        );
         // the broker's cap: a host answering a longer lease than the hold is held to 300 s
         let long = Catalog {
             ttl: Duration::from_secs(3600),
@@ -4790,12 +4830,24 @@ mod catalog_tests {
             lease: &long,
         };
         let mut slot = SnapshotSlot::Idle;
-        let open = run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).unwrap();
+        let open = run
+            .call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+            .unwrap();
         assert_eq!(open.expires_in_ms, 300_000);
-        let late = now + CATALOG_MAX_HOLD;
+        // and the invocation's own Job handle (60 s here) ends every read of its snapshot first
+        let late = now + Duration::from_secs(60);
         assert_eq!(
-            run.call(&args(job, CATALOG_SCAN, &open.snapshot_handle, 1), &mut slot, late).err(),
-            Some(ExtError::SnapshotExpired)
+            run.call(
+                &args(job, CATALOG_SCAN, &open.snapshot_handle, 1),
+                &mut slot,
+                late
+            )
+            .err(),
+            Some(ExtError::HandleInvalid)
+        );
+        assert!(
+            long.cursors.lock().unwrap().is_empty(),
+            "no read past the job handle"
         );
     }
 
@@ -4819,7 +4871,8 @@ mod catalog_tests {
             .unwrap()
             .snapshot_handle;
         assert_eq!(
-            run.call(&args(job, CATALOG_SCAN, &h, 3), &mut slot, now).err(),
+            run.call(&args(job, CATALOG_SCAN, &h, 3), &mut slot, now)
+                .err(),
             Some(ExtError::DependencyUnavailable)
         );
     }

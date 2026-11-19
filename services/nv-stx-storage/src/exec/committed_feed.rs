@@ -584,6 +584,24 @@ struct Snapshot {
     last: Option<Vec<u8>>,
 }
 
+impl Snapshot {
+    /// Whether a scan naming the cursor `after` may read at `now`: the cursor must be the last key this snapshot
+    /// answered (SEAM-03 owner's condition C2: never a worker's, or a broker's, choice; else `EXT_HANDLE_INVALID`), and
+    /// the snapshot's lease must not have ended (`ERR_SNAPSHOT_EXPIRED`).
+    fn check(&self, after: Option<&[u8]>, now: std::time::Instant) -> Result<(), ExtError> {
+        if after != self.last.as_deref() {
+            tracing::warn!(
+                "object.committed feed: a catalog scan named a cursor this snapshot did not answer; refused"
+            );
+            return Err(ExtError::HandleInvalid);
+        }
+        if now >= self.expires {
+            return Err(ExtError::SnapshotExpired);
+        }
+        Ok(())
+    }
+}
+
 /// (S4.24 slice 1) A catalog snapshot's lease: SEAM-03's hold (`MAX_SNAPSHOT_HOLD`), and never longer than what a
 /// successful heartbeat guarantees of the job's lease (`LEASE_MS - RENEW_MIN_MS`: a renewal may be skipped within
 /// `RENEW_MIN_MS` of the last write), so a snapshot never outlives its job's lease.
@@ -599,7 +617,9 @@ pub(crate) fn snapshot_ttl() -> std::time::Duration {
 fn snapshot_refusal(e: &NvStxError) -> ExtError {
     match lease_refusal(e) {
         ExtError::LeaseFenced => {
-            tracing::warn!("object.committed feed: a job's lease ended during its catalog snapshot");
+            tracing::warn!(
+                "object.committed feed: a job's lease ended during its catalog snapshot"
+            );
             ExtError::SnapshotExpired
         }
         other => other,
@@ -1436,7 +1456,11 @@ impl CommittedFeed {
         if self.catalog.is_none() {
             return Err(ExtError::Unsupported);
         }
-        if let Err(e) = job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await {
+        if let Err(e) = job
+            .jobs
+            .heartbeat(job.md, job.scope, job.bucket, job.lease)
+            .await
+        {
             return Err(snapshot_refusal(&e));
         }
         let ttl = snapshot_ttl();
@@ -1466,22 +1490,30 @@ impl CommittedFeed {
         let Some(snap) = snapshot.as_mut() else {
             return Err(ExtError::HandleInvalid);
         };
-        // SEAM-03 owner's condition C2: the cursor is this snapshot's own, never a worker's (or a broker's) choice
-        if after != snap.last {
-            tracing::warn!("object.committed feed: a catalog scan named a cursor this snapshot did not answer; refused");
-            return Err(ExtError::HandleInvalid);
-        }
-        if std::time::Instant::now() >= snap.expires {
-            *snapshot = None;
-            return Err(ExtError::SnapshotExpired);
+        if let Err(e) = snap.check(after.as_deref(), std::time::Instant::now()) {
+            if e == ExtError::SnapshotExpired {
+                *snapshot = None;
+            }
+            return Err(e);
         }
         // the job's lease, on every page (renewed through the coordinator; gone: the snapshot ends)
-        if let Err(e) = job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await {
+        if let Err(e) = job
+            .jobs
+            .heartbeat(job.md, job.scope, job.bucket, job.lease)
+            .await
+        {
             *snapshot = None;
             return Err(snapshot_refusal(&e));
         }
         let page = catalog
-            .page(job.ctx, ev.bucket_id, snap.at, after.as_deref(), limit, max_bytes)
+            .page(
+                job.ctx,
+                ev.bucket_id,
+                snap.at,
+                after.as_deref(),
+                limit,
+                max_bytes,
+            )
             .await;
         match page {
             Ok((at, page)) => {
@@ -3811,3 +3843,65 @@ pub(crate) use requested_mint::MintIdentity;
 // the run loop over an in-memory metadata double: deliver, stop and resume, advance the cursor
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod catalog_step_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+
+    /// (S4.24 slice 1, the XO's lease condition) A catalog snapshot never outlives its job's lease: its lease is at most
+    /// what a successful heartbeat guarantees of the job's lease (`LEASE_MS - RENEW_MIN_MS`) and at most SEAM-03's hold.
+    #[test]
+    fn s424_the_snapshot_lease_never_outlives_the_job_lease() {
+        let ttl = snapshot_ttl();
+        assert!(ttl <= Duration::from_millis(super::super::jobs::LEASE_MS));
+        assert!(
+            ttl <= Duration::from_millis(
+                super::super::jobs::LEASE_MS - super::super::jobs::RENEW_MIN_MS
+            )
+        );
+        assert!(ttl <= nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD);
+        assert!(ttl > Duration::ZERO);
+    }
+
+    /// (S4.24 slice 1, SEAM-03 owner's condition C2; SEAM-20 owner's conditions 1 and 3) DENY: a scan naming a cursor
+    /// this snapshot never answered (a foreign or forged cursor, or a first page that names one) is `EXT_HANDLE_INVALID`;
+    /// a scan past the snapshot's lease is `ERR_SNAPSHOT_EXPIRED`; the job's lease gone is `ERR_SNAPSHOT_EXPIRED` too,
+    /// never the MD code. ALLOW: the snapshot's own last key, within its lease, may be read.
+    #[test]
+    fn s424_a_scan_needs_the_snapshots_own_cursor_within_its_lease() {
+        let now = Instant::now();
+        let snap = Snapshot {
+            expires: now + Duration::from_secs(10),
+            at: None,
+            last: Some(b"obj-1".to_vec()),
+        };
+        // ALLOW
+        assert_eq!(snap.check(Some(b"obj-1"), now), Ok(()));
+        // DENY: another cursor (another bucket's key, a forged one), or none after a page was answered
+        assert_eq!(
+            snap.check(Some(b"obj-0"), now),
+            Err(ExtError::HandleInvalid)
+        );
+        assert_eq!(snap.check(Some(b"zzz"), now), Err(ExtError::HandleInvalid));
+        assert_eq!(snap.check(None, now), Err(ExtError::HandleInvalid));
+        let fresh = Snapshot {
+            expires: now + Duration::from_secs(10),
+            at: None,
+            last: None,
+        };
+        assert_eq!(fresh.check(None, now), Ok(()));
+        assert_eq!(fresh.check(Some(b"a"), now), Err(ExtError::HandleInvalid));
+        // DENY: past the lease
+        assert_eq!(
+            snap.check(Some(b"obj-1"), now + Duration::from_secs(10)),
+            Err(ExtError::SnapshotExpired)
+        );
+        // DENY: the job's lease gone (the coordinator's MD_LEASE_FENCED) is the snapshot's end
+        let fenced = NvStxError::builder(nv_stx_errors::md::MD_LEASE_FENCED).build();
+        assert_eq!(snapshot_refusal(&fenced), ExtError::SnapshotExpired);
+        let outage = NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build();
+        assert_eq!(snapshot_refusal(&outage), ExtError::DependencyUnavailable);
+    }
+}

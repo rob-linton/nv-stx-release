@@ -51,14 +51,17 @@ use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 /// (0x0003-0x0005, S3.9: only in a job invocation whose lease names an output grant, else `EXT_UNSUPPORTED`; the hook
 /// mask keeps it to `object.committed`), and `source.read` (0x0001 `read_range`, S3.9 slice 3: in a job invocation,
 /// through its lease's `JobLease::read_source`, the committed generation the job's event names; else the session's own
-/// bytes, else `EXT_UNSUPPORTED`; the hook mask keeps it to source-read hooks). The local-development launch of a
-/// supervised worker applies the same grant.
-pub const UNIT_PLATFORM_CAPABILITIES: [&str; 5] = [
+/// bytes, else `EXT_UNSUPPORTED`; the hook mask keeps it to source-read hooks), and `catalog.snapshot` (0x0010, S4.24
+/// slice 1: in a job invocation, through its lease's `JobLease::catalog_open`/`catalog_scan`, one snapshot of the
+/// job's own bucket; else `EXT_UNSUPPORTED`). The local-development launch of a supervised worker applies the same
+/// grant.
+pub const UNIT_PLATFORM_CAPABILITIES: [&str; 6] = [
     "log.emit",
     "metric.emit",
     "egress:https-webhook-v1",
     "derived.create",
     "source.read",
+    "catalog.snapshot",
 ];
 
 /// What a unit worker's session serves beyond its settings (S4.23 piece B): the binding's granted capabilities (each

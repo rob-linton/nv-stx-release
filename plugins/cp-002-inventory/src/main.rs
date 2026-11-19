@@ -33,7 +33,9 @@ const PAGES_PER_HEARTBEAT: u32 = 16;
 #[hook("job.requested")]
 fn inventory(ev: &CommittedEvent) -> Result<(), Reason> {
     let Some(job) = ev.job() else {
-        return Err(Reason::new("not delivered as a job: no inventory can be written"));
+        return Err(Reason::new(
+            "not delivered as a job: no inventory can be written",
+        ));
     };
     let Some(grant) = ev.output_grant() else {
         return Err(Reason::new("the job names no destination grant"));

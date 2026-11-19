@@ -3270,6 +3270,9 @@ mod s32_output_port {
         reads: AtomicU64,
         body: Option<Vec<u8>>,
         source_reads: AtomicU64,
+        /// (S4.24 slice 1) The job's bucket's current objects a catalog snapshot answers (`None`: `EXT_UNSUPPORTED`).
+        catalog: Option<Vec<nv_stx_extension::broker::job::CatalogRow>>,
+        catalog_reads: AtomicU64,
     }
 
     impl Feed {
@@ -3309,6 +3312,39 @@ mod s32_output_port {
             body.get(start..end)
                 .map(<[u8]>::to_vec)
                 .ok_or(ExtError::DependencyUnavailable)
+        }
+        fn catalog_open(&self) -> Result<std::time::Duration, ExtError> {
+            self.catalog.as_ref().ok_or(ExtError::Unsupported)?;
+            self.steps.lock().unwrap().push("catalog open".to_owned());
+            Ok(super::snapshot_ttl())
+        }
+        fn catalog_scan(
+            &self,
+            after: Option<&[u8]>,
+            limit: u32,
+            max_bytes: usize,
+        ) -> Result<nv_stx_extension::broker::job::CatalogPage, ExtError> {
+            let rows = self.catalog.as_ref().ok_or(ExtError::Unsupported)?;
+            self.catalog_reads.fetch_add(1, Ordering::SeqCst);
+            let mut page = Vec::new();
+            let mut bytes = 0;
+            let mut rest = rows
+                .iter()
+                .filter(|r| after.is_none_or(|a| r.key.as_slice() > a))
+                .peekable();
+            while let Some(r) = rest.peek() {
+                if page.len() == limit as usize || bytes + r.size() > max_bytes {
+                    break;
+                }
+                bytes += r.size();
+                page.push((*r).clone());
+                rest.next();
+            }
+            let done = rest.peek().is_none();
+            Ok(nv_stx_extension::broker::job::CatalogPage { rows: page, done })
+        }
+        fn catalog_close(&self) {
+            self.steps.lock().unwrap().push("catalog close".to_owned());
         }
     }
 
@@ -4031,6 +4067,105 @@ mod s32_output_port {
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no version: no output");
         assert_eq!((reads, sourced), (0, 0));
+    }
+
+    /// (S4.24 slice 1) The real CP-002 worker answers a `job.requested` job with its bucket's inventory: one snapshot
+    /// paged to its end through 0x0010 (300 objects: two pages of at most 256), written as the job's one JSON Lines
+    /// output under the job's grant, the snapshot closed.
+    /// - ALLOW: the staged output is exactly one line per object in key order (an oracle built here, not by the worker).
+    /// - DENY (SEAM-16 INV-EXT-14): without `catalog.snapshot` the job reads no catalog, answers an author error and
+    ///   stages nothing; without `derived.create` it stages nothing.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn s424_cp002_writes_the_buckets_inventory_from_one_snapshot() {
+        use nv_stx_extension::broker::job::CatalogRow;
+        let (exe, digest) =
+            crate::exec::tests::put_admit_gate::build_plugin("cp-002-inventory", "s424-cp002");
+        let rows: Vec<CatalogRow> = (0..300u64)
+            .map(|i| CatalogRow {
+                key: format!("obj-{i:03}").into_bytes(),
+                logical_length: i * 10,
+                etag: vec![u8::try_from(i % 256).unwrap(), 0xee],
+                last_modified_ns: 1_700_000_000_000_000_000 + i64::try_from(i).unwrap(),
+                storage_class: 0,
+            })
+            .collect();
+        let oracle: String = (0..300u64)
+            .map(|i| {
+                format!(
+                    "{{\"etag\":\"{:02x}ee\",\"key\":\"obj-{i:03}\",\"last_modified_ns\":{},\"size\":{},\"storage_class\":0}}\n",
+                    i % 256,
+                    1_700_000_000_000_000_000i64 + i64::try_from(i).unwrap(),
+                    i * 10
+                )
+            })
+            .collect();
+        let mut grant = live(1);
+        grant.release_digest = digest.to_vec();
+        // the request's source version is 64 KiB: the output's bound is min(1 MiB, max_output_ratio × its length)
+        // (SEAM-16 ruling Q4), above this inventory's ~33 KB
+        let ev = event(64 * 1024);
+        let run = |tag: &str, capabilities: Vec<String>| {
+            let scratch = std::env::temp_dir()
+                .join(format!("nvstx-storage-s424-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let s = crate::exec::put_admit::supervised(&crate::config::DevWorkerConfig {
+                exe: exe.clone(),
+                scratch: scratch.clone(),
+                release_digest: digest,
+                slot: None,
+                committed: true,
+                output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                capabilities,
+                webhooks: None,
+                pre_publish: false,
+                get_admit: false,
+            })
+            .unwrap();
+            let feed = Feed {
+                catalog: Some(rows.clone()),
+                ..Feed::with([Some(grant.clone())])
+            };
+            let got = WorkerDeliver::new(s.observe, digest)
+                .unwrap()
+                .for_kind(FeedKind::REQUESTED)
+                .expect("job.requested is catalogued")
+                .with_output(Some(terms(1024 * 1024)))
+                .deliver_job(&ev, &feed);
+            let _ = std::fs::remove_dir_all(&scratch);
+            let steps = feed.steps.lock().unwrap().clone();
+            (got, feed.catalog_reads.load(Ordering::SeqCst), steps)
+        };
+        // ALLOW
+        let ((d, o, out), reads, steps) = run(
+            "allow",
+            vec!["catalog.snapshot".to_owned(), "derived.create".to_owned()],
+        );
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let inv = out.expect("the inventory is staged");
+        assert_eq!(inv.key, b".nvstx-derived/cp-002/k1/v2.inventory.jsonl");
+        assert_eq!(String::from_utf8(inv.body).unwrap(), oracle);
+        assert!(reads >= 2, "paged: {reads} reads");
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| s.starts_with("catalog"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["catalog open", "catalog close"]
+        );
+        // DENY: no catalog.snapshot
+        let ((d, o, out), reads, _) = run("nocat", vec!["derived.create".to_owned()]);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no catalog: no inventory");
+        assert_eq!(reads, 0, "no catalog read without the capability");
+        // DENY: no derived.create
+        let ((d, o, out), _, _) = run("noout", vec!["catalog.snapshot".to_owned()]);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no output capability: nothing staged");
     }
 
     /// (S3.9 slice 5a) The real CP-008 worker answers a `job.requested` job (hook 0x0016) with the same summary of the

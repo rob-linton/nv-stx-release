@@ -210,9 +210,9 @@ pub mod prelude {
     pub use crate::decision::{Code, Decision, Reason};
     pub use crate::{
         BindingKey, CandidateContext, CatalogEntry, CatalogSnapshot, Choice, CommittedEvent,
-        Finding, HookEntry, HostError, JobHandle, Level, MetadataContext, OptionsPage, OptionsQuery, OutputHandle, PartContext,
-        PermittedMetadata, PrePublish, ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict,
-        VersionKind, WindowContext,
+        Finding, HookEntry, HostError, JobHandle, Level, MetadataContext, OptionsPage,
+        OptionsQuery, OutputHandle, PartContext, PermittedMetadata, PrePublish, ReadChunk,
+        SourceHandle, ValidateQuery, ValidateVerdict, VersionKind, WindowContext,
     };
     pub use crate::{Config, callback, config, hook};
 }

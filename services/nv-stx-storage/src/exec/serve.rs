@@ -119,7 +119,7 @@ pub(in crate::exec) mod source_read;
 
 // (S4.24 slice 1) a job's `catalog_snapshot`: its own bucket's current objects, from one pinned metadata snapshot
 #[cfg(feature = "dev-gate")]
-pub(in crate::exec) mod catalog_read;
+pub(crate) mod catalog_read;
 
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)

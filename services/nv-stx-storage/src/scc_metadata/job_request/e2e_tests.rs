@@ -611,6 +611,69 @@ async fn mints(a: &TikvAuthority, written: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<
     })?;
     lines.push("ALLOW mint: the requester's read-only context; +1 audit row, +1 marker; a retry writes nothing".into());
 
+    // (S4.24 slice 1) the job's catalog snapshot (0x0010's host read), under the context minted for the job the POST
+    // wrote: the exec server's own page read (`catalog_read::job_scope` + `read_page`), over the pinned TiKV
+    let scope_for = |secs: u64| {
+        let page = MetadataScope::for_maintenance(
+            &page_ctx,
+            nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(secs)),
+        );
+        let (port, request) = (&port, &request);
+        async move {
+            match mint(a, &page, port, id, key, job, request, Some(RELEASE)).await {
+                Minted::Context(ctx) => Ok(ctx),
+                _ => Err(Failure::Product(
+                    "catalog: the job's mint did not mint".into(),
+                )),
+            }
+        }
+    };
+    let ctx = scope_for(20).await?;
+    lines.extend(Box::pin(catalog(a, &ctx)).await?);
+    // Rider (b) of the SEAM-03 owner, condition 3 of the SEAM-20 owner: the metadata hold ends before the job's lease. Page 1
+    // reads under a context minted with a 4 s deadline (its ReadTs holds no longer); past it, a later page at that
+    // `at` under a fresh context is MD_SNAPSHOT_TOO_OLD at the store and the snapshot's end at the reader
+    use crate::exec::committed_feed::CatalogReadError;
+    use crate::exec::serve::catalog_read::{job_scope, read_page};
+    let short = scope_for(4).await?;
+    let scope = job_scope(&short, bucket())
+        .map_err(|e| Failure::Product(format!("catalog: job scope {e:?}")))?;
+    let (at, first) = read_page(a, &scope, bucket(), None, None, 1, 64 * 1024)
+        .await
+        .map_err(|e| Failure::Product(format!("catalog hold: page 1 {e:?}")))?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let fresh = scope_for(20).await?;
+    let scope = job_scope(&fresh, bucket())
+        .map_err(|e| Failure::Product(format!("catalog: job scope {e:?}")))?;
+    let held = nv_stx_metadata::authority::MetadataAuthority::read_snapshot(a, &scope, Some(at))
+        .await
+        .err()
+        .map(|e| e.code());
+    check(held == Some(nv_stx_errors::md::MD_SNAPSHOT_TOO_OLD), || {
+        format!("catalog hold: the store answered {held:?} past the hold")
+    })?;
+    let after = first.rows.last().map(|r| r.key.clone());
+    let late = read_page(
+        a,
+        &scope,
+        bucket(),
+        Some(at),
+        after.as_deref(),
+        256,
+        64 * 1024,
+    )
+    .await;
+    check(matches!(late, Err(CatalogReadError::Expired)), || {
+        format!(
+            "catalog hold: page 2 past the hold answered {:?}",
+            late.map(|(_, p)| p)
+        )
+    })?;
+    lines.push(
+        "DENY catalog hold ended: page 2 at page 1's `at` past its hold -> MD_SNAPSHOT_TOO_OLD (store) = Expired (reader), no rows"
+            .into(),
+    );
+
     // DENY (credential changed): a second request (CommitId 0x42), then the requester's credential rotation moves its
     // session's generation past the one the POST recorded
     let second = create(
@@ -653,6 +716,166 @@ async fn mints(a: &TikvAuthority, written: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<
     })?;
     lines.push(
         "DENY credential changed: session generation +1 -> refused (8), +1 audit row, +1 marker; a retry writes nothing"
+            .into(),
+    );
+    Ok(lines)
+}
+
+/// (S4.24 slice 1) An ObjectHead `0x10` row of `key` in `bucket` under `s`: its current version an object (`n` its
+/// length and ETag byte) or, when `marker`, a delete marker.
+#[cfg(feature = "dev-gate")]
+fn head_row(
+    s: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+    key: &str,
+    n: u8,
+    marker: bool,
+) -> Result<(Vec<u8>, Vec<u8>), Failure> {
+    use nv_stx_metadata::authority::ObjectHeadKey;
+    use nv_stx_metadata::records::publication::{EntryKind, HeadSummary, ObjectHead};
+    let k = ObjectHeadKey {
+        bucket,
+        key: nv_stx_types::name::ObjectKey::from_wire_bytes(key.as_bytes())
+            .map_err(|_| Failure::NoData(format!("head key {key}")))?,
+    }
+    .encode_in(s)
+    .map_err(|e| Failure::NoData(format!("head key: {:?}", e.code())))?;
+    let kind = if marker {
+        EntryKind::DeleteMarker
+    } else {
+        EntryKind::Object
+    };
+    let head = ObjectHead {
+        current: vec![n; 16],
+        current_kind: kind as i32,
+        last_version_seq: 1,
+        summary: Some(HeadSummary {
+            logical_length: u64::from(n),
+            etag: vec![n],
+            last_modified_ns: 1_800_000_000_000_000_000 + i64::from(n),
+            storage_class: 0,
+            tso_ordered: false,
+        }),
+        // SEAM-03 INV-MD-38: (B4) an object without a manifest is an inline one
+        payload_inline: !marker,
+        head_revision: 1,
+        last_commit_id: vec![0x98; 16],
+        ..Default::default()
+    };
+    let v = encode_owned(s, &k, &head)
+        .map_err(|e| Failure::NoData(format!("head value: {:?}", e.code())))?;
+    Ok((k, v))
+}
+
+/// (S4.24 slice 1, the XO's condition (a); SEAM-03 owner's conditions C2, C3, C4, C6 and the two-page allow) The job's
+/// catalog under `ctx`, the context minted for the job POST N/jobs wrote. Seeded: objects `inv/a`, `inv/b`, `inv/c`
+/// and a delete marker `inv/bm` in the job's bucket (namespace A also holds the fixture's marker head `src/a.txt`);
+/// an object `inv/x` in A's other bucket `BUCKET_B`; an object `inv/y` in the job's bucket ID under namespace B.
+/// - ALLOW: two pages at one `at` (limit 2, then the rest) are exactly `inv/a`, `inv/b`, `inv/c` with their fields;
+///   `inv/bb`, written after page 1, is absent at that `at` and present in a fresh snapshot.
+/// - DENY: no other bucket's or namespace's key in any page; the job's context for another bucket reads nothing (C3).
+#[cfg(feature = "dev-gate")]
+async fn catalog(
+    a: &TikvAuthority,
+    ctx: &nv_stx_types::context::RequestContext,
+) -> Result<Vec<String>, Failure> {
+    use crate::exec::committed_feed::CatalogReadError;
+    use crate::exec::serve::catalog_read::{job_scope, read_page};
+    use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::ns_b;
+    let mut lines = Vec::new();
+    let other =
+        BucketId::from_bytes([BUCKET_B; 16]).map_err(|_| Failure::NoData("bucket B".into()))?;
+    let mut rows = Vec::new();
+    for (k, n, marker) in [
+        ("inv/a", 1, false),
+        ("inv/b", 2, false),
+        ("inv/bm", 3, true),
+        ("inv/c", 4, false),
+    ] {
+        rows.push(head_row(&ns_a(), bucket(), k, n, marker)?);
+    }
+    rows.push(head_row(&ns_a(), other, "inv/x", 5, false)?);
+    rows.push(head_row(&ns_b(), bucket(), "inv/y", 6, false)?);
+    put_raw_rows(a, rows)
+        .await
+        .map_err(|e| Failure::NoData(format!("seed heads: {:?}", e.code())))?;
+    let scope = job_scope(ctx, bucket())
+        .map_err(|e| Failure::Product(format!("catalog: the job's own bucket refused {e:?}")))?;
+    let budget = 64 * 1024;
+    let (at, p1) = read_page(a, &scope, bucket(), None, None, 2, budget)
+        .await
+        .map_err(|e| Failure::Product(format!("catalog page 1: {e:?}")))?;
+    // written after page 1's `at`, inside page 2's range
+    let late = head_row(&ns_a(), bucket(), "inv/bb", 7, false)?;
+    put_raw_rows(a, vec![late])
+        .await
+        .map_err(|e| Failure::NoData(format!("seed late head: {:?}", e.code())))?;
+    let cursor = p1.rows.last().map(|r| r.key.clone());
+    let (at2, p2) = read_page(
+        a,
+        &scope,
+        bucket(),
+        Some(at),
+        cursor.as_deref(),
+        256,
+        budget,
+    )
+    .await
+    .map_err(|e| Failure::Product(format!("catalog page 2: {e:?}")))?;
+    let keys = |rows: &[nv_stx_extension::broker::job::CatalogRow]| {
+        rows.iter()
+            .map(|r| String::from_utf8_lossy(&r.key).into_owned())
+            .collect::<Vec<_>>()
+    };
+    let all: Vec<_> = p1.rows.iter().chain(&p2.rows).cloned().collect();
+    check(
+        keys(&p1.rows) == ["inv/a", "inv/b"] && !p1.done && keys(&p2.rows) == ["inv/c"] && p2.done,
+        || {
+            format!(
+                "catalog two pages: {:?} done {} then {:?} done {}",
+                keys(&p1.rows),
+                p1.done,
+                keys(&p2.rows),
+                p2.done
+            )
+        },
+    )?;
+    check(at2.store_version() == at.store_version(), || {
+        "catalog: page 2 did not read at page 1's `at`".into()
+    })?;
+    check(
+        all.iter().zip([1u8, 2, 4]).all(|(r, n)| {
+            r.logical_length == u64::from(n)
+                && r.etag == [n]
+                && r.last_modified_ns == 1_800_000_000_000_000_000 + i64::from(n)
+                && r.storage_class == 0
+        }),
+        || format!("catalog rows: {all:?}"),
+    )?;
+    lines.push(
+        "ALLOW catalog: 2 pages at one `at` (limit 2, then 256) = inv/a, inv/b | inv/c; the marker heads (inv/bm, src/a.txt) passed over"
+            .into(),
+    );
+    let (_, now) = read_page(a, &scope, bucket(), None, None, 256, budget)
+        .await
+        .map_err(|e| Failure::Product(format!("catalog fresh: {e:?}")))?;
+    check(
+        keys(&now.rows) == ["inv/a", "inv/b", "inv/bb", "inv/c"],
+        || format!("catalog fresh snapshot: {:?}", keys(&now.rows)),
+    )?;
+    lines.push("ALLOW catalog: inv/bb written after page 1 is absent at its `at`, present in a fresh snapshot".into());
+    check(
+        !all.iter()
+            .chain(&now.rows)
+            .any(|r| r.key == b"inv/x" || r.key == b"inv/y"),
+        || "DENY catalog: another bucket's or namespace's key was read".into(),
+    )?;
+    let refused = job_scope(ctx, other).err();
+    check(refused == Some(CatalogReadError::Refused), || {
+        format!("DENY catalog: the job's context for bucket B answered {refused:?}")
+    })?;
+    lines.push(
+        "DENY catalog: no key of bucket B (inv/x) or namespace B (inv/y) in any page; the job's context names no other bucket -> refused unread"
             .into(),
     );
     Ok(lines)
