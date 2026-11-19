@@ -1135,6 +1135,23 @@ async fn fd_budget_child() {
     let start = count();
     let bed = Arc::new(bed("fd-budget"));
     let with_bed = count();
+    // `bed` raised the soft limit to the hard one (`raise_nofile`, once per process): the load runs under the test
+    // limit again
+    let nofile = rustix::process::Resource::Nofile;
+    let hard = rustix::process::getrlimit(nofile).maximum;
+    rustix::process::setrlimit(
+        nofile,
+        rustix::process::Rlimit {
+            current: Some(FD_TEST_LIMIT),
+            maximum: hard,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rustix::process::getrlimit(nofile).current,
+        Some(FD_TEST_LIMIT),
+        "the c32 load runs under the test limit"
+    );
     let peak = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = {
@@ -1185,6 +1202,15 @@ async fn fd_budget_child() {
         failed.len()
     );
     assert!(failed.is_empty(), "no GET failed: {failed:?}");
+    assert_eq!(
+        rustix::process::getrlimit(nofile).current,
+        Some(FD_TEST_LIMIT),
+        "nothing raised the limit during the load"
+    );
+    assert!(
+        put_peak.max(get_peak) < FD_TEST_LIMIT as usize,
+        "the c32 peaks stay under the limit"
+    );
 }
 
 /// S4.12 C6 (rehearsal 3: the c32 degraded GET pass answered 501 × 42, 503 × 4 and 124 connection resets, while the
