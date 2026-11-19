@@ -818,6 +818,140 @@ fn concurrent_creates_of_one_name_commit_once() {
     );
 }
 
+/// (S4.19 metering-on follow-up) Stores bucket `b`'s UsageDelta `0x64` row of commit `[c; 16]` in namespace `ns`
+/// (tenant 1), holding `delta`, as a metered growth writes it; read back through CP-019's own decoder.
+pub(crate) fn plant_delta(mem: &Mem, ns: u8, b: u8, c: u8, delta: i64) {
+    use nv_stx_metadata::authority::UsageDeltaKey;
+    use nv_stx_metadata::records::usage_delta::UsageDelta;
+    let s = scope(ns, OWNER, None);
+    let key = UsageDeltaKey {
+        bucket: bucket(b),
+        dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        commit: commit(c),
+    }
+    .encode(&s)
+    .unwrap();
+    let body = UsageDelta {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket(b).as_bytes().to_vec(),
+        dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+        commit_id: commit(c).as_bytes().to_vec(),
+        delta,
+    };
+    let mut bytes = Vec::new();
+    body.encode_body(&mut bytes).unwrap();
+    let header = ValueHeader {
+        domain: UsageDelta::DOMAIN,
+        family: UsageDelta::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <UsageDelta as Record>::SCHEMA_ID,
+        schema_version: UsageDelta::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [ns; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    let value = encode_value(&kh, &header, &bytes).unwrap();
+    crate::authority::decode_record::<UsageDelta>(&key, &value).unwrap();
+    mem.insert_value(key, value);
+}
+
+/// (S4.19 metering-on follow-up) The `delta` of every UsageDelta `0x64` row of bucket `b` in namespace `ns`, in key
+/// order.
+pub(crate) fn deltas_in(mem: &Mem, ns: u8, b: u8) -> Vec<i64> {
+    use nv_stx_metadata::authority::ScopedRange;
+    use nv_stx_metadata::records::usage_delta::UsageDelta;
+    let r = ScopedRange::<UsageDelta>::bucket_deltas(&bucket(b))
+        .bounds(&scope(ns, OWNER, None))
+        .unwrap();
+    mem.snapshot()
+        .range(r.start..r.end)
+        .map(|(k, v)| {
+            crate::authority::decode_record::<UsageDelta>(k, v)
+                .unwrap()
+                .record
+                .delta
+        })
+        .collect()
+}
+
+/// S4.19 metering-on follow-up (T5): DeleteBucket of an emptied, counted bucket folds its unfolded UsageDelta rows into
+/// shard 0 and deletes them in the delete's own commit: no delta row is left behind and the bucket's usage (shards +
+/// deltas) is unchanged, exactly 0 (60 + 40 counted, then freed on shard 3). DENY (isolation): another namespace's
+/// delta rows of the same bucket ID are untouched.
+#[test]
+fn s419_t5_delete_bucket_folds_and_removes_its_delta_rows() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    let mut r = create(&c, 0x30, b"metered", 0x50);
+    r.metered = true;
+    block_on(create_bucket(&mem, &r)).unwrap();
+    plant_delta(&mem, A, 0x30, 0x61, 60);
+    plant_delta(&mem, A, 0x30, 0x62, 40);
+    plant_delta(&mem, B, 0x30, 0x63, 7);
+    // the two objects were deleted (metered): their frees landed on shard 3
+    let shard = |s: u16| UsageCounterShardKey {
+        bucket: bucket(0x30),
+        dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        shard: s,
+    };
+    {
+        let body = UsageCounterShard {
+            scope_kind: SCOPE_KIND_BUCKET,
+            scope_id: bucket(0x30).as_bytes().to_vec(),
+            dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+            shard: 3,
+            committed: -100,
+            ..UsageCounterShard::default()
+        };
+        let key = shard(3).encode(&d).unwrap();
+        let mut bytes = Vec::new();
+        body.encode_body(&mut bytes).unwrap();
+        let header = ValueHeader {
+            domain: UsageCounterShard::DOMAIN,
+            family: UsageCounterShard::FAMILY,
+            protection: ValueProtection::None,
+            schema_id: <UsageCounterShard as Record>::SCHEMA_ID,
+            schema_version: 2,
+            flags: 0,
+            owner_tenant: [1; 16],
+            owner_namespace: [A; 16],
+            record_revision: 1,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        };
+        let (kh, _) = validate_key(&key).unwrap();
+        mem.insert_value(key, encode_value(&kh, &header, &bytes).unwrap());
+    }
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60))).unwrap();
+    assert_eq!(
+        deltas_in(&mem, A, 0x30),
+        Vec::<i64>::new(),
+        "no delta row left"
+    );
+    let zero = mem.get::<UsageCounterShard>(&d, &shard(0)).unwrap().record;
+    assert_eq!(
+        (zero.committed, zero.coverage),
+        (100, COVERAGE_SINCE_CREATE),
+        "shard 0 carries the folded rows"
+    );
+    let three = mem.get::<UsageCounterShard>(&d, &shard(3)).unwrap().record;
+    assert_eq!(
+        zero.committed + three.committed,
+        0,
+        "the usage is unchanged"
+    );
+    assert_eq!(
+        deltas_in(&mem, B, 0x30),
+        vec![7],
+        "another namespace's row untouched"
+    );
+}
+
 #[test]
 fn delete_bucket_frees_an_empty_bucket() {
     let mem = Mem::default();
