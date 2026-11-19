@@ -500,6 +500,36 @@ fn check_shape(f: &RevocationFeed) -> Result<(), FeedError> {
     Ok(())
 }
 
+/// (S5.4, OD-ID-03 (a)) The unsigned feed payload `f` as `nvstx-dcbor-v1` bytes: the exact §3.16 payload a signed
+/// message carries, for the verifier journal's records. Never a wire message: a consumer only takes signed feeds
+/// ([`verify_feed`]).
+///
+/// # Errors
+/// [`FeedError::TooLarge`] past [`MAX_ENTRIES`] or [`FEED_CAP`]; [`FeedError::Malformed`] for a shape the wire refuses.
+#[cfg(feature = "verifier")]
+pub fn encode_unsigned(f: &RevocationFeed) -> Result<Vec<u8>, FeedError> {
+    if f.entries.len() > MAX_ENTRIES {
+        return Err(FeedError::TooLarge);
+    }
+    check_shape(f)?;
+    let out = nv_stx_dcbor::encode(&encode_payload(f))
+        .map_err(|_| FeedError::Malformed("not encodable"))?;
+    if out.len() > FEED_CAP {
+        return Err(FeedError::TooLarge);
+    }
+    Ok(out)
+}
+
+/// (S5.4) The inverse of [`encode_unsigned`], with every check a signed message's payload gets.
+///
+/// # Errors
+/// [`FeedError`] for bytes that are not one §3.16 payload.
+#[cfg(feature = "verifier")]
+pub fn decode_unsigned(bytes: &[u8]) -> Result<RevocationFeed, FeedError> {
+    let v = nv_stx_dcbor::decode(bytes, FEED_CAP).map_err(|_| FeedError::Malformed("not dcbor"))?;
+    decode_payload(&v)
+}
+
 /// Sign a feed message with `sign` (ES256, fixed `r || s`). Only the verifier signs feeds, through
 /// `AdmissionSigner::sign_feed`.
 #[cfg(any(feature = "verifier", test))]
