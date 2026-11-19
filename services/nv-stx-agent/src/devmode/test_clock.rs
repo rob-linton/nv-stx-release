@@ -14,15 +14,29 @@
 //!   answer, and the requirement stays `pending`; only `absent` or `production` meet it, so a card that never used the
 //!   test clock meets it at once.
 //! - **The view** inspects only; it never discards.
+//! - **Agent-only card** (slice (a2), nv-stx3's SEAM-17/19 ruling on (a)'s M1, 19 November 2026;
+//!   [`agent_only_without_storage_launch`]): the requirement reads met with no storage call only when BOTH this node
+//!   has no storage role (the agent's own start decision: no storage launcher, and on a bed no bed storage token) AND
+//!   the agent's host journal, cleanly replayed, holds no storage `RoleActivation` (`0x0084`) record at all. The
+//!   helper starts or restarts nv-stx-storage only bound to the role's current `active` record of that type
+//!   (`nv-stx-helper` `unit_control::current_activation`), and the record type is never folded away by compaction
+//!   (`crate::journal::fold::FOLD_ELIGIBLE`), so no record proves no storage launch through this journal, in the current
+//!   development epoch or any earlier one. The role alone is never enough: the role is local and editable, so a card
+//!   that launched storage and then lost the role still holds the record and is asked through storage (pending while
+//!   storage is unreachable). A read-only journal or an undecodable record proves nothing and is the storage path too.
+//!   No new record type.
 
 use std::sync::Arc;
 
 use nv_stx_config::devmode::FrontierInspect;
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::scc::HandlerRole;
+use nv_stx_types::topology::ServiceRole;
 
+use crate::bootstrap_store::Journal;
 use crate::mgmt::cluster_session::StorageScc;
 use crate::mgmt::listener::mint_request_id;
+use crate::mgmt::role_launch;
 
 /// Storage's metadata-role operation (verbs `inspect` and `discard`).
 pub(crate) const OP_TEST_CLOCK_FRONTIER: &str = "system.time.test_clock_frontier";
@@ -166,6 +180,45 @@ pub(crate) fn discard_then_inspect(source: Option<&dyn FrontierSource>) -> Optio
             source.inspect()
         }
         other => Some(other),
+    }
+}
+
+/// Slice (a2) (module docs, "Agent-only card"): whether the requirement reads met with no storage call. `storage_role`
+/// is the agent's start decision (`None`: never set, read as a storage role); `journal` the agent's host journal.
+/// True only with no storage role AND a cleanly replayed journal holding no storage `RoleActivation` record; anything
+/// else (a role, a record, a read-only journal, an undecodable record) is false, and the caller asks storage.
+pub(crate) fn agent_only_without_storage_launch(
+    storage_role: Option<bool>,
+    journal: &dyn Journal,
+) -> bool {
+    if storage_role != Some(false) {
+        return false;
+    }
+    match role_launch::fold(journal, ServiceRole::Storage) {
+        Ok(None) => {
+            tracing::info!(
+                "development re-entry: no storage role and no storage launch record in the host journal; \
+                 test_clock_frontiers_discarded is met without asking storage"
+            );
+            true
+        }
+        Ok(Some(f)) => {
+            tracing::warn!(
+                last_seq = f.last.seq,
+                last_state = f.last.record.state.name(),
+                "development re-entry: no storage role now, but the host journal records a storage activation, so \
+                 storage may have run; the test-clock frontier is asked through storage"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "development re-entry: the host journal's storage launch records cannot be read; the test-clock \
+                 frontier is asked through storage"
+            );
+            false
+        }
     }
 }
 
