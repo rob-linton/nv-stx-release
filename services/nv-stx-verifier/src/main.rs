@@ -30,6 +30,10 @@ use std::process::ExitCode;
 #[cfg(any(test, feature = "dev-host-verifier"))]
 #[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
 mod feed;
+// S5.4 (OD-ID-03 (a)): the verifier journal the feed is made durable in; used only by the feature-gated `serve`
+#[cfg(any(test, feature = "dev-host-verifier"))]
+#[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
+mod journal;
 // q74 (c): the development-root path (`DevRoot::load`, `DevRoot::issue_admitted`) exists only in this module
 #[cfg(feature = "dev-host-verifier")]
 mod serve;

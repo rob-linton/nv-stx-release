@@ -248,15 +248,16 @@ fn tools_list_is_exactly_the_35_tools_with_closed_schemas() {
             "dev_sessions_start",
             "dev_cards_capabilities_show",
             "dev_cards_state_show",
+            "dev_cards_dumps_list",
         ]
     );
-    assert_eq!(tools.len(), 38);
-    // 23 read-only and fifteen writes
+    assert_eq!(tools.len(), 39);
+    // 24 read-only and fifteen writes
     let read_only = tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] == json!(true))
         .count();
-    assert_eq!((read_only, tools.len() - read_only), (23, 15));
+    assert_eq!((read_only, tools.len() - read_only), (24, 15));
     for t in tools {
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
@@ -701,7 +702,9 @@ fn initialize_instructions_name_the_fifteen_writes_and_that_records_only_record(
         "dev_sessions_stop",
         "dev_sessions_reset and dev_sessions_reseed reach the session's cards too",
         "DROP every fault the session armed there",
-        "dev_cards_capabilities_show and dev_cards_state_show only READ one card",
+        "dev_cards_capabilities_show, dev_cards_state_show and dev_cards_dumps_list",
+        "only READ one card of an active session",
+        "never core bytes",
         "dev_os_actions_report",
         "dev_artifacts_record",
         "dev_bundles_create",
