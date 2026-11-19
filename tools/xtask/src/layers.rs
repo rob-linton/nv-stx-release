@@ -8630,9 +8630,10 @@ mod tests {
 
     /// CT-WS-23 (SEAM-01 0.49, D36 D9-1 plan §2.3; #576's follow-up): `nv-stx-identity/bed-test-pki` (`BedCa::new`, the
     /// bed tests' scratch CA, SEAM-13 §3.15a) is sealed to the `[dev-dependencies]` of nv-stx-storage, (since #584,
-    /// P5-3c-2's bed session tests) nv-stx-lb and (WP-M0-20 task 4c slice 2d, the KMS relay's mutual-TLS tests)
-    /// nv-stx-agent, and its constructor, which is `new`, not `for_test`, stays in nv-stx-identity and the grantees'
-    /// test code.
+    /// P5-3c-2's bed session tests) nv-stx-lb, (WP-M0-20 task 4c slice 2d, the KMS relay's mutual-TLS tests)
+    /// nv-stx-agent and (S5.4 slice 3, the production serve's operator-provisioned leaf in
+    /// `tests/verifier_prod_serve_e2e.rs`) nv-stx-verifier, and its constructor, which is `new`, not `for_test`, stays in
+    /// nv-stx-identity and the grantees' test code.
     #[test]
     fn ct_ws_23_bed_test_pki_is_sealed_to_storage() {
         const SEALED: &str = "nv-stx-identity/bed-test-pki";
@@ -8643,7 +8644,8 @@ mod tests {
             Some(&vec![
                 "nv-stx-storage".to_owned(),
                 "nv-stx-lb".to_owned(),
-                "nv-stx-agent".to_owned()
+                "nv-stx-agent".to_owned(),
+                "nv-stx-verifier".to_owned()
             ])
         );
         let identity = || {

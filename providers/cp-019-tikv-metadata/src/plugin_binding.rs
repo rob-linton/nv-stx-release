@@ -25,12 +25,40 @@
 //! - **One transaction** (R22/R23): the binding at generation 1 (insert-if-absent), the bucket's head row advanced from
 //!   its locked read, `binding.changed` and the T1 audit event at partition 0, and the `0x0B` record with the binding
 //!   as its `resource_id`. All of it commits together or not at all.
+//!
+//! S2.7 task 3 slice 3: the owner's enable and disable of an existing binding ([`change_binding`], the inner
+//! `metadata.plugin_bindings.enable` and `.disable`), under the same scope, owner check and replay, in one transaction:
+//! - **The binding's live row.** Its generations sort newest first (`inv_u64`), and a writer keeps one live row per
+//!   binding (the plan reader reads every row of the bucket as a binding). A bucket with no head row or no row of that
+//!   binding is `ERR_CONCEALED_NOT_FOUND`, the answer a non-owner gets; two live rows are `MD_VALUE_MALFORMED`.
+//! - **Enable** re-runs the create's pin and staging check ([`pin_and_stage`], one function for both and for S3.6's
+//!   later sweep) against the binding's own pinned installation, release, schema and hooks: an installation that can
+//!   no longer be pinned refuses as on create, with nothing written (SEAM-16 §3.7.3: configuration requiring an
+//!   unavailable selected handler never succeeds; INV-EXT-13: an enable never revives a revoked parent). Otherwise the
+//!   binding becomes desired `Enabled`, effective `Active` when its release is staged here, else `Pending`.
+//! - **Disable** needs no installation, release or staging (SEAM-16 INV-EXT-12): desired `Disabled` with DEV-1's
+//!   drain (no in-flight work exists yet), effective `Disabled`. Drain or cancel with in-flight work is S3.6's.
+//! - **A change** writes the next generation (insert-if-absent), deletes the current row, advances the head row by
+//!   compare-and-set at its locked revision, emits `binding.changed` and the T1 audit event, and records the outcome
+//!   (status 200, ETag the new generation), all or nothing.
+//! - **No change** (enable of a binding already enabled at the state the check gives, disable of a disabled one) writes
+//!   no generation, no head row and no `binding.changed`: only its T1 audit event (from and to the same state) and its
+//!   idempotency record, so the 200 carries its audit reference (SEAM-17 INV-MGT-12) and a replay answers it.
+//!
+//! The owner's read of one binding ([`read_binding`], the inner `metadata.plugin_bindings.get`; ADMIN §5 L167;
+//! SEAM-03 owner nv-stx5's conditions of 19 November 2026): the same `BindingAdmin` scope and the same scope check as
+//! the writes (no new purpose, accessor, key or family), the same owner check and the same live-row lookup
+//! ([`live_binding`], which the change shares, so the two cannot drift), in ONE read-only transaction: optimistic, no
+//! mutation budget, one start timestamp, every read unlocked, rolled back. The scope is the kernel grant's; the bucket
+//! and binding are checked in the key (the scan's bucket prefix, the key's binding) and in the record (its `bucket_id`
+//! and `binding_id`; its value header's tenant and namespace are checked against the key on decode, INV-MD-05). Any
+//! mismatch, a non-owner, an absent bucket and an unknown binding are the one concealed not-found.
 
 use nv_stx_errors::{ErrorCode, NvStxError, err, md};
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority, MetadataScope,
-    OutboxEventDraft, OutboxPosition, PluginBindingKey, ScopePurpose, TenantInstallationKey,
-    TxnOptions,
+    OutboxEventDraft, OutboxPosition, PluginBindingKey, ScopePurpose, ScopedRange,
+    TenantInstallationKey, TxnMode, TxnOptions, Versioned,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
@@ -40,7 +68,7 @@ use nv_stx_metadata::records::plugin_binding::{
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::tenant_installation::TenantInstallation;
-use nv_stx_types::id::{BindingId, InstallationId, OutboxEventId, PrincipalId};
+use nv_stx_types::id::{BindingId, BucketId, InstallationId, OutboxEventId, PrincipalId};
 
 /// DEV-1 reconciler hook (S3.6 replaces it; nv-stx3's condition i): whether `release` is staged on this node. In
 /// memory only (no I/O, no await: it is asked inside the transaction). A build with no staged release answers `false`
@@ -113,8 +141,9 @@ pub struct BindingCreated {
     pub replayed: bool,
 }
 
-/// The two events the create appends at partition 0: the `binding.changed` event's ID and time, and the caller's T1
-/// audit event of the binding as created (`audit.required` draft, partition 0, with its 16-byte SEAM-18 event ID).
+/// The two events a create or a change appends at partition 0: the `binding.changed` event's ID and time, and the
+/// caller's T1 audit event of the binding as written (`audit.required` draft, partition 0, with its 16-byte SEAM-18
+/// event ID). A change that changes nothing appends only the audit event.
 pub struct CreateEvents<F> {
     pub changed_id: OutboxEventId,
     pub time_ns: i64,
@@ -148,6 +177,34 @@ pub(crate) fn record_fault(e: &MdError) -> bool {
     FAULTS.contains(&e.code())
 }
 
+/// The one scope check of every binding operation (create, enable, disable and the read): a self-marked
+/// `BindingAdmin` scope (built only from a kernel-minted `BucketBindingGrant`) with a bucket, whose actor is `actor`,
+/// the dispatch's principal. Answers the grant's bucket.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` otherwise, before any read.
+fn admin_bucket(scope: &MetadataScope, actor: &PrincipalId) -> Result<BucketId, MdError> {
+    // SEAM-03 INV-MD-02: only the grant's scope, with its own reconcile identity, bucket and the dispatch's actor
+    match scope.binding_bucket() {
+        Some(bucket)
+            if scope.purpose() == ScopePurpose::BindingAdmin
+                && scope.self_marked_commit().is_some()
+                && scope.profile_actor() == Some(actor) =>
+        {
+            Ok(*bucket)
+        }
+        _ => Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build()),
+    }
+}
+
+/// How the owner check reads the bucket's record: locked in a write's transaction (a concurrent owner change conflicts
+/// with the commit), unlocked at the snapshot's start timestamp in the read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerRead {
+    Locked,
+    Snapshot,
+}
+
 /// Creates `req` in the scope's bucket (module docs), or answers the first outcome of a replay.
 ///
 /// # Errors
@@ -169,14 +226,7 @@ where
     for<'t> A::Txn<'t>: Send,
     F: FnOnce(&PluginBinding) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
 {
-    // SEAM-03 INV-MD-02: only the grant's scope, with its own reconcile identity, bucket and the dispatch's actor
-    if scope.purpose() != ScopePurpose::BindingAdmin
-        || scope.self_marked_commit().is_none()
-        || scope.binding_bucket().is_none()
-        || scope.profile_actor() != Some(&idem.actor)
-    {
-        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-    }
+    admin_bucket(scope, &idem.actor)?;
     let mut txn = authority
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
@@ -208,76 +258,30 @@ where
     let bucket = *scope
         .binding_bucket()
         .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
-    let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
-    // SEAM-14 INV-AUZ-62: owner-only, checked first with a lock, before any 0x80 access (nv-stx5's condition 3); a
-    // namespace admin, a role and the super-admin are refused until S4.7's role bindings exist
-    let record = txn
-        .get_for_update::<BucketRecord>(&BucketRecordKey { bucket })
-        .await
-        .map_err(fault)?;
-    let owner = record.is_some_and(|r| {
-        r.record.state == BucketState::Active as i32
-            && r.record.owner_principal.as_slice() == idem.actor.as_bytes().as_slice()
-    });
-    if !owner {
-        tracing::info!("binding create refused: the caller does not own an active bucket here");
-        return Err(concealed());
-    }
-    let key = IdempotencyRecordKey {
-        actor_id: *idem.actor.as_bytes(),
-        idem_key: idem_key_of(&idem.key_fingerprint),
-    };
-    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request
-    if let Some(prior) = txn.get::<IdempotencyRecord>(&key).await? {
-        let r = prior.record;
-        if r.binding_digest.as_slice() != idem.binding_digest {
-            return Err(NvStxError::builder(err::ERR_IDEMPOTENCY_KEY_REUSED).build());
-        }
-        let (Some(id), Ok(audit_event_id), Ok(partition)) = (
-            <[u8; 16]>::try_from(r.resource_id.as_slice())
-                .ok()
-                .and_then(|b| BindingId::from_bytes(b).ok()),
-            <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
-            u16::try_from(r.audit_partition),
-        ) else {
-            return Err(malformed("idempotency record names no created binding"));
-        };
+    owner_check(txn, bucket, &idem.actor, "create", OwnerRead::Locked).await?;
+    let key = idem_key(idem);
+    if let Some(p) = replay_of(txn, &key, idem).await? {
         return Ok(BindingCreated {
-            binding: id,
-            generation: 1,
+            binding: p.binding,
+            generation: p.generation,
             binding_set_generation: 0,
             effective: EffectiveState::Pending,
-            audit: OutboxPosition {
-                partition,
-                commit_order: r.audit_commit_order,
-            },
-            audit_event_id,
+            audit: p.audit,
+            audit_event_id: p.audit_event_id,
             replayed: true,
         });
     }
-    // SEAM-03 INV-MD-02: (nv-stx5's item 3) the pin, read with a lock under the scope's own tenant
-    let install = txn
-        .get_for_update::<TenantInstallation>(&TenantInstallationKey {
-            install: req.installation,
-        })
-        .await
-        .map_err(fault)?
-        .ok_or_else(concealed)?
-        .record;
-    // SEAM-16 INV-EXT-18: (nv-stx3's conditions b and h) an Enabled, unfloored installation of exactly this release and
-    // schema, and every subscribed hook one it allows
-    let pins = install.pinnable()
-        && install.release() == Some(req.release_digest)
-        && install.schema_digest.as_slice() == req.schema_digest.as_slice()
-        && !req.subscriptions.is_empty()
-        && req
-            .subscriptions
-            .iter()
-            .all(|s| install.allows_hook(s.hook));
-    if !pins {
-        tracing::info!("binding create refused: the installation does not admit this binding");
-        return Err(prerequisite());
-    }
+    let pinned = pin_and_stage(
+        txn,
+        &PinTarget {
+            installation: req.installation,
+            release_digest: req.release_digest,
+            schema_digest: &req.schema_digest,
+            subscriptions: &req.subscriptions,
+        },
+        staging,
+    )
+    .await?;
     let hk = PluginBindingKey::head(bucket);
     let head = txn.get_for_update::<BindingSetHead>(&hk).await?;
     let (current, head_revision) = head.as_ref().map_or((0, None), |h| {
@@ -286,20 +290,15 @@ where
     let set_generation = current
         .checked_add(1)
         .ok_or_else(|| malformed("the binding set generation is exhausted"))?;
-    // DEV-1 reconciler (S3.6 replaces it): Active only when the pinned release is staged on this node
-    let effective = if staging.staged_here(&req.release_digest) {
-        EffectiveState::Active
-    } else {
-        EffectiveState::Pending
-    };
+    let effective = pinned.effective;
     let binding = PluginBinding {
         binding_id: req.binding.as_bytes().to_vec(),
         generation: 1,
         bucket_id: bucket.as_bytes().to_vec(),
         installation_id: req.installation.as_bytes().to_vec(),
-        installation_generation: install.generation,
+        installation_generation: pinned.installation_generation,
         release_digest: req.release_digest.to_vec(),
-        schema_digest: install.schema_digest.clone(),
+        schema_digest: pinned.schema_digest,
         desired_state: DesiredState::Enabled as i32,
         disable_mode: 0,
         effective_state: effective as i32,
@@ -353,23 +352,18 @@ where
         .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
     // SEAM-20 INV-ERR-24: the outcome's idempotency record, in the same transaction, insert-if-absent, naming the
     // created binding (nv-stx5's field 12 ruling)
-    txn.put_if_revision(
+    record_outcome(
+        txn,
         &key,
-        &IdempotencyRecord {
-            actor_id: idem.actor.as_bytes().to_vec(),
-            key_fingerprint: idem.key_fingerprint.to_vec(),
-            binding_digest: idem.binding_digest.to_vec(),
-            operation: idem.operation.clone(),
+        idem,
+        commit,
+        Outcome {
             status: 201,
-            etag_revision: Some(1),
-            commit_id: commit.as_bytes().to_vec(),
-            audit_event_id: audit_event_id.to_vec(),
-            audit_partition: u32::from(audit_at.partition),
-            audit_commit_order: audit_at.commit_order,
-            committed_unix_ms: idem.committed_unix_ms,
-            resource_id: req.binding.as_bytes().to_vec(),
+            binding: req.binding,
+            generation: 1,
+            audit: audit_at,
+            audit_event_id,
         },
-        None,
     )?;
     Ok(BindingCreated {
         binding: req.binding,
@@ -380,4 +374,636 @@ where
         audit_event_id,
         replayed: false,
     })
+}
+
+/// SEAM-14 INV-AUZ-62's owner check, first, before any `0x80` access (nv-stx5's condition 3), with a lock in a write
+/// and unlocked in the read (`how`): the bucket's record is `Active` and owned by `actor`; anything else (absent,
+/// unreadable, another owner) is the concealed not-found. A namespace admin, a role and the super-admin are refused
+/// until S4.7's role bindings exist.
+async fn owner_check<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    actor: &PrincipalId,
+    op: &'static str,
+    how: OwnerRead,
+) -> Result<(), MdError> {
+    let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
+    let key = BucketRecordKey { bucket };
+    let record = match how {
+        OwnerRead::Locked => txn.get_for_update::<BucketRecord>(&key).await,
+        OwnerRead::Snapshot => txn.get::<BucketRecord>(&key).await,
+    }
+    .map_err(fault)?;
+    let owner = record.is_some_and(|r| {
+        r.record.state == BucketState::Active as i32
+            && r.record.owner_principal.as_slice() == actor.as_bytes().as_slice()
+    });
+    if !owner {
+        tracing::info!(
+            op,
+            "binding operation refused: the caller does not own an active bucket here"
+        );
+        return Err(concealed());
+    }
+    Ok(())
+}
+
+fn idem_key(idem: &CreateIdempotency) -> IdempotencyRecordKey {
+    IdempotencyRecordKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    }
+}
+
+/// A committed request's first outcome, as its `0x0B` record keeps it.
+struct Prior {
+    binding: BindingId,
+    generation: u64,
+    audit: OutboxPosition,
+    audit_event_id: [u8; 16],
+}
+
+/// SEAM-20 INV-ERR-24: the outcome a key already used committed, or `ERR_IDEMPOTENCY_KEY_REUSED` for a changed request
+/// (the binding digest covers the operation, the path and the body, so a create's key never answers an enable).
+async fn replay_of<T: GuardedTxn + Send>(
+    txn: &mut T,
+    key: &IdempotencyRecordKey,
+    idem: &CreateIdempotency,
+) -> Result<Option<Prior>, MdError> {
+    let Some(prior) = txn.get::<IdempotencyRecord>(key).await? else {
+        return Ok(None);
+    };
+    let r = prior.record;
+    if r.binding_digest.as_slice() != idem.binding_digest {
+        return Err(NvStxError::builder(err::ERR_IDEMPOTENCY_KEY_REUSED).build());
+    }
+    let (Some(binding), Some(generation), Ok(audit_event_id), Ok(partition)) = (
+        <[u8; 16]>::try_from(r.resource_id.as_slice())
+            .ok()
+            .and_then(|b| BindingId::from_bytes(b).ok()),
+        r.etag_revision.filter(|g| *g >= 1),
+        <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
+        u16::try_from(r.audit_partition),
+    ) else {
+        return Err(malformed(
+            "idempotency record names no binding and generation",
+        ));
+    };
+    Ok(Some(Prior {
+        binding,
+        generation,
+        audit: OutboxPosition {
+            partition,
+            commit_order: r.audit_commit_order,
+        },
+        audit_event_id,
+    }))
+}
+
+/// What a committed write's `0x0B` record keeps.
+struct Outcome {
+    status: u32,
+    binding: BindingId,
+    generation: u64,
+    audit: OutboxPosition,
+    audit_event_id: [u8; 16],
+}
+
+/// SEAM-20 INV-ERR-24: queues the outcome's idempotency record, insert-if-absent, naming the binding (nv-stx5's field
+/// 12 ruling) and its generation as the ETag a replay answers.
+fn record_outcome<T: GuardedTxn + Send>(
+    txn: &mut T,
+    key: &IdempotencyRecordKey,
+    idem: &CreateIdempotency,
+    commit: &nv_stx_types::id::CommitId,
+    o: Outcome,
+) -> Result<(), MdError> {
+    txn.put_if_revision(
+        key,
+        &IdempotencyRecord {
+            actor_id: idem.actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: idem.binding_digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: o.status,
+            etag_revision: Some(o.generation),
+            commit_id: commit.as_bytes().to_vec(),
+            audit_event_id: o.audit_event_id.to_vec(),
+            audit_partition: u32::from(o.audit.partition),
+            audit_commit_order: o.audit.commit_order,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: o.binding.as_bytes().to_vec(),
+        },
+        None,
+    )
+}
+
+/// What the pin check is asked to pin: the create's request, or (enable, S3.6's sweep) the stored binding's own pins.
+pub struct PinTarget<'a> {
+    pub installation: InstallationId,
+    pub release_digest: [u8; 32],
+    pub schema_digest: &'a [u8],
+    pub subscriptions: &'a [Subscription],
+}
+
+/// The pin check's answer: the pinned installation's generation and schema digest, and the DEV-1 reconciler's effective
+/// state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pinned {
+    pub installation_generation: u64,
+    pub schema_digest: Vec<u8>,
+    /// `Active` when the pinned release is staged on this node, else `Pending`.
+    pub effective: EffectiveState,
+}
+
+/// The pin and staging check, in the caller's transaction (create, enable; S3.6's sweep calls it too). The installation
+/// is read with a lock under the scope's own tenant (nv-stx5's item 3), so a concurrent delete conflicts with the commit.
+///
+/// # Errors
+/// - `ERR_CONCEALED_NOT_FOUND`: the installation is absent or does not decode (a removed one reads as absent).
+/// - `MGT_FIELD_INVALID`: it is not `Enabled`, has a revocation floor, pins another release or schema, or does not
+///   allow every subscribed hook (nv-stx3's conditions b and h). Nothing is written.
+/// - The store's failure class.
+pub async fn pin_and_stage<T: GuardedTxn + Send>(
+    txn: &mut T,
+    target: &PinTarget<'_>,
+    staging: &(impl ReleaseStaging + ?Sized),
+) -> Result<Pinned, MdError> {
+    let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
+    // SEAM-03 INV-MD-02: (nv-stx5's item 3) the pin, read with a lock under the scope's own tenant
+    let install = txn
+        .get_for_update::<TenantInstallation>(&TenantInstallationKey {
+            install: target.installation,
+        })
+        .await
+        .map_err(fault)?
+        .ok_or_else(concealed)?
+        .record;
+    // SEAM-16 INV-EXT-18: (nv-stx3's conditions b and h) an Enabled, unfloored installation of exactly this release and
+    // schema, and every subscribed hook one it allows
+    let pins = install.pinnable()
+        && install.release() == Some(target.release_digest)
+        && install.schema_digest.as_slice() == target.schema_digest
+        && !target.subscriptions.is_empty()
+        && target
+            .subscriptions
+            .iter()
+            .all(|s| install.allows_hook(s.hook));
+    if !pins {
+        tracing::info!("binding refused: the installation does not admit this binding");
+        return Err(prerequisite());
+    }
+    // DEV-1 reconciler (S3.6 replaces it): Active only when the pinned release is staged on this node
+    let effective = if staging.staged_here(&target.release_digest) {
+        EffectiveState::Active
+    } else {
+        EffectiveState::Pending
+    };
+    Ok(Pinned {
+        installation_generation: install.generation,
+        schema_digest: install.schema_digest,
+        effective,
+    })
+}
+
+/// The owner's change of one binding's desired state (SEAM-16 §3.7.3; DEV-1 minimal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Desired `Enabled`: effective `Active` or `Pending` by [`pin_and_stage`].
+    Enable,
+    /// Desired `Disabled` with DEV-1's drain (no in-flight work): effective `Disabled`.
+    Disable,
+}
+
+/// The state a change moves a binding to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Desired `Enabled` at `effective`, pinning the installation at `installation_generation`.
+    Enabled {
+        effective: EffectiveState,
+        installation_generation: u64,
+    },
+    /// Desired `Disabled`, mode `Drain`, effective `Disabled`.
+    Disabled,
+}
+
+/// `current`'s next generation at `target`, or `None` when `current` already is there (an enabled binding at the same
+/// effective state and installation generation, with no reason; a disabled binding, whatever its mode).
+///
+/// # Errors
+/// - `MD_VALUE_MALFORMED`: `current`'s desired or effective state is unlisted, or its generation is exhausted.
+/// - `EXT_BINDING_SUSPENDED`: an enable of a `Suspended` binding; its reason is the host's to clear (S3.6 revives it),
+///   never the owner's enable. A disable of one is served and keeps it `Suspended` with its reason (desired
+///   `Disabled`), so a disable then an enable is refused the same way.
+pub fn next_binding(
+    current: &PluginBinding,
+    target: Target,
+) -> Result<Option<PluginBinding>, MdError> {
+    let (desired, effective) = (current.desired()?, current.effective()?);
+    let (want, mode, to, installation_generation, reason) = match target {
+        Target::Enabled {
+            effective: to,
+            installation_generation,
+        } => {
+            // Rule (SEAM-16 §3.7.3): Suspended carries the host's reason (parent revoked, feed gap, runtime or profile
+            // unavailable); an owner's enable never clears it, so a suspended binding is refused, nothing written
+            if effective == EffectiveState::Suspended {
+                tracing::info!(
+                    reason = current.reason,
+                    "binding enable refused: the binding is suspended"
+                );
+                return Err(NvStxError::builder(nv_stx_errors::ext::EXT_BINDING_SUSPENDED).build());
+            }
+            if desired == DesiredState::Enabled
+                && effective == to
+                && current.reason == 0
+                && current.installation_generation == installation_generation
+            {
+                return Ok(None);
+            }
+            (DesiredState::Enabled, 0, to, installation_generation, 0)
+        }
+        Target::Disabled => {
+            if desired == DesiredState::Disabled {
+                return Ok(None);
+            }
+            // Rule (SEAM-16 §3.7.3; #2685 L1, XO MAJOR): the owner's disable never clears the host's suspension, so a
+            // suspended binding stays Suspended with its reason and a later enable is still refused
+            let (to, reason) = if effective == EffectiveState::Suspended {
+                (EffectiveState::Suspended, current.reason)
+            } else {
+                (EffectiveState::Disabled, 0)
+            };
+            (
+                DesiredState::Disabled,
+                DisableMode::Drain as i32,
+                to,
+                current.installation_generation,
+                reason,
+            )
+        }
+    };
+    let generation = current
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| malformed("the binding generation is exhausted"))?;
+    Ok(Some(PluginBinding {
+        generation,
+        installation_generation,
+        desired_state: want as i32,
+        disable_mode: mode,
+        effective_state: to as i32,
+        reason,
+        ..current.clone()
+    }))
+}
+
+/// The owner's change request: the binding (from the route's path) and the change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingChange {
+    pub binding: BindingId,
+    pub change: Change,
+}
+
+/// What the audit closure of a change is given: the binding as it stands after (its new generation, or the unchanged
+/// row), the effective states before and after (equal when nothing changed), and the bucket's `BindingSetGeneration`
+/// after.
+pub struct ChangeAudit<'a> {
+    pub binding: &'a PluginBinding,
+    pub from: EffectiveState,
+    pub to: EffectiveState,
+    pub binding_set_generation: u64,
+}
+
+/// A change's committed outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingChangeDone {
+    pub binding: BindingId,
+    /// The binding's generation after the change: one above the current one when it changed, else the current one; on
+    /// a replay, the first commit's.
+    pub generation: u64,
+    /// The bucket's `BindingSetGeneration` after; 0 on a replay (the record does not keep it).
+    pub binding_set_generation: u64,
+    /// The effective states before and after; `None` on a replay (the record does not keep them).
+    pub states: Option<(EffectiveState, EffectiveState)>,
+    /// `true`: a new generation was written (and `binding.changed` emitted).
+    pub changed: bool,
+    pub audit: OutboxPosition,
+    pub audit_event_id: [u8; 16],
+    /// `true`: a replay of a committed request under the same key and digest; nothing was written now.
+    pub replayed: bool,
+}
+
+/// Enables or disables `req.binding` in the scope's bucket (module docs), or answers the first outcome of a replay.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: not a self-marked `BindingAdmin` scope with a bucket whose actor is `idem.actor`.
+/// - `ERR_CONCEALED_NOT_FOUND`: the bucket is absent, unreadable or not the actor's, or has no such binding; (enable)
+///   the pinned installation is absent.
+/// - `ERR_IDEMPOTENCY_KEY_REUSED`; (enable) `MGT_FIELD_INVALID` from [`pin_and_stage`]; (enable) `EXT_BINDING_SUSPENDED`
+///   from [`next_binding`]; nothing is written.
+/// - `MD_VALUE_MALFORMED`: two live rows of the binding, a binding without its head row, or a stored row that fails its
+///   read; the audit closure's refusal.
+/// - `MD_CONFLICT` (the row changed under this transaction), `MD_AMBIGUOUS_COMMIT` with the scope's CommitId, or the
+///   store's failure class.
+pub async fn change_binding<A, F>(
+    authority: &A,
+    scope: &MetadataScope,
+    req: BindingChange,
+    idem: &CreateIdempotency,
+    staging: &(impl ReleaseStaging + ?Sized),
+    events: CreateEvents<F>,
+) -> Result<BindingChangeDone, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: Send,
+    F: FnOnce(&ChangeAudit<'_>) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
+{
+    admin_bucket(scope, &idem.actor)?;
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    match stage_change(&mut txn, scope, req, idem, staging, events).await {
+        // the commit is self-marked (the scope's CommitId): no marker row
+        Ok(c) if !c.replayed => txn.commit(None).await.map(|_| c),
+        Ok(c) => {
+            let _ = txn.rollback().await;
+            Ok(c)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+async fn stage_change<T: GuardedTxn + Send, F>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    req: BindingChange,
+    idem: &CreateIdempotency,
+    staging: &(impl ReleaseStaging + ?Sized),
+    events: CreateEvents<F>,
+) -> Result<BindingChangeDone, MdError>
+where
+    F: FnOnce(&ChangeAudit<'_>) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
+{
+    let bucket = *scope
+        .binding_bucket()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    let op = match req.change {
+        Change::Enable => "enable",
+        Change::Disable => "disable",
+    };
+    owner_check(txn, bucket, &idem.actor, op, OwnerRead::Locked).await?;
+    let key = idem_key(idem);
+    if let Some(p) = replay_of(txn, &key, idem).await? {
+        return Ok(BindingChangeDone {
+            binding: p.binding,
+            generation: p.generation,
+            binding_set_generation: 0,
+            states: None,
+            changed: false,
+            audit: p.audit,
+            audit_event_id: p.audit_event_id,
+            replayed: true,
+        });
+    }
+    let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
+    let (ck, current) = live_binding(txn, bucket, req.binding, op).await?;
+    let target = match req.change {
+        Change::Enable => {
+            // SEAM-16 INV-EXT-13: the create's pin and staging check again, against the binding's own pins, so an
+            // enable never revives a binding whose installation was removed, disabled, floored or changed
+            let pinned = pin_and_stage(
+                txn,
+                &PinTarget {
+                    installation: current.record.installation()?,
+                    release_digest: current.record.release()?,
+                    schema_digest: &current.record.schema_digest,
+                    subscriptions: &current.record.subscriptions,
+                },
+                staging,
+            )
+            .await?;
+            Target::Enabled {
+                effective: pinned.effective,
+                installation_generation: pinned.installation_generation,
+            }
+        }
+        // SEAM-16 INV-EXT-12: a disable needs no installation, release, staging or valid settings
+        Change::Disable => Target::Disabled,
+    };
+    let hk = PluginBindingKey::head(bucket);
+    // SEAM-03 INV-MD-38: R23, a bucket with a binding and no head row is malformed, never unbound
+    let head = txn
+        .get_for_update::<BindingSetHead>(&hk)
+        .await?
+        .ok_or_else(|| malformed("a binding under a bucket with no head row"))?;
+    // the row read unlocked above, now locked: a concurrent change of it fails this transaction
+    let locked = txn
+        .get_for_update::<PluginBinding>(&ck)
+        .await
+        .map_err(fault)?;
+    if locked.map(|v| v.revision) != Some(current.revision) {
+        return Err(NvStxError::builder(md::MD_CONFLICT).build());
+    }
+    let from = current.record.effective()?;
+    let commit = scope
+        .self_marked_commit()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    let next = next_binding(&current.record, target)?;
+    let (after, set_generation, mut drafts) = match next {
+        None => (
+            current.record,
+            head.record.binding_set_generation,
+            Vec::new(),
+        ),
+        Some(next) => {
+            let set_generation = head
+                .record
+                .binding_set_generation
+                .checked_add(1)
+                .ok_or_else(|| malformed("the binding set generation is exhausted"))?;
+            // SEAM-03 INV-MD-38: R22/R23, the next generation inserted (never over another), the current row deleted
+            // (one live row per binding) and the head row advanced from its locked read, all in this write set;
+            // CP-019's write-set rule checks them at commit
+            txn.put_if_revision(
+                &PluginBindingKey::binding(bucket, req.binding, next.generation)?,
+                &next,
+                None,
+            )?;
+            txn.delete::<PluginBinding>(&ck)?;
+            txn.put_if_revision(
+                &hk,
+                &BindingSetHead {
+                    binding_set_generation: set_generation,
+                },
+                Some(head.revision),
+            )?;
+            let (desired, disable_mode) = match req.change {
+                Change::Enable => (DesiredState::Enabled, DisableMode::Unspecified),
+                Change::Disable => (DesiredState::Disabled, DisableMode::Drain),
+            };
+            // Rule (SEAM-16 §3.18.4): every binding lifecycle transaction emits binding.changed in the same transaction
+            let changed = BindingChanged {
+                bucket,
+                binding: req.binding,
+                binding_generation: next.generation,
+                binding_set_generation: set_generation,
+                desired,
+                disable_mode,
+            }
+            .encode()?;
+            let changed = OutboxEventDraft {
+                event_id: events.changed_id,
+                class: EventClass::BindingChanged,
+                partition: 0,
+                time_ns: events.time_ns,
+                commit_id: None,
+                policy_generation: events.policy_generation,
+                trace_id: None,
+                data: changed.to_vec(),
+            };
+            (next, set_generation, vec![changed])
+        }
+    };
+    let to = after.effective()?;
+    let changed = drafts.len() == 1;
+    // SEAM-18 INV-TEL-02: the change's T1 audit row commits with it or not at all, a change that changed nothing too
+    let (audit, audit_event_id) = (events.audit)(&ChangeAudit {
+        binding: &after,
+        from,
+        to,
+        binding_set_generation: set_generation,
+    })?;
+    drafts.push(audit);
+    let at = txn.emit_all(drafts).await?;
+    let audit_at = *at
+        .last()
+        .ok_or_else(|| malformed("outbox emit gave no position"))?;
+    // SEAM-20 INV-ERR-24: the outcome's idempotency record, in the same transaction
+    record_outcome(
+        txn,
+        &key,
+        idem,
+        commit,
+        Outcome {
+            status: 200,
+            binding: req.binding,
+            generation: after.generation,
+            audit: audit_at,
+            audit_event_id,
+        },
+    )?;
+    tracing::info!(
+        op,
+        changed,
+        generation = after.generation,
+        binding_set_generation = set_generation,
+        "binding change staged"
+    );
+    Ok(BindingChangeDone {
+        binding: req.binding,
+        generation: after.generation,
+        binding_set_generation: set_generation,
+        states: Some((from, to)),
+        changed,
+        audit: audit_at,
+        audit_event_id,
+        replayed: false,
+    })
+}
+
+/// The one live row of `binding` in `bucket`, as both the change and the read find it (one function, so they cannot
+/// drift): an unlocked range read of at most two rows from the binding's newest possible key, inside the bucket's
+/// prefix, keeping only rows whose key names `bucket` and `binding`. The one row's record must name them too.
+///
+/// # Errors
+/// - `ERR_CONCEALED_NOT_FOUND`: no row of the binding, a row whose record names another bucket or binding, or a row
+///   that fails its read (stamped for another tenant or namespace, not decoding): the answer a non-owner gets.
+/// - `MD_VALUE_MALFORMED`: two live rows of the binding.
+/// - The store's failure class.
+async fn live_binding<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    binding: BindingId,
+    op: &'static str,
+) -> Result<(PluginBindingKey, Versioned<PluginBinding>), MdError> {
+    let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
+    // SEAM-03 INV-MD-07: the binding's live row, inside the scope's bucket: generations sort newest first, and the
+    // generation-u64::MAX key itself is never written (a change steps the generation by one from 1)
+    let newest = PluginBindingKey::binding(bucket, binding, u64::MAX)?;
+    let rows = txn
+        .scan(
+            &ScopedRange::<PluginBinding>::lead(&bucket).after(newest),
+            2,
+        )
+        .await
+        .map_err(fault)?;
+    let mut mine = rows
+        .into_iter()
+        .filter(|(k, _)| k.bucket() == bucket && k.binding_id() == Some(binding));
+    let (key, row) = match (mine.next(), mine.next()) {
+        (None, _) => {
+            tracing::info!(
+                op,
+                "binding operation refused: the bucket has no such binding"
+            );
+            return Err(concealed());
+        }
+        (Some(one), None) => one,
+        // SEAM-03 INV-MD-38: a writer keeps one live row per binding; two are refused, never guessed between
+        (Some(_), Some(_)) => return Err(malformed("a binding has more than one live generation")),
+    };
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 2) the scope is checked in the record as in the key: a row whose body
+    // names another bucket or binding is answered exactly as an absent one (its tenant and namespace were checked
+    // against the key's on decode, INV-MD-05)
+    if row.record.bucket().ok() != Some(bucket) || row.record.binding().ok() != Some(binding) {
+        tracing::warn!(
+            op,
+            "binding operation refused: the row's record names another bucket or binding than its key"
+        );
+        return Err(concealed());
+    }
+    Ok((key, row))
+}
+
+/// The owner's read of `binding` in the scope's bucket (module docs): the binding's live row as stored, its generation
+/// the one a change last wrote.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: not a self-marked `BindingAdmin` scope with a bucket whose actor is `actor`, before any read.
+/// - `ERR_CONCEALED_NOT_FOUND`: the bucket is absent, unreadable, not `Active` or not the actor's, or has no such
+///   binding, or the binding's row names another bucket or binding (one answer for all).
+/// - `MD_VALUE_MALFORMED`: two live rows of the binding.
+/// - The store's failure class (`MD_QUORUM_UNAVAILABLE`, `MD_DEADLINE`, ...): never an absent answer.
+pub async fn read_binding<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    actor: &PrincipalId,
+    binding: BindingId,
+) -> Result<PluginBinding, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: Send,
+{
+    let bucket = admin_bucket(scope, actor)?;
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 3) one read-only transaction, one start timestamp, no lock: optimistic,
+    // no mutation budget, every read below unlocked, and rolled back
+    let options = TxnOptions {
+        mode: TxnMode::Optimistic,
+        max_mutations: 0,
+        max_write_bytes: 0,
+        deadline: scope.deadline(),
+    };
+    let mut txn = authority.begin(scope, options).await?;
+    let read = async {
+        owner_check(&mut txn, bucket, actor, "read", OwnerRead::Snapshot).await?;
+        let (_, row) = live_binding(&mut txn, bucket, binding, "read").await?;
+        Ok::<_, MdError>(row.record)
+    }
+    .await;
+    let _ = txn.rollback().await;
+    read
 }

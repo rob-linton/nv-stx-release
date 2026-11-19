@@ -109,6 +109,69 @@ fn every_dispatch_answers_feature_planned() {
     assert_eq!(handle(0, 0, b""), Err(NO_ROUTES_STATUS));
 }
 
+/// A forward that must never be reached.
+struct NoForward;
+
+impl crate::security_profile::MetadataForward for NoForward {
+    fn forward(&self, _inner: &DispatchRequest) -> crate::security_profile::Forwarded {
+        panic!("nothing is forwarded for a refused dispatch")
+    }
+}
+
+/// nv-stx3's SEAM-17 ruling of 16 November 2026 (at this inner hop a Param breach is an agent defect). DENY: a routed
+/// dispatch whose `path_params` or `query` breaks its bounds is refused `ERR_MALFORMED_MESSAGE`, exactly like bytes that
+/// do not decode, with nothing forwarded and never a 422. ALLOW: the same dispatch within its bounds reaches its
+/// operation (here an unserved one, so the planned status).
+#[test]
+fn a_parameter_out_of_bounds_is_refused_as_malformed() {
+    use nv_stx_mgmt_api::dispatch::PathParam;
+    let base = DispatchRequest {
+        request_id: vec![0x41; 16],
+        operation: "a.b".into(),
+        deadline_unix_ms: 1,
+        ..DispatchRequest::default()
+    };
+    let p = |n: &str, v: &str| PathParam {
+        name: n.into(),
+        value: v.into(),
+    };
+    for r in [
+        DispatchRequest {
+            path_params: vec![p("a", "SECRETVALUE/x")],
+            ..base.clone()
+        },
+        DispatchRequest {
+            query: vec![p("", "SECRETVALUE")],
+            ..base.clone()
+        },
+    ] {
+        let raw = prost::Message::encode_to_vec(&r);
+        assert_eq!(
+            route(0, METHOD_ROUTE, &raw, &NoForward),
+            Err("ERR_MALFORMED_MESSAGE"),
+            "{r:?}"
+        );
+    }
+    assert_eq!(
+        route(0, METHOD_ROUTE, b"\xff", &NoForward),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    let ok = DispatchRequest {
+        path_params: vec![p("a", "v")],
+        query: vec![p("q", "")],
+        ..base
+    };
+    assert_eq!(
+        route(
+            0,
+            METHOD_ROUTE,
+            &prost::Message::encode_to_vec(&ok),
+            &NoForward
+        ),
+        Err(NO_ROUTES_STATUS)
+    );
+}
+
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// A fresh directory under the system temp dir (short, so the socket path fits `sun_path`).

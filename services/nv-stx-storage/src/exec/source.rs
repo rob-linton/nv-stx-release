@@ -51,7 +51,7 @@ pub(crate) trait ExecSource: Clone + Send + Sync + 'static {
 
     /// q90 Q2: the source's storage-node count (`holders[]`) and the namespaces whose NodeWindow rows this node settles
     /// at its start (`bench_ack::starts_window` decides from the count), `None` when it keeps no window: a product
-    /// source never does (the window is a bed's only: its multi-holder one-sync falls back to two-sync,
+    /// source never does (the window is a bed's only: its one-sync peers are decided by the membership record,
     /// `bench_ack::catalog_fallback`).
     #[cfg(feature = "bed-config-source")]
     fn window_source(&self) -> Option<(usize, Vec<NamespaceScope>)> {

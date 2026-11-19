@@ -1060,9 +1060,11 @@ pub(crate) async fn product_prestart(
                 );
                 // P3b-2 S6: option (A) one-sync (`object_meta_one_sync`, q76 default ON, as on the bed), crash-safe only
                 // with the start-time crash replay above. Its fallbacks come from the signed catalog before anything is
-                // served: more than one `holders[]` node, or a bucket versioning that cannot be read, sends every PUT
-                // to two-sync, and each versioned bucket's PUTs take two-sync (never a refused start). No writer-lock
-                // fallback: this server refuses every writer-lock acquire (`bench_ack::catalog_fallback`)
+                // served: a bucket versioning that cannot be read sends every PUT to two-sync, and each versioned
+                // bucket's PUTs take two-sync (never a refused start). q150 P3-2: the catalog's `holders[]` count no
+                // longer does; the ClusterMembership record's ack-capable members decide (the lease thread's join and
+                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: this server refuses every
+                // writer-lock acquire (`bench_ack::catalog_fallback`)
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
                 // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
