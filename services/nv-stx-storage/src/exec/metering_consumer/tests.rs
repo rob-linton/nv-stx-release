@@ -208,3 +208,64 @@ fn the_metering_consumer_is_served_only_metering_evidence() {
         t.rollback().await.unwrap();
     });
 }
+
+/// The store a start cannot register with: every registration is refused.
+struct Refuses;
+
+impl StartRegister for Refuses {
+    async fn register_consumer(
+        &self,
+        _ns: &NamespaceScope,
+        _consumer: &str,
+        _mandatory: bool,
+        _classes: &[EventClass],
+        _updated_ns: i64,
+    ) -> Result<usize, NvStxError> {
+        Err(NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build())
+    }
+}
+
+/// S4.19 (the XO's ruling of 19 November 2026): with `metering_enabled = true` a start registers `cp023.metering`
+/// through the one start helper both starts call. ALLOW: the store takes it, the start goes on and every partition has
+/// the row. DENY: the store refuses it, the start is refused (exit 70), never served without the retention hold.
+#[test]
+fn s419_metering_on_registers_the_consumer_or_refuses_the_start() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mem = Mem::default();
+    let ns = *ctx().scope();
+    rt.block_on(crate::serve::register_metering_consumer_at_start(
+        &OnMem(&mem),
+        &[ns],
+    ))
+    .expect("the store takes the registration: the start goes on");
+    assert!(row(&mem, 0).is_some() && row(&mem, OUTBOX_PARTITIONS - 1).is_some());
+    let refused = rt.block_on(crate::serve::register_metering_consumer_at_start(
+        &Refuses,
+        &[ns],
+    ));
+    assert!(
+        matches!(&refused, Err(crate::serve::StartError::Internal(s)) if s.contains("metering consumer")),
+        "a refused registration must refuse the start: {refused:?}"
+    );
+}
+
+/// S4.19: the product start registers `cp023.metering` only when `metering_enabled` is on (absent: off, the XO's
+/// ruling of 19 November 2026), and before it builds the exec host, so nothing is served before the hold; the `?`
+/// refuses the start on a failure. Reads the start's source (the product start needs a live PD to run).
+#[test]
+fn s419_the_product_start_registers_only_with_metering_on_and_before_the_exec_host() {
+    let src = include_str!("../../serve.rs");
+    let host = src
+        .find("crate::exec::serve::ExecHost::product(")
+        .expect("the product start builds its exec host");
+    let gate = src[..host]
+        .rfind("if cfg.metering_enabled {")
+        .expect("the product start gates the registration on the switch");
+    let call = src[gate..host]
+        .find("register_metering_consumer_at_start(authority.authority(), &namespaces).await?;")
+        .expect("the registration runs inside the gate, before the exec host, and refuses the start on failure");
+    assert!(gate + call < host);
+}
