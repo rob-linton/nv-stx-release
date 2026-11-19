@@ -1063,6 +1063,47 @@ pub(super) fn ordered_commit_time<E>(ts: Result<Option<u64>, E>) -> Result<i64, 
     }
 }
 
+/// (S4.23 t5 slice 2) The extension a derived output is published as, which keys its job principal and names the
+/// release its grant must cover: for a job under a PluginBinding, that binding and its pinned release, as the host's feed
+/// read them from the job's own record (`OutputGrant::Binding`), with uid 0; for a job under none, the sink's own `host`.
+// SEAM-14 interim job principal (9 Nov ruling, uid 0 for bound jobs, 19 Nov): the slot uid a unit worker runs as is a
+// launch detail (its delivery is still checked per launch against that slot, INV-ID-58); (tenant, namespace, release,
+// binding) is the identity. A bound principal (binding ≠ 0, uid 0) never equals a bed one (binding 0, uid ≠ 0): the
+// bound path refuses an all-zero binding and the host path a uid 0 (nv-stx7's condition 1).
+pub(super) fn job_extension(
+    host: &ExtensionRef,
+    p: &DerivedOutputProposal,
+) -> Result<ExtensionRef, PublishFailure> {
+    match p.grant {
+        OutputGrant::Binding {
+            binding,
+            release_digest,
+            ..
+        } => {
+            if binding == [0u8; 16] {
+                tracing::warn!(
+                    "exec: a derived output of a job under an all-zero binding ID is refused (EXT_CAPABILITY_DENIED)"
+                );
+                return Err(refused(ext::EXT_CAPABILITY_DENIED));
+            }
+            Ok(ExtensionRef {
+                release_digest,
+                provider_uid: 0,
+                binding,
+            })
+        }
+        OutputGrant::Host => {
+            if host.provider_uid == 0 {
+                tracing::warn!(
+                    "exec: a derived output of a job under no binding from a uid 0 extension is refused (EXT_CAPABILITY_DENIED)"
+                );
+                return Err(refused(ext::EXT_CAPABILITY_DENIED));
+            }
+            Ok(*host)
+        }
+    }
+}
+
 /// The checks a derived output passes before any read or write: a grant is named (its record is checked in the
 /// publication's own transaction, [`StorageJob`]), the bounds the provider side checked, and slice 1's inline bound.
 /// (S3.5 part (c)) The pointer is the job's binding's `output.destination_grant` when the job runs under a binding, and
@@ -1075,12 +1116,12 @@ pub(super) fn precheck(
     let grant = match p.grant {
         // SEAM-16 INV-EXT-14: a bound job publishes only under its binding's own grant; a binding that names no output
         // publishes nothing, and the host's pointer never stands in for it
-        OutputGrant::Binding(grant) => grant,
+        OutputGrant::Binding { grant, .. } => grant,
         OutputGrant::Host => host,
     };
     let Some(grant) = grant else {
         tracing::warn!(
-            bound = matches!(p.grant, OutputGrant::Binding(_)),
+            bound = matches!(p.grant, OutputGrant::Binding { .. }),
             "exec: a derived output is refused: no destination grant is named (EXT_CAPABILITY_DENIED)"
         );
         return Err(refused(ext::EXT_CAPABILITY_DENIED));
@@ -1245,6 +1286,8 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
     ) -> Result<PublishedVersion, PublishFailure> {
         let scope = *source.scope();
         let grant = precheck(self.grant, &self.limits, p)?;
+        // S4.23 t5 slice 2: the job's own extension (its binding's, or the sink's for a job under none)
+        let ext = job_extension(&self.ext, p)?;
         // (S4.7, SEAM-14 §3.16) the invoking principal's product decision and, in a bucket with folders, its
         // FILE_ADD_FILE decision, in the same snapshot
         let (fresh, folder_gate) =
@@ -1252,14 +1295,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
         let mut entropy = OsEntropy::new();
         let mint = |e: DomainError| PublishFailure::Retry(NvStxError::from(e).code());
         let request_id = ids::mint::<Storage, RequestKind>(&mut entropy).map_err(mint)?;
-        let ctx = admit_job(
-            &self.service,
-            source,
-            &self.ext,
-            &self.keys,
-            fresh,
-            request_id,
-        )?;
+        let ctx = admit_job(&self.service, source, &ext, &self.keys, fresh, request_id)?;
         // SEAM-21 INV-ADM-02: the output takes a PUT's bucket-limits decision before anything is written; E8 counts
         // it against the destination bucket and refuses it over the limit (`ADM_QUOTA_EXCEEDED`, dead-lettered), and a
         // limits read that fails fails closed (XO ruling, 11 November 2026)
@@ -1290,7 +1326,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
                 facts,
                 admitted: self.authz.as_ref(),
             }),
-            self.ext.release_digest,
+            ext.release_digest,
             &mut entropy,
         )?;
         // S3.5 key-on item 7 (XO ruling of 14 November 2026): with a lineage record (the key on), the guard set the owner
@@ -1357,7 +1393,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             p.job.fence,
             p.bucket,
             grant,
-            self.ext.release_digest,
+            ext.release_digest,
             self.now_ms,
             lineage,
         )

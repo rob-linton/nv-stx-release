@@ -120,9 +120,19 @@ pub enum OutputGrant {
     /// The job runs under no PluginBinding record: the sink's own pointer (a development bed's configured one; a
     /// product sink has none, so the output is refused).
     Host,
-    /// The job runs under a PluginBinding: its field 17 `output.destination_grant`, `None` when the binding names no
-    /// output. The host's pointer never stands in for it, so a binding without an output publishes nothing.
-    Binding(Option<DestinationGrantId>),
+    /// The job runs under a PluginBinding: its field 17 `output.destination_grant` (`grant`, `None` when the binding
+    /// names no output; the host's pointer never stands in for it, so a binding without an output publishes nothing),
+    /// with (S4.23 t5 slice 2, nv-stx6's SEAM-16 ruling of 19 November 2026) the binding the job runs under and the
+    /// release it pins. The host fills all three from the job's own binding record as its feed read it, never from
+    /// anything the worker sends; the sink keys the job principal and the grant check on them.
+    Binding {
+        /// Field 17 `output.destination_grant`.
+        grant: Option<DestinationGrantId>,
+        /// The PluginBinding's ID.
+        binding: [u8; 16],
+        /// The release digest the binding pins.
+        release_digest: [u8; 32],
+    },
 }
 
 /// What a publication came to.

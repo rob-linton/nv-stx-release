@@ -1994,7 +1994,13 @@ async fn read_page<T: GuardedTxn + Send>(
 pub(crate) fn output_grant(binding: Option<&Bound>) -> OutputGrant {
     match binding {
         // SEAM-16 INV-EXT-14: a bound job's pointer is its binding's alone; the host's never stands in for it
-        Some(b) => OutputGrant::Binding(b.output),
+        // S4.23 t5 slice 2 (nv-stx6's ruling): with the binding and release the job's own record names, never the
+        // worker's
+        Some(b) => OutputGrant::Binding {
+            grant: b.output,
+            binding: b.binding,
+            release_digest: b.release,
+        },
         None => OutputGrant::Host,
     }
 }
@@ -2327,7 +2333,7 @@ impl WorkerDeliver {
         // the one output the worker stages. S3.5 part (c): under a binding record the port answers that binding's own
         // output grant, the very pointer the sink publishes under (`output_grant`), and no port when it names none
         let port = match output_grant(ev.binding.as_deref()) {
-            OutputGrant::Binding(grant) => self
+            OutputGrant::Binding { grant, .. } => self
                 .output
                 .and_then(|p| grant.map(|grant| OutputPort { grant, ..p })),
             OutputGrant::Host => self.output,
@@ -2396,6 +2402,10 @@ struct OutputLease<'a> {
     source_len: u64,
     /// The worker's release, which the grant must name.
     release: [u8; 32],
+    /// (S4.23 t5 slice 2, nv-stx6's SEAM-16 condition 1) The job's binding record pins this worker's release (or the
+    /// job runs under no binding). `false`: every output call is `EXT_CAPABILITY_DENIED` and nothing is staged, so a
+    /// worker never publishes under a binding pinned to another release.
+    pinned: bool,
     /// What `begin_output`'s check read of the grant, which `finish_output` rechecks.
     begun: Mutex<Option<GrantSeen>>,
     staged: Mutex<Option<DerivedOutput>>,
@@ -2432,12 +2442,22 @@ impl<'a> OutputLease<'a> {
         ev: &CommittedEvent,
         release: [u8; 32],
     ) -> Self {
+        let pinned = match output_grant(ev.binding.as_deref()) {
+            OutputGrant::Binding { release_digest, .. } => release_digest == release,
+            OutputGrant::Host => true,
+        };
+        if !pinned {
+            tracing::warn!(
+                "object.committed feed: the job's binding pins another release than its worker's; its outputs are refused"
+            );
+        }
         Self {
             inner,
             port,
             bucket: ev.bucket_id,
             source_len: ev.size,
             release,
+            pinned,
             begun: Mutex::new(None),
             staged: Mutex::new(None),
         }
@@ -2491,6 +2511,10 @@ impl JobLease for OutputLease<'_> {
         content_type: &[u8],
     ) -> Result<usize, ExtError> {
         let _ = content_type;
+        // S4.23 t5 slice 2: a worker serving a binding pinned to another release opens nothing
+        if !self.pinned {
+            return Err(ExtError::CapabilityDenied);
+        }
         // no grant: nothing may be opened (the broker refuses begin_output first; this holds without it)
         let Some(port) = self.port else {
             return Err(ExtError::Unsupported);

@@ -2341,6 +2341,18 @@ mod derived_output {
         host: Option<DestinationGrantId>,
         /// The pointer each proposal was published under (`None`: refused before any work).
         chosen: Mutex<Vec<Option<DestinationGrantId>>>,
+        /// (S4.23 t5 slice 2) The extension each proposal was published as (`derived::job_extension`, as
+        /// `DerivedSink::publish` decides it), or its refusal.
+        exts: Mutex<Vec<Result<crate::exec::derived::ExtensionRef, PublishFailure>>>,
+    }
+
+    /// The sink's own extension: a bed's (its release, its real uid, no binding).
+    fn host_ext() -> crate::exec::derived::ExtensionRef {
+        crate::exec::derived::ExtensionRef {
+            release_digest: RELEASE,
+            provider_uid: 1000,
+            binding: [0u8; 16],
+        }
     }
 
     impl ProductSink {
@@ -2353,6 +2365,10 @@ mod derived_output {
             let grant = crate::exec::derived::precheck(self.host, &limits, p);
             self.chosen.lock().unwrap().push(grant.ok());
             let grant = grant?;
+            // S4.23 t5 slice 2: the job's own extension, whose release the grant row must cover
+            let ext = crate::exec::derived::job_extension(&host_ext(), p);
+            self.exts.lock().unwrap().push(ext);
+            let ext = ext?;
             let put = PutRequest {
                 bucket: p.bucket,
                 key: ObjectKey::from_wire_bytes(&p.output.key).unwrap(),
@@ -2393,7 +2409,7 @@ mod derived_output {
                 p.job.fence,
                 p.bucket,
                 grant,
-                RELEASE,
+                ext.release_digest,
                 || 5_000,
                 None,
             );
@@ -2518,11 +2534,25 @@ mod derived_output {
         c: &RequestContext,
         host: Option<[u8; 16]>,
     ) -> ((usize, usize), Job, Vec<Option<DestinationGrantId>>) {
+        run_product_exts(mem, c, host).0
+    }
+
+    /// [`run_product`], with the extension each proposal was published as.
+    #[allow(clippy::type_complexity)]
+    fn run_product_exts(
+        mem: &Arc<Mem>,
+        c: &RequestContext,
+        host: Option<[u8; 16]>,
+    ) -> (
+        ((usize, usize), Job, Vec<Option<DestinationGrantId>>),
+        Vec<Result<crate::exec::derived::ExtensionRef, PublishFailure>>,
+    ) {
         one_event(mem);
         let sink = Arc::new(ProductSink {
             mem: mem.clone(),
             host: host.map(|g| DestinationGrantId::from_bytes(g).unwrap()),
             chosen: Mutex::default(),
+            exts: Mutex::default(),
         });
         let port = Arc::new(Script {
             package: Some(RELEASE),
@@ -2545,7 +2575,8 @@ mod derived_output {
             .get::<Job>(&scope(c), &JobKey { job: ids[0] })
             .expect("the job row");
         let chosen = sink.chosen.lock().unwrap().clone();
-        ((run.delivered, run.recorded), j, chosen)
+        let exts = sink.exts.lock().unwrap().clone();
+        (((run.delivered, run.recorded), j, chosen), exts)
     }
 
     /// S3.5 part (c) (SEAM-16 §3.8 `output`, §3.15; SEAM-14 §3.16 INV-AUZ-36), in a `data-path` build without
@@ -2626,6 +2657,53 @@ mod derived_output {
             "a product sink names none"
         );
         assert_eq!(j.outcome, "EXT_CAPABILITY_DENIED");
+    }
+
+    /// S4.23 t5 slice 2 (nv-stx6's SEAM-16 ruling and nv-stx7's SEAM-14 ruling of 19 November 2026), through the real
+    /// feed and publication: a job under a PluginBinding publishes as that binding's extension, which the host's feed read
+    /// from the job's own record, never the sink's.
+    /// ALLOW: the bound output is published as (its binding, the release it pins, uid 0), and that job principal is the
+    /// job's namespace's: the same extension in another namespace or tenant is another principal, and never the bed's.
+    /// PRESERVE: a job under no binding record publishes as the sink's own extension (the bed is unchanged).
+    #[test]
+    fn s423s2_a_bound_output_is_published_as_its_bindings_extension() {
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        bind(&mem, &c, Some(BOUND_GRANT));
+        grant_row(&mem, c.scope(), BOUND_GRANT, bucket());
+        let (((delivered, _), j, _), exts) = run_product_exts(&mem, &c, None);
+        assert_eq!(delivered, 1, "published");
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        let bound = crate::exec::derived::ExtensionRef {
+            release_digest: RELEASE,
+            provider_uid: 0,
+            binding: [1; 16],
+        };
+        assert_eq!(exts, vec![Ok(bound)], "as the binding's own extension");
+        let mine = crate::exec::derived::job_principal(c.scope(), &bound).unwrap();
+        let mut other_ns = *c.scope();
+        other_ns.namespace = nv_stx_types::id::NamespaceId::from_bytes([0x4B; 16]).unwrap();
+        let mut other_tenant = *c.scope();
+        other_tenant.tenant = nv_stx_types::id::TenantId::from_bytes([9; 16]).unwrap();
+        assert_ne!(
+            crate::exec::derived::job_principal(&other_ns, &bound),
+            Some(mine)
+        );
+        assert_ne!(
+            crate::exec::derived::job_principal(&other_tenant, &bound),
+            Some(mine)
+        );
+        assert_ne!(
+            crate::exec::derived::job_principal(c.scope(), &host_ext()),
+            Some(mine),
+            "never the bed's principal"
+        );
+
+        // PRESERVE: no binding record: the sink's own extension
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        grant_row(&mem, c.scope(), HOST_GRANT, bucket());
+        let (((delivered, _), _, _), exts) = run_product_exts(&mem, &c, Some(HOST_GRANT));
+        assert_eq!(delivered, 1);
+        assert_eq!(exts, vec![Ok(host_ext())]);
     }
 }
 
@@ -3208,6 +3286,51 @@ mod s32_output_port {
             (Delivery::Delivered, ACK)
         );
         assert!(w.saw.lock().unwrap().is_empty());
+    }
+
+    /// S4.23 t5 slice 2 (nv-stx6's SEAM-16 condition 1): the job's binding record, as the feed read it, must pin the
+    /// release of the worker delivering it. DENY: a binding pinned to another release than the worker's: `begin_output`
+    /// and every staging are `EXT_CAPABILITY_DENIED`, no grant record is read and nothing is answered, so nothing can be
+    /// published. ALLOW: a binding pinning the worker's own release opens and answers its output under its own grant.
+    #[test]
+    fn s423s2_a_binding_pinned_to_another_release_than_its_worker_stages_nothing() {
+        let under = |release: [u8; 32]| {
+            let mut ev = event(5);
+            ev.binding = Some(Arc::new(crate::exec::binding_gate::Bound {
+                binding: [1; 16],
+                generation: 1,
+                release,
+                settings: None,
+                output: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                namespace: Some([0x41; 16]),
+            }));
+            ev
+        };
+        // DENY
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        let (d, o, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&under([0xE2; 32]), &feed);
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        assert!(out.is_none(), "nothing answered");
+        assert_eq!(
+            *w.saw.lock().unwrap(),
+            vec![(
+                Some(GRANT),
+                Err(ExtError::CapabilityDenied),
+                vec![
+                    Err(ExtError::CapabilityDenied),
+                    Err(ExtError::CapabilityDenied)
+                ]
+            )]
+        );
+        assert_eq!(feed.reads(), 0, "no grant record is read");
+        // ALLOW
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        let (d, o, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&under(DEV), &feed);
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        assert!(out == Some(output()), "the staged output is answered");
+        assert_eq!(feed.reads(), 2);
     }
 
     /// DENY (SEAM-16 owner's ruling Q1, INV-EXT-14): the grant is live at begin and then revoked, reissued at another
