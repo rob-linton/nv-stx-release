@@ -9296,9 +9296,9 @@ async fn s412b_b_a_member_read_failing_at_the_fd_limit_is_unverifiable_never_scr
             );
         }
     };
-    pass(1, (0, 0, 0, 0), "one hit, absorbed inside the store").await;
-    pass(2, (0, 1, 0, 0), "two hits, the retry failed too").await;
-    pass(0, (0, 0, 0, 0), "the fds freed").await;
+    Box::pin(pass(1, (0, 0, 0, 0), "one hit, absorbed inside the store")).await;
+    Box::pin(pass(2, (0, 1, 0, 0), "two hits, the retry failed too")).await;
+    Box::pin(pass(0, (0, 0, 0, 0), "the fds freed")).await;
 
     let get = engine(&bed, rows_copy(&md));
     assert!(get.set_record_opener(Arc::new(AadXorOpener)));
