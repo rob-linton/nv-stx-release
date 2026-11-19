@@ -850,21 +850,27 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
         "only with_metering writes the field"
     );
 
-    // the start: the host is built with `[billing] metering_enabled` through `metering_at_start`
+    // both starts: the host is built with `[billing] metering_enabled` through `metering_at_start` (S4.19: the
+    // product start too, so a product build honours the switch)
     let start: String = product_fns(include_str!("../../serve.rs"))
         .into_iter()
         .map(|(_, c)| c)
         .collect();
-    let new = start
-        .find("crate::exec::serve::ExecHost::new(")
-        .expect("the start builds the exec host");
-    let chain = &start[new..new + start[new..].find(';').unwrap()];
-    assert!(
-        chain.contains(
-            ".with_metering(crate::exec::route_put::metering_at_start(cfg.metering_enabled"
-        ),
-        "the start must build the host with metering_at_start(cfg.metering_enabled): {chain}"
-    );
+    for ctor in [
+        "crate::exec::serve::ExecHost::new(",
+        "crate::exec::serve::ExecHost::product(",
+    ] {
+        let new = start
+            .find(ctor)
+            .unwrap_or_else(|| panic!("the start builds the exec host with {ctor}"));
+        let chain = &start[new..new + start[new..].find(';').unwrap()];
+        assert!(
+            chain.contains(
+                ".with_metering(crate::exec::route_put::metering_at_start(cfg.metering_enabled"
+            ),
+            "{ctor}: the start must build the host with metering_at_start(cfg.metering_enabled): {chain}"
+        );
+    }
 }
 
 /// S6.27: both starts hand `drive_writers` to the exec host. Without it a product PUT never takes a drive plan

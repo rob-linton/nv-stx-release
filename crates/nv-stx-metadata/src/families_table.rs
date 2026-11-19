@@ -150,4 +150,5 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Infrastructure, 0x24, "DeleteMarkFloor", Plain, false, []),
     f!(Domain::Namespace, 0x1D, "HeldKeyMarker", Plain, false, [("bucket_id", Id), ("key", Esc)]),
     f!(Domain::Administrative, 0x2C, "SystemFirstGrant", Plain, false, []),
+    f!(Domain::Namespace, 0x64, "UsageDelta", QuotaScope, false, [("scope_kind", U8), ("scope_id", Id), ("dimension", U16), ("commit_id", Id)]),
 ];
