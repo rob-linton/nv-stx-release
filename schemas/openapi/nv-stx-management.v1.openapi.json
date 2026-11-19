@@ -1204,14 +1204,30 @@
             "additionalProperties": false,
             "properties": {
               "codec": { "enum": ["lz4"], "type": "string" },
-              "codec_version": { "maximum": 3, "minimum": 1, "type": "integer" },
+              "codec_version": {
+                "description": "3: the LZ4 frame with block and content checksums, the only form the built-in CP-010 writes.",
+                "enum": [3],
+                "type": "integer"
+              },
               "kind": { "enum": ["none", "selected"], "type": "string" },
               "provider": {
                 "additionalProperties": false,
                 "properties": {
-                  "package": { "pattern": "^pk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
-                  "release": { "pattern": "^rl_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
-                  "release_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+                  "package": {
+                    "description": "The built-in CP-010 provider's package, the only value accepted until OD-EXT-03 (nv_stx_types::profile::BUILTIN_CP010_PROVIDER).",
+                    "enum": ["pk_0j2xefwjqg1604ns0nhnnwjtf8"],
+                    "type": "string"
+                  },
+                  "release": {
+                    "description": "The built-in CP-010 provider's release, the only value accepted until OD-EXT-03.",
+                    "enum": ["rl_1z6w4e62p0t19bxw23merrnk47"],
+                    "type": "string"
+                  },
+                  "release_digest": {
+                    "description": "The built-in CP-010 provider's release digest, the only value accepted until OD-EXT-03.",
+                    "enum": ["sha256:7cd3a79e7da2adf14926672954b0ab3c2d859addd77540d991cae217d4538f64"],
+                    "type": "string"
+                  }
                 },
                 "required": ["package", "release", "release_digest"],
                 "type": "object"
