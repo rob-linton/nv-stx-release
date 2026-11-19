@@ -1066,7 +1066,7 @@ pub(super) fn ordered_commit_time<E>(ts: Result<Option<u64>, E>) -> Result<i64, 
 /// (S4.23 t5 slice 2) The extension a derived output is published as, which keys its job principal and names the
 /// release its grant must cover: for a job under a PluginBinding, that binding and its pinned release, as the host's feed
 /// read them from the job's own record (`OutputGrant::Binding`), with uid 0; for a job under none, the sink's own `host`.
-// SEAM-14 interim job principal (9 Nov ruling, uid 0 for bound jobs, 19 Nov): the slot uid a unit worker runs as is a
+// Interim job principal (SEAM-14 ruling of 9 Nov; uid 0 for bound jobs, 19 Nov): the slot uid a unit worker runs as is a
 // launch detail (its delivery is still checked per launch against that slot, INV-ID-58); (tenant, namespace, release,
 // binding) is the identity. A bound principal (binding ≠ 0, uid 0) never equals a bed one (binding 0, uid ≠ 0): the
 // bound path refuses an all-zero binding and the host path a uid 0 (nv-stx7's condition 1).
