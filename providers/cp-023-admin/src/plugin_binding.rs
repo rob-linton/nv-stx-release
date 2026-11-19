@@ -1,0 +1,328 @@
+//! S2.7 task 3 slice 1: CP-023's handler for the bucket owner's binding create (SEAM-17 route
+//! `POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings`, cluster authority, API-B29). The write is
+//! CP-019's: CP-023 forwards the inner `metadata.plugin_bindings.create` through the agent (SEAM-16 host method 0x0101
+//! `metadata.dispatch`), and storage parses and checks the body, mints the grant and the IDs, and runs the owner check,
+//! the replay, the pin and the one transaction (`nv-stx-storage` `scc_metadata::plugin_binding`).
+//!
+//! Order (each refusal forwards nothing, so nothing is committed):
+//! 1. The target chain is exactly `[tenant, namespace, bucket]`, and the dispatch carries what the agent fills (fields
+//!    3, 4, 9 and 14); anything else is malformed.
+//! 2. The caller is a principal of the target's own tenant; a system principal or another tenant's is the concealed
+//!    not-found (SEAM-14 owner nv-stx7's ruling: the owner decision is CP-019's, in the write's transaction, and every
+//!    refusal before it looks like an absent bucket).
+//! 3. No `If-Match` (`ERR_REVISION_CONFLICT`, 412: a create has no revision; the agent refuses it first).
+//! 4. The inner request carries the same `request_id`, chain, deadline and fields 4, 9 and 14, and the body verbatim.
+//!
+//! CP-019's 201 is answered as it is when it carries the binding's ETag and this namespace's T1 audit reference
+//! (INV-MGT-12); a 201 without them, CP-019's ambiguous commit and an unanswered forward are `ERR_OUTCOME_UNKNOWN`
+//! reconciled by the key fingerprint; any other answer (a concealed bucket, a pin refusal, a replay conflict) passes
+//! through.
+
+use nv_stx_errors::err;
+use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
+
+use crate::security_profile::{
+    Forwarded, MetadataForward, caller_of, outcome_unknown, refuse, unknown,
+};
+
+/// The inner operation CP-019 serves for CP-023.
+pub const INNER_OPERATION: &str = "metadata.plugin_bindings.create";
+
+/// The route's operation (SEAM-17 registry row).
+pub const OPERATION: &str = "namespaces.buckets.plugin_bindings.create";
+
+/// The `(tenant, namespace)` a `[tenant, namespace, bucket]` chain names, or `None` for any other chain.
+fn target_of(chain: &[ScopeRef]) -> Option<([u8; 16], [u8; 16])> {
+    let [t, n, b] = chain else { return None };
+    if t.kind != ScopeKind::Tenant as i32
+        || n.kind != ScopeKind::Namespace as i32
+        || b.kind != ScopeKind::Bucket as i32
+    {
+        return None;
+    }
+    let id = |s: &ScopeRef| {
+        <[u8; 16]>::try_from(s.id.as_slice())
+            .ok()
+            .filter(|i| *i != [0; 16])
+    };
+    id(b)?;
+    Some((id(t)?, id(n)?))
+}
+
+/// The public answer to CP-019's (module docs).
+fn answer(
+    r: DispatchResponse,
+    target: &([u8; 16], [u8; 16]),
+    id: &[u8; 16],
+    key_fingerprint: &[u8; 8],
+) -> DispatchResponse {
+    if r.status != 201 {
+        if outcome_unknown(&r) {
+            tracing::warn!(
+                "cp-023: CP-019's binding commit outcome is unknown; answered as outcome unknown"
+            );
+            return unknown(id, key_fingerprint);
+        }
+        return r;
+    }
+    // SEAM-17 INV-MGT-12: the write's T1 audit row, in this namespace, committed with it; anything else is not a success
+    if r.etag_revision.is_none() || dispatch::check_route_audit(&r, &target.0, &target.1).is_err() {
+        tracing::error!(
+            "cp-023: CP-019 answered 201 without the binding's ETag or this namespace's T1 audit reference"
+        );
+        return unknown(id, key_fingerprint);
+    }
+    r
+}
+
+/// Handles one binding create (module docs). `request` is the route's dispatch as the agent sent it.
+pub fn create(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
+    let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
+        // decode_request refuses it first; never reached
+        return DispatchResponse {
+            status: 400,
+            body: Vec::new(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        };
+    };
+    let (Some(target), Some((principal, fp))) =
+        (target_of(&request.target_chain), caller_of(request))
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, &id);
+    };
+    // SEAM-14 INV-AUZ-62: only a principal of the bucket's own tenant can own it; anyone else sees an absent bucket
+    let home = matches!(
+        principal.home,
+        nv_stx_types::principal::PrincipalHome::Tenant(t) if *t.as_bytes() == target.0
+    );
+    if !home {
+        tracing::info!("cp-023: binding create refused: the caller is not of the bucket's tenant");
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    }
+    if request.if_match.is_some() {
+        return refuse(err::ERR_REVISION_CONFLICT, &id);
+    }
+    // The SEAM-16 §3.19.5 inner hop: fields 4, 9 and 14 copied as-is (the agent checks them byte for byte), field 3
+    // unset (the provider adds no authority), the body verbatim (storage parses it)
+    let inner = DispatchRequest {
+        request_id: request.request_id.clone(),
+        operation: INNER_OPERATION.to_owned(),
+        target_chain: request.target_chain.clone(),
+        principal: request.principal.clone(),
+        if_match: None,
+        idempotency: request.idempotency.clone(),
+        body: request.body.clone(),
+        deadline_unix_ms: request.deadline_unix_ms,
+        principal_state_generation: request.principal_state_generation,
+        ..DispatchRequest::default()
+    };
+    match forward.forward(&inner) {
+        Forwarded::Answered(r) => answer(r, &target, &id, &fp),
+        Forwarded::NotSent => {
+            tracing::warn!("cp-023: binding create not forwarded; nothing committed");
+            refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id)
+        }
+        Forwarded::Unknown => {
+            tracing::warn!("cp-023: binding create forwarded with no answer; outcome unknown");
+            unknown(&id, &fp)
+        }
+    }
+}
+
+/// The problem code a refusal carries, for tests.
+#[cfg(test)]
+fn code_of(r: &DispatchResponse) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(&r.body)
+        .ok()?
+        .get("code")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    const RID: [u8; 16] = [0x41; 16];
+    const TENANT: [u8; 16] = [0x61; 16];
+    const OTHER_TENANT: [u8; 16] = [0x62; 16];
+    const NS: [u8; 16] = [0x81; 16];
+    const BK: [u8; 16] = [0x91; 16];
+    const CLUSTER: [u8; 16] = [0x0c; 16];
+    const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
+    const BODY: &str = r#"{"installation_id":"in_00000000000000000000000000","release_digest":"sha256:00","subscriptions":[]}"#;
+
+    fn cluster() -> dispatch::AuthorityScope {
+        dispatch::AuthorityScope {
+            kind: dispatch::AuthorityKind::Cluster as i32,
+            id: CLUSTER.to_vec(),
+        }
+    }
+
+    /// The caller as the agent fills field 4; `home` all zero stands for a system principal (empty home).
+    fn principal(home: [u8; 16]) -> dispatch::PrincipalContext {
+        dispatch::PrincipalContext {
+            principal_id: vec![0x5a; 16],
+            kind: dispatch::PrincipalKind::LocalUser as i32,
+            home_tenant_id: if home == [0; 16] {
+                Vec::new()
+            } else {
+                home.to_vec()
+            },
+            credential_id: vec![0x6c; 16],
+            credential_generation: 3,
+            authority: Some(cluster()),
+        }
+    }
+
+    fn chain(tenant: [u8; 16]) -> Vec<ScopeRef> {
+        vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: NS.to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Bucket as i32,
+                id: BK.to_vec(),
+            },
+        ]
+    }
+
+    fn request(home: [u8; 16], tenant: [u8; 16]) -> DispatchRequest {
+        DispatchRequest {
+            request_id: RID.to_vec(),
+            operation: OPERATION.into(),
+            target_chain: chain(tenant),
+            body: BODY.as_bytes().to_vec(),
+            deadline_unix_ms: 1_800_000_002_000,
+            authority: Some(cluster()),
+            principal: Some(principal(home)),
+            idempotency: Some(dispatch::IdempotencyBinding {
+                key_fingerprint: FP.to_vec(),
+                binding_digest: vec![0xd1; 32],
+                actor_key_digest: vec![0xa7; 32],
+            }),
+            principal_state_generation: 7,
+            ..DispatchRequest::default()
+        }
+    }
+
+    fn t1(tenant: [u8; 16]) -> Vec<u8> {
+        use nv_stx_telemetry::audit::proto::{
+            AuditRef, AuditStreamRef, OutboxPosition, ScopeKind as Tel, StreamKind, TelemetryScope,
+            audit_ref::Position,
+        };
+        prost::Message::encode_to_vec(&AuditRef {
+            stream: Some(AuditStreamRef {
+                scope: Some(TelemetryScope {
+                    kind: Tel::Namespace as i32,
+                    node_id: Vec::new(),
+                    tenant_id: tenant.to_vec(),
+                    namespace_id: NS.to_vec(),
+                }),
+                stream_kind: StreamKind::T1 as i32,
+                partition: vec![0, 0],
+            }),
+            event_id: vec![0xae; 16],
+            position: Some(Position::Outbox(OutboxPosition {
+                partition: 0,
+                commit_order: 9,
+            })),
+        })
+    }
+
+    /// A forward that records what it was sent and answers `answer`.
+    struct Fwd {
+        sent: RefCell<Vec<DispatchRequest>>,
+        answer: Option<DispatchResponse>,
+    }
+
+    impl MetadataForward for Fwd {
+        fn forward(&self, inner: &DispatchRequest) -> Forwarded {
+            self.sent.borrow_mut().push(inner.clone());
+            self.answer
+                .clone()
+                .map_or(Forwarded::Unknown, Forwarded::Answered)
+        }
+    }
+
+    fn created(tenant: [u8; 16]) -> DispatchResponse {
+        DispatchResponse {
+            status: 201,
+            body: br#"{"binding_id":"bd_x","generation":"1"}"#.to_vec(),
+            etag_revision: Some(1),
+            audit_ref: t1(tenant),
+        }
+    }
+
+    /// ALLOW: a principal of the bucket's own tenant is forwarded once, with the body verbatim, the inner operation,
+    /// no If-Match and no authority; CP-019's 201 with this namespace's T1 reference is answered as it is.
+    #[test]
+    fn the_buckets_tenant_is_forwarded_and_answered() {
+        let fwd = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(created(TENANT)),
+        };
+        let r = create(&request(TENANT, TENANT), &fwd);
+        assert_eq!(r.status, 201, "{:?}", code_of(&r));
+        assert_eq!(r.etag_revision, Some(1));
+        let sent = fwd.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].operation, INNER_OPERATION);
+        assert_eq!(sent[0].body, BODY.as_bytes());
+        assert!(sent[0].authority.is_none() && sent[0].if_match.is_none());
+        assert_eq!(sent[0].target_chain, chain(TENANT));
+    }
+
+    /// DENY (tenancy): a principal of another tenant naming this tenant's bucket is the concealed not-found, and
+    /// nothing is forwarded; so is a system principal (no home tenant).
+    #[test]
+    fn another_tenants_principal_is_concealed_and_nothing_is_forwarded() {
+        for home in [OTHER_TENANT, [0; 16]] {
+            let fwd = Fwd {
+                sent: RefCell::new(vec![]),
+                answer: Some(created(TENANT)),
+            };
+            let r = create(&request(home, TENANT), &fwd);
+            assert_eq!(r.status, 404);
+            assert!(fwd.sent.borrow().is_empty());
+        }
+    }
+
+    /// DENY: an If-Match, a chain that is not `[tenant, namespace, bucket]` and a 201 without this namespace's T1
+    /// reference (another tenant's stream) are refused; the first two forward nothing.
+    #[test]
+    fn if_match_a_short_chain_and_a_foreign_audit_ref_are_refused() {
+        let fwd = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(created(TENANT)),
+        };
+        let mut r = request(TENANT, TENANT);
+        r.if_match = Some(1);
+        assert_eq!(create(&r, &fwd).status, 412);
+        let mut r = request(TENANT, TENANT);
+        r.target_chain.pop();
+        assert_eq!(create(&r, &fwd).status, 400);
+        assert!(fwd.sent.borrow().is_empty());
+        let foreign = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(created(OTHER_TENANT)),
+        };
+        let a = create(&request(TENANT, TENANT), &foreign);
+        assert_ne!(a.status, 201);
+        assert_eq!(code_of(&a).as_deref(), Some("outcome_unknown"));
+    }
+}

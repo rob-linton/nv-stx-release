@@ -45,6 +45,12 @@ fn scope(ctx: &RequestContext) -> MetadataScope {
 
 /// Stores `bucket`'s limits document with `logical_total_bytes` at `ceiling` (as PutBucketLimits writes it).
 pub(crate) fn seed_limit(md: &Mem, ctx: &RequestContext, bucket: BucketId, ceiling: LimitValue) {
+    let (k, body) = limit_row(ctx, bucket, ceiling);
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+}
+
+/// `bucket`'s limits document row (key, body) with `logical_total_bytes` at `ceiling`.
+fn limit_row(ctx: &RequestContext, bucket: BucketId, ceiling: LimitValue) -> (Vec<u8>, Vec<u8>) {
     let doc = BucketLimitsDocument {
         bucket: bucket.as_bytes().to_vec(),
         limits_generation: 1,
@@ -58,7 +64,7 @@ pub(crate) fn seed_limit(md: &Mem, ctx: &RequestContext, bucket: BucketId, ceili
     let mut body = Vec::new();
     doc.encode_body(&mut body).unwrap();
     let k = BucketLimitsKey { bucket }.encode(&scope(ctx)).unwrap();
-    md.0.lock().unwrap().rows.insert(k, (body, 1));
+    (k, body)
 }
 
 /// The bucket's shard (committed, reserved), if any.
@@ -84,13 +90,19 @@ fn family(k: &[u8]) -> &'static str {
     validate_key(k).unwrap().1.name
 }
 
-/// Rows of the two quota families (QuotaReservation 0x60, UsageCounterShard 0x61).
+/// Rows of the quota families (QuotaReservation 0x60, UsageCounterShard 0x61 and (S4.19 metering-on follow-up)
+/// UsageDelta 0x64).
 fn quota_rows(md: &Mem) -> usize {
     md.0.lock()
         .unwrap()
         .rows
         .keys()
-        .filter(|k| matches!(family(k), "QuotaReservation" | "UsageCounterShard"))
+        .filter(|k| {
+            matches!(
+                family(k),
+                "QuotaReservation" | "UsageCounterShard" | "UsageDelta"
+            )
+        })
         .count()
 }
 
@@ -657,6 +669,7 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             withdraw_ids: &[],
             withdraw_chunks: &[],
             removed_event_id: None,
+            metered: false,
         },
     ));
     assert!(out.is_ok(), "{out:?}");
@@ -746,4 +759,1098 @@ fn s419b_a_configured_tenant_or_namespace_limit_changes_no_w1_decision() {
     assert_eq!(w1(&md, &ctx, &c, RES, 0, false).unwrap(), None);
     publish(&md, &ctx, &c, None).unwrap();
     assert_eq!(quota_rows(&md), 0);
+}
+
+// ---- S4.19 PR-A: metered unlimited counting (XO rulings of 18 November 2026; SEAM-21 owner nv-stx8's conditions) ----
+
+// the node's metering switch, as storage passes it
+use nv_stx_kernel::resources::metering::Metering;
+use nv_stx_metadata::records::quota::{COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN};
+
+/// A metered publication of `c` (metering on, its own `metering.evidence` event ID), carrying W1's decision `q`.
+fn publish_on(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    q: Option<QuotaCommit>,
+) -> Result<PublishOutcome, NvStxError> {
+    let mut r = c.req(ctx);
+    r.quota = q;
+    r.metering_event_id =
+        Some(nv_stx_types::id::OutboxEventId::from_bytes(*c.commit.as_bytes()).unwrap());
+    block_on(crate::pipeline::publication::publish_metered(
+        md,
+        &r,
+        Metering::Enabled,
+    ))
+    .map(|(o, _)| o)
+}
+
+/// W1 then a metered publication, as storage's PUT arm runs them with metering on.
+fn put_on(md: &Mem, ctx: &RequestContext, c: &Case, id: [u8; 16]) -> Option<QuotaCommit> {
+    let q = w1(md, ctx, c, id, 0, false).unwrap();
+    publish_on(md, ctx, c, q).unwrap();
+    q
+}
+
+/// A DELETE of `c`'s key with commit `[commit; 16]` and the metering switch `metered`.
+fn delete_of(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    commit: u8,
+    metered: bool,
+) -> Result<(), NvStxError> {
+    use crate::pipeline::delete::{DeleteRequest, delete_current};
+    block_on(delete_current(
+        md,
+        &DeleteRequest {
+            ctx,
+            bucket: c.put.bucket,
+            key: &c.put.key,
+            generation: c.put.generation,
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x01; 16])
+                .unwrap(),
+            now_ns: 1_762_000_000_000_000_000,
+            versioning: None,
+            marker_generation: None,
+            bypass_governance: false,
+            withdraw: &[],
+            withdraw_ids: &[],
+            withdraw_chunks: &[],
+            removed_event_id: None,
+            metered,
+        },
+    ))
+    .map(drop)
+}
+
+/// Every `logical_total_bytes` shard of `bucket` present, as (shard, committed, coverage, sealed).
+fn shards_of(md: &Mem, ctx: &RequestContext, bucket: BucketId) -> Vec<(u16, i64, u32, bool)> {
+    (0..64u16)
+        .filter_map(|s| {
+            read::<UsageCounterShard>(
+                md,
+                ctx,
+                &UsageCounterShardKey {
+                    bucket,
+                    dimension: DIMENSION,
+                    shard: s,
+                },
+            )
+            .map(|v| (s, v.record.committed, v.record.coverage, v.record.sealed))
+        })
+        .collect()
+}
+
+/// (S4.19 metering-on follow-up) Every UsageDelta `0x64` row of `bucket`, as (commit, delta), in key order.
+pub(crate) fn deltas_of(md: &Mem, ctx: &RequestContext, bucket: BucketId) -> Vec<(CommitId, i64)> {
+    let r = ScopedRange::<UsageDelta>::bucket_deltas(&bucket)
+        .bounds(&scope(ctx))
+        .unwrap();
+    md.0.lock()
+        .unwrap()
+        .rows
+        .range(r.start..r.end)
+        .map(|(_, (body, _))| {
+            let d =
+                <UsageDelta as Record>::decode_body(body, <UsageDelta as Record>::SCHEMA_VERSION)
+                    .unwrap();
+            (
+                CommitId::from_bytes(d.commit_id.as_slice().try_into().unwrap()).unwrap(),
+                d.delta,
+            )
+        })
+        .collect()
+}
+
+/// `bucket`'s usage: Σ committed over every shard plus (S4.19 metering-on follow-up) Σ of its unfolded deltas.
+fn sum_of(md: &Mem, ctx: &RequestContext, bucket: BucketId) -> i64 {
+    shards_of(md, ctx, bucket).iter().map(|s| s.1).sum::<i64>()
+        + deltas_of(md, ctx, bucket).iter().map(|d| d.1).sum::<i64>()
+}
+
+/// Stores shard `shard` of `bucket` as given (a bucket created with metering on has shard 0 with coverage 1).
+fn plant_shard(
+    md: &Mem,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    shard: u16,
+    committed: i64,
+    coverage: u32,
+) {
+    let body = UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        shard: u32::from(shard),
+        committed,
+        coverage,
+        ..UsageCounterShard::default()
+    };
+    let mut b = Vec::new();
+    body.encode_body(&mut b).unwrap();
+    let k = UsageCounterShardKey {
+        bucket,
+        dimension: DIMENSION,
+        shard,
+    }
+    .encode(&scope(ctx))
+    .unwrap();
+    md.0.lock().unwrap().rows.insert(k, (b, 1));
+}
+
+/// An unlimited bucket (the shared fixture's, unversioned, Active), no limits document.
+fn unlimited() -> (Mem, std::sync::Arc<RequestContext>, BucketId) {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Active);
+    (md, ctx, bucket_ctx().bucket)
+}
+
+/// S4.19 PR-A ALLOW: with metering on, an unlimited bucket's PUT reserves nothing at W1 and is counted once at W6
+/// ((metering-on follow-up) as its commit's own UsageDelta row, no shard written); the replay of the committed PUT is
+/// refused before E8 and counts nothing twice; a DELETE (commit 0xD0.., shard 0) frees the bytes once: its own shard
+/// goes negative against the deltas, the bucket's sum is exactly 0.
+#[test]
+fn s419a_metered_unlimited_put_counts_once_and_delete_frees_once() {
+    let (md, ctx, b) = unlimited();
+    let c = Case::new(0x11, 0x61, &[60]);
+    assert_eq!(put_on(&md, &ctx, &c, RES), None, "W1 reserves nothing");
+    assert_eq!(shards_of(&md, &ctx, b), vec![], "growth writes no shard");
+    assert_eq!(deltas_of(&md, &ctx, b), vec![(c.commit, 60)]);
+    assert!(publish_on(&md, &ctx, &c, None).is_err());
+    assert_eq!(sum_of(&md, &ctx, b), 60, "a replay never counts twice");
+    // an overwrite counts its net change only
+    let c2 = Case::new(0x12, 0x62, &[100]);
+    put_on(&md, &ctx, &c2, [0x52; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 100);
+    assert_eq!(
+        deltas_of(&md, &ctx, b),
+        vec![(c.commit, 60), (c2.commit, 40)]
+    );
+    delete_of(&md, &ctx, &c2, 0xD0, true).unwrap();
+    assert_eq!(metered_shard(CommitId::from_bytes([0xD0; 16]).unwrap()), 0);
+    assert_eq!(sum_of(&md, &ctx, b), 0, "the DELETE freed the bytes once");
+    assert!(shards_of(&md, &ctx, b).iter().any(|s| s.1 < 0));
+    assert_eq!(
+        quota_rows(&md),
+        shards_of(&md, &ctx, b).len() + deltas_of(&md, &ctx, b).len(),
+        "no reservation"
+    );
+}
+
+/// S4.19 PR-A DENY (the D36 perf directive, XO ruling Q1): with metering off, an unlimited bucket's PUT and DELETE
+/// write no UsageCounterShard `0x61` row and read none but the one today's DELETE already reads (shard 0, the limited
+/// path's `free_in`), and read the limits document only at W1, as before.
+#[test]
+fn s419a_metering_off_writes_no_usage_row_for_an_unlimited_bucket() {
+    let (md, ctx, b) = unlimited();
+    let c = Case::new(0x11, 0x61, &[60]);
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    assert_eq!(q, None);
+    publish(&md, &ctx, &c, q).unwrap();
+    delete_of(&md, &ctx, &c, 0xD3, false).unwrap();
+    assert_eq!(quota_rows(&md), 0, "no 0x61 or 0x60 row");
+    let s = md.0.lock().unwrap();
+    let written: usize = s
+        .applied
+        .iter()
+        .flatten()
+        .filter(|(k, _)| family(k) == "UsageCounterShard")
+        .count();
+    assert_eq!(written, 0, "no 0x61 write in any commit");
+    let shard0 = shard_key(b).encode(&scope(&ctx)).unwrap();
+    for (k, n) in &s.reads_of {
+        match family(k) {
+            "UsageCounterShard" => {
+                assert_eq!(k, &shard0, "only the DELETE's existing shard-0 read");
+                assert_eq!(*n, 1);
+            }
+            "BucketConfigDocument" => assert_eq!(*n, 1, "W1's one limits read"),
+            _ => {}
+        }
+    }
+}
+
+/// S4.19 PR-A DENY (SEAM-21 owner nv-stx8's condition (a)): a bucket whose `logical_total_bytes` is explicitly
+/// `Disabled` stays uncounted with metering on: no row at W6 or at DELETE. ALLOW pair: `UnlimitedWithinParent` is
+/// counted.
+#[test]
+fn s419a_a_disabled_bucket_stays_uncounted_and_uwp_is_counted() {
+    let (md, ctx, b) = unlimited();
+    seed_limit(&md, &ctx, b, LimitValue::Disabled);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put_on(&md, &ctx, &c, RES);
+    delete_of(&md, &ctx, &c, 0xD0, true).unwrap();
+    assert_eq!(quota_rows(&md), 0);
+    let (md, ctx, b) = unlimited();
+    seed_limit(&md, &ctx, b, LimitValue::UnlimitedWithinParent);
+    put_on(&md, &ctx, &c, RES);
+    assert_eq!(sum_of(&md, &ctx, b), 60);
+}
+
+/// S4.19 PR-A PRESERVE (limited path unchanged): with `Max(100)` a metered PUT, overwrite and DELETE move shard 0
+/// exactly as with metering off, and no other shard is ever written.
+#[test]
+fn s419a_a_limited_bucket_counts_the_same_with_metering_on() {
+    let run = |on: bool| {
+        let (md, ctx, b) = limited(100);
+        let c = Case::new(0x11, 0x61, &[60]);
+        let c2 = Case::new(0x12, 0x62, &[30]);
+        if on {
+            put_on(&md, &ctx, &c, RES);
+            put_on(&md, &ctx, &c2, [0x52; 16]);
+            delete_of(&md, &ctx, &c2, 0xD5, true).unwrap();
+        } else {
+            put(&md, &ctx, &c, RES);
+            put(&md, &ctx, &c2, [0x52; 16]);
+            delete_of(&md, &ctx, &c2, 0xD5, false).unwrap();
+        }
+        shards_of(&md, &ctx, b)
+    };
+    assert_eq!(run(true), run(false));
+    assert_eq!(run(true), vec![(0, 0, COVERAGE_UNKNOWN, false)]);
+}
+
+/// S4.19 PR-A (the fold's other half): a metered PUT whose W1 saw an unlimited bucket, published after a limit was set
+/// (the limits document seen by its publication) counts on shard 0, never on a shard the limited path does not read.
+/// (Metering-on follow-up, C2) one that meets a sealed shard (the fold landed after its snapshot) writes its own
+/// UsageDelta row and no shard: every reader, the limited path included, counts it; the bucket's total stays whole.
+#[test]
+fn s419a_a_metered_write_after_a_limit_counts_on_shard_zero() {
+    let (md, ctx, b) = unlimited();
+    let c = Case::new(0x11, 0x61, &[60]);
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    seed_limit(&md, &ctx, b, LimitValue::Max(1000));
+    publish_on(&md, &ctx, &c, q).unwrap();
+    assert_eq!(
+        shards_of(&md, &ctx, b),
+        vec![(0, 60, COVERAGE_UNKNOWN, false)]
+    );
+    // a sealed shard (the fold landed after this transaction's snapshot; no limits document seen)
+    let (md, ctx, b) = unlimited();
+    let sealed = UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: b.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        shard: 1,
+        sealed: true,
+        ..UsageCounterShard::default()
+    };
+    let mut body = Vec::new();
+    sealed.encode_body(&mut body).unwrap();
+    let k = metered_key(b, c.commit).encode(&scope(&ctx)).unwrap();
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+    put_on(&md, &ctx, &c, RES);
+    let got = shards_of(&md, &ctx, b);
+    assert_eq!(
+        got,
+        vec![(1, 0, COVERAGE_UNKNOWN, true)],
+        "no shard written"
+    );
+    assert_eq!(deltas_of(&md, &ctx, b), vec![(c.commit, 60)]);
+    assert_eq!(sum_of(&md, &ctx, b), 60);
+}
+
+/// S4.19 PR-A (nv-stx8 condition (d)): a DELETE freeing more than an unlimited bucket's counters hold (bytes stored
+/// while metering was off) never takes the sum below zero: it frees only what was counted, the sum lands on 0, and
+/// shard 0's coverage SINCE_CREATE is dropped (the bucket now reads uncounted, never silently exact). ALLOW pair: a
+/// free within the sum on another shard leaves coverage as it was.
+#[test]
+fn s419a_a_free_past_the_sum_stops_at_zero_and_drops_coverage() {
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    // counted: 10 bytes (shard 1); uncounted: 60 bytes published with metering off
+    put_on(&md, &ctx, &case_at(0x12, b"k", 10), [0x52; 16]);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put(&md, &ctx, &c, RES);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    // the counted key freed within the sum on another shard: coverage kept
+    let k = case_at(0x12, b"k", 10);
+    delete_of(&md, &ctx, &k, 0xD3, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0],
+        (0, 0, COVERAGE_SINCE_CREATE, false)
+    );
+    // the uncounted 60 bytes: freed past the sum
+    delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_UNKNOWN,
+        "coverage dropped"
+    );
+}
+
+/// S4.19 PR-A, H1 scenario (A): the fixture of [`s419a_a_free_past_the_sum_stops_at_zero_and_drops_coverage`] with
+/// the two DELETEs in the other order. The uncounted 60 bytes go first (commit 0xD4, shard 4: only the 10 counted bytes
+/// are freed, coverage dropped); then the counted 10 bytes on shard 2 ((metering-on follow-up) their growth is a
+/// UsageDelta row the first free already offset). Before H1 that second free saw only its own shard and took the sum to -10. Now both DELETEs succeed and the sum
+/// never goes below zero.
+#[test]
+fn s419a_h1_a_an_uncounted_delete_first_never_takes_the_sum_below_zero() {
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    let k = case_at(0x12, b"k", 10);
+    assert_eq!(metered_shard(k.commit), 2);
+    put_on(&md, &ctx, &k, [0x52; 16]);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put(&md, &ctx, &c, RES);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_UNKNOWN,
+        "coverage dropped"
+    );
+    assert_eq!(metered_shard(CommitId::from_bytes([0xD2; 16]).unwrap()), 2);
+    delete_of(&md, &ctx, &k, 0xD2, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+    assert_eq!(shards_of(&md, &ctx, b)[0].2, COVERAGE_UNKNOWN);
+}
+
+/// S4.19 PR-A, H1 scenario (B): an unlimited bucket holding uncounted bytes (60 published with metering off) and 10
+/// counted ones is overwritten by a smaller object with metering on (d = 20 - 60 = -40): the overwrite is a decrement,
+/// so it frees only the 10 counted bytes and drops coverage; the sum stays at zero and nothing is refused. Before H1
+/// the overwrite wrote -40 on its own shard. The bucket keeps working: its DELETE succeeds at zero and growth counts.
+#[test]
+fn s419a_h1_b_a_smaller_overwrite_of_uncounted_bytes_never_takes_the_sum_below_zero() {
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    put_on(&md, &ctx, &case_at(0x14, b"k", 10), [0x54; 16]);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put(&md, &ctx, &c, RES);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    let c2 = Case::new(0x12, 0x63, &[20]);
+    put_on(&md, &ctx, &c2, [0x55; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_UNKNOWN,
+        "coverage dropped"
+    );
+    delete_of(&md, &ctx, &c2, 0xD5, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+    put_on(&md, &ctx, &case_at(0x15, b"j", 7), [0x56; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 7, "growth still counts");
+}
+
+/// The H1 (C) store: an unlimited bucket with no coverage row, 10 counted bytes at "k" (a UsageDelta row) and 60 uncounted
+/// bytes at the shared key (published with metering off), as (store, context, bucket, counted case, uncounted case).
+fn race_fixture() -> (Mem, std::sync::Arc<RequestContext>, BucketId, Case, Case) {
+    let (md, ctx, b) = unlimited();
+    let k = case_at(0x12, b"k", 10);
+    put_on(&md, &ctx, &k, [0x52; 16]);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put(&md, &ctx, &c, RES);
+    (md, ctx, b, k, c)
+}
+
+/// S4.19 PR-A, H1 scenario (C): two concurrent DELETEs on two shards that do not exist yet. Y (the uncounted 60 bytes,
+/// commit 0xD5, shard 5) and X (the counted 10 bytes, commit 0xD3, shard 3) both start from the sum 10. Y runs on a twin
+/// of the store; its counter write (shard 5 = -10) lands on the real store between X's reads and X's commit (the
+/// double's `before_commit`, with locked reads checked at commit as CP-019's pessimistic locks behave). X read shard 5
+/// locked while absent, so its commit conflicts and the retry sees Y's write: X frees nothing more and the sum stays at
+/// 0. Before H1, X locked only the shards present, committed shard 3 = -10 beside Y's -10, and the sum went to -10.
+#[test]
+fn s419a_h1_c_two_concurrent_deletes_on_absent_shards_never_take_the_sum_below_zero() {
+    use crate::pipeline::publication::tests::Rows;
+    let (twin, tctx, tb, _, y) = race_fixture();
+    delete_of(&twin, &tctx, &y, 0xD5, true).unwrap();
+    assert_eq!(sum_of(&twin, &tctx, tb), 0);
+    let y_rows: Vec<(Vec<u8>, Vec<u8>)> = twin
+        .0
+        .lock()
+        .unwrap()
+        .applied
+        .last()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| family(k) == "UsageCounterShard")
+        .cloned()
+        .collect();
+    assert_eq!(y_rows.len(), 1, "Y writes its own shard 5 only");
+    let (md, ctx, b, x, _) = race_fixture();
+    assert!(shards_of(&md, &ctx, b).iter().all(|s| s.0 != 3 && s.0 != 5));
+    let first = {
+        let mut s = md.0.lock().unwrap();
+        s.locked_reads_conflict = true;
+        let first = s.commits + 1;
+        let mut pending = Some(y_rows);
+        s.before_commit = Some(Box::new(move |n: usize, rows: &mut Rows| {
+            if n == first
+                && let Some(ys) = pending.take()
+            {
+                for (key, body) in ys {
+                    let rev = rows.get(&key).map_or(1, |(_, r)| r + 1);
+                    rows.insert(key, (body, rev));
+                }
+            }
+        }));
+        first
+    };
+    delete_of(&md, &ctx, &x, 0xD3, true).unwrap();
+    assert!(
+        md.0.lock().unwrap().commits > first,
+        "X's first commit conflicted on the shard Y wrote and was retried"
+    );
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+}
+
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3) (e) ALLOW, with (a): a metered bucket (shard 0 coverage
+/// SINCE_CREATE) holding 60 bytes published while metering was off. Their metered DELETE succeeds, the sum stays at 0
+/// and coverage drops to partial. Counted writes and frees after that never bring SINCE_CREATE back (coverage drops one
+/// way). The bucket still takes a limit: with `Max(100)` set, a 30-byte PUT is reserved, published and counted on shard
+/// 0, and an 80-byte one is refused `ADM_QUOTA_EXCEEDED` at W1.
+#[test]
+fn s419a_e_an_uncounted_delete_succeeds_at_zero_partial_and_the_bucket_still_takes_a_limit() {
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put(&md, &ctx, &c, RES);
+    assert_eq!(sum_of(&md, &ctx, b), 0, "published with metering off");
+    delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_UNKNOWN,
+        "coverage partial"
+    );
+    // (a) one way: a counted PUT and its DELETE (both within the sum) leave coverage partial
+    let k = case_at(0x12, b"k", 10);
+    put_on(&md, &ctx, &k, [0x52; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    delete_of(&md, &ctx, &k, 0xD2, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+    assert!(
+        shards_of(&md, &ctx, b)
+            .iter()
+            .all(|s| s.2 != COVERAGE_SINCE_CREATE),
+        "{:?}",
+        shards_of(&md, &ctx, b)
+    );
+    // the bucket still takes a limit, and the limited path counts and refuses as before
+    seed_limit(&md, &ctx, b, LimitValue::Max(100));
+    let fits = case_at(0x13, b"fits", 30);
+    assert_eq!(
+        put_on(&md, &ctx, &fits, [0x53; 16]),
+        Some(reserved([0x53; 16], 30, 100))
+    );
+    assert_eq!(shard(&md, &ctx, b), Some((30, 0)));
+    let over = case_at(0x14, b"over", 80);
+    let e = w1(&md, &ctx, &over, [0x54; 16], 0, false).unwrap_err();
+    assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
+}
+
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3): a negative sum found by a metered DELETE (a legacy or corrupt
+/// counter) is repaired to 0 in the DELETE's own transaction and the bucket marked uncounted, never refused and never
+/// left below zero. DENY half: a counted bucket (coverage SINCE_CREATE) loses its exact count. PRESERVE half: an already
+/// uncounted bucket is repaired the same way and stays uncounted.
+#[test]
+fn s419a_e_a_negative_sum_found_by_a_delete_is_repaired_to_zero_and_uncounted() {
+    for coverage in [COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN] {
+        let (md, ctx, b) = unlimited();
+        plant_shard(&md, &ctx, b, 0, 0, coverage);
+        plant_shard(&md, &ctx, b, 6, -9, COVERAGE_UNKNOWN);
+        let c = Case::new(0x11, 0x61, &[60]);
+        put(&md, &ctx, &c, RES);
+        assert_eq!(sum_of(&md, &ctx, b), -9);
+        delete_of(&md, &ctx, &c, 0xD4, true).unwrap();
+        assert_eq!(sum_of(&md, &ctx, b), 0, "repaired to zero ({coverage})");
+        assert_eq!(
+            shards_of(&md, &ctx, b)[0].2,
+            COVERAGE_UNKNOWN,
+            "uncounted ({coverage})"
+        );
+    }
+}
+
+/// S4.19 PR-A, SEAM-21 owner nv-stx8's amended (3) (c). DENY: a DELETE whose locked counter-shard read conflicts on
+/// every attempt (another transaction holds an absent shard's lock) is retried within the bounded budget
+/// ([`PUBLISH_CONFLICT_RETRIES`]) and ends `IO_PUBLISH_CONFLICT` (kind overloaded, retry backoff, effect none: S3 503
+/// SlowDown) with no commit and nothing written: the object is never removed without its decrement. ALLOW: a counter
+/// write landing between the DELETE's locked reads and its commit (a concurrent counted write on that absent shard)
+/// conflicts the commit; the retry re-reads the sum and commits the emptied head and the decrement in ONE
+/// transaction.
+#[test]
+fn s419a_c_a_counter_conflict_on_delete_retries_then_slows_down_never_deleting_without_the_decrement()
+ {
+    use crate::pipeline::publication::tests::Rows;
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    let k = case_at(0x12, b"k", 10);
+    put_on(&md, &ctx, &k, [0x52; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    let shard5 = UsageCounterShardKey {
+        bucket: b,
+        dimension: DIMENSION,
+        shard: 5,
+    }
+    .encode(&scope(&ctx))
+    .unwrap();
+    let (rows, begins, commits) = {
+        let mut s = md.0.lock().unwrap();
+        s.held.insert(shard5.clone());
+        (s.rows.clone(), s.begins, s.commits)
+    };
+    let e = delete_of(&md, &ctx, &k, 0xD3, true).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+    assert_eq!(e.kind(), nv_stx_errors::ErrorKind::Overloaded);
+    assert_eq!(e.retry(), nv_stx_errors::RetryClass::Backoff);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::None);
+    {
+        let mut s = md.0.lock().unwrap();
+        assert_eq!(
+            s.begins - begins,
+            usize::try_from(PUBLISH_CONFLICT_RETRIES).unwrap() + 1,
+            "bounded retries"
+        );
+        assert_eq!(s.commits, commits, "no attempt reached its commit");
+        assert_eq!(s.rows, rows, "nothing removed, nothing freed");
+        s.held.remove(&shard5);
+    }
+    // ALLOW: the holder lets go; a counted write of 4 bytes on shard 5 lands between the reads and the first commit
+    let mut body = Vec::new();
+    UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: b.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        shard: 5,
+        committed: 4,
+        ..UsageCounterShard::default()
+    }
+    .encode_body(&mut body)
+    .unwrap();
+    let first = {
+        let mut s = md.0.lock().unwrap();
+        s.locked_reads_conflict = true;
+        let first = s.commits + 1;
+        let mut pending = Some((shard5, body));
+        s.before_commit = Some(Box::new(move |n: usize, rows: &mut Rows| {
+            if n == first
+                && let Some((key, body)) = pending.take()
+            {
+                rows.insert(key, (body, 1));
+            }
+        }));
+        first
+    };
+    delete_of(&md, &ctx, &k, 0xD3, true).unwrap();
+    let s = md.0.lock().unwrap();
+    assert_eq!(s.commits, first + 1, "one conflicted commit, one retry");
+    let families: Vec<&str> = s
+        .applied
+        .last()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| family(k))
+        .collect();
+    assert!(
+        families.contains(&"ObjectHead") && families.contains(&"UsageCounterShard"),
+        "the emptied head and the decrement commit together: {families:?}"
+    );
+    drop(s);
+    assert!(
+        read::<ObjectHead>(
+            &md,
+            &ctx,
+            &ObjectHeadKey {
+                bucket: b,
+                key: k.put.key.clone()
+            }
+        )
+        .is_some_and(|h| h.record.current.is_empty())
+    );
+    assert_eq!(
+        sum_of(&md, &ctx, b),
+        4,
+        "10 + 4 - 10: the retry re-read the sum"
+    );
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_SINCE_CREATE,
+        "no clamp"
+    );
+}
+
+/// S4.19 PR-A, MED-3 (rolling upgrade): a limited bucket's PUT and DELETE with metering off write every shard as v1,
+/// body bytes equal to the v1 writer's (the oracle: the proto3 wire hand-encoded from `usage-counter-shard.v1.proto`
+/// for the emptied shard 0, and the v1 reader's rules for every write). v2 appears only with a v2 field: a metered
+/// unlimited bucket's positive shard is still v1, its negative one (a DELETE on another shard) is v2.
+#[test]
+fn s419a_med3_shards_are_written_as_v1_unless_a_v2_field_is_set() {
+    use nv_stx_metadata::records::quota::{
+        USAGE_COUNTER_SHARD_SCHEMA_V1, USAGE_COUNTER_SHARD_SCHEMA_VERSION,
+    };
+    let (md, ctx, b) = limited(100);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put(&md, &ctx, &c, RES);
+    delete_of(&md, &ctx, &c, 0xD5, false).unwrap();
+    let written: Vec<Vec<u8>> =
+        md.0.lock()
+            .unwrap()
+            .applied
+            .iter()
+            .flatten()
+            .filter(|(k, _)| family(k) == "UsageCounterShard")
+            .map(|(_, body)| body.clone())
+            .collect();
+    assert_eq!(written.len(), 3, "W1, E8 and the DELETE each write shard 0");
+    for body in &written {
+        let s = <UsageCounterShard as Record>::decode_body(body, USAGE_COUNTER_SHARD_SCHEMA_V1)
+            .unwrap();
+        assert_eq!(
+            <UsageCounterShard as Record>::schema_version(&s),
+            USAGE_COUNTER_SHARD_SCHEMA_V1
+        );
+    }
+    let mut v1 = vec![0x08, 0x04, 0x12, 0x10];
+    v1.extend_from_slice(b.as_bytes());
+    v1.extend_from_slice(&[0x18, 0x04]);
+    assert_eq!(written.last().unwrap(), &v1, "the emptied shard 0, as v1");
+    // metering on, unlimited: the PUT's +60 is its UsageDelta row; the fold moves it to shard 0 (+60, v1); the DELETE
+    // (commit 0xD1.., shard 1) holds -60 (v2)
+    let (md, ctx, b) = unlimited();
+    let c = Case::new(0x11, 0x61, &[60]);
+    put_on(&md, &ctx, &c, RES);
+    assert_eq!(deltas_of(&md, &ctx, b), vec![(c.commit, 60)]);
+    assert_eq!(fold(&md, &ctx, 0xF1).folded, 1);
+    assert_eq!(metered_shard(CommitId::from_bytes([0xD1; 16]).unwrap()), 1);
+    delete_of(&md, &ctx, &c, 0xD1, true).unwrap();
+    let version = |shard: u16| {
+        let s = read::<UsageCounterShard>(
+            &md,
+            &ctx,
+            &UsageCounterShardKey {
+                bucket: b,
+                dimension: DIMENSION,
+                shard,
+            },
+        )
+        .unwrap();
+        <UsageCounterShard as Record>::schema_version(&s.record)
+    };
+    assert_eq!(version(0), USAGE_COUNTER_SHARD_SCHEMA_V1, "the fold's +60");
+    assert_eq!(
+        version(1),
+        USAGE_COUNTER_SHARD_SCHEMA_VERSION,
+        "the DELETE's -60"
+    );
+    assert_eq!(sum_of(&md, &ctx, b), 0);
+}
+
+/// S4.19 PR-A ALLOW: with metering on, an unlimited bucket's multipart Complete counts the assembled length once
+/// ((metering-on follow-up) as its commit's own UsageDelta row, no shard written); DENY pair: with metering off it
+/// writes no usage row.
+#[test]
+fn s419a_a_metered_complete_counts_the_assembly() {
+    use crate::pipeline::multipart::MIN_PART_SIZE;
+    use crate::pipeline::multipart::tests::{E1, E2, complete, complete_metered, two_parts};
+    use crate::pipeline::publication::tests::KEY;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let b = bucket_ctx().bucket;
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    assert_eq!(quota_rows(&md), 0, "metering off: no usage row");
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    complete_metered(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    let len = i64::try_from(MIN_PART_SIZE + 7).unwrap();
+    assert_eq!(shards_of(&md, &ctx, b), vec![]);
+    assert_eq!(
+        deltas_of(&md, &ctx, b),
+        vec![(CommitId::from_bytes([0xC5; 16]).unwrap(), len)]
+    );
+}
+
+// S4.19 metering-on follow-up (XO GO, SEAM-21 owner nv-stx8's C1-C5 of 19 November 2026): insert-only usage deltas.
+
+/// One storage fold pass over `ctx`'s namespace under the reclaimer's maintenance scope; each fold's marker a fresh
+/// CommitId tagged `tag` (one tag per call, so two passes never share a marker).
+fn fold(md: &Mem, ctx: &RequestContext, tag: u8) -> FoldPass {
+    let mut n = 0u8;
+    block_on(fold_deltas(
+        md,
+        &MetadataScope::for_maintenance(ctx, ctx.deadline()),
+        move || {
+            n += 1;
+            Ok(txn_commit([tag; 16], n))
+        },
+    ))
+    .unwrap()
+}
+
+/// Case `n` (< 32) of `len` bytes at key `name`: generation `0x20 + n`, its one record `[0x77; 15] ‖ n` (the shared
+/// record numbering repeats every 16 generations; these tests publish up to 32 cases, each its own record).
+fn case_n(n: u8, name: &[u8], len: u64) -> Case {
+    let mut c = case_at(0x20 + n, name, len);
+    let mut id = [0x77; 16];
+    id[15] = n;
+    c.receipts[0].record_id = nv_stx_types::id::RecordId::from_bytes(id).unwrap();
+    c
+}
+
+/// Stores a UsageDelta `0x64` row of `bucket` for commit `[commit; 16]` holding `delta` (a late delta, C2).
+fn plant_delta(md: &Mem, ctx: &RequestContext, bucket: BucketId, commit: u8, delta: i64) {
+    let (k, body) = delta_row(
+        ctx,
+        bucket,
+        CommitId::from_bytes([commit; 16]).unwrap(),
+        delta,
+    );
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+}
+
+/// A UsageDelta row (key, body) as a metered growth of `commit` writes it.
+fn delta_row(
+    ctx: &RequestContext,
+    bucket: BucketId,
+    commit: CommitId,
+    delta: i64,
+) -> (Vec<u8>, Vec<u8>) {
+    let body = UsageDelta {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(DIMENSION),
+        commit_id: commit.as_bytes().to_vec(),
+        delta,
+    };
+    let mut b = Vec::new();
+    body.encode_body(&mut b).unwrap();
+    (delta_key(bucket, commit).encode(&scope(ctx)).unwrap(), b)
+}
+
+/// T1 ALLOW (the measured fix): with metering on, each of 32 publications of one unlimited bucket writes exactly ONE
+/// UsageDelta row, keyed by its own commit, and reads or writes no UsageCounterShard `0x61` row, so none locks a
+/// counter. Every commit runs with another publication's delta landing between its reads and its commit (the double's
+/// `before_commit`, locked reads checked at commit as CP-019's pessimistic locks behave): all 32 commit on their first
+/// attempt, zero conflicts, and Σ(shards + deltas) is exactly the bytes published.
+#[test]
+fn s419_t1_growth_writes_one_delta_and_32_publications_of_one_bucket_never_conflict() {
+    use crate::pipeline::publication::tests::Rows;
+    let (md, ctx, b) = unlimited();
+    // the concurrent publications' rows, one per commit of this test (commit numbers are 1-based)
+    let foreign: Vec<(Vec<u8>, Vec<u8>)> = (0..64u8)
+        .map(|i| {
+            let mut c = [0xEE; 16];
+            c[15] = i;
+            delta_row(&ctx, b, CommitId::from_bytes(c).unwrap(), 7)
+        })
+        .collect();
+    let commits_before = {
+        let mut s = md.0.lock().unwrap();
+        s.locked_reads_conflict = true;
+        let mut rows = foreign.clone().into_iter();
+        s.before_commit = Some(Box::new(move |_: usize, r: &mut Rows| {
+            if let Some((k, body)) = rows.next() {
+                r.insert(k, (body, 1));
+            }
+        }));
+        s.commits
+    };
+    let mut want = 0i64;
+    for i in 0..32u8 {
+        let c = case_n(i, format!("k{i}").as_bytes(), 100 + u64::from(i));
+        put_on(&md, &ctx, &c, [0x30 + i; 16]);
+        want += 100 + i64::from(i);
+        let s = md.0.lock().unwrap();
+        let last = s.applied.last().unwrap();
+        let delta_keys: Vec<&Vec<u8>> = last
+            .iter()
+            .filter(|(k, _)| family(k) == "UsageDelta")
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            delta_keys,
+            vec![&delta_key(b, c.commit).encode(&scope(&ctx)).unwrap()],
+            "one delta, its own commit's"
+        );
+        assert!(
+            last.iter().all(|(k, _)| family(k) != "UsageCounterShard"),
+            "no 0x61 write"
+        );
+    }
+    let s = md.0.lock().unwrap();
+    assert_eq!(
+        s.commits - commits_before,
+        32,
+        "zero conflicts: one commit each"
+    );
+    assert!(
+        s.reads_of.keys().all(|k| family(k) != "UsageCounterShard"),
+        "no 0x61 read"
+    );
+    let landed = s.commits - commits_before;
+    drop(s);
+    assert_eq!(
+        sum_of(&md, &ctx, b),
+        want + 7 * i64::try_from(landed).unwrap(),
+        "Σ(shards + deltas) exact: the 32 PUTs and every concurrent delta"
+    );
+    assert_eq!(shards_of(&md, &ctx, b), vec![]);
+}
+
+/// T2 (C3, crash safety): a fold that dies before its commit (the double loses the commit's marker write: nothing is
+/// applied) changes nothing: the deltas are all there and the sum is exact. A full fold then moves every delta into
+/// shard 0 once: the rows are gone, shard 0 carries their sum (coverage kept), the sum is unchanged, and a second pass
+/// folds nothing. A reader during a fold never double counts: a DELETE whose reads ran before a fold that lands
+/// before its commit conflicts on the rows and shard it read locked, and its retry frees against the folded shard.
+#[test]
+fn s419_t2_a_dead_fold_changes_nothing_and_a_full_fold_moves_every_delta_once() {
+    use crate::pipeline::publication::tests::Rows;
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    for (i, len) in [10u64, 20, 30].into_iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        put_on(
+            &md,
+            &ctx,
+            &case_at(0x20 + i, &[b'a' + i], len),
+            [0x30 + i; 16],
+        );
+    }
+    assert_eq!(deltas_of(&md, &ctx, b).len(), 3);
+    assert_eq!(sum_of(&md, &ctx, b), 60);
+    // the fold dies at its commit: nothing applied
+    let rows = {
+        let mut s = md.0.lock().unwrap();
+        let next = s.commits + 1;
+        s.fail_marker_on.insert(next);
+        s.rows.clone()
+    };
+    let dead = fold(&md, &ctx, 0xF1);
+    assert_eq!((dead.folded, dead.failed, dead.scanned), (0, 1, 3));
+    assert_eq!(
+        md.0.lock().unwrap().rows,
+        rows,
+        "a dead fold changes nothing"
+    );
+    assert_eq!(sum_of(&md, &ctx, b), 60);
+    // a full fold
+    let full = fold(&md, &ctx, 0xF2);
+    assert_eq!((full.folded, full.bytes, full.failed), (3, 60, 0));
+    assert_eq!(deltas_of(&md, &ctx, b), vec![]);
+    assert_eq!(
+        shards_of(&md, &ctx, b),
+        vec![(0, 60, COVERAGE_SINCE_CREATE, false)]
+    );
+    assert_eq!(sum_of(&md, &ctx, b), 60, "the fold never changes the sum");
+    assert_eq!(fold(&md, &ctx, 0xF3).folded, 0, "nothing folded twice");
+    // a reader during the fold: on a fresh counted bucket, a 10-byte DELETE (commit 0xD3.., shard 3) reads shards 0..7
+    // and the one delta it needs locked; a twin's fold of that delta lands between its reads and its commit
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    let k = case_at(0x30, b"k", 10);
+    put_on(&md, &ctx, &k, [0x40; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 10);
+    let twin = Mem::default();
+    twin.0.lock().unwrap().rows = md.0.lock().unwrap().rows.clone();
+    assert_eq!(fold(&twin, &ctx, 0xF4).folded, 1);
+    let folded: Rows = twin.0.lock().unwrap().rows.clone();
+    let first = {
+        let mut s = md.0.lock().unwrap();
+        s.locked_reads_conflict = true;
+        let first = s.commits + 1;
+        let mut pending = Some(folded);
+        s.before_commit = Some(Box::new(move |n: usize, r: &mut Rows| {
+            if n == first
+                && let Some(f) = pending.take()
+            {
+                *r = f;
+            }
+        }));
+        first
+    };
+    delete_of(&md, &ctx, &k, 0xD3, true).unwrap();
+    assert!(
+        md.0.lock().unwrap().commits > first,
+        "the DELETE's first commit conflicted on the folded rows and was retried"
+    );
+    assert_eq!(deltas_of(&md, &ctx, b), vec![]);
+    assert_eq!(sum_of(&md, &ctx, b), 0, "freed once, never counted twice");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0],
+        (0, 10, COVERAGE_SINCE_CREATE, false),
+        "the fold's shard 0; no clamp"
+    );
+}
+
+/// T3 (C2): a PUT whose W1 and publication snapshot saw the bucket unlimited, still in flight when the bucket's limit
+/// commits (the double's `before_commit` writes the limits document between its reads and its commit), lands its delta
+/// after the limit: it is counted, nothing is lost, and the sum is exact. The limited bucket then exceeds its ceiling by
+/// at most that in-flight PUT's size (the stated bound): the limited path counts the late delta, so the next growth is
+/// refused (DENY); the fold moves the late delta into shard 0 (a limited bucket's too); a DELETE brings it back under,
+/// and growth that fits is admitted again (ALLOW).
+#[test]
+fn s419_t3_c2_a_late_delta_after_a_limit_is_counted_and_overshoots_by_at_most_its_size() {
+    use crate::pipeline::publication::tests::Rows;
+    let (md, ctx, b) = unlimited();
+    put_on(&md, &ctx, &case_at(0x20, b"a", 90), [0x30; 16]);
+    assert_eq!(fold(&md, &ctx, 0xF1).folded, 1);
+    // the in-flight PUT: W1 saw an unlimited bucket; the limit Max(100) commits before its publication does
+    let p = case_at(0x21, b"p", 60);
+    assert_eq!(w1(&md, &ctx, &p, [0x31; 16], 0, false).unwrap(), None);
+    let (lk, lbody) = limit_row(&ctx, b, LimitValue::Max(100));
+    {
+        let mut s = md.0.lock().unwrap();
+        let first = s.commits + 1;
+        let mut pending = Some((lk, lbody));
+        s.before_commit = Some(Box::new(move |n: usize, r: &mut Rows| {
+            if n == first
+                && let Some((k, body)) = pending.take()
+            {
+                r.insert(k, (body, 1));
+            }
+        }));
+    }
+    publish_on(&md, &ctx, &p, None).unwrap();
+    assert_eq!(
+        deltas_of(&md, &ctx, b),
+        vec![(p.commit, 60)],
+        "the late delta"
+    );
+    assert_eq!(sum_of(&md, &ctx, b), 150, "counted, nothing lost");
+    let overshoot = sum_of(&md, &ctx, b) - 100;
+    assert!(
+        overshoot > 0 && overshoot <= 60,
+        "within the in-flight PUT's size"
+    );
+    // DENY: the limited path counts the late delta
+    let e = w1(&md, &ctx, &case_at(0x22, b"q", 1), [0x32; 16], 0, false).unwrap_err();
+    assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
+    // the fold moves the late delta into shard 0
+    assert_eq!(fold(&md, &ctx, 0xF2).folded, 1);
+    assert_eq!(
+        shards_of(&md, &ctx, b),
+        vec![(0, 150, COVERAGE_UNKNOWN, false)]
+    );
+    assert_eq!(deltas_of(&md, &ctx, b), vec![]);
+    // a DELETE of the late PUT frees on shard 0; a 10-byte PUT fits again (ALLOW)
+    delete_of(&md, &ctx, &p, 0xD5, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 90);
+    let fits = case_at(0x23, b"r", 10);
+    assert_eq!(
+        put_on(&md, &ctx, &fits, [0x33; 16]),
+        Some(reserved([0x33; 16], 10, 100))
+    );
+    assert_eq!(sum_of(&md, &ctx, b), 100);
+}
+
+/// T4 (C1 constraint (1)): a limited bucket `Max(410)` holding 100 bytes of unfolded late deltas. 32 PUTs of 10 bytes
+/// (c32: their W1s serialize on shard 0's lock, then on the deltas read locked behind it) are admitted up to the cap
+/// and no further: the 31st lands exactly at 410 (ALLOW, just under the cap before it), the 32nd is refused
+/// `ADM_QUOTA_EXCEEDED` with nothing written (DENY). Shard 0 alone (310 reserved) would have admitted it: the deltas
+/// are what the ceiling check counts.
+#[test]
+fn s419_t4_c1_the_limited_path_counts_unfolded_deltas_at_the_cap() {
+    let (md, ctx, b) = limited(410);
+    plant_delta(&md, &ctx, b, 0xA1, 60);
+    plant_delta(&md, &ctx, b, 0xA2, 40);
+    let mut admitted = Vec::new();
+    for i in 0..31u8 {
+        let c = case_n(i, format!("k{i}").as_bytes(), 10);
+        let q = w1(&md, &ctx, &c, [0x30 + i; 16], 0, false).unwrap();
+        assert_eq!(q, Some(reserved([0x30 + i; 16], 10, 410)), "PUT {i} fits");
+        admitted.push((c, q));
+    }
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((0, 310)),
+        "reserved 310, beside 100 in deltas"
+    );
+    let rows = md.0.lock().unwrap().rows.clone();
+    let last = case_n(31, b"last", 10);
+    let e = w1(&md, &ctx, &last, [0x4F; 16], 0, false).unwrap_err();
+    assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED, "at the cap");
+    assert_eq!(md.0.lock().unwrap().rows, rows, "nothing written");
+    // the admitted 31 publish (E8 converts on shard 0 beside the deltas), and the sum is exact at the cap
+    for (c, q) in &admitted {
+        publish_on(&md, &ctx, c, *q).unwrap();
+    }
+    assert_eq!(shard(&md, &ctx, b), Some((310, 0)));
+    assert_eq!(sum_of(&md, &ctx, b), 410);
+    let e = w1(&md, &ctx, &last, [0x4F; 16], 0, false).unwrap_err();
+    assert_eq!(
+        e.code(),
+        adm::ADM_QUOTA_EXCEEDED,
+        "still at the cap after E8"
+    );
+}
+
+/// Pilot review HIGH (C1, constraint (1)): a limited bucket whose unfolded deltas are longer than one locked read
+/// (`DELTA_READ_PAGES` x `DELTA_PAGE` rows) is never checked against its ceiling on a partial sum. DENY: its W1 is
+/// refused `ADM_RATE_LIMITED` (retryable) with nothing written, although the rows read alone are far under the cap.
+/// ALLOW: after one fold pass drained them into shard 0, the same PUT is admitted and the sum is exact.
+#[test]
+fn s419_a_limited_bucket_with_a_backlog_past_one_read_refuses_until_the_fold_drains_it() {
+    let rows_over =
+        usage_deltas::DELTA_READ_PAGES * usize::try_from(usage_deltas::DELTA_PAGE).unwrap() + 1;
+    let (md, ctx, b) = limited(1_000_000);
+    for i in 0..rows_over {
+        let mut id = [0xD0; 16];
+        id[14..].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+        let (k, body) = delta_row(&ctx, b, CommitId::from_bytes(id).unwrap(), 1);
+        md.0.lock().unwrap().rows.insert(k, (body, 1));
+    }
+    let before = md.0.lock().unwrap().rows.clone();
+    let c = case_n(0, b"after-backlog", 10);
+    let e = w1(&md, &ctx, &c, [0x30; 16], 0, false).unwrap_err();
+    assert_eq!(
+        e.code(),
+        adm::ADM_RATE_LIMITED,
+        "a partial sum is never checked"
+    );
+    assert_eq!(md.0.lock().unwrap().rows, before, "nothing written");
+    fold(&md, &ctx, 0xE1);
+    assert!(
+        deltas_of(&md, &ctx, b).is_empty(),
+        "one pass drains the backlog"
+    );
+    assert_eq!(sum_of(&md, &ctx, b), i64::try_from(rows_over).unwrap());
+    let q = w1(&md, &ctx, &c, [0x30; 16], 0, false).unwrap();
+    assert!(q.is_some(), "admitted once the deltas are folded");
+}
+
+/// T5 (C1, the decrement clamp): an unlimited, counted bucket (shard 0 coverage SINCE_CREATE) whose counted bytes are
+/// all unfolded deltas. ALLOW: a DELETE of a counted object frees it exactly against the deltas (no clamp, coverage
+/// kept) and writes no delta. DENY pair: a DELETE of bytes stored while metering was off frees only what the shards
+/// and deltas hold, the sum stops at zero and coverage drops (uncounted, never silently exact).
+#[test]
+fn s419_t5_the_decrement_clamp_counts_the_deltas() {
+    let (md, ctx, b) = unlimited();
+    plant_shard(&md, &ctx, b, 0, 0, COVERAGE_SINCE_CREATE);
+    let a = case_at(0x20, b"a", 60);
+    put_on(&md, &ctx, &a, [0x30; 16]);
+    put_on(&md, &ctx, &case_at(0x21, b"b", 15), [0x31; 16]);
+    assert_eq!(sum_of(&md, &ctx, b), 75);
+    delete_of(&md, &ctx, &a, 0xD3, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 15, "freed exactly");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_SINCE_CREATE,
+        "no clamp"
+    );
+    assert_eq!(
+        deltas_of(&md, &ctx, b).len(),
+        2,
+        "a decrement writes no delta"
+    );
+    // DENY pair: 40 uncounted bytes (metering off) freed past the sum
+    let u = case_at(0x22, b"u", 40);
+    put(&md, &ctx, &u, [0x32; 16]);
+    delete_of(&md, &ctx, &u, 0xD4, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0, "never below zero");
+    assert_eq!(
+        shards_of(&md, &ctx, b)[0].2,
+        COVERAGE_UNKNOWN,
+        "coverage dropped"
+    );
+    // the fold leaves the sum where it is
+    assert_eq!(fold(&md, &ctx, 0xF1).folded, 2);
+    assert_eq!(sum_of(&md, &ctx, b), 0);
 }

@@ -210,6 +210,12 @@ pub fn dev_package_from_dist(
         .get(..12)
         .ok_or_else(|| AssembleError::Record("source.revision shorter than 12".into()))?;
     let entry_path = format!("bin/{artifact}");
+    // the record's baseline is one comma-joined list (x86_64: `fxsr,sse,sse2`); the manifest lists each feature, as
+    // xtask's core packager does (`tools/xtask/src/core_nvx.rs`)
+    let cpu_features: Vec<&str> = text(&rec, &["cpu_baseline"])?
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut manifest_value = json!({
         "schema": "nv-stx.artifact.v1",
         "artifact_kind": o.artifact_kind,
@@ -220,7 +226,7 @@ pub fn dev_package_from_dist(
         "execution_class": o.execution_class,
         "target": {
             "triple": text(&rec, &["target"])?,
-            "cpu_features": [text(&rec, &["cpu_baseline"])?],
+            "cpu_features": cpu_features,
             "glibc_max": glibc_max,
             "kernel_min": o.kernel_min,
             "os": [], "bsp": [], "cards": []

@@ -1381,6 +1381,270 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
     assert!(!ok.audit_ref.is_empty());
 }
 
+/// A binding create as CP-023 forwards it: `[tenant, namespace, bucket]`, no If-Match, fields 4, 9 and 14 filled,
+/// `body` verbatim.
+fn binding_request(body: &str) -> DispatchRequest {
+    let mut r = profile_request();
+    r.operation = plugin_binding::OP_BINDING_CREATE.into();
+    r.target_chain.push(ScopeRef {
+        kind: ScopeKind::Bucket as i32,
+        id: vec![0x91; 16],
+    });
+    r.if_match = None;
+    r.body = body.as_bytes().to_vec();
+    r
+}
+
+fn binding_body(subs: &str) -> String {
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x17; 16])
+        .unwrap()
+        .to_text();
+    format!(
+        r#"{{"installation_id":"{install}","release_digest":"sha256:{}","subscriptions":{subs}}}"#,
+        "ab".repeat(32)
+    )
+}
+
+/// S2.7 task 3 slice 1, ALLOW: CP-023's binding create is on the allowlist (and nobody else's); a well-formed body is
+/// admitted with the chain's bucket, the installation and digest as sent, and the subscriptions sorted by hook code.
+#[test]
+fn s27_a_binding_create_is_admitted_and_its_subscriptions_sorted() {
+    assert!(allowed(
+        &Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        },
+        plugin_binding::OP_BINDING_CREATE
+    ));
+    assert!(!allowed(&Origin::Host, plugin_binding::OP_BINDING_CREATE));
+    let subs = r#"[{"hook":"object.committed","mode":"async"},{"hook":"put.admit","mode":"sync","required":true,"deadline_ms":500}]"#;
+    let i = plugin_binding::create_input(&binding_request(&binding_body(subs))).unwrap();
+    assert_eq!(i.bucket.as_bytes(), &[0x91; 16]);
+    assert_eq!(i.installation.as_bytes(), &[0x17; 16]);
+    assert_eq!(i.release_digest, [0xab; 32]);
+    let hooks: Vec<u32> = i.subscriptions.iter().map(|s| s.hook).collect();
+    assert_eq!(hooks, [1, 8]);
+    assert!(i.subscriptions[0].required && i.subscriptions[0].deadline_ms == 500);
+    assert_eq!(i.settings, None);
+    // (slice 2) settings are carried as sent, checked later against the staged descriptor
+    let with = binding_body(subs).replace(
+        r#""subscriptions""#,
+        r#""settings":{"mode":"observe"},"subscriptions""#,
+    );
+    let i = plugin_binding::create_input(&binding_request(&with)).unwrap();
+    assert_eq!(i.settings, Some(serde_json::json!({"mode": "observe"})));
+}
+
+/// S2.7 task 3 slice 1, DENY: a two-entry chain and a missing field 4 are malformed; an If-Match is 412; each body
+/// fault (unknown member, unknown hook, unknown mode, a hook twice, a mode the hook does not offer, a timed mode with
+/// no deadline, no subscriptions, a digest that is not sha256 hex, config) is `MGT_FIELD_INVALID`, before any grant.
+#[test]
+fn s27_a_malformed_binding_create_is_refused_before_any_grant() {
+    let ok = binding_body(r#"[{"hook":"put.admit","mode":"sync","deadline_ms":5}]"#);
+    let mut short = binding_request(&ok);
+    short.target_chain.pop();
+    assert_eq!(
+        plugin_binding::create_input(&short).unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    let mut anon = binding_request(&ok);
+    anon.principal = None;
+    assert_eq!(
+        plugin_binding::create_input(&anon).unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    let mut matched = binding_request(&ok);
+    matched.if_match = Some(1);
+    assert_eq!(
+        plugin_binding::create_input(&matched).unwrap_err(),
+        err::ERR_REVISION_CONFLICT
+    );
+    let install = nv_stx_types::id::InstallationId::from_bytes([0x17; 16])
+        .unwrap()
+        .to_text();
+    let bad = [
+        ok.replace(r#""subscriptions""#, r#""config":{},"subscriptions""#),
+        binding_body(r#"[{"hook":"no.such-hook","mode":"sync","deadline_ms":5}]"#),
+        binding_body(r#"[{"hook":"put.admit","mode":"later","deadline_ms":5}]"#),
+        binding_body(
+            r#"[{"hook":"put.admit","mode":"sync","deadline_ms":5},{"hook":"put.admit","mode":"sync","deadline_ms":6}]"#,
+        ),
+        binding_body(r#"[{"hook":"object.committed","mode":"sync","deadline_ms":5}]"#),
+        binding_body(r#"[{"hook":"put.admit","mode":"sync"}]"#),
+        binding_body("[]"),
+        format!(
+            r#"{{"installation_id":"{install}","release_digest":"sha256:AB","subscriptions":[{{"hook":"put.admit","mode":"sync","deadline_ms":5}}]}}"#
+        ),
+    ];
+    for (i, body) in bad.iter().enumerate() {
+        assert_eq!(
+            plugin_binding::create_input(&binding_request(body)).unwrap_err(),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            "case {i}: {body}"
+        );
+    }
+}
+
+/// A tenant installation create as CP-023 forwards it: `[tenant]`, no If-Match, fields 4, 9 and 14 filled.
+fn installation_request(body: &str) -> DispatchRequest {
+    let mut r = profile_request();
+    r.operation = tenant_installation::OP_INSTALLATION_CREATE.into();
+    r.target_chain.truncate(1);
+    r.if_match = None;
+    r.body = body.as_bytes().to_vec();
+    r
+}
+
+fn installation_body(hooks: &str) -> String {
+    format!(
+        r#"{{"release_digest":"sha256:{}","allowed_hooks":{hooks}}}"#,
+        "ab".repeat(32)
+    )
+}
+
+/// S2.7 task 3 slice 1, ALLOW: CP-023's installation create is on the allowlist (and not the host's); a well-formed body
+/// is admitted with the chain's tenant, the digest, and the hooks as sorted codes; `automatic_bucket_activation: false`
+/// is accepted.
+#[test]
+fn s27_an_installation_create_is_admitted_with_its_hooks_sorted() {
+    assert!(allowed(
+        &Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        },
+        tenant_installation::OP_INSTALLATION_CREATE
+    ));
+    assert!(!allowed(
+        &Origin::Host,
+        tenant_installation::OP_INSTALLATION_CREATE
+    ));
+    let i = tenant_installation::create_input(&installation_request(&installation_body(
+        r#"["object.committed","put.admit"]"#,
+    )))
+    .unwrap();
+    assert_eq!(i.tenant.as_bytes(), &[0x61; 16]);
+    assert_eq!(i.release_digest, [0xab; 32]);
+    assert_eq!(i.allowed_hooks, [1, 8]);
+    let off = installation_body(r#"["put.admit"]"#).replace(
+        r#""allowed_hooks""#,
+        r#""automatic_bucket_activation":false,"allowed_hooks""#,
+    );
+    assert!(tenant_installation::create_input(&installation_request(&off)).is_ok());
+}
+
+/// S2.7 task 3 slice 1, DENY: a `[tenant, namespace]` chain and a missing field 4 are malformed; an If-Match is 412;
+/// each body fault (automatic activation, config, an unknown or unsubscribable hook, a hook twice, no hooks, a digest
+/// that is not sha256 hex) is `MGT_FIELD_INVALID`, before any grant.
+#[test]
+fn s27_a_malformed_installation_create_is_refused_before_any_grant() {
+    let ok = installation_body(r#"["put.admit"]"#);
+    let mut long = installation_request(&ok);
+    long.target_chain = profile_request().target_chain;
+    assert_eq!(
+        tenant_installation::create_input(&long).unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    let mut anon = installation_request(&ok);
+    anon.principal = None;
+    assert_eq!(
+        tenant_installation::create_input(&anon).unwrap_err(),
+        err::ERR_MALFORMED_MESSAGE
+    );
+    let mut matched = installation_request(&ok);
+    matched.if_match = Some(1);
+    assert_eq!(
+        tenant_installation::create_input(&matched).unwrap_err(),
+        err::ERR_REVISION_CONFLICT
+    );
+    let bad = [
+        ok.replace(
+            r#""allowed_hooks""#,
+            r#""automatic_bucket_activation":true,"allowed_hooks""#,
+        ),
+        ok.replace(r#""allowed_hooks""#, r#""config":{},"allowed_hooks""#),
+        installation_body(r#"["no.such-hook"]"#),
+        installation_body(r#"["object.commit-check"]"#),
+        installation_body(r#"["put.admit","put.admit"]"#),
+        installation_body("[]"),
+        r#"{"release_digest":"sha256:AB","allowed_hooks":["put.admit"]}"#.to_owned(),
+    ];
+    for (i, body) in bad.iter().enumerate() {
+        assert_eq!(
+            tenant_installation::create_input(&installation_request(body)).unwrap_err(),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            "case {i}: {body}"
+        );
+    }
+}
+
+/// S2.7 task 3 slice 1: both create events, as the handlers build them, pass SEAM-18's own codec (encode, then
+/// decode with every field rule) under their registered kinds; the installation's hooks travel packed.
+#[test]
+fn s27_both_create_events_pass_the_audit_codec() {
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    use nv_stx_metadata::records::tenant_installation::TenantInstallation;
+    let tenant = nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap();
+    let scope = nv_stx_types::NamespaceScope {
+        tenant,
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
+    };
+    let i = tenant_installation::InstallationEvent {
+        event_id: [0xAE; 16],
+        node: [0x0D; 16],
+        boot_epoch: 2,
+        tenant,
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        idempotency_digest: Some([0xA7; 32]),
+    };
+    let install = TenantInstallation {
+        install_id: vec![0x42; 16],
+        generation: 1,
+        release_digest: vec![0xD1; 32],
+        schema_digest: vec![0; 32],
+        allowed_hooks: vec![1, 8],
+        desired_state: 1,
+        effective_state: 1,
+        revocation_floor: 0,
+    };
+    let bytes = nv_stx_telemetry::audit::encode(&i.event(&install)).unwrap();
+    let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+    assert_eq!(
+        d.event().kind_code,
+        nv_stx_telemetry::audit::kinds::EXT_TENANT_INSTALLATION_CREATED
+    );
+    let b = plugin_binding::BindingEvent {
+        event_id: [0xAF; 16],
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xC1; 16]).unwrap(),
+        commit: nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+        policy_generation: 4,
+        node: [0x0D; 16],
+        boot_epoch: 2,
+        scope,
+        bucket: nv_stx_types::id::BucketId::from_bytes([0x91; 16]).unwrap(),
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        idempotency_digest: None,
+    };
+    let binding = PluginBinding {
+        binding_id: vec![0xBD; 16],
+        installation_id: vec![0x42; 16],
+        release_digest: vec![0xD1; 32],
+        effective_state: 2,
+        ..Default::default()
+    };
+    let bytes = nv_stx_telemetry::audit::encode(&b.event(&binding)).unwrap();
+    let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+    assert_eq!(
+        d.event().kind_code,
+        nv_stx_telemetry::audit::kinds::EXT_BINDING_CREATED
+    );
+}
+
 /// S4.7 slice 5, nv-stx5's condition (3): a kernel grant carries the operation it was minted for, and each metadata
 /// scope takes only its own. DENY: a security-profile grant never builds a role-binding scope, and a role-binding grant
 /// never builds a profile scope (`MD_SCOPE_VIOLATION`). ALLOW: each grant builds its own operation's scope.
@@ -1439,6 +1703,56 @@ fn s47_5_a_grant_builds_only_its_own_operations_scope() {
     .unwrap();
     assert_eq!(r.purpose(), ScopePurpose::RoleBindingAdmin);
     assert_eq!(r.binding_subject(), Some(&actor));
+}
+
+/// S2.7 3e, the create routes' staging step with no `[dev_gate]` release: an installed plugin tree stages its release
+/// with its admitted descriptor, whose schema digest an installation pins (ALLOW); no store, a release not on this
+/// node, or a tree whose manifest is not the pin is refused (`EXT_PROVIDER_MISSING`, `EXT_PROVIDER_UNAVAILABLE`).
+#[test]
+fn s27_3e_a_create_stages_only_a_release_installed_on_this_node() {
+    use crate::releases::tests::{Plugin, SCOPES_DIGEST, WORKER, me, scratch};
+    let root = scratch("scc-staged");
+    let p = Plugin::new(WORKER);
+    let release = p.install(&root);
+    let store = crate::releases::ReleaseTree::at(&root, me());
+    let d = installed_release(Some(&store), &release).unwrap();
+    assert_eq!(crate::releases::hex(&d.schema_digest()), SCOPES_DIGEST);
+    assert_eq!(
+        installed_release(None, &release).unwrap_err(),
+        nv_stx_errors::ext::EXT_PROVIDER_MISSING
+    );
+    assert_eq!(
+        installed_release(Some(&store), &[0x42; 32]).unwrap_err(),
+        nv_stx_errors::ext::EXT_PROVIDER_MISSING
+    );
+    // a manifest whose config.schema_sha256 is not the descriptor's: refused, never a configless fallback
+    let mut q = Plugin::new(b"\x7fELF other worker");
+    q.manifest["config"]["schema_sha256"] = serde_json::json!("ab".repeat(32));
+    let other = q.install(&root);
+    assert_eq!(
+        installed_release(Some(&store), &other).unwrap_err(),
+        nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S2.7 3e: with no `[dev_gate]` release, a binding create may subscribe only to the hooks the binding resolver runs
+/// (put.admit, object.pre-publish, get.admit); any other (object.committed, put.inspect) is named and refused.
+#[test]
+fn s27_3e_a_binding_subscribes_only_to_hooks_the_resolver_runs() {
+    use nv_stx_metadata::records::plugin_binding::{HookMode, Subscription};
+    let sub = |hook: u32| Subscription {
+        hook,
+        mode: HookMode::Sync as i32,
+        required: true,
+        deadline_ms: 1_000,
+    };
+    assert_eq!(
+        plugin_binding::unresolved_hook(&[sub(1), sub(6), sub(9)]),
+        None
+    );
+    assert_eq!(plugin_binding::unresolved_hook(&[sub(1), sub(8)]), Some(8));
+    assert_eq!(plugin_binding::unresolved_hook(&[sub(2)]), Some(2));
 }
 
 /// (S1.6 task 5) A fake read-only discovery: the records it was built with, or a failed pass; counts its passes.

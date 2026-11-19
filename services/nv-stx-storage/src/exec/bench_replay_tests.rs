@@ -1253,6 +1253,8 @@ struct Guarded {
     /// The store refuses a transaction whose deadline has passed with `MD_DEADLINE`, as CP-019's `begin` does
     /// (`TikvAuthority::begin`: `scope.deadline().expired(now)`), once it answers again.
     deadline_bound: std::sync::atomic::AtomicBool,
+    /// (S4.3 C2) Each publication's `(answered, lease-guarded)`, as object-io's guard reads them.
+    seen: std::sync::Mutex<Vec<(bool, bool)>>,
 }
 
 impl Guarded {
@@ -1264,6 +1266,10 @@ impl Guarded {
     ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::engine::PutCondition;
         use std::sync::atomic::Ordering;
+        self.seen
+            .lock()
+            .unwrap()
+            .push((req.answered, req.lease_guard.is_some()));
         if self.fatal.load(Ordering::SeqCst) {
             return Err(NvStxError::builder(io::IO_GENERATION_EXISTS).build());
         }
@@ -2408,8 +2414,9 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     assert_eq!(n.published, 1);
 }
 
-// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures; the
-// metering switch is a bed key (`[billing]`, `bed-config-source` only), so these run in the bed's builds, as before
+// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures; they
+// run in the bed's builds, as before (S4.19 opened `[billing]` to every `data-path` build; the host-wiring guard here
+// reads both starts)
 #[cfg(feature = "bed-config-source")]
 mod metering;
 
@@ -4070,6 +4077,45 @@ fn q79_c5_given_up_chunks_are_returned_only_for_the_withdrawn_commits() {
         g.chunks_of(&[(c2, generation)]),
         vec![(c2, tid(0x71), vec![chunk_ids(1).manifest_id], Some(part))]
     );
+}
+
+/// S4.3 C2 restart (R-S43C1-b, R-S43C1-c): after a restart, an answered one-sync record that is sealed under a key the
+/// replay cannot name (its `key_ref` is not recovered) holds the census back while the start's replay is pending
+/// (`BenchAck::pending_sealed_under`); the replay then publishes it as an answered publication with no lease guard,
+/// so it is never refused for its lease, and once the replay finished nothing holds the census.
+#[test]
+fn s43c2_a_replayed_answered_record_publishes_unguarded_after_a_restart() {
+    use super::bench_ack::{object_meta_gate, publish_settled};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let ack = object_meta_gate(None, true).unwrap();
+    let (m, mut r) = meta(BUCKET, b"sealed", 1, 100);
+    // aes-256-gcm v1: a sealed carrier whose key the replay does not recover
+    r.representation.encryption = ReprTag {
+        code: 0x0202,
+        version: 1,
+    };
+    let job = job_of((m, r));
+    assert!(job.ready.key_refs().is_empty());
+    assert_eq!(job.ready.oldest_lease_deadline_ns(), None);
+    let ns = *job.ctx.scope();
+    let any_key = [0x11u8; nv_stx_object_io::pipeline::seal::KEY_REF_LEN];
+    assert!(
+        ack.pending_sealed_under(&any_key, &ns),
+        "unknown keys block while the replay is pending"
+    );
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &job).unwrap();
+    assert_eq!(md.commits.lock().unwrap().len(), 1, "published");
+    assert_eq!(
+        *md.seen.lock().unwrap(),
+        vec![(true, false)],
+        "answered, never lease-guarded"
+    );
+    ack.mark_replayed();
+    assert!(!ack.pending_sealed_under(&any_key, &ns));
 }
 
 /// S6.24 slice 1 (d): `md`'s head of `key` in BUCKET is generation `g`, committed at `at`.
