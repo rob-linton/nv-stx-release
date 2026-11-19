@@ -1386,6 +1386,13 @@ fn in_place_runtime() -> bool {
 /// earlier GET on the same session still holds that slot.
 const STALE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// (s629p) How long a GET's open waits for a stream slot to settle when every slot is taken and at least one is draining
+/// (an aborted GET's handle dropped while a store read of it still runs; `ReadPath::open_waiting`). The same event as
+/// [`STALE_SLOT_WAIT`]: the in-flight read of an earlier, aborted GET that must end before its resource is free. The
+/// read path has no per-read deadline of its own (a store read is CP-014's blocking file I/O), so the open waits as
+/// long as the window does for that read, and is refused `ERR_RESERVE_EXHAUSTED` as before past it.
+const GET_DRAIN_WAIT: std::time::Duration = STALE_SLOT_WAIT;
+
 /// Leases slot `index`, which the lb granted for `win`, to `win`'s request. A GET that ended early (an aborted stream)
 /// can leave a read in flight holding one of its slots after storage's terminal frame returned the slots to the lb, so
 /// the lb's grant for the next GET can name a slot whose old lease has not dropped yet. The ledger refuses that grant
@@ -1699,6 +1706,9 @@ pub(crate) fn whole_digest_for(trust: TrustClass, requested: WholeDigest) -> Who
     }
 }
 
+/// The acquire site of a GET's read stream ([`GetEngine::stream_holders`]): the session's open, after its plan.
+pub const GET_OPEN_SITE: &str = "get.open_session";
+
 /// The GET engine: a metadata snapshot source, the GET's host pool and one shared read path.
 pub struct GetEngine<M> {
     meta: M,
@@ -1708,6 +1718,8 @@ pub struct GetEngine<M> {
     window_bytes: u64,
     readahead: usize,
     path: ReadPath<InternalGenerationId, Window, Served, GetError>,
+    /// The bound of a GET open's wait for a draining stream slot ([`GET_DRAIN_WAIT`]; a test sets its own).
+    drain_wait: std::time::Duration,
     /// The GET's host pool, for an inline version's one lease (B4); the read path's stages hold clones of it.
     pool: HostPool,
     /// The read stage's work, for a one-window GET read on its own thread ([`ReadInPlace`]).
@@ -1949,6 +1961,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             window_bytes: read_window_bytes(slot_bytes),
             readahead: cfg.readahead.max(1),
             path,
+            drain_wait: GET_DRAIN_WAIT,
             pool: inline_pool,
             in_place,
             coder: std::sync::OnceLock::new(),
@@ -2002,6 +2015,13 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// now, for the host's log line when a GET is refused [`GetError::Backpressure`].
     pub fn backpressure_view(&self) -> (nv_stx_kernel::resources::buffers::PoolStats, usize) {
         (self.pool.stats(), self.path.free_streams())
+    }
+
+    /// Diagnostics only (no decision reads it): what holds the read path's stream slots now (per-state counts, windows
+    /// in flight, the last acquire and release sites with their ages, the oldest holder), for the host's log line when
+    /// a GET is refused [`GetError::Backpressure`]. One pass over the slots.
+    pub fn stream_holders(&self) -> super::read::StreamHolders {
+        self.path.holders()
     }
 
     /// The engine's health: `Ready` while every read-path stage has a live worker (`pipeline::health`).
@@ -2066,7 +2086,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         let scopes: ReadScopes = scopes.into();
         admit_and_bind(&ctx, req, &scopes)?;
         let plan = self.plan(&ctx, req, whole_digest).await?;
-        self.open_session(ctx, req, scopes, exec, plan)
+        self.open_session(ctx, req, scopes, exec, plan).await
     }
 
     /// [`GetEngine::get_with`] reading at the timestamp of a snapshot the caller already holds from an earlier read of
@@ -2097,7 +2117,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         // key below is built and checked under it, exactly as a fresh snapshot's would be
         let snap = held.scoped(&scope).map_err(md)?;
         let plan = self.plan_in(snap, &ctx, req, whole_digest).await?;
-        self.open_session(ctx, req, scopes, exec, plan)
+        self.open_session(ctx, req, scopes, exec, plan).await
     }
 
     /// (S4.3 PR-B; SEAM-15 §3.7, SEAM-04 OD-PF-18 (b)) The sealed records of `req`'s version as this engine's GET
@@ -2195,7 +2215,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         Ok(out)
     }
 
-    fn open_session(
+    async fn open_session(
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
@@ -2390,11 +2410,17 @@ impl<M: SnapshotSource> GetEngine<M> {
                 })
             })
             .collect::<Result<_, GetError>>()?;
-        // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
-        let stream = self.path.open(plan.meta.generation).map_err(|r| match r {
-            ReadRefused::Backpressure => GetError::Backpressure,
-            _ => GetError::Internal,
-        })?;
+        // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained. s629p: with every
+        // slot taken and one draining (an aborted GET's read still running), the open waits up to `drain_wait` for a
+        // slot to settle instead of answering 503 at once; with none draining it is refused at once, as before
+        let stream = self
+            .path
+            .open_waiting(plan.meta.generation, GET_OPEN_SITE, self.drain_wait)
+            .await
+            .map_err(|r| match r {
+                ReadRefused::Backpressure => GetError::Backpressure,
+                _ => GetError::Internal,
+            })?;
         session.stream = Some(stream);
         if session.windows.len() == 1 {
             session.in_place = Some(Arc::clone(&self.in_place));
@@ -3421,6 +3447,14 @@ impl GetSession {
             && !self.ended
             && self.submitted < self.windows.len()
             && self.submitted <= self.handed
+    }
+
+    /// Records `site` as where this GET's holder now is, on its read stream's slot (the engine's stream holders,
+    /// diagnostics only; no decision reads it). One lock: for a holder's per-GET phase changes, never per window.
+    pub fn mark_holder(&self, site: &'static str) {
+        if let Some(stream) = self.stream.as_ref() {
+            stream.mark(site);
+        }
     }
 
     /// (R-E probe) Windows submitted to the read path and not yet handed out: the GET's reads in flight.

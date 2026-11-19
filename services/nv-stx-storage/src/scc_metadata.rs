@@ -911,6 +911,9 @@ pub(crate) struct ProductHandler {
     /// (S4.20 P1b-2a) The namespaces this node serves now with `cp023.metering` registered by its start
     /// ([`consumer_register`]); none until the start hands them over.
     served: Arc<provider_records::ServedNamespaces>,
+    /// (S4.2-D) The system root the SystemRoot `0x2D` record names for `statement_digest`, once read (positive answers
+    /// only; `SessionResolveDeps::system_root`).
+    system_root: crate::first_tenant::SystemRootCache,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -1374,6 +1377,7 @@ impl ProductHandler {
             served: Arc::new(provider_records::ServedNamespaces::none(
                 crate::exec::metering_consumer::CONSUMER,
             )),
+            system_root: crate::first_tenant::SystemRootCache::default(),
         }
     }
 
@@ -1649,6 +1653,26 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
+    }
+    fn system_root(&self) -> Option<nv_stx_types::id::PrincipalId> {
+        // SEAM-14 INV-AUZ-17: (S4.2-D) only the SystemRoot 0x2D record written for this node's verified statement names
+        // the root; no statement, no record, another statement's or a failed read is None (fail closed), and only a
+        // positive answer is cached (the record is insert-only and never deleted)
+        self.system_root
+            .get_or_read(self.statement_digest, |digest| {
+                let live = session_live(&self.own, self.local);
+                let deadline = nv_stx_errors::Deadline::after(
+                    std::time::Instant::now(),
+                    crate::first_tenant::SYSTEM_ROOT_READ_BUDGET,
+                );
+                self.rt.block_on(crate::first_tenant::read_system_root_now(
+                    self.authority.authority(),
+                    &live,
+                    &self.local,
+                    digest,
+                    deadline,
+                ))
+            })
     }
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
         use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns as _;
@@ -2052,7 +2076,7 @@ mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
 // S4.2-C: the System super-admin grant
-mod system_role_binding;
+pub(crate) mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare

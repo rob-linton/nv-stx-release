@@ -71,7 +71,7 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 150);
+    assert_eq!(toml.len(), 151);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
@@ -82,8 +82,9 @@ fn code_table_equals_toml_registry() {
     // namespace 0x86 JobIdempotencyIndex; q90 namespace 0x1B NodeWindow; P9 9b-1 administrative 0x2B ClusterBootstrap;
     // S6.23 C1 infrastructure 0x21 MemberLease; S6.23 M2 infrastructure 0x22 ClusterMembership; S6.23 infrastructure
     // 0x23 NodeMdCapabilities; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and infrastructure 0x24 DeleteMarkFloor;
-    // S4.2-C administrative 0x2C SystemFirstGrant; S4.19 namespace 0x64 UsageDelta; S4.20 P1b-1 administrative 0x14
-    // IntakeCursor, 0x15 UsageBatch, 0x16 IntervalUsage and 0x1A GapRecord)
+    // S4.2-C administrative 0x2C SystemFirstGrant; S4.19 namespace 0x64 UsageDelta; S4.2-D administrative 0x2D
+    // SystemRoot; S4.20 P1b-1 administrative 0x14 IntakeCursor, 0x15 UsageBatch, 0x16 IntervalUsage and 0x1A
+    // GapRecord)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -92,7 +93,7 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (74, 36, 32, 8)
+        (74, 36, 33, 8)
     );
 }
 
@@ -219,13 +220,13 @@ fn ct_md_04_every_family_key_fixture() {
     // MemberLease and its key fixture; S6.23 M2 infrastructure 0x22 ClusterMembership and its key fixture; S6.23
     // infrastructure 0x23 NodeMdCapabilities and its key fixture; S6.23 (b2) namespace 0x1C UnstampedDeleteMark and
     // infrastructure 0x24 DeleteMarkFloor and their key fixtures; S4.2-C administrative 0x2C SystemFirstGrant and its
-    // key fixture; S4.19 namespace 0x64 UsageDelta and its key fixture; S4.20 P1b-1 administrative 0x14, 0x15, 0x16
-    // and 0x1A and their key fixtures, one more positive (an anonymous IntervalUsage) and the reserved-tag negative
-    // moved to 0x10
-    assert_eq!(seen, 167, "fixture set changed or missing");
+    // key fixture; S4.19 namespace 0x64 UsageDelta and its key fixture; S4.2-D administrative 0x2D SystemRoot and its
+    // key fixture; S4.20 P1b-1 administrative 0x14, 0x15, 0x16 and 0x1A and their key fixtures, one more positive (an
+    // anonymous IntervalUsage) and the reserved-tag negative moved to 0x10
+    assert_eq!(seen, 168, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        150,
+        151,
         "every registered family has a validating key fixture"
     );
 }

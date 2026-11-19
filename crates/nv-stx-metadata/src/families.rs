@@ -139,9 +139,9 @@ mod table;
 /// NodeWindow `0x1B`; 139 with P9's administrative ClusterBootstrap `0x2B`; 140 with S6.23 C1's infrastructure
 /// MemberLease `0x21`; 141 with S6.23 M2's infrastructure ClusterMembership `0x22`; 142 with S6.23's infrastructure
 /// NodeMdCapabilities `0x23`; 144 with S6.23 (b2)'s namespace UnstampedDeleteMark `0x1C` and infrastructure
-/// DeleteMarkFloor `0x24`; 145 with S4.19's UsageDelta `0x64` (146 with administrative SystemFirstGrant `0x2C`); 150
-/// with S4.20 P1b-1's administrative IntakeCursor `0x14`, UsageBatch `0x15`, IntervalUsage `0x16` and GapRecord
-/// `0x1A`, SEAM-25's first rows in its reserved range).
+/// DeleteMarkFloor `0x24`; 145 with S4.2-C's administrative SystemFirstGrant `0x2C`; 146 with S4.19's UsageDelta
+/// `0x64`; 147 with S4.2-D's administrative SystemRoot `0x2D`; 151 with S4.20 P1b-1's administrative IntakeCursor
+/// `0x14`, UsageBatch `0x15`, IntervalUsage `0x16` and GapRecord `0x1A`, SEAM-25's first rows in its reserved range).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 150);
+        assert_eq!(all().len(), 151);
         assert_eq!(lookup(Domain::Namespace, 0x64).unwrap().name, "UsageDelta");
         assert_eq!(
             lookup(Domain::Namespace, 0x1C).unwrap().name,
@@ -478,6 +478,10 @@ mod tests {
         assert_eq!(
             lookup(Domain::Administrative, 0x2C).unwrap().name,
             "SystemFirstGrant"
+        );
+        assert_eq!(
+            lookup(Domain::Administrative, 0x2D).unwrap().name,
+            "SystemRoot"
         );
         assert_eq!(
             lookup(Domain::Infrastructure, 0x22).unwrap().name,
