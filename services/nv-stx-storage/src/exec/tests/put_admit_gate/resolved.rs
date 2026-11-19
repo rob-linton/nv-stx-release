@@ -569,6 +569,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
         &mem,
         |f| block_on(f),
         &ctx,
+        1,
         &target(true),
         |pre| {
             let mut ran = false;
@@ -577,6 +578,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
                 &mem,
                 |f| block_on(f),
                 &ctx,
+                1,
                 &target(true),
                 |_| {
                     ran = true;
@@ -601,7 +603,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
     );
     assert_eq!(r.jobs().held(b), 0, "the slot returns when the PUT ends");
 
-    let vetoed = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(false), |_| ());
+    let vetoed = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, 1, &target(false), |_| ());
     assert_eq!(
         vetoed,
         Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
@@ -614,6 +616,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
             &mem,
             |f| block_on(f),
             &ctx,
+            1,
             &target(true),
             |_| std::panic::resume_unwind(Box::new("the client went away")),
         )
@@ -645,7 +648,7 @@ fn s34_t5_an_unbound_bucket_is_never_limited() {
     assert_eq!(r.jobs().held(tid(BUCKET)), 0);
     assert!(
         matches!(
-            complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx),
+            complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1),
             Ok((None, None))
         ),
         "an unbound Complete takes no slot"
@@ -676,7 +679,7 @@ fn s34_t5_a_bound_complete_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceilin
     );
     seed_jobs_limit(&mem, &ctx, BUCKET, LimitValue::Max(1).to_bytes());
     let b = tid(BUCKET);
-    let complete = || complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx);
+    let complete = || complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, 1);
 
     let (gate, slot) = complete().expect("under the ceiling the Complete passes");
     assert_eq!(gate.map(|g| g.package), Some(release));
@@ -747,7 +750,7 @@ fn s33_a_bound_pre_publish_gate_mints_receipts_as_its_stored_binding() {
     for stale in [1, 3, 5] {
         assert_eq!(
             complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx, stale)
-                .map(|g| g.is_some()),
+                .map(|(g, _)| g.is_some()),
             Err((
                 RpcStatus::StaleGeneration,
                 nv_stx_errors::dm::DM_STALE_GENERATION
