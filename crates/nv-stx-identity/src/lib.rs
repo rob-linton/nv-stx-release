@@ -46,4 +46,6 @@ pub mod svcadmit;
 pub mod tls;
 /// The signed trust bundle (§3.4): the product trust root.
 pub mod trust;
+// S5.4 P3 (WP-D4-04 task 2): the root-signed artefact that founds the verifier journal on its first member (§3.17)
+pub mod verifier_bootstrap;
 pub mod verifier_rpc;

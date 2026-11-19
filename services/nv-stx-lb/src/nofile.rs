@@ -31,7 +31,29 @@ pub(crate) fn raise_to_hard() -> Rlimit {
         hard = after.maximum,
         "lb: the soft open-file limit is the hard limit"
     );
+    if let Err(why) = check(after.current, NEED) {
+        tracing::error!(soft = ?after.current, need = NEED, unit = UNIT, "{why}");
+    }
     after
+}
+
+/// The unit whose `LimitNOFILE` (or the preset drop-in's) sets the hard limit the lb runs under.
+pub(crate) const UNIT: &str = "nv-stx-lb.service";
+
+/// The open descriptors the lb is sized for (operator order, 19 November 2026): the shipped preset's `LimitNOFILE` for
+/// this unit (`dev-combined-bf3-b3220@2`: 65,536), far above the S6.29 bench's ~768 concurrent client connections that
+/// met the inherited soft 1,024.
+pub(crate) const NEED: u64 = 65_536;
+
+/// The start's verdict on the soft limit `soft` (`None`: unlimited) against `need`: the error to log, naming [`UNIT`]
+/// and both figures, when it is below. Never a refused start.
+pub(crate) fn check(soft: Option<u64>, need: u64) -> Result<(), String> {
+    match soft {
+        Some(s) if s < need => Err(format!(
+            "lb: the open-file limit is {s}, below the {need} the lb is sized for; raise LimitNOFILE in {UNIT}"
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -40,6 +62,17 @@ mod tests {
 
     /// After the start's call the soft limit equals the hard limit and never fell, whether or not it was raised (on a
     /// host where soft already equals hard, the call is a no-op and the same assertions hold).
+    /// DENY: a limit below the need is reported, naming the unit and both figures. ALLOW: at the need or unlimited.
+    #[test]
+    fn the_start_reports_an_open_file_limit_below_the_need() {
+        let low = check(Some(1024), NEED).unwrap_err();
+        for part in ["1024", "65536", "nv-stx-lb.service", "LimitNOFILE"] {
+            assert!(low.contains(part), "{part} in {low}");
+        }
+        assert_eq!(check(Some(NEED), NEED), Ok(()));
+        assert_eq!(check(None, NEED), Ok(()));
+    }
+
     #[test]
     fn raise_to_hard_sets_soft_to_hard() {
         let before = getrlimit(Resource::Nofile);
