@@ -3820,6 +3820,7 @@ fn send_lost_at(io: &dyn StreamIo, req: [u8; 16], spot: GetSpot) -> proto::Respo
     if io.send_failed_short() {
         static GATE: super::WarnGate = super::WarnGate::new();
         if let Some((total, suppressed)) = GATE.tick() {
+            let relay_occ = io.relay_slots().map(|p| p.stats());
             tracing::warn!(
                 site = "serve.send_short",
                 err.code = "ERR_RESERVE_EXHAUSTED",
@@ -3832,6 +3833,8 @@ fn send_lost_at(io: &dyn StreamIo, req: [u8; 16], spot: GetSpot) -> proto::Respo
                 window_seq = spot.seq,
                 sent_bytes = spot.sent,
                 window_cap = io.max_window(),
+                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
+                relay_slots_limit = ?relay_occ.map(|s| s.slots),
                 refused_total = total,
                 suppressed,
                 "exec: GET refused, a window send stayed short of memory after its retries (DECLINED_OVERLOAD ERR_RESERVE_EXHAUSTED)"
@@ -3846,6 +3849,7 @@ fn send_lost_at(io: &dyn StreamIo, req: [u8; 16], spot: GetSpot) -> proto::Respo
 /// rate-limited, with the engine's occupancy now.
 fn get_failed(
     engine: &GetEngine<SharedAuthority>,
+    io: &dyn StreamIo,
     e: nv_stx_object_io::pipeline::get::GetError,
     req: [u8; 16],
     spot: GetSpot,
@@ -3854,6 +3858,7 @@ fn get_failed(
         static GATE: super::WarnGate = super::WarnGate::new();
         if let Some((total, suppressed)) = GATE.tick() {
             let (pool, free_streams) = engine.backpressure_view();
+            let relay_occ = io.relay_slots().map(|p| p.stats());
             tracing::warn!(
                 site = "serve.get_backpressure",
                 err.code = "ERR_RESERVE_EXHAUSTED",
@@ -3866,6 +3871,8 @@ fn get_failed(
                 window_seq = spot.seq,
                 sent_bytes = spot.sent,
                 in_flight = spot.in_flight,
+                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
+                relay_slots_limit = ?relay_occ.map(|s| s.slots),
                 free_streams,
                 lease_slots = pool.slots,
                 lease_in_use = pool.in_use,
@@ -4205,7 +4212,7 @@ impl<S: ExecSource> SessionExec<S> {
                     sent: 0,
                     in_flight: 0,
                 };
-                return get_failed(&data.engine, e, a.dedupe.request_id, spot);
+                return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
             }
         };
         let meta = *get.meta();
@@ -4408,7 +4415,7 @@ impl<S: ExecSource> SessionExec<S> {
                             sent,
                             in_flight: get.in_flight(),
                         };
-                        return get_failed(&data.engine, e, a.dedupe.request_id, spot);
+                        return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
                     }
                 };
                 // a whole-object window is a whole record or a whole-record piece: its bytes start at the slot's start
@@ -4484,7 +4491,7 @@ impl<S: ExecSource> SessionExec<S> {
                             sent,
                             in_flight: get.in_flight(),
                         };
-                        return get_failed(&data.engine, e, a.dedupe.request_id, spot);
+                        return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
                     }
                 };
                 for (i, chunk) in lease.view().chunks(window).enumerate() {
