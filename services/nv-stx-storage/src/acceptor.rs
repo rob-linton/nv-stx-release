@@ -4424,6 +4424,9 @@ impl<S: Wire> ConnStream<'_, S> {
         }
         {
             tracing::warn!(
+                site = "acceptor.one_exec_per_session",
+                err.code = "ERR_RESERVE_EXHAUSTED",
+                status = RpcStatus::DeclinedOverload.name(),
                 stream = self.id,
                 refused = other,
                 ?what,
