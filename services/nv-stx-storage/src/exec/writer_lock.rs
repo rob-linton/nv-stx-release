@@ -44,8 +44,8 @@ use super::credits::{CreditClass, GrantFor, GrantSlot};
 use super::lock_fp::LockFpMatched;
 use super::{
     AdmitCheck, AuthoritySource, ExecAuthority, ExecSession, Refused, capability_invalid,
-    capability_refusal, concealed, envelope_scope, holder_ctx, id16, overload, refused,
-    revalidate_refusal, stale, structure,
+    capability_refusal, concealed, envelope_scope, holder_ctx, id16, refused, revalidate_refusal,
+    stale, structure,
 };
 
 /// The HKDF `info` label of the bed lock-token key (SEAM-06 INV-LK-15; SEAM-13 §3.19's `lock-token` ring is owed).
@@ -266,17 +266,16 @@ pub(crate) fn admit_writer_lock(
         request_id,
         route_attempt: ids.route_attempt,
     };
-    let Some(grant) = s.session.and_then(|session| match credit {
-        px::credit_ref::Kind::GrantId(g) => {
-            GrantSlot::redeem(&s.credits, session, *g, what, received_at)
-        }
-        // OD-RPC-15 (b), bit 12: reserved here, declined before any work
-        px::credit_ref::Kind::ReserveInline(_) => {
-            GrantSlot::reserve_inline(&s.credits, session, what, received_at)
-        }
-    }) else {
-        return Err(overload(AdmitCheck::Credit));
-    };
+    // OD-RPC-15 (b), bit 12: a ReserveInline credit is reserved here, declined before any work
+    let grant = super::take_credit(
+        &s.credits,
+        s.session,
+        credit,
+        what,
+        received_at,
+        "writer_lock.credit",
+        None,
+    )?;
     // the SEAM-14 owner's condition (c): step 5 of `verify_writer_lock` compared `token_fp` (over these bytes) with the
     // capability's, so these bytes are the ones the capability names
     let presented =
