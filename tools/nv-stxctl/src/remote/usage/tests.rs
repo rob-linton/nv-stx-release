@@ -209,8 +209,18 @@ fn s420c1_usage_metered_table_lists_rows_then_gaps() {
     let lines: Vec<&str> = t.lines().collect();
     assert_eq!(
         lines[0].split_whitespace().collect::<Vec<_>>(),
-        ["INTERVAL-START", "METER", "BUCKET", "PRINCIPAL", "QUANTITY"]
+        [
+            "INTERVAL-START",
+            "METER",
+            "BUCKET",
+            "PRINCIPAL",
+            "QUANTITY",
+            "STATE",
+            "PROVISIONAL",
+            "LABELS"
+        ]
     );
+    // (P2-6) a P1 answer has no state: shown as `-`, provisional
     assert_eq!(
         lines[1].split_whitespace().collect::<Vec<_>>(),
         [
@@ -218,12 +228,24 @@ fn s420c1_usage_metered_table_lists_rows_then_gaps() {
             "requests.read",
             "bk_00000000000000000000000001",
             "pr_00000000000000000000000001",
-            "16"
+            "16",
+            "-",
+            "yes",
+            "-"
         ]
     );
     assert_eq!(
         lines[2].split_whitespace().collect::<Vec<_>>(),
-        ["0", "storage.logical_retained", "-", "anonymous", "5900000"]
+        [
+            "0",
+            "storage.logical_retained",
+            "-",
+            "anonymous",
+            "5900000",
+            "-",
+            "yes",
+            "-"
+        ]
     );
     assert_eq!(lines[3], "GAPS");
     assert_eq!(
@@ -236,6 +258,49 @@ fn s420c1_usage_metered_table_lists_rows_then_gaps() {
             "tp_00000000000000000000000001"
         ]
     );
+    assert_eq!(lines[6], "WATERMARK none  PROVISIONAL yes");
     assert_eq!(next_cursor(body).as_deref(), Some("0a1b"));
     assert!(table(br#"{"type":"urn:nv-stx:problem:not_found"}"#).is_none());
+}
+
+/// (S4.20 P2-6) The table shows each row's interval state, whether it is provisional and its labels (a count, `+` when
+/// it is a lower bound), then the watermark and the view's provisional flag; a state this build does not know is shown
+/// provisional even when the server says final (SEAM-17 Q9 condition 2).
+#[test]
+fn s420p26_usage_metered_table_shows_the_state_per_row_and_the_watermark() {
+    let body = br#"{"tenant_id":"tn_00000000000000000000000001","namespace_id":"ns_00000000000000000000000001",
+        "interval_ms":60000,"from_ms":0,"to_ms":180000,"provisional":true,"watermark_ms":120000,
+        "usage":[{"interval_start_ms":0,"meter":"requests.read","bucket_id":null,"principal_kind":"anonymous",
+                  "principal_id":null,"quantity":"16","interval_state":"closed_with_gaps","provisional":false,
+                  "labels":[{"label":"gap","count":2,"count_complete":true},{"label":"reconciliation-not-run"}]},
+                 {"interval_start_ms":60000,"meter":"requests.read","bucket_id":null,"principal_kind":"anonymous",
+                  "principal_id":null,"quantity":"3","interval_state":"closed_with_gaps","provisional":true,
+                  "labels":[{"label":"producer-silent","count":1,"count_complete":false},{"label":"development_clock"}]},
+                 {"interval_start_ms":120000,"meter":"requests.read","bucket_id":null,"principal_kind":"anonymous",
+                  "principal_id":null,"quantity":"1","interval_state":"reconciled","provisional":false,"labels":[]}],
+        "gaps":[],"gaps_truncated":false}"#;
+    let t = table(body).unwrap();
+    let lines: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        lines[1][5..],
+        ["closed_with_gaps", "no", "gap=2,reconciliation-not-run"]
+    );
+    assert_eq!(
+        lines[2][5..],
+        [
+            "closed_with_gaps",
+            "yes",
+            "producer-silent=1+,development_clock"
+        ]
+    );
+    assert_eq!(lines[3][5..], ["reconciled", "yes", "-"]);
+    assert_eq!(t.lines().last(), Some("WATERMARK 120000  PROVISIONAL yes"));
+    let fin = String::from_utf8_lossy(body).replace(
+        r#""provisional":true,"watermark_ms""#,
+        r#""provisional":false,"watermark_ms""#,
+    );
+    assert_eq!(
+        table(fin.as_bytes()).unwrap().lines().last(),
+        Some("WATERMARK 120000  PROVISIONAL no")
+    );
 }

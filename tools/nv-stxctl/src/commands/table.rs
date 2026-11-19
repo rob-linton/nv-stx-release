@@ -942,7 +942,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::opt("--after", "usage_cursor"),
             Arg::opt("--limit", "usage_limit"),
         ],
-        "A namespace's metered usage (provisional): one line per row, then its gaps; the next cursor on stderr.",
+        "A namespace's metered usage: one line per row with its interval state, then its gaps and the watermark; the next cursor on stderr.",
     ),
     node(
         "logout",
