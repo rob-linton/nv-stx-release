@@ -183,8 +183,8 @@ pub fn check(root: &Path, at: &str, b: &Benchmark, f: &mut Findings) {
     for e in purpose_errors(b.purpose, &b.ct_ids, &b.qualifies) {
         err(e);
     }
-    // SEAM-01 §3.20 and §3.22 (INV-WS-54): a card level names card SKUs and no host class; a generic-host level
-    // names registered host classes and never a card SKU.
+    // SEAM-01 INV-WS-54: a card level names card SKUs and no host class; a generic-host level names registered
+    // host classes and never a card SKU (SEAM-01 §3.20 and §3.22).
     let generic = match b.level.as_str() {
         "real-card" | "multi-card" => false,
         "generic-host" | "multi-host" => true,
