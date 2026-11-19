@@ -263,15 +263,19 @@ fn allow_a_product_exec_source_serves_the_catalogs_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// S1.23 P3b-2 S6, DENY: option (A) one-sync on (q76's default) over a root-signed catalog whose `holders[]` names two
-/// storage nodes sends every PUT of the process to two-sync (`bench_ack::catalog_fallback`: a product start keeps no
-/// q90 NodeWindow rows, so the multi-node rule falls back where a bed's window would not): the reason names the count, no bucket versioning is read, and no PUT of any bucket takes
-/// an early place; the start is never refused. PRESERVE: the same catalog with one `holders[]` row keeps one-sync, after
-/// reading the versioning of every namespace the catalog lists.
+/// q150 P3-2 (rewrites S1.23 P3b-2 S6's `one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog`): on a product
+/// node the ClusterMembership record, not the catalog's `holders[]` count, decides who is a one-sync peer
+/// (`bench_ack::catalog_fallback` -> `OneSyncFallback::of_membership`; the record's side is `membership_product_tests`).
+/// ALLOW: option (A) one-sync on (q76's default) over a root-signed catalog whose `holders[]` names two storage nodes is
+/// no process fallback (`process == None`), and the versioning of every namespace the catalog lists is read; with two
+/// holders an Enabled bucket stays two-sync in every build (S6.24 slice 1's single-node rule) while an Unversioned one
+/// takes an early place. One holder: no process fallback either. DENY (unchanged): no signed catalog keeps `process`
+/// set, and nothing is read.
 #[cfg(feature = "data-path")]
 #[test]
-fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
+fn q150_p3_2_a_multi_holder_catalog_is_no_process_fallback_and_no_catalog_still_is() {
     use crate::exec::bench_ack::{catalog_fallback, object_meta_gate};
+    use nv_stx_metadata::records::policy_state::Versioning;
     use nv_stx_types::id::{BucketId, InstanceId};
     let c = cluster();
     let holder = |n: u8| {
@@ -285,7 +289,9 @@ fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
         .enable_time()
         .build()
         .unwrap();
-    for (tag, holders, two_sync) in [
+    let (plain, enabled) = ([0x0B; 16], [0x0E; 16]);
+    let reads = std::cell::Cell::new(Vec::new());
+    for (tag, holders, multi) in [
         ("1sync-two", vec![holder(0x4C), holder(0x4D)], true),
         ("1sync-one", vec![holder(0x4C)], false),
     ] {
@@ -295,7 +301,6 @@ fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
         std::fs::write(&cfg.path, c.sign_doc(5, &d)).unwrap();
         let s = stand_ins(Some(&cfg), &c.bundle);
         assert!(matches!(s, ProductStandIns::Catalog(_)), "harness: {s:?}");
-        let reads = std::cell::Cell::new(Vec::new());
         let f = rt.block_on(catalog_fallback(
             true,
             &s,
@@ -304,37 +309,69 @@ fn one_sync_falls_back_to_two_sync_on_a_multi_holder_catalog() {
                 let mut r = reads.take();
                 r.push(ns);
                 reads.set(r);
-                async { Ok::<_, nv_stx_errors::NvStxError>(Vec::new()) }
+                async move {
+                    Ok::<_, nv_stx_errors::NvStxError>(vec![
+                        (plain.to_vec(), Versioning::Unversioned as i32),
+                        (enabled.to_vec(), Versioning::Enabled as i32),
+                    ])
+                }
             },
         ));
+        // ALLOW: no process fallback over holders[], one holder or two
+        assert_eq!(f.process, None, "{tag}: a process fallback over holders[]");
+        assert_eq!(f.multi_holder, multi, "{tag}");
+        assert_eq!(
+            reads.take(),
+            vec![scope()],
+            "{tag}: every namespace the catalog lists is read"
+        );
         let ack = object_meta_gate(None, true).expect("on");
         f.apply(&ack);
-        let bucket = BucketId::from_bytes([0x0B; 16]).unwrap();
-        if two_sync {
-            let why = f.process.as_deref().expect("two-sync for the process");
-            assert!(why.contains("2 storage nodes"), "{why}");
+        assert!(
+            ack.admit(BucketId::from_bytes(plain).unwrap(), b"k")
+                .is_some(),
+            "{tag}: an Unversioned bucket's PUT takes no early place"
+        );
+        if multi {
+            // S6.24 slice 1: with more than one holder an Enabled bucket is two-sync in every build
+            assert_eq!(f.buckets, vec![BucketId::from_bytes(enabled).unwrap()]);
+            assert!(f.puts_only.is_empty(), "{tag}: puts-only on two holders");
             assert!(
-                reads.take().is_empty(),
-                "no versioning read once the process is two-sync"
-            );
-            assert!(
-                ack.admit(bucket, b"k").is_none(),
-                "an early place on a multi-holder catalog"
-            );
-        } else {
-            assert_eq!(f.process, None);
-            assert_eq!(
-                reads.take(),
-                vec![scope()],
-                "every namespace the catalog lists is read"
-            );
-            assert!(
-                ack.admit(bucket, b"k").is_some(),
-                "a single holder keeps one-sync"
+                ack.admit(BucketId::from_bytes(enabled).unwrap(), b"k")
+                    .is_none(),
+                "{tag}: an Enabled bucket took an early place on two holders"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+    // DENY (unchanged): no signed catalog keeps every PUT of the process on two-sync, and nothing is read
+    let f = rt.block_on(catalog_fallback(
+        true,
+        &ProductStandIns::None,
+        std::time::Duration::from_secs(1),
+        |ns| {
+            let mut r = reads.take();
+            r.push(ns);
+            reads.set(r);
+            async { Ok::<_, nv_stx_errors::NvStxError>(Vec::new()) }
+        },
+    ));
+    assert!(
+        reads.take().is_empty(),
+        "a versioning read without a catalog"
+    );
+    assert!(
+        f.process.as_deref().is_some_and(|w| w.contains("catalog")),
+        "no catalog: {:?}",
+        f.process
+    );
+    let ack = object_meta_gate(None, true).expect("on");
+    f.apply(&ack);
+    assert!(
+        ack.admit(BucketId::from_bytes(plain).unwrap(), b"k")
+            .is_none(),
+        "an early place without a catalog"
+    );
 }
 
 /// S6.24 slice 2's gate flip, the product start (`bench_ack::catalog_fallback` over a root-signed catalog):
@@ -439,12 +476,14 @@ fn s624_slice2_a_product_start_keeps_an_enabled_bucket_one_sync_on_one_holder_on
 
 /// S6.23 M9-1, part (3) guard (the window stays SHUT in a product build; the SEAM-03 owner's D3-a condition 3). Over a
 /// root-signed catalog: one `holders[]` row and no membership record keeps today's one-sync (no process fallback, no
-/// lease, an early place); one row with a declared, joined lease keeps one-sync and the lease is held; two rows send the
-/// process to two-sync with or without a lease. In every case the process keeps no
+/// lease, an early place); one row with a declared, joined lease keeps one-sync and the lease is held. q150 P3-2 (the
+/// contract changed from "two rows send the process to two-sync"): two rows are no process fallback either, with or
+/// without a lease; whether such a node answers one-sync is its ClusterMembership record's decision (the sole
+/// ack-capable member only: `membership_product_tests`' `q150_p3_2_*` DENY tests). In every case the process keeps no
 /// cross-node window (`BenchAck::window_kept` is `false`: the window is compiled out of product builds).
 #[cfg(all(feature = "data-path", not(feature = "bed-config-source")))]
 #[test]
-fn s623_m9_1_product_window_stays_shut_and_multi_holder_writes_stay_two_sync() {
+fn s623_m9_1_product_window_stays_shut_and_multi_holder_catalogs_are_no_process_fallback() {
     use crate::exec::bench_ack::{catalog_fallback, object_meta_gate};
     use crate::exec::writer_lease::{LeaseCas, LeasePort, WriterLease};
     use nv_stx_types::id::{BucketId, InstanceId};
@@ -486,7 +525,7 @@ fn s623_m9_1_product_window_stays_shut_and_multi_holder_writes_stay_two_sync() {
         .build()
         .unwrap();
     let bucket = BucketId::from_bytes([0x0B; 16]).unwrap();
-    for (tag, holders, with_lease, two_sync) in [
+    for (tag, holders, with_lease, multi) in [
         ("m9-one", vec![holder(0x4C)], false, false),
         ("m9-one-lease", vec![holder(0x4C)], true, false),
         ("m9-two", vec![holder(0x4C), holder(0x4D)], false, true),
@@ -526,13 +565,10 @@ fn s623_m9_1_product_window_stays_shut_and_multi_holder_writes_stay_two_sync() {
             assert!(ack.lease_held(), "{tag}: no lease set: every check passes");
         }
         assert!(!ack.window_kept(), "{tag}: a product build keeps no window");
-        if two_sync {
-            let why = f.process.as_deref().expect("two-sync for the process");
-            assert!(why.contains("2 storage nodes"), "{tag}: {why}");
-            assert!(
-                ack.admit(bucket, b"k").is_none(),
-                "{tag}: one-sync on a multi-holder catalog"
-            );
+        if multi {
+            // q150 P3-2: no process fallback over holders[]; the membership record decides
+            assert_eq!(f.process, None, "{tag}");
+            assert!(f.multi_holder, "{tag}");
         } else {
             assert_eq!(f.process, None, "{tag}");
             assert!(

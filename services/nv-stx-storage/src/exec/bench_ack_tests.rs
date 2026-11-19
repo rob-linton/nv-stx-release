@@ -1259,8 +1259,9 @@ fn one_sync_falls_back_when_versioning_is_unreadable() {
 
 /// S1.23 P3b-2 S6, DENY: a product start with no signed catalog (no `holders[]`, so no exec server either) sends every
 /// PUT to two-sync with one-sync on, and reads nothing; with one-sync off nothing falls back. The multi-holder catalog
-/// (the single-node rule over a real signed catalog) is `catalog_source::tests::one_sync_falls_back_to_two_sync_on_a_
-/// multi_holder_catalog`. PRESERVE: the holders rule through `OneSyncFallback::of_holders`: a start that keeps no
+/// (q150 P3-2: no process fallback over a real signed catalog; the membership record decides) is
+/// `catalog_source::tests::q150_p3_2_a_multi_holder_catalog_is_no_process_fallback_and_no_catalog_still_is`. PRESERVE
+/// (the bed's rule, `meta_host::build`): the holders rule through `OneSyncFallback::of_holders`: a start that keeps no
 /// NodeWindow rows (a product's) falls back with more than one holder; q90 Q3: a bed's start, which keeps them, stays
 /// one-sync under the cross-node window; one holder, or one-sync off, never falls back.
 #[test]

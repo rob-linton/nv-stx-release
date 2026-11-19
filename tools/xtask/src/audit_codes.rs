@@ -115,6 +115,9 @@ pub const CODES: &[(u32, &str)] = &[
     // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
     (106, "tenants.plugin_installations.create"),
     (107, "namespaces.buckets.plugin_bindings.create"),
+    // S2.7 task 3 slice 3: the binding enable and disable (nv-stx3's SEAM-17/18 allocation of 15 November 2026)
+    (108, "namespaces.buckets.plugin_bindings.enable"),
+    (109, "namespaces.buckets.plugin_bindings.disable"),
     // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
@@ -139,6 +142,10 @@ pub const CODES: &[(u32, &str)] = &[
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17 ruling, "audit_code 111, re-check at push time"): PUT
+    // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
+    // open PR branches (lane nv-stx8's re-check, 18 November 2026)
+    (136, "system.ingress_groups.update"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

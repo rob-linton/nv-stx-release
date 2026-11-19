@@ -1149,8 +1149,8 @@ pub(crate) fn validate_header(
     }
 }
 
-/// [`validate_header`] for an infrastructure META read (S6.23 M5a `ReadClusterMembership`), bound to no namespace: the
-/// same checks, and the envelope must carry no scope.
+/// [`validate_header`] for an infrastructure META read (S6.23 M5a `ReadClusterMembership`; S4.21 5b-2
+/// `OwnMeterProducer`), bound to no namespace: the same checks, and the envelope must carry no scope.
 pub(crate) fn validate_header_unscoped(
     e: &proto::Envelope,
     negotiated: FeatureSet,
