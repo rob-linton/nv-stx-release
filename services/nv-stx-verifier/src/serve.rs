@@ -48,6 +48,14 @@
 //!   `WatchRevocations`), as before. Its entries come from `--associations`: a SIGHUP reload that raises a node's `MK`
 //!   key epoch (the administrator's approval of a rotation, SEAM-13 §3.5) appends a `Node` entry revoking every
 //!   decision below the new epoch.
+//! * **Card replacement and quarantine** (S5.4 P4, SEAM-13 §3.22, INV-ID-13, INV-ID-34; both modes). An associations
+//!   line may end in `replaces=<old node_id>`: the administrator's approval that this card (a new `NodeId` with its own
+//!   `MK`) replaces the old node, which must be associated (or already quarantined) and is then no longer listed. The
+//!   reload (or the start) journals a `Node` entry with no key-epoch bound and reason 2 (node replaced) before it
+//!   accepts the new association, so every decision of the old node is revoked and the node is quarantined. A
+//!   quarantined node that returns (listed again) gets `ID_ADMISSION_REVOKED` on every admission request, before the
+//!   mode's own checks, and no feed read; no key epoch lifts it, only a new `NodeId`. The new card inherits nothing: its
+//!   device lineage, decisions and association are its own.
 //! * **Time.** The feed's `issued_at_ms` and generations come from the host clock; SEAM-06 trusted time is owed (no
 //!   challenge or decision, which would need it, is issued in this mode).
 //!
@@ -78,6 +86,8 @@
 //!   does. A journal that does not start (or holds another trust domain's or cluster's records) refuses the start.
 //!   (S5.4 P1) At start this member founds the journal's member registry (a new group) or must be its current member
 //!   at this node: a journal of another member key, or of a removed member, refuses the start (SEAM-13 INV-ID-13).
+//!   (S5.4 P4) When the journal's ceremony names this member as the first, `--node` must be the card it names: the
+//!   journal and member key copied to another card refuse the start.
 //! * **Member approvals** (S5.4 P1, SEAM-13 INV-ID-40; `serve/approvals.rs`). `--member-approvals DIR` with
 //!   `--admin-approval-key FILE` (both, and only with `--journal-raft`): each security-administrator approval in `DIR`
 //!   is applied once, at start and on every SIGHUP, through the journal's admission flow (sponsor a voter, admission
@@ -111,11 +121,13 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPai
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::decision::SelfApprovalGuard;
 use nv_stx_identity::decision::signer::AdmissionSigner;
-use nv_stx_identity::evidence::IdCode;
+use nv_stx_identity::evidence::{ChallengePurpose, IdCode};
 use nv_stx_identity::names::{is_dev_trust_domain, svc_uri_of};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::peer_binding::leaf_spki;
-use nv_stx_identity::revocation::{REASON_SUPERSEDED, RevocationEntry, Subject};
+use nv_stx_identity::revocation::{
+    REASON_NODE_REPLACED, REASON_SUPERSEDED, RevocationEntry, Subject,
+};
 use nv_stx_identity::tls::mgmt::MgmtPin;
 use nv_stx_identity::tls::verifier_api::{
     MkPinnedClientVerifier, VerifierCaller, verifier_api_server_config,
@@ -416,7 +428,13 @@ fn mode_args(kv: &HashMap<&str, &str>) -> Result<ModeArgs, ArgsError> {
 struct Association {
     pin: MgmtPin,
     key_epoch: u64,
+    /// (S5.4 P4) `replaces=<node_id>`: the administrator's approval that this card replaces the old node (SEAM-13
+    /// §3.22 step 3); the old node is quarantined by [`apply_associations`].
+    replaces: Option<NodeId>,
 }
+
+/// (S5.4 P4) The optional fourth field of an associations line.
+const REPLACES: &str = "replaces=";
 
 fn parse_associations(text: &str) -> Result<Vec<Association>, String> {
     let mut out: Vec<Association> = Vec::new();
@@ -426,8 +444,16 @@ fn parse_associations(text: &str) -> Result<Vec<Association>, String> {
             continue;
         }
         let f: Vec<&str> = line.split_whitespace().collect();
-        let [node, fp, epoch] = f.as_slice() else {
-            return Err(format!("associations line {}: want 3 fields", i + 1));
+        let (node, fp, epoch, replaces) = match f.as_slice() {
+            [node, fp, epoch] => (node, fp, epoch, None),
+            [node, fp, epoch, r] => {
+                let old = r
+                    .strip_prefix(REPLACES)
+                    .and_then(|t| NodeId::parse_text(t).ok())
+                    .ok_or_else(|| format!("associations line {}: not replaces=<node>", i + 1))?;
+                (node, fp, epoch, Some(old))
+            }
+            _ => return Err(format!("associations line {}: want 3 or 4 fields", i + 1)),
         };
         let node_id =
             NodeId::parse_text(node).map_err(|_| format!("associations line {}: node", i + 1))?;
@@ -441,13 +467,33 @@ fn parse_associations(text: &str) -> Result<Vec<Association>, String> {
         if out.iter().any(|a| a.pin.node_id == node_id) {
             return Err(format!("associations line {}: node listed twice", i + 1));
         }
+        // SEAM-13 INV-ID-13: a replacement card has a new NodeId, never the one it replaces
+        if replaces == Some(node_id) {
+            return Err(format!(
+                "associations line {}: a replacement card needs a new NodeId",
+                i + 1
+            ));
+        }
         out.push(Association {
             pin: MgmtPin {
                 node_id,
                 fingerprint,
             },
             key_epoch,
+            replaces,
         });
+    }
+    // (S5.4 P4) a replaced node is never also approved, and one old node has one replacement
+    for (i, a) in out.iter().enumerate() {
+        let Some(old) = a.replaces else { continue };
+        if out.iter().any(|b| b.pin.node_id == old) {
+            return Err(format!(
+                "associations: {old} is replaced and still listed (SEAM-13 §3.22: the replaced node is quarantined)"
+            ));
+        }
+        if out.iter().skip(i + 1).any(|b| b.replaces == Some(old)) {
+            return Err(format!("associations: {old} is replaced twice"));
+        }
     }
     Ok(out)
 }
@@ -689,16 +735,13 @@ fn mk_associated_now(state: &State, node: &[u8; 16]) -> bool {
 /// revoking every decision below the new epoch, appended before the new fingerprint is accepted, so the old epoch's
 /// device and service decisions are revoked and the next `SubmitEvidence` draws a fresh lineage at the new epoch. The
 /// whole reload is refused, nothing changed, when an epoch would fall, a fingerprint changes without its epoch, or the
-/// feed has no room. Returns the nodes rotated, with their new epochs.
-fn reload_associations(
-    state: &State,
-    text: &str,
-    now_ms: u64,
-) -> Result<Vec<([u8; 16], u64)>, String> {
+/// feed has no room. (S5.4 P4) A line `replaces=<old>` quarantines the old node ([`apply_associations`]). Returns the
+/// nodes rotated, with their new epochs, and the nodes quarantined by this reload.
+fn reload_associations(state: &State, text: &str, now_ms: u64) -> Result<Reloaded, String> {
     let assoc = parse_associations(text)?;
     let mut feed = state.feed.lock().map_err(|_| "feed lock".to_owned())?;
     let mut epochs = state.epochs.write().map_err(|_| "epochs lock".to_owned())?;
-    let rotated = apply_associations(
+    let reloaded = apply_associations(
         &assoc,
         &mut feed,
         &mut epochs,
@@ -713,11 +756,29 @@ fn reload_associations(
     drop(epochs);
     drop(feed);
     state.feed_changed.notify_waiters();
-    Ok(rotated)
+    Ok(reloaded)
+}
+
+/// What an associations reload changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Reloaded {
+    /// The nodes whose `MK` rotation was approved, with their new key epochs.
+    rotated: Vec<([u8; 16], u64)>,
+    /// (S5.4 P4) The nodes this reload quarantined: each replaced by a new card.
+    replaced: Vec<[u8; 16]>,
 }
 
 /// [`reload_associations`] over the locked feed and epochs: checks every rule first, then appends one `Node` entry per
 /// rotated node and replaces `epochs`; on any refusal nothing changed.
+///
+/// (S5.4 P4, SEAM-13 §3.22) A line `replaces=<old>` is the administrator's approval of a card replacement. The old node
+/// must be associated now (or already quarantined: a reload of the same file appends nothing), and gets a `Node`
+/// entry with no key-epoch bound and reason [`REASON_NODE_REPLACED`]: every decision of the old `NodeId` is revoked and the node
+/// is quarantined ([`FeedLog::quarantines`]), journalled before the new association is accepted. The new card is a
+/// new `NodeId` with its own `MK`; it inherits nothing: no association (its own line), no device lineage
+/// ([`device_lineage`] names the node) and no service decision (each is bound to its node), so it is admitted only on
+/// its own fresh evidence.
+#[allow(clippy::too_many_lines)]
 fn apply_associations(
     assoc: &[Association],
     feed: &mut FeedLog,
@@ -726,7 +787,7 @@ fn apply_associations(
     mut draw_id: impl FnMut() -> Result<[u8; 16], String>,
     issued_by: [u8; 16],
     now_ms: u64,
-) -> Result<Vec<([u8; 16], u64)>, String> {
+) -> Result<Reloaded, String> {
     let old_pins: HashMap<[u8; 16], NodeFingerprint> = current
         .iter()
         .map(|p| (*p.node_id.as_bytes(), p.fingerprint))
@@ -752,29 +813,61 @@ fn apply_associations(
             rotated.push((node, a.key_epoch));
         }
     }
-    let subjects: Vec<Subject> = rotated
+    // (S5.4 P4) the replacements still to record: an old node already quarantined (the same file reloaded) appends
+    // nothing; any other must be an associated node, so a mistyped NodeId quarantines nobody
+    let mut replaced = Vec::new();
+    for a in assoc {
+        let Some(old) = a.replaces else { continue };
+        let old_bytes = *old.as_bytes();
+        if feed.quarantines(&old_bytes) {
+            continue;
+        }
+        if !epochs.contains_key(&old_bytes) {
+            return Err(format!(
+                "associations: {} replaces {old}, which is not an associated node",
+                a.pin.node_id
+            ));
+        }
+        replaced.push(old_bytes);
+    }
+    let subjects: Vec<(Subject, u64)> = rotated
         .iter()
-        .map(|(node, e)| Subject::Node {
-            node_id: *node,
-            below_key_epoch: Some(*e),
+        .map(|(node, e)| {
+            (
+                Subject::Node {
+                    node_id: *node,
+                    below_key_epoch: Some(*e),
+                },
+                REASON_SUPERSEDED,
+            )
         })
+        .chain(replaced.iter().map(|old| {
+            (
+                Subject::Node {
+                    node_id: *old,
+                    below_key_epoch: None,
+                },
+                REASON_NODE_REPLACED,
+            )
+        }))
         .collect();
-    if subjects.iter().any(|s| !feed.has_room(s)) {
+    if subjects.iter().any(|(s, _)| !feed.has_room(s)) {
         return Err("associations: the revocation feed is full".to_owned());
     }
     let mut ids = Vec::with_capacity(subjects.len());
     for _ in &subjects {
         ids.push(draw_id()?);
     }
-    // (SEAM-13 §3.5) The old epoch's decisions are revoked before the new fingerprint is accepted
-    for (subject, id) in subjects.into_iter().zip(ids) {
+    // (SEAM-13 §3.5) The old epoch's decisions are revoked before the new fingerprint is accepted; (§3.22 step 1) a
+    // replaced node's before its replacement is
+    for ((subject, reason), id) in subjects.into_iter().zip(ids) {
         let generation = feed.draw(now_ms);
         // (S5.4) a journal refusal refuses the reload with the epochs unchanged; an entry already appended stays (it
         // only revokes, so the node is refused until the reload is retried)
         feed.append(RevocationEntry {
             id,
             subject,
-            reason: REASON_SUPERSEDED,
+            reason,
             effective_generation: generation,
             effective_from_ms: now_ms,
             issued_by,
@@ -785,7 +878,62 @@ fn apply_associations(
         .iter()
         .map(|a| (*a.pin.node_id.as_bytes(), a.key_epoch))
         .collect();
-    Ok(rotated)
+    Ok(Reloaded { rotated, replaced })
+}
+
+/// (S5.4 P4, SEAM-13 INV-ID-47) The platform changes the verifier has recorded, per node: after a planned update, a
+/// platform lifecycle operation (a boot), a firmware change or a card replacement, the node's earlier device admission
+/// does not carry over, and a service is admitted only on a device decision issued on evidence collected after the
+/// change. The signal is the purpose of the node's own `OpenChallenge` (the agent sends `Boot` on every start, which a
+/// reboot or a core update is); recording draws a generation from the feed's clock, the clock every decision
+/// generation is drawn from, so "issued before the change" is a generation comparison. Held in memory, one entry per
+/// associated node that declared a change (the development mode's admission state, as its `admitted` map).
+#[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(crate) struct PlatformChanges {
+    /// Per node, the generation drawn when its latest platform change was recorded.
+    at: HashMap<[u8; 16], u64>,
+}
+
+#[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
+impl PlatformChanges {
+    /// Whether a challenge of `purpose` declares a platform change (SEAM-13 §3.11: evidence is required at boot,
+    /// firmware changes and replacement; INV-ID-47: after a planned update). Enrollment (no earlier admission), a
+    /// periodic refresh and the cluster bootstrap declare none.
+    pub(crate) fn is_change(purpose: ChallengePurpose) -> bool {
+        matches!(
+            purpose,
+            ChallengePurpose::Boot
+                | ChallengePurpose::FirmwareChange
+                | ChallengePurpose::Replacement
+                | ChallengePurpose::PostUpdate
+        )
+    }
+
+    /// Records a platform change of `node` at `generation`; a later record never lowers it.
+    pub(crate) fn record(&mut self, node: [u8; 16], generation: u64) {
+        let g = self.at.entry(node).or_insert(generation);
+        *g = (*g).max(generation);
+    }
+
+    /// Whether a device decision of `node` at `device_generation` still admits a service: `ID_ADMISSION_EXPIRED` when
+    /// it was issued before the node's latest recorded platform change (re-admission on current evidence is due).
+    pub(crate) fn check(&self, node: &[u8; 16], device_generation: u64) -> Result<(), IdCode> {
+        match self.at.get(node) {
+            // SEAM-13 INV-ID-47: an admission issued before a platform change does not carry over past it
+            Some(&changed) if device_generation < changed => Err(IdCode::AdmissionExpired),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// (S5.4 P4) Whether an admission request of `node` is refused because the node is quarantined (SEAM-13 §3.11
+/// `Quarantined`, §3.22 step 5): `Some(ID_ADMISSION_REVOKED)` while an entry of `feed` revokes the node whole (a
+/// replaced card's). Nothing lifts it: the card is admitted again only as a new node (a new `NodeId` and `MK`, and an
+/// administrator-approved association).
+fn quarantine_refusal(feed: &FeedLog, node: &[u8; 16]) -> Option<IdCode> {
+    // SEAM-13 INV-ID-34: a returning old node stays quarantined; its admission requests are refused, never re-admitted
+    feed.quarantines(node).then_some(IdCode::AdmissionRevoked)
 }
 
 /// Reloads `path` on every SIGHUP (the administrator's approval step); a refused reload is logged and changes nothing.
@@ -798,16 +946,25 @@ fn spawn_reload_on_hangup(state: Arc<State>, path: PathBuf) -> Result<(), String
                 .map_err(|e| format!("associations: {e}"))
                 .and_then(|t| reload_associations(&state, &t, now_ms()));
             match r {
-                Ok(rotated) => {
-                    for (node, epoch) in &rotated {
+                Ok(r) => {
+                    for (node, epoch) in &r.rotated {
                         tracing::warn!(
                             node = %hex(node),
                             key_epoch = epoch,
                             "verifier.api: an MK rotation approved: the node's decisions below the new key epoch are revoked"
                         );
                     }
+                    for node in &r.replaced {
+                        tracing::warn!(
+                            node = %hex(node),
+                            code = IdCode::AdmissionRevoked.as_str(),
+                            "verifier.api: a card replacement approved: every decision of the old node is revoked and \
+                             the node is quarantined (it is admitted again only as a new node)"
+                        );
+                    }
                     tracing::info!(
-                        rotated = rotated.len(),
+                        rotated = r.rotated.len(),
+                        replaced = r.replaced.len(),
                         "verifier.api: associations reloaded"
                     );
                 }
@@ -1187,12 +1344,39 @@ pub(crate) async fn run(
             control
                 .found(member_id, member_key_digest)
                 .map_err(|e| format!("--journal-raft {}: member registry: {e}", d.display()))?;
+            // (S5.4 P4) SEAM-13 INV-ID-13: the founder's journal and member key copied to another card are never served
+            control
+                .check_card(member_id, host)
+                .map_err(|e| format!("--journal-raft {}: member registry: {e}", d.display()))?;
             members = Some(control);
             FeedLog::restore(&trust_domain, feed_cluster, now_ms(), journal, entries)
         }
         // the development mode only: parse_args refuses a production serve without a journal
         (None, None) => FeedLog::new(&trust_domain, feed_cluster, now_ms()),
     };
+    // (S5.4 P4) a replacement approved while this member was down is recorded now: at start no node is associated yet,
+    // so each replaced node counts as associated here; one the journal holds already appends nothing
+    let mut feed = feed;
+    let mut epochs: HashMap<[u8; 16], u64> = assoc
+        .iter()
+        .filter_map(|a| a.replaces.map(|o| (*o.as_bytes(), 0)))
+        .collect();
+    let started = apply_associations(
+        &assoc,
+        &mut feed,
+        &mut epochs,
+        &[],
+        || random16(&rng).map_err(|_| "entropy".to_owned()),
+        member_id,
+        now_ms(),
+    )?;
+    for node in &started.replaced {
+        tracing::warn!(
+            node = %hex(node),
+            code = IdCode::AdmissionRevoked.as_str(),
+            "verifier.api: a card replacement recorded at start: the old node is quarantined"
+        );
+    }
     // (S5.4 P1) the member approvals: one pass now (a directory or file that is not private refuses the start), then
     // one per SIGHUP
     let approvals = match (member_approvals, members.clone()) {
@@ -1223,12 +1407,8 @@ pub(crate) async fn run(
         member_public: member_public.clone(),
         trust_domain,
         callers: ident.callers,
-        epochs: RwLock::new(
-            assoc
-                .iter()
-                .map(|a| (*a.pin.node_id.as_bytes(), a.key_epoch))
-                .collect(),
-        ),
+        // apply_associations left exactly the file's nodes and epochs
+        epochs: RwLock::new(epochs),
         // SEAM-13 INV-ID-41: the guard (also INV-ID-02) knows this member's node, its own identity and its worker.
         signer: AdmissionSigner::new(
             SelfApprovalGuard::new(host, (host, Role::Signer), (host, Role::Worker)),
@@ -1459,6 +1639,22 @@ async fn admission(state: &Arc<State>, caller: &Caller, m: Message) -> Message {
             node = %hex(&caller.node),
             code = code.as_str(),
             "verifier.api: admission refused: the request is for the card this verifier runs on"
+        );
+        return refusal(code);
+    }
+    // (S5.4 P4) a quarantined node (a replaced card that returns) is refused in both modes, before the mode's checks,
+    // with the named reason; a poisoned feed lock refuses too (fail closed)
+    let quarantined = match state.feed.lock() {
+        Ok(f) => quarantine_refusal(&f, &caller.node),
+        Err(_) => Some(IdCode::VerifierOverloaded),
+    };
+    if let Some(code) = quarantined {
+        tracing::warn!(
+            method = admission_method(&m).unwrap_or("unknown"),
+            node = %hex(&caller.node),
+            code = code.as_str(),
+            "verifier.api: admission refused: the node is quarantined (replaced or revoked whole); it is admitted \
+             again only as a new node"
         );
         return refusal(code);
     }
@@ -2230,7 +2426,7 @@ mod tests {
         // ALLOW: the rotation
         let a = parse_associations(&line(&fp2, 2)).unwrap();
         let r = apply_associations(&a, &mut feed, &mut epochs, &[pin(fp1)], ids, [9; 16], 2_000);
-        assert_eq!(r, Ok(vec![(n, 2)]));
+        assert_eq!(r.map(|r| r.rotated), Ok(vec![(n, 2)]));
         assert_eq!(epochs.get(&n), Some(&2));
         assert!(
             feed.revokes_node(&n, 1, &lineage(1)),
@@ -2243,7 +2439,233 @@ mod tests {
         // ALLOW: an unchanged reload appends nothing
         let g = feed.generation();
         let r = apply_associations(&a, &mut feed, &mut epochs, &[pin(fp2)], ids, [9; 16], 3_000);
-        assert_eq!(r, Ok(vec![]));
+        assert_eq!(r, Ok(Reloaded::default()));
         assert_eq!(feed.generation(), g);
+    }
+
+    /// A card for node `[n; 16]`: its `NodeId` and its pin (fingerprint `[n; 32]`).
+    fn card(n: u8) -> (NodeId, MgmtPin) {
+        let node = NodeId::from_bytes([n; 16]).unwrap();
+        (
+            node,
+            MgmtPin {
+                node_id: node,
+                fingerprint: NodeFingerprint::from_bytes([n; 32]),
+            },
+        )
+    }
+
+    /// Card `n`'s associations line at `epoch`, with `extra` fields.
+    fn line(n: u8, epoch: u64, extra: &str) -> String {
+        let (node, pin) = card(n);
+        format!("{node} {} {epoch}{extra}\n", pin.fingerprint.display())
+    }
+
+    /// S5.4 P4 (WP-D4-04 tasks 6 and 7; SEAM-13 §3.22, INV-ID-13, INV-ID-34; CT-ID-29's verifier unit half): the
+    /// administrator's approval of a card replacement, `replaces=<old>` on the new card's associations line.
+    /// ALLOW: the old node gets one `Node` entry with no key-epoch bound and reason 2 (node replaced), and leaves the
+    /// associations; the new card is a new `NodeId` and inherits nothing (another device lineage, nothing revoked, its
+    /// own association, its `MK` feed read open); another node is untouched; the same file again appends nothing; a card
+    /// re-activated as a new node (a new `NodeId`) is admitted. DENY: the old node is quarantined: every admission request
+    /// is refused with `ID_ADMISSION_REVOKED` at every key epoch, and its `MK` feed read is closed, also when it returns
+    /// (listed again) and when an `MK` rotation of it is approved; a replacement under the old `NodeId`, a replaced node
+    /// still listed, one node replaced twice and a malformed field are refused at parse; a replacement of a node that is
+    /// not associated is refused with nothing appended and the associations unchanged.
+    #[test]
+    fn s54_p4_a_replaced_card_is_quarantined_and_its_replacement_inherits_nothing() {
+        let (old, new, other, fresh) = (0x21u8, 0x22u8, 0x23u8, 0x24u8);
+        let b = |n: u8| [n; 16];
+        let replaces = |n: u8| format!(" replaces={}", card(n).0);
+        // DENY at parse
+        for (text, why) in [
+            (line(new, 1, &replaces(new)), "the old NodeId"),
+            (
+                line(new, 1, &replaces(old)) + &line(old, 1, ""),
+                "the replaced node still listed",
+            ),
+            (
+                line(new, 1, &replaces(old)) + &line(other, 1, &replaces(old)),
+                "replaced twice",
+            ),
+            (line(new, 1, " replaces=nd_zz"), "not a NodeId"),
+            (line(new, 1, &format!(" {}", card(old).0)), "no replaces="),
+            (line(new, 1, &(replaces(old) + " x")), "five fields"),
+        ] {
+            assert!(parse_associations(&text).is_err(), "{why}: {text}");
+        }
+        let mut feed = FeedLog::new(TD, [0xC1; 16], 1_000);
+        let mut epochs: HashMap<[u8; 16], u64> = [(b(old), 1), (b(other), 1)].into();
+        let current = [card(old).1, card(other).1];
+        let ids = || Ok([0x11; 16]);
+        let g0 = feed.generation();
+        // DENY: the node it replaces is not associated: nothing appended, the associations unchanged
+        let a =
+            parse_associations(&(line(new, 1, &replaces(fresh)) + &line(other, 1, ""))).unwrap();
+        let r = apply_associations(&a, &mut feed, &mut epochs, &current, ids, [9; 16], 2_000);
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(feed.generation(), g0);
+        assert_eq!(epochs.len(), 2);
+        assert!(epochs.contains_key(&b(old)));
+        // ALLOW: the replacement
+        let file = line(new, 1, &replaces(old)) + &line(other, 1, "");
+        let a = parse_associations(&file).unwrap();
+        let r = apply_associations(&a, &mut feed, &mut epochs, &current, ids, [9; 16], 2_000);
+        assert_eq!(
+            r,
+            Ok(Reloaded {
+                rotated: vec![],
+                replaced: vec![b(old)]
+            })
+        );
+        let snap = feed.snapshot(3_000);
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(
+            snap.entries[0].subject,
+            Subject::Node {
+                node_id: b(old),
+                below_key_epoch: None
+            }
+        );
+        assert_eq!(snap.entries[0].reason, REASON_NODE_REPLACED);
+        assert_eq!(
+            epochs,
+            HashMap::from([(b(new), 1), (b(other), 1)]),
+            "the old node left the associations"
+        );
+        // DENY: the old node is quarantined at every key epoch; its MK feed read is closed
+        assert_eq!(
+            quarantine_refusal(&feed, &b(old)),
+            Some(IdCode::AdmissionRevoked)
+        );
+        for e in [1, 2, u64::MAX] {
+            assert!(feed.revokes_node(&b(old), e, &device_lineage(TD, &b(old), e)));
+        }
+        // ALLOW: the new card inherits nothing: another lineage, nothing revoked, its own feed read
+        assert_ne!(
+            device_lineage(TD, &b(new), 1),
+            device_lineage(TD, &b(old), 1)
+        );
+        assert_eq!(quarantine_refusal(&feed, &b(new)), None);
+        assert!(!feed.revokes_node(&b(new), 1, &device_lineage(TD, &b(new), 1)));
+        assert!(mk_associated(TD, &epochs, &feed, &b(new)));
+        // PRESERVE: another node
+        assert_eq!(quarantine_refusal(&feed, &b(other)), None);
+        assert!(mk_associated(TD, &epochs, &feed, &b(other)));
+        // ALLOW: the same file again appends nothing
+        let g = feed.generation();
+        let pins = [card(new).1, card(other).1];
+        let r = apply_associations(&a, &mut feed, &mut epochs, &pins, ids, [9; 16], 4_000);
+        assert_eq!(r, Ok(Reloaded::default()));
+        assert_eq!(feed.generation(), g);
+        // DENY: the old card returns (listed again): associated, still quarantined, its feed read closed
+        let back = parse_associations(&(line(new, 1, "") + &line(old, 1, ""))).unwrap();
+        let r = apply_associations(&back, &mut feed, &mut epochs, &pins, ids, [9; 16], 5_000);
+        assert_eq!(r, Ok(Reloaded::default()));
+        assert!(epochs.contains_key(&b(old)));
+        assert_eq!(
+            quarantine_refusal(&feed, &b(old)),
+            Some(IdCode::AdmissionRevoked)
+        );
+        assert!(!mk_associated(TD, &epochs, &feed, &b(old)));
+        // DENY: an approved MK rotation does not lift the quarantine (no key epoch escapes it)
+        let mut rotated = card(old).1;
+        rotated.fingerprint = NodeFingerprint::from_bytes([0x99; 32]);
+        let rot = parse_associations(&format!(
+            "{}{} {} 2\n",
+            line(new, 1, ""),
+            card(old).0,
+            rotated.fingerprint.display()
+        ))
+        .unwrap();
+        let pins = [card(new).1, card(old).1];
+        let r = apply_associations(&rot, &mut feed, &mut epochs, &pins, ids, [9; 16], 6_000);
+        assert_eq!(r.map(|r| r.rotated), Ok(vec![(b(old), 2)]));
+        assert_eq!(
+            quarantine_refusal(&feed, &b(old)),
+            Some(IdCode::AdmissionRevoked)
+        );
+        assert!(!mk_associated(TD, &epochs, &feed, &b(old)));
+        // ALLOW: the card re-activated as a new node (a new NodeId and MK) is admitted
+        let renewed = parse_associations(&(line(new, 1, "") + &line(fresh, 1, ""))).unwrap();
+        let pins = [card(new).1, rotated];
+        let r = apply_associations(&renewed, &mut feed, &mut epochs, &pins, ids, [9; 16], 7_000);
+        assert_eq!(r, Ok(Reloaded::default()));
+        assert_eq!(quarantine_refusal(&feed, &b(fresh)), None);
+        assert!(mk_associated(TD, &epochs, &feed, &b(fresh)));
+    }
+
+    /// S5.4 P4 golden: the journal record of a replacement's entry (the old node `[0x21; 16]` revoked whole, reason 2,
+    /// at generation 65536, from 8192 ms, entry ID `[0x11; 16]`, issued by `[0x44; 16]`, trust domain `prod`, cluster
+    /// `[0xC1; 16]`), drawn through `apply_associations`, equals bytes computed by an independent minimal CBOR encoder
+    /// (Python, from the §3.16 CDDL key table, never from this codec), and decodes back to the same entry.
+    #[test]
+    fn s54_p4_the_replacement_entry_matches_its_golden_journal_record() {
+        const RECORD_HEX: &str = "a901010250c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1036470726f64041a000100000500061920000781a60150111111111111111111111111111111110283015021212121212121212121212121212121f60302041a0001000005192000065044444444444444444444444444444444080009f4";
+        let unhex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let (cl, old) = ([0xC1; 16], [0x21; 16]);
+        // the clock at 65535: the entry's generation is the next one, whatever the (earlier) issue time
+        let mut feed = FeedLog::new("prod", cl, 65_535);
+        let mut epochs: HashMap<[u8; 16], u64> = [(old, 1)].into();
+        let a = parse_associations(&line(0x22, 1, &format!(" replaces={}", card(0x21).0))).unwrap();
+        let r = apply_associations(
+            &a,
+            &mut feed,
+            &mut epochs,
+            &[card(0x21).1],
+            || Ok([0x11; 16]),
+            [0x44; 16],
+            8_192,
+        );
+        assert_eq!(r.map(|r| r.replaced), Ok(vec![old]));
+        let entries = feed.snapshot(9_000).entries;
+        let [e] = entries.as_slice() else {
+            panic!("one entry, got {entries:?}")
+        };
+        let record = crate::journal::encode_record("prod", cl, e).unwrap();
+        assert_eq!(record, unhex(RECORD_HEX));
+        assert_eq!(
+            crate::journal::decode_record(&record, "prod", cl).as_ref(),
+            Ok(e)
+        );
+    }
+
+    /// S5.4 P4 (WP-D4-04 task 7; SEAM-13 INV-ID-47, verifier unit half): a device admission does not carry over a
+    /// platform change. ALLOW: before any change every device decision admits a service; a decision drawn after the
+    /// change does; another node's change touches nothing; enrollment, refresh and bootstrap challenges declare no
+    /// change. DENY: after a change (boot, firmware change, replacement, post-update) a decision drawn before it is
+    /// `ID_ADMISSION_EXPIRED`, and an older record never lowers the change. The generations come from the feed's clock,
+    /// so the order holds within one millisecond. The service path that reads it is the development mode's (e2e
+    /// `inv_id_47_a_platform_change_needs_a_fresh_device_admission`).
+    #[test]
+    fn s54_p4_a_platform_change_needs_a_fresh_device_admission() {
+        use ChallengePurpose as P;
+        for p in [P::Boot, P::FirmwareChange, P::Replacement, P::PostUpdate] {
+            assert!(PlatformChanges::is_change(p), "{p:?}");
+        }
+        for p in [P::Enrollment, P::Refresh, P::Bootstrap] {
+            assert!(!PlatformChanges::is_change(p), "{p:?}");
+        }
+        let (node, other) = ([0x21; 16], [0x22; 16]);
+        let mut feed = FeedLog::new(TD, [0xC1; 16], 1_000);
+        let mut c = PlatformChanges::default();
+        let before = feed.draw(2_000);
+        assert_eq!(c.check(&node, before), Ok(()), "ALLOW: no change yet");
+        let changed = feed.draw(2_000);
+        c.record(node, changed);
+        let after = feed.draw(2_000);
+        assert_eq!(c.check(&node, before), Err(IdCode::AdmissionExpired));
+        assert_eq!(c.check(&node, after), Ok(()), "ALLOW: fresh admission");
+        assert_eq!(c.check(&other, before), Ok(()), "PRESERVE: another node");
+        c.record(node, before);
+        assert_eq!(
+            c.check(&node, before),
+            Err(IdCode::AdmissionExpired),
+            "never lowered"
+        );
     }
 }

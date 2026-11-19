@@ -32,6 +32,11 @@
 //!   decision this member signed for the agent's node, a role of `DEV_SERVICE_ROLES`, and the service key's proof of
 //!   possession, which the keyless worker checks and the development root checks again before it issues the leaf.
 //!   The service decision binds the leaf's key and serial and is signed only through `AdmissionSigner::sign_service`.
+//! * **Platform changes** (S5.4 P4, SEAM-13 INV-ID-47). An `OpenChallenge` whose purpose declares a platform change
+//!   (`Boot`, which the agent sends first after every start, `FirmwareChange`, `Replacement`, `PostUpdate`) is recorded
+//!   per node at a generation from the feed's clock ([`super::PlatformChanges`]); from then on a device decision drawn
+//!   before it admits no service (`ID_ADMISSION_EXPIRED`), so a service is admitted again only on fresh evidence. The
+//!   record is in memory: a verifier restart forgets it (the decision's own `not_after` still bounds it).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -66,7 +71,10 @@ use nv_stx_types::id::NodeId;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
 
-use super::{Caller, CallerKind, Identity, Mode, State, device_lineage, now_ms, random16, refusal};
+use super::{
+    Caller, CallerKind, Identity, Mode, PlatformChanges, State, device_lineage, now_ms, random16,
+    refusal,
+};
 use crate::feed::FeedLog;
 use crate::types::{DEV_CLASS, DEV_SERVICE_ROLES, Role, VerifierTypes};
 use crate::worker::{OP_EVIDENCE, OP_SERVICE_POP, WorkerRequest, call_worker};
@@ -173,6 +181,9 @@ pub(crate) struct Dev {
     /// The current service decision per `(node, role)`, for the idempotent retry (review MED-4). Locked only while the
     /// feed lock is held, so a retry and a re-admission are ordered with the feed.
     admitted: Mutex<HashMap<([u8; 16], u16), Admitted>>,
+    /// (S5.4 P4, SEAM-13 INV-ID-47) Each node's latest platform change, declared by its `OpenChallenge` purpose. Written
+    /// only while the feed lock is held (its generation is drawn there).
+    changes: Mutex<PlatformChanges>,
 }
 
 impl Dev {
@@ -239,6 +250,7 @@ pub(super) fn identity(
             device_ttl_ms: d.device_ttl_ms,
             service_ttl_ms: d.service_ttl_ms,
             admitted: Mutex::new(HashMap::new()),
+            changes: Mutex::new(PlatformChanges::default()),
         })),
     })
 }
@@ -431,6 +443,26 @@ fn open_challenge(
             return refusal(IdCode::VerifierOverloaded);
         }
         q.push_back(now);
+    }
+    // (S5.4 P4) a challenge declaring a platform change (the agent's Boot after every start, an update, a firmware
+    // change, a replacement) is recorded before it is issued: from here on only a device decision drawn after it admits
+    // a service (SEAM-13 INV-ID-47)
+    if PlatformChanges::is_change(purpose) {
+        let recorded = state.feed.lock().ok().and_then(|mut f| {
+            let g = f.draw(now);
+            dev.changes
+                .lock()
+                .ok()
+                .map(|mut c| c.record(caller.node, g))
+        });
+        if recorded.is_none() {
+            return refusal(IdCode::VerifierOverloaded);
+        }
+        tracing::info!(
+            node = %super::hex(&caller.node),
+            purpose = purpose.code(),
+            "verifier.api: platform change declared: the node's earlier device decisions admit no service"
+        );
     }
     let Ok(id) = random16(&state.rng) else {
         return refusal(IdCode::VerifierOverloaded);
@@ -655,6 +687,21 @@ async fn request_service_admission(
         Ok(d) => d,
         Err(code) => return refusal(code),
     };
+    // (S5.4 P4) SEAM-13 INV-ID-47: a device decision from before the node's latest platform change admits no service;
+    // checked before the retry memory, so a retry made on the old decision is refused too
+    let changed = match dev.changes.lock() {
+        Ok(c) => c.check(&caller.node, device.common.generation),
+        Err(_) => Err(IdCode::VerifierOverloaded),
+    };
+    if let Err(code) = changed {
+        tracing::warn!(
+            node = %super::hex(&caller.node),
+            code = code.as_str(),
+            "verifier.api: service admission refused: the device decision predates the node's platform change; a \
+             fresh device admission is due"
+        );
+        return refusal(code);
+    }
     // The development root's leaf carries no qualifier (OD-ID-17 Q4): a qualified service waits for the svc issuer.
     if !r.qualifier.is_empty() {
         return refusal(IdCode::RoleMismatch);
