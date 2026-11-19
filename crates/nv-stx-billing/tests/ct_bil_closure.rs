@@ -365,8 +365,14 @@ fn the_closer_cursor_round_trips_and_refuses_intake_fields() {
         ..IntakeCursor::default()
     };
     assert!(CloserCursor::from_record(&partition).is_err());
-    // the CursorKey parser still refuses kind 3 (the variant lands with the closer, see CloserCursor)
-    assert!(CursorKey::from_parts(3, &[]).is_err());
+    // (S4.20 P2-3) the closer cursor's key: kind 3, empty cursor_key, and nothing else parses as one
+    assert_eq!(CursorKey::from_parts(3, &[]).unwrap(), CursorKey::Closer);
+    assert_eq!(
+        (CursorKey::Closer.kind(), CursorKey::Closer.key_bytes()),
+        (CloserCursor::KIND, Vec::new())
+    );
+    assert!(CursorKey::from_parts(3, &[0]).is_err());
+    assert!(CursorKey::from_parts(4, &[]).is_err());
 }
 
 // --- close_decision, CT-BIL-10 unit part: one test per missing condition ---

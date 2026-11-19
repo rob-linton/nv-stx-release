@@ -227,8 +227,7 @@ pub struct LevelCarry {
 /// The namespace's closer cursor (`IntakeCursor` kind 3, empty `cursor_key`, §3.12.2): every interval ending at or
 /// before `closed_through_ms` is closed.
 ///
-/// Not a [`CursorKey`] variant yet: CP-023's intake matches `CursorKey` exhaustively, so the variant lands with the
-/// closer that reads it.
+/// Its key is [`CursorKey::Closer`] (S4.20 P2-3); the intake's cursor scan checks a closer row and skips it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CloserCursor {
     /// End of the last closed interval (UTC epoch ms).
@@ -308,6 +307,9 @@ pub enum CursorKey {
         /// Its packed SEAM-18 `ProducerEpoch`.
         boot_epoch: u64,
     },
+    /// `cursor_kind = 3`: the namespace's closer cursor ([`CloserCursor`]), empty `cursor_key` (S4.20 P2-3). No
+    /// `UsageBatch` is ever keyed by it.
+    Closer,
 }
 
 impl CursorKey {
@@ -317,6 +319,7 @@ impl CursorKey {
         match self {
             Self::Partition(_) => 1,
             Self::Producer { .. } => 2,
+            Self::Closer => CloserCursor::KIND,
         }
     }
 
@@ -334,13 +337,14 @@ impl CursorKey {
                 v.extend_from_slice(&boot_epoch.to_be_bytes());
                 v
             }
+            Self::Closer => CloserCursor::KEY.to_vec(),
         }
     }
 
     /// Parses [`Self::kind`] and [`Self::key_bytes`].
     ///
     /// # Errors
-    /// An unknown kind, a wrong length, or a zero producer ID or epoch.
+    /// An unknown kind, a wrong length (a closer key is empty), or a zero producer ID or epoch.
     pub fn from_parts(kind: u8, key: &[u8]) -> Result<CursorKey, RecordError> {
         match kind {
             1 => {
@@ -366,6 +370,12 @@ impl CursorKey {
                     producer,
                     boot_epoch,
                 })
+            }
+            CloserCursor::KIND => {
+                if !key.is_empty() {
+                    return Err(RecordError("closer cursor_key is not empty"));
+                }
+                Ok(Self::Closer)
             }
             _ => Err(RecordError("unknown cursor_kind")),
         }

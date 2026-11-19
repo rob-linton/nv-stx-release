@@ -1030,6 +1030,8 @@ impl<'a> Planner<'a> {
                         .map_or(0, |c| c.last_applied_seq);
                     (CURSOR_KIND_PRODUCER, from, to.last_applied_seq)
                 }
+                // the planner never keys rows by the closer cursor
+                CursorKey::Closer => continue,
             };
             let rows = rows
                 .into_iter()
