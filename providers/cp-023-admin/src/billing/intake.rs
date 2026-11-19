@@ -1020,7 +1020,7 @@ impl NamespaceRun<'_> {
             })
             .map(|(i, _)| *i)
             .collect();
-        // SEAM-25 §3.12.3: late level-meter evidence for a production-closed interval also moves every later closed
+        // SEAM-25 INV-BIL-32: (§3.12.3) late level-meter evidence for a production-closed interval also moves every later closed
         // interval (δ × LEDGER_INTERVAL_MS each) and the open interval's opening level, which a correction of the closed
         // interval alone would lose. It stays held (the page cut before its whole event, the cursor and the ack below
         // it, one WARN per interval) until the carry propagation lands (P3); counter-only evidence is corrected
@@ -1300,7 +1300,7 @@ impl NamespaceRun<'_> {
                 if !nonzero(r) {
                     continue;
                 }
-                // SEAM-25 §3.12.3: defensive; the cut holds level-meter evidence until the carry propagation lands (P3)
+                // SEAM-25 INV-BIL-32: (§3.12.3) defensive; the cut holds level-meter evidence until the carry propagation lands (P3)
                 if level_component(r) {
                     return Err(Halt::Failed(
                         "level-meter evidence for a production-closed interval",
