@@ -92,6 +92,25 @@ const LB_METER_ALLOWS: &[(u8, FamilyOp)] = &[
 /// NamespaceProfileAdmin in the administrative domain (KMS 2e (ii-a2), nv-stx5's ruling B and the 0x04 read the owner
 /// check needs): TenantRecord 0x01 and Principal 0x04 point gets only (each pinned to one exact key by `ScopeGate`).
 const NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x01, Get), (0x04, Get)];
+/// BindingAdmin (S2.7 task 3, nv-stx5's ruling of 14 November 2026, conditions 1-4): PluginBinding 0x80 get, range
+/// read, put and delete (narrowed to the grant bucket by `ScopeGate`), BucketRecord 0x03 get, Idempotency 0x0B get and
+/// put (own actor, insert-if-absent), OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put (partition 0). No
+/// administrative family, nothing else.
+const BINDING_ADMIN_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x03, Get),
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+    (0x80, Get),
+    (0x80, Scan),
+    (0x80, Put),
+    (0x80, Delete),
+];
+/// BindingAdmin in the administrative domain (nv-stx5's item 3): TenantInstallation 0x07 point get only (pinned to the
+/// scope tenant's prefix and one install_id by `ScopeGate`).
+const BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x07, Get)];
 /// RoleBindingAdmin (S4.7 slice 5, nv-stx5's ruling of 14 November 2026, purpose 26): NamespaceRoleBinding 0x43 get,
 /// range read and put (narrowed by `ScopeGate::put` to insert-if-absent or Active -> Revoked), PolicyStripe 0x05 get
 /// and put (the all-stripe NsPolicy bump, namespace stripes only), Idempotency 0x0B get and put, OutboxEvent 0x70 put
@@ -164,6 +183,15 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (S4.2-C) the System grant's scope, as its product constructor builds it
+    if purpose == ScopePurpose::SystemRoleBindingAdmin {
+        return MetadataScope::for_test_system_role_binding_admin(
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+            nv_stx_types::id::CommitId::from_bytes([0xC2; 16]).unwrap(),
+            deadline(),
+        );
+    }
     // (S4.12b part (b)) the scrub's scope always carries a scrub operation, as `for_maintenance` builds it
     if purpose == ScopePurpose::ParityScrub {
         return MetadataScope::for_test_operation(
@@ -220,14 +248,21 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                         ScopePurpose::NamespaceProfileAdmin,
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
+                    (ScopePurpose::BindingAdmin, BINDING_ADMIN_ALLOWS),
                     (ScopePurpose::OutboxScan, OUTBOX_SCAN_ALLOWS),
                     (ScopePurpose::RoleBindingAdmin, ROLE_BINDING_ALLOWS),
                 ] {
-                    let admin_reads = matches!(
-                        purpose,
-                        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::RoleBindingAdmin
-                    ) && domain == DomainClass::Administrative
-                        && NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op));
+                    let admin_reads = domain == DomainClass::Administrative
+                        && match purpose {
+                            ScopePurpose::NamespaceProfileAdmin
+                            | ScopePurpose::RoleBindingAdmin => {
+                                NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op))
+                            }
+                            ScopePurpose::BindingAdmin => {
+                                BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS.contains(&(family, op))
+                            }
+                            _ => false,
+                        };
                     let want = (domain == DomainClass::Namespace && allows.contains(&(family, op)))
                         || admin_reads;
                     assert_eq!(
@@ -254,6 +289,8 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             + LB_METER_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
+            + BINDING_ADMIN_ALLOWS.len()
+            + BINDING_ADMIN_ADMIN_DOMAIN_ALLOWS.len()
             + OUTBOX_SCAN_ALLOWS.len()
             + ROLE_BINDING_ALLOWS.len()
     );
@@ -1336,6 +1373,7 @@ every_purpose! {
     AdminAuditSeal,
     BackupPolicyAdmin,
     BackupRead,
+    BindingAdmin,
     BucketAdmin,
     Catalog,
     ClusterAccountLookup,
@@ -1349,6 +1387,7 @@ every_purpose! {
     GcPlanning,
     IdentityAdmin,
     IngressGroups,
+    InstallationAdmin,
     LbAdapter,
     LimitsAdmin,
     Management,
@@ -1363,6 +1402,7 @@ every_purpose! {
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
+    SystemRoleBindingAdmin,
 }
 
 /// KMS 2e (ii-a1), nv-stx5's ask (a): CP-019's `TikvTxn::current_namespace_profile` (the one 0xC0 read, CreateBucket's
@@ -1815,6 +1855,10 @@ fn kms2e_ii_a2_profile_scope_gets_only_its_tenants_0x01_and_its_actors_0x04() {
 #[path = "tests_admin_audit.rs"]
 mod admin_audit;
 
+// (S2.7 task 3) the BindingAdmin bucket, actor, partition and deadline rules
+#[path = "tests_binding_admin.rs"]
+mod binding_admin;
+
 // (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
 #[path = "tests_cluster_issue.rs"]
 mod cluster_issue;
@@ -1826,6 +1870,10 @@ mod cluster_revoke;
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
+
+// (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
+#[path = "tests_installation_admin.rs"]
+mod installation_admin;
 
 // (S4.3 PR-C C1) the RetireCensus scope (purpose 37) and its read snapshots
 #[path = "tests_retire_census.rs"]
@@ -1850,6 +1898,11 @@ mod s58_reads;
 // (S4.2-B) a tenant target's LimitsAdmin scope: its role check, its AdminIdempotency 0x0B and its T2 append
 #[path = "tests_limits_tenant.rs"]
 mod limits_tenant;
+
+// (S4.2-C) the System grant's scope: its two system-home 0x04 rows, the System 0x06 rows, the first-grant marker, its
+// AdminIdempotency 0x0B and the System T2 append
+#[path = "tests_system_grant.rs"]
+mod system_grant;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by

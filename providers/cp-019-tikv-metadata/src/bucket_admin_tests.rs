@@ -128,6 +128,10 @@ impl Mem {
     pub(crate) fn insert_value(&self, key: Vec<u8>, bytes: Vec<u8>) {
         self.rows.lock().unwrap().insert(key, bytes);
     }
+    /// (S4.2-C) Drops the row at `key` (a fixture losing a row no CP-019 writer deletes).
+    pub(crate) fn remove_value(&self, key: &[u8]) {
+        self.rows.lock().unwrap().remove(key);
+    }
     pub(crate) fn begins(&self) -> usize {
         self.begins.load(Ordering::SeqCst)
     }
@@ -313,7 +317,9 @@ impl MemTxn<'_> {
                             .map(|n| *n.as_bytes()),
                     ),
                     record_revision: 0,
-                    required_caps: Vec::new(),
+                    // as CP-019's writer (record_value.rs): the body's own capabilities (a binding with settings
+                    // names md.binding-settings)
+                    required_caps: v.required_caps(),
                     ext: Vec::new(),
                 };
                 Some((header, body))
@@ -545,8 +551,12 @@ impl MetadataAuthority for Mem {
         opts.check()?;
         self.begins.fetch_add(1, Ordering::SeqCst);
         // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
-        // `TikvTxn` does, even on an ungated store; other scopes are gated only on a `Mem::gated` store
-        let gate = if self.gated || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope) {
+        // `TikvTxn` does, even on an ungated store, and (S4.2-C) so does the System grant's; other scopes are gated
+        // only on a `Mem::gated` store
+        let gate = if self.gated
+            || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
+            || nv_stx_metadata::admin_audit::is_system_role_binding_admin(scope)
+        {
             Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
         } else {
             None
@@ -2288,6 +2298,16 @@ mod encryption;
 #[cfg(test)]
 #[path = "namespace_profile_tests.rs"]
 mod namespace_profile;
+
+// S2.7 task 3 slice 1: the forwarded plugin-binding create (BindingAdmin grant scope)
+#[cfg(test)]
+#[path = "plugin_binding_tests.rs"]
+mod plugin_binding;
+
+// S2.7 task 3 slice 1: the forwarded tenant installation create (InstallationAdmin grant scope, T2 audit)
+#[cfg(test)]
+#[path = "tenant_installation_tests.rs"]
+mod tenant_installation;
 
 // S4.18 B4: the backup-policy create (0xB0 kind 0x01 + 0x0E under the grant scope); reuses the profile tests' owner rows
 #[cfg(test)]
