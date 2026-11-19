@@ -935,7 +935,9 @@ fn plant_binding(mem: &Mem, key_bucket: u8, owner_namespace: u8, b: &PluginBindi
         owner_tenant: [1; 16],
         owner_namespace: [owner_namespace; 16],
         record_revision: 1,
-        required_caps: Vec::new(),
+        // the capabilities the record's own fields require, as the broker's writer stamps them (a planted row is
+        // wrong only where the test means it to be)
+        required_caps: <PluginBinding as Record>::required_caps(b),
         ext: Vec::new(),
     };
     let (kh, _) = validate_key(&stamped_key).unwrap();
