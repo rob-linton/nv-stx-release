@@ -393,7 +393,7 @@ pub(crate) struct MetaClient {
     targets: std::sync::Arc<[usize]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// S6.23 M5a (lb owner MED-1): the membership META places are routed by, and per place its session's storage node
-    /// ([`MetaClient::with_membership`], [`MetaClient::set_node`]); `None`: no filter (every product start). CP-021
+    /// ([`MetaClient::with_membership`], [`MetaClient::set_node`]); `None`: no filter (none wired). CP-021
     /// builds only: the membership view lives in the S3 front end.
     #[cfg(feature = "provider-cp-021")]
     routing: Option<MetaRouting>,
@@ -471,7 +471,7 @@ impl MetaClient {
     }
 
     /// S6.23 M5a: the client whose calls go to the places `view` routes ([`MetaClient::session_at`]), `nodes` naming each
-    /// place's storage node in place order; `None` (every product start), or a count other than the places': no filter.
+    /// place's storage node in place order; `None` (none wired), or a count other than the places': no filter.
     #[cfg(feature = "provider-cp-021")]
     pub(crate) fn with_membership(
         mut self,
@@ -1051,9 +1051,9 @@ impl MetaClient {
         })
     }
 
-    /// S6.23 M5a: C2 `ReadClusterMembership` (method 14, bed only): the cluster's ClusterMembership `0x22` record as
-    /// storage read it from TiKV (`None`: no record exists), decoded through SEAM-03's own codec. The envelope carries no
-    /// scope (an infrastructure read); `h.scope` is not sent.
+    /// S6.23 M5a: C2 `ReadClusterMembership` (method 14; S6.23 L1: bed and product): the cluster's ClusterMembership
+    /// `0x22` record as storage read it from TiKV (`None`: no record exists), decoded through SEAM-03's own codec. The
+    /// envelope carries no scope (an infrastructure read); `h.scope` is not sent.
     ///
     /// # Errors
     /// [`MetaError`] (a storage that does not serve it answers `METHOD_UNSUPPORTED`).

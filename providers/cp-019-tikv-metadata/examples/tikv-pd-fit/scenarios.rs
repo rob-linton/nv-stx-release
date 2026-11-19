@@ -2657,7 +2657,8 @@ pub(crate) fn connect_and_run(
                 }
             }
         };
-        // boxed: the scenario future outgrew clippy's large_futures bound when MetadataScope gained a field (S4.7 slice 5)
+        // boxed: the scenario future holds every scope it builds and outgrew clippy's large_futures bound when
+        // MetadataScope gained a field (S4.7 slice 5)
         tokio::time::timeout(limit, Box::pin(all))
             .await
             .unwrap_or_else(|_| {
@@ -3215,7 +3216,8 @@ pub(crate) async fn run(
     out.push(("s6_foreign_stamp_refused", s6));
 
     // S7: the inline page and the RecordDirectory entry, written in the publication transaction (SEAM-05 E3, E9)
-    let s7 = async {
+    // boxed (clippy large_futures): the scope grew with S2.7's binding/installation fields and S4.19's usage prefix
+    let s7 = Box::pin(async {
         let manifest = ids(ManifestId::from_bytes(run_bytes(0x4D)?), "manifest")?;
         let record = ids(RecordId::from_bytes(run_bytes(0x5E)?), "record")?;
         let page =
@@ -3307,7 +3309,7 @@ pub(crate) async fn run(
             Err(e) => Err(format!("R9 refusal {:?}", e.code())),
             Ok(()) => Err("an entry was accepted under another record's key".into()),
         }
-    }
+    })
     .await;
     out.push(("s7_inline_page_and_directory", s7));
 
@@ -3403,6 +3405,7 @@ pub(crate) async fn run(
     out.push(("s14_outbox_emit", s14));
     out.push((
         "s15_audit_sealer_reads",
+        // boxed: the scope fields of the binding and installation grants grew this future past clippy's large_futures bound
         Box::pin(s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1)).await,
     ));
     out.push(("s31_scoped_scan", s31_scoped_scan(auth, &a, &b).await));
@@ -3554,6 +3557,11 @@ pub(crate) async fn run(
     out.push((
         "s47_drain_remove_cluster_member",
         Box::pin(s47_drain_remove_cluster_member(auth, raw)).await,
+    ));
+    // S49 (S6.23 L1): a product member released after its silence, never while it renews, once
+    out.push((
+        "s49_release_member_product",
+        Box::pin(s49_release_member_product(auth, raw)).await,
     ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
@@ -4525,6 +4533,7 @@ async fn s44_release_audit_race(
         instance_generation: g,
         protocol: 1,
         fenced_at_generation: 0,
+        windowless_acks: false,
     };
     let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
     let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
@@ -4778,6 +4787,7 @@ async fn s45_member_methods_product(
             instance_generation: 1,
             protocol: 1,
             fenced_at_generation: 0,
+            windowless_acks: false,
         };
         let created = ClusterMembership {
             cluster_epoch: 3,
@@ -4929,6 +4939,189 @@ async fn s45_member_methods_product(
             Some(m) if m.outcome == MarkerOutcome::Abandoned as i32 => Ok(()),
             m => Err(format!("the withdraw's marker: {m:?}")),
         }
+    }
+    .await;
+    raw_write(raw, rkey, None).await?;
+    raw_write(raw, lkey, None).await?;
+    infra_cleanup(raw, before).await?;
+    result
+}
+
+/// S49 (S6.23 L1, a product cluster drops a dead node; product API, every build): the release of a product member on
+/// real TiKV. The record is a product one (not `created_on_empty`; W Joining, D Declared-api) and D joins it as a
+/// product node does: its lease row acquired at generation 1, its own put DeclaredApi -> Joining. Observations carry no
+/// window rows (a product node has none).
+/// - DENY: D renews after W's observation: `release_member` over that observation is `Changed` and writes nothing (the
+///   record, D's lease row and the audit head unchanged): a live node is never released.
+/// - ALLOW: over a fresh observation W releases D: `Released` at the record's epoch + 1 with the audit head's
+///   `next_seq`; D's entry is Fenced at its lease generation, its lease row fenced, the head moved by exactly one, and
+///   the row is a PROVISIONAL `top.membership.changed` naming D released by W.
+/// - DENY: a second release over the same observation is `Changed` and writes no second audit row.
+///
+/// The record, D's lease row and (on a stream this scenario started) the audit rows and head are removed afterwards.
+async fn s49_release_member_product(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::authority::{MemberLeaseCas, ReleaseOutcome};
+    use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key, encode_cluster_membership,
+    };
+    use nv_stx_metadata::records::infra_audit::infra_audit_head_key;
+    use nv_stx_metadata::records::member_lease::{decode_member_lease, member_lease_key};
+    use nv_stx_telemetry::audit::proto::TopMembershipStatus;
+    use nv_stx_types::id::{AuditEventId, NodeId};
+    let (w, d) = (run_bytes(0x49)?, run_bytes(0x4A)?);
+    let node = |b: [u8; 16]| ids(NodeId::from_bytes(b), "node");
+    let (wn, dn) = (node(w)?, node(d)?);
+    let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
+    let lkey = member_lease_key(&d).map_err(|e| format!("lease key: {e:?}"))?;
+    let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
+    if raw_get(raw, rkey.clone()).await?.is_some() {
+        return Err(
+            "a ClusterMembership record exists before S49: refusing to plant over it".into(),
+        );
+    }
+    let before = infra_next_seq(raw).await?;
+    let result = async {
+        let member = |n: [u8; 16], state: MemberState, g: u64| Member {
+            node: n.to_vec(),
+            state: state as i32,
+            instance_generation: g,
+            protocol: u32::from(g != 0),
+            fenced_at_generation: 0,
+            windowless_acks: false,
+        };
+        let planted = ClusterMembership {
+            cluster_epoch: 5,
+            protocol_floor: 1,
+            created_on_empty: false,
+            members: vec![
+                member(w, MemberState::Joining, 1),
+                member(d, MemberState::DeclaredApi, 0),
+            ],
+        };
+        let rval = encode_cluster_membership(&rkey, &planted, 7)
+            .map_err(|e| format!("record value: {e:?}"))?;
+        raw_write(raw, rkey.clone(), Some(rval)).await?;
+        // D joins as a product node: its lease row, then its own entry Joining at the lease generation
+        let instance = run_bytes(0x4B)?;
+        let r1 = match auth.acquire_member_lease(dn, instance, 20_000, 5_000).await {
+            Ok(MemberLeaseCas::Written { row, revision, .. }) if row.generation == 1 => revision,
+            r => return Err(format!("acquire: {r:?}")),
+        };
+        let joined = ClusterMembership {
+            members: vec![
+                member(w, MemberState::Joining, 1),
+                member(d, MemberState::Joining, 1),
+            ],
+            ..planted
+        };
+        let m = auth
+            .put_cluster_membership(dn, Some(7), joined)
+            .await
+            .map_err(|e| format!("D's own put: {:?}", e.code()))?;
+        let observe = || async {
+            let (_, seen) = auth
+                .member_activity(&[dn], &[])
+                .await
+                .map_err(|e| format!("activity: {:?}", e.code()))?;
+            match <[_; 1]>::try_from(seen) {
+                Ok([one]) => Ok::<_, String>(one),
+                Err(v) => Err(format!("activity of one node: {} answers", v.len())),
+            }
+        };
+        let rid = |b: u8| -> Result<ReleaseAuditIds, String> {
+            Ok(ReleaseAuditIds {
+                event_id: ids(AuditEventId::from_bytes(run_bytes(b)?), "event id")?,
+                occurred_ns: 1_793_000_000_000_000_000,
+            })
+        };
+        let snapshot = || async {
+            Ok::<_, String>((
+                raw_get(raw, rkey.clone()).await?,
+                raw_get(raw, lkey.clone()).await?,
+                raw_get(raw, hkey.clone()).await?,
+            ))
+        };
+        // DENY: D renews after the observation (it is alive): the release over it changes nothing
+        let stale = observe().await?;
+        match auth.renew_member_lease(dn, instance, 1, Some(r1)).await {
+            Ok(MemberLeaseCas::Written { .. }) => {}
+            r => return Err(format!("D's renewal: {r:?}")),
+        }
+        let kept = snapshot().await?;
+        match auth
+            .release_member(wn, dn, m, &stale, &[], &rid(0xE4)?)
+            .await
+        {
+            Ok(ReleaseOutcome::Changed) => {}
+            r => return Err(format!("a release over a stale observation: {r:?}")),
+        }
+        if snapshot().await? != kept {
+            return Err("the refused release wrote the record, the lease row or the head".into());
+        }
+        // ALLOW: D is silent; over a fresh observation W releases it
+        let seen = observe().await?;
+        match auth
+            .release_member(wn, dn, m, &seen, &[], &rid(0xE5)?)
+            .await
+        {
+            Ok(ReleaseOutcome::Released {
+                cluster_epoch: 6,
+                pending_buckets: 0,
+                audit_seq,
+            }) if audit_seq == before => {}
+            r => return Err(format!("release at seq {before}: {r:?}")),
+        }
+        match auth
+            .cluster_membership()
+            .await
+            .map_err(|e| format!("{e:?}"))?
+        {
+            Some((rec, rev))
+                if rev == m + 1
+                    && rec.cluster_epoch == 6
+                    && rec.member(&d).is_some_and(|e| {
+                        e.member_state() == MemberState::Fenced && e.fenced_at_generation == 1
+                    })
+                    && rec
+                        .member(&w)
+                        .is_some_and(|e| e.member_state() == MemberState::Joining) => {}
+            got => return Err(format!("the record after the release: {got:?}")),
+        }
+        let v = raw_get(raw, lkey.clone())
+            .await?
+            .ok_or("no lease row of D")?;
+        match decode_member_lease(&lkey, &v).map_err(|e| format!("lease row: {e:?}"))? {
+            (row, _) if row.fenced_at_generation == 1 => {}
+            got => return Err(format!("D's row after the release: {got:?}")),
+        }
+        if infra_next_seq(raw).await? != before + 1 {
+            return Err("the release did not move the head by exactly one".into());
+        }
+        let ev = infra_membership_event(raw, before).await?;
+        if ev.member != d
+            || ev.released_by != w
+            || ev.cluster_epoch != 6
+            || ev.status != TopMembershipStatus::Provisional as i32
+        {
+            return Err(format!("the release's record: {ev:?}"));
+        }
+        // DENY: a second release over the same observation changes nothing and writes no second row
+        let kept = snapshot().await?;
+        match auth
+            .release_member(wn, dn, m, &seen, &[], &rid(0xE6)?)
+            .await
+        {
+            Ok(ReleaseOutcome::Changed) => {}
+            r => return Err(format!("a second release: {r:?}")),
+        }
+        if snapshot().await? != kept || infra_next_seq(raw).await? != before + 1 {
+            return Err("the second release wrote something".into());
+        }
+        Ok(())
     }
     .await;
     raw_write(raw, rkey, None).await?;

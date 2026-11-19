@@ -73,7 +73,12 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # still holds unpublished, the ObjectHead key tail under its own tag; the §3.4.4 row follows in the daily
            # docs PR
            dict(domain="namespace", tag=0x1D, name="HeldKeyMarker",
-                tuple=["bucket_id:id128", "key:esc"], alt=[], shape="plain", optional=False)]
+                tuple=["bucket_id:id128", "key:esc"], alt=[], shape="plain", optional=False),
+           # S4.2-C (nv-stx7's SEAM-14 owner ruling of 18 November 2026, SEAM-03 approval): the System scope's one
+           # single-use "first super-admin granted" marker (tuple none); tag cleared against main and every origin
+           # branch (18 November 2026); the §3.4.6 row follows in the daily docs PR
+           dict(domain="administrative", tag=0x2C, name="SystemFirstGrant",
+                tuple=[], alt=[], shape="plain", optional=False)]
 # Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
 # document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
 # (domain, tag) -> [(schema_id, schema_version, message, file)].
@@ -85,6 +90,10 @@ PENDING_BODIES = {
     # S5.8 slice 1 (SEAM-03 owner nv-stx5's ruling of 15 November 2026, item 1): the infrastructure IngressGroup body,
     # SEAM-12 §3.9 `IngressGroupNet` schema 1 plus SEAM-11's revision; the proto is the path SEAM-12 §3.9 names
     ("infrastructure", 0x0B): [(0x0340, 1, "IngressGroup", "schemas/records/ingress-group.v1.proto")],
+    # S4.21 5a: the assignment records behind AppendMeterCheckpoint's acceptance rule (pilot allocations 0x0343 and
+    # 0x0344, checked free against main and every open PR branch, 17 November 2026)
+    ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
+    ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
 }
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
@@ -167,10 +176,10 @@ def rows(exact=True):
     # pending infrastructure MemberLease 0x21 (S6.23 C1); 141 with the pending infrastructure ClusterMembership 0x22
     # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 144 with the
     # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 145 with the
-    # pending namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B).
-    # --check-lead lets the document lead: more rows there than in the code is not an error.
+    # pending namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 146 with the pending administrative SystemFirstGrant 0x2C
+    # (S4.2-C). --check-lead lets the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 145, f"expected 145 families, found {len(out)}"
+        assert len(out) == 146, f"expected 146 families, found {len(out)}"
     return out
 
 

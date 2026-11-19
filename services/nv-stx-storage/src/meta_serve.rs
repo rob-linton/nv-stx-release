@@ -113,27 +113,43 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     /// (P3b-2 S4: every `data-path` build; a product exec host sets it from S5.)
     #[cfg(feature = "data-path")]
     pub(crate) replayed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
-    /// S6.23 M5a (bed only): the authority C2 `ReadClusterMembership` (method 14) reads the ClusterMembership record
-    /// from ([`MetaHost::set_membership`]); unset, the method is `METHOD_UNSUPPORTED` as in every product build.
-    #[cfg(feature = "bed-config-source")]
-    pub(crate) membership: std::sync::OnceLock<Arc<TikvAuthority>>,
+    /// S6.23 M5a (S6.23 L1: every CP-019 build): the read C2 `ReadClusterMembership` (method 14) answers from
+    /// ([`MetaHost::set_membership`], set by the bed's start and the product's); unset, the method is
+    /// `METHOD_UNSUPPORTED`.
+    pub(crate) membership: std::sync::OnceLock<MembershipRead>,
 }
 
-/// S6.23 M5a: C2 `ReadClusterMembership` over `authority`: the request body must be the record's key; the answer is
-/// the stored value re-encoded through SEAM-03's codec at its revision (empty when no record exists), which the lb
-/// decodes with the same codec. A read only: the lb routes by it, and storage's own gates stay the safety line.
-#[cfg(feature = "bed-config-source")]
+/// The ClusterMembership record and its revision (`None`: no record), as C2 `ReadClusterMembership` reads it.
+type MembershipAnswer = Result<
+    Option<(
+        nv_stx_metadata::records::cluster_membership::ClusterMembership,
+        u64,
+    )>,
+    NvStxError,
+>;
+
+/// S6.23 L1: the read behind C2 `ReadClusterMembership` ([`membership_read`] over the start's one authority).
+pub(crate) type MembershipRead =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = MembershipAnswer> + Send>> + Send + Sync>;
+
+/// The membership read over `authority` (TikvAuthority::cluster_membership, one fresh snapshot per call).
+pub(crate) fn membership_read(authority: Arc<TikvAuthority>) -> MembershipRead {
+    Arc::new(move || {
+        let authority = Arc::clone(&authority);
+        Box::pin(async move { authority.cluster_membership().await })
+    })
+}
+
+/// S6.23 M5a: C2 `ReadClusterMembership` over `read`: the request body must be the record's key; the answer is the
+/// stored value re-encoded through SEAM-03's codec at its revision (empty when no record exists), which the lb decodes
+/// with the same codec. A read only: the lb routes by it, and storage's own gates stay the safety line.
 async fn read_cluster_membership(
-    authority: &TikvAuthority,
+    read: &MembershipRead,
     body: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
     read_membership_keyed(body, async |key| {
         use nv_stx_metadata::records::cluster_membership::encode_cluster_membership;
-        match authority
-            .cluster_membership()
-            .await
-            .map_err(ServeMetaError::Failed)?
-        {
+        match read().await.map_err(ServeMetaError::Failed)? {
             None => Ok(Zeroizing::new(Vec::new())),
             Some((record, revision)) => encode_cluster_membership(&key, &record, revision)
                 .map(Zeroizing::new)
@@ -145,7 +161,6 @@ async fn read_cluster_membership(
 
 /// [`read_cluster_membership`]'s key check: `read` (the record's read, given its key) runs only when `body` is exactly
 /// the ClusterMembership key; any other body (one byte changed, empty) is `MD_KEY_MALFORMED` with nothing read.
-#[cfg(feature = "bed-config-source")]
 pub(crate) async fn read_membership_keyed<F>(
     body: &[u8],
     read: F,
@@ -163,7 +178,6 @@ where
     read(key).await
 }
 
-#[cfg(feature = "bed-config-source")]
 fn internal() -> ServeMetaError {
     ServeMetaError::Failed(NvStxError::builder(err::ERR_INTERNAL).build())
 }
@@ -261,15 +275,14 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
             bench: std::sync::OnceLock::new(),
             #[cfg(feature = "data-path")]
             replayed: std::sync::OnceLock::new(),
-            #[cfg(feature = "bed-config-source")]
             membership: std::sync::OnceLock::new(),
         }
     }
 
-    /// S6.23 M5a (bed only): serves C2 `ReadClusterMembership` from `authority` (set once, at start).
-    #[cfg(feature = "bed-config-source")]
-    pub(crate) fn set_membership(&self, authority: Arc<TikvAuthority>) {
-        let _ = self.membership.set(authority);
+    /// S6.23 M5a: serves C2 `ReadClusterMembership` from `read` ([`membership_read`]; set once, at start, by the bed's
+    /// start and, since S6.23 L1, the product's `crate::product_meta::serve`).
+    pub(crate) fn set_membership(&self, read: MembershipRead) {
+        let _ = self.membership.set(read);
     }
 
     /// Puts the process's background-publication read barrier (option (A) one-sync, or the bed's BENCH CEILING) in front
@@ -358,7 +371,7 @@ where
     R: TokenRootRing + 'static,
     H: HolderDirectory + 'static,
 {
-    /// One C2 call: S6.23 M5a's `ReadClusterMembership` when the bed set its authority ([`Self::set_membership`]),
+    /// One C2 call: S6.23 M5a's `ReadClusterMembership` when the start set its authority ([`Self::set_membership`]),
     /// every other method (and method 14 without it, `METHOD_UNSUPPORTED`) through CP-019's adapter.
     async fn serve_c2(
         &self,
@@ -366,11 +379,10 @@ where
         method: u16,
         body: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
-        #[cfg(feature = "bed-config-source")]
         if u32::from(method) == nv_stx_rpc::meta::method::READ_CLUSTER_MEMBERSHIP
-            && let Some(authority) = self.membership.get()
+            && let Some(read) = self.membership.get()
         {
-            return read_cluster_membership(authority, body).await;
+            return read_cluster_membership(read, body).await;
         }
         self.adapter.serve_meta(peer, method, body).await
     }
@@ -467,7 +479,8 @@ where
         });
     }
 
-    /// (S4.20 slice 1) Only an adapter built `with_meter` (the bed host's, `meta_host::build`) serves method 7.
+    /// (S4.20 slice 1) Only an adapter built `with_meter` (the bed host's, `meta_host::build`, and since S4.21 5a the
+    /// product host's, `product_meta::build`) serves method 7.
     fn serves_meter(&self) -> bool {
         self.adapter.serves_meter()
     }

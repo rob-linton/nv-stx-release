@@ -47,7 +47,8 @@
       "scope_kind": "system",
       "system_only": true,
       "actions": [
-        "mgmt:tenants.limits.update"
+        "mgmt:tenants.limits.update",
+        "mgmt:system.role_bindings.create"
       ],
       "never_combined_with": []
     }
