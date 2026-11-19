@@ -142,6 +142,15 @@ pub const CODES: &[(u32, &str)] = &[
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S3.7 (WP-D2-07 task 4a; nv-stx3's SEAM-18 ruling R41, 18 November 2026): the action of storage's
+    // ext.job.finished audit record (services/nv-stx-storage/src/exec/jobs/audit.rs `ACTION`); no route
+    (131, "ext.job.finished"),
+    // S3.7 (WP-D2-07 task 4b; nv-stx3's SEAM-18 ruling, 18 November 2026): the action of the kernel S1 writer's
+    // ext.hook.denied record (crates/nv-stx-kernel/src/resources/audit/writer.rs `HOOK_DENIED_ACTION`); no route
+    (132, "ext.hook.denied"),
+    // S3.7 (nv-stx3's SEAM-18 ruling R45, 18 November 2026): the action of storage's ext.job.replayed record
+    // (services/nv-stx-storage/src/exec/jobs/audit.rs `REPLAYED_ACTION`); no route
+    (135, "ext.job.replayed"),
     // S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17 ruling, "audit_code 111, re-check at push time"): PUT
     // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
