@@ -129,7 +129,7 @@ fn put(
     t: &px::PutTarget,
 ) -> Result<Option<crate::exec::pre_publish::PrePublishGate>, (RpcStatus, nv_stx_errors::ErrorCode)>
 {
-    then_put_resolved(r, mem, |f| block_on(f), ctx, t, |pre| pre)
+    then_put_resolved(r, mem, |f| block_on(f), ctx, t, |g| g.pre_publish)
 }
 
 fn candidate<'a>(md: &'a [(&'a [u8], &'a [u8])]) -> CandidateView<'a> {
@@ -430,14 +430,17 @@ fn s27_3e_a_create_multipart_upload_on_a_put_admit_bound_bucket_is_refused_and_s
     let release = Plugin::new(WORKER).install(&root);
     let (_r, launches) = resolver(&root, 2, Answer::Policy);
     let ctx = put_ctx();
-    for hooks in [&[PUT][..], &[PUT, PRE][..]] {
+    // S3.3: a bound put.inspect (2) or multipart.part-ready (4) gate refuses the create too: neither runs on parts here
+    for hooks in [&[PUT][..], &[PUT, PRE][..], &[2][..], &[4][..]] {
         let mem = Mem::default();
-        seed(
-            &mem,
-            &ctx,
-            BUCKET,
-            &[binding(1, BUCKET, release, hooks, true)],
-        );
+        let mut b = binding(1, BUCKET, release, hooks, true);
+        // put.inspect offers the streaming mode only (SEAM-16 hook catalogue)
+        for s in &mut b.subscriptions {
+            if s.hook == 2 {
+                s.mode = HookMode::Streaming as i32;
+            }
+        }
+        seed(&mem, &ctx, BUCKET, &[b]);
         assert_eq!(
             create(&mem, &ctx),
             Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_UNSUPPORTED)),
@@ -581,7 +584,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
                 },
             );
             inner = Some((r.jobs().held(b), second, ran));
-            pre.is_some()
+            pre.pre_publish.is_some()
         },
     );
     assert_eq!(first, Ok(true), "under the ceiling the PUT passes");
@@ -757,7 +760,7 @@ fn s33_a_bound_pre_publish_gate_mints_receipts_as_its_stored_binding() {
         metadata: &allowed,
     };
     let candidate: InternalGenerationId = tid(BUCKET);
-    let (_, decided) = run_released(&g, &ctx, &c, Some((candidate, [0x9A; 32]))).unwrap();
+    let (_, decided) = run_released(&g, &ctx, &c, Some((candidate, [0x9A; 32])), &[]).unwrap();
     let d = decided.expect("a released bound answer carries its decision");
     assert_eq!(d.state, ReleaseState::Released);
     assert_eq!(
@@ -778,8 +781,122 @@ fn s33_a_bound_pre_publish_gate_mints_receipts_as_its_stored_binding() {
         ..c
     };
     assert_eq!(
-        run_released(&g, &ctx, &c, Some((candidate, [0x9A; 32]))).map(|(_, d)| d.is_some()),
+        run_released(&g, &ctx, &c, Some((candidate, [0x9A; 32])), &[]).map(|(_, d)| d.is_some()),
         Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.3 G6 (SEAM-05 §3.13, SEAM-16 INV-EXT-18), a required non-pre-publish gate. On a resolver with a node, a bucket
+/// bound to `put.admit` and `object.pre-publish` (head row generation 4):
+/// - ALLOW: the PUT's `put.admit` answer is a required gate of its release, and its receipt for the candidate, minted as
+///   the stored binding at generation 4, releases it together with pre-publish's: two clean refs, put.admit first. A
+///   bucket whose only earlier gate answered releases on that receipt alone (`release_prior`).
+/// - DENY: a `put.admit` that never continued (no receipt) refuses the release, though pre-publish allows; so does a
+///   stale `put.admit` receipt, minted at the binding-set generation the bucket had moved to (5) after the pre-publish
+///   gate was read at 4.
+#[test]
+fn s33_g6_a_required_put_admit_gate_needs_its_receipt_for_the_candidate() {
+    use crate::exec::pre_publish::{Candidate, release_prior, run_released};
+    use nv_stx_object_io::pipeline::engine::PutMetadata;
+    use nv_stx_types::processing::{EvidenceState, ReleaseState};
+    let root = scratch("s33-g6");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 1, Answer::Policy);
+    let r = r.with_node(nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap());
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PUT, PRE], true)],
+    );
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let head_at = |generation| {
+        let mut head = Vec::new();
+        BindingSetHead {
+            binding_set_generation: generation,
+        }
+        .encode_body(&mut head)
+        .unwrap();
+        mem.rows.lock().unwrap().insert(
+            PluginBindingKey::head(tid(BUCKET)).encode(&scope).unwrap(),
+            (1, head),
+        );
+    };
+    let gates =
+        || then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(true), |g| g).unwrap();
+    head_at(4);
+    let g = gates();
+    assert_eq!(g.prior.len(), 1, "put.admit is a required earlier gate");
+    assert_eq!(
+        g.prior[0].answered,
+        Some(0),
+        "it continued, inspecting no byte"
+    );
+    assert!(g.put_inspect.is_none());
+    let pre = g.pre_publish.clone().expect("pre-publish is bound");
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let allowed = PutMetadata {
+        user_metadata: vec![(b"dataset-id".to_vec(), b"d1".to_vec())],
+        ..PutMetadata::default()
+    };
+    let c = Candidate {
+        bucket: tid(BUCKET),
+        key: &key,
+        len: 3,
+        metadata: &allowed,
+    };
+    let candidate: InternalGenerationId = tid(BUCKET);
+    let content = Some((candidate, [0x9A; 32]));
+
+    // ALLOW: both required gates' receipts for this candidate
+    let (_, d) = run_released(&pre, &ctx, &c, content, &g.prior).unwrap();
+    let d = d.expect("released");
+    assert_eq!(
+        (d.state, d.binding_set_generation.get()),
+        (ReleaseState::Released, 4)
+    );
+    assert_eq!(
+        d.receipts
+            .iter()
+            .map(|x| (x.hook, x.evidence))
+            .collect::<Vec<_>>(),
+        vec![(1, EvidenceState::Clean), (6, EvidenceState::Clean)]
+    );
+    // ALLOW: put.admit alone (no pre-publish gate) releases on its own receipt
+    let d = release_prior(&ctx, &c, content, &g.prior)
+        .unwrap()
+        .expect("released");
+    assert_eq!(
+        (d.state, d.receipts.len(), d.receipts[0].hook),
+        (ReleaseState::Released, 1, 1)
+    );
+
+    // DENY: a put.admit with no receipt (it never continued) refuses, pre-publish's allow notwithstanding
+    let mut missing = g.prior.clone();
+    missing[0].answered = None;
+    let refused = Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    assert_eq!(
+        run_released(&pre, &ctx, &c, content, &missing).map(|(_, d)| d.is_some()),
+        refused
+    );
+    assert_eq!(
+        release_prior(&ctx, &c, content, &missing).map(|d| d.is_some()),
+        refused
+    );
+    // DENY: a stale put.admit receipt (the bucket's bindings moved to generation 5 after pre-publish was read at 4)
+    head_at(5);
+    let moved = gates();
+    assert_eq!(
+        run_released(&pre, &ctx, &c, content, &moved.prior).map(|(_, d)| d.is_some()),
+        refused
+    );
+    // DENY: no content to bind the receipts to refuses, never publishes past the required gate
+    assert_eq!(
+        release_prior(&ctx, &c, None, &g.prior).map(|d| d.is_some()),
+        refused
     );
     let _ = std::fs::remove_dir_all(&root);
 }

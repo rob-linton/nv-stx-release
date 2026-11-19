@@ -4735,9 +4735,14 @@ mod put_admit_gate {
         };
         let book = ReceiptBook::with_clock(node, PKG, 3, None, || 1_000).unwrap();
         let g = gate(Some(Arc::new(book)));
-        let (md, decided) =
-            crate::exec::pre_publish::run_released(&g, &ctx, &c, Some((generation, [0x9A; 32])))
-                .unwrap();
+        let (md, decided) = crate::exec::pre_publish::run_released(
+            &g,
+            &ctx,
+            &c,
+            Some((generation, [0x9A; 32])),
+            &[],
+        )
+        .unwrap();
         assert_eq!(md, none);
         let r = decided.expect("a released gated answer carries its decision");
         assert_eq!(r.state, ReleaseState::Released);
@@ -4751,7 +4756,13 @@ mod put_admit_gate {
         // no receipt book: no decision, the ungated row
         let g = gate(None);
         assert_eq!(
-            crate::exec::pre_publish::run_released(&g, &ctx, &c, Some((generation, [0x9A; 32]))),
+            crate::exec::pre_publish::run_released(
+                &g,
+                &ctx,
+                &c,
+                Some((generation, [0x9A; 32])),
+                &[]
+            ),
             Ok((none.clone(), None))
         );
     }

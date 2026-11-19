@@ -4561,8 +4561,11 @@ impl<S: ExecSource> SessionExec<S> {
         scope: NamespaceScope,
         early_windows: u32,
         io: &mut dyn StreamIo,
-        resolved: Option<super::pre_publish::PrePublishGate>,
+        resolved: Option<super::put_admit::ResolvedPut>,
     ) -> proto::ResponseEnvelope {
+        let (resolved_pre, resolved_inspect, prior) = resolved
+            .map(|r| (r.pre_publish, r.put_inspect, r.prior))
+            .unwrap_or_default();
         let Some(data) = self.host.data.get() else {
             return no_open_pool();
         };
@@ -4658,10 +4661,12 @@ impl<S: ExecSource> SessionExec<S> {
                 }),
             stamp: self.host.stamp,
             early_windows,
-            // S2.7 3e: the pre-publish gate the bucket's binding installs on a resolving host, else the bed's
-            pre_publish: resolved.or_else(|| self.host.pre_publish.clone()),
-            put_inspect: self.host.put_inspect.clone(),
+            // S2.7 3e: the pre-publish gate the bucket's binding installs on a resolving host, else the bed's; S3.3 G6:
+            // likewise its put.inspect gate, and the required earlier gates whose receipts the release needs
+            pre_publish: resolved_pre.or_else(|| self.host.pre_publish.clone()),
+            put_inspect: resolved_inspect.or_else(|| self.host.put_inspect.clone()),
             part_ready: self.host.part_ready.clone(),
+            prior,
             put_zero_copy: self.host.put_zero_copy,
         };
         match route_put(args, io) {
@@ -7553,6 +7558,8 @@ pub(super) fn complete_gated_with<R>(
             // WP-D2-03 task 3 (b): the Complete's receipt binds the ordered parts' digest, through the same release
             // decision as a PUT's (a missing or not-clean receipt publishes nothing)
             Some((req.generation, c.parts_digest)),
+            // a Complete has no earlier gate: a bucket bound to put.admit, put.inspect or part-ready refuses its create
+            &[],
         )
         .map_err(|(_, code)| NvStxError::builder(code).build())
     };
@@ -8032,7 +8039,7 @@ impl<S: ExecSource> SessionExec<S> {
                         |f| rt.block_on(f),
                         &ctx,
                         t,
-                        |pre| self.put(admitted, scope, early, io, pre),
+                        |gates| self.put(admitted, scope, early, io, Some(gates)),
                     ),
                     (None, None) => Ok(self.put(admitted, scope, early, io, None)),
                 };

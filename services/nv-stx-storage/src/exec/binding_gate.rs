@@ -40,6 +40,10 @@ use nv_stx_types::id::BucketId;
 
 /// The `put.admit` hook code (SEAM-16 hook catalogue).
 pub(crate) const PUT_ADMIT: u32 = 1;
+/// The `put.inspect` hook code (SEAM-16 hook catalogue).
+pub(crate) const PUT_INSPECT: u32 = 2;
+/// The `multipart.part-ready` hook code (SEAM-16 hook catalogue).
+pub(crate) const PART_READY: u32 = 4;
 /// The `object.pre-publish` hook code (SEAM-16 hook catalogue).
 pub(crate) const PRE_PUBLISH: u32 = 6;
 /// The `object.committed` hook code (SEAM-16 hook catalogue).
