@@ -17,7 +17,7 @@
 
 use super::publication::{Body, bad, id, required_enum};
 use crate::error::MdCodecError;
-use nv_stx_types::id::{BindingId, BucketId, DestinationGrantId, InstallationId};
+use nv_stx_types::id::{BindingId, BucketId, DestinationGrantId, InstallationId, PrincipalId};
 
 /// `schema_id` of [`PluginBinding`] (§3.6.11).
 pub const PLUGIN_BINDING_SCHEMA_ID: u16 = 0x0318;
@@ -266,6 +266,11 @@ pub struct PluginBinding {
     /// `md.binding-output`; absent: the binding publishes no derived output.
     #[prost(message, optional, tag = "17")]
     pub output: Option<BindingOutput>,
+    /// (field 30) The PrincipalId of the verified session that created the binding: set once at create, carried
+    /// unchanged to every later generation, present exactly when the value header requires `md.binding-created-by`;
+    /// absent on a binding created before the field.
+    #[prost(bytes = "vec", optional, tag = "30")]
+    pub created_by: Option<Vec<u8>>,
     /// The binding's settings values (field 32, [`super::binding_settings`]): canonical JSON of one object, present
     /// exactly when the value header requires `md.binding-settings`; absent for a configless binding.
     #[prost(bytes = "vec", optional, tag = "32")]
@@ -289,6 +294,7 @@ impl core::fmt::Debug for PluginBinding {
             .field("subscriptions", &self.subscriptions)
             .field("order", &self.order)
             .field("output", &self.output)
+            .field("created_by", &self.created_by)
             // tenant data: the length only, never the values
             .field("settings_len", &self.settings.as_ref().map(Vec::len))
             .finish()
@@ -309,7 +315,25 @@ impl PluginBinding {
         if self.output.is_some() {
             caps.push(super::binding_settings::BINDING_OUTPUT_CAP);
         }
+        // SEAM-03 INV-MD-39: md.binding-created-by travels with field 30, as md.binding-output with field 17
+        if self.created_by.is_some() {
+            caps.push(super::binding_settings::BINDING_CREATED_BY_CAP);
+        }
         caps
+    }
+
+    /// (field 30) The principal that created the binding; `None` for a binding created before the field.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` when a present `created_by` is not a `PrincipalId`.
+    pub fn created_by(&self) -> Result<Option<PrincipalId>, MdCodecError> {
+        self.created_by
+            .as_deref()
+            .map(|b| {
+                PrincipalId::from_bytes(id16(b, "created_by is not 16 bytes")?)
+                    .map_err(|_| bad("created_by is not a PrincipalId"))
+            })
+            .transpose()
     }
 
     /// The binding.
@@ -479,6 +503,8 @@ impl Body for PluginBinding {
             // SEAM-03 INV-MD-38: a present output names one DestinationGrantId, never an empty or zero default
             output.grant()?;
         }
+        // SEAM-03 INV-MD-38: a present creator names one PrincipalId, never an empty or zero default
+        self.created_by()?;
         if let Some(settings) = &self.settings {
             // SEAM-03 INV-MD-38: a bounded canonical object under a schema that has settings (C2 rule 2)
             super::binding_settings::check_settings(settings, &self.schema_digest)?;

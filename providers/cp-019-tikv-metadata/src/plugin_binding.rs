@@ -365,6 +365,9 @@ where
         subscriptions: req.subscriptions.clone(),
         order: 1,
         output,
+        // field 30: the verified dispatch's principal (the scope's own actor, checked above), set once here; every
+        // later generation carries it unchanged
+        created_by: Some(idem.actor.as_bytes().to_vec()),
         settings: req.settings.clone(),
     };
     // SEAM-03 INV-MD-38: R22/R23, the new binding inserted (never over another) with its bucket's head row advanced from

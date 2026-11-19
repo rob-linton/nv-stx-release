@@ -354,6 +354,7 @@ mod tests {
             }],
             order: 1,
             output: None,
+            created_by: None,
             settings: None,
         }
     }

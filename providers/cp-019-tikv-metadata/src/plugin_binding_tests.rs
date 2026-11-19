@@ -211,6 +211,8 @@ fn s27_the_owners_create_commits_the_binding_head_events_and_record() {
     assert_eq!(b.installation_id, INSTALL.to_vec());
     // the binding pins the installation's schema digest (the route body carries none)
     assert_eq!(b.schema_digest, SCHEMA.to_vec());
+    // field 30: the creator is the verified dispatch's principal, the scope's own actor
+    assert_eq!(b.created_by().unwrap(), Some(actor(OWNER)));
     let head = mem
         .get::<BindingSetHead>(&s, &PluginBindingKey::head(bucket(BK)))
         .unwrap();
@@ -437,7 +439,8 @@ fn s35b_an_own_grant_covering_the_bucket_is_stored_and_read_back() {
     let header = decode_value(&kh, &mem.snapshot()[&raw], crate::authority::KNOWN_CAPS)
         .unwrap()
         .header;
-    assert_eq!(header.required_caps, vec![0x0008]);
+    // md.binding-output (field 17) and md.binding-created-by (field 30, every create stamps its creator)
+    assert_eq!(header.required_caps, vec![0x0008, 0x0009]);
     // the grant was read with a lock (a concurrent revoke conflicts with this commit)
     let gk = DestinationGrantKey {
         grant: grant_id(0xD8),
