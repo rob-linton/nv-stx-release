@@ -274,6 +274,87 @@ const fn hosts(admitted: ServiceRole, role: KmsClientRole) -> bool {
     )
 }
 
+impl Admission {
+    /// This KMS's trust domain, when the admission inputs are configured.
+    pub(crate) fn trust_domain(&self) -> Option<&str> {
+        match self {
+            Admission::Ready(i) => Some(&i.trust_domain),
+            Admission::NotConfigured => None,
+        }
+    }
+}
+
+/// The audience a KMS member's decision must list to be accepted on `kms.peer` (SEAM-13 §3.10 key 19; a `kms`-only
+/// decision is refused there, as a `peers`-only one is on `kms.local`).
+pub(crate) const PEER_AUDIENCE: &str = "peers";
+
+/// A peer's decision that passed [`verify_peer`]: the facts SEAM-22 §3.13 check 2 reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerVerified {
+    /// The decision's admission (key 3).
+    pub(crate) admission_id: [u8; 16],
+    /// The SPKI the decision admits (key 33), equal to the session's peer leaf's (checked here).
+    pub(crate) subject_spki_sha256: [u8; 32],
+    /// The decision admits role `kms` (key 31).
+    pub(crate) role_kms: bool,
+}
+
+/// Verifies a KMS member's `PEER_HELLO`/`PEER_HELLO_ACK` `admission_result` as [`verify`] does a client's (module docs:
+/// exactly one signer key, this KMS's trust domain and cluster, kind 2, a development decision only in a `dev-*`
+/// domain, expiry on `now_ms`), with the audience [`PEER_AUDIENCE`] and key 33 bound to `peer_spki_sha256`, the SPKI of
+/// the peer leaf of *this* TLS session (SEAM-13 INV-ID-08, SEAM-22 INV-KMS-39). The role is reported, never assumed:
+/// SEAM-22 §3.13 check 2 refuses a decision for another role than `kms`. Nothing is cached.
+///
+/// # Errors
+/// [`Refused`], naming why.
+pub(crate) fn verify_peer(
+    admission: &Admission,
+    decision: &[u8],
+    peer_spki_sha256: [u8; 32],
+    now_ms: u64,
+) -> Result<PeerVerified, Refused> {
+    let Admission::Ready(inputs) = admission else {
+        return Err(Refused::NotConfigured);
+    };
+    let keys: Vec<MemberKey<'_>> = inputs
+        .members
+        .iter()
+        .map(|(member_id, public_key)| MemberKey {
+            member_id: *member_id,
+            public_key,
+        })
+        .collect();
+    // no revocation feed reaches the peer path yet either (module docs): nothing is revoked here
+    let never = |_: &[u8; 16], _: u64| false;
+    let ctx = VerifyContext {
+        trust_domain: &inputs.trust_domain,
+        cluster_id: inputs.cluster_id,
+        audience: PEER_AUDIENCE,
+        expected_kind: DecisionKind::Service,
+        now_ms,
+        member_keys: &keys,
+        require_production: inputs.require_production,
+        is_revoked: &never,
+        // SEAM-22 INV-KMS-39: bound to the leaf this TLS session proved, never a bearer decision
+        presented_spki_sha256: Some(peer_spki_sha256),
+    };
+    let v = verify_decision(decision, &ctx).map_err(Refused::Decision)?;
+    let service = v
+        .decision
+        .service
+        .as_ref()
+        .ok_or(Refused::Decision(DecisionError::WrongKind))?;
+    let role_kms = u16::try_from(service.role)
+        .ok()
+        .and_then(|c| ServiceRole::from_code(c).ok())
+        == Some(ServiceRole::Kms);
+    Ok(PeerVerified {
+        admission_id: v.decision.common.admission_id,
+        subject_spki_sha256: service.service_key_spki_sha256,
+        role_kms,
+    })
+}
+
 /// Verifies a `HELLO`'s admission decision (module docs), in full, every call; nothing is cached.
 ///
 /// # Errors
