@@ -2485,7 +2485,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 self.start_window(b, namespaces);
             }
             // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
-            // window (multi-node product writes stay two-sync, `bench_ack::catalog_fallback`)
+            // window (q150 P3-2: it answers one-sync only as the membership record's sole ack-capable member)
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
