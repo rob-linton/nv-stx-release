@@ -22,6 +22,8 @@ pub mod endpoint;
 pub mod evidence;
 pub mod floors;
 pub mod keystore;
+// S5.4 P1 (WP-D4-04 task 0): the security-administrator approval of a new verifier member (INV-ID-40)
+pub mod member_approval;
 // P5 of the product data path (XO, 10 November 2026): storage's CP-019 meta-plane credential, checked against P2's bundle
 pub mod meta_identity;
 pub mod names;
