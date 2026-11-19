@@ -71,6 +71,9 @@ pub mod pcfg;
 /// The node's platform baseline as the admitted preset states it (SEAM-17 §3.12 node routes; SEAM-26 §3.10, §3.26):
 /// `GET /v1/system/nodes/{node_id}/platform-baseline`.
 pub mod platform_baseline;
+/// (S4.20 P1b-1) The bodies of the generic provider operations a provider forwards to storage over `0x0101`:
+/// `outbox.consumer_read`, `outbox.consumer_ack` and `records.commit`.
+pub mod provider_records;
 /// The node's package staging reservations (SEAM-17 §3.12 node routes):
 /// `GET /v1/system/nodes/{node_id}/reservations`.
 pub mod reservations;

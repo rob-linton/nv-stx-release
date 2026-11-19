@@ -190,6 +190,23 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             membership::OP_MEMBERSHIP_REMOVE,
         ),
+        // S4.20 P1b-1 (nv-stx6's (2)-(3), nv-stx5's A1-A3, B1-B6): the generic provider operations; which consumer and
+        // which families are the provider's is `provider_records`' static tables, then the kernel's mint
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_CONSUMER_READ,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_CONSUMER_ACK,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_RECORDS_COMMIT,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -850,7 +867,7 @@ pub(crate) struct ProductHandler {
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
 /// and the one namespace's values as CP-019 read them (`None`: unknown, another tenant's or not `Active`).
-struct ProfileLive {
+pub(crate) struct ProfileLive {
     local: nv_stx_kernel::authority::LocalService,
     admission: Option<nv_stx_types::context::AdmissionRef>,
     scope: nv_stx_types::NamespaceScope,
@@ -1601,6 +1618,31 @@ impl crate::scc_issue::IssueDeps for ProductHandler {
     }
 }
 
+// (S4.20 P1b-1) the generic provider operations' store, live view and commit identity
+impl provider_records::ProviderOpsDeps for ProductHandler {
+    type Authority = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+    type Live = ProfileLive;
+    fn authority(&self) -> &Self::Authority {
+        self.authority.authority()
+    }
+    fn local(&self) -> &nv_stx_kernel::authority::LocalService {
+        &self.local
+    }
+    fn live(&self, scope: nv_stx_types::NamespaceScope) -> Result<ProfileLive, ErrorCode> {
+        ProductHandler::live(self, scope)
+    }
+    fn commit_id(&self) -> Result<nv_stx_types::id::CommitId, ErrorCode> {
+        use crate::exec::entropy::OsEntropy;
+        use nv_stx_kernel::ids::{self, Storage};
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut OsEntropy::new())
+            .map_err(|_| err::ERR_INTERNAL)
+    }
+    fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
+        self.rt.block_on(f)
+    }
+}
+
 // (S4.21) the one ID a session revoke mints: its commit's self-mark, from the OS entropy source
 impl crate::scc_issue::RevokeDeps for ProductHandler {
     fn mint_revoke_commit(&self) -> Option<nv_stx_types::id::CommitId> {
@@ -1674,6 +1716,23 @@ impl MetadataHandler for ProductHandler {
             }
             membership::OP_MEMBERSHIP_REMOVE => {
                 self.membership_declare(AdminOp::Remove, &id, request)
+            }
+            // S4.20 P1b-1: admitted for CP-023 only (`allowed`), then its tables and the kernel's mint
+            provider_records::OP_CONSUMER_READ => provider_records::answer_read(
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+            ),
+            provider_records::OP_CONSUMER_ACK | provider_records::OP_RECORDS_COMMIT => {
+                provider_records::answer_commit(
+                    self,
+                    origin,
+                    &id,
+                    request,
+                    nv_stx_kernel_clock::read(),
+                )
             }
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
@@ -1854,6 +1913,8 @@ mod limits;
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
+// S4.20 P1b-1: the generic provider operations (consumer read and ack, provider-owned records commit)
+mod provider_records;
 
 #[cfg(test)]
 mod tests;
