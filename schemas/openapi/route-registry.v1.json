@@ -2803,6 +2803,36 @@
       }
     },
     {
+      "operation": "system.ingress_groups.update",
+      "method": "PUT",
+      "path_template": "/v1/system/ingress-groups/{ingress_group_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:system.ingress_groups.update" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B19",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 136,
+      "request_schema": "IngressGroupNet",
+      "response_schema": "IngressGroupView",
+      "openapi": {
+        "summary": "Create or replace one ingress group's network desired state (S5.8 slice 2, WP-D4-08; SEAM-12 IngressGroupNet v1 into the IngressGroup 0x0B record; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.ingress_group.put). Cluster authority only (421 on agent.mgmt, INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:system.ingress_groups.write on the system target first; storage evaluates it again and seals the allow on the granting binding (built-in system.infrastructure-admin only, SEAM-14): a tenant principal, an unbound or otherwise-bound system principal and the system root without a binding are 403. If-Match is required (missing 428 ERR_PRECONDITION_REQUIRED): \"0\" (or the ETag form \"r0\") creates the group only if it is absent, \"r<n>\" (the ETag GET answered) replaces it only at record revision n; any other tag, a group present on a create or another revision is 412 with nothing written. Idempotency-Key is required (400 without it). The body is the group's JSON as GET emits it without revision and etag (group_id optional, and the path's group when present), at most 16384 bytes; an unknown, missing or ill-typed field is 422 MGT_FIELD_INVALID naming its path, a group any frontend cannot render is 422 NET_FRONTEND_RENDER_INVALID, both with nothing stored. The write, its guards (the principal's state and the granting binding, as evaluated) and its T2 audit event mgt.system.ingress_group_updated (action 136) commit in one CP-019 transaction (INV-MGT-12). The answer is the group as stored: revision its new SEAM-11 IngressRevision (server-owned), the ETag \"r<record_revision>\"",
+        "success": {
+          "status": 200,
+          "description": "The group as stored",
+          "headers": [{ "name": "ETag", "description": "`\"r<record_revision>\"`, the stored record's new revision (not the IngressRevision)" }]
+        },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 503]
+      }
+    },
+    {
       "operation": "system.membership.get",
       "method": "GET",
       "path_template": "/v1/system/membership",

@@ -2394,7 +2394,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
         source,
         source_file,
     } = mostly_dead("s44-planner", &reclaim).await;
-    let passes = |n: usize| compaction_passes(&reclaim, &md, &bed, n);
+    let passes = |n: usize| Box::pin(compaction_passes(&reclaim, &md, &bed, n));
     let held = passes(4).await;
     assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
     assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
@@ -2480,7 +2480,7 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
     flip_record_byte(&m.source_file, &m.objects[3].1[0]);
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(
         control.compact_candidates >= 1,
         "CONTROL: proposed: {control:?}"
@@ -2515,7 +2515,7 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
         "ON: its segment is held"
     );
     reclaim.set_compaction(CompactionPolicy::default());
-    let after = compaction_passes(&reclaim, &m.md, &m.bed, 4).await;
+    let after = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 4)).await;
     assert_eq!(
         (after.compact_candidates, after.relocated_records),
         (0, 0),
@@ -2556,7 +2556,7 @@ async fn scrub_after_unboxed(
     for (_, st) in m.bed.set.each() {
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(control.compact_candidates >= 1, "CONTROL: {control:?}");
     damage(&m);
     let on = Scrubber::new(1 << 30, CAP);
@@ -2570,7 +2570,7 @@ async fn scrub_after_unboxed(
         tokio::task::block_in_place(|| on.run_once(pools, &reclaim, std::time::Instant::now()));
     let held = reclaim.is_held(&m.source.segment_id);
     reclaim.set_compaction(CompactionPolicy::default());
-    let after = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let after = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     (
         run.corrupt,
         on.corrupt_total(),
@@ -3136,7 +3136,7 @@ async fn ct_ext_68_b_a_stale_compaction_proposal_switches_nothing() {
     });
     let m = mostly_dead("ct68-stale", &reclaim).await;
     // one pass retires the deletes' rows; the planner (burst 0) compacts nothing
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(control.compact_candidates >= 1, "harness: {control:?}");
     assert_eq!(control.relocated_records, 0, "harness: {control:?}");
     let ctx = ctx();
