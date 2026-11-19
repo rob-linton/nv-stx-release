@@ -1,8 +1,8 @@
 //! Intake ledger record bodies v1 (SEAM-25 §3.11, §3.12, §3.24): the value bodies of the administrative families
-//! `0x14` IntakeCursor, `0x15` UsageBatch, `0x16` IntervalUsage, `0x17` IntervalStatus, `0x18` LevelCarry and `0x1A`
-//! GapRecord, hand-written with prost from `schemas/records/bil/{intake-cursor,usage-batch,interval-usage,
-//! interval-status,level-carry,gap-record}.v1.proto` (field numbers and types are those files'), with an `encode_*` and
-//! a `decode_*` per body that apply the files' rules.
+//! `0x14` IntakeCursor, `0x15` UsageBatch, `0x16` IntervalUsage, `0x17` IntervalStatus, `0x18` LevelCarry, `0x1A`
+//! GapRecord and `0x1B` UsageCorrection, hand-written with prost from `schemas/records/bil/{intake-cursor,usage-batch,
+//! interval-usage,interval-status,level-carry,gap-record,usage-correction}.v1.proto` (field numbers and types are those
+//! files'), with an `encode_*` and a `decode_*` per body that apply the files' rules.
 //!
 //! - `schema_id`s are this seam's `0x19xx` range (SEAM-25 OD-BIL-12: `0x1900`-`0x19FF`, seam number as high byte), from
 //!   `0x1901` up (the first allocation of a range is `xx01`, as SEAM-03's `0x0301` and SEAM-21's `0x1501`).
@@ -15,7 +15,7 @@
 
 use prost::Message;
 
-use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, ProducerId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, ProducerId, UsageCorrectionId};
 
 use crate::ledger::{PRINCIPAL_KIND_ANONYMOUS, PRINCIPAL_KIND_PRINCIPAL, PrincipalRef};
 use crate::meter::{Aggregation, MeterOrdinal, by_ordinal};
@@ -34,6 +34,8 @@ pub const GAP_RECORD_SCHEMA_ID: u16 = 0x1904;
 pub const INTERVAL_STATUS_SCHEMA_ID: u16 = 0x1905;
 /// `schema_id` of the `LevelCarry` body (SEAM-25 OD-BIL-12).
 pub const LEVEL_CARRY_SCHEMA_ID: u16 = 0x1906;
+/// `schema_id` of the `UsageCorrection` body (SEAM-25 OD-BIL-12; S4.20 P2-5).
+pub const USAGE_CORRECTION_SCHEMA_ID: u16 = 0x1907;
 /// `schema_version` of every body in this module.
 pub const SCHEMA_VERSION: u16 = 1;
 /// The SEAM-03 value bound every body stays under.
@@ -222,6 +224,137 @@ pub struct LevelCarry {
     /// never zero.
     #[prost(bytes = "vec", tag = "4")]
     pub namespace_id: Vec<u8>,
+}
+
+/// `0x1B` UsageCorrection (S4.20 P2-5, SEAM-25 §3.12.3): late evidence for a CLOSED interval, as one insert-only row per
+/// affected `IntervalUsage` series, linked to the closed interval it corrects ([ARCH]: the closed row itself is never
+/// edited, INV-BIL-32). A row of the ADMINISTRATIVE domain (tag `0x1B` of SEAM-25's reserved range); the
+/// namespace-domain `0x1B` (SEAM-03 NodeWindow) is a different family.
+///
+/// The body repeats its whole key (`namespace_id`, `interval_start_ms`, `correction_id`: ownership and the link in key
+/// and value, SEAM-03 owner nv-stx5's Q4), names the series (`meter_ordinal`, `bucket_id`, `principal_kind`,
+/// `principal_id`, as a [`UsageRow`]), carries the delta in the `IntervalUsage` delta type (`quantity`, `level_delta`)
+/// and the evidence position it came from: the `UsageBatch` (`0x15`) that applied it, by its cursor
+/// (`source_cursor_kind`, and `producer_id` + `boot_epoch` for a producer epoch) and its `to_position` (`seq`: the last
+/// applied checkpoint seq of a producer batch, the last commit order of a partition batch), and the outbox
+/// `partition` the evidence was read from.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct UsageCorrection {
+    /// The key's `namespace_id`, 16 bytes, never zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: Vec<u8>,
+    /// The key's `interval_start_ms`: the CLOSED interval this row corrects (the link).
+    #[prost(uint64, tag = "2")]
+    pub interval_start_ms: u64,
+    /// The key's `correction_id`: a SEAM-02 `UsageCorrectionId` (0x009C) the host's kernel lent to the tick, 16 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub correction_id: Vec<u8>,
+    /// The series' meter.
+    #[prost(uint32, tag = "4")]
+    pub meter_ordinal: u32,
+    /// The series' bucket; empty = none.
+    #[prost(bytes = "vec", tag = "5")]
+    pub bucket_id: Vec<u8>,
+    /// `PRINCIPAL_KIND_PRINCIPAL` or `PRINCIPAL_KIND_ANONYMOUS`.
+    #[prost(uint32, tag = "6")]
+    pub principal_kind: u32,
+    /// Empty when anonymous.
+    #[prost(bytes = "vec", tag = "7")]
+    pub principal_id: Vec<u8>,
+    /// Canonical exact i128 (the `IntervalUsage.quantity` type).
+    #[prost(string, tag = "8")]
+    pub quantity: String,
+    /// The `IntervalUsage.level_delta` type; 0 on a counter meter.
+    #[prost(sint64, tag = "9")]
+    pub level_delta: i64,
+    /// The source `UsageBatch`'s `cursor_kind`: [`CURSOR_KIND_PARTITION`] or [`CURSOR_KIND_PRODUCER`].
+    #[prost(uint32, tag = "10")]
+    pub source_cursor_kind: u32,
+    /// The producer of a producer-epoch batch, 16 bytes; empty for a partition batch.
+    #[prost(bytes = "vec", tag = "11")]
+    pub producer_id: Vec<u8>,
+    /// The packed SEAM-18 `ProducerEpoch` of a producer-epoch batch; 0 for a partition batch.
+    #[prost(fixed64, tag = "12")]
+    pub boot_epoch: u64,
+    /// The source batch's `to_position`, never 0.
+    #[prost(uint64, tag = "13")]
+    pub seq: u64,
+    /// The outbox partition the evidence was read from.
+    #[prost(uint32, tag = "14")]
+    pub partition: u32,
+    /// The corrected interval is a development-run interval (SEAM-25 §9 label).
+    #[prost(bool, tag = "15")]
+    pub development_interval: bool,
+}
+
+/// The key of a `0x1B` UsageCorrection after the family byte (SEAM-25 §3.24, owner ruling of 19 November 2026, nv-stx5's
+/// Q4): `namespace_id:id128 ‖ interval_start_ms:u64 ‖ correction_id:id128`, ADMINISTRATIVE domain, tenant scope. Its
+/// `namespace ‖ interval` prefix is the only shape a reader may scan (one interval's corrections).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct UsageCorrectionKey {
+    /// The namespace (in key and value).
+    pub namespace: NamespaceId,
+    /// The closed interval corrected.
+    pub interval_start_ms: u64,
+    /// The lent correction ID.
+    pub correction_id: UsageCorrectionId,
+}
+
+impl UsageCorrectionKey {
+    /// Bytes of the tuple: 16 + 8 + 16.
+    pub const TUPLE_LEN: usize = 40;
+    /// Bytes of the `namespace_id ‖ interval_start_ms` prefix.
+    pub const PREFIX_LEN: usize = 24;
+
+    /// The tuple's bytes (SEAM-03 §3.4 component encodings: an `id128` is its 16 bytes, a `u64` big-endian).
+    #[must_use]
+    pub fn to_tuple(&self) -> [u8; Self::TUPLE_LEN] {
+        let mut out = [0u8; Self::TUPLE_LEN];
+        let (ns, rest) = out.split_at_mut(16);
+        let (iv, id) = rest.split_at_mut(8);
+        ns.copy_from_slice(self.namespace.as_bytes());
+        iv.copy_from_slice(&self.interval_start_ms.to_be_bytes());
+        id.copy_from_slice(self.correction_id.as_bytes());
+        out
+    }
+
+    /// The `namespace_id ‖ interval_start_ms` prefix of `namespace`'s corrections of interval `interval_start_ms`.
+    #[must_use]
+    pub fn prefix(namespace: &NamespaceId, interval_start_ms: u64) -> [u8; Self::PREFIX_LEN] {
+        let mut out = [0u8; Self::PREFIX_LEN];
+        let (ns, iv) = out.split_at_mut(16);
+        ns.copy_from_slice(namespace.as_bytes());
+        iv.copy_from_slice(&interval_start_ms.to_be_bytes());
+        out
+    }
+
+    /// Parses [`Self::to_tuple`].
+    ///
+    /// # Errors
+    /// A wrong length, a zero namespace or correction ID, or an interval above `i64::MAX`.
+    pub fn from_tuple(b: &[u8]) -> Result<UsageCorrectionKey, RecordError> {
+        let b: &[u8; Self::TUPLE_LEN] = b
+            .try_into()
+            .map_err(|_| RecordError("a UsageCorrection key tuple is not 40 bytes"))?;
+        let (ns, rest) = b.split_at(16);
+        let (iv, id) = rest.split_at(8);
+        let ns: [u8; 16] = ns.try_into().map_err(|_| RecordError("namespace_id"))?;
+        let iv: [u8; 8] = iv
+            .try_into()
+            .map_err(|_| RecordError("interval_start_ms"))?;
+        let id: [u8; 16] = id.try_into().map_err(|_| RecordError("correction_id"))?;
+        let interval_start_ms = u64::from_be_bytes(iv);
+        if i64::try_from(interval_start_ms).is_err() {
+            return Err(RecordError("interval_start_ms above i64::MAX"));
+        }
+        Ok(UsageCorrectionKey {
+            namespace: NamespaceId::from_bytes(ns)
+                .map_err(|_| RecordError("namespace_id is not a namespace ID"))?,
+            interval_start_ms,
+            correction_id: UsageCorrectionId::from_bytes(id)
+                .map_err(|_| RecordError("correction_id is not a correction ID"))?,
+        })
+    }
 }
 
 /// The namespace's closer cursor (`IntakeCursor` kind 3, empty `cursor_key`, §3.12.2): every interval ending at or
@@ -619,6 +752,80 @@ pub fn check_gap_record(g: &GapRecord) -> Result<(), RecordError> {
     Ok(())
 }
 
+/// The file's rules on a `UsageCorrection` (S4.20 P2-5).
+///
+/// # Errors
+/// [`RecordError`].
+pub fn check_usage_correction(c: &UsageCorrection) -> Result<(), RecordError> {
+    // SEAM-25 INV-BIL-32: (§3.12.3, [ARCH]) a correction names the closed interval it corrects and its own lent ID: the
+    // whole key is in the value, so the link and the ownership can be checked against the key on write and read
+    c.key()?;
+    // the series and the delta obey an IntervalUsage row's rules (meter in the catalogue, no level on a counter, ...)
+    row_key(&c.usage_row())?;
+    if quantity(&c.quantity)?.0 == 0 && c.level_delta == 0 {
+        return Err(RecordError("a correction that changes nothing"));
+    }
+    match c.source_cursor_kind {
+        CURSOR_KIND_PARTITION => {
+            if !c.producer_id.is_empty() || c.boot_epoch != 0 {
+                return Err(RecordError(
+                    "producer fields on a partition-batch correction",
+                ));
+            }
+        }
+        CURSOR_KIND_PRODUCER => {
+            nonzero_id(&c.producer_id, "producer_id")?;
+            if c.boot_epoch == 0 {
+                return Err(RecordError(
+                    "a producer-batch correction without boot_epoch",
+                ));
+            }
+        }
+        _ => return Err(RecordError("unknown source_cursor_kind")),
+    }
+    if c.seq == 0 {
+        return Err(RecordError("a correction without its source position"));
+    }
+    if u16::try_from(c.partition).is_err() {
+        return Err(RecordError("partition above u16::MAX"));
+    }
+    Ok(())
+}
+
+impl UsageCorrection {
+    /// The row's key, from its body.
+    ///
+    /// # Errors
+    /// A namespace or correction ID that is not 16 non-zero bytes, or an interval above `i64::MAX`.
+    pub fn key(&self) -> Result<UsageCorrectionKey, RecordError> {
+        let ns = <[u8; 16]>::try_from(self.namespace_id.as_slice())
+            .map_err(|_| RecordError("namespace_id is not 16 bytes"))?;
+        let id = <[u8; 16]>::try_from(self.correction_id.as_slice())
+            .map_err(|_| RecordError("correction_id is not 16 bytes"))?;
+        let mut t = [0u8; UsageCorrectionKey::TUPLE_LEN];
+        let (a, rest) = t.split_at_mut(16);
+        let (b, c) = rest.split_at_mut(8);
+        a.copy_from_slice(&ns);
+        b.copy_from_slice(&self.interval_start_ms.to_be_bytes());
+        c.copy_from_slice(&id);
+        UsageCorrectionKey::from_tuple(&t)
+    }
+
+    /// The series and delta as a [`UsageRow`] (for its rules and its [`row_key`]).
+    #[must_use]
+    pub fn usage_row(&self) -> UsageRow {
+        UsageRow {
+            interval_start_ms: self.interval_start_ms,
+            meter_ordinal: self.meter_ordinal,
+            bucket_id: self.bucket_id.clone(),
+            principal_kind: self.principal_kind,
+            principal_id: self.principal_id.clone(),
+            quantity: self.quantity.clone(),
+            level_delta: self.level_delta,
+        }
+    }
+}
+
 macro_rules! codec {
     ($ty:ty, $check:ident, $enc:ident, $dec:ident, $name:literal) => {
         #[doc = concat!("Checks and encodes a `", $name, "` body.")]
@@ -685,6 +892,13 @@ codec!(
     encode_level_carry,
     decode_level_carry,
     "LevelCarry"
+);
+codec!(
+    UsageCorrection,
+    check_usage_correction,
+    encode_usage_correction,
+    decode_usage_correction,
+    "UsageCorrection"
 );
 
 impl UsageBatch {
