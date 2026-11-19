@@ -3077,6 +3077,7 @@ dependencies = [
  "nv-stx-cp-017-gc",
  "nv-stx-cp-018-authz",
  "nv-stx-cp-019-tikv-metadata",
+ "nv-stx-cp-023-admin",
  "nv-stx-dev-gate",
  "nv-stx-encoded-store",
  "nv-stx-errors",
