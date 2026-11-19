@@ -1,12 +1,12 @@
 //! S3.6 slice 1b (EN-D2-07; SEAM-03 owner nv-stx5's binding conditions): the bodies a super administrator's
 //! `POST /v1/tenants/{tenant_id}/namespaces` writes, and the inner dispatch body CP-023 forwards.
 //!
-//! - **NamespaceOwnership** (infrastructure `0x02`, pilot schema `0x034B`): the minimal body, the namespace and the
+//! - **NamespaceOwnership** (infrastructure `0x02`, schema `0x034C`): the minimal body, the namespace and the
 //!   tenant that owns it, its creation time and state `Active`. The key is SEAM-03's registered `(tenant_id,
 //!   namespace_id)`; the value repeats both, so a reader checks the stored tenant against its scope's tenant and never
 //!   trusts the key alone. Written insert-if-absent in the create's one transaction. NamespaceDescriptor `0x01` and
 //!   NamespaceIdRegistry `0x03` bodies wait for a later slice.
-//! - **NamespaceNameIndex** (administrative `0x2E`, tenant scope, pilot schema `0x034C`): the per-tenant row that makes
+//! - **NamespaceNameIndex** (administrative `0x2E`, tenant scope, schema `0x034D`): the per-tenant row that makes
 //!   a namespace name unique within its tenant: keyed by the canonical SEAM-02 `NamespaceName` bytes under the
 //!   tenant's administrative header, the value names the namespace. Written insert-if-absent in the same transaction:
 //!   a name the tenant already holds refuses the create (`MD_NAMESPACE_NAME_TAKEN`) and writes nothing. Another tenant's
@@ -17,13 +17,13 @@
 use super::publication::{Body, bad, id};
 use crate::error::MdCodecError;
 
-/// `schema_id` of the NamespaceOwnership body (pilot allocation, S3.6 slice 1b; checked free against main and the open
-/// PR branches, 20 November 2026).
-pub const NAMESPACE_OWNERSHIP_SCHEMA_ID: u16 = 0x034B;
+/// `schema_id` of the NamespaceOwnership body (SEAM-03 owner nv-stx5's assignment, S3.6 slice 1b; 0x034B is nv-stx6's
+/// BindingStateValue).
+pub const NAMESPACE_OWNERSHIP_SCHEMA_ID: u16 = 0x034C;
 /// `schema_version` of the NamespaceOwnership body.
 pub const NAMESPACE_OWNERSHIP_SCHEMA_VERSION: u16 = 1;
-/// `schema_id` of the NamespaceNameIndex body (pilot allocation, S3.6 slice 1b).
-pub const NAMESPACE_NAME_INDEX_SCHEMA_ID: u16 = 0x034C;
+/// `schema_id` of the NamespaceNameIndex body (SEAM-03 owner nv-stx5's assignment, S3.6 slice 1b).
+pub const NAMESPACE_NAME_INDEX_SCHEMA_ID: u16 = 0x034D;
 /// `schema_version` of the NamespaceNameIndex body.
 pub const NAMESPACE_NAME_INDEX_SCHEMA_VERSION: u16 = 1;
 

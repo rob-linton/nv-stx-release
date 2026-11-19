@@ -11,7 +11,7 @@ syntax = "proto3";
 
 package nvstx.md.v1;
 
-// 0x034B, infrastructure family 0x02 NamespaceOwnership, key (tenant_id, namespace_id). The value repeats both, so a
+// 0x034C, infrastructure family 0x02 NamespaceOwnership, key (tenant_id, namespace_id). The value repeats both, so a
 // reader checks the stored tenant against its scope's tenant (a mismatch is concealed, never an allow). As every
 // infrastructure record, the value header's owner is all-zero (INV-MD-05); the pair is in the key and the value.
 message NamespaceOwnership {
@@ -21,7 +21,7 @@ message NamespaceOwnership {
   uint32 state = 4;          // 1 Active; any other value is malformed until registered
 }
 
-// 0x034C, administrative family 0x2E NamespaceNameIndex, tenant scope, key `01 20 01 tenant 2E esc(name)` with the
+// 0x034D, administrative family 0x2E NamespaceNameIndex, tenant scope, key `01 20 01 tenant 2E esc(name)` with the
 // canonical SEAM-02 NamespaceName (never folded). A name the tenant already holds refuses the create
 // (MD_NAMESPACE_NAME_TAKEN, 409); another tenant may hold the same name. The value header's owner is (tenant, 0).
 message NamespaceNameIndex {
