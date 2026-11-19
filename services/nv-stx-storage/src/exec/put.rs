@@ -813,6 +813,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its part commit (never a PUT's).
     #[cfg(feature = "data-path")]
     part_ready: Option<super::pre_publish::PrePublishGate>,
+    /// S3.7 task 4b: where the W5 `object.pre-publish` refusal goes as `ext.hook.denied`; `None` hands none over.
+    #[cfg(feature = "data-path")]
+    hook_audit: Option<Arc<dyn super::hook_denied::DenialSink>>,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -1088,6 +1091,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             put_inspect: None,
             #[cfg(feature = "data-path")]
             part_ready: None,
+            #[cfg(feature = "data-path")]
+            hook_audit: None,
         })
     }
 
@@ -1116,6 +1121,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     #[cfg(feature = "data-path")]
     pub(crate) fn set_part_ready(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
         self.part_ready = gate;
+    }
+
+    /// S3.7 task 4b: hands this PUT's W5 `object.pre-publish` refusal to `sink` as `ext.hook.denied`.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_hook_audit(&mut self, sink: Option<Arc<dyn super::hook_denied::DenialSink>>) {
+        self.hook_audit = sink;
     }
 
     /// The `Accepted` body (D9-4 adds `windows` and `payload_bind`).
@@ -2146,6 +2157,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     release = decided;
                 }
                 Err((status, c)) => {
+                    // S3.7 task 4b: the gate's refusal (never the missing-digest one above) also goes to S1
+                    super::hook_denied::record(
+                        self.hook_audit.as_deref(),
+                        &self.ctx,
+                        super::hook_denied::PRE_PUBLISH,
+                        c,
+                    );
                     let r = refusal(PutCheck::PrePublish, status, code(c), false);
                     return PutAnswer::Refused(self.abandon(r));
                 }

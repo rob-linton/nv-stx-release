@@ -11,6 +11,13 @@
 //!   reason) ([`RejectionFold`]).
 //! - Dedupe: at most one admitted event per key per process lifetime, in an LRU of [`DEDUPE_ENTRIES`]; an occurrence
 //!   that is not admitted is counted (`unadmitted`) and written by the key's first admitted event ([`Dedupe`]).
+//! - Hook refusals (S3.7 task 4b): one `ext.hook.denied` record per (namespace, bucket, hook, code) per window, at its
+//!   end, with the window's other refusals in `suppressed` ([`HookDenialFold`]).
+
+mod hook_denial;
+pub use hook_denial::{
+    HOOK_DENIAL_KEYS, HookDenial, HookDenialFold, HookDenialKey, HookDenialRecord,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
