@@ -163,7 +163,8 @@ fn the_families_fill_seam_03s_reservation_and_nothing_else() {
     }
     assert_eq!(
         in_range.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
-        vec![0x14, 0x15, 0x16, 0x1A],
+        // S4.20 P2-2 (nv-stx5's Q2 yes of 19 Nov): IntervalStatus 0x17 and LevelCarry 0x18
+        vec![0x14, 0x15, 0x16, 0x17, 0x18, 0x1A],
         "the SEAM-25 families SEAM-03 registers"
     );
     // every reserved tag assigned once, in order

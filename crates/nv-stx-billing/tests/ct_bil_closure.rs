@@ -29,7 +29,14 @@ use nv_stx_billing::records::{
     encode_level_carry,
 };
 use nv_stx_errors::registry::lookup_name;
-use nv_stx_types::id::ProducerId;
+use nv_stx_types::id::{NamespaceId, ProducerId};
+
+/// (S4.20 P2-2) The namespace the rows' keys and values name.
+const NS: [u8; 16] = [0x5A; 16];
+
+fn ns() -> NamespaceId {
+    NamespaceId::from_bytes(NS).unwrap()
+}
 
 /// An hour-aligned UTC time (2026-10-01T00:00Z).
 const T0: i64 = 1_790_812_800_000;
@@ -112,12 +119,15 @@ fn interval_status_round_trips_the_hand_laid_bytes() {
         development_clock: false,
         development_interval: true,
         closed_at_ms: 1000,
+        namespace_id: NS.to_vec(),
     };
-    // field 1 varint 4; field 2 packed [2, 3]; field 3 varint 1000; field 4 varint 1; field 7 true; field 8 varint 1000
-    let wire = [
+    // field 1 varint 4; field 2 packed [2, 3]; field 3 varint 1000; field 4 varint 1; field 7 true; field 8 varint 1000;
+    // (S4.20 P2-2) field 9 length-delimited 16 bytes
+    let mut wire = vec![
         0x08, 0x04, 0x12, 0x02, 0x02, 0x03, 0x18, 0xE8, 0x07, 0x20, 0x01, 0x38, 0x01, 0x40, 0xE8,
-        0x07,
+        0x07, 0x4A, 0x10,
     ];
+    wire.extend_from_slice(&NS);
     assert_eq!(encode_interval_status(&s).unwrap(), wire);
     assert_eq!(decode_interval_status(&wire).unwrap(), s);
 }
@@ -130,11 +140,13 @@ fn interval_status_check_refuses_each_broken_rule() {
         barrier_time_ms: 5,
         time_quality: 1,
         closed_at_ms: 5,
+        namespace_id: NS.to_vec(),
         ..IntervalStatus::default()
     };
     assert!(encode_interval_status(&ok).is_ok());
     let open = IntervalStatus {
         state: 1,
+        namespace_id: NS.to_vec(),
         ..IntervalStatus::default()
     };
     assert!(encode_interval_status(&open).is_ok());
@@ -237,6 +249,28 @@ fn interval_status_check_refuses_each_broken_rule() {
                 ..ok.clone()
             },
         ),
+        // (S4.20 P2-2) the value's namespace: missing, short, zero
+        (
+            "no namespace_id",
+            IntervalStatus {
+                namespace_id: Vec::new(),
+                ..ok.clone()
+            },
+        ),
+        (
+            "a 15-byte namespace_id",
+            IntervalStatus {
+                namespace_id: vec![0x5A; 15],
+                ..ok.clone()
+            },
+        ),
+        (
+            "a zero namespace_id",
+            IntervalStatus {
+                namespace_id: vec![0; 16],
+                ..ok.clone()
+            },
+        ),
     ];
     for (why, s) in cases {
         let e = encode_interval_status(&s).expect_err(why);
@@ -255,23 +289,33 @@ fn level_carry_round_trips_the_hand_laid_bytes_and_refuses_bad_fields() {
         level: -3,
         principal_kind: 2,
         through_interval_start_ms: 60_000,
+        namespace_id: NS.to_vec(),
     };
-    // field 1 sint64 zigzag(-3) = 5; field 2 varint 2; field 3 varint 60000
-    let wire = [0x08, 0x05, 0x10, 0x02, 0x18, 0xE0, 0xD4, 0x03];
+    // field 1 sint64 zigzag(-3) = 5; field 2 varint 2; field 3 varint 60000; (S4.20 P2-2) field 4 length-delimited 16
+    let mut wire = vec![0x08, 0x05, 0x10, 0x02, 0x18, 0xE0, 0xD4, 0x03, 0x22, 0x10];
+    wire.extend_from_slice(&NS);
     assert_eq!(encode_level_carry(&c).unwrap(), wire);
     assert_eq!(decode_level_carry(&wire).unwrap(), c);
     for bad in [
         LevelCarry {
             principal_kind: 0,
-            ..c
+            ..c.clone()
         },
         LevelCarry {
             principal_kind: 3,
-            ..c
+            ..c.clone()
         },
         LevelCarry {
             through_interval_start_ms: u64::MAX,
-            ..c
+            ..c.clone()
+        },
+        LevelCarry {
+            namespace_id: Vec::new(),
+            ..c.clone()
+        },
+        LevelCarry {
+            namespace_id: vec![0; 16],
+            ..c.clone()
         },
     ] {
         assert!(encode_level_carry(&bad).is_err(), "{bad:?}");
@@ -458,7 +502,15 @@ fn ct_bil_10_reasons_always_hold_reconciliation_not_run_and_never_closed() {
     assert_eq!(c.state, IntervalState::ClosedWithGaps);
     assert_eq!(c.reasons, vec![CloseReason::ReconciliationNotRun]);
     assert!(!c.development_clock && !c.development_interval);
-    let s = d.status(&input(rt(BARRIER, time_quality::QUALIFIED, false), &p));
+    let s = d.status(
+        &input(rt(BARRIER, time_quality::QUALIFIED, false), &p),
+        &ns(),
+    );
+    assert_eq!(
+        s.namespace_id,
+        NS.to_vec(),
+        "the value names its key's namespace"
+    );
     assert_eq!((s.state, s.reasons.clone()), (4, vec![3]));
     assert_eq!(
         (s.closed_at_ms, s.barrier_time_ms, s.time_quality),
@@ -482,7 +534,7 @@ fn ct_bil_10_production_unqualified_evidence_stays_closing_time_unqualified() {
             time_unqualified: true
         }
     );
-    let s = d.status(&i);
+    let s = d.status(&i, &ns());
     assert_eq!(
         (s.state, s.reasons.clone(), s.closed_at_ms),
         (2, vec![4], 0)
@@ -509,7 +561,7 @@ fn ct_bil_10_qualified_time_in_development_closes_without_development_clock() {
             CloseReason::TimeUnqualified
         ]
     );
-    encode_interval_status(&d.status(&i)).unwrap();
+    encode_interval_status(&d.status(&i, &ns())).unwrap();
 }
 
 #[test]
@@ -518,7 +570,7 @@ fn ct_bil_10_test_clock_in_development_closes_with_development_clock() {
     let i = input(rt(BARRIER, time_quality::TEST_CLOCK, true), &p);
     let d = close_decision(&i).unwrap();
     assert!(closed(&d).development_clock);
-    let s = d.status(&i);
+    let s = d.status(&i, &ns());
     assert!(s.development_clock);
     assert_eq!(s.time_quality, 3);
     encode_interval_status(&s).unwrap();

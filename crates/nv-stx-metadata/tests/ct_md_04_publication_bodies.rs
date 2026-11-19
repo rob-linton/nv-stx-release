@@ -984,6 +984,21 @@ fn schema_ids_match_the_generated_registry() {
             1u16,
             "IntervalUsage".to_string(),
         ),
+        // S4.20 P2-2: the interval closure bodies, written out for the same reason
+        (
+            "administrative".to_string(),
+            0x17,
+            0x1905,
+            1u16,
+            "IntervalStatus".to_string(),
+        ),
+        (
+            "administrative".to_string(),
+            0x18,
+            0x1906,
+            1u16,
+            "LevelCarry".to_string(),
+        ),
         (
             "administrative".to_string(),
             0x1A,
@@ -1005,8 +1020,10 @@ fn schema_ids_match_the_generated_registry() {
             || (r.2 >> 8 == 0x04 && matches!(r.1, 0x20 | 0x25))
             || (r.2 >> 8 == 0x12 && r.1 == 0x90)
             || (r.2 >> 8 == 0x0E && matches!(r.1, 0x06 | 0x43))
-            // S4.20 P1b-1: SEAM-25's intake ledger families carry SEAM-25's 0x19
-            || (r.2 >> 8 == 0x19 && r.0 == "administrative" && matches!(r.1, 0x14 | 0x15 | 0x16 | 0x1A));
+            // S4.20 P1b-1, P2-2: SEAM-25's ledger families carry SEAM-25's 0x19
+            || (r.2 >> 8 == 0x19
+                && r.0 == "administrative"
+                && matches!(r.1, 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x1A));
         assert!(ok, "schema_id 0x{:04X} for family 0x{:02X}", r.2, r.1);
     }
 }

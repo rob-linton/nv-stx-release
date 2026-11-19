@@ -97,6 +97,9 @@ pub enum Shape {
     /// Administrative `0x16` IntervalUsage (S4.20 P1b-1, SEAM-25 §3.24): `bucket_id` and `principal_id` are zero when
     /// absent (a meter with no bucket; the anonymous principal); `namespace_id` never is.
     IntervalUsage,
+    /// Administrative `0x18` LevelCarry (S4.20 P2-2, SEAM-25 §3.24): the level series of an IntervalUsage row, with its
+    /// rule: `bucket_id` and `principal_id` are zero when absent; `namespace_id` never is.
+    LevelCarry,
 }
 
 /// The logical families an ObjectGroup `0xE7` key may carry (D37 key layout K1/K2); any other is `MD_KEY_MALFORMED`.
@@ -141,7 +144,8 @@ mod table;
 /// NodeMdCapabilities `0x23`; 144 with S6.23 (b2)'s namespace UnstampedDeleteMark `0x1C` and infrastructure
 /// DeleteMarkFloor `0x24`; 145 with S4.19's UsageDelta `0x64` (146 with administrative SystemFirstGrant `0x2C`); 150
 /// with S4.20 P1b-1's administrative IntakeCursor `0x14`, UsageBatch `0x15`, IntervalUsage `0x16` and GapRecord
-/// `0x1A`, SEAM-25's first rows in its reserved range).
+/// `0x1A`, SEAM-25's first rows in its reserved range; 152 with S4.20 P2-2's administrative IntervalStatus `0x17` and
+/// LevelCarry `0x18`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -154,7 +158,7 @@ pub fn lookup(domain: Domain, tag: u8) -> Option<&'static Family> {
 }
 
 /// Administrative tags `0x10`-`0x1F` are SEAM-25's billing families; a tag of the range with no registry row is still
-/// reserved (S4.20 P1b-1 registered `0x14`, `0x15`, `0x16` and `0x1A`).
+/// reserved (S4.20 P1b-1 registered `0x14`, `0x15`, `0x16` and `0x1A`; S4.20 P2-2 `0x17` and `0x18`).
 pub fn reserved(domain: Domain, tag: u8) -> Option<&'static str> {
     (domain == Domain::Administrative
         && (0x10..=0x1F).contains(&tag)
@@ -372,8 +376,8 @@ pub fn validate_key(key: &[u8]) -> Result<(KeyHeader, &'static Family), MdCodecE
             validate_key(&inner)?;
             return Ok((h, f));
         }
-        Shape::IntervalUsage => {
-            // SEAM-03 INV-MD-06: (S4.20 P1b-1) the bucket and the principal are zero when absent; nothing else is
+        Shape::IntervalUsage | Shape::LevelCarry => {
+            // SEAM-03 INV-MD-06: (S4.20 P1b-1, P2-2) the bucket and the principal are zero when absent; nothing else is
             for (name, c) in f.tuple {
                 if *c == Comp::Id && matches!(*name, "bucket_id" | "principal_id") {
                     r.id_or_zero()?;
@@ -388,15 +392,19 @@ pub fn validate_key(key: &[u8]) -> Result<(KeyHeader, &'static Family), MdCodecE
 }
 
 /// (S4.20 P1b-1) The 16-byte ID component `name` of `key`, after [`validate_key`] accepted the whole key: `Some` with
-/// its bytes, `None` when it is zero (only a zero-when-absent component can be). Only [`Shape::Plain`] and
-/// [`Shape::IntervalUsage`] tuples are walked: their components follow each other with no rule between them.
+/// its bytes, `None` when it is zero (only a zero-when-absent component can be). Only [`Shape::Plain`],
+/// [`Shape::IntervalUsage`] and [`Shape::LevelCarry`] tuples are walked: their components follow each other with no
+/// rule between them.
 ///
 /// # Errors
 /// `MD_KEY_MALFORMED`: the key does not validate, its family has another shape, or its tuple has no ID component
 /// `name`.
 pub fn tuple_id(key: &[u8], name: &str) -> Result<Option<[u8; 16]>, MdCodecError> {
     let (_, f) = validate_key(key)?;
-    if !matches!(f.shape, Shape::Plain | Shape::IntervalUsage) {
+    if !matches!(
+        f.shape,
+        Shape::Plain | Shape::IntervalUsage | Shape::LevelCarry
+    ) {
         return Err(bad("tuple walk of an irregular shape"));
     }
     let (_, mut r) = read_header(key)?;
@@ -413,13 +421,17 @@ pub fn tuple_id(key: &[u8], name: &str) -> Result<Option<[u8; 16]>, MdCodecError
     Err(bad("the family's tuple names no such ID component"))
 }
 
-/// (S4.20 P1b-3a) Where ID component `name` sits in the tuple of [`Shape::Plain`] or [`Shape::IntervalUsage`] family
-/// `f`: its byte offset after the family header, when every component before it has a fixed width. `None` for an
-/// irregular shape, a tuple with no such ID, or a variable-width component (`esc`, `typed_value`) ahead of it. A range
-/// read whose prefix runs through `offset + 16` bytes of the tuple stays inside rows naming that one ID.
+/// (S4.20 P1b-3a) Where ID component `name` sits in the tuple of [`Shape::Plain`], [`Shape::IntervalUsage`] or
+/// [`Shape::LevelCarry`] family `f`: its byte offset after the family header, when every component before it has a
+/// fixed width. `None` for an irregular shape, a tuple with no such ID, or a variable-width component (`esc`,
+/// `typed_value`) ahead of it. A range read whose prefix runs through `offset + 16` bytes of the tuple stays inside rows
+/// naming that one ID.
 #[must_use]
 pub fn fixed_id_offset(f: &Family, name: &str) -> Option<usize> {
-    if !matches!(f.shape, Shape::Plain | Shape::IntervalUsage) {
+    if !matches!(
+        f.shape,
+        Shape::Plain | Shape::IntervalUsage | Shape::LevelCarry
+    ) {
         return None;
     }
     let mut at = 0usize;
@@ -457,7 +469,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 150);
+        assert_eq!(all().len(), 152);
         assert_eq!(lookup(Domain::Namespace, 0x64).unwrap().name, "UsageDelta");
         assert_eq!(
             lookup(Domain::Namespace, 0x1C).unwrap().name,
@@ -489,11 +501,13 @@ mod tests {
             "EndpointRecord"
         );
         assert_eq!(lookup(Domain::Deployment, 0x02).unwrap().name, "SafePoint");
-        // S4.20 P1b-1: four rows of SEAM-25's range are registered and no longer reserved; the rest stay reserved
+        // S4.20 P1b-1, P2-2: six rows of SEAM-25's range are registered and no longer reserved; the rest stay reserved
         for (tag, name) in [
             (0x14, "IntakeCursor"),
             (0x15, "UsageBatch"),
             (0x16, "IntervalUsage"),
+            (0x17, "IntervalStatus"),
+            (0x18, "LevelCarry"),
             (0x1A, "GapRecord"),
         ] {
             assert_eq!(lookup(Domain::Administrative, tag).unwrap().name, name);
@@ -501,8 +515,41 @@ mod tests {
         }
         assert!(lookup(Domain::Administrative, 0x10).is_none());
         assert_eq!(reserved(Domain::Administrative, 0x10), Some("SEAM-25"));
+        assert_eq!(reserved(Domain::Administrative, 0x19), Some("SEAM-25"));
         assert_eq!(reserved(Domain::Administrative, 0x1F), Some("SEAM-25"));
         assert_eq!(reserved(Domain::Namespace, 0x14), None);
+    }
+
+    /// (S4.20 P2-2) LevelCarry: the bucket and the principal may be zero, the namespace never; IntervalStatus is plain
+    /// (a zero namespace refused); `tuple_id` and `fixed_id_offset` read the namespace of both.
+    #[test]
+    fn s420_p2_2_level_carry_and_interval_status_keys() {
+        let lc = |ns: Option<&[u8; 16]>, bucket: Option<&[u8; 16]>| {
+            let mut k = admin(0x18);
+            k.id_or_zero(ns).unwrap();
+            k.id_or_zero(bucket).unwrap();
+            k.id_or_zero(None).unwrap();
+            k.u16(2);
+            k.finish().unwrap()
+        };
+        let ok = lc(Some(&N), None);
+        assert_eq!(validate_key(&ok).unwrap().1.name, "LevelCarry");
+        assert_eq!(tuple_id(&ok, "namespace_id").unwrap(), Some(N));
+        assert_eq!(tuple_id(&ok, "principal_id").unwrap(), None);
+        assert_eq!(
+            validate_key(&lc(None, Some(&X))).unwrap_err().code(),
+            "MD_KEY_MALFORMED"
+        );
+        let f = lookup(Domain::Administrative, 0x18).unwrap();
+        assert_eq!(fixed_id_offset(f, "namespace_id"), Some(0));
+        let mut s = admin(0x17);
+        s.id(&N).unwrap().u64(60_000);
+        let s = s.finish().unwrap();
+        assert_eq!(validate_key(&s).unwrap().1.name, "IntervalStatus");
+        assert_eq!(tuple_id(&s, "namespace_id").unwrap(), Some(N));
+        let mut z = admin(0x17);
+        z.id_or_zero(None).unwrap().u64(60_000);
+        assert!(validate_key(&z.finish().unwrap()).is_err());
     }
 
     fn admin(tag: u8) -> KeyBuf {

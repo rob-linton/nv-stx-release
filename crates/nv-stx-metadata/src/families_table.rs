@@ -153,5 +153,7 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Administrative, 0x14, "IntakeCursor", Plain, false, [("namespace_id", Id), ("cursor_kind", U8), ("cursor_key", Esc)]),
     f!(Domain::Administrative, 0x15, "UsageBatch", Plain, false, [("namespace_id", Id), ("cursor_kind", U8), ("cursor_key", Esc), ("to_position", U64)]),
     f!(Domain::Administrative, 0x16, "IntervalUsage", IntervalUsage, false, [("interval_start_ms", U64), ("meter_ordinal", U16), ("namespace_id", Id), ("bucket_id", Id), ("principal_kind", U8), ("principal_id", Id)]),
+    f!(Domain::Administrative, 0x17, "IntervalStatus", Plain, false, [("namespace_id", Id), ("interval_start_ms", U64)]),
+    f!(Domain::Administrative, 0x18, "LevelCarry", LevelCarry, false, [("namespace_id", Id), ("bucket_id", Id), ("principal_id", Id), ("meter_ordinal", U16)]),
     f!(Domain::Administrative, 0x1A, "GapRecord", Plain, false, [("namespace_id", Id), ("gap_id", Id)]),
 ];

@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nv_stx_types::id::{BucketId, PrincipalId, ProducerId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, ProducerId};
 
 use crate::evidence::{
     self, Body, CounterCheckpoint, EvidenceError, MeteringEvidence, ReconcileDelta, boundary_kind,
@@ -1250,10 +1250,10 @@ impl Decision {
         }
     }
 
-    /// The `IntervalStatus` body for this decision on `input` (the barrier time and closure time are the read time's
-    /// lower bound).
+    /// The `IntervalStatus` body for this decision on `input` in `namespace`, the row key's (the barrier time and
+    /// closure time are the read time's lower bound).
     #[must_use]
-    pub fn status(&self, input: &CloseInput<'_>) -> IntervalStatus {
+    pub fn status(&self, input: &CloseInput<'_>, namespace: &NamespaceId) -> IntervalStatus {
         let rt = input.read_time;
         let lower = rt.map_or(0, |r| r.lower_ms.max(0));
         let (state, reasons, development_clock, closed_at_ms) = match self {
@@ -1284,6 +1284,8 @@ impl Decision {
             development_clock,
             development_interval: input.development,
             closed_at_ms,
+            // SEAM-03 INV-MD-05: (S4.20 P2-2, nv-stx5's Q2) the value carries its key's namespace too
+            namespace_id: namespace.as_bytes().to_vec(),
         }
     }
 }

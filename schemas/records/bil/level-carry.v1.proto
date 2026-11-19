@@ -9,7 +9,9 @@
 // commit, so a partial close resumes (INV-BIL-39: exact i128 integration). Rust: `nv_stx_billing::records`.
 //
 // Rules (`nv_stx_billing::records::decode_level_carry`, refusals are MD_VALUE_MALFORMED): `principal_kind` is
-// 1 principal or 2 anonymous (the key has no kind); `through_interval_start_ms` <= i64::MAX.
+// 1 principal or 2 anonymous (the key has no kind); `through_interval_start_ms` <= i64::MAX; `namespace_id` is 16 bytes,
+// never zero, and equals the key's (S4.20 P2-2, SEAM-03 owner nv-stx5's Q2: ownership in key and value). The key's
+// `bucket_id` and `principal_id` are zero when absent, as the IntervalUsage series' (SEAM-03 shape `level-carry`).
 syntax = "proto3";
 
 package nvstx.bil.v1;
@@ -18,4 +20,5 @@ message LevelCarry {
   sint64 level = 1;                          // the level in the meter's base unit (IntervalUsage.level_delta's type)
   uint32 principal_kind = 2;                 // 1 principal, 2 anonymous
   uint64 through_interval_start_ms = 3;      // the last interval integrated into this level (UTC epoch ms)
+  bytes namespace_id = 4;                    // the key's namespace_id, 16 bytes
 }

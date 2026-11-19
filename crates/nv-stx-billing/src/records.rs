@@ -15,7 +15,7 @@
 
 use prost::Message;
 
-use nv_stx_types::id::{BucketId, PrincipalId, ProducerId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, ProducerId};
 
 use crate::ledger::{PRINCIPAL_KIND_ANONYMOUS, PRINCIPAL_KIND_PRINCIPAL, PrincipalRef};
 use crate::meter::{Aggregation, MeterOrdinal, by_ordinal};
@@ -200,10 +200,14 @@ pub struct IntervalStatus {
     /// Set iff the state is Closed or ClosedWithGaps.
     #[prost(int64, tag = "8")]
     pub closed_at_ms: i64,
+    /// (S4.20 P2-2; SEAM-03 owner nv-stx5's Q2: ownership in key and value) The key's `namespace_id`, 16 bytes,
+    /// never zero.
+    #[prost(bytes = "vec", tag = "9")]
+    pub namespace_id: Vec<u8>,
 }
 
 /// `0x18` LevelCarry.
-#[derive(Clone, Copy, PartialEq, Eq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct LevelCarry {
     /// The level at the start of the next interval to close (the `IntervalUsage.level_delta` type).
     #[prost(sint64, tag = "1")]
@@ -214,6 +218,10 @@ pub struct LevelCarry {
     /// The last interval whose integral this level was carried through.
     #[prost(uint64, tag = "3")]
     pub through_interval_start_ms: u64,
+    /// (S4.20 P2-2; SEAM-03 owner nv-stx5's Q2: ownership in key and value) The key's `namespace_id`, 16 bytes,
+    /// never zero.
+    #[prost(bytes = "vec", tag = "4")]
+    pub namespace_id: Vec<u8>,
 }
 
 /// The namespace's closer cursor (`IntakeCursor` kind 3, empty `cursor_key`, §3.12.2): every interval ending at or
@@ -459,7 +467,16 @@ pub fn check_interval_status(s: &IntervalStatus) -> Result<(), RecordError> {
     if s.development_clock && s.time_quality != 3 {
         return Err(RecordError("development_clock without the test clock"));
     }
-    Ok(())
+    check_body_namespace(&s.namespace_id)
+}
+
+/// (S4.20 P2-2) A body's `namespace_id`: one valid 16-byte `NamespaceId` (never zero), which the store checks equals its
+/// key's (SEAM-03 owner nv-stx5's Q2).
+fn check_body_namespace(b: &[u8]) -> Result<(), RecordError> {
+    let id = <[u8; 16]>::try_from(b).map_err(|_| RecordError("namespace_id is not 16 bytes"))?;
+    NamespaceId::from_bytes(id)
+        .map(|_| ())
+        .map_err(|_| RecordError("namespace_id is not a namespace ID"))
 }
 
 /// The file's rules on a `LevelCarry`.
@@ -476,7 +493,7 @@ pub fn check_level_carry(c: &LevelCarry) -> Result<(), RecordError> {
     if i64::try_from(c.through_interval_start_ms).is_err() {
         return Err(RecordError("through_interval_start_ms above i64::MAX"));
     }
-    Ok(())
+    check_body_namespace(&c.namespace_id)
 }
 
 /// The file's rules on a `UsageBatch` (and each row).

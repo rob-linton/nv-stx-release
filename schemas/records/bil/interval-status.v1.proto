@@ -13,7 +13,9 @@
 // - Closed has no reason; ClosedWithGaps has at least one;
 // - `closed_at_ms` != 0 iff the state is Closed or ClosedWithGaps; times are >= 0;
 // - `time_quality` is 0 (no read time) or a SEAM-06 TimeQuality code 1..=3; `development_clock` only with 3 (the
-//   development test clock, owner ruling R3 revised).
+//   development test clock, owner ruling R3 revised);
+// - `namespace_id` is 16 bytes, never zero, and equals the key's (S4.20 P2-2, SEAM-03 owner nv-stx5's Q2: ownership in
+//   key and value; the storage host refuses a write or answers no read where they differ).
 syntax = "proto3";
 
 package nvstx.bil.v1;
@@ -27,4 +29,5 @@ message IntervalStatus {
   bool development_clock = 6;                // closed on the development test clock
   bool development_interval = 7;             // a development-run (development LEDGER_INTERVAL_MS) interval
   int64 closed_at_ms = 8;                    // closure time (the barrier read time); 0 while not closed
+  bytes namespace_id = 9;                    // the key's namespace_id, 16 bytes
 }
