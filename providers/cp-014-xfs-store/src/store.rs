@@ -1007,9 +1007,12 @@ impl XfsStore {
                         drop(l);
                         match self.replace_lane(key, &lane, || make().map(Some)) {
                             Ok(()) => {}
-                            // the successor's open at the fd limit: relieved once; the next turn's `lane_for` opens it
+                            // the successor's open at the fd limit: relieved once; the next turn's `lane_for` opens it.
+                            // The roll-over is granted again: a full lane the relief could not seal (another writer held
+                            // it) refuses again and rolls over, never reaching the client as PF_NO_CAPACITY
                             Err(e) if !relieved && crate::lane::is_fd_limit(&e) => {
                                 relieved = true;
+                                attempt = 0;
                                 self.fd_relief("write", &e);
                             }
                             Err(e) => {
