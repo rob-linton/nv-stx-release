@@ -95,10 +95,11 @@ macro_rules! host_methods {
             host::state_compare_exchange(key, expected, value)
         }
 
-        /// The key of the operation this invocation gates (WP-D2-02 slice 5): the 16 bytes of its SEAM-20
-        /// `ReconcileRef` ID, or `None` when the host sent none (and on a context built with `::new`). It is a
-        /// reconcile key, never a deduplication key: the parts of one upload share it, so state stored under it
-        /// collects what one operation's hooks saw. It is scoped to this binding: it names only this binding's state.
+        /// The key of the operation this invocation gates (WP-D2-02 slice 5): 16 bytes naming it (on storage's gated
+        /// requests, S3.8: the request's ID, which its `put.admit` and `object.pre-publish` share), or `None` when the
+        /// host sent none (and on a context built with `::new`). It is a reconcile key, never a deduplication key, so
+        /// state stored under it collects what one operation's hooks saw: storage keeps that key as the request's
+        /// context (SEAM-16 §3.11), dropped when the request's last hook ends. It is scoped to this binding.
         pub fn correlation_key(&self) -> Option<BindingKey> {
             host::correlation_key(self.correlation)
         }

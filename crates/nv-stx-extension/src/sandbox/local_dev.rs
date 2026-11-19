@@ -111,6 +111,8 @@ pub struct LocalDevWorker {
     worker: SpawnedWorker,
     next_invocation: u64,
     reaped: bool,
+    /// (S3.8) The correlation of the request the next gates are for, set with its context by [`Self::set_request`].
+    request: Option<[u8; crate::broker::state::CORRELATION_LEN]>,
     /// The SHA-256 of the executed bytes: the pinned and launched digest, and `dev --serve`'s `HELLO` release digest.
     digest: [u8; 32],
 }
@@ -238,6 +240,7 @@ pub fn launch_configured(
             session,
             worker,
             next_invocation: 1,
+            request: None,
             reaped: false,
             digest,
         }),
@@ -321,10 +324,28 @@ impl LocalDevWorker {
         self.session.set_egress(egress);
     }
 
+    /// (S3.8 correlated state) Sets, or with `None` clears, the request the next gates (`invoke`, `pre_publish`) are
+    /// for: they send its correlation, and their state calls on that key reach its context (SEAM-16 §3.11). Storage's
+    /// supervised gate sets it; a `dev` run never does.
+    pub fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        self.request = request
+            .as_ref()
+            .map(crate::broker::state::RequestState::correlation);
+        self.session.set_request_state(request);
+    }
+
+    /// A gate's correlation: the request's when one is set, else 16 fresh random bytes.
+    fn correlation(&self) -> Result<Vec<u8>, ExtError> {
+        match self.request {
+            Some(c) => Ok(c.to_vec()),
+            None => fresh_correlation(),
+        }
+    }
+
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate
-    /// failure (timeout, hook error or crash), never a pass. The invocation's correlation is 16 fresh random bytes (a
-    /// local run gates no operation with a `ReconcileRef`); if the system random source fails, the gate fails with
-    /// `EXT_DEPENDENCY_UNAVAILABLE` and nothing is sent.
+    /// failure (timeout, hook error or crash), never a pass. The invocation's correlation is the request's (S3.8,
+    /// [`Self::set_request`]), else 16 fresh random bytes (a local run gates no operation with a `ReconcileRef`); if
+    /// the system random source fails, the gate fails with `EXT_DEPENDENCY_UNAVAILABLE` and nothing is sent.
     pub fn invoke(
         &mut self,
         hook: HookId,
@@ -339,7 +360,7 @@ impl LocalDevWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
-            correlation: fresh_correlation()?,
+            correlation: self.correlation()?,
         };
         let input = proto::MetadataInput {
             user_metadata,
@@ -364,7 +385,7 @@ impl LocalDevWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
-            correlation: fresh_correlation()?,
+            correlation: self.correlation()?,
         };
         self.session.pre_publish(hook, context, input, deadline)
     }

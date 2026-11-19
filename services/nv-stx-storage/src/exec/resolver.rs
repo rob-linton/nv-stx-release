@@ -291,15 +291,16 @@ impl HookDispatcher for BoundWorker {
         Ok(PlanRef::Empty)
     }
 
+    // S3.8 correlated state: the request's hooks share its context (SEAM-16 §3.11), on this binding's supervisor
     fn metadata_gate(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         self.supervisor
-            .gate_configured(&self.key, &self.config, hook, input, deadline)
+            .gate_request(&self.key, &self.config, ctx, hook, input, deadline)
     }
 
     fn metadata_gate_bound(
@@ -319,13 +320,13 @@ impl HookDispatcher for BoundWorker {
 
     fn pre_publish(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         hook: HookId,
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
         self.supervisor
-            .pre_publish_configured(&self.key, &self.config, hook, input, deadline)
+            .pre_publish_request(&self.key, &self.config, ctx, hook, input, deadline)
     }
 }
 

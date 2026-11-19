@@ -1105,8 +1105,9 @@ struct DevWorkerValues {
     #[serde(default)]
     output_grant: Option<String>,
     /// S4.23 piece B: the capabilities the operator grants the worker's binding, each one the worker unit's session
-    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`). Needs
-    /// `slot_uid`. Absent or empty: no grant, so every host call is denied, as before.
+    /// implements (`UNIT_PLATFORM_CAPABILITIES`: `log.emit`, `metric.emit`, `egress:https-webhook-v1`,
+    /// `state.private`). `egress:https-webhook-v1` needs `slot_uid`; (S3.8) without one the local route grants the
+    /// rest as far as local development implements them. Absent or empty: no grant, so every host call is denied.
     #[serde(default)]
     capabilities: Vec<String>,
     /// S4.23 piece B: the PEM certificates the webhook destinations' servers must chain to (never the OS store);
@@ -1271,13 +1272,19 @@ fn dev_worker_grant(
         return Err(field(
             DEV_WORKER_KEY,
             "capabilities: each must be one the worker unit implements (log.emit, metric.emit, \
-             egress:https-webhook-v1)",
+             egress:https-webhook-v1, state.private)",
         ));
     }
-    if !v.capabilities.is_empty() && !slot {
+    // S3.8: the local route applies a grant too (as far as local development implements it); the webhook egress is the
+    // worker unit route's only
+    if v.capabilities
+        .iter()
+        .any(|c| c == "egress:https-webhook-v1")
+        && !slot
+    {
         return Err(field(
             DEV_WORKER_KEY,
-            "capabilities need slot_uid: only the worker unit route applies a grant",
+            "capabilities: egress:https-webhook-v1 needs slot_uid (only the worker unit route has the egress)",
         ));
     }
     if v.webhook_destination.is_empty() {

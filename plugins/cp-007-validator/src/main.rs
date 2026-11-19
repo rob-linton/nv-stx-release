@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod schema;
+mod state;
 
 use nv_stx_plugin_sdk::prelude::*;
 
@@ -101,24 +102,96 @@ fn judge<'a>(
 /// Admits a PUT only when its user metadata matches CP-007's schema ([`schema::DEFAULT`]: required keys, their
 /// types and an enum) under the binding's settings ([`Settings`]). A mismatch is a veto whose reason names the key and
 /// the constraint, never the value; unsupported content is Indeterminate.
+///
+/// An admitted PUT's user metadata is recorded in the request's context (correlated state, [`state`]) for the same
+/// request's `object.pre-publish`. A host that keeps no request context records nothing; one that refuses the record
+/// fails the gate closed (Indeterminate), since the pre-publish gate would then miss it.
 #[hook("put.admit")]
 fn validate_metadata(ctx: &MetadataContext) -> Decision {
     match judge(ctx.config_json(), ctx.user_metadata_keys(), |key| {
         ctx.user_metadata(key)
     }) {
-        Verdict::Conforms => Decision::Continue,
+        Verdict::Conforms => record_admission(ctx),
         Verdict::Invalid(why) => Decision::deny(&why),
         Verdict::Unsupported(why) => Decision::indeterminate(&why),
     }
 }
 
+/// Stores the admitted user metadata's checkpoint under the request's correlation key (S3.8 correlated state). A
+/// retried `put.admit` of the same request replaces its own record.
+fn record_admission(ctx: &MetadataContext) -> Decision {
+    let Some(key) = ctx.correlation_key().filter(|_| !state::known_absent()) else {
+        return Decision::Continue;
+    };
+    let pairs = ctx
+        .user_metadata_keys()
+        .filter_map(|k| ctx.user_metadata(k).map(|v| (k, v)));
+    let Some(checkpoint) = state::encode(pairs) else {
+        return Decision::indeterminate("user metadata: a field is too long to record");
+    };
+    let stored = match ctx.state_compare_exchange(&key, None, &checkpoint) {
+        Err(e) if e.code() == nv_stx_plugin_sdk::host::STATE_VERSION_MISMATCH => ctx
+            .state_compare_exchange(&key, e.current_version(), &checkpoint)
+            .map(|_| ()),
+        other => other.map(|_| ()),
+    };
+    match stored {
+        Ok(()) => Decision::Continue,
+        Err(e) if state::absent(e.code()) => Decision::Continue,
+        Err(_) => {
+            Decision::indeterminate("the admission could not be recorded for the pre-publish gate")
+        }
+    }
+}
+
+/// What the request's context says about the candidate `ctx` (S3.8 correlated state).
+fn admitted(ctx: &CandidateContext) -> Result<state::Admitted, Reason> {
+    let pairs = ctx
+        .user_metadata_keys()
+        .filter_map(|k| ctx.user_metadata(k).map(|v| (k, v)));
+    let Some(candidate) = state::encode(pairs) else {
+        return Err(Reason::new("user metadata: a field is too long to compare"));
+    };
+    let Some(key) = ctx.correlation_key().filter(|_| !state::known_absent()) else {
+        return Ok(state::Admitted::Unrecorded);
+    };
+    match ctx.state_get(&key) {
+        Ok(found) => Ok(state::compare(
+            found.as_ref().map(|(_, v)| v.as_slice()),
+            &candidate,
+        )),
+        Err(e) if state::absent(e.code()) => Ok(state::Admitted::Unrecorded),
+        Err(_) => Err(Reason::new(
+            "the request's admission record could not be read",
+        )),
+    }
+}
+
 /// The final gate on the exact candidate (WP-D2-08 slice 2; required, in the `core` bundle with `put.admit`): its user
-/// metadata is checked again against the same schema, statelessly (no binding state, no correlation with the
-/// `put.admit` answer). A match publishes, proposing `schema-version` = [`schema::SCHEMA_VERSION`], which the kernel
-/// rechecks and stores behind the binding's `x-nvstx-plugin-<binding>-` prefix; a mismatch is a veto naming the key and
-/// the constraint, never the value.
+/// metadata is checked again against the same schema. A match publishes, proposing `schema-version` =
+/// [`schema::SCHEMA_VERSION`], which the kernel rechecks and stores behind the binding's `x-nvstx-plugin-<binding>-`
+/// prefix; a mismatch is a veto naming the key and the constraint, never the value.
+///
+/// Correlated state (S3.8): when this request's `put.admit` recorded what it admitted, the candidate must carry exactly
+/// that user metadata, else it is not what was admitted (Indeterminate, which blocks publication). A record of an
+/// unknown format, or one that cannot be read, is Indeterminate too; no record (another host, a multipart completion)
+/// leaves the candidate judged on its own.
 #[hook("object.pre-publish")]
 fn confirm_and_version(ctx: &CandidateContext) -> Result<PrePublish, Reason> {
+    match admitted(ctx) {
+        Ok(state::Admitted::Same | state::Admitted::Unrecorded) => {}
+        Ok(state::Admitted::Differs) => {
+            return Ok(PrePublish::indeterminate(
+                "user metadata: the candidate is not what put.admit admitted",
+            ));
+        }
+        Ok(state::Admitted::UnknownFormat) => {
+            return Ok(PrePublish::indeterminate(
+                "the request's admission record is of an unknown format",
+            ));
+        }
+        Err(why) => return Ok(PrePublish::indeterminate(why.as_str())),
+    }
     Ok(
         match judge(ctx.config_json(), ctx.user_metadata_keys(), |key| {
             ctx.user_metadata(key)

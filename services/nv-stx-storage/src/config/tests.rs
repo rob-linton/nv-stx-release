@@ -2717,7 +2717,8 @@ fn dev_worker_output_grant_is_one_grant_id_or_nothing() {
 
 /// S4.23 piece B: `[dev_worker]`'s grant and webhook destinations. ALLOW: capabilities the worker unit implements with
 /// a slot, and destinations with absolute paths, an `ns_` namespace and trust anchors; absent, no grant and no
-/// destination. DENY (exit 78): a capability the unit does not implement, a grant without a slot, a destination without
+/// destination; (S3.8) a grant without a slot. DENY (exit 78): a capability the unit does not implement, the webhook
+/// egress without a slot, a destination without
 /// trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one name, an unknown
 /// destination key.
 #[cfg(feature = "dev-worker")]
@@ -2771,7 +2772,7 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
     assert!(c.capabilities.is_empty() && c.webhooks.is_none());
     let anchors = json!("/etc/nv-stx/anchors.pem");
     for bad in [
-        json!({"capabilities": ["state.private"]}),
+        json!({"capabilities": ["source.read"]}),
         json!({"capabilities": ["egress:s3-replica-v1"]}),
         json!({"webhook_destination": [dest("a", "/k", ns)]}),
         json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
@@ -2786,10 +2787,17 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
             "{bad} was accepted"
         );
     }
-    // a grant without a slot: only the worker unit route applies one
+    // S3.8: a grant without a slot applies on the local route (state.private for a request's correlated state), but
+    // the webhook egress is the worker unit route's only
     let mut v = values("dw-grant-noslot");
-    v["dev_worker"] =
-        json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit"]});
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["log.emit", "state.private"]});
+    let c = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .dev_worker
+        .expect("present");
+    assert_eq!(c.capabilities, ["log.emit", "state.private"]);
+    let mut v = values("dw-grant-noslot-egress");
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d, "capabilities": ["egress:https-webhook-v1"]});
     assert!(matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY));
     // an unknown destination key refuses the file
     let mut v = values("dw-grant-unknown");

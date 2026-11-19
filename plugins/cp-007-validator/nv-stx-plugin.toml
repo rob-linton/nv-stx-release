@@ -30,6 +30,12 @@ request = []
 version = "1"
 reason  = "one bounded log line, the violated schema key and constraint, per nonconforming committed object"
 
+# S3.8 correlated state: put.admit records what it admitted in the request's context (0x0007, under the request's
+# correlation key only), and the same request's object.pre-publish reads it (0x0006).
+[capabilities."state.private"]
+version = "1"
+reason  = "the request's correlated state: the user metadata put.admit admitted, which pre-publish checks the candidate against"
+
 [capabilities."metric.emit"]
 version = "1"
 reason  = "counts of the committed objects whose metadata matches the schema and of those whose metadata does not"

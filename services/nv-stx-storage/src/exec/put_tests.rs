@@ -16302,6 +16302,112 @@ mod cp007_pre_publish {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
+    /// S3.8 correlated state (WP-D2-08; SEAM-16 §3.11, the request context shared by one request's ordered hooks): the
+    /// real CP-007 worker on storage's own `[dev_worker]` route, granted `state.private`. Its `put.admit` records what
+    /// it admitted under the request's correlation key (the request's ID), and the same request's `object.pre-publish`
+    /// checks the candidate against it.
+    /// - ALLOW: a PUT through `PutExec`, its `put.admit` first under the admitted context, publishes with
+    ///   `schema-version`; a candidate whose request recorded nothing (no `put.admit` ran) is judged on its own.
+    /// - DENY: a candidate whose user metadata is not what the request's `put.admit` admitted, though valid on its
+    ///   own, is Indeterminate (a required gate fails closed): it is not the admitted object.
+    /// - Without the grant, CP-007 runs as before it had correlated state: the same mismatch publishes.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[test]
+    fn s3_8_cp007_pre_publish_checks_the_candidate_against_the_requests_admission() {
+        use nv_stx_extension_api::dispatch::{CandidateView, MetadataView, PrePublishOutcome};
+        use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let gate_with = |tag: &str, capabilities: Vec<String>| {
+            let scratch = std::env::temp_dir().join(format!(
+                "nvstx-storage-s3-8-cs-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+                exe: exe.clone(),
+                scratch: scratch.clone(),
+                release_digest: digest,
+                slot: None,
+                committed: false,
+                capabilities,
+                webhooks: None,
+                pre_publish: true,
+                get_admit: false,
+                output_grant: None,
+            })
+            .unwrap_or_else(|e| {
+                panic!("harness: the launcher thread did not start (NO DATA): {e}")
+            });
+            (
+                PrePublishGate {
+                    gate: worker,
+                    package: digest,
+                    optional: false,
+                    receipts: None,
+                },
+                scratch,
+            )
+        };
+        let admit = HookId::from_name("put.admit").unwrap();
+        let pre = HookId::from_name("object.pre-publish").unwrap();
+        const ADMITTED: &[(&[u8], &[u8])] =
+            &[(b"classification", b"internal"), (b"dataset-id", b"ds-7")];
+        const OTHER: &[(&[u8], &[u8])] =
+            &[(b"classification", b"public"), (b"dataset-id", b"ds-7")];
+        let candidate = |md: &'static [(&'static [u8], &'static [u8])]| CandidateView {
+            bucket: b"b",
+            key: b"k",
+            size: 3,
+            content_type: b"text/csv",
+            user_metadata: md,
+        };
+        let d = std::time::Duration::from_secs(5);
+        let (gate, scratch) = gate_with("granted", vec!["state.private".to_owned()]);
+        // ALLOW: the whole PUT, put.admit first under the admitted context, then W5
+        let valid = [("classification", "internal"), ("dataset-id", "ds-7")];
+        let mut want = pairs(&valid);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(put_through(Some(&gate), &valid, Some(&|| {})), Ok(want));
+        // DENY: the request admitted one candidate; another, valid on its own, is not the admitted object
+        let ctx = crate::exec::tests::put_admit_gate::put_ctx();
+        let view = MetadataView {
+            content_type: b"text/csv",
+            user_metadata: ADMITTED,
+        };
+        assert_eq!(
+            gate.gate.metadata_gate(&ctx, admit, view, d),
+            Ok(GateOutcome::Continue)
+        );
+        match gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d) {
+            Ok(PrePublishOutcome::Indeterminate { reason }) => assert!(
+                reason.as_str().contains("not what put.admit admitted"),
+                "{reason:?}"
+            ),
+            other => panic!("the mismatched candidate was answered {other:?}"),
+        }
+        // ALLOW: pre-publish took the request's context, so a candidate whose request recorded nothing is judged alone
+        assert!(matches!(
+            gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d),
+            Ok(PrePublishOutcome::Publish { .. })
+        ));
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+        // without the grant: no correlated state, so the same mismatch publishes (as before S3.8)
+        let (gate, scratch) = gate_with("ungranted", Vec::new());
+        assert_eq!(
+            gate.gate.metadata_gate(&ctx, admit, view, d),
+            Ok(GateOutcome::Continue)
+        );
+        assert!(matches!(
+            gate.gate.pre_publish(&ctx, pre, candidate(OTHER), d),
+            Ok(PrePublishOutcome::Publish { .. })
+        ));
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
     /// WP-D2-08 slice 4 (S3.8): CP-007's optional `deny-read` feature, its `get.admit` gate, on storage's own
     /// `[dev_worker]` route with `pre_publish = true` and `get_admit = true`: one supervised worker answers both hooks,
     /// each a required gate, as serve.rs installs them (`with_pre_publish`, `with_get_admit`). A GET runs

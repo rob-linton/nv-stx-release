@@ -87,7 +87,7 @@ use crate::broker::job::{self, JobLease};
 use crate::broker::metrics::{
     DeclaredMetrics, METRIC_CALLS_PER_INVOCATION, METRIC_MAX_ARGS, METRIC_TARGET, MetricRate,
 };
-use crate::broker::state::{self, CasOutcome, StateStore};
+use crate::broker::state::{self, CasOutcome, RequestState, StateStore};
 use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_creds};
 
 /// Default `max_control_body` (SEAM-16 §3.12.3 step 5).
@@ -192,6 +192,9 @@ pub struct BrokerSession<T: Transport> {
     /// The state of the binding this session serves (WP-D2-02 slice 5); `None`: the state methods answer
     /// `EXT_UNSUPPORTED`.
     state: Option<Box<dyn StateStore>>,
+    /// (S3.8) The context of the request the invocation in flight gates (SEAM-16 §3.11): its one key is the
+    /// invocation's correlation, and it answers that key whether or not `state` is set.
+    request: Option<RequestState>,
     /// The codes the package declares in its manifest `errors[]` (WP-D2-02 slice 6); empty by default, so every code a
     /// `Deny` carries is reported undeclared.
     declared_codes: Vec<String>,
@@ -472,6 +475,7 @@ impl<T: Transport> BrokerSession<T> {
             host_logs: 0,
             state_calls: 0,
             state: None,
+            request: None,
             declared_codes: Vec::new(),
             metrics: None,
             metric_calls: 0,
@@ -588,6 +592,14 @@ impl<T: Transport> BrokerSession<T> {
     /// capability `state.private` is checked first either way.
     pub fn set_state_store(&mut self, store: Box<dyn StateStore>) {
         self.state = Some(store);
+    }
+
+    /// (S3.8 correlated state) Sets, or with `None` clears, the context of the request the next invocations gate
+    /// (SEAM-16 §3.11): `state_get` and `state_compare_exchange` on its correlation key reach it, every other key the
+    /// binding's store. The caller sends the same correlation in the invocation context. The capability
+    /// `state.private` is checked first either way.
+    pub fn set_request_state(&mut self, request: Option<RequestState>) {
+        self.request = request;
     }
 
     /// Sets where `read_range` (S3.2) reads object bytes: the host's view of the objects it grants Source handles for.
@@ -1175,7 +1187,10 @@ impl<T: Transport> BrokerSession<T> {
                             inv,
                             &mut self.host_logs,
                             &mut self.state_calls,
-                            self.state.as_deref(),
+                            Stores {
+                                binding: self.state.as_deref(),
+                                request: self.request.as_ref(),
+                            },
                         )),
                         CallDecision::Deny(e) => {
                             // S4.23 piece C: an egress the allowlist refused sent nothing
@@ -1881,7 +1896,7 @@ fn dispatch_host(
     inv: &InFlight,
     logs: &mut u32,
     state_calls: &mut u32,
-    store: Option<&dyn StateStore>,
+    store: Stores<'_>,
 ) -> Result<Vec<u8>, ExtError> {
     match method {
         METHOD_LOG => host_log(args, inv, logs).map(|()| Vec::new()),
@@ -1891,35 +1906,48 @@ fn dispatch_host(
     }
 }
 
+/// The stores a state call may reach: the binding's own, and (S3.8) the context of the request in flight.
+#[derive(Clone, Copy)]
+struct Stores<'s> {
+    binding: Option<&'s dyn StateStore>,
+    request: Option<&'s RequestState>,
+}
+
+impl<'s> Stores<'s> {
+    /// The store that answers `key`: the request context for its correlation key, else the binding's; `None` (the call
+    /// is `EXT_UNSUPPORTED`) when that one is not set.
+    fn for_key(self, key: &[u8]) -> Option<&'s dyn StateStore> {
+        match self.request {
+            Some(r) if r.holds(key) => Some(r),
+            _ => self.binding,
+        }
+    }
+}
+
 /// The checks every state call passes before its args are read: a store exists (else `EXT_UNSUPPORTED`), the call is
 /// within [`state::STATE_CALLS_PER_INVOCATION`] for this invocation and its args within [`STATE_MAX_ARGS`] (else
 /// `EXT_WORKER_RESOURCE_EXCEEDED`).
-fn state_call<'s>(
-    args: &[u8],
-    calls: &mut u32,
-    store: Option<&'s dyn StateStore>,
-) -> Result<&'s dyn StateStore, ExtError> {
-    let store = store.ok_or(ExtError::Unsupported)?;
+fn state_call(args: &[u8], calls: &mut u32, store: Stores<'_>) -> Result<(), ExtError> {
+    if store.binding.is_none() && store.request.is_none() {
+        return Err(ExtError::Unsupported);
+    }
     *calls = calls.saturating_add(1);
     if *calls > state::STATE_CALLS_PER_INVOCATION || args.len() > STATE_MAX_ARGS {
         return Err(ExtError::WorkerResourceExceeded);
     }
-    Ok(store)
+    Ok(())
 }
 
 /// Host method 0x0006 `state_get`: the binding's version and value of a key of 1..=256 bytes. Args that do not read, an
 /// unknown critical extension or a key outside its bound are `EXT_WORKER_RESOURCE_EXCEEDED`.
-fn host_state_get(
-    args: &[u8],
-    calls: &mut u32,
-    store: Option<&dyn StateStore>,
-) -> Result<Vec<u8>, ExtError> {
-    let store = state_call(args, calls, store)?;
+fn host_state_get(args: &[u8], calls: &mut u32, stores: Stores<'_>) -> Result<Vec<u8>, ExtError> {
+    state_call(args, calls, stores)?;
     // SEAM-16 INV-EXT-76: read in place; the key stays a borrowed slice of the receive buffer
     let a = match recv::read_state_get_args(args) {
         Ok(a) if !a.unknown_critical && state::key_ok(a.key) => a,
         Ok(_) | Err(_) => return Err(ExtError::WorkerResourceExceeded),
     };
+    let store = stores.for_key(a.key).ok_or(ExtError::Unsupported)?;
     // SEAM-16 INV-EXT-29: the session serves one binding generation, so this store is that binding's state
     let v = match store.get(a.key)? {
         Some((version, value)) => proto::StateGetValue {
@@ -1937,12 +1965,8 @@ fn host_state_get(
 /// one (`has_expected = false`: only if the key is absent). A mismatch is a normal answer (`swapped = false` with the
 /// current version, 0 when absent), and nothing changes. Args over a bound, that do not read or with an unknown critical
 /// extension, a store limit or a version overflow are `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored.
-fn host_state_cas(
-    args: &[u8],
-    calls: &mut u32,
-    store: Option<&dyn StateStore>,
-) -> Result<Vec<u8>, ExtError> {
-    let store = state_call(args, calls, store)?;
+fn host_state_cas(args: &[u8], calls: &mut u32, stores: Stores<'_>) -> Result<Vec<u8>, ExtError> {
+    state_call(args, calls, stores)?;
     // SEAM-16 INV-EXT-76: read in place; key and value stay borrowed until the store copies a value it accepts
     let a = match recv::read_state_cas_args(args) {
         Ok(a)
@@ -1954,6 +1978,7 @@ fn host_state_cas(
         }
         Ok(_) | Err(_) => return Err(ExtError::WorkerResourceExceeded),
     };
+    let store = stores.for_key(a.key).ok_or(ExtError::Unsupported)?;
     let expected = a.has_expected.then_some(a.expected_version);
     // SEAM-16 INV-EXT-62: the value is untrusted plugin data; it is stored and returned as bytes and acts on nothing
     let v = match store.compare_exchange(a.key, expected, a.value)? {
@@ -2369,7 +2394,11 @@ mod state_tests {
         calls: &mut u32,
         store: &MemoryStateStore,
     ) -> Result<Vec<u8>, ExtError> {
-        dispatch_host(method, args, &inv(), &mut 0, calls, Some(store))
+        let stores = Stores {
+            binding: Some(store),
+            request: None,
+        };
+        dispatch_host(method, args, &inv(), &mut 0, calls, stores)
     }
 
     /// SEAM-16 §3.12.4 (owner's ruling, 10 November 2026: value ≤ 61,440 B). The cap at its worst case, the longest
@@ -2448,14 +2477,73 @@ mod state_tests {
     /// DENY: without a store both methods are `EXT_UNSUPPORTED` (never a fake success) and are not counted.
     #[test]
     fn no_store_is_unsupported() {
+        let none = Stores {
+            binding: None,
+            request: None,
+        };
         let mut n = 0;
         for m in [METHOD_STATE_GET, METHOD_STATE_CAS] {
             assert_eq!(
-                dispatch_host(m, &cas(b"k", None, b"v"), &inv(), &mut 0, &mut n, None),
+                dispatch_host(m, &cas(b"k", None, b"v"), &inv(), &mut 0, &mut n, none),
                 Err(ExtError::Unsupported)
             );
         }
         assert_eq!(n, 0);
+    }
+
+    /// S3.8 correlated state (SEAM-16 §3.11). ALLOW: with no binding store, the request context answers its
+    /// correlation key, and a binding store set too still answers every other key. DENY: another key with no binding
+    /// store is `EXT_UNSUPPORTED`, and the context's key never reaches the binding store.
+    #[test]
+    fn the_request_context_answers_its_correlation_key_only() {
+        let corr = [0x5A; 16];
+        let request = RequestState::new(corr).unwrap();
+        let only = Stores {
+            binding: None,
+            request: Some(&request),
+        };
+        let mut n = 0;
+        let cas_ok = dispatch_host(
+            METHOD_STATE_CAS,
+            &cas(&corr, None, b"v"),
+            &inv(),
+            &mut 0,
+            &mut n,
+            only,
+        );
+        assert!(cas_ok.is_ok(), "{cas_ok:?}");
+        assert_eq!(request.get(&corr), Ok(Some((1, b"v".to_vec()))));
+        assert_eq!(
+            dispatch_host(
+                METHOD_STATE_CAS,
+                &cas(b"k", None, b"v"),
+                &inv(),
+                &mut 0,
+                &mut n,
+                only
+            ),
+            Err(ExtError::Unsupported)
+        );
+        let binding = MemoryStateStore::new();
+        let both = Stores {
+            binding: Some(&binding),
+            request: Some(&request),
+        };
+        let other = dispatch_host(
+            METHOD_STATE_CAS,
+            &cas(b"k", None, b"w"),
+            &inv(),
+            &mut 0,
+            &mut n,
+            both,
+        );
+        assert!(other.is_ok(), "{other:?}");
+        assert_eq!(binding.get(b"k"), Ok(Some((1, b"w".to_vec()))));
+        assert_eq!(
+            binding.get(&corr),
+            Ok(None),
+            "the context's key never reaches the binding store"
+        );
     }
 
     /// The correlation the broker may send: empty or 16 bytes, not all zero.

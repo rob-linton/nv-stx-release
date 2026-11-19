@@ -286,7 +286,9 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
             observe: s,
         });
     }
-    let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
+    // S3.8: the operator's capabilities, as the unit route's grant (`state.private` for a request's correlated state)
+    let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?
+        .with_capabilities(w.capabilities.clone());
     let s =
         Arc::new(super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)));
     Ok(Supervised {
