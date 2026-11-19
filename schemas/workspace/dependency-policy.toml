@@ -76,6 +76,7 @@ crates = [
   # nv-stx-kms-core consensus engine, SEAM-22 OD-KMS-02 candidate (b) under test (WP-M0-16 task 1): the transitive
   # graph of openraft 0.9.25 (mandatory clap/chrono/byte-unit, the evidence note's "footprint flag", measured in task
   # 3), redb 4.4.0 and tokio 1.53.3. The android/windows/wasm/haiku/macOS crates are lockfile-only on our targets.
+  # (The verifier artifact's own entries for the same consensus stack are the next block, S5.4 slice 3.)
   "anyerror", "arrayvec", "borsh", "borsh-derive", "byte-unit", "bytes", "cfg_aliases", "chrono", "clap",
   "clap_builder", "clap_derive", "clap_lex", "anstream", "anstyle", "anstyle-parse", "anstyle-query", "anstyle-wincon",
   "colorchoice", "is_terminal_polyfill", "once_cell_polyfill", "strsim", "utf8parse", "heck", "derive_more",
@@ -88,6 +89,24 @@ crates = [
   "core-foundation-sys", "windows-core", "windows-implement", "windows-interface", "windows-result",
   "windows-strings", "js-sys", "wasm-bindgen", "wasm-bindgen-macro", "wasm-bindgen-macro-support",
   "wasm-bindgen-shared", "bumpalo", "wasip2", "wit-bindgen",
+  # The nv-stx-verifier ARTIFACT's own entries (S5.4 slice 3, WP-D4-04 task 0, SEAM-13 OD-ID-03 (a); nv-stx's SEAM-01
+  # ruling, condition 3): the production `serve` requires the replicated journal, so openraft 0.9.25 (feature
+  # storage-v2 only; it has no default feature) and redb 4.4.0 (its one default feature `std` is read nowhere in its
+  # source) are normal dependencies of the shipped verifier, both profiles. Its resolved graph gains exactly these 51
+  # packages, the same on aarch64 and x86_64 and in the default (bluefield) and generic (tpm) profiles
+  # (`cargo tree -e normal -p nv-stx-verifier --target <t> [--no-default-features --features generic]`, against
+  # bf9a3bd72c; also with `-e normal,build`). They are listed here for the verifier in their own right, whatever the
+  # nv-stx-kms-core block above says (a class names a crate across its versions: getrandom 0.2 beside 0.3, thiserror 1
+  # beside 2). openraft's mandatory clap/chrono/byte-unit come with it; chrono's reachability in the verifier is
+  # evidence/advisories/RUSTSEC-2026-0543.md. Every edge to openraft and redb in a release graph is confined to
+  # nv-stx-kms-core and nv-stx-verifier by [first-party.resolved-parents] below.
+  "openraft", "openraft-macros", "redb", "anyerror", "arrayvec", "byte-unit", "chrono", "iana-time-zone", "clap",
+  "clap_builder", "clap_derive", "clap_lex", "anstream", "anstyle", "anstyle-parse", "anstyle-query", "colorchoice",
+  "is_terminal_polyfill", "strsim", "utf8parse", "heck", "derive_more", "derive_more-impl", "unicode-xid", "futures",
+  "futures-channel", "futures-core", "futures-executor", "futures-io", "futures-macro", "futures-sink",
+  "futures-task", "futures-util", "pin-project", "pin-project-internal", "slab", "maplit", "rand", "rand_chacha",
+  "rand_core", "ppv-lite86", "getrandom", "rust_decimal", "semver", "thiserror", "thiserror-impl", "tokio-macros",
+  "tracing-attributes", "tracing-futures", "utf8-width", "validit",
   # serde: the optional `serde` feature of the L0 crate nv-stx-types (SEAM-02 §3.18; the JSON form of
   # `ArtifactDigest`, §3.7b), which the SEAM-01 §3.3 L0 row allows by name, and nv-stx-package's manifest types;
   # serde_core is its core half. The derive chain (serde_derive, proc-macro2, quote, syn, unicode-ident) stays [tool]:
@@ -384,6 +403,12 @@ tracing-subscriber = ["nv-stx-lb", "nv-stx-storage", "nv-stx-nvi-11-redfish"]
 # in nv-stx-storage is unaffected. Its chain (http, bytes, tokio-util, slab, indexmap, fnv, atomic-waker,
 # futures-core, futures-sink, tracing) was already classed with the CP-019 stack, so this adds no class row.
 h2            = ["nv-stx-agent", "nv-stx-console"]
+# S5.4 slice 3 (nv-stx's SEAM-01 ruling, condition 7; manifest and source half): the consensus library and its store
+# are named only by nv-stx-kms-core (SEAM-22 OD-KMS-02) and nv-stx-verifier (its own journal module, SEAM-13 OD-ID-03
+# (a)); nv-stx-kms's src/tests.rs names redb to empty a state store (dev only). The resolved-graph half is
+# [first-party.resolved-parents] at the end of this file.
+openraft      = ["nv-stx-kms-core", "nv-stx-verifier"]
+redb          = { normal = ["nv-stx-kms-core", "nv-stx-verifier"], dev = ["nv-stx-kms"] }
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart
 
@@ -395,3 +420,12 @@ h2            = ["nv-stx-agent", "nv-stx-console"]
 # SEAM-15 OD-KEY-07 (b), SEAM-22 INV-KMS-13: the officer-share read from an inherited descriptor, whose soundness rests
 # on the KMS's single-threaded start-up exec protocol (read_inherited_fd_into's precondition)
 "nv-stx-secret-mem/inherited-fd" = ["nv-stx-kms-core"]
+
+# Resolved parents (`"<crate>" = [packages]`; S5.4 slice 3, nv-stx's SEAM-01 ruling of the verifier journal, condition 7):
+# in every release graph `xtask dist` builds (each `[artifacts]` package, each build `dist::build_matrix` accepts,
+# Cargo's resolved normal-edge graph, `cargo tree -i <crate>`), each package that depends on the crate directly is one
+# of the listed first-party packages, so the crate is reachable only through them. Enforced by `cargo xtask check-deps`
+# (`check_resolved_parents`); the oracle is Cargo's resolution, not the manifests [first-party.confined] reads.
+[first-party.resolved-parents]
+openraft = ["nv-stx-kms-core", "nv-stx-verifier"]
+redb     = ["nv-stx-kms-core", "nv-stx-verifier"]
