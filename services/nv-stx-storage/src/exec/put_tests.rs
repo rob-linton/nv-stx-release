@@ -16728,6 +16728,8 @@ mod put_inspect_w2 {
     /// - ALLOW: a body of records (one flat JSON object per line) that match CP-007's schema stages its window.
     /// - DENY: a record missing a required field, or of a wrong type, is CP-007's veto (`EXT_HOOK_DENIED`), and the PUT
     ///   is abandoned before a byte is staged.
+    /// - S3.8 limits, under the binding's default settings: ALLOW a record of exactly 16 KiB (`max_record_bytes`'s
+    ///   default); DENY one byte more, CP-007's `record.length` veto.
     ///
     /// Local development launch, never isolation evidence (SEAM-16 §3.21).
     #[test]
@@ -16780,10 +16782,25 @@ mod put_inspect_w2 {
             r.err().map(|r| r.error.code())
         );
         assert_ne!(state, PutState::Abandoned);
+        // a record of `len` bytes (its newline not counted)
+        let record = |len: usize| {
+            let head = b"{\"classification\":\"public\",\"dataset-id\":\"";
+            let pad = len - head.len() - 2;
+            [&head[..], &vec![b'a'; pad], b"\"}\n"].concat()
+        };
+        let (r, state) = window(&record(16 * 1024));
+        assert!(
+            r.is_ok(),
+            "a 16 KiB record was refused: {:?}",
+            r.err().map(|r| r.error.code())
+        );
+        assert_ne!(state, PutState::Abandoned);
         // DENY
+        let too_long = record(16 * 1024 + 1);
         for bad in [
             &b"{\"classification\":\"public\",\"dataset-id\":\"ds-7\"}\n{\"classification\":\"public\"}\n"[..],
             b"{\"classification\":\"public\",\"dataset-id\":7}\n",
+            &too_long,
         ] {
             let (r, state) = window(bad);
             let Err(r) = r else {

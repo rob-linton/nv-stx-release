@@ -44,6 +44,51 @@ reason  = "the request's correlated state: the user metadata put.admit admitted,
 version = "1"
 reason  = "counts of the committed objects whose metadata matches the schema and of those whose metadata does not"
 
+# The declared error codes (V12): each veto names one. They reach the operator's own-scope results only; an S3 client
+# sees EXT_HOOK_DENIED (OD-ERR-14). Worker resource limits are not declared here: the platform's provisional defaults
+# apply until OD-EXT-14's BF3 values are recorded.
+[[errors]]
+code    = "metadata.schema"
+kind    = "validation_failed"
+retry   = "no"
+message = "the user metadata misses a required key, or a value has the wrong type or is outside its enum"
+
+[[errors]]
+code    = "metadata.fields"
+kind    = "limit_exceeded"
+retry   = "no"
+message = "more user metadata fields than the binding's max_fields"
+
+[[errors]]
+code    = "metadata.share"
+kind    = "validation_failed"
+retry   = "no"
+message = "fewer of the user metadata fields are declared by the schema than the binding's min_valid_ratio"
+
+[[errors]]
+code    = "record.schema"
+kind    = "validation_failed"
+retry   = "no"
+message = "a body record is not a flat JSON object that matches the schema"
+
+[[errors]]
+code    = "record.length"
+kind    = "limit_exceeded"
+retry   = "no"
+message = "a body record is longer than the binding's max_record_bytes"
+
+[[errors]]
+code    = "record.count"
+kind    = "validation_failed"
+retry   = "no"
+message = "the body holds another number of records than its declared record-count"
+
+[[errors]]
+code    = "object.unversioned"
+kind    = "validation_failed"
+retry   = "no"
+message = "the version was published without CP-007's schema-version"
+
 # The approved metrics (SEAM-16 §3.12.4): the binding's approved set is exactly this list.
 [[metrics]]
 name = "objects_conforming"
