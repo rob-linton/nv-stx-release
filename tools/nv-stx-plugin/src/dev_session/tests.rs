@@ -758,3 +758,73 @@ fn a_read_nv_stxctl_cannot_make_is_outcome_unknown_at_once() {
         "{argv}"
     );
 }
+
+/// 40c MAJOR: a plugin install the card staged and never activated ends with its row `installed`, the card's own
+/// state. ALLOW: the poll stops at the `completed` job and the summary reports `installed` unchanged (never `active`).
+#[test]
+fn a_plugin_install_the_card_reports_installed_succeeds_as_installed() {
+    let d = scratch("installed");
+    let done = r#"{"deployment_job_id": "dj_7", "state": "completed", "devices": [{"node_id": "nd_1", "state": "installed", "installation_id": "in_4", "operation_id": "op_5"}]}"#;
+    let ctl = ctl_stub(&d, SESSION, done, done);
+    let out = run(&args(fixture(PLUGIN), ctl, None, Some(KEY))).unwrap();
+    assert_eq!(
+        (
+            out["state"].as_str(),
+            out["installation_id"].as_str(),
+            out["artifact_kind"].as_str()
+        ),
+        (Some("installed"), Some("in_4"), Some("plugin")),
+        "{out}"
+    );
+}
+
+/// `judge_install`'s table: `active` and, for a plugin, `installed` succeed with the row's state; `installed` for a
+/// provider (the card has no such state for one) and a row without its installation are outcome unknown; `failed`
+/// is a state conflict.
+#[test]
+fn judge_install_takes_the_rows_state() {
+    let row = |state: &str, id: Option<&str>| {
+        let mut v = json!({"node_id": "nd_1", "state": state});
+        if let Some(i) = id {
+            v["installation_id"] = Value::String(i.to_owned());
+        }
+        v
+    };
+    for (state, kind) in [
+        ("installed", ArtifactKind::Plugin),
+        ("active", ArtifactKind::Plugin),
+        ("active", ArtifactKind::Provider),
+    ] {
+        let s = judge_install("dj_7", PLUGIN_DIGEST, kind, &row(state, Some("in_4")), "r").unwrap();
+        assert_eq!(s["state"], state, "{kind}: reported unchanged");
+    }
+    for (state, kind, id, want) in [
+        (
+            "installed",
+            ArtifactKind::Provider,
+            Some("in_4"),
+            ErrorKind::OutcomeUnknown,
+        ),
+        (
+            "installed",
+            ArtifactKind::Plugin,
+            None,
+            ErrorKind::OutcomeUnknown,
+        ),
+        (
+            "installing",
+            ArtifactKind::Plugin,
+            Some("in_4"),
+            ErrorKind::OutcomeUnknown,
+        ),
+        (
+            "failed",
+            ArtifactKind::Plugin,
+            Some("in_4"),
+            ErrorKind::StateConflict,
+        ),
+    ] {
+        let f = judge_install("dj_7", PLUGIN_DIGEST, kind, &row(state, id), "r").unwrap_err();
+        assert_eq!(f.kind, want, "{state} {kind} {id:?}: {}", f.detail);
+    }
+}

@@ -22,9 +22,11 @@
 //!    has passed ([`core_cmd::session_job`], as `core update --session`). The key is generated unless
 //!    `--idempotency-key` replays an earlier run; the summary and every outcome-unknown message carry the replay
 //!    command.
-//! 5. The install's verdict ([`judge_install`]) is the target's rollout row with the card's `installation_id`;
-//!    `failed` is a state conflict with nothing more done; anything else (still running at the limit, the row not read)
-//!    is outcome unknown with the re-read command (SEAM-20 INV-ERR-14).
+//! 5. The install's verdict ([`judge_install`]): success is only the target's rollout row `active` with the card's
+//!    `installation_id`, or, for a plugin release, `installed` with it (the card's own state: its plugin create staged
+//!    the release and activated nothing), reported as the row says; `failed` is a state conflict with nothing more done;
+//!    anything else (still running at the limit, the row not read) is outcome unknown with the re-read command
+//!    (SEAM-20 INV-ERR-14).
 //! 6. A plugin's bucket binding ([`binding::bind`]), after the install's verdict: the binding of the installation just
 //!    made, with its release digest and the manifest's subscriptions, is created on `--bucket` (which must already
 //!    exist: this command never creates a bucket), enabled, and read back until its effective state is `active` or
@@ -336,8 +338,16 @@ fn attach(a: &SessionArgs) -> Result<Value, Failure> {
     Ok(view)
 }
 
-/// The rollout row's verdict for an install: `active` with the card's installation is the only success.
-fn judge_install(dj: &str, artifact: &str, row: &Value, reread: &str) -> Result<Value, Failure> {
+/// The rollout row's verdict for an install of a `kind` release: `active` with the card's installation is success, and
+/// so is `installed` with it for a plugin (the card's state for a staged, never activated plugin release; the summary
+/// keeps the row's state).
+fn judge_install(
+    dj: &str,
+    artifact: &str,
+    kind: ArtifactKind,
+    row: &Value,
+    reread: &str,
+) -> Result<Value, Failure> {
     let s = |k: &str| row.get(k).and_then(Value::as_str);
     let summary = json!({
         "deployment_job_id": dj,
@@ -350,6 +360,7 @@ fn judge_install(dj: &str, artifact: &str, row: &Value, reread: &str) -> Result<
     });
     match (s("state"), s("installation_id")) {
         (Some("active"), Some(_)) => Ok(summary),
+        (Some("installed"), Some(_)) if kind == ArtifactKind::Plugin => Ok(summary),
         (Some("failed"), _) => Err(Failure::after(
             ErrorKind::StateConflict,
             Effect::None,
@@ -444,7 +455,7 @@ pub(crate) fn run(a: &SessionArgs) -> Result<Value, Failure> {
     })?;
     // 5. the verdict
     let reread = format!("nv-stxctl console dev deployments show {ds} {dj}");
-    let mut summary = judge_install(&dj, &artifact, &row, &reread)?;
+    let mut summary = judge_install(&dj, &artifact, kind, &row, &reread)?;
     summary["artifact_kind"] = Value::String(kind.as_str().to_owned());
     summary["session_id"] = Value::String(ds.to_owned());
     summary["target"] = Value::String(a.target.clone());
