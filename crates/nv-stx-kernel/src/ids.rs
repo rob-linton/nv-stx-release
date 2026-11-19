@@ -481,10 +481,12 @@ impl sealed::IssuedBy<Storage> for nv_stx_types::id::InstallationKind {}
 impl IssuedBy<Storage> for nv_stx_types::id::InstallationKind {}
 
 /// (S4.20 P1b-3b2, pilot allocation; SEAM-02 owner nv-stx's YES and SEAM-01 owner nv-stx's YES of 19 November 2026) The
-/// kind the agent marker draws beyond its [`ISSUED_BY`] row: 0x009B `GapRecordId` only, which the agent's kernel draws
-/// for a provider tick and lends to it in the tick body (bounded by the agent's static tick ceiling row, 16 per tick;
-/// never used by the agent itself, never re-lent). SEAM-02 §3.2's BIL range row says "Kernel allocation on behalf of
-/// CP-023"; the single-kind row naming the agent's kernel is owed in the docs PR. No other BIL kind (0x0090-0x009F).
+/// kinds the agent marker draws beyond its [`ISSUED_BY`] row: 0x009B `GapRecordId` and (S4.20 P2-5; nv-stx's SEAM-01/02
+/// YES of 19 November 2026, Q8b) 0x009C `UsageCorrectionId` only, which the agent's kernel draws for a provider tick
+/// and lends to it in the tick body (bounded by the agent's static tick ceiling row, 16 of each per tick; never used by
+/// the agent itself, never re-lent). SEAM-02 §3.2's BIL range row says "Kernel allocation on behalf of CP-023"; the
+/// single-kind rows naming the agent's kernel are owed in the docs PR. 0x009B and 0x009C only; no other BIL kind
+/// (0x0090-0x009F).
 ///
 /// DENY: the agent marker still refuses another BIL kind, here 0x0090 `BillingAccountId`:
 ///
@@ -511,10 +513,28 @@ impl IssuedBy<Storage> for nv_stx_types::id::InstallationKind {}
 /// }
 /// assert!(ids::mint::<Agent, GapRecordKind>(&mut E).is_ok());
 /// ```
-pub const AGENT_PILOT_ISSUED: &[u16] = &[<nv_stx_types::id::GapRecordKind as IdKind>::KIND_CODE];
+///
+/// ALLOW (S4.20 P2-5, Q8b (3)), the twin for the correction kind:
+///
+/// ```
+/// use nv_stx_kernel::ids::{self, Agent};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, UsageCorrectionKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// assert!(ids::mint::<Agent, UsageCorrectionKind>(&mut E).is_ok());
+/// ```
+pub const AGENT_PILOT_ISSUED: &[u16] = &[
+    <nv_stx_types::id::GapRecordKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::UsageCorrectionKind as IdKind>::KIND_CODE,
+];
 
 impl sealed::IssuedBy<Agent> for nv_stx_types::id::GapRecordKind {}
 impl IssuedBy<Agent> for nv_stx_types::id::GapRecordKind {}
+impl sealed::IssuedBy<Agent> for nv_stx_types::id::UsageCorrectionKind {}
+impl IssuedBy<Agent> for nv_stx_types::id::UsageCorrectionKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -736,15 +756,26 @@ mod tests {
         assert_ne!(a.as_bytes(), &[0u8; 16]);
         assert_ne!(a.as_bytes(), b.as_bytes());
         assert!(a.to_text().starts_with("bg_"), "{}", a.to_text());
-        assert_eq!(AGENT_PILOT_ISSUED, &[0x009B]);
-        assert!(!KERNEL_ISSUED.contains(&0x009B));
+        // (S4.20 P2-5) and the UsageCorrectionIds: `uc`, distinct
+        let c = mint::<Agent, nv_stx_types::id::UsageCorrectionKind>(&mut e).unwrap();
+        let d = mint::<Agent, nv_stx_types::id::UsageCorrectionKind>(&mut e).unwrap();
+        assert_ne!(c.as_bytes(), d.as_bytes());
+        assert!(c.to_text().starts_with("uc_"), "{}", c.to_text());
+        assert_eq!(AGENT_PILOT_ISSUED, &[0x009B, 0x009C]);
         let agent = ISSUED_BY
             .iter()
             .find(|(p, _)| *p == "nv-stx-agent")
             .unwrap();
-        assert!(!agent.1.contains(&0x009B));
+        for k in [0x009B, 0x009C] {
+            assert!(!KERNEL_ISSUED.contains(&k));
+            assert!(!agent.1.contains(&k));
+        }
         assert_eq!(
             mint::<Agent, nv_stx_types::id::GapRecordKind>(&mut Zeros).unwrap_err(),
+            DomainError::InvalidId
+        );
+        assert_eq!(
+            mint::<Agent, nv_stx_types::id::UsageCorrectionKind>(&mut Zeros).unwrap_err(),
             DomainError::InvalidId
         );
     }

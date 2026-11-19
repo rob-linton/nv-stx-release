@@ -762,19 +762,28 @@ fn lending_tick() -> (DispatchRequest, Lent) {
     (t, lent)
 }
 
-/// nv-stx's SEAM-02/01 YES: cp-023's static row lends exactly 16 IDs of kind 0x009B (GapRecordId) per tick, drawn by the
-/// agent's kernel; each tick the scheduler sends carries 16 fresh, distinct, non-zero ones in its body, and two ticks
-/// carry disjoint batches (never re-lent).
+/// nv-stx's SEAM-02/01 YES: cp-023's static row lends exactly 16 IDs of kind 0x009B (GapRecordId) and (S4.20 P2-5,
+/// nv-stx6's Q8 (1), nv-stx's Q8b) 16 of kind 0x009C (UsageCorrectionId) per tick, drawn by the agent's kernel; each
+/// tick the scheduler sends carries 16 fresh, distinct, non-zero ones of each kind in its body, and two ticks carry
+/// disjoint batches (never re-lent).
 #[test]
 fn s420_p1b3b2_a_tick_carries_sixteen_fresh_lent_gap_ids_and_two_ticks_disjoint_ones() {
     assert_eq!(
         lend_of(CP023, &TICK_CEILING),
-        &[Lend {
-            kind: 0x009B,
-            count: 16,
-            family: 0x1A,
-            component: "gap_id",
-        }]
+        &[
+            Lend {
+                kind: 0x009B,
+                count: 16,
+                family: 0x1A,
+                component: "gap_id",
+            },
+            Lend {
+                kind: 0x009C,
+                count: 16,
+                family: 0x1B,
+                component: "correction_id",
+            }
+        ]
     );
     let host = FakeHost::new(Duration::ZERO, TickOutcome::Done);
     run_for(&host, Duration::from_millis(400));
@@ -783,16 +792,19 @@ fn s420_p1b3b2_a_tick_carries_sixteen_fresh_lent_gap_ids_and_two_ticks_disjoint_
     let mut seen: BTreeSet<[u8; 16]> = BTreeSet::new();
     for (_, r, _) in sent.iter() {
         let lent = lent_of(r);
-        assert_eq!(lent.len(), 1);
-        let (kind, ids) = &lent[0];
-        assert_eq!(*kind, 0x009B);
-        assert_eq!(ids.len(), 16);
-        for id in ids {
-            assert_ne!(id, &[0u8; 16]);
-            assert!(seen.insert(*id), "an ID lent twice");
+        assert_eq!(
+            lent.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            [0x009B, 0x009C]
+        );
+        for (_, ids) in &lent {
+            assert_eq!(ids.len(), 16);
+            for id in ids {
+                assert_ne!(id, &[0u8; 16]);
+                assert!(seen.insert(*id), "an ID lent twice");
+            }
         }
     }
-    assert_eq!(seen.len(), 16 * sent.len());
+    assert_eq!(seen.len(), 2 * 16 * sent.len());
 }
 
 /// A provider without a lend row (no ceiling row, or a row with an empty lend set) is lent nothing: its tick body
@@ -821,7 +833,9 @@ fn s420_p1b3b2_a_provider_without_a_lend_row_gets_none() {
     assert_eq!(full.lend, lend_of(CP023, &TICK_CEILING));
     // a kind outside the agent marker's set is never drawn
     assert_eq!(os_lend(0x0090), None);
+    assert_eq!(os_lend(0x009D), None);
     assert!(os_lend(0x009B).is_some());
+    assert!(os_lend(0x009C).is_some());
 }
 
 /// DENY (nv-stx6's lent_ids (1)): a nested commit whose 0x1A write carries a gap ID this tick did not lend (a
@@ -865,4 +879,112 @@ fn s420_p1b3b2_the_relay_refuses_a_foreign_or_stale_gap_id_and_passes_a_lent_one
     let f = storage.forwards.lock().unwrap();
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].2, ok);
+}
+
+// ---- S4.20 P2-5: the lent UsageCorrectionIds (SEAM-16 owner nv-stx6's Q8, nv-stx's Q8b)
+
+/// A nested `records.commit` inside `tick` writing ADMINISTRATIVE family-0x1B rows keyed by each of `ids`.
+fn correction_commit(tick: &DispatchRequest, ids: &[[u8; 16]]) -> Vec<u8> {
+    let writes: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            let mut k = nv_stx_metadata::key::KeyBuf::administrative(
+                nv_stx_metadata::key::AdminScope::Tenant([0x11; 16]),
+                0x1B,
+            )
+            .unwrap();
+            k.id(&[0x22; 16]).unwrap().u64(3_600_000);
+            k.id(id).unwrap();
+            json!({"family": 0x1B, "key": hex(&k.finish().unwrap()), "value": "00", "kind": "insert"})
+        })
+        .collect();
+    let mut n = nested_of(tick, "records.commit");
+    n.body = serde_json::to_vec(&json!({ "writes": writes })).unwrap();
+    n.encode_to_vec()
+}
+
+fn relay_nested(body: &[u8]) -> NestedRequest<'_> {
+    NestedRequest {
+        family: 0,
+        method: METHOD_METADATA_DISPATCH,
+        body,
+        deadline: Duration::from_secs(4),
+        ids: DispatchIds::new(
+            nv_stx_errors::ReconcileRef::Operation { operation_id: 7 },
+            [0; 32],
+        )
+        .unwrap(),
+    }
+}
+
+/// The IDs `lent` holds of `kind`.
+fn of_kind(lent: &Lent, kind: u16) -> Vec<[u8; 16]> {
+    lent.iter()
+        .find(|(row, _)| row.kind == kind)
+        .map(|(_, ids)| ids.clone())
+        .unwrap()
+}
+
+/// DENY (nv-stx6's Q8 (3), (5)): a nested commit whose 0x1B write carries a correction ID this tick did not lend (a
+/// fabricated one, the previous tick's), an ID of the other lent kind (a 0x009B on 0x1B), or a lent 0x009C written twice
+/// in one commit; and a 0x1A write carrying a lent 0x009C. Each is refused `EXT_CAPABILITY_DENIED` and nothing is
+/// forwarded. ALLOW: lent 0x009C IDs on 0x1B (several in one commit) are relayed byte for byte.
+#[test]
+fn s420_p2_5_the_relay_admits_only_this_ticks_lent_correction_ids() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (_, previous) = lending_tick();
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let corr = of_kind(&lent, 0x009C);
+    let gaps = of_kind(&lent, 0x009B);
+    let stale = of_kind(&previous, 0x009C)[0];
+    assert!(!corr.contains(&stale));
+    let storage = Storage::default();
+    {
+        let mut relay = tick_relay(&storage, CP023, &g, &own);
+        for body in [
+            correction_commit(&t, &[[0x77; 16]]),
+            correction_commit(&t, &[stale]),
+            correction_commit(&t, &[gaps[0]]),
+            correction_commit(&t, &[corr[0], corr[0]]),
+            correction_commit(&t, &[corr[1], [0x77; 16]]),
+            gap_commit(&t, corr[2]),
+        ] {
+            denied(&relay(&DIGEST, relay_nested(&body)));
+        }
+    }
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let ok = correction_commit(&t, &[corr[3], corr[4]]);
+    assert!(matches!(
+        relay(&DIGEST, relay_nested(&ok)),
+        NestedAnswer::Respond(Ok(_))
+    ));
+    // the gap kind still passes on its own family
+    let ok_gap = gap_commit(&t, gaps[1]);
+    assert!(matches!(
+        relay(&DIGEST, relay_nested(&ok_gap)),
+        NestedAnswer::Respond(Ok(_))
+    ));
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 2);
+    assert_eq!((&f[0].2, &f[1].2), (&ok, &ok_gap));
+}
+
+/// A tick's 16 correction IDs are fresh: two production draws of cp-023's lend set share no 0x009C ID, and no 0x009C ID
+/// equals a 0x009B one.
+#[test]
+fn s420_p2_5_two_ticks_lend_disjoint_correction_ids() {
+    let (_, a) = lending_tick();
+    let (_, b) = lending_tick();
+    let (ca, cb) = (of_kind(&a, 0x009C), of_kind(&b, 0x009C));
+    assert_eq!((ca.len(), cb.len()), (16, 16));
+    let all: BTreeSet<[u8; 16]> = ca
+        .iter()
+        .chain(&cb)
+        .chain(&of_kind(&a, 0x009B))
+        .copied()
+        .collect();
+    assert_eq!(all.len(), 48);
+    assert!(!all.contains(&[0u8; 16]));
 }

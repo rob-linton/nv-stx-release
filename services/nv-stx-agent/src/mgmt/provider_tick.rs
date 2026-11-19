@@ -20,11 +20,12 @@
 //!   kept nowhere), the instance's own service principal ([`tick_principal`]: `ServiceIdentity`, no tenant home, node
 //!   authority), no target chain and no idempotency binding. Only host method `0x0101` is listed inside it.
 //! - **Lent IDs.** (S4.20 P1b-3b2; SEAM-02 owner nv-stx's, SEAM-01 owner nv-stx's and SEAM-16 owner nv-stx6's YES of 19
-//!   November 2026) A [`TICK_CEILING`] row's lend set (static agent code; cp-023: 16 of kind 0x009B per tick) is drawn
-//!   fresh for every tick by the agent's kernel (`ids::mint::<Agent, K>`, [`os_lend`]) and carried in the tick body as
-//!   `lent_ids: [{kind, ids[]}]`. The relay refuses a nested `records.commit` write of the row's family whose key
-//!   component is not one of THIS tick's lent IDs (`EXT_CAPABILITY_DENIED`, nothing forwarded), so no ID is fabricated
-//!   or reused across ticks. The batch is dropped with the tick: an unused ID is never carried over or lent again. The
+//!   November 2026) A [`TICK_CEILING`] row's lend set (static agent code; cp-023: 16 of kind 0x009B and, S4.20 P2-5,
+//!   16 of kind 0x009C per tick) is drawn fresh for every tick by the agent's kernel (`ids::mint::<Agent, K>`,
+//!   [`os_lend`]) and carried in the tick body as `lent_ids: [{kind, ids[]}]`. The relay refuses a nested
+//!   `records.commit` write of the row's family whose key component is not one of THIS tick's lent IDs of the row's
+//!   kind, or names one twice in the commit (`EXT_CAPABILITY_DENIED`, nothing forwarded), so no ID is fabricated, used
+//!   for another kind's family or reused across ticks. The batch is dropped with the tick: an unused ID is never carried over or lent again. The
 //!   agent never writes or uses a lent ID itself.
 //! - **The relay.** Every nested `0x0101` must carry the tick's request ID and principal byte for byte, no field 3, no
 //!   field 9, field 14 zero (else a protocol violation, nothing forwarded), and name an operation in the tick grant
@@ -54,7 +55,7 @@ use nv_stx_mgmt_api::provider_records::{
 };
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::extension::manifest::{ExtensionManifest, TICK_CAPABILITIES};
-use nv_stx_types::id::{GapRecordKind, IdKind, NodeId, RequestId};
+use nv_stx_types::id::{GapRecordKind, IdKind, NodeId, RequestId, UsageCorrectionKind};
 use prost::Message as _;
 
 use super::cluster_session::{SccFailure, StorageScc};
@@ -91,13 +92,23 @@ pub(crate) struct CeilingRow {
 pub(crate) const TICK_CEILING: [CeilingRow; 1] = [CeilingRow {
     instance: "cp-023",
     capabilities: &TICK_CAPABILITIES,
-    // 16 GapRecordIds (SEAM-02 0x009B) per tick, the only gap_id a nested write of family 0x1A may carry
-    lend: &[Lend {
-        kind: <GapRecordKind as IdKind>::KIND_CODE,
-        count: 16,
-        family: 0x1A,
-        component: "gap_id",
-    }],
+    lend: &[
+        // 16 GapRecordIds (SEAM-02 0x009B) per tick, the only gap_id a nested write of family 0x1A may carry
+        Lend {
+            kind: <GapRecordKind as IdKind>::KIND_CODE,
+            count: 16,
+            family: 0x1A,
+            component: "gap_id",
+        },
+        // (S4.20 P2-5; SEAM-16 owner nv-stx6's Q8 YES (1), nv-stx's Q8b YES) 16 UsageCorrectionIds (SEAM-02 0x009C) per
+        // tick, the only correction_id a nested write of the ADMINISTRATIVE family 0x1B may carry
+        Lend {
+            kind: <UsageCorrectionKind as IdKind>::KIND_CODE,
+            count: 16,
+            family: 0x1B,
+            component: "correction_id",
+        },
+    ],
 }];
 
 /// The host methods a tick lists: `0x0101` `metadata.dispatch` only (nv-stx6's (1)c).
@@ -218,11 +229,17 @@ pub(crate) fn tick_principal(instance: &str, digest: &[u8; 32], node: NodeId) ->
 pub(crate) type Lent = Vec<(Lend, Vec<[u8; 16]>)>;
 
 /// The production lend draw: one fresh ID of `kind` from the agent's kernel (`ids::mint::<Agent, K>` over the OS
-/// CSPRNG), for the one kind the agent marker lends; `None` for any other kind or a failed draw.
+/// CSPRNG), for the kinds the agent marker lends (0x009B, 0x009C); `None` for any other kind or a failed draw.
 pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
     // SEAM-02 INV-DM-24: a lent ID is drawn by the host's kernel from the CSPRNG, never derived (nv-stx's SEAM-02 YES)
     if kind == <GapRecordKind as IdKind>::KIND_CODE {
         return ids::mint::<Agent, GapRecordKind>(&mut OsEntropy(SystemRandom::new()))
+            .ok()
+            .map(|id| *id.as_bytes());
+    }
+    // SEAM-02 INV-DM-24: (S4.20 P2-5, nv-stx's Q8b (2)) the same terms for the UsageCorrectionIds
+    if kind == <UsageCorrectionKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, UsageCorrectionKind>(&mut OsEntropy(SystemRandom::new()))
             .ok()
             .map(|id| *id.as_bytes());
     }
@@ -310,15 +327,22 @@ impl OwnTick {
 }
 
 /// Whether every write of a nested `records.commit` `body` that names a lend row's family carries, in the row's key
-/// component, an ID this tick lent for that row (SEAM-16 owner nv-stx6's lent_ids (1)); `Err` names why not.
+/// component, an ID this tick lent for that row (SEAM-16 owner nv-stx6's lent_ids (1)), each at most once in the commit
+/// (S4.20 P2-5, nv-stx6's Q8 (4): across commits the store's insert-only rows refuse a second write); `Err` names why
+/// not. The rows are per kind, so an ID of one kind is never accepted for another kind's family (Q8 (3)).
 fn check_lent(body: &[u8], lent: &[(Lend, BTreeSet<[u8; 16]>)]) -> Result<(), &'static str> {
     let commit: RecordsCommit =
         serde_json::from_slice(body).map_err(|_| "a commit body that does not decode")?;
+    let mut used: BTreeSet<(u16, [u8; 16])> = BTreeSet::new();
     for w in &commit.writes {
         for (row, ids) in lent.iter().filter(|(row, _)| row.family == w.family) {
             let key = unhex(&w.key).ok_or("a key that is not hex")?;
             match nv_stx_metadata::families::tuple_id(&key, row.component) {
-                Ok(Some(id)) if ids.contains(&id) => {}
+                Ok(Some(id)) if ids.contains(&id) => {
+                    if !used.insert((row.kind, id)) {
+                        return Err("a lent ID written twice in one commit");
+                    }
+                }
                 _ => return Err("an ID this tick did not lend"),
             }
         }

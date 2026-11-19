@@ -10213,10 +10213,15 @@ mod tests {
                 .collect();
             // S4.20 P1b-3b2 (pilot; nv-stx's SEAM-01/02 YES of 19 November 2026): the agent's row also holds the kinds
             // of its kernel's AGENT_PILOT_ISSUED list (read from ids.rs, resolved through the DM registry), whose
-            // §3.2 row is owed in the docs PR; that list is exactly GapRecordId 0x009B
+            // §3.2 row is owed in the docs PR; that list is exactly GapRecordId 0x009B and (S4.20 P2-5, nv-stx's Q8b YES)
+            // UsageCorrectionId 0x009C
             if pkg == "nv-stx-agent" {
                 let pilot = agent_pilot_issued(ids_rs, &l);
-                assert_eq!(pilot, BTreeSet::from([0x009B]), "AGENT_PILOT_ISSUED");
+                assert_eq!(
+                    pilot,
+                    BTreeSet::from([0x009B, 0x009C]),
+                    "AGENT_PILOT_ISSUED"
+                );
                 want.extend(pilot);
             }
             assert_eq!(got, want, "{pkg}: [mint.kernel-kinds] vs SEAM-02 §3.2");
@@ -10523,14 +10528,18 @@ mod tests {
             "let s = ids::mint::<Agent, ScopedCapabilityKind>(&mut e)?;",
             "outside its [mint.kernel-kinds]",
         );
-        // S4.20 P1b-3b2 (nv-stx's SEAM-01 YES): the agent draws the GapRecordIds it lends to a tick, and no other BIL kind
-        pass(
-            "nv-stx-agent",
-            "let g = ids::mint::<Agent, GapRecordKind>(&mut e)?;",
-        );
+        // S4.20 P1b-3b2 (nv-stx's SEAM-01 YES): the agent draws the GapRecordIds it lends to a tick and (S4.20 P2-5,
+        // nv-stx's Q8b YES) the UsageCorrectionIds, and no other BIL kind
+        for lent in ["GapRecordKind", "UsageCorrectionKind"] {
+            pass(
+                "nv-stx-agent",
+                &format!("let g = ids::mint::<Agent, {lent}>(&mut e)?;"),
+            );
+        }
         for other in [
             "BillingAccountKind",
-            "UsageCorrectionKind",
+            "ReconciliationKind",
+            "EntitlementKind",
             "BillingContactKind",
         ] {
             deny(
