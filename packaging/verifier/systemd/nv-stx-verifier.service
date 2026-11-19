@@ -1,0 +1,66 @@
+# Verifier release (artifact_kind management-service): /usr/local/lib/systemd/system/nv-stx-verifier.service
+# (SEAM-19 §3.2, §3.5; S5.4 P2, WP-D4-04 task 1). Placed only on an admitted BlueField card that is not the card a
+# decision is for (SEAM-19 INV-DEP-45; §3.1 kms-card, storage-card or mgmt-card, OD-DEP-15). nv-stx-verifier refuses a
+# request for its own --node itself (CT-DEP-44), and its production serve refuses to start in a generic-host build
+# (§3.28.1: a verifier there serves development admission only), so this unit carries no profile Condition.
+# Every comment sits on its own line: systemd reads "#" only at the start of a line.
+# CPU, memory and TasksMax come from the rendered 50-nv-stx-preset.conf drop-in, never from this file. No [Install]:
+# started only where the verifier role is assigned, never by a preset (the core's 90-nv-stx.preset disables nv-stx-*).
+# Operator-provisioned before the first start (packaging/README.md, verifier/):
+#   /etc/nv-stx/verifier/verifier.env (root 0644): NVSTX_VERIFIER_NODE (this card's NodeId) and NVSTX_VERIFIER_LISTEN
+#   (its Management-plane IP[:PORT], SEAM-12 0x0040, never a wildcard);
+#   /etc/nv-stx/verifier/associations (root 0644): the administrator-approved cards (SIGHUP reloads it);
+#   signer/verifier.pem and signer/verifier.key (nvstx-verifier 0600): the operator-provisioned verifier leaf.
+# signer/member.key (0600) is created by the first start; the journal directory is the replicated journal.
+[Unit]
+Description=nv-stx device verifier and admission signer (nv-stx-verifier)
+# ordering only: no Requires=/BindsTo= between roles (INV-DEP-23)
+After=nv-stx-agent.service network-online.target
+Wants=network-online.target
+# a start that keeps failing stops after 10 starts in 300 s, never an endless 5 s loop
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# the verifier never calls sd_notify: no Type=notify, no watchdog
+Type=simple
+User=nvstx-verifier
+Group=nvstx-verifier
+Slice=nvstx-mgmt.slice
+# no "-": without the operator's node and listen address the unit does not start (fail closed)
+EnvironmentFile=/etc/nv-stx/verifier/verifier.env
+# the production serve's flag form (services/nv-stx-verifier/src/serve.rs); the verifier has no --config file
+ExecStart=/var/lib/nv-stx/roles/verifier/active/bin/nv-stx-verifier serve --tls-chain /var/lib/nv-stx/verifier/signer/verifier.pem --tls-key /var/lib/nv-stx/verifier/signer/verifier.key --member-key /var/lib/nv-stx/verifier/signer/member.key --journal-raft /var/lib/nv-stx/verifier/journal --associations /etc/nv-stx/verifier/associations --node ${NVSTX_VERIFIER_NODE} --listen ${NVSTX_VERIFIER_LISTEN}
+# the administrator's approval step: SIGHUP re-reads --associations
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+# usage, platform unsupported, config invalid (a generic-host production start included): an explicit failure, no loop
+RestartPreventExitStatus=64 69 78
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+# empty: the production serve starts no worker, and verifier.api (7470) is an unprivileged port. CAP_SETUID and
+# CAP_SETGID (SEAM-19 §3.2, to start the worker as nvstx-verifier-worker) come with the code that starts it
+CapabilityBoundingSet=
+ProtectSystem=strict
+# the replicated journal and the signer keys (§3.9); nothing else, and nvstx-verifier-worker has no writable path
+ReadWritePaths=/var/lib/nv-stx/verifier/journal /var/lib/nv-stx/verifier/signer
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+# AF_INET/AF_INET6 for verifier.api 7470
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# no core dumps of a key-holding role (§3.5)
+LimitCORE=0
+# IPv4/IPv6 counters for the footprint windows (§3.23, INV-DEP-67)
+IPAccounting=yes

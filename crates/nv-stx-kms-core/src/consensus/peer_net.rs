@@ -108,29 +108,45 @@ pub fn peer_link() -> (PeerLinkEnd, PeerLinkEnd) {
 
 // ---- hello body ---------------------------------------------------------------------------------------------------
 
+/// The largest `admission_result` a hello carries: a SEAM-13 admission decision is at most 4 KiB (§3.10).
+pub const HELLO_ADMISSION_RESULT_MAX: usize = 4096;
+
 /// Encodes the hello fields the §3.13 checks compare: `authority_id`(16) ‖ `epoch` u32 ‖ `member_id`(16) ‖
-/// `trust_domain` (u8 length ‖ text), big-endian. [PROPOSED reading: the remaining §3.13 hello fields and
-/// `peer.proto` arrive with the service wiring.]
-pub fn encode_hello(h: &PeerHelloView) -> Vec<u8> {
+/// `trust_domain` (u8 length ‖ text) ‖ `admission_result` (u16 length ‖ the signed SEAM-13 service decision for the
+/// sender's `kms` leaf, at most [`HELLO_ADMISSION_RESULT_MAX`] bytes; empty when the sender holds none), big-endian.
+/// [PROPOSED reading: the remaining §3.13 hello fields and `peer.proto` arrive with later slices.]
+///
+/// # Errors
+/// `Body` for an `admission_result` over [`HELLO_ADMISSION_RESULT_MAX`] or a trust domain over 255 bytes: a sender
+/// never emits a hello its peer must refuse.
+pub fn encode_hello(h: &PeerHelloView) -> Result<Vec<u8>, PeerNetError> {
     let td = h.trust_domain.as_str().as_bytes();
-    let mut b = Vec::with_capacity(16 + 4 + 16 + 1 + td.len());
+    let td_len = u8::try_from(td.len()).map_err(|_| PeerNetError::Body("hello trust domain"))?;
+    let adm = h.admission_result.as_slice();
+    let adm_len = u16::try_from(adm.len())
+        .ok()
+        .filter(|&n| usize::from(n) <= HELLO_ADMISSION_RESULT_MAX)
+        .ok_or(PeerNetError::Body("hello admission_result"))?;
+    let mut b = Vec::with_capacity(16 + 4 + 16 + 1 + td.len() + 2 + adm.len());
     b.extend_from_slice(h.authority_id.as_bytes());
     b.extend_from_slice(&h.epoch.to_be_bytes());
     b.extend_from_slice(h.member_id.as_bytes());
-    // a trust domain is at most 64 bytes (SEAM-13), so its length fits
-    b.push(u8::try_from(td.len()).unwrap_or(u8::MAX));
+    b.push(td_len);
     b.extend_from_slice(td);
-    b
+    b.extend_from_slice(&adm_len.to_be_bytes());
+    b.extend_from_slice(adm);
+    Ok(b)
 }
 
-/// Decodes [`encode_hello`]'s bytes; a short, long or invalid body is refused.
+/// Decodes [`encode_hello`]'s bytes; a short, long or invalid body, or an `admission_result` over
+/// [`HELLO_ADMISSION_RESULT_MAX`], is refused (before it is copied).
 ///
 /// # Errors
 /// `Body` for any malformed hello.
 pub fn decode_hello(b: &[u8]) -> Result<PeerHelloView, PeerNetError> {
     const FIXED: usize = 16 + 4 + 16 + 1;
     let bad = PeerNetError::Body("hello");
-    if b.len() < FIXED {
+    if b.len() < FIXED + 2 {
         return Err(bad);
     }
     let arr16 = |o: usize| -> Result<[u8; 16], PeerNetError> {
@@ -146,16 +162,22 @@ pub fn decode_hello(b: &[u8]) -> Result<PeerHelloView, PeerNetError> {
     );
     let member_id = KmsMemberId::from_bytes(arr16(20)?).map_err(|_| bad.clone())?;
     let len = usize::from(b[36]);
-    if b.len() != FIXED + len {
+    let td_end = FIXED + len;
+    let adm_len = b
+        .get(td_end..td_end + 2)
+        .map(|s| usize::from(u16::from_be_bytes([s[0], s[1]])))
+        .ok_or_else(|| bad.clone())?;
+    if adm_len > HELLO_ADMISSION_RESULT_MAX || b.len() != td_end + 2 + adm_len {
         return Err(bad);
     }
-    let td = core::str::from_utf8(&b[FIXED..]).map_err(|_| bad.clone())?;
+    let td = core::str::from_utf8(&b[FIXED..td_end]).map_err(|_| bad.clone())?;
     let trust_domain = TrustDomain::new(td).map_err(|_| bad)?;
     Ok(PeerHelloView {
         authority_id,
         epoch,
         member_id,
         trust_domain,
+        admission_result: b[td_end + 2..].to_vec(),
     })
 }
 
@@ -535,8 +557,11 @@ pub async fn initiate(
         link,
         peer: 0,
     };
-    c.send(PeerFrameType::PeerHello, &encode_hello(&ctx.hello))
-        .await?;
+    let mine = match encode_hello(&ctx.hello) {
+        Ok(b) => b,
+        Err(e) => return Err(c.fail(e)),
+    };
+    c.send(PeerFrameType::PeerHello, &mine).await?;
     let (t, body) = c.recv().await?;
     if t != PeerFrameType::PeerHelloAck {
         return Err(c.fail(PeerNetError::UnexpectedFrame(t)));
@@ -574,8 +599,11 @@ pub async fn respond(
         Ok(h) => h,
         Err(e) => return Err(c.fail(e)),
     };
-    c.send(PeerFrameType::PeerHelloAck, &encode_hello(&ctx.hello))
-        .await?;
+    let mine = match encode_hello(&ctx.hello) {
+        Ok(b) => b,
+        Err(e) => return Err(c.fail(e)),
+    };
+    c.send(PeerFrameType::PeerHelloAck, &mine).await?;
     c.admit(ctx, tls, &hello)?;
     Ok(c)
 }
