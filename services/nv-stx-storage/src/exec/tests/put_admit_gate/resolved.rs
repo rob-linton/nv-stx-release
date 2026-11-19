@@ -5,7 +5,8 @@
 use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on};
 use crate::exec::put_admit::{
-    complete_pre_publish_resolved, create_upload_resolved, get_admit_resolved, then_put_resolved,
+    complete_pre_publish_resolved, complete_pre_publish_resolved_audited, create_upload_resolved,
+    get_admit_resolved, then_put_resolved, then_put_resolved_audited,
 };
 use crate::exec::resolver::Resolver;
 use crate::exec::resolver::tests::{Answer, Launches, resolver};
@@ -480,6 +481,90 @@ fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
     assert_eq!(
         complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).map(|(g, _)| g.is_some()),
         Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.7: a refused hook is audited on the resolver path as on the gate path. DENY: the bound worker's put.admit veto
+/// hands one `ext.hook.denied` to the sink (put.admit, the code the caller saw), and so does a Complete whose
+/// pre-publish binding names a missing release (object.pre-publish); the refusals returned are unchanged. ALLOW: an
+/// admitted PUT and a gated Complete hand nothing over.
+#[test]
+fn s37_a_resolver_refusal_is_audited_and_an_admitted_request_is_not() {
+    use crate::exec::hook_denied::{DenialSink, Recorded};
+    let root = scratch("e2e-audit");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 2, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PUT, PRE], true)],
+    );
+    let rec = Recorded::default();
+    let sink: Option<&dyn DenialSink> = Some(&rec);
+    let seen = |rec: &Recorded| -> Vec<(&'static str, &'static str)> {
+        rec.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|d| (d.hook, d.code))
+            .collect()
+    };
+    // ALLOW: a PUT the worker admits (dataset-id) and a gated Complete record nothing
+    let admitted = then_put_resolved_audited(
+        sink,
+        &r,
+        &mem,
+        |f| block_on(f),
+        &ctx,
+        &target(true),
+        |g| g.pre_publish.is_some(),
+    );
+    assert_eq!(admitted, Ok(true));
+    assert!(
+        complete_pre_publish_resolved_audited(sink, &r, &mem, |f| block_on(f), &ctx)
+            .unwrap()
+            .0
+            .is_some()
+    );
+    assert_eq!(seen(&rec), vec![]);
+    // DENY: the worker's veto, once, as put.admit with the code returned
+    let denied = then_put_resolved_audited(
+        sink,
+        &r,
+        &mem,
+        |f| block_on(f),
+        &ctx,
+        &target(false),
+        |_| (),
+    );
+    assert_eq!(
+        denied,
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
+    assert_eq!(seen(&rec), vec![("put.admit", "EXT_HOOK_DENIED")]);
+    // DENY: a Complete whose binding's release is missing, as object.pre-publish
+    let missing = Mem::default();
+    seed(
+        &missing,
+        &ctx,
+        BUCKET,
+        &[binding(2, BUCKET, [0x42; 32], &[PRE], true)],
+    );
+    assert_eq!(
+        complete_pre_publish_resolved_audited(sink, &r, &missing, |f| block_on(f), &ctx)
+            .map(|(g, _)| g.is_some()),
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
+    );
+    assert_eq!(
+        seen(&rec),
+        vec![
+            ("put.admit", "EXT_HOOK_DENIED"),
+            ("object.pre-publish", "EXT_PROVIDER_MISSING")
+        ]
     );
     let _ = std::fs::remove_dir_all(&root);
 }
