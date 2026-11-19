@@ -133,6 +133,23 @@ impl LiveWorker for TestWorker {
             Answer::Policy => Err(ExtError::HookDenied),
         }
     }
+    // (S2.8) a `config.validate` callback: VALID when the candidate names `mode` (CP-007's rule), else one finding
+    fn config_validate(
+        &mut self,
+        query: &nv_stx_extension::rpc::callback::ValidateQuery,
+        _deadline: Duration,
+    ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+        use nv_stx_extension::rpc::callback::{Finding, ValidateVerdict};
+        match self.answer {
+            Answer::Fail(e) => Err(e),
+            Answer::Policy if query.fields().any(|f| f == "mode") => Ok(ValidateVerdict::Valid),
+            Answer::Policy => Ok(ValidateVerdict::Invalid(vec![Finding {
+                field_id: "mode".into(),
+                code: "REQUIRED".into(),
+                message: "a mode is required".into(),
+            }])),
+        }
+    }
     fn kill(&mut self) {}
 }
 
@@ -495,4 +512,54 @@ fn s423_the_product_grant_is_the_releases_declared_capabilities_and_its_own_name
     assert!(g.egress.is_none());
     let g = super::grant_resolver(&declared, None)(&key_in(Some(NS_A))).unwrap();
     assert!(g.egress.is_none());
+}
+
+/// S2.8: the resolver runs a release's `config.validate` callback (`SettingsCallback`).
+/// - ALLOW: on a preview worker of that release (keyed to no binding, generation 0, in the create's namespace,
+///   launched with no settings), whose verdict is returned as stated; a second query reuses it.
+/// - DENY: a release not on this node launches nothing and is an error, never a verdict; the preview key names no
+///   `BindingId`, so its host grant holds no egress even for a release declaring it and a namespace with
+///   destinations (SEAM-17 §3.16.7: callbacks have no network).
+#[test]
+fn s28_a_validate_callback_runs_on_a_preview_worker_of_the_release() {
+    use crate::scc_metadata::descriptor::SettingsCallback;
+    use nv_stx_extension::rpc::callback::{ValidateQuery, ValidateVerdict};
+    let root = scratch("validate");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let with_mode = ValidateQuery::new("mode", "\"observe\"").unwrap();
+    assert_eq!(
+        r.validate(release, NS_A, &with_mode),
+        Ok(ValidateVerdict::Valid)
+    );
+    let without = ValidateQuery::new("max_id_len", "8").unwrap();
+    assert!(matches!(
+        r.validate(release, NS_A, &without),
+        Ok(ValidateVerdict::Invalid(f)) if f.len() == 1
+    ));
+    {
+        let l = launches.lock().unwrap();
+        assert_eq!(l.len(), 1, "one preview worker, reused");
+        let (_, key, settings) = &l[0];
+        assert_eq!(
+            *key,
+            WorkerKey {
+                binding: [0; 16],
+                generation: 0,
+                digest: release,
+                namespace: Some(NS_A),
+            }
+        );
+        assert_eq!(*settings, BindingConfigOffer::default().settings_json);
+        // no egress on the preview key, whatever the release declares and the namespace has
+        let g =
+            super::grant_resolver(&[super::EGRESS_CAPABILITY.to_owned()], Some(reach_of_a()))(key)
+                .unwrap();
+        assert!(g.egress.is_none());
+    }
+    // DENY: a release not on this node
+    let mut missing = release;
+    missing[0] ^= 0xFF;
+    assert!(r.validate(missing, NS_A, &with_mode).is_err());
+    assert_eq!(launches.lock().unwrap().len(), 1, "nothing launched for it");
 }

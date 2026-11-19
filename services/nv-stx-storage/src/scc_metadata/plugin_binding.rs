@@ -395,11 +395,19 @@ impl super::ProductHandler {
             }
         };
         // (slice 2) SEAM-17 §3.16.6 step 7: the settings against the staged release's descriptor, before any read
-        let (schema_digest, settings) =
-            match super::descriptor::binding_settings(descriptor.as_deref(), input.settings) {
-                Ok(s) => s,
-                Err(code) => return refuse(code, id),
-            };
+        let (schema_digest, settings) = match super::descriptor::binding_settings(
+            descriptor.as_deref(),
+            input.settings,
+            &super::descriptor::CallbackSite {
+                runner: self.callback.as_deref(),
+                release: staged,
+                scope: input.scope,
+                bucket: *input.bucket.as_bytes(),
+            },
+        ) {
+            Ok(s) => s,
+            Err(code) => return refuse(code, id),
+        };
         let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
             return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
         };

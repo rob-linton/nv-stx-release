@@ -419,6 +419,44 @@ impl BoundWorker {
         self.supervisor
             .observe_configured(&self.key, &self.config, hook, object, deadline, lease)
     }
+
+    /// (S2.8) Runs the release's `config.validate` callback on `query` on this worker, within the callback wall time.
+    ///
+    /// # Errors
+    /// The supervisor's: a launch, crash, deadline or session failure, or a verdict the session refused.
+    pub(crate) fn validate(
+        &self,
+        query: &nv_stx_extension::rpc::callback::ValidateQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+        self.supervisor.validate_configured(
+            &self.key,
+            &self.config,
+            query,
+            nv_stx_extension::rpc::callback::CALLBACK_WALL_TIME,
+        )
+    }
+}
+
+/// (S2.8) A release's `config.validate` callback runs on a preview worker of that release: keyed to no binding (the
+/// all-zero binding ID, generation 0) in the create's namespace, launched with no settings. It is never the worker of a
+/// binding, so a candidate never reaches a binding's worker as its configuration, and the key names no `BindingId`, so
+/// the host grant holds no egress (SEAM-17 §3.16.7: no network; [`grant_resolver`]).
+impl crate::scc_metadata::descriptor::SettingsCallback for Resolver {
+    fn validate(
+        &self,
+        release: [u8; 32],
+        namespace: [u8; 16],
+        query: &nv_stx_extension::rpc::callback::ValidateQuery,
+    ) -> Result<nv_stx_extension::rpc::callback::ValidateVerdict, ExtError> {
+        let preview = Bound {
+            binding: [0; 16],
+            generation: 0,
+            release,
+            settings: None,
+            namespace: Some(namespace),
+        };
+        self.bound(&preview)?.validate(query)
+    }
 }
 
 impl HookDispatcher for BoundWorker {

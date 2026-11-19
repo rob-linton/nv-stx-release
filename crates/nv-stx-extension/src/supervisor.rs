@@ -214,6 +214,17 @@ pub trait LiveWorker: Send {
         Err(ExtError::ProviderUnavailable)
     }
     /// Kills and reaps the process now. Idempotent.
+    /// (S2.8) Runs the worker's `config.validate` callback on `query` within `deadline` (SEAM-16 §3.22.5, SEAM-17
+    /// §3.16.6 step 8). `Ok` is the verdict the worker stated explicitly; every `Err` is an unavailable validator, never
+    /// valid (SEAM-17 INV-MGT-39). A worker whose wire cannot carry it answers `EXT_PROVIDER_UNAVAILABLE` (the default).
+    fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        let _ = (query, deadline);
+        Err(ExtError::ProviderUnavailable)
+    }
     fn kill(&mut self);
 }
 
@@ -366,7 +377,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.serve(key, config, hook, object, deadline, |w, d| {
+        self.serve(key, config, Some(hook), object, deadline, |w, d| {
             w.gate(hook, input, d)
         })
     }
@@ -407,9 +418,14 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         deadline: Duration,
         lease: Option<&dyn crate::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
-        self.serve(key, config, hook, Some(object.key), deadline, |w, d| {
-            w.observe(hook, object, d, lease)
-        })
+        self.serve(
+            key,
+            config,
+            Some(hook),
+            Some(object.key),
+            deadline,
+            |w, d| w.observe(hook, object, d, lease),
+        )
     }
 
     /// Runs one `object.pre-publish` gate on the worker for `key` (S3.8 slice 3), starting or replacing it first when
@@ -428,7 +444,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         self.serve(
             key,
             &BindingConfigOffer::default(),
-            hook,
+            Some(hook),
             Some(input.key),
             deadline,
             |w, d| w.pre_publish(hook, input, d),
@@ -448,20 +464,44 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
-            w.pre_publish(hook, input, d)
+        self.serve(
+            key,
+            config,
+            Some(hook),
+            Some(input.key),
+            deadline,
+            |w, d| w.pre_publish(hook, input, d),
+        )
+    }
+
+    /// (S2.8) Runs the `config.validate` callback on `query` on the worker for `key`, starting or replacing it first when
+    /// needed, as [`Self::gate`] does. The worker is launched with `config` as its configuration: the caller offers the
+    /// configuration the binding has now (none for a binding not yet created), never the candidate under validation.
+    ///
+    /// # Errors
+    /// `ProviderUnavailable` when no worker for `key` can run now; the worker's own error otherwise. Every `Err` is an
+    /// unavailable validator for the caller, never a valid candidate (SEAM-17 INV-MGT-39).
+    pub fn validate_configured(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        self.serve(key, config, None, None, deadline, |w, d| {
+            w.config_validate(query, d)
         })
     }
 
     /// Runs `call` with `deadline` on the worker for `key` with the settings `config`, starting or replacing it first
     /// when needed (module rules). `hook` and `object` (the object key the call is for, when it has one) name the call
     /// for the failpoints: one armed for them acts here, the one call site every hook shares (module docs,
-    /// "Failpoints").
+    /// "Failpoints"). A configuration callback names no hook and no object, so no failpoint acts on it.
     fn serve<O>(
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
-        hook: HookId,
+        hook: Option<HookId>,
         object: Option<&[u8]>,
         deadline: Duration,
         call: impl FnOnce(&mut dyn LiveWorker, Duration) -> Result<O, ExtError>,
@@ -500,8 +540,8 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         }
         let w = s.worker.as_mut().ok_or(ExtError::ProviderUnavailable)?;
         #[cfg(feature = "dev-failpoints")]
-        let out = match self.fault_at(hook, object) {
-            Some(f @ CallFault::HookTimeout) => {
+        let out = match hook.and_then(|h| self.fault_at(h, object).map(|f| (f, h))) {
+            Some((f @ CallFault::HookTimeout, hook)) => {
                 tracing::warn!(
                     failpoint = f.name(),
                     hook = hook.name(),
@@ -510,7 +550,7 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 );
                 call(w.as_mut(), Duration::ZERO)
             }
-            Some(f @ CallFault::WorkerKill) => {
+            Some((f @ CallFault::WorkerKill, hook)) => {
                 tracing::warn!(
                     failpoint = f.name(),
                     hook = hook.name(),
@@ -883,6 +923,15 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
         crate::sandbox::local_dev::LocalDevWorker::pre_publish(self, hook, input, deadline)
     }
 
+    // S2.8: the local worker runs configuration callbacks over the same session
+    fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        crate::sandbox::local_dev::LocalDevWorker::config_validate(self, query, deadline)
+    }
+
     fn kill(&mut self) {
         self.stop();
     }
@@ -978,6 +1027,15 @@ impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
     ) -> Result<PrePublishOutcome, ExtError> {
         let input = candidate_input(input)?;
         crate::sandbox::unit_launch::UnitWorker::pre_publish(self, hook, input, deadline)
+    }
+
+    // S2.8: the production worker runs the binding scope's `config.validate` callback too
+    fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        crate::sandbox::unit_launch::UnitWorker::config_validate(self, query, deadline)
     }
 
     fn kill(&mut self) {

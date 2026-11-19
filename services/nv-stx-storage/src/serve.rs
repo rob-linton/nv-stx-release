@@ -1053,7 +1053,7 @@ pub(crate) async fn product_prestart(
                             product_refused("object.committed: not in the hook catalogue".into())
                         })?;
                 let e = e
-                    .with_resolver(resolver)
+                    .with_resolver(Arc::clone(&resolver))
                     .with_committed(Box::new(committed), None);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
@@ -1096,6 +1096,9 @@ pub(crate) async fn product_prestart(
                         release: staged,
                         descriptor: staged_descriptor,
                         releases: Some(releases),
+                        // S2.8: a release's declared validate callback runs on the binding resolver's workers
+                        callback: Some(Arc::clone(&resolver)
+                            as Arc<dyn crate::scc_metadata::descriptor::SettingsCallback>),
                     },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
