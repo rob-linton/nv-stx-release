@@ -7,8 +7,10 @@
 //!    body is the route's JSON (`PluginBindingCreate`, unknown members refused), every subscription passes R22's rules
 //!    and names each hook once, and (S3.5 (b)) an `output.destination_grant` is 32 lower-case hex digits, not all
 //!    zero (`MGT_FIELD_INVALID`, 422);
-//! 2. a staged release on this node (`[dev_gate] release_digest`): none is `EXT_PROVIDER_MISSING` (503), so no binding
-//!    is ever created that this build cannot enforce (SEAM-16 INV-EXT-18); then (slice 2) the body's `settings` against
+//! 2. a staged release on this node (`[dev_gate] release_digest`, else (S2.7 3e) the installed tree of the body's
+//!    release, `releases/<hex>/`, whose subscriptions must all be hooks the binding resolver runs): none is
+//!    `EXT_PROVIDER_MISSING` (503), a refused tree `EXT_PROVIDER_UNAVAILABLE`, so no binding is ever created that this
+//!    build cannot enforce (SEAM-16 INV-EXT-18); then (slice 2) the body's `settings` against
 //!    the staged release's descriptor ([`super::descriptor::binding_settings`], `MGT_FIELD_INVALID` or
 //!    `MGT_FIELD_NOT_INTEGER`, 422), giving the canonical settings and the schema digest CP-019 checks against the
 //!    installation's;
@@ -33,6 +35,23 @@ const BINDING_OPERATION: &str = "namespaces.buckets.plugin_bindings.create";
 
 /// The route's registry `audit_code` (SEAM-17; the event's `action`; nv-stx3's allocation, 94 being taken on main).
 const BINDING_ACTION: u32 = 107;
+
+/// (S2.7 3e) The hooks the binding resolver runs on a product start, by code: `put.admit` (0x0001),
+/// `object.pre-publish` (0x0006) and `get.admit` (0x0009). With no `[dev_gate]` release staged, a binding that
+/// subscribes to any other hook is refused before anything is read.
+pub(crate) const RESOLVED_HOOKS: [u32; 3] = [
+    crate::exec::binding_gate::PUT_ADMIT,
+    crate::exec::binding_gate::PRE_PUBLISH,
+    crate::exec::binding_gate::GET_ADMIT,
+];
+
+/// (S2.7 3e) The first subscribed hook the binding resolver does not run ([`RESOLVED_HOOKS`]), if any.
+pub(crate) fn unresolved_hook(subscriptions: &[Subscription]) -> Option<u32> {
+    subscriptions
+        .iter()
+        .map(|s| s.hook)
+        .find(|h| !RESOLVED_HOOKS.contains(h))
+}
 
 /// The route's JSON body (`components.v1.json` `PluginBindingCreate`).
 #[derive(serde::Deserialize)]
@@ -386,18 +405,31 @@ impl super::ProductHandler {
             Ok(i) => i,
             Err(code) => return refuse(code, id),
         };
-        // SEAM-16 INV-EXT-18: a build with no staged release creates no binding it cannot enforce
-        let Some(staged) = self.staged_release else {
-            return refuse(nv_stx_errors::ext::EXT_PROVIDER_MISSING, id);
+        // SEAM-16 INV-EXT-18: a build with no staged release creates no binding it cannot enforce: the bed's
+        // `[dev_gate]` release, else (S2.7 3e) the installed tree of the binding's release, whose hooks must all be
+        // ones the binding resolver runs (a binding it could not enforce is never created)
+        let (staged, descriptor) = match self.staged_release {
+            Some(r) => (r, self.staged_descriptor.clone()),
+            None => {
+                if let Some(hook) = unresolved_hook(&input.subscriptions) {
+                    tracing::info!(
+                        hook,
+                        "SCC binding create: a hook this build's binding resolver does not run"
+                    );
+                    return refuse(nv_stx_errors::ext::EXT_PROVIDER_MISSING, id);
+                }
+                match self.installed(&input.release_digest) {
+                    Ok(d) => (input.release_digest, Some(d)),
+                    Err(code) => return refuse(code, id),
+                }
+            }
         };
         // (slice 2) SEAM-17 §3.16.6 step 7: the settings against the staged release's descriptor, before any read
-        let (schema_digest, settings) = match super::descriptor::binding_settings(
-            self.staged_descriptor.as_deref(),
-            input.settings,
-        ) {
-            Ok(s) => s,
-            Err(code) => return refuse(code, id),
-        };
+        let (schema_digest, settings) =
+            match super::descriptor::binding_settings(descriptor.as_deref(), input.settings) {
+                Ok(s) => s,
+                Err(code) => return refuse(code, id),
+            };
         let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
             return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
         };

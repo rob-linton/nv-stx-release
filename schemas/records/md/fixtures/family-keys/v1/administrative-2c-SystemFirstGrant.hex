@@ -1,0 +1,4 @@
+# SystemFirstGrant (administrative 0x2C), tuple (none)
+# expect: ok
+01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 11 2C

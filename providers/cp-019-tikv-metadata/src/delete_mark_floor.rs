@@ -136,7 +136,7 @@ pub(crate) fn added_nodes(
 pub(crate) type Joiner<'a> = (&'a [u8; 16], Option<&'a [u8]>, Option<&'a [u8]>);
 
 /// The owned form of a [`Joiner`] as the transaction's reads return it.
-type JoinerRead = ([u8; 16], Option<Vec<u8>>, Option<Vec<u8>>);
+pub(crate) type JoinerRead = ([u8; 16], Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// The pure half of the add's floor rule: with no floor (`floor` `None`) nothing is checked or written; with one, each
 /// joiner must be [`joiner_admitted`] (else `MD_UNKNOWN_REQUIRED_CAPABILITY`, [`JOINER_REFUSED`], and nothing is
@@ -404,13 +404,28 @@ impl TikvAuthority {
         added: &[Vec<u8>],
         tso: u64,
     ) -> Result<Vec<KeyValue>, MdError> {
+        let (floor, read) = Self::join_floor_reads(txn, added).await?;
+        let joiners = joiners_of(&read);
+        join_floor_apply(floor.as_deref(), &joiners, tso)
+    }
+
+    /// The reads of [`Self::join_floor_writes`] inside `txn`, all locked: the floor key, then (only when the floor
+    /// exists) each node of `added` with its MemberLease and NodeMdCapabilities rows. SKEW-STALE-READ: the product
+    /// node's own write reads through this and plans its writes purely (`authority::product_membership_floor_apply`).
+    ///
+    /// # Errors
+    /// A zero or malformed node ID; the store's (the caller rolls back).
+    pub(crate) async fn join_floor_reads(
+        txn: &mut tikv_client::Transaction,
+        added: &[Vec<u8>],
+    ) -> Result<(Option<Vec<u8>>, Vec<JoinerRead>), MdError> {
         let fkey = delete_mark_floor_key()?;
         let floor = txn
             .get_for_update(fkey)
             .await
             .map_err(|e| map_client_error(&e, None))?;
         if floor.is_none() || added.is_empty() {
-            return join_floor_apply(floor.as_deref(), &[], tso);
+            return Ok((floor, Vec::new()));
         }
         let mut read: Vec<JoinerRead> = Vec::with_capacity(added.len());
         for n in added {
@@ -425,12 +440,15 @@ impl TikvAuthority {
                 .map_err(|e| map_client_error(&e, None))?;
             read.push((node, l, c));
         }
-        let joiners: Vec<Joiner<'_>> = read
-            .iter()
-            .map(|(n, l, c)| (n, l.as_deref(), c.as_deref()))
-            .collect();
-        join_floor_apply(floor.as_deref(), &joiners, tso)
+        Ok((floor, read))
     }
+}
+
+/// The borrowed [`Joiner`]s of what [`TikvAuthority::join_floor_reads`] read.
+pub(crate) fn joiners_of(read: &[JoinerRead]) -> Vec<Joiner<'_>> {
+    read.iter()
+        .map(|(n, l, c)| (n, l.as_deref(), c.as_deref()))
+        .collect()
 }
 
 #[cfg(test)]
