@@ -602,10 +602,13 @@ pub(super) fn bind_stripes(
 
 /// Whether a failed read of a stripe member is worth a rebuild: the store refused it or its bytes failed their check.
 fn recoverable(e: &GetError) -> bool {
-    matches!(
-        e,
-        GetError::Store(_) | GetError::Integrity(Integrity::Record(_) | Integrity::WindowMismatch)
-    )
+    match e {
+        // arm main red (XO MAJOR, 19 November 2026): the process's fd limit says nothing about the record, and a rebuild
+        // would open k more files: the GET fails retryably (S3 503 SlowDown by kind), nothing rebuilt or offered
+        GetError::Store(s) => s.code() != nv_stx_errors::pf::PF_BACKPRESSURE,
+        GetError::Integrity(Integrity::Record(_) | Integrity::WindowMismatch) => true,
+        _ => false,
+    }
 }
 
 /// The read of an erasure-coded record's window: the record's own read, as any record's; when that fails recoverably,
@@ -1739,8 +1742,9 @@ enum Unused {
     /// A finding about the record: it failed its descriptor check or its parity framing, or the store refused it for
     /// its bytes, identity or ownership.
     Record,
-    /// The store could not read it for a drive-class reason, which says nothing about the record: `PF_IO` (the open hit
-    /// the process's fd limit, a device error) or `PF_POOL_UNAVAILABLE` (its drive latched failed, S6.27 R2).
+    /// The store could not read it for a drive-class or local reason, which says nothing about the record: `PF_IO` (a
+    /// device error), `PF_POOL_UNAVAILABLE` (its drive latched failed, S6.27 R2) or `PF_BACKPRESSURE` (the open hit the
+    /// process's fd limit).
     Device,
 }
 
@@ -1799,6 +1803,7 @@ async fn read_member<S: EncodedStore>(
             let code = e.code();
             let why = if code == nv_stx_errors::pf::PF_IO
                 || code == nv_stx_errors::pf::PF_POOL_UNAVAILABLE
+                || code == nv_stx_errors::pf::PF_BACKPRESSURE
             {
                 Unused::Device
             } else {

@@ -473,6 +473,44 @@ async fn s627_a_failed_drive_stops_every_write_and_its_pools_reads() {
     assert_eq!(b.reads.load(Ordering::SeqCst), 1);
 }
 
+/// Arm main red (XO MAJOR, 19 November 2026). ALLOW: a read at the process's fd limit (`PF_BACKPRESSURE`, CP-014's
+/// answer to an open's EMFILE) latches no drive: writes continue on every drive, the next read (the fds freed) reaches
+/// the store, and the request renders S3 503 SlowDown. DENY: a read's device error (`PF_IO`, as EIO) still latches its
+/// drive and stops the node's writes, unchanged.
+#[tokio::test]
+async fn arm_red_an_fd_limit_read_latches_no_drive_and_a_device_error_still_does() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    let (a, b) = (fake(A), fake(B));
+    *a.read_answer.lock().unwrap() = Some(pf::PF_BACKPRESSURE);
+    let s = set(&[&a, &b]);
+    assert_eq!(read_code(&s, A).await, pf::PF_BACKPRESSURE);
+    assert!(!s.writes_stopped(), "an fd limit fails no drive");
+    let s3 = to_s3(&refusal(pf::PF_BACKPRESSURE), S3Resource::Object);
+    assert_eq!((s3.code, s3.http), ("SlowDown", 503), "retryable");
+    *a.read_answer.lock().unwrap() = None;
+    assert_eq!(read_code(&s, A).await, pf::PF_CHECKSUM_MISMATCH);
+    assert_eq!(
+        a.reads.load(Ordering::SeqCst),
+        2,
+        "the next read reached the store"
+    );
+    assert!(s.write(A, job(1)).await.receipts.is_ok());
+    assert!(s.write(B, job(1)).await.receipts.is_ok());
+
+    // DENY: the same read failing as the device (EIO) latches drive A, as S6.27 R2 says
+    let (c, d) = (fake(A), fake(B));
+    *c.read_answer.lock().unwrap() = Some(pf::PF_IO);
+    let s = set(&[&c, &d]);
+    assert_eq!(read_code(&s, A).await, pf::PF_IO);
+    assert!(s.writes_stopped());
+    assert_eq!(read_code(&s, A).await, pf::PF_POOL_UNAVAILABLE);
+    assert_eq!(c.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        s.write(B, job(1)).await.receipts.unwrap_err().code(),
+        pf::PF_POOL_READ_ONLY
+    );
+}
+
 /// ALLOW: a refusal that is the request's, not the drive's (an ownership mismatch), stops nothing.
 #[tokio::test]
 async fn s627_a_request_refusal_does_not_stop_the_node() {
