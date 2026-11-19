@@ -458,10 +458,44 @@ def superseded_rules(ev):
     need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
 
 
+K_HOOK_DENIED, HOOK_DENIED_ACTION = 0x00080015, 132  # ext.hook.denied (S3.7 task 4b; nv-stx3, 18 November 2026)
+
+
+def hook_denied_rules(ev):
+    """ext.hook.denied (S3.7 task 4b; nv-stx3's SEAM-18 ruling of 18 November 2026): an S1 record with no partition,
+    outcome denied with the details' refusal_code, the storage service as the system actor and the refused request's
+    RequestId. A key's record is the namespace's (stream and target scope Namespace); an overflow record counts many
+    namespaces' refusals, so its stream and target are the node's. No resource on the target (the bucket is in the
+    details)."""
+    h = ev.get("details", {}).get("ext_hook_denied")
+    if h is None:
+        raise Reject("Missing(details)")
+    want = 2 if h.get("overflow", False) else 4
+    scoped = lambda s: s is not None and s.get("kind", 0) == want  # noqa: E731
+    st = ev.get("stream", {})
+    need(scoped(st.get("scope")), "stream.scope")
+    need(st.get("stream_kind", 0) == 3, "stream.stream_kind")
+    need(not st.get("partition", b""), "stream.partition")
+    t = ev.get("target", {})
+    need(scoped(t.get("scope")), "target.scope")
+    need(not t.get("resource_kind", "") and not t.get("resource_id", b""), "target.resource")
+    o = ev.get("outcome", {})
+    need("denied" in o, "outcome")
+    need(o["denied"].get("reason", "") == h.get("refusal_code", ""), "outcome.reason")
+    need(id16(ev.get("request_id", b"")), "request_id")
+    need(not ev.get("trace_id", b"") and not ev.get("operation_id", b"") and not ev.get("idempotency_digest", b""),
+         "correlation")
+    a = ev.get("actor", {})
+    need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
+
+
 def kind_rules(ev):
     """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
     if ev.get("kind_code") == K_SUPERSEDED:
         superseded_rules(ev)
+        return
+    if ev.get("kind_code") == K_HOOK_DENIED:
+        hook_denied_rules(ev)
         return
     if ev.get("kind_code") != K_REJECTED:
         return
@@ -811,6 +845,40 @@ def validate_member(name, m):
         need(1 <= len(h) <= 26 and all(1 <= c <= 27 for c in h) and all(a < b for a, b in zip(h, h[1:])),
              "details.allowed_hooks")
         need(m.get("generation", 0) >= 1, "details.generation")
+    elif name == "ext_job_finished":
+        # S3.7 task 4a: the job, its hook, a closed outcome (a code name for a dead-letter only), the binding pair and
+        # the optional input commit and output generation; nothing of the object (CT-TEL-12)
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(re.fullmatch(r"[a-z][a-z0-9.-]{0,63}", m.get("hook", "")) is not None, "details.hook")
+        out = m.get("outcome", 0)
+        need(out in (JOB_SUCCEEDED, JOB_DEAD_LETTER, JOB_CANCELLED), "details.outcome")
+        code = m.get("outcome_code", "")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None if out == JOB_DEAD_LETTER else code == "",
+             "details.outcome_code")
+        b, bg = m.get("binding_id", b""), m.get("binding_generation", 0)
+        need(bg == 0 if b == b"" else (id16(b) and bg >= 1), "details.binding_id")
+        c = m.get("input_commit_id", b"")
+        need(c == b"" or id16(c), "details.input_commit_id")
+        o = m.get("output_generation", b"")
+        need(o == b"" or id16(o), "details.output_generation")
+    elif name == "ext_hook_denied":
+        # S3.7 task 4b: the gate's hook, the code the caller saw, and the bucket (none on an overflow record); counts
+        # only beyond that, nothing of the object (CT-TEL-12)
+        need(m.get("hook", "") in ("put.admit", "object.pre-publish"), "details.hook")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("refusal_code", "")) is not None, "details.refusal_code")
+        b = m.get("bucket_id", b"")
+        need(b == b"" if m.get("overflow", False) else id16(b), "details.bucket_id")
+    elif name == "ext_job_replayed":
+        # S3.7, ruling R45: the job, its hook, the replays count after the replay, the kept fence, the last outcome as a
+        # code name and the binding pair; nothing of the object (CT-TEL-12)
+        need(id16(m.get("job_id", b"")), "details.job_id")
+        need(re.fullmatch(r"[a-z][a-z0-9.-]{0,63}", m.get("hook", "")) is not None, "details.hook")
+        need(m.get("replays", 0) >= 1, "details.replays")
+        need(m.get("lease_fence", 0) >= 1, "details.lease_fence")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("last_outcome_code", "")) is not None,
+             "details.last_outcome_code")
+        b, bg = m.get("binding_id", b""), m.get("binding_generation", 0)
+        need(bg == 0 if b == b"" else (id16(b) and bg >= 1), "details.binding_id")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
                   "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
@@ -1168,6 +1236,16 @@ TEARDOWN_DRAIN, TEARDOWN_CANCEL = 1, 2  # ExtTeardownMode
 # the revoke writer: POST /v1/system/plugin-installations/{installation_id}/revoke revoked an active installation
 # (ExtInstallationRevoked); action 77 = system.plugin_installations.revoke; the target is the installation
 K_INST_REVOKED = 0x0008000B
+# S3.7 task 4a (nv-stx3's SEAM-18 allocation of 18 November 2026): a hook delivery job ended, written by storage in the
+# job step's own T1 transaction (outbox partition 0); action 131 (no route drives it); the target is the bucket
+K_JOB_FINISHED, JOB_FINISHED_ACTION = 0x00080014, 131
+JOB_SUCCEEDED, JOB_DEAD_LETTER, JOB_CANCELLED = 1, 2, 3  # ExtJobOutcome
+HOOK_JOB = bytes.fromhex("6a620000000000000000000000000020")
+HOOK_BINDING = bytes.fromhex("70620000000000000000000000000021")
+# S3.7, nv-stx3's SEAM-18 ruling R45 of 18 November 2026: a dead-letter hook delivery job replayed (dead_letter -->
+# queued), written by storage in the replay's own T1 transaction (outbox partition 0); action 135 (no route drives
+# it); the target is the bucket
+K_JOB_REPLAYED, JOB_REPLAYED_ACTION = 0x00080016, 135
 PLUGIN_INSTALLATIONS_REVOKE = 77
 # S2.7 3e B1: the plugin form of POST /v1/system/plugin-installations journalled a plugin's version-5 installed record
 # (ExtInstallationChange: instance "plugin", generation 1, no code); action 73, the create row's
@@ -1375,6 +1453,64 @@ def goldens():
               details={"io_replay_record_quarantined": {"segment_id": SEGMENT, "offset": 4096, "len": 0,
                                                         "reason_code": 0x04000001}})
     g["kind-io-replay-record-quarantined-scan"] = ev
+    # S3.7 task 4a: ext.job.finished, the storage job step that ended a hook delivery job (T1, partition 0; system
+    # actor, never a principal; the target is the bucket). Succeeded under a binding, and dead-lettered with its code.
+    for n, name, details in (
+            (84, "kind-ext-job-finished", {
+                "job_id": HOOK_JOB, "hook": "object.committed", "outcome": JOB_SUCCEEDED, "lease_fence": 3,
+                "attempts": 1, "binding_id": HOOK_BINDING, "binding_generation": 2, "input_commit_id": COMMIT,
+                "output_generation": GENERATION}),
+            (85, "kind-ext-job-finished-dead-letter", {
+                "job_id": HOOK_JOB, "hook": "object.committed", "outcome": JOB_DEAD_LETTER,
+                "outcome_code": "ERR_DEPENDENCY_UNAVAILABLE", "lease_fence": 6, "attempts": 5, "replays": 1,
+                "input_commit_id": COMMIT})):
+        ev = base(n, K_JOB_FINISHED)
+        ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "storage"}},
+                  target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+                  action=JOB_FINISHED_ACTION, details={"ext_job_finished": details})
+        ev.pop("request_id", None)
+        g[name] = ev
+    # S3.7, ruling R45: ext.job.replayed, the storage revive that moved the dead-lettered job above back to queued
+    # (T1, partition 0; system actor; the target is the bucket): its first replay under a binding, and a later one
+    # without a binding
+    for n, name, details in (
+            (94, "kind-ext-job-replayed", {
+                "job_id": HOOK_JOB, "hook": "object.committed", "replays": 1, "lease_fence": 6,
+                "last_outcome_code": "EXT_PROVIDER_UNAVAILABLE", "binding_id": HOOK_BINDING,
+                "binding_generation": 2}),
+            (95, "kind-ext-job-replayed-unbound", {
+                "job_id": HOOK_JOB, "hook": "object.committed", "replays": 3, "lease_fence": 17,
+                "last_outcome_code": "EXT_HOOK_TIMEOUT"})):
+        ev = base(n, K_JOB_REPLAYED)
+        ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "storage"}},
+                  target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+                  action=JOB_REPLAYED_ACTION, details={"ext_job_replayed": details})
+        ev.pop("request_id", None)
+        g[name] = ev
+    # S3.7 task 4b: ext.hook.denied, storage's S1 record of a metadata gate's refusals (one per (namespace, bucket,
+    # hook, code) per 60 s window): a put.admit key's window of 5 refusals, a pre-publish key's single refusal, and a
+    # hook's overflow record (node-scoped, no bucket)
+    hook_req = bytes.fromhex("72710000000000000000000000000031")
+    for n, name, scope, details in (
+            (86, "kind-ext-hook-denied", ns_stream, {
+                "hook": "put.admit", "refusal_code": "EXT_HOOK_DENIED", "bucket_id": BUCKET, "suppressed": 4}),
+            (92, "kind-ext-hook-denied-pre-publish", ns_stream, {
+                "hook": "object.pre-publish", "refusal_code": "EXT_GATE_INDETERMINATE", "bucket_id": BUCKET}),
+            (93, "kind-ext-hook-denied-overflow", NODE_SCOPE, {
+                "hook": "put.admit", "refusal_code": "EXT_HOOK_DENIED", "suppressed": 1200, "overflow": True})):
+        ev = base(n, K_HOOK_DENIED)
+        ev.update(stream={"scope": dict(scope), "stream_kind": 3},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"system": {"service": "nv-stx-storage"}},
+                  target={"scope": dict(scope)},
+                  action=HOOK_DENIED_ACTION, request_id=hook_req,
+                  outcome={"denied": {"reason": details["refusal_code"]}},
+                  details={"ext_hook_denied": details})
+        g[name] = ev
     # S6.23 D2-2: io.object.withdrawn, a given-up one-sync PUT withdrawn by a committed DELETE of its key (same stream)
     ev = base(61, K_WITHDRAWN)
     ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
@@ -2946,6 +3082,77 @@ def refusals(g):
            lambda e: e["details"]["io_replay_record_quarantined"].update(reason_code=0))
     mutate("refuse-quarantined-commit-without-generation", q, "Invalid(details.commit_id)",
            lambda e: e["details"]["io_replay_record_quarantined"].update(internal_generation=b""))
+    # S3.7 task 4b: ExtHookDenied's hook, code and bucket, and its envelope: S1, the namespace's scope (the node's on
+    # an overflow record), no resource, the code as the denial reason, storage's system actor, never a principal
+    hd, hdw, hdo = "kind-ext-hook-denied", "ext_hook_denied", "kind-ext-hook-denied-overflow"
+    mutate("refuse-hook-denied-hook-committed", hd, "Invalid(details.hook)",
+           lambda e: e["details"][hdw].update(hook="object.committed"))
+    mutate("refuse-hook-denied-bucket-zero", hd, "Invalid(details.bucket_id)",
+           lambda e: e["details"][hdw].update(bucket_id=bytes(16)))
+    mutate("refuse-hook-denied-overflow-with-bucket", hdo, "Invalid(details.bucket_id)",
+           lambda e: e["details"][hdw].update(bucket_id=BUCKET))
+    mutate("refuse-hook-denied-key-on-node-stream", hd, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope=dict(NODE_SCOPE)))
+    mutate("refuse-hook-denied-overflow-on-namespace-stream", hdo, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope=dict(g[hd]["stream"]["scope"])))
+    mutate("refuse-hook-denied-t1", hd, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=1))
+    mutate("refuse-hook-denied-partition", hd, "Invalid(stream.partition)",
+           lambda e: e["stream"].update(partition=b"\x00\x00"))
+    mutate("refuse-hook-denied-target-resource", hd, "Invalid(target.resource)",
+           lambda e: e["target"].update(resource_kind="bucket", resource_id=BUCKET))
+    mutate("refuse-hook-denied-reason-mismatch", hd, "Invalid(outcome.reason)",
+           lambda e: e["outcome"]["denied"].update(reason="ERR_INTERNAL"))
+    mutate("refuse-hook-denied-no-request-id", hd, "Invalid(request_id)",
+           lambda e: e.pop("request_id"))
+    mutate("refuse-hook-denied-lb-actor", hd, "Invalid(actor)",
+           lambda e: e.update(actor={"system": {"service": "nv-stx-lb"}}))
+    # S3.7, ruling R45: ExtJobReplayed's job, hook, replays count, kept fence, last outcome code and binding pair
+    jr, jrw = "kind-ext-job-replayed", "ext_job_replayed"
+    mutate("refuse-job-replayed-id-zero", jr, "Invalid(details.job_id)",
+           lambda e: e["details"][jrw].update(job_id=bytes(16)))
+    mutate("refuse-job-replayed-id-15", jr, "Invalid(details.job_id)",
+           lambda e: e["details"][jrw].update(job_id=HOOK_JOB[:15]))
+    mutate("refuse-job-replayed-hook-key-like", jr, "Invalid(details.hook)",
+           lambda e: e["details"][jrw].update(hook="photos/2026/a.jpg"))
+    mutate("refuse-job-replayed-replays-zero", jr, "Invalid(details.replays)",
+           lambda e: e["details"][jrw].pop("replays"))
+    mutate("refuse-job-replayed-fence-zero", jr, "Invalid(details.lease_fence)",
+           lambda e: e["details"][jrw].pop("lease_fence"))
+    mutate("refuse-job-replayed-no-code", jr, "Invalid(details.last_outcome_code)",
+           lambda e: e["details"][jrw].pop("last_outcome_code"))
+    mutate("refuse-job-replayed-code-free-text", jr, "Invalid(details.last_outcome_code)",
+           lambda e: e["details"][jrw].update(last_outcome_code="provider said no"))
+    mutate("refuse-job-replayed-binding-generation-zero", jr, "Invalid(details.binding_id)",
+           lambda e: e["details"][jrw].update(binding_generation=0))
+    mutate("refuse-job-replayed-generation-without-binding", jr, "Invalid(details.binding_id)",
+           lambda e: e["details"][jrw].pop("binding_id"))
+    mutate("refuse-job-replayed-binding-zero", jr, "Invalid(details.binding_id)",
+           lambda e: e["details"][jrw].update(binding_id=bytes(16)))
+    # S3.7 task 4a: ExtJobFinished's job, hook, closed outcome, code (dead-letter only) and binding pair
+    jf, jfw = "kind-ext-job-finished", "ext_job_finished"
+    mutate("refuse-job-finished-id-zero", jf, "Invalid(details.job_id)",
+           lambda e: e["details"][jfw].update(job_id=bytes(16)))
+    mutate("refuse-job-finished-hook-key-like", jf, "Invalid(details.hook)",
+           lambda e: e["details"][jfw].update(hook="photos/2026/a.jpg"))
+    mutate("refuse-job-finished-outcome-unspecified", jf, "Invalid(details.outcome)",
+           lambda e: e["details"][jfw].update(outcome=0))
+    mutate("refuse-job-finished-outcome-4", jf, "Invalid(details.outcome)",
+           lambda e: e["details"][jfw].update(outcome=4))
+    mutate("refuse-job-finished-code-on-success", jf, "Invalid(details.outcome_code)",
+           lambda e: e["details"][jfw].update(outcome_code="ERR_INTERNAL"))
+    mutate("refuse-job-finished-dead-letter-no-code", "kind-ext-job-finished-dead-letter",
+           "Invalid(details.outcome_code)", lambda e: e["details"][jfw].pop("outcome_code"))
+    mutate("refuse-job-finished-dead-letter-free-text", "kind-ext-job-finished-dead-letter",
+           "Invalid(details.outcome_code)", lambda e: e["details"][jfw].update(outcome_code="provider said no"))
+    mutate("refuse-job-finished-binding-generation-zero", jf, "Invalid(details.binding_id)",
+           lambda e: e["details"][jfw].update(binding_generation=0))
+    mutate("refuse-job-finished-generation-without-binding", jf, "Invalid(details.binding_id)",
+           lambda e: e["details"][jfw].pop("binding_id"))
+    mutate("refuse-job-finished-commit-15", jf, "Invalid(details.input_commit_id)",
+           lambda e: e["details"][jfw].update(input_commit_id=COMMIT[:15]))
+    mutate("refuse-job-finished-output-zero", jf, "Invalid(details.output_generation)",
+           lambda e: e["details"][jfw].update(output_generation=bytes(16)))
     sup = "kind-io-publication-superseded"
     ns_scope = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
     # never a namespace or tenant stream (integrity alarm: system-only, never fanned out)

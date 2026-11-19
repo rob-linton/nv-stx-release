@@ -81,6 +81,11 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            dict(domain="namespace", tag=0x64, name="UsageDelta",
                 tuple=["scope_kind:u8", "scope_id:id128", "dimension:u16", "commit_id:id128"], alt=[],
                 shape="quota-scope", optional=False),
+           # S4.2-D (the XO's and nv-stx7's SEAM-14 rulings of 18 November 2026, SEAM-03 approval): the cluster's one
+           # system-home root record (tuple none); tag cleared against main and every origin branch (18 November
+           # 2026); the §3.4.6 row follows in the daily docs PR
+           dict(domain="administrative", tag=0x2D, name="SystemRoot",
+                tuple=[], alt=[], shape="plain", optional=False),
            # S3.6 slice 1b (EN-D2-07; SEAM-03 owner nv-stx5's condition (iii)): the per-tenant NamespaceNameIndex, a
            # namespace name unique within its tenant (tenant scope, key the canonical SEAM-02 NamespaceName); tag 0x2E
            # cleared against main and every open PR branch (0x2D is SystemRoot's on #2957/#3116, 20 November 2026);
@@ -185,10 +190,11 @@ def rows(exact=True):
     # (S6.23 M2); 142 with the pending infrastructure NodeMdCapabilities 0x23 (S6.23 md.cleared_at gate); 144 with the
     # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 145 with the
     # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
-    # metering-on follow-up); 147 with the pending administrative NamespaceNameIndex 0x2E (S3.6 slice 1b). --check-lead
-    # lets the document lead: more rows there than in the code is not an error.
+    # metering-on follow-up); 147 with the pending administrative SystemRoot 0x2D (S4.2-D); 148 with the pending
+    # administrative NamespaceNameIndex 0x2E (S3.6 slice 1b). --check-lead lets the document lead: more rows there
+    # than in the code is not an error.
     if exact:
-        assert len(out) == 147, f"expected 147 families, found {len(out)}"
+        assert len(out) == 148, f"expected 148 families, found {len(out)}"
     return out
 
 
