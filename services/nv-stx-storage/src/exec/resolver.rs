@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use nv_stx_extension::broker::meters::PluginMeters;
 use nv_stx_extension::sandbox::unit_launch::PinnedExecutable;
 use nv_stx_extension::supervisor::{
-    BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher, WorkerSupervisor, charge_of,
+    BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher, WorkerSupervisor,
 };
 use nv_stx_extension_api::dispatch::{
     BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome, WindowView,

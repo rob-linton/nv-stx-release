@@ -660,7 +660,7 @@ fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
                 },
             );
             inner = Some((r.jobs().held(b), second, ran));
-            pre.is_some()
+            pre.pre_publish.is_some()
         },
     );
     assert_eq!(first, Ok(true), "under the ceiling the PUT passes");

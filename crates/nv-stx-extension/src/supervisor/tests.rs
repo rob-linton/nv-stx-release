@@ -441,7 +441,16 @@ fn s34t7_each_call_that_reached_the_worker_is_counted_from_the_brokers_key_and_c
     )));
     // ALLOW: three calls on the worker, one of them the author's own error: three invocations
     for _ in 0..3 {
-        let _ = s.gate_on(&k, &none, None, Some(&charge), hook(), view(&[]), DEADLINE);
+        let _ = s.gate_on(
+            &k,
+            &none,
+            None,
+            Some(&charge),
+            hook(),
+            view(&[]),
+            DEADLINE,
+            None,
+        );
     }
     // DENY: no charge; a key with no namespace; an input the worker cannot carry (the fake's observe default)
     let _ = s.gate(&k, hook(), view(&[]), DEADLINE);
@@ -453,6 +462,7 @@ fn s34t7_each_call_that_reached_the_worker_is_counted_from_the_brokers_key_and_c
         hook(),
         view(&[]),
         DEADLINE,
+        None,
     );
     let object = ObservedObject {
         bucket: b"b",
