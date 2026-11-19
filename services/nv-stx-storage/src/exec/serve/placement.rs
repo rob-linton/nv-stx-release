@@ -686,8 +686,9 @@ pub(super) fn cluster_reserve_refusal(pools: &[super::PoolData], now: Instant) -
 /// WP-D3-05 slice 5 (SEAM-11 §3.29; the destination S4.4's rebalance moves to): the index into `pools` of the pool that
 /// `need` bytes of `(tenant, namespace)`'s data on pool `from` relocate to. CP-013 proposes, over the multi-pool
 /// snapshot ([`pool_views`]), among the other pools holding an allocation of the namespace (its grants), and the
-/// kernel guard validates the proposal for `WriteClass::Migration` against the same snapshot; why there is none
-/// otherwise.
+/// kernel guard validates the proposal against the same snapshot; why there is none otherwise. S4.4 task 5b (XO L2):
+/// both judge it as an ordinary write (`WriteClass::Segment`), so the destination stays at or below its high-water
+/// line after the move: a rebalance never fills another pool's repair reserve.
 pub(super) fn relocation_target(
     pools: &[super::PoolData],
     from: usize,
@@ -717,7 +718,8 @@ pub(super) fn relocation_target(
         policy: LOCAL_DEV,
         slot_bytes: need,
         slots: 1,
-        class: WriteClass::Migration,
+        // SEAM-11 INV-TOP-11 OD-TOP-11: a rebalance is optional capacity use; only repair and compaction use the reserve
+        class: WriteClass::Segment,
     };
     let req = RelocationRequest {
         base,
@@ -752,6 +754,63 @@ pub(super) fn relocation_target(
         .iter()
         .position(|p| p.placement.as_ref().map(|q| q.pool) == to)
         .ok_or(Refuser::NotPlaced)
+}
+
+/// S4.4 task 5b: the ID of the pool holding `allocation`.
+pub(super) fn pool_of(pools: &[super::PoolData], allocation: [u8; 16]) -> Option<[u8; 16]> {
+    pools
+        .iter()
+        .find(|p| p.allocations.iter().any(|a| a.id == allocation))
+        .map(|p| p.id)
+}
+
+/// S4.4 task 5b: whether the pool holding `allocation` is past high-water on its fresh reading (one more record would
+/// pass it, the kernel's check 5 arithmetic) once `shed` bytes, moved off it and not yet reclaimed, are counted as
+/// free: a rebalance source. A stale or missing reading is no source. Atomic loads only.
+pub(super) fn rebalance_source(
+    pools: &[super::PoolData],
+    allocation: [u8; 16],
+    shed: u64,
+    now: Instant,
+) -> bool {
+    let Some(view) = pools
+        .iter()
+        .find(|p| p.allocations.iter().any(|a| a.id == allocation))
+        .and_then(|p| p.placement.as_ref()?.view(now))
+    else {
+        return false;
+    };
+    let Some(used) = view.usable_bytes.checked_sub(view.free_bytes) else {
+        return false;
+    };
+    view.usable_bytes > 0
+        && (u128::from(used.saturating_sub(shed)) + u128::from(SLOT_BYTES)) * 100
+            > u128::from(view.usable_bytes) * u128::from(POOL_HIGH_WATER_PCT)
+}
+
+/// S4.4 task 5b: the allocation of `ns`, and its pool's ID, that `need` bytes of `ns`'s data in `allocation` move to:
+/// [`relocation_target`] from the pool holding `allocation` (at or below its high-water line after the move). `None`
+/// when there is none (logged at `debug`).
+pub(super) fn rebalance_destination(
+    pools: &[super::PoolData],
+    allocation: [u8; 16],
+    ns: ([u8; 16], [u8; 16]),
+    need: u64,
+    now: Instant,
+) -> Option<([u8; 16], [u8; 16])> {
+    let from = pools
+        .iter()
+        .position(|p| p.allocations.iter().any(|a| a.id == allocation))?;
+    let to = match relocation_target(pools, from, ns, need, now) {
+        Ok(to) => to,
+        Err(r) => {
+            tracing::debug!(refuser = ?r, "exec: no rebalance destination");
+            return None;
+        }
+    };
+    let pool = pools.get(to)?;
+    let a = super::allocation_of(&pool.allocations, ns.0, ns.1)?;
+    Some((a.id, pool.id))
 }
 
 /// WP-D3-05 slice 5: once a minute, for each open pool whose fresh reading is past high-water, the destination

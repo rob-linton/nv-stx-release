@@ -33,11 +33,13 @@ use super::*;
 
 /// Record bodies by encoded key; a transaction buffers its puts and applies them at commit.
 #[derive(Default)]
-struct Store {
-    rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+pub(super) struct Store {
+    pub(super) rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// (S4.2-D) Every `begin` refuses while set: a store that cannot be read.
+    pub(super) unreadable: std::sync::atomic::AtomicBool,
 }
 
-struct StoreTxn<'a> {
+pub(super) struct StoreTxn<'a> {
     store: &'a Store,
     scope: MetadataScope,
     gate: ScopeGate,
@@ -124,7 +126,7 @@ impl GuardedTxn for StoreTxn<'_> {
     }
 }
 
-struct NoSnap(MetadataScope);
+pub(super) struct NoSnap(MetadataScope);
 
 impl ReadSnapshot for NoSnap {
     fn scope(&self) -> &MetadataScope {
@@ -157,6 +159,9 @@ impl MetadataAuthority for Store {
         opts: TxnOptions,
     ) -> Result<StoreTxn<'_>, MdError> {
         opts.check()?;
+        if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(refused());
+        }
         Ok(StoreTxn {
             store: self,
             scope: scope.clone(),
@@ -174,7 +179,7 @@ impl MetadataAuthority for Store {
 }
 
 /// Counts its draws; each is a distinct non-zero ID.
-struct Counter(u8);
+pub(super) struct Counter(pub(super) u8);
 impl IdEntropy for Counter {
     fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), nv_stx_types::DomainError> {
         self.0 += 1;
@@ -183,7 +188,7 @@ impl IdEntropy for Counter {
     }
 }
 
-fn admission() -> AdmissionRef {
+pub(super) fn admission() -> AdmissionRef {
     AdmissionRef {
         admission: AdmissionId::from_bytes([0x1F; 16]).unwrap(),
         generation: AdmissionGeneration::new(2).unwrap(),
@@ -194,14 +199,14 @@ fn admission() -> AdmissionRef {
     }
 }
 
-fn tid(b: u8) -> TenantId {
+pub(super) fn tid(b: u8) -> TenantId {
     TenantId::from_bytes([b; 16]).unwrap()
 }
 
 const LATCH_KEY: [u8; 4] = [0x01, 0x20, 0x00, 0x2B];
 
 /// Plants the latch naming tenant `t` (as `claim_latch` leaves it).
-fn latch(store: &Store, t: u8) {
+pub(super) fn latch(store: &Store, t: u8) {
     let row = ClusterBootstrap {
         statement_digest: vec![0xD5; 32],
         tenant_id: vec![t; 16],
@@ -213,7 +218,7 @@ fn latch(store: &Store, t: u8) {
     store.rows.lock().unwrap().insert(LATCH_KEY.to_vec(), body);
 }
 
-fn rt() -> tokio::runtime::Runtime {
+pub(super) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
@@ -221,8 +226,8 @@ fn rt() -> tokio::runtime::Runtime {
 
 /// (P9 root login) The test root's password and its verifier, computed once by nv-stx-auth's own hash at the policy
 /// floor (cheapest admitted parameters), so the stored 0x25 is checked by `PasswordPolicy::verify`, an independent path.
-const PASSWORD: &[u8] = b"correct-horse-battery-staple";
-fn phc() -> &'static str {
+pub(super) const PASSWORD: &[u8] = b"correct-horse-battery-staple";
+pub(super) fn phc() -> &'static str {
     static PHC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PHC.get_or_init(|| {
         nv_stx_auth::local::PasswordPolicy::FLOOR
@@ -290,7 +295,7 @@ fn p9_9b3_allow_t1_writes_the_tenant_rows_once_and_resumes_on_the_same_root() {
 }
 
 /// (9b-3b) SHA-256("nv-stx/bootstrap/realm/v1" ‖ [0xD5; 32])[..16], from Python's hashlib (an independent oracle).
-const REALM_D5: [u8; 16] = [
+pub(super) const REALM_D5: [u8; 16] = [
     0xB4, 0x14, 0xC2, 0xD2, 0x52, 0x32, 0x12, 0x82, 0x57, 0x53, 0x9E, 0xDE, 0xBE, 0x5F, 0xF5, 0x3F,
 ];
 
@@ -409,7 +414,10 @@ fn login_key() -> Vec<u8> {
 }
 
 /// The one LocalCredential `0x25` row (prefix `01 20 01 ‖ t ‖ 25`).
-fn credential_row(rows: &BTreeMap<Vec<u8>, Vec<u8>>, t: u8) -> (Vec<u8>, LocalCredentialBody) {
+pub(super) fn credential_row(
+    rows: &BTreeMap<Vec<u8>, Vec<u8>>,
+    t: u8,
+) -> (Vec<u8>, LocalCredentialBody) {
     let mut p = vec![0x01, 0x20, 0x01];
     p.extend([t; 16]);
     p.push(0x25);

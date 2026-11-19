@@ -38,8 +38,9 @@ pub const ACTION_NAMESPACE_METRICS_GET: &str = "mgmt:namespaces.observability.me
 /// (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026; SEAM-14 §3.22 row
 /// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group reads (`GET
 /// S/ingress-groups/{ingress_group_id}` and its `/frontend-config`): scope System, system-only. Held by the built-in
-/// `system.infrastructure-admin` alone, through an Active System-scope binding, or implicitly by the system-home root
-/// ([`crate::rbac::Grounds::ImplicitSystemRoot`]).
+/// `system.infrastructure-admin` alone, through an Active System-scope binding. (S4.2-D; nv-stx7's SEAM-14 ruling of
+/// 18 November 2026, superseding OD-AUZ-30 part I) The system-home root no longer holds it implicitly: its implicit set
+/// is [`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`], the first grant only.
 pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.read";
 
 /// (S5.8 slice 2; nv-stx7's SEAM-14 owner ruling, 16 November 2026: §3.9 L1372 "ingress", the §3.22 route row
@@ -53,16 +54,17 @@ pub const ACTION_SYSTEM_INGRESS_GROUPS_WRITE: &str = "mgmt:system.ingress_groups
 /// (S4.2-B, WP-D3-02 task 5; SEAM-21 §3.5 INV-ADM-19, SEAM-14 INV-AUZ-59: super administrators set tenant ceilings)
 /// A tenant's limits change, `PATCH /v1/tenants/{tenant_id}/limits`: `mgmt:` + SEAM-17 `tenants.limits.update`. Scope
 /// System, system-only (a tenant-home principal, its tenant's root included, never holds it, INV-AUZ-17). Held by the
-/// built-in `system.super-admin` alone, through an Active System-scope binding; the system-home root's implicit
-/// `system.infrastructure-admin` does not hold it.
+/// built-in `system.super-admin` alone, through an Active System-scope binding; the system-home root's closed implicit
+/// set does not hold it (S4.2-D).
 pub const ACTION_TENANT_LIMITS_UPDATE: &str = "mgmt:tenants.limits.update";
 
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
 /// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
-/// `system.super-admin` alone, through an Active System-scope binding; the system-home root's implicit
-/// `system.infrastructure-admin` does NOT hold it: the root's single-use first grant is a separate gate, decided by
-/// storage and CP-019 in the write's own transaction, never through [`crate::rbac::system_permission`].
+/// `system.super-admin` alone, through an Active System-scope binding, and (S4.2-D; nv-stx7's SEAM-14 ruling of 18
+/// November 2026) by the system-home root as the one member of its closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`], [`crate::rbac::Grounds::ImplicitSystemRoot`]): its single-use first
+/// grant, which CP-019 opens in the write's own transaction only while the SystemFirstGrant marker is absent.
 pub const ACTION_SYSTEM_ROLE_BINDINGS_CREATE: &str = "mgmt:system.role_bindings.create";
 
 /// (S3.6 slice 1a, EN-D2-07; nv-stx7's SEAM-14 owner ruling of 19 November 2026, condition 1: §3.9 row 1 "tenant
