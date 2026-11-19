@@ -11,12 +11,13 @@
 //!   set. A server-assigned field (binding ID, grant option, granter, generation, state) is `ERR_MALFORMED_MESSAGE`; the
 //!   role, scope and conditions are CP-019's to refuse (`AUZ_ESCALATION_REJECTED`).
 //! - **Decision** ([`grant_grounds`], pure). Over the facts CP-019 read and LOCKED in the write's own transaction:
-//!   `internal.auz.evaluate`'s decision (`decide_timed`) for `mgmt:system.role_bindings.create`, held only by
-//!   `system.super-admin` (the root's implicit role does not hold it). `ALLOW` is a super administrator, whose grant
+//!   `internal.auz.evaluate`'s decision (`decide_timed`) for `mgmt:system.role_bindings.create`, first over the actor's
+//!   own bindings alone, where only `system.super-admin` holds it. `ALLOW` there is a super administrator, whose grant
 //!   must pass SEAM-14 `may_grant` (rule 6: a delegable covering binding valid now, its conditions kept) or is
-//!   `AUZ_ESCALATION_REJECTED`. `CONCEALED` for the system root ([`crate::scc_session::SessionResolveDeps::system_root`]),
-//!   system-home, `Active` at its session's generation, is the first-grant ground, which CP-019 opens only while its
-//!   single-use marker is absent. Anything else is the tenant write's mapping (`AUZ_DENIED`, `AUZ_POLICY_CHANGED`,
+//!   `AUZ_ESCALATION_REJECTED`. Otherwise the system root ([`crate::scc_session::SessionResolveDeps::system_root`]),
+//!   system-home, `Active` at its session's generation, allowed by the same decision with its closed implicit set
+//!   (S4.2-D: `rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`, this action only), is the first-grant ground, which CP-019 opens
+//!   only while its single-use marker is absent. Anything else is the tenant write's mapping (`AUZ_DENIED`, `AUZ_POLICY_CHANGED`,
 //!   `AUZ_TIME_UNTRUSTED`, a dependency code).
 //! - **Answer.** 201 with the binding ID as its 16-byte body, revision 1 and the encoded T2 `AuditRef` of its event in
 //!   the System administrative stream; a replay answers the same. `MD_AMBIGUOUS_COMMIT` carries the commit to reconcile
@@ -213,8 +214,9 @@ pub(crate) fn grant_grounds(
     role: RoleId,
     not_after_ns: Option<u64>,
 ) -> Result<SystemGrantGrounds, ErrorCode> {
-    let answer = crate::scc_session::evaluate_system::decide_timed(rq, facts, now, root);
-    match answer {
+    // the actor's own bindings first, with no implicit ground: an allow here is a super administrator's
+    let by_binding = crate::scc_session::evaluate_system::decide_timed(rq, facts, now, None);
+    match by_binding {
         // SEAM-14 INV-AUZ-17: (ruling item 4) a super administrator grants within its delegable authority only
         Ok(SystemAnswer::Allow { .. }) => {
             match may_grant(rq, facts, now, subject, role, not_after_ns) {
@@ -225,16 +227,20 @@ pub(crate) fn grant_grounds(
                 }
             }
         }
-        // SEAM-14 INV-AUZ-17: (ruling item 2) the system root, as a record names it, system-home and Active at its
-        // session's generation, holds no binding of the action: its one first grant (CP-019 checks the marker)
-        Ok(SystemAnswer::Concealed)
-            if root == Some(rq.principal)
-                && facts.principal.as_ref().is_some_and(|p| {
-                    p.record.principal_id.as_slice() == rq.principal.as_bytes().as_slice()
-                        && p.record.home_tenant_id.is_empty()
-                        && p.record.state == PRINCIPAL_ACTIVE
-                        && p.record.state_generation == rq.principal_state_generation.get()
-                }) =>
+        // SEAM-14 INV-AUZ-17: (ruling item 2; S4.2-D, nv-stx7's ruling of 18 November 2026) the system root, as a
+        // record names it, system-home and Active at its session's generation, holds the action only as its closed
+        // implicit set's one member: its single-use first grant (CP-019 checks the marker in the write's transaction)
+        _ if root == Some(rq.principal)
+            && matches!(
+                crate::scc_session::evaluate_system::decide_timed(rq, facts, now, root),
+                Ok(SystemAnswer::Allow { .. })
+            )
+            && facts.principal.as_ref().is_some_and(|p| {
+                p.record.principal_id.as_slice() == rq.principal.as_bytes().as_slice()
+                    && p.record.home_tenant_id.is_empty()
+                    && p.record.state == PRINCIPAL_ACTIVE
+                    && p.record.state_generation == rq.principal_state_generation.get()
+            }) =>
         {
             Ok(SystemGrantGrounds::FirstGrant)
         }

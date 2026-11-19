@@ -28,6 +28,13 @@
 //! `01 20 00`; no scan, no delete, no other family or domain, no marker (its commit is self-marked: the latch records the
 //! scope's CommitId), and the unchecked operations are refused.
 //!
+//! (S4.2-D; the SEAM-03 owner's widening for the XO's and nv-stx7's rulings of 18 November 2026) The same scope with
+//! no latched tenant (the latch's own scope, which S4.2-D's system-root step T1s also runs under) reaches, under the
+//! system header `01 20 00` only: the system root's Principal `0x04` and its LocalCredential `0x25` at the system home,
+//! its PrincipalByLoginName `0x05` and the SystemRoot `0x2D` record (point get, insert-if-absent), and the ProductRealm
+//! `0x03` row (point get only, never written here). It reaches no TenantRecord `0x01`, TenantNameIndex `0x02` or
+//! tenant-header row; the tenant-rows scope (a latched tenant) never reaches `0x2D` or a system-home `0x04`/`0x25`.
+//!
 //! (S4.2 task 8a; SEAM-03 §3.3, CT-MD-61) [`ScopePurpose::MeteringReconcile`] is restricted too. A CP-023 usage
 //! reconciliation scope may get and range-read only UsageCounterShard `0x61` and UsageReconciliation `0x63` of its
 //! one namespace. It may not read any other family, ObjectVersion `0x11` and ObjectVersionOrder `0x19` included, by
@@ -210,6 +217,7 @@ use crate::authority::FAMILY_SESSION;
 use crate::authority::FAMILY_STAGING_LEASE;
 use crate::authority::FAMILY_SUPERSEDING_ENVELOPE;
 use crate::authority::FAMILY_SYSTEM_FIRST_GRANT;
+use crate::authority::FAMILY_SYSTEM_ROOT;
 use crate::authority::FAMILY_TENANT_INSTALLATION;
 use crate::authority::FAMILY_TENANT_NAME_INDEX;
 use crate::authority::FAMILY_TENANT_RECORD;
@@ -333,8 +341,8 @@ fn admin_mutator(purpose: ScopePurpose) -> bool {
 
 /// (P9 9b-3) Whether a value of administrative `family` written under `purpose` is system-owned (owner stamp all
 /// zero) even when the scope carries a tenant: the bootstrap scope's ClusterBootstrap `0x2B`, TenantNameIndex `0x02` and
-/// (P9 9b-3b) ProductRealm `0x03` and (P9 root login) PrincipalByLoginName `0x05`, whose keys are system-scope. CP-019's
-/// `header_of` and its in-memory double stamp by this one rule (nv-stx5's ruling).
+/// (P9 9b-3b) ProductRealm `0x03` and (P9 root login) PrincipalByLoginName `0x05`, and (S4.2-D) SystemRoot `0x2D`, whose
+/// keys are system-scope. CP-019's `header_of` and its in-memory double stamp by this one rule (nv-stx5's ruling).
 pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
     purpose == ScopePurpose::ClusterBootstrap
         && matches!(
@@ -343,6 +351,7 @@ pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
                 | FAMILY_TENANT_NAME_INDEX
                 | FAMILY_PRODUCT_REALM
                 | FAMILY_PRINCIPAL_BY_LOGIN_NAME
+                | FAMILY_SYSTEM_ROOT
         )
 }
 
@@ -361,8 +370,9 @@ pub fn family_admitted(
     if purpose == ScopePurpose::ClusterBootstrap {
         // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch (nv-stx5, Q1) and (P9 9b-3, nv-stx5's
         // ruling of 13 November 2026) T1's three tenant rows, (P9 9b-3b) the first ProductRealm `0x03` and (P9 root
-        // login) the root's PrincipalByLoginName `0x05` and LocalCredential `0x25`, point gets and writes only: no range
-        // read, no delete. The headers, and insert-if-absent for the T1 rows, are the gate's (`own_key`, `put`)
+        // login) the root's PrincipalByLoginName `0x05` and LocalCredential `0x25`, and (S4.2-D) the SystemRoot `0x2D`,
+        // point gets and writes only: no range read, no delete. The headers, and insert-if-absent for the T1 rows, are
+        // the gate's (`own_key`, `put`), as is which scope (latched tenant or none) reaches which row
         return domain == DomainClass::Administrative
             && matches!(
                 family,
@@ -373,6 +383,7 @@ pub fn family_admitted(
                     | FAMILY_PRODUCT_REALM
                     | FAMILY_PRINCIPAL_BY_LOGIN_NAME
                     | FAMILY_LOCAL_CREDENTIAL
+                    | FAMILY_SYSTEM_ROOT
             )
             && matches!(op, Get | Put);
     }
@@ -1374,16 +1385,32 @@ impl ScopeGate {
         // (P9 9b-3, nv-stx5's ruling) the bootstrap scope: 0x2B and 0x02 under the system header, 0x01 and 0x04 under
         // the latched tenant's header only (none without a latched tenant); a forged header is refused here
         let header = match (self.purpose, family) {
+            // SEAM-03 INV-MD-02: (S4.2-D) the system-root step's scope (no latched tenant): the system root's 0x04 and
+            // 0x25 at the system home, under the system header only; never a tenant's row
+            (ScopePurpose::ClusterBootstrap, FAMILY_PRINCIPAL | FAMILY_LOCAL_CREDENTIAL)
+                if self.boot_tenant_header.is_none() =>
+            {
+                self.header.as_slice()
+            }
             // (P9 root login) 0x25 as 0x04: the root's credential lives at its home, the latched tenant
             (
                 ScopePurpose::ClusterBootstrap,
                 FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL | FAMILY_LOCAL_CREDENTIAL,
             ) => self.boot_tenant_header.as_deref().unwrap_or_default(),
-            // (P9 9b-3b) 0x03 as 0x02, and (P9 root login) 0x05: the system header, under a latched-tenant grant only
+            // SEAM-03 INV-MD-02: (S4.2-D) the system-root step's scope: 0x03 (read only, `put`), 0x05 and 0x2D under the
+            // system header
             (
                 ScopePurpose::ClusterBootstrap,
-                FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM | FAMILY_PRINCIPAL_BY_LOGIN_NAME,
-            ) if self.boot_tenant_header.is_none() => &[],
+                FAMILY_PRODUCT_REALM | FAMILY_PRINCIPAL_BY_LOGIN_NAME | FAMILY_SYSTEM_ROOT,
+            ) if self.boot_tenant_header.is_none() => self.header.as_slice(),
+            // (P9 9b-3b) 0x02: the system header, under a latched-tenant grant only
+            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_NAME_INDEX)
+                if self.boot_tenant_header.is_none() =>
+            {
+                &[]
+            }
+            // SEAM-03 INV-MD-02: (S4.2-D) the tenant-rows scope never reaches the system root's record
+            (ScopePurpose::ClusterBootstrap, FAMILY_SYSTEM_ROOT) => &[],
             _ => self.header.as_slice(),
         };
         if header.is_empty() || !key.starts_with(header) || !named {
@@ -1627,7 +1654,8 @@ impl ScopeGate {
         {
             return Err(violation());
         }
-        // SEAM-03 INV-MD-12: (P9 9b-3, nv-stx5's ruling) the bootstrap scope inserts T1's tenant rows, never overwrites
+        // SEAM-03 INV-MD-12: (P9 9b-3, nv-stx5's ruling) the bootstrap scope inserts T1's tenant rows, never overwrites;
+        // (S4.2-D) nor the system root's rows and its SystemRoot 0x2D record
         if self.purpose == ScopePurpose::ClusterBootstrap
             && matches!(
                 R::FAMILY,
@@ -1637,8 +1665,17 @@ impl ScopeGate {
                     | FAMILY_PRODUCT_REALM
                     | FAMILY_PRINCIPAL_BY_LOGIN_NAME
                     | FAMILY_LOCAL_CREDENTIAL
+                    | FAMILY_SYSTEM_ROOT
             )
             && expected != Some(None)
+        {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: (S4.2-D) the system-root step reads the realm and never writes it: only the tenant-rows
+        // scope writes the first ProductRealm 0x03
+        if self.purpose == ScopePurpose::ClusterBootstrap
+            && self.boot_tenant_header.is_none()
+            && R::FAMILY == FAMILY_PRODUCT_REALM
         {
             return Err(violation());
         }

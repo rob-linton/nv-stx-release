@@ -268,7 +268,8 @@ fn grounds_for(
 /// Ruling items 2 and 5: ALLOW the system root (system-home, Active at its session's generation, no binding) the
 /// first-grant ground. DENY: no record naming a root (the product today), `AUZ_DENIED`; the root at a moved
 /// generation, `AUZ_POLICY_CHANGED`; a tenant-home principal named as root, `AUZ_DENIED`; anyone else without a
-/// binding, or with only an infrastructure-admin binding, `AUZ_DENIED` (the root's implicit role never holds the action).
+/// binding, or with only an infrastructure-admin binding, `AUZ_DENIED` (S4.2-D: only the root's closed implicit set
+/// holds the action, whatever its bindings; the root with an infrastructure-admin binding still has the ground).
 #[test]
 fn s42c_the_root_alone_has_the_first_grant_ground() {
     use nv_stx_errors::auz;
@@ -293,6 +294,10 @@ fn s42c_the_root_alone_has_the_first_grant_ground() {
     assert_eq!(
         grounds(&facts(true, 3, &infra), false, SUBJECT, None, None),
         Err(auz::AUZ_DENIED)
+    );
+    assert_eq!(
+        grounds(&facts(true, 3, &infra), true, SUBJECT, None, None),
+        Ok(SystemGrantGrounds::FirstGrant)
     );
 }
 
