@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 458784, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -687,6 +687,9 @@ pub mod audit_details {
         /// 0x0007001D `mgt.system.ingress_group_updated` (SEAM-17; S5.8 slice 2).
         #[prost(message, tag = "458781")]
         MgtSystemIngressGroupUpdated(super::MgtSystemIngressGroupUpdated),
+        /// 0x00070020 `mgt.tenant.created` (SEAM-17; S3.6 slice 1a).
+        #[prost(message, tag = "458784")]
+        MgtTenantCreated(super::MgtTenantCreated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1078,6 +1081,22 @@ pub struct MgtSystemIngressGroupUpdated {
     /// Whether the group was created (`prior_revision == 0`).
     #[prost(bool, tag = "5")]
     pub created: bool,
+}
+
+/// `MgtTenantCreated` (S3.6 slice 1a, EN-D2-07): a tenant created by a super administrator, its three rows committed by
+/// CP-019 in the create's own transaction (the system's T2 stream). The tenant is the envelope's target; the actor is
+/// the creator. No tenant name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtTenantCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the new TenantId, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// 16 B: its root PrincipalId, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub root_principal_id: Vec<u8>,
 }
 
 /// `KmsUnsealShareSubmitted` (WP-D3-14 task 5): an officer unseal share submitted at node authority; never a share

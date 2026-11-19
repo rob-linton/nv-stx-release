@@ -875,6 +875,22 @@ details_schema = "audit-event.v1.proto#MgtSystemIngressGroupUpdated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit); SEAM-12 §3.9 IngressGroupNet"
 
+# S3.6 slice 1a (EN-D2-07; nv-stx3's SEAM-18 ledger row 141, 19 November 2026): a super administrator created a tenant
+# (`POST /v1/tenants`, MGT audit_code 141). Written by CP-019 into the SYSTEM's T2 administrative stream (partition 0) by
+# `append_admin_audit`, in the create's own transaction with the tenant's three rows; never sampled. Actor the
+# dispatch's principal, target the new tenant (`resource_kind` "tenant", its tenant scope), the request key's binding
+# the field 15 `idempotency_digest` (never the key). Details: the tenant's ID and its root's ID; no name (the role
+# binding's audit carries none either). Code 0x00070020, the ledger's next free (0x0007001E and 0x0007001F are rows 139
+# and 140); the ledger's reserved name `mgmt.tenants.created` takes the domain's `mgt.` prefix.
+[[kind]]
+code           = 0x00070020
+name           = "mgt.tenant.created"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtTenantCreated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §2 L87 (the super administrator's tenant lifecycle); SEAM-14 §3.9 row 1; SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

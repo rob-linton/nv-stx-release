@@ -346,6 +346,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_TENANT_CREATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -466,6 +467,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
         Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
+        Details::MgtTenantCreated(_) => kinds::MGT_TENANT_CREATED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1360,6 +1362,12 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.new_revision",
             )?;
             ensure(m.created == (m.prior_revision == 0), "details.created")
+        }
+        Details::MgtTenantCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 1a) the tenant and its root by their 16-byte IDs, never a name
+            ensure(id16(&m.tenant_id), "details.tenant_id")?;
+            ensure(id16(&m.root_principal_id), "details.root_principal_id")
         }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;

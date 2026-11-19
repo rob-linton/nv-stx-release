@@ -644,6 +644,11 @@ def validate_member(name, m):
         need(id16(m.get("principal_id", b"")), "details.principal_id")
         need(id16(m.get("role_id", b"")), "details.role_id")
         need(not (m.get("first_grant", False) and m.get("not_after_ns", 0) != 0), "details.not_after_ns")
+    elif name == "mgt_tenant_created":
+        # S3.6 slice 1a: the new tenant and its root by their 16-byte IDs; never a name
+        common_ok(m.get("common"))
+        need(id16(m.get("tenant_id", b"")), "details.tenant_id")
+        need(id16(m.get("root_principal_id", b"")), "details.root_principal_id")
     elif name == "mgt_system_ingress_group_updated":
         # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
         # write from no record); never an address, hostname, alias or SNI
@@ -1112,6 +1117,8 @@ K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
+# S3.6 slice 1a: POST /v1/tenants's T2 record, action 141 (SEAM-17 MGT audit_code; SEAM-18 ledger row 141)
+K_TENANT_CREATED, TENANTS_CREATE = 0x00070020, 141
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
@@ -1980,6 +1987,19 @@ def goldens():
         "common": common("system.ingress_groups.update", origin=2), "ingress_group_id": INGRESS_GROUP,
         "prior_revision": 1, "new_revision": 2, "created": False}}
     g["kind-mgt-system-ingress-group-updated"] = ev
+    # S3.6 slice 1a: CP-019 creates a tenant (its TenantRecord, name index and root) for a super administrator's POST
+    # /v1/tenants, its T2 record appended in the create's transaction (the system's stream, partition 0); actor the
+    # creator, target the new tenant (its tenant scope), action 141, the actor key digest in field 15; the details name
+    # the tenant and its root, never the tenant's name
+    ev = base(89, K_TENANT_CREATED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": {"kind": 3, "tenant_id": TENANT}, "resource_kind": "tenant", "resource_id": TENANT},
+              action=TENANTS_CREATE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"mgt_tenant_created": {
+        "common": common("tenants.create", origin=2), "tenant_id": TENANT, "root_principal_id": REQ2}}
+    g["kind-mgt-tenant-created"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2460,6 +2480,12 @@ def refusals(g):
            "Invalid(details.new_revision)", lambda e: e["details"][igu].update(new_revision=3))
     mutate("refuse-ingress-group-updated-created-on-replace", "kind-mgt-system-ingress-group-updated",
            "Invalid(details.created)", lambda e: e["details"][igu].update(created=True))
+    # S3.6 slice 1a: a tenant-created record naming no tenant or no root
+    tc = "mgt_tenant_created"
+    mutate("refuse-tenant-created-zero-tenant", "kind-mgt-tenant-created",
+           "Invalid(details.tenant_id)", lambda e: e["details"][tc].update(tenant_id=bytes(16)))
+    mutate("refuse-tenant-created-no-root", "kind-mgt-tenant-created",
+           "Invalid(details.root_principal_id)", lambda e: e["details"][tc].update(root_principal_id=b""))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (
