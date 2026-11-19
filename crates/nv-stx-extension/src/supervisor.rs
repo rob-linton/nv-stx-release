@@ -507,9 +507,17 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        self.serve(key, config, hook, Some(input.key), deadline, |w, d| {
-            w.pre_publish(hook, input, d)
-        })
+        // DESIGN (WP-D2-04 task 7, merged with main's pre-publish gate): no charge yet, so a pre-publish call is not
+        // counted until its storage caller passes an `InvocationCharge` (follow-up; module docs, "Plugin-work counters")
+        self.serve(
+            key,
+            config,
+            hook,
+            Some(input.key),
+            None,
+            deadline,
+            |w, d| w.pre_publish(hook, input, d),
+        )
     }
 
     /// Runs `call` with `deadline` on the worker for `key` with the settings `config`, starting or replacing it first
