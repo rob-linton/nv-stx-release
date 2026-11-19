@@ -238,6 +238,35 @@ fn s419a_usage_sums_every_shard_and_lists_owners_with_coverage() {
     assert!(u.owners.iter().all(|o| o.owner != p(0x18)));
 }
 
+/// S4.19 metering-on follow-up (T5, C1): a bucket's usage is its shards plus its unfolded UsageDelta rows, read in the
+/// one usage snapshot. ALLOW: a counted bucket whose growth is all deltas (60 + 30) and whose frees landed on a shard
+/// (-40) reports 50, counted and complete; its owner row agrees. DENY (isolation): another namespace's deltas of the
+/// same bucket ID never reach this namespace's sums; DENY (C1): shards and deltas summing below zero are refused for the
+/// bucket (uncounted), never clamped.
+#[test]
+fn s419_t5_usage_sums_the_shards_and_the_deltas_in_one_snapshot() {
+    use crate::bucket_admin::tests::plant_delta;
+    let mem = owned();
+    with_principal(&mem, 0x16);
+    with_bucket_in(&mem, NS, 0x30, b"deltas", 0x16, true);
+    with_shard(&mem, NS, 0x30, 3, -40, 0, COVERAGE_UNKNOWN);
+    plant_delta(&mem, NS, 0x30, 0x61, 60);
+    plant_delta(&mem, NS, 0x30, 0x62, 30);
+    plant_delta(&mem, 3, 0x30, 0x63, 999);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (1, 0));
+    assert_eq!((u.committed, u.reserved), (50, 0));
+    assert!(u.complete());
+    assert_eq!(u.owners.len(), 1);
+    assert_eq!((u.owners[0].committed, u.owners[0].counted), (50, true));
+    // a free past the rows: shards + deltas below zero is corruption, refused for that bucket
+    with_shard(&mem, NS, 0x30, 4, -51, 0, COVERAGE_UNKNOWN);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (1, 1));
+    assert_eq!(u.committed, 0);
+    assert!(!u.complete());
+}
+
 /// S4.19 PR-A (nv-stx8 condition (d)): a bucket whose shards sum below zero is corruption: refused for that bucket
 /// (uncounted), never clamped to 0 and never subtracted from the namespace's sums. ALLOW: the other bucket is counted.
 #[test]

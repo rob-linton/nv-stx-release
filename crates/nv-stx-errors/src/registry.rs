@@ -502,8 +502,10 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/pf/codes.v1.json"),
                 "PF_",
                 0x04,
-                // the 13 rows of the SEAM-04 §6 table, and PF_REPAIR_NOT_NEEDED (S4.12b R1-S, ordinal 14)
-                14,
+                // the 13 rows of the SEAM-04 §6 table, and PF_REPAIR_NOT_NEEDED (S4.12b R1-S, ordinal 14), then
+                // PF_BACKPRESSURE (15), arm main red code first (the SEAM-04 §6 and SEAM-20 §3.6 rows are owed in the
+                // daily docs PR)
+                15,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/dep/codes.v1.json"),

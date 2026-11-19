@@ -17,7 +17,8 @@
 //!   bucket's MultipartUpload `0x30` range (any row blocks) and ObjectHead `0x10` range (a head with a current or null
 //!   version blocks; an emptied head, which the pilot DELETE leaves behind, does not); content is
 //!   `MD_BUCKET_NOT_EMPTY` with nothing written. Past 10,000 heads the probe fails closed and reports content. Otherwise the record is rewritten `Deleting` and the name entry deleted (freeing the name), in one commit,
-//!   which CP-019's §3.6.1 coupling check requires anyway.
+//!   which CP-019's §3.6.1 coupling check requires anyway. (S4.19 metering-on follow-up) The same commit folds one page
+//!   of the bucket's unfolded UsageDelta `0x64` rows into its shard 0 and deletes them (`usage_deltas::fold_bucket_in`).
 //!
 //! **Out of scope:** the BucketIdTombstone `0x04`, the `Deleting` → `Tombstoned` step and the reclaim of the bucket's
 //! stripes and policy document (SEAM-03 §3.20) come later; a `Deleting` bucket keeps those records.
@@ -762,6 +763,15 @@ pub(crate) async fn stage_delete<T: BucketAdminTxn>(
         }
         None => return Err(integrity("an Active bucket has no name entry")),
     }
+    // SEAM-21 INV-ADM-03: (S4.19 metering-on follow-up) the emptied bucket's unfolded UsageDelta 0x64 rows (one page) fold
+    // into its shard 0 and are deleted in this commit, so its usage stays shards + deltas (exactly 0 once counted) with
+    // no delta row left behind; any past the page are folded by storage's background fold
+    nv_stx_metadata::usage_deltas::fold_bucket_in(
+        txn,
+        req.bucket,
+        nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+    )
+    .await?;
     let mut deleting = current.record.clone();
     deleting.state = BucketState::Deleting as i32;
     keeps_lock(&current.record, &deleting)?;

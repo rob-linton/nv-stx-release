@@ -115,13 +115,10 @@ use nv_stx_metadata::value::{
 use nv_stx_types::generation::NamespaceEpoch;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
-#[cfg(any(test, feature = "test-doubles", feature = "bed-config-source"))]
-use tikv_client::Transaction;
-use tikv_client::{CheckLevel, TimestampExt, TransactionClient, TransactionOptions};
+use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
 
-/// The most IndexDefinition rewrites one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`];
-/// inside SEAM-03's 256 mutations, INV-MD-08).
-#[cfg(feature = "bed-config-source")]
+/// The most keys one start-time transaction holds (the bed's `TikvAuthority::bed_rewrite_index_definitions` and every
+/// build's [`TikvAuthority::register_outbox_consumer`]; inside SEAM-03's 256 mutations, INV-MD-08).
 pub const START_REWRITE_BATCH: usize = 128;
 
 /// One transaction's part of [`TikvAuthority::bed_rewrite_index_definitions`]: each key of `chunk` read locked, judged
@@ -173,9 +170,8 @@ async fn rewrite_chunk(
     Ok(n)
 }
 
-/// One transaction's part of [`TikvAuthority::bed_register_outbox_consumer`]: each consumer row of `chunk` read
+/// One transaction's part of [`TikvAuthority::register_outbox_consumer`]: each consumer row of `chunk` read
 /// locked and judged by `consumer_registration`; an absent one is written at revision 1. Returns how many it wrote.
-#[cfg(feature = "bed-config-source")]
 async fn register_chunk(
     txn: &mut Transaction,
     scope: &NamespaceScope,
@@ -4136,10 +4132,11 @@ impl TikvAuthority {
         Ok(rewritten)
     }
 
-    /// BED ONLY (WP-D3-02 task 2): registers `consumer_id` for `classes` in every outbox partition of `scope`
-    /// (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A storage node runs it once at
-    /// its start, beside [`Self::bed_rewrite_index_definitions`], for the consumers whose events must be retained before
-    /// their reader first runs (`cp023.metering`). The rule is `nv_stx_metadata::authority::consumer_registration`, the
+    /// WP-D3-02 task 2 (every build since S4.19): registers `consumer_id` for `classes` in every outbox partition of
+    /// `scope` (OutboxConsumer `0x72`, one row per partition), and returns how many rows it wrote. A storage node runs it
+    /// once at its start, before it serves (a bed node beside `bed_rewrite_index_definitions`, a product node for the
+    /// signed catalog's namespaces), for the consumers whose events must be retained before their reader first runs
+    /// (`cp023.metering`). The rule is `nv_stx_metadata::authority::consumer_registration`, the
     /// one `GuardedTxn::register_outbox_consumer` applies: an absent row is written at revision 1 (cursor 0, fence 1), a
     /// row of the same classes is kept (its cursor and fence are never reset), a row of other classes is `MD_CONFLICT`.
     /// The rows commit in pessimistic transactions of at most [`START_REWRITE_BATCH`] keys (INV-MD-08), each read locked
@@ -4149,8 +4146,7 @@ impl TikvAuthority {
     /// # Errors
     /// The key codec's refusal of `scope` or `consumer_id`; `MD_CONFLICT`; `MD_VALUE_MALFORMED` for a row that does not
     /// decode; the broker lease's refusal; the metadata store's.
-    #[cfg(feature = "bed-config-source")]
-    pub async fn bed_register_outbox_consumer(
+    pub async fn register_outbox_consumer(
         &self,
         scope: &NamespaceScope,
         consumer_id: &str,
