@@ -18,10 +18,13 @@ pub struct IngressGroupKey {
     pub group: IngressGroupId,
 }
 
-/// Whether `scope` is an `IngressGroups` scope: infrastructure domain, no tenant, no namespace.
+/// Whether `scope` is an `IngressGroups` scope (or, S5.8 slice 2, an `IngressGroupsWrite` scope): infrastructure
+/// domain, no tenant, no namespace.
 fn ingress_scope(scope: &MetadataScope) -> bool {
-    scope.purpose == ScopePurpose::IngressGroups
-        && scope.domain == DomainClass::Infrastructure
+    matches!(
+        scope.purpose,
+        ScopePurpose::IngressGroups | ScopePurpose::IngressGroupsWrite
+    ) && scope.domain == DomainClass::Infrastructure
         && scope.tenant.is_none()
         && scope.namespace.is_none()
 }
