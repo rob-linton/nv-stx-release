@@ -282,7 +282,7 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
             ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
-            // SEAM-14 §3.9 row 1 / [ARCH] ADMIN §2 L87; nv-stx7 ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas
+            // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
         ],
         never_combined_with: &[],
