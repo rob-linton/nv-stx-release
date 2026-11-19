@@ -732,14 +732,13 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
 
 /// S6.24 slice 2 (SEAM-05 owner, V2 (2)), over the real membership pass (`renew_and_join` -> the windowless pass and
 /// the demotion hook, wired as `serve.rs` wires it). X starts as its catalog's single holder and lifts a bucket
-/// changed to Enabled at run time (in a build that answers Enabled one-sync). PRESERVE: X's own passes while alone keep
+/// changed to Enabled at run time. PRESERVE: X's own passes while alone keep
 /// the lift. DENY: once Y joins the record, X's next pass puts the lifted bucket back on two-sync (listed again, not
 /// only refused by the lease), and no later change lifts until the next start.
 #[test]
 fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
     use super::bench_ack::{BenchAck, OneSyncFallback, versioning_drain};
     use nv_stx_metadata::records::policy_state::Versioning;
-    let lifts = cfg!(feature = "bed-config-source");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -784,11 +783,15 @@ fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
     let _ = renew_and_join(&xl, &xr, Some(&xj));
     assert!(xl.held_for_ack(), "X holds its lease");
     // the bucket changed to Enabled at run time, its commit known: lifted
-    assert_eq!(change(&xa).lift(Versioning::Enabled), lifts);
-    assert_eq!(xa.two_sync_listed(b), !lifts);
+    assert!(change(&xa).lift(Versioning::Enabled), "X alone: lifted");
+    assert!(!xa.two_sync_listed(b));
+    let t = xa
+        .admit(b, b"k")
+        .expect("X alone answers the lifted bucket one-sync");
+    xa.finish(&t);
     // PRESERVE: X's pass while alone keeps the lift
     let _ = renew_and_join(&xl, &xr, Some(&xj));
-    assert_eq!(xa.two_sync_listed(b), !lifts, "a lone pass demoted");
+    assert!(!xa.two_sync_listed(b), "a lone pass demoted");
     // Y joins; X's next pass reads the record that names Y
     let (_ya, yl, yj, yr) = node(y, 8);
     let _ = renew_and_join(&yl, &yr, Some(&yj));

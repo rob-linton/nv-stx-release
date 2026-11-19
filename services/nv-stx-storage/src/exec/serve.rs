@@ -7215,7 +7215,7 @@ impl<S: ExecSource> SessionExec<S> {
             ack.fell_back();
             return two_sync();
         }
-        // S6.24 slice 1 (XO ruling R0): an Enabled bucket's PUTs keep one-sync on a bed build, its Completes do not (a
+        // S6.24: an Enabled bucket's PUTs keep one-sync on a single holder, its Completes do not (a
         // one-sync Complete names no version); decided before anything is written
         if ack.puts_only(bucket) {
             ack.fell_back();

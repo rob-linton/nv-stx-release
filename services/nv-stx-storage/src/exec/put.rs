@@ -270,8 +270,8 @@ pub(super) fn version_policy()
 
 /// S6.24 slice 1: the versioning a one-sync PUT is answered under, decided at its `T` on `state`, the bucket's stored
 /// `versioning` in its permit view (`0`: no active bucket, which the permit then refuses as before). An Unversioned
-/// bucket takes the unversioned row, unchanged; a state [`super::bench_ack::enabled_one_sync`] admits (Enabled, bed builds
-/// only) takes the bound provider's `on_publish` (the decision its background publication makes again on the same
+/// bucket takes the unversioned row, unchanged; a state [`super::bench_ack::enabled_one_sync`] admits (Enabled, every
+/// data-path build since S6.24 slice 2) takes the bound provider's `on_publish` (the decision its background publication makes again on the same
 /// state); `None` sends the PUT to two-sync: any other state, or no provider able to decide.
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) fn early_disposition(
@@ -2648,7 +2648,7 @@ pub(crate) enum Early {
     /// after its publication (whose G11 judges the default rule).
     LockEnabled,
     /// S6.24 slice 1: the permit view (at this PUT's `T`) holds a bucket versioning this build does not answer one-sync
-    /// (`bench_ack::enabled_one_sync`: Suspended always, Enabled outside bed builds, or no bound provider): nothing was
+    /// (`bench_ack::enabled_one_sync`: Suspended always, or no bound provider): nothing was
     /// prepared or published, and the PUT takes the two-sync path, answered after its publication.
     Versioned,
 }
@@ -3608,7 +3608,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // from here metadata may reference the records: the stream's segments are kept whatever the outcome
         self.publish_began = true;
         // a PUT is answered before its publication only in a bucket that is not two-sync: an Unversioned one, whose
-        // answer names no version, or (S6.24 slice 1, XO ruling R0, bed builds only) an Enabled one, whose answer names
+        // answer names no version, or (S6.24, single holder, every data-path build) an Enabled one, whose answer names
         // the version ID its disposition at T gives it, the generation's token, which its publication commits (a
         // versioning change makes the bucket two-sync and drains it before it commits, so the state does not move)
         // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)

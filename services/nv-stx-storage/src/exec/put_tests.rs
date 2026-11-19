@@ -6388,21 +6388,19 @@ mod bed_rerun {
                 assert_eq!((held_n, published, seen), (0, true, 1));
             }
 
-            /// S6.24 slice 1, XO ruling R0 (ALLOW/DENY; run plain AND with `bed-config-source`). The permit view at the
-            /// PUT's `T` reads its bucket's versioning (real CP-019 reads of the BucketRecord):
-            /// - ALLOW, bed build: an Enabled bucket's PUT is answered one-sync (before its publication, published in the
+            /// S6.24 (slice 1's rule, flipped by slice 2's gate: ALLOW/DENY in every data-path build). The permit view at
+            /// the PUT's `T` reads its bucket's versioning (real CP-019 reads of the BucketRecord):
+            /// - ALLOW: an Enabled bucket's PUT is answered one-sync (before its publication, published in the
             ///   background) and its answer names its own version ID (the generation's token);
-            /// - DENY, product/default/generic build: the same PUT takes two-sync (published before its answer, counted);
-            /// - DENY, both builds: a Suspended bucket's PUT takes two-sync;
-            /// - PRESERVE, both builds: an Unversioned bucket's PUT is one-sync and names no version, as before.
+            /// - DENY: a Suspended bucket's PUT takes two-sync (published before its answer, counted);
+            /// - PRESERVE: an Unversioned bucket's PUT is one-sync and names no version, as before.
             #[test]
-            fn s624_r0_an_enabled_buckets_put_is_one_sync_on_a_bed_build_only() {
+            fn s624_an_enabled_buckets_put_is_one_sync_in_every_build() {
                 use crate::exec::tests::bed_view;
                 use nv_stx_metadata::records::policy_state::Versioning;
-                let bed = cfg!(feature = "bed-config-source");
                 for (v, one_sync) in [
                     (Versioning::Unversioned, true),
-                    (Versioning::Enabled, bed),
+                    (Versioning::Enabled, true),
                     (Versioning::Suspended, false),
                 ] {
                     let rt = runtime();
@@ -6429,7 +6427,7 @@ mod bed_rerun {
                         assert_eq!(
                             (held.seen().len(), sync.count()),
                             (1, 0),
-                            "{v:?} (bed {bed}): answered early, published in the background"
+                            "{v:?}: answered early, published in the background"
                         );
                         assert_eq!(ack.versioned_two_sync_count(), 0, "{v:?}");
                         let want = if v == Versioning::Unversioned {
@@ -6445,14 +6443,14 @@ mod bed_rerun {
                         assert_eq!(
                             (held.seen().len(), sync.count()),
                             (0, 1),
-                            "{v:?} (bed {bed}): two-sync, published before its answer"
+                            "{v:?}: two-sync, published before its answer"
                         );
                         assert_eq!(ack.versioned_two_sync_count(), 1, "{v:?}: counted");
                     }
                 }
             }
 
-            /// S6.24 slice 1 (bed build), over the REAL publication ([`Outbox`]: object-io's `publication::publish` over
+            /// S6.24 slice 1, over the REAL publication ([`Outbox`]: object-io's `publication::publish` over
             /// the in-memory metadata store, the bucket's record Enabled there and in the permit view, the reference
             /// version-lifecycle provider installed). SEAM-05 owner condition on (b): the version ID answered at the ack is
             /// EXACTLY the version its publication commits, never re-minted.
@@ -6464,7 +6462,6 @@ mod bed_rerun {
             /// - (ii) a third PUT C answers V, then crashes before its publication (held, never published); the start's
             ///   replay of the carriers publishes exactly V (the row's ID equals V, GET by V finds it), settles A by its
             ///   Committed marker under the newer head (never Superseded, never published twice) and finds B current.
-            #[cfg(feature = "bed-config-source")]
             #[test]
             fn s624_versioned_one_sync_puts_answer_the_version_their_publication_and_replay_commit()
             {
@@ -6478,7 +6475,6 @@ mod bed_rerun {
             /// slice-1 test: both answered one-sync (nothing published before its answer), each with its own version ID,
             /// both versions kept (B latest, A noncurrent), each readable by its version ID, and the crash replay of a
             /// third publishes exactly the version it answered.
-            #[cfg(feature = "bed-config-source")]
             #[test]
             fn s624_slice2_a_bucket_changed_to_enabled_at_run_time_answers_its_puts_one_sync_and_keeps_every_version()
              {
@@ -6487,7 +6483,6 @@ mod bed_rerun {
 
             /// The body of the two S6.24 tests above; `changed`: the bucket starts Unversioned and is changed to Enabled
             /// at run time (slice 2) rather than read Enabled at the start (slice 1).
-            #[cfg(feature = "bed-config-source")]
             fn s624_versioned_one_sync_case(changed: bool) {
                 use nv_stx_kernel::authority::{LiveNamespace, LocalService};
                 use nv_stx_metadata::authority::{

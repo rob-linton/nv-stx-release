@@ -137,7 +137,7 @@ struct State {
     /// S6.19 (automatic fallback, §9.12.4 item 2): the buckets whose PUTs take two-sync (versioned at the start's read;
     /// option (A)'s replay rule serves unversioned buckets only until S6.24).
     two_sync_buckets: HashSet<BucketId>,
-    /// S6.24 slice 1 (XO ruling R0, bed builds only): the Enabled buckets whose PUTs keep one-sync at this start
+    /// S6.24 slice 1 (every data-path build since slice 2's gate flip): the Enabled buckets whose PUTs keep one-sync at this start
     /// ([`versioning_split`]), and (slice 2) those [`VersioningChange::lift`] lifted; their Completes take two-sync
     /// ([`BenchAck::puts_only`]): a one-sync Complete names no version. A membership demotion lists each two-sync
     /// again ([`BenchAck::demote_lifted`]).
@@ -946,7 +946,7 @@ pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<Bucket
 }
 
 /// S6.24 slice 1: [`versioned_buckets`]'s read split in two: the buckets whose PUTs take two-sync, and the Enabled
-/// buckets whose PUTs keep one-sync ([`enabled_one_sync`]; always empty outside `bed-config-source` builds). Every
+/// buckets whose PUTs keep one-sync ([`enabled_one_sync`]). Every
 /// bucket that is not Unversioned must parse, whichever list it goes to; `None` otherwise (fail-safe, as before).
 pub(crate) fn versioning_split(
     buckets: &[(Vec<u8>, i32)],
@@ -970,21 +970,13 @@ pub(crate) fn versioning_split(
     Some((two_sync, puts_only))
 }
 
-/// S6.24 slice 1: whether a PUT of a bucket whose stored versioning is `state` (not Unversioned) may be answered
-/// one-sync. XO ruling R0 (17 November 2026): versioned one-sync stays off product until S6.26's 1-node versioned row is
-/// green, so only a `bed-config-source` build answers an Enabled bucket's PUT one-sync; Suspended (and anything else)
-/// takes two-sync in every build, and product, default and generic builds keep Enabled on two-sync.
+/// S6.24: whether a PUT of a bucket whose stored versioning is `state` (not Unversioned) may be answered one-sync.
+/// Slice 2's gate flip (XO R0 kept: it merges only once S6.26's 1-node versioned case is green): Enabled in every
+/// data-path build (bed, product, default and generic), where the single-holder rule holds (a multi-holder start keeps
+/// Enabled two-sync, [`OneSyncFallback::read_versioning`], and a membership change demotes it,
+/// [`BenchAck::demote_lifted`]); Suspended (and anything else) takes two-sync in every build.
 pub(crate) fn enabled_one_sync(state: i32) -> bool {
-    // S6.24 R0 (XO, 17 Nov 2026): bed-only until S6.26's 1-node versioned row is green; product enable is its own PR
-    #[cfg(feature = "bed-config-source")]
-    {
-        state == nv_stx_metadata::records::policy_state::Versioning::Enabled as i32
-    }
-    #[cfg(not(feature = "bed-config-source"))]
-    {
-        let _ = state;
-        false
-    }
+    state == nv_stx_metadata::records::policy_state::Versioning::Enabled as i32
 }
 
 /// S6.19 (automatic fallback, MASTER_PLAN §9.12.4 item 2): where option (A)'s one-sync cannot serve safely yet. Never a
@@ -997,8 +989,8 @@ pub(crate) struct OneSyncFallback {
     pub(crate) process: Option<String>,
     /// The PUTs of these (versioned) buckets take two-sync.
     pub(crate) buckets: Vec<BucketId>,
-    /// S6.24 slice 1 (XO ruling R0, bed builds only): these Enabled buckets' PUTs keep one-sync; their Completes take
-    /// two-sync ([`BenchAck::puts_only`]). Always empty outside `bed-config-source` builds, and empty when `holders`
+    /// S6.24 slice 1 (every data-path build since slice 2's gate flip): these Enabled buckets' PUTs keep one-sync; their
+    /// Completes take two-sync ([`BenchAck::puts_only`]). Empty when `holders`
     /// names more than one storage node ([`Self::multi_holder`]).
     pub(crate) puts_only: Vec<BucketId>,
     /// More than one storage node in `holders[]` ([`Self::of_holders`]). S6.24 slice 1 is single-node only (XO,
@@ -1535,12 +1527,12 @@ impl BenchAck {
         }
     }
 
-    /// S6.24 slice 1 (XO ruling R0, bed builds only): `bucket` is Enabled and its PUTs keep one-sync, versioned at
+    /// S6.24 slice 1 (every data-path build since slice 2's gate flip): `bucket` is Enabled and its PUTs keep one-sync, versioned at
     /// their `T`; its Completes take two-sync ([`Self::puts_only`]).
     pub(crate) fn puts_only_bucket(&self, bucket: BucketId) {
         if self.lock().puts_only.insert(bucket) {
             tracing::info!(
-                "S6.24: an Enabled bucket's PUTs keep one-sync (bed build); its Completes take two-sync"
+                "S6.24: an Enabled bucket's PUTs keep one-sync (single holder); its Completes take two-sync"
             );
         }
     }
