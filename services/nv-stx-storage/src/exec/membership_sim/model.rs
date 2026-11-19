@@ -1329,6 +1329,7 @@ impl World {
             // the sim drains nobody
             pending: None,
             windowless: None,
+            demote: None,
         };
         // S6.23 M4: the window's barrier waits on the membership while this process is Joining
         if self.cfg.m4_gate {

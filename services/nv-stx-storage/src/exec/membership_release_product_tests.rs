@@ -203,6 +203,7 @@ fn product_join(store: &Arc<Store>) -> Join {
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
         pending: None,
         windowless: None,
+        demote: None,
     }
 }
 

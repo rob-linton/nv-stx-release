@@ -136,6 +136,7 @@ fn product_join(port: &Arc<Map>) -> Join {
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
         pending: None,
         windowless: None,
+        demote: None,
     }
 }
 
@@ -682,12 +683,12 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
                 weak.upgrade()
                     .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
             }),
-            demote: super::bench_ack::demote_hook(&ack),
         });
         ack.set_windowless(Arc::clone(&w));
         let join = Join {
             pending: Some(Arc::new(move || a.pending_all())),
             windowless: Some(w),
+            demote: Some(super::bench_ack::demote_hook(&ack)),
             create: true,
             ..product_join(&map)
         };
@@ -731,10 +732,12 @@ fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after(
 }
 
 /// S6.24 slice 2 (SEAM-05 owner, V2 (2)), over the real membership pass (`renew_and_join` -> the windowless pass and
-/// the demotion hook, wired as `serve.rs` wires it). X starts as its catalog's single holder and lifts a bucket
-/// changed to Enabled at run time. PRESERVE: X's own passes while alone keep
-/// the lift. DENY: once Y joins the record, X's next pass puts the lifted bucket back on two-sync (listed again, not
-/// only refused by the lease), and no later change lifts until the next start.
+/// the demotion hook, wired as `exec::serve`'s `start_lease` wires it: `Join::demote`, the one source). X starts as
+/// its catalog's single holder and lifts a bucket changed to Enabled at run time. PRESERVE: X's own passes while alone
+/// keep the lift and never call the demotion. DENY: once Y joins the record, X's next pass puts the lifted bucket back
+/// on two-sync (listed again, not only refused by the lease) with one WARN, and no later change lifts until the next
+/// start. EXACTLY ONCE: each pass calls the demotion once (no second path), and later passes move nothing and log
+/// nothing.
 #[test]
 fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
     use super::bench_ack::{BenchAck, OneSyncFallback, versioning_drain};
@@ -759,12 +762,12 @@ fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
                 weak.upgrade()
                     .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
             }),
-            demote: super::bench_ack::demote_hook(&ack),
         });
         ack.set_windowless(Arc::clone(&w));
         let join = Join {
             pending: Some(Arc::new(move || a.pending_all())),
             windowless: Some(w),
+            demote: Some(super::bench_ack::demote_hook(&ack)),
             create: true,
             ..product_join(&map)
         };
@@ -777,8 +780,26 @@ fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
             .unwrap()
             .expect("a change to hold")
     };
-    // X: a single-holder start (its catalog's fallback), joined alone
+    // X: a single-holder start (its catalog's fallback), joined alone; its demotion hook counted
     let (xa, xl, xj, xr) = node(x, 7);
+    let calls = Arc::new(AtomicU64::new(0));
+    let hook = xj.demote.clone().expect("the start's demotion hook");
+    let c = Arc::clone(&calls);
+    let xj = Join {
+        demote: Some(Arc::new(move |why: &str| {
+            c.fetch_add(1, Ordering::SeqCst);
+            hook(why);
+        })),
+        ..xj
+    };
+    let warns = |text: &str| {
+        text.lines()
+            .filter(|l| {
+                l.starts_with("WARN ")
+                    && l.contains("S6.24: the Enabled buckets whose PUTs kept one-sync")
+            })
+            .count()
+    };
     OneSyncFallback::default().apply(&xa);
     let _ = renew_and_join(&xl, &xr, Some(&xj));
     assert!(xl.held_for_ack(), "X holds its lease");
@@ -792,14 +813,39 @@ fn s624_slice2_a_join_puts_a_bucket_lifted_at_run_time_back_on_two_sync() {
     // PRESERVE: X's pass while alone keeps the lift
     let _ = renew_and_join(&xl, &xr, Some(&xj));
     assert!(!xa.two_sync_listed(b), "a lone pass demoted");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a lone pass called the demotion"
+    );
     // Y joins; X's next pass reads the record that names Y
     let (_ya, yl, yj, yr) = node(y, 8);
     let _ = renew_and_join(&yl, &yr, Some(&yj));
     assert!(yl.joined(), "Y joined");
-    let _ = renew_and_join(&xl, &xr, Some(&xj));
-    // DENY: the lifted bucket is listed two-sync again, and no later change lifts
+    let ((), text) = super::tests::captured(|| {
+        let _ = renew_and_join(&xl, &xr, Some(&xj));
+    });
+    // DENY: the lifted bucket is listed two-sync again, once, and no later change lifts
     assert!(xa.two_sync_listed(b), "still lifted after Y joined");
     assert!(xa.admit(b, b"k").is_none());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "one demotion call per pass"
+    );
+    assert_eq!(warns(&text), 1, "one demotion WARN: {text}");
+    // EXACTLY ONCE: later passes call the hook once each and move or log nothing
+    let ((), text) = super::tests::captured(|| {
+        let _ = renew_and_join(&xl, &xr, Some(&xj));
+        let _ = renew_and_join(&xl, &xr, Some(&xj));
+    });
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "one demotion call per pass"
+    );
+    assert_eq!(warns(&text), 0, "a pass re-demoted: {text}");
+    assert!(xa.two_sync_listed(b));
     assert!(
         !change(&xa).lift(Versioning::Enabled),
         "a lift after the membership grew"
@@ -880,13 +926,13 @@ fn product_node_on(
             weak.upgrade()
                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
         }),
-        demote: super::bench_ack::demote_hook(&ack),
     });
     ack.set_windowless(Arc::clone(&w));
     let a = Arc::clone(&ack);
     let join = Join {
         pending: Some(Arc::new(move || a.pending_all())),
         windowless: Some(w),
+        demote: Some(super::bench_ack::demote_hook(&ack)),
         create: true,
         ..product_join(map)
     };

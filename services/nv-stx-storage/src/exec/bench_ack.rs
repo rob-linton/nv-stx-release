@@ -2879,9 +2879,9 @@ pub(crate) fn kept_floor_status() -> String {
     )
 }
 
-/// S6.24 slice 2: the membership pass's demotion hook for `ack` (`membership::Windowless::demote`): a weak reference,
+/// S6.24 slice 2: the membership pass's demotion hook for `ack` (`membership::Join::demote`): a weak reference,
 /// so the pass never keeps the `BenchAck` alive.
-pub(crate) fn demote_hook(ack: &Arc<BenchAck>) -> Arc<dyn Fn(&str) + Send + Sync> {
+pub(crate) fn demote_hook(ack: &Arc<BenchAck>) -> super::membership::DemoteHook {
     let weak = Arc::downgrade(ack);
     Arc::new(move |why: &str| {
         if let Some(a) = weak.upgrade() {

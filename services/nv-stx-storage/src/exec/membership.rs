@@ -179,6 +179,12 @@ pub(crate) struct Join {
     /// another member appears ([`windowless_pass`]) and gate its META reads on the others' flags ([`PeerGate`]). `None`
     /// (a bed, whose every node keeps a window): none of it, and the flag is never set.
     pub(crate) windowless: Option<Arc<Windowless>>,
+    /// S6.24 slice 2 (SEAM-05 owner, V2 (2)): called once per pass, with the reason, at every pass that finds the
+    /// membership past the start's single holder (another member that may hold an ack, this node draining or its
+    /// one-sync off): `BenchAck::demote_lifted` through `bench_ack::demote_hook`, so each Enabled bucket kept one-sync
+    /// (read at the start or lifted at run time) takes two-sync again until the next start. Set on a bed and a product
+    /// start alike (the one demotion source); `None` (tests, the sim): no demotion.
+    pub(crate) demote: Option<DemoteHook>,
 }
 
 /// SKEW-STALE-READ: whether this node's META reads may be served, as far as other members' windowless acks go.
@@ -268,10 +274,6 @@ pub(crate) struct Windowless {
     /// (`BenchAck::pending_all` 0 and `!replay_pending`); with #2997's held carriers, their HeldKeyMarker rows committed
     /// too (not on main yet). Read only after the demotion took effect.
     pub(crate) settled: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// S6.24 slice 2 (SEAM-05 owner, V2 (2)): called with the reason at every pass that finds the membership past the
-    /// start's single holder (`BenchAck::demote_lifted`, through `bench_ack::demote_hook`): each bucket lifted at run
-    /// time takes two-sync again until the next start.
-    pub(crate) demote: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl core::fmt::Debug for Windowless {
@@ -319,6 +321,9 @@ pub(crate) fn has_other_ack_member(rec: &ClusterMembership, own: NodeId) -> bool
 /// S6.23 M9-2b: a source of this process's unpublished one-sync acks ([`Join::pending`]).
 pub(crate) type PendingCount = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// S6.24 slice 2: the membership pass's demotion, called with its reason ([`Join::demote`]).
+pub(crate) type DemoteHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 impl core::fmt::Debug for Join {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Join")
@@ -326,6 +331,7 @@ impl core::fmt::Debug for Join {
             .field("empty", &self.empty)
             .field("create", &self.create)
             .field("windowless", &self.windowless.is_some())
+            .field("demote", &self.demote.is_some())
             .finish_non_exhaustive()
     }
 }

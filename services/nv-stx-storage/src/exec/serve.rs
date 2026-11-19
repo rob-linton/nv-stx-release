@@ -1687,6 +1687,9 @@ impl<S: ExecSource> ExecHost<S> {
             }),
             // SKEW-STALE-READ: a product start's gate and settled check (set on the BenchAck before any read)
             windowless: bench.windowless(),
+            // S6.24 slice 2: a membership change past the start's single holder demotes the Enabled buckets kept
+            // one-sync, on a bed and a product start alike (the pass's one demotion source)
+            demote: Some(super::bench_ack::demote_hook(bench)),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(

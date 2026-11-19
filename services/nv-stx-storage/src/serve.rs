@@ -1118,8 +1118,6 @@ pub(crate) async fn product_prestart(
                             weak.upgrade()
                                 .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
                         }),
-                        // S6.24 slice 2: a membership change re-demotes the buckets lifted at run time
-                        demote: crate::exec::bench_ack::demote_hook(ack),
                     }));
                     // the META host's ResolveRead and listing wait for this process's background publications
                     host.set_bench(Arc::clone(ack));
