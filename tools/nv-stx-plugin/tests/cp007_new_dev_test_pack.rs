@@ -128,8 +128,8 @@ fn cp007_runs_new_dev_test_and_pack_check() {
     assert_eq!(j["outcome"], "Pass", "{j}");
     let host = &j["suites"][0];
     assert_eq!(host["assertions"]["build"], "passed", "{j}");
-    // CP-007's own unit tests: 16 in main.rs (both answers of each hook) and 5 in schema.rs
-    assert_eq!(host["tests_passed"], 21, "{j}");
+    // CP-007's own unit tests: 19 in main.rs (both answers of each hook, and its settings) and 5 in schema.rs
+    assert_eq!(host["tests_passed"], 24, "{j}");
 
     // 4. pack --check: the extension manifest derives, and its entry is the binary cargo builds for the package
     let (code, out, err) = tool(&["pack", "--dir", CP007, "--check"]);
