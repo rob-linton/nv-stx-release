@@ -687,7 +687,12 @@ fn captured_log<T>(f: impl FnOnce() -> T) -> (T, String) {
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
-    let out = tracing::subscriber::with_default(sub, f);
+    // another test thread may first reach a callsite with no subscriber and cache it as never enabled: re-ask every
+    // callsite once this subscriber is the default, so its WARNs are seen whatever ran first
+    let out = tracing::subscriber::with_default(sub, || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     (out, text)
 }
