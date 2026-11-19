@@ -47,10 +47,12 @@ const DISCARD_ALLOWED: [&str; 2] = [
 ];
 /// Test clock (a): the SCC operation's name, written only by storage's handler and the agent's re-entry client.
 const OPERATION: &str = concat!("\"system.time.test_clock", "_frontier\"");
-/// The paths allowed to name [`OPERATION`].
-const OPERATION_ALLOWED: [&str; 2] = [
+/// The paths allowed to name [`OPERATION`]. Test clock (c)'s script tests name it only as a wrong operation the
+/// script op must refuse (one test file, not the handler).
+const OPERATION_ALLOWED: [&str; 3] = [
     "services/nv-stx-storage/src/scc_metadata/test_clock_frontier",
     "services/nv-stx-agent/src/devmode/test_clock",
+    "services/nv-stx-storage/src/scc_metadata/test_clock_script/tests.rs",
 ];
 /// SEAM-06 §3.15.5 (nv-stx5's ruling of 20 November 2026): the operator's TimePolicy change, named only by CP-019 and
 /// storage's `metadata.time_policy.put` handler.
