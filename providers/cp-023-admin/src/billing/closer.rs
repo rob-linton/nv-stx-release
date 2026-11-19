@@ -481,10 +481,11 @@ fn close_pass(
     Ok(())
 }
 
+/// A stored closer cursor and its revision.
+type StoredCloser = Option<(CloserCursor, u64)>;
+
 /// The closer cursor's whole key, its stored value and revision.
-fn read_closer_cursor(
-    ns: &NamespaceRun<'_>,
-) -> Result<(Vec<u8>, Option<(CloserCursor, u64)>), Halt> {
+fn read_closer_cursor(ns: &NamespaceRun<'_>) -> Result<(Vec<u8>, StoredCloser), Halt> {
     let key = ns.cursor_key(&CursorKey::Closer)?;
     let row = ns
         .point_read(FAMILY_CURSOR, std::slice::from_ref(&key))?
