@@ -510,8 +510,9 @@ pub(crate) struct MemTxn<'a> {
     typed: Vec<(Vec<u8>, &'static str)>,
     /// Events this transaction emitted, typed (the sealer's `outbox_after` reads this map), added to it at commit.
     emitted: Vec<(OutboxEventKey, OutboxEvent)>,
-    /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it.
-    gate: ScopeGate,
+    /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked as CP-019 asks it. Boxed so the test
+    /// futures that hold a double's transaction do not grow with the gate (clippy large_futures in the drive tests).
+    gate: Box<ScopeGate>,
     id: u64,
     hold: Hold<'a>,
 }
@@ -545,7 +546,7 @@ impl MetadataAuthority for Mem {
             writes: vec![],
             locked: false,
             typed: vec![],
-            gate,
+            gate: Box::new(gate),
             emitted: vec![],
             id,
             hold: Hold {
@@ -753,6 +754,22 @@ impl GuardedTxn for MemTxn<'_> {
                 partition: p,
                 commit_order: next,
             });
+        }
+        // (S3.7 task 4a) the partition head as CP-019's emit_all reads it and moves it by compare-and-set, asked of the
+        // purpose's gate only: the double keeps no head row, but a gated scope judges the head write as it would there
+        if failed.is_none()
+            && let Some(p) = out.first().map(|o| o.partition)
+        {
+            use nv_stx_metadata::authority::OutboxPartitionHeadKey;
+            use nv_stx_metadata::records::outbox::OutboxPartitionHead;
+            let head = OutboxPartitionHeadKey { partition: p }
+                .encode(&self.scope)
+                .and_then(|k| {
+                    self.gate.get::<OutboxPartitionHead>(&k)?;
+                    self.gate
+                        .put(&k, &OutboxPartitionHead::default(), Some(None))
+                });
+            failed = head.err();
         }
         async move { failed.map_or(Ok(out), Err) }
     }
