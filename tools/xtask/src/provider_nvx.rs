@@ -424,6 +424,9 @@ pub fn extension(inst: &Instance, bin: &str, inventory: &[u8]) -> Result<Extensi
         upgrade_guidance: None,
         // a product service emits no plugin metrics (WP-D2-02 slice 7's `metrics[]` is for plugins)
         metrics: None,
+        // S4.20 P1b-2b: no provider release declares a host tick yet (CP-023's is P1b-3)
+        tick_s: None,
+        tick_capabilities: None,
         extensions: None,
     };
     // the shape V3 checks at step 3, so a field change here that breaks the schema fails at packaging

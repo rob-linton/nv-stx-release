@@ -365,6 +365,9 @@ fn derive(
         },
         integration: None,
         upgrade_guidance: None,
+        // S4.20 P1b-2b: a bucket plugin is never ticked by the host (V10 refuses tick_s on one)
+        tick_s: None,
+        tick_capabilities: None,
         extensions: None,
     })
 }
