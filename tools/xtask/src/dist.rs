@@ -784,7 +784,7 @@ pub fn check_linked(bin: &str, crates: &BTreeSet<String>, layers: &Layers, f: &m
 /// Bin targets shipped as artifacts of their own, each with its own `[artifacts]` row, and the package they are a bin
 /// of: nv-stx-helper (SEAM-01 0.53) and (S4.23 task 5 L6, nv-stx's ruling of 19 November 2026, answer 6) storage's
 /// trusted worker launcher. Their linked code is checked against that row, not their package's.
-const BIN_ARTIFACTS: &[(&str, &str)] = &[
+pub(crate) const BIN_ARTIFACTS: &[(&str, &str)] = &[
     ("nv-stx-helper", "nv-stx-agent"),
     ("nv-stx-worker-launch", "nv-stx-storage"),
 ];
