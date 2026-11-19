@@ -42,7 +42,7 @@ pub use nv_stx_plugin_sdk_macros::{callback, config, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use options::{Choice, OptionsPage, OptionsQuery};
 pub use prepublish::PrePublish;
-pub use settings::ConfigError;
+pub use settings::{ConfigError, Decimal};
 pub use validate::{Finding, ValidateQuery, ValidateVerdict};
 
 use decision::{Decision, Reason};
@@ -232,5 +232,5 @@ pub mod prelude {
         PermittedMetadata, PrePublish, ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict,
         WindowContext,
     };
-    pub use crate::{Config, ConfigError, callback, config, hook};
+    pub use crate::{Config, ConfigError, Decimal, callback, config, hook};
 }

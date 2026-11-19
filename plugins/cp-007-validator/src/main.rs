@@ -14,7 +14,7 @@ mod schema;
 use nv_stx_plugin_sdk::prelude::*;
 
 /// The binding's settings (WP-D2-08 task 1; the package configuration schema `pack` writes, which the agent validates
-/// when the binding is written). Both are optional, so a binding with `{}` keeps CP-007's defaults.
+/// when the binding is written). All are optional, so a binding with `{}` keeps CP-007's defaults.
 #[config]
 pub struct Settings {
     /// `strict`: user metadata under a key the schema does not declare is unsupported content, so the gates answer
@@ -24,6 +24,27 @@ pub struct Settings {
     /// The most user metadata fields an object may carry; more is invalid content (Deny). Absent: no bound beyond S3's.
     #[config(min = 1, max = 64)]
     pub max_fields: Option<u32>,
+    /// The least share of an object's user metadata fields the schema must declare, an exact decimal from `"0"` to
+    /// `"1"` in steps of `"0.05"` (PCFG §7's golden quantum). Below it the object is invalid content (Deny): mostly
+    /// undeclared metadata is not the record the schema describes, even in `lenient` mode. Absent: no share required.
+    #[config(min = "0", max = "1", step = "0.05")]
+    pub min_valid_ratio: Option<Decimal>,
+}
+
+/// `declared / total ≥ ratio`, exactly (`declared * 10^scale ≥ mantissa * total`): never a binary float, so `0.85`
+/// of 20 fields is exactly 17. No fields meet any share.
+fn meets(ratio: &Decimal, declared: usize, total: usize) -> bool {
+    if total == 0 {
+        return true;
+    }
+    let lhs = i128::try_from(declared)
+        .ok()
+        .and_then(|d| d.checked_mul(10i128.checked_pow(ratio.scale())?));
+    let rhs = i128::try_from(total)
+        .ok()
+        .and_then(|t| t.checked_mul(ratio.mantissa()));
+    // a share the arithmetic cannot place fails closed: not met
+    matches!((lhs, rhs), (Some(l), Some(r)) if l >= r)
 }
 
 /// What CP-007 makes of one object's user metadata under its binding's settings.
@@ -39,8 +60,8 @@ enum Verdict {
 }
 
 /// The verdict on the user metadata `keys`/`get` under the binding's `settings` (canonical JSON): first the settings
-/// (unreadable ones fail closed), then the field bound, the schema ([`schema::DEFAULT`]) and, in `strict` mode, keys the
-/// schema does not declare.
+/// (unreadable ones fail closed), then the field bound, the schema ([`schema::DEFAULT`]), in `strict` mode keys the
+/// schema does not declare, then the share of declared fields (`min_valid_ratio`).
 fn judge<'a>(
     settings: &str,
     keys: impl Iterator<Item = &'a str>,
@@ -58,14 +79,21 @@ fn judge<'a>(
     if let Err(violation) = schema::check(schema::DEFAULT, get) {
         return Verdict::Invalid(violation.to_string());
     }
-    if s.mode.as_deref() == Some("strict")
-        && keys
-            .iter()
-            .any(|k| !schema::DEFAULT.iter().any(|f| f.key == *k))
-    {
+    let declared = keys
+        .iter()
+        .filter(|k| schema::DEFAULT.iter().any(|f| f.key == **k))
+        .count();
+    if s.mode.as_deref() == Some("strict") && declared < keys.len() {
         return Verdict::Unsupported(
             "user metadata: a key the schema does not declare (strict mode)".to_owned(),
         );
+    }
+    if let Some(r) = &s.min_valid_ratio
+        && !meets(r, declared, keys.len())
+    {
+        return Verdict::Invalid(format!(
+            "user metadata: fewer than {r} of the fields are declared by the schema"
+        ));
     }
     Verdict::Conforms
 }
@@ -443,7 +471,78 @@ mod author_unit_tests {
     fn unit_settings_schema_is_the_declared_subset() {
         assert_eq!(
             Settings::SCHEMA,
-            r#"{"additionalProperties":false,"properties":{"max_fields":{"maximum":64,"minimum":1,"type":"integer"},"mode":{"enum":["strict","lenient"],"maxLength":7,"type":"string"}},"type":"object"}"#
+            r#"{"additionalProperties":false,"properties":{"max_fields":{"maximum":64,"minimum":1,"type":"integer"},"min_valid_ratio":{"maxLength":4,"type":"string","x-nv-stx-exact-number":{"kind":"decimal","maximum":"1","minimum":"0","step":"0.05","step_base":"0"}},"mode":{"enum":["strict","lenient"],"maxLength":7,"type":"string"}},"type":"object"}"#
         );
+    }
+
+    /// WP-D2-08 task 1, the decimal step field: `min_valid_ratio` is read exactly (PCFG §7's golden `0.85` on a `0.05`
+    /// quantum) and bounds the share of declared user metadata fields. ALLOW at and above the share, DENY below it;
+    /// a value off the step, non-canonical or a JSON number is unreadable settings (Indeterminate, fail closed).
+    #[test]
+    fn unit_settings_min_valid_ratio_is_an_exact_share() {
+        let extra = |n: usize| -> Vec<(String, String)> {
+            (0..n)
+                .map(|i| (format!("zz-k{i}"), "zz-v".to_owned()))
+                .collect()
+        };
+        let judged_n = |settings: &str, undeclared: usize| {
+            let mut md: Vec<(String, String)> = VALID
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            md.extend(extra(undeclared));
+            let pairs: Vec<(&str, &str)> =
+                md.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            judged(settings, &pairs)
+        };
+        // ALLOW: 2 declared of 2; exactly 0.5 (2 of 4) at a share of 0.5; 2 of 3 at 0.65
+        assert_eq!(
+            judged_n(r#"{"min_valid_ratio":"0.85"}"#, 0),
+            Verdict::Conforms
+        );
+        assert_eq!(
+            judged_n(r#"{"min_valid_ratio":"0.5"}"#, 2),
+            Verdict::Conforms
+        );
+        assert_eq!(
+            judged_n(r#"{"min_valid_ratio":"0.65"}"#, 1),
+            Verdict::Conforms
+        );
+        assert_eq!(
+            judged_n(r#"{"min_valid_ratio":"0"}"#, 30),
+            Verdict::Conforms
+        );
+        // DENY: 2 of 3 is below 0.85; 2 of 5 below 0.5; the reason names the share, never a key or value
+        let below = judged_n(r#"{"min_valid_ratio":"0.85"}"#, 1);
+        assert_eq!(
+            below,
+            Verdict::Invalid(
+                "user metadata: fewer than 0.85 of the fields are declared by the schema"
+                    .to_owned()
+            )
+        );
+        assert!(!format!("{below:?}").contains("zz-"), "{below:?}");
+        assert!(matches!(
+            judged_n(r#"{"min_valid_ratio":"0.5"}"#, 3),
+            Verdict::Invalid(_)
+        ));
+        // exact: 17 of 20 meets 0.85, 16 of 20 does not
+        let r = Decimal::parse("0.85").unwrap();
+        assert!(meets(&r, 17, 20));
+        assert!(!meets(&r, 16, 20));
+        assert!(meets(&r, 0, 0));
+        // unreadable settings fail closed
+        for bad in [
+            r#"{"min_valid_ratio":"0.84"}"#,
+            r#"{"min_valid_ratio":"0.850"}"#,
+            r#"{"min_valid_ratio":"1.05"}"#,
+            r#"{"min_valid_ratio":0.85}"#,
+        ] {
+            assert_eq!(
+                judged_n(bad, 0),
+                Verdict::Unsupported("the binding's settings cannot be read".to_owned()),
+                "{bad}"
+            );
+        }
     }
 }

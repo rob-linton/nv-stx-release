@@ -4,7 +4,8 @@
 //! reads them again here, against the same constraints the macro wrote into the schema, so a value the struct cannot
 //! hold is an error the author sees, never a silent default.
 //!
-//! The form read is the `#[config]` subset: one flat JSON object whose values are strings, integers and booleans. An
+//! The form read is the `#[config]` subset: one flat JSON object whose values are strings, integers and booleans (a
+//! [`Decimal`] field is a canonical exact-number string). An
 //! unknown key, a duplicate key, a wrong type, a value outside its bounds or off its step, a missing required field, a
 //! nested value, a fraction or an exponent are each refused with the field's name and the constraint, never the value.
 //!
@@ -77,6 +78,190 @@ pub struct Rule {
     pub max: Option<i128>,
     /// `x-nv-stx-step` size; its base is `min`.
     pub step: Option<i128>,
+    /// A [`Decimal`] field's `x-nv-stx-exact-number` controls.
+    pub decimal: Option<DecimalRule>,
+}
+
+/// A [`Decimal`] field's controls as the schema states them (`x-nv-stx-exact-number` of kind `decimal`): canonical
+/// strings, the step's base being the minimum.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct DecimalRule {
+    /// `minimum` (inclusive), also the step's base.
+    pub min: &'static str,
+    /// `maximum` (inclusive).
+    pub max: &'static str,
+    /// `step`.
+    pub step: &'static str,
+}
+
+/// An exact decimal setting (PCFG §2 "Exact numeric values and increments"; SEAM-17 §3.16.4): the value of a
+/// `#[config]` field declared `Decimal` with `#[config(min = "0", max = "1", step = "0.05")]`. It travels as a
+/// canonical exact-number string (`"0.85"`), never a binary float, and every check on it is exact integer arithmetic,
+/// so `0.85` is on a `0.05` grid and `0.3` on the grid of base `0.1` and step `0.2`.
+///
+/// It holds at most [`Decimal::MAX_DIGITS`] digits; a `#[config]` field's bounds keep every value it admits within
+/// that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Decimal {
+    /// `value = mantissa / 10^scale`, canonical: no trailing zero after the point (`scale` is 0 for zero).
+    mantissa: i128,
+    scale: u32,
+}
+
+impl Decimal {
+    /// The most digits (before and after the point together) a [`Decimal`] holds.
+    pub const MAX_DIGITS: usize = 36;
+
+    /// The value of a canonical exact-number string, `-?(0|[1-9][0-9]*)(\.[0-9]*[1-9])?` and never `-0` (no exponent,
+    /// leading plus, redundant zero or negative zero), of at most [`Decimal::MAX_DIGITS`] digits; `None` otherwise.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Decimal> {
+        let (neg, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s),
+        };
+        let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+        let digits = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit());
+        if !digits(int) || (int.len() > 1 && int.starts_with('0')) {
+            return None;
+        }
+        if rest.contains('.') && (!digits(frac) || frac.ends_with('0')) {
+            return None;
+        }
+        if neg && int == "0" && frac.is_empty() {
+            return None;
+        }
+        if int.len() + frac.len() > Self::MAX_DIGITS {
+            return None;
+        }
+        let magnitude: i128 = format!("{int}{frac}").parse().ok()?;
+        Some(Decimal {
+            mantissa: if neg { -magnitude } else { magnitude },
+            scale: u32::try_from(frac.len()).ok()?,
+        })
+    }
+
+    /// `value * 10^scale()`, exactly.
+    #[must_use]
+    pub fn mantissa(&self) -> i128 {
+        self.mantissa
+    }
+
+    /// The digits after the point.
+    #[must_use]
+    pub fn scale(&self) -> u32 {
+        self.scale
+    }
+
+    /// The magnitude split at the point, the fraction on `scale` digits (`scale` ≥ [`Self::scale`]).
+    fn split(&self, scale: u32) -> (u128, u128) {
+        let m = self.mantissa.unsigned_abs();
+        let p = 10u128.pow(self.scale);
+        (m / p, (m % p) * 10u128.pow(scale - self.scale))
+    }
+
+    /// `self` on `scale` digits after the point, if that fits.
+    fn scaled(&self, scale: u32) -> Option<i128> {
+        self.mantissa
+            .checked_mul(10i128.checked_pow(scale.checked_sub(self.scale)?)?)
+    }
+
+    /// `(self - base) / size` is an integer (`x-nv-stx-step`), exactly; `false` for a size ≤ 0 or a value too large
+    /// to place.
+    #[must_use]
+    pub fn on_step(&self, base: &Decimal, size: &Decimal) -> bool {
+        // a digit finer than both the base's and the size's is never on the grid
+        let s = base.scale.max(size.scale);
+        if self.scale > s {
+            return false;
+        }
+        match (self.scaled(s), base.scaled(s), size.scaled(s)) {
+            (Some(v), Some(b), Some(z)) if z > 0 => v.checked_sub(b).is_some_and(|d| d % z == 0),
+            _ => false,
+        }
+    }
+}
+
+impl Ord for Decimal {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (a_neg, b_neg) = (self.mantissa < 0, other.mantissa < 0);
+        if a_neg != b_neg {
+            return b_neg.cmp(&a_neg);
+        }
+        // the fractions on a common scale fit: each is below 10^scale ≤ 10^MAX_DIGITS
+        let s = self.scale.max(other.scale);
+        let magnitude = self.split(s).cmp(&other.split(s));
+        if a_neg {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
+    }
+}
+
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for Decimal {
+    /// The canonical exact-number string.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (int, frac) = self.split(self.scale);
+        let sign = if self.mantissa < 0 { "-" } else { "" };
+        if self.scale == 0 {
+            write!(f, "{sign}{int}")
+        } else {
+            write!(f, "{sign}{int}.{frac:0w$}", w = self.scale as usize)
+        }
+    }
+}
+
+impl ConfigValue for Decimal {
+    fn from_value(name: &str, v: Option<Value>, rule: &Rule) -> Result<Self, ConfigError> {
+        let s = match v {
+            Some(Value::Str(s)) => s,
+            Some(_) => {
+                return Err(ConfigError::new(
+                    name,
+                    "must be a string (an exact decimal such as \"0.85\")",
+                ));
+            }
+            None => return Err(ConfigError::new(name, "required")),
+        };
+        if let Some(n) = rule.max_len
+            && u64::try_from(s.chars().count()).unwrap_or(u64::MAX) > n
+        {
+            return Err(ConfigError::new(name, "longer than its maxLength"));
+        }
+        let d = Decimal::parse(&s)
+            .ok_or_else(|| ConfigError::new(name, "not a canonical exact decimal"))?;
+        let Some(r) = rule.decimal else {
+            return Ok(d);
+        };
+        let (Some(min), Some(max), Some(step)) = (
+            Decimal::parse(r.min),
+            Decimal::parse(r.max),
+            Decimal::parse(r.step),
+        ) else {
+            return Err(ConfigError::new(
+                name,
+                "its declared controls are malformed",
+            ));
+        };
+        if d < min {
+            return Err(ConfigError::new(name, "below its minimum"));
+        }
+        if d > max {
+            return Err(ConfigError::new(name, "above its maximum"));
+        }
+        if !d.on_step(&min, &step) {
+            return Err(ConfigError::new(name, "not on its step"));
+        }
+        Ok(d)
+    }
 }
 
 /// A type one `#[config]` field may have.
@@ -393,6 +578,7 @@ mod tests {
         min: None,
         max: None,
         step: None,
+        decimal: None,
     };
     const COUNT: Rule = Rule {
         max_len: None,
@@ -400,6 +586,7 @@ mod tests {
         min: Some(1),
         max: Some(64),
         step: None,
+        decimal: None,
     };
     const STEPPED: Rule = Rule {
         max_len: None,
@@ -407,6 +594,7 @@ mod tests {
         min: Some(10),
         max: Some(30),
         step: Some(5),
+        decimal: None,
     };
 
     #[test]
@@ -475,5 +663,127 @@ mod tests {
                 .constraint(),
             "outside its type's range"
         );
+    }
+
+    /// PCFG §7 golden values: `0.85` on a `0.05` quantum, `0.3` on base `0.1` and step `0.2`; exact, never a float.
+    const RATIO: Rule = Rule {
+        max_len: Some(4),
+        one_of: None,
+        min: None,
+        max: None,
+        step: None,
+        decimal: Some(DecimalRule {
+            min: "0",
+            max: "1",
+            step: "0.05",
+        }),
+    };
+    const OFFSET: Rule = Rule {
+        max_len: Some(3),
+        one_of: None,
+        min: None,
+        max: None,
+        step: None,
+        decimal: Some(DecimalRule {
+            min: "0.1",
+            max: "0.9",
+            step: "0.2",
+        }),
+    };
+
+    #[test]
+    fn a_decimal_is_exact_and_canonical() {
+        let d = |s: &str| Decimal::parse(s).unwrap();
+        for s in [
+            "0",
+            "1",
+            "-1",
+            "0.85",
+            "-0.05",
+            "120.5",
+            "0.000001",
+            &"9".repeat(36),
+        ] {
+            assert_eq!(d(s).to_string(), s, "{s} round-trips");
+        }
+        // non-canonical forms and anything that is not a plain decimal are refused
+        for s in [
+            "",
+            "-",
+            "-0",
+            "+1",
+            "01",
+            "00.5",
+            ".5",
+            "5.",
+            "0.50",
+            "1e2",
+            "1.0",
+            " 1",
+            "0x1",
+            "1_0",
+            &"9".repeat(37),
+        ] {
+            assert_eq!(Decimal::parse(s), None, "{s:?}");
+        }
+        assert_eq!((d("0.85").mantissa(), d("0.85").scale()), (85, 2));
+        // ordering across scales and signs
+        assert!(d("0.85") < d("0.9"));
+        assert!(d("0.5") < d("0.51"));
+        assert!(d("-0.5") < d("-0.25"));
+        assert!(d("-1") < d("0"));
+        assert!(d("10") > d("9.99"));
+        assert_eq!(d("2").cmp(&d("2")), std::cmp::Ordering::Equal);
+        // the step grid, exactly: 0.85 = 17 x 0.05 (a binary float remainder says otherwise)
+        assert!(d("0.85").on_step(&d("0"), &d("0.05")));
+        assert!(d("0.3").on_step(&d("0.1"), &d("0.2")));
+        assert!(
+            !d("0.4").on_step(&d("0.1"), &d("0.2")),
+            "multipleOf's grid, not the offset one"
+        );
+        assert!(
+            !d("0.851").on_step(&d("0"), &d("0.05")),
+            "finer than the grid"
+        );
+        assert!(!d("1").on_step(&d("0"), &d("0")), "size 0");
+        assert!(!d("1").on_step(&d("0"), &d("-1")), "size < 0");
+    }
+
+    #[test]
+    fn a_decimal_setting_pairs_allow_and_deny() {
+        let mut f = Fields::parse(r#"{"offset":"0.3","ratio":"0.85"}"#).unwrap();
+        assert_eq!(
+            f.take::<Decimal>("ratio", &RATIO).unwrap().to_string(),
+            "0.85"
+        );
+        assert_eq!(
+            f.take::<Option<Decimal>>("offset", &OFFSET)
+                .unwrap()
+                .map(|d| d.to_string())
+                .as_deref(),
+            Some("0.3")
+        );
+        f.finish().unwrap();
+        for (json, rule, constraint) in [
+            (r#"{"v":"0.84"}"#, &RATIO, "not on its step"),
+            (r#"{"v":"0.4"}"#, &OFFSET, "not on its step"),
+            (r#"{"v":"00.5"}"#, &RATIO, "not a canonical exact decimal"),
+            (r#"{"v":"1.05"}"#, &RATIO, "above its maximum"),
+            (r#"{"v":"-0.05"}"#, &RATIO, "longer than its maxLength"),
+            (r#"{"v":"0"}"#, &OFFSET, "below its minimum"),
+            (r#"{"v":"1"}"#, &OFFSET, "above its maximum"),
+            (
+                r#"{"v":1}"#,
+                &RATIO,
+                "must be a string (an exact decimal such as \"0.85\")",
+            ),
+            (r#"{}"#, &RATIO, "required"),
+        ] {
+            let mut f = Fields::parse(json).unwrap();
+            let e = f.take::<Decimal>("v", rule).unwrap_err();
+            assert_eq!((e.field(), e.constraint()), ("v", constraint), "{json}");
+        }
+        // a JSON number is never read as a decimal: the subset's numbers are integers
+        assert!(Fields::parse(r#"{"v":0.85}"#).is_err());
     }
 }
