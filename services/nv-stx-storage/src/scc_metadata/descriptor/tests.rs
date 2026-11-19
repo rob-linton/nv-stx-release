@@ -156,10 +156,13 @@ fn with_callback() -> StagedDescriptor {
     StagedDescriptor::admit(&serde_json::to_vec(&v).unwrap()).unwrap()
 }
 
-/// A callback runner answering `answer`, recording each (release, namespace, candidate fields) it was asked.
+/// One question a runner was asked: the release, the namespace and the candidate's fields.
+type Asked = ([u8; 32], [u8; 16], Vec<String>);
+
+/// A callback runner answering `answer`, recording each question it was asked.
 struct Stub {
     answer: Result<ValidateVerdict, ExtError>,
-    asked: std::sync::Mutex<Vec<([u8; 32], [u8; 16], Vec<String>)>>,
+    asked: std::sync::Mutex<Vec<Asked>>,
 }
 
 impl Stub {
