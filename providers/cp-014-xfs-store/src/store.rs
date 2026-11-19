@@ -1232,6 +1232,15 @@ impl XfsStore {
             return Err(mismatch());
         }
         let owner = self.owner(scope, *req.security_domain.as_bytes());
+        // `pf.read.open_emfile` (failpoints builds): this read's segment open fails as it does at the process's fd limit,
+        // through the reader's own errno mapping; only an `EncodedStore` read spends a hit
+        #[cfg(feature = "failpoints")]
+        if crate::failpoints::hit(
+            &req.locator.segment_id,
+            crate::failpoints::Failpoint::ReadOpenEmfile,
+        ) {
+            return Err(crate::lane::open_err(Errno::MFILE));
+        }
         let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
         // q121 `data_read_advice`, S6.18 L2 `data_random_below_bytes`: the file advice, once per reader at open, by the
         // record's span on disk (a large object's record keeps the pool's advice even when read in windows)

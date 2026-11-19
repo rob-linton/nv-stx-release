@@ -624,3 +624,277 @@ fn s412b_a2_retiring_a_chunked_5_2_version_frees_the_parity_of_stripes_spanning_
         );
     }
 }
+
+// ---- S4.12b B2: a coded multipart part over one page, each stripe's rows with the leaf page of its last data record ----
+
+/// S4.12b B2: commits `c`, coded as `ec`, as part 1 of the multipart tests' upload, two-sync, with one fresh leaf commit
+/// per 16 records (`[0xD0 + i; 16]`) and its kind-7 handoff ID, as storage's part arm builds its request.
+fn commit_coded_part(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    ec: &EcRows,
+) -> Result<crate::pipeline::multipart::PartOutcome, NvStxError> {
+    use crate::pipeline::multipart::tests::{E1, c7::leaf_commits, upload_id};
+    use crate::pipeline::multipart::{PartCommitRequest, commit_part};
+    let leaves = leaf_commits(chunk_count(c.receipts.len()), 0xD0);
+    let mut staged = c.req(ctx);
+    staged.etag = E1.to_vec();
+    staged.staged_event_id = Some(nv_stx_types::id::OutboxEventId::from_bytes([0x7E; 16]).unwrap());
+    staged.ec = Some(ec);
+    block_on(commit_part(
+        md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: 1,
+            checksum_alg: 0,
+            checksum: None,
+            leaves: &leaves,
+        },
+    ))
+}
+
+/// The multipart tests' upload's part 1 row, if any.
+fn part_one(
+    md: &Mem,
+    ctx: &RequestContext,
+) -> Option<nv_stx_metadata::records::multipart::MultipartPart> {
+    read::<nv_stx_metadata::records::multipart::MultipartPart>(
+        md,
+        ctx,
+        &nv_stx_metadata::authority::MultipartPartKey {
+            bucket: bucket_ctx().bucket,
+            upload: crate::pipeline::multipart::tests::upload_id(),
+            part: 1,
+        },
+    )
+    .map(|p| p.record)
+}
+
+/// S4.12b B2 ALLOW (SEAM-05 INV-IO-04), on the double's per-commit write log: an UploadPart of 40 records over one page
+/// commits as three leaf transactions (16, 16, 8 records) and its part transaction, at 4+2 (10 stripes) and at 5+2 (8
+/// stripes; 5 does not divide 16, so stripes 3 and 6 span two leaves). Each stripe's descriptor and its parity records'
+/// directory entries and owners commit with the leaf of its last data record (record `j × k + k - 1`), none in the part
+/// transaction; every data entry commits with its own leaf naming its stripe and member, a spanning stripe's first
+/// members one leaf before its descriptor; every entry has its owner in its own commit; each descriptor is stored
+/// verbatim. The part row names the manifest. DENY of the rule B2 replaced: before B2 such a part was refused
+/// `ERR_INTERNAL` before any transaction (`staged.ec` with leaves).
+#[test]
+fn s412b_b2_a_coded_part_over_one_page_commits_each_stripes_rows_with_its_closing_leaf_at_4_2_and_5_2()
+ {
+    use crate::pipeline::multipart::tests::{create, seed_bucket};
+    let ctx = context();
+    for (k, descriptors_per_commit, rows_per_commit) in [
+        (
+            4u8,
+            vec![4, 4, 2, 0],
+            vec![(24, 24), (24, 24), (12, 12), (0, 0)],
+        ),
+        (
+            5u8,
+            vec![3, 3, 2, 0],
+            vec![(22, 22), (22, 22), (12, 12), (0, 0)],
+        ),
+    ] {
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        create(&md, &ctx, KEY).unwrap();
+        let c = Case::new(0x21, 0x31, &[RS; 40]);
+        let ec = rows_k(&ctx, &c.receipts, k, own);
+        let base = md.0.lock().unwrap().applied.len();
+        commit_coded_part(&md, &ctx, &c, &ec).unwrap();
+        assert_eq!(
+            md.0.lock().unwrap().applied.len(),
+            base + 4,
+            "k {k}: three leaf transactions and the part's"
+        );
+        let p = part_one(&md, &ctx).expect("the part row");
+        assert_eq!(p.staged_manifest_id, c.manifest.as_bytes().to_vec());
+        assert_eq!(p.size, RS * 40);
+        let sc = scope(&ctx);
+        let kk = usize::from(k);
+        let mut per = vec![0usize; 4];
+        for (j, s) in ec.stripes().iter().enumerate() {
+            let closing = (j * kk + kk - 1) / 16;
+            for key in stripe_keys(&ctx, &c, s) {
+                assert_eq!(
+                    commit_of(&md, &key),
+                    Some(base + closing),
+                    "k {k}: stripe {j}'s rows with the leaf of its last data record"
+                );
+            }
+            per[closing] += 1;
+            let body = read::<StripeDescriptorBody>(
+                &md,
+                &ctx,
+                &StripeDescriptorKey {
+                    stripe: s.stripe_id(),
+                },
+            )
+            .unwrap();
+            assert_eq!(body.record.as_bytes(), s.descriptor(), "k {k}: verbatim");
+        }
+        assert_eq!(per, descriptors_per_commit, "k {k}: descriptors per commit");
+        for (i, r) in c.receipts.iter().enumerate() {
+            let key = c.dir_key(r.record_id);
+            assert_eq!(
+                commit_of(&md, &key.encode(&sc).unwrap()),
+                Some(base + i / 16),
+                "k {k}: record {i} with its own leaf"
+            );
+            let sref = read::<RecordDirectoryEntry>(&md, &ctx, &key)
+                .unwrap()
+                .record
+                .stripe
+                .expect("every data entry names its stripe");
+            assert_eq!(
+                (sref.stripe_id, sref.member_index),
+                (
+                    ec.stripes()[i / kk].stripe_id().as_bytes().to_vec(),
+                    u32::try_from(i % kk).unwrap()
+                ),
+                "k {k}: record {i}"
+            );
+        }
+        let owners = owners_per_commit(&md, &ctx);
+        assert_eq!(owners[base..], rows_per_commit[..], "k {k}");
+        let all: Vec<DurabilityReceipt> = c
+            .receipts
+            .iter()
+            .cloned()
+            .chain(ec.stripes().iter().flat_map(|s| s.parity().to_vec()))
+            .collect();
+        assert_every_entry_has_its_owner(&md, &ctx, &c.put, &all);
+    }
+}
+
+/// S4.12b B2 DENY (plan row B2: crash after a leaf of a page-crossing part -> only unreferenced staging, parity
+/// included; SEAM-05 INV-IO-02, INV-IO-23; A2's crash test for a part), at 5+2 over 40 records: leaf 2's commit fails
+/// (as a crash between leaf transactions leaves it), so the part is `IO_CANDIDATE_ABANDONED` with no part row and no
+/// root page. Only leaf 1 is staged: records 0..16's entries, and the parity entries and descriptors of the stripes
+/// closing in it (0, 1, 2); stripe 3 spans the cut (records 15..19): its record 15 names it, but it has no descriptor
+/// and its parity no row (orphans for the sweep), nor has any later stripe. The first leaf committed the part's kind-7
+/// handoff; CP-017's `retire_part_pages` (no part row names the manifest, the lease no longer live) flips every staged
+/// row `Retiring`: the 16 data entries and, through the descriptors, the 6 parity entries no leaf page names; and then
+/// drops the three staged descriptors. Without B2's parity step it would flip 16 and keep the parity `Protected`.
+#[test]
+fn s412b_b2_deny_a_crash_after_a_leaf_of_a_coded_part_leaves_only_unreferenced_staging_and_its_parity_retires()
+ {
+    use crate::pipeline::gc_handoff::Handoff;
+    use crate::pipeline::multipart::tests::{create, page_key_in, seed_bucket};
+    use crate::pipeline::publication::tests::handoffs;
+    use nv_stx_metadata::records::record_directory::ManifestPageBody;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let c = Case::new(0x21, 0x31, &[RS; 40]);
+    let ec = rows_k(&ctx, &c.receipts, 5, own);
+    let n = md.0.lock().unwrap().commits;
+    md.0.lock().unwrap().conflict_on.insert(n + 2);
+    let e = commit_coded_part(&md, &ctx, &c, &ec).unwrap_err();
+    assert_eq!(e.code(), io::IO_CANDIDATE_ABANDONED, "{e:?}");
+    assert!(part_one(&md, &ctx).is_none(), "no part row");
+    assert!(
+        read::<ManifestPageBody>(&md, &ctx, &page_key_in(KEY, c.manifest, 0)).is_none(),
+        "no root page"
+    );
+    assert!(
+        read::<ManifestPageBody>(&md, &ctx, &page_key_in(KEY, c.manifest, 1)).is_some(),
+        "leaf 1 is staged"
+    );
+    let entry = |id: RecordId| read::<RecordDirectoryEntry>(&md, &ctx, &c.dir_key(id));
+    let descriptor = |s: &EcStripeRows| {
+        read::<StripeDescriptorBody>(
+            &md,
+            &ctx,
+            &StripeDescriptorKey {
+                stripe: s.stripe_id(),
+            },
+        )
+    };
+    for (i, r) in c.receipts.iter().enumerate() {
+        assert_eq!(entry(r.record_id).is_some(), i < 16, "record {i}");
+    }
+    assert_eq!(
+        entry(c.receipts[15].record_id)
+            .unwrap()
+            .record
+            .stripe
+            .unwrap()
+            .stripe_id,
+        ec.stripes()[3].stripe_id().as_bytes().to_vec(),
+        "record 15 names the spanning stripe 3"
+    );
+    let mut parity = Vec::new();
+    for (j, s) in ec.stripes().iter().enumerate() {
+        assert_eq!(descriptor(s).is_some(), j < 3, "stripe {j}'s descriptor");
+        for p in s.parity() {
+            assert_eq!(entry(p.record_id).is_some(), j < 3, "stripe {j}'s parity");
+            if j < 3 {
+                parity.push(p.record_id);
+            }
+        }
+    }
+    assert_eq!(parity.len(), 6);
+
+    // CP-017: the kind-7 handoff the first leaf committed; no part row names the manifest, no lease is live
+    let staged = handoffs(&md, &ctx)
+        .into_iter()
+        .find_map(|(_, _, h)| match h {
+            Handoff::PartStagedPages {
+                bucket,
+                key,
+                generation,
+                upload,
+                part_number,
+                manifest,
+                lease,
+                leaves,
+            } => Some(crate::pipeline::reclaim::PartStagedPages {
+                bucket,
+                key,
+                generation,
+                upload,
+                part_number,
+                manifest,
+                lease,
+                leaves,
+            }),
+            _ => None,
+        })
+        .expect("the first leaf committed the part's kind-7 handoff");
+    assert_eq!((staged.leaves, staged.manifest), (3, c.manifest));
+    let maintenance = MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+        ),
+    );
+    let next = std::sync::atomic::AtomicU8::new(1);
+    let flipped = block_on(crate::pipeline::reclaim::retire_part_pages(
+        &md,
+        &maintenance,
+        &staged,
+        &crate::pipeline::reclaim::LiveLeases::default(),
+        1_000,
+        || {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(CommitId::from_bytes([0x5E, n, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]).unwrap())
+        },
+    ))
+    .unwrap();
+    assert_eq!(flipped, Some(22), "16 data and 6 parity rows");
+    for id in c.receipts[..16].iter().map(|r| r.record_id).chain(parity) {
+        assert_eq!(
+            entry(id).unwrap().record.protection_state,
+            ProtectionState::Retiring as i32,
+            "{id:?} retiring"
+        );
+    }
+    for (j, s) in ec.stripes().iter().enumerate() {
+        assert!(descriptor(s).is_none(), "stripe {j}: no descriptor left");
+    }
+}

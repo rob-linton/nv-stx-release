@@ -93,6 +93,9 @@ pub(crate) fn open_err(e: Errno) -> NvStxError {
         Errno::NOENT | Errno::LOOP | Errno::XDEV | Errno::NOTDIR => {
             err(pf::PF_OWNERSHIP_MISMATCH, e)
         }
+        // arm main red (XO MAJOR, 19 November 2026): the process's or the system's fd limit, never the device's, so no
+        // drive latches failed on it (`PF_IO` is device-class) and the request is retried later
+        Errno::MFILE | Errno::NFILE => err(pf::PF_BACKPRESSURE, e),
         e => err(pf::PF_IO, e),
     }
 }

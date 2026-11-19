@@ -18,6 +18,12 @@
 //!   hits, the scrub's `n`-th payload read of that segment fails with `EIO` ([`last_hit`]).
 //! - [`before_scrub_recheck`]: a hook run once just before the scrub re-checks a segment file's identity, so a test can
 //!   replace the file in the window a recycle or reclaim would.
+//!
+//! Arm main red, 19 November 2026 (the EC scrub's member read under an fd limit):
+//! - [`Failpoint::ReadOpenEmfile`] (`pf.read.open_emfile`): armed for one segment ID (in the pool ID's place) with `n`
+//!   hits, the next `n` `EncodedStore` reads of that segment (`read_record`, `read_record_for_seal`) fail at its open
+//!   as `openat2` does at the process's fd limit (`EMFILE`),
+//!   through the reader's own errno mapping.
 
 use std::sync::Mutex;
 
@@ -30,13 +36,16 @@ pub enum Failpoint {
     Fdatasync,
     /// `pf.scrub.read_eio`: the scrub's armed payload read of one segment fails with `EIO`.
     ScrubReadEio,
+    /// `pf.read.open_emfile`: the armed reader open of one segment fails with `EMFILE`.
+    ReadOpenEmfile,
 }
 
 impl Failpoint {
     /// Every point, in name order.
-    pub const ALL: [Failpoint; 3] = [
+    pub const ALL: [Failpoint; 4] = [
         Failpoint::Fdatasync,
         Failpoint::TornTail,
+        Failpoint::ReadOpenEmfile,
         Failpoint::ScrubReadEio,
     ];
 
@@ -47,6 +56,7 @@ impl Failpoint {
             Failpoint::TornTail => "pf.lane.torn_tail",
             Failpoint::Fdatasync => "pf.lane.fdatasync",
             Failpoint::ScrubReadEio => "pf.scrub.read_eio",
+            Failpoint::ReadOpenEmfile => "pf.read.open_emfile",
         }
     }
 
