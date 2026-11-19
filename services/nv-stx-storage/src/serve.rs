@@ -1178,10 +1178,15 @@ pub(crate) async fn product_prestart(
                         }
                     },
                 };
-                let resolver = Arc::new(
-                    crate::exec::resolver::Resolver::product(Arc::clone(&releases))
-                        .with_meters(plugin_meters.clone()),
-                );
+                let resolver = crate::exec::resolver::Resolver::product(Arc::clone(&releases))
+                    .with_meters(plugin_meters.clone());
+                // S3.3 (WP-D2-03 task 1): bound pre-publish gates mint their receipts on this node
+                let resolver =
+                    match nv_stx_types::id::NodeId::from_bytes(*service.issuer.node.as_bytes()) {
+                        Ok(node) => resolver.with_node(node),
+                        Err(_) => resolver,
+                    };
+                let resolver = Arc::new(resolver);
                 let e = e.with_resolver(Arc::clone(&resolver));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
