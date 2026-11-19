@@ -13999,6 +13999,7 @@ mod bed_rerun {
                             instance_generation: 1,
                             protocol: 1,
                             fenced_at_generation: 0,
+                            windowless_acks: false,
                         })
                         .collect(),
                 };

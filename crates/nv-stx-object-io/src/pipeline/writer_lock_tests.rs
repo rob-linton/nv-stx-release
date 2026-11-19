@@ -674,6 +674,7 @@ fn membership_with(
             instance_generation: u64::from(running),
             protocol: u32::from(running),
             fenced_at_generation: 0,
+            windowless_acks: false,
         }
     };
     ClusterMembership {
