@@ -421,3 +421,21 @@ message AppendMeterCheckpointAnswer {
     uint64 duplicate = 2;         // a resend of an appended checkpoint: its first commit's order, nothing written
   }
 }
+
+// --- OwnMeterProducer (C2 method 15; S4.21 5b-2; SEAM-03 §3.16; SEAM-18 §3.18) ----------------------------------------
+// The calling nv-stx-lb's own SEAM-18 LbRelay producer (index 0): the ProducerId the TelemetryAssignment 0x11 record
+// holds for the mTLS-authenticated peer's node, minted and recorded by storage the first time the lb asks. Served only
+// to an nv-stx-lb peer whose node holds an ACTIVE ingress ServiceAssignment row, behind feature bit 14
+// (meta.meter-checkpoint), like AppendMeterCheckpoint; any other caller gets that method's uniform refusal. The request
+// names nothing: the producer is always the peer's own node's, never one a body names, so no node field is ever added.
+// It reads only infrastructure records and so, like ReadTimeState, its envelope carries no EnvelopeScope. The SEAM-03
+// §3.16 and SEAM-08 §3.20 rows are owed in the daily docs PR.
+message OwnMeterProducerRequest {
+  reserved "node", "node_id";
+}
+
+message OwnMeterProducerAnswer {
+  bytes producer_id = 1;            // ProducerId (SEAM-02 0x00A0), 16 bytes, non-zero
+  uint32 producer_index = 2;        // 0..=65535; 0 today (one LbRelay producer per lb node)
+  uint64 assignment_generation = 3; // the holding TelemetryAssignment record's generation when answered; >= 1
+}

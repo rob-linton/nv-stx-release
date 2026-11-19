@@ -254,6 +254,46 @@ impl CodecSelection {
     }
 }
 
+/// (S4.8 task 3) The release of the CP-010 software LZ4 codec that nv-stx-storage links statically (feature
+/// `provider-cp-010`, an rlib until SEAM-16 OD-EXT-03 selects a link mode), the one `CodecSelection` provider a
+/// shipped build compresses with. Defined once here: the namespace-default route admits it, and storage's write path
+/// re-checks a bucket's selection against it before compressing any record. Its package and release IDs are fixed
+/// CSPRNG draws (never derived from a name); its digest is the SHA-256 of the text "nv-stx built-in CP-010 software
+/// LZ4, linked as an rlib until OD-EXT-03", a sentinel until the provider ships as a package with a manifest.
+#[allow(
+    clippy::panic,
+    reason = "const evaluation: a zero ID is a compile error, never a runtime panic"
+)]
+pub const BUILTIN_CP010_PROVIDER: ProviderRef = match (
+    PackageId::from_bytes([
+        0x12, 0x17, 0x5c, 0xfe, 0x4a, 0xf0, 0x09, 0x80, 0x4a, 0xe4, 0x15, 0x8d, 0x6b, 0xc9, 0x69,
+        0xe8,
+    ]),
+    ReleaseId::from_bytes([
+        0x3f, 0x37, 0x08, 0xe3, 0x0a, 0xc0, 0xd0, 0x52, 0xbe, 0xf0, 0x43, 0xa3, 0xb1, 0x8a, 0xcc,
+        0x87,
+    ]),
+) {
+    (Ok(package), Ok(release)) => ProviderRef {
+        package,
+        release,
+        release_digest: ArtifactDigest::from_cbe([
+            0x7c, 0xd3, 0xa7, 0x9e, 0x7d, 0xa2, 0xad, 0xf1, 0x49, 0x26, 0x67, 0x29, 0x54, 0xb0,
+            0xab, 0x3c, 0x2d, 0x85, 0x9a, 0xdd, 0xd7, 0x75, 0x40, 0xd9, 0x91, 0xca, 0xe2, 0x17,
+            0xd4, 0x53, 0x8f, 0x64,
+        ]),
+    },
+    _ => panic!("the built-in CP-010 IDs are non-zero"),
+};
+
+/// (S4.8 task 3) The one codec the built-in CP-010 ([`BUILTIN_CP010_PROVIDER`]) writes: `lz4` version 3, the LZ4 frame
+/// with block and content checksums (SEAM-02 §3.11). The content checksum checks the decoded bytes themselves, on top
+/// of the record's CRC-32C of its stored bytes. Its decoder reads versions 1 to 3.
+pub const BUILTIN_CP010_CODEC: ReprTag = ReprTag {
+    code: crate::repr::COMPRESSION_LZ4,
+    version: crate::repr::LZ4_FRAME_CHECKSUMS,
+};
+
 impl Cbe for CodecSelection {
     /// The `ProviderRef` then `codec`; no struct header (SEAM-02 §3.16, 0.10).
     fn encode(&self, w: &mut Writer) {

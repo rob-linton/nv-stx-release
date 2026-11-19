@@ -10931,6 +10931,61 @@ fn create_multipart_upload_on_an_encrypted_bucket_is_refused_and_a_raw_one_is_au
     assert_authorized(&a[1], "CMU on a raw bucket");
 }
 
+/// S4.8 task 3 (SEAM-05 INV-IO-09): a copy INTO a compressed bucket is refused `ERR_UNSUPPORTED` (501) after both
+/// decisions and before the source is resolved, so nothing is read or written. DENY: CopyObject and UploadPartCopy into
+/// a compressed destination. PRESERVE: a CopyObject out of a compressed bucket into a raw one is authorized and
+/// resolves its source (its GET decodes; its PUT is a raw bucket's).
+#[test]
+fn s48_a_copy_into_a_compressed_bucket_is_refused_before_any_storage_call() {
+    let mut d = world().serving_plan();
+    d.buckets.push((A, b"lzc".to_vec(), OWNER));
+    d.compressed = vec![b"lzc".to_vec()];
+    let reqs = vec![
+        (NAME, copy_head(OWNER_KEY, SECRET, "/own/src", "/lzc/dst")),
+        (
+            NAME,
+            part_copy_head(OWNER_KEY, SECRET, "/own/src", "/lzc/dst", None),
+        ),
+        (NAME, copy_head(OWNER_KEY, SECRET, "/lzc/src", "/own/dst")),
+    ];
+    let (a, d) = answers("p-copy-lz", d, directory(NAME), true, reqs);
+    for (answer, what) in a.iter().zip([
+        "CopyObject into compressed",
+        "UploadPartCopy into compressed",
+    ]) {
+        assert_refused(answer, 501, "NotImplemented", what);
+        assert_eq!(answer.code, err::ERR_UNSUPPORTED, "{what}");
+    }
+    assert_authorized(&a[2], "a CopyObject out of a compressed bucket");
+    assert_eq!(
+        resolve_calls(&d),
+        1,
+        "only the copy out of the compressed bucket resolves its source"
+    );
+}
+
+/// S4.8 task 3 (SEAM-05 INV-IO-09): multipart into a compressed bucket is not served, so its CreateMultipartUpload is
+/// refused `ERR_UNSUPPORTED` (501) after its decision, before any storage call. PRESERVE: a raw bucket's is authorized.
+#[test]
+fn s48_create_multipart_upload_on_a_compressed_bucket_is_refused() {
+    let mut d = world();
+    d.buckets.push((A, b"lzc".to_vec(), OWNER));
+    d.compressed = vec![b"lzc".to_vec()];
+    let cmu =
+        |path: &str| signed_query_at("POST", NAME, path, "uploads", &[], OWNER_KEY, SECRET, 0);
+    let (a, _) = answers(
+        "p-cmu-lz",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, cmu("/lzc/k")), (NAME, cmu("/own/k"))],
+    );
+    assert_refused(&a[0], 501, "NotImplemented", "CMU on a compressed bucket");
+    assert_eq!(a[0].code, err::ERR_UNSUPPORTED);
+    assert_eq!(a[0].op, Some(S3OperationId::CreateMultipartUpload));
+    assert_authorized(&a[1], "CMU on a raw bucket");
+}
+
 /// CopyObject's source counts only when signed (XO, #818; SEAM-07 INV-S3-02). DENY: a validly signed copy whose
 /// `x-amz-copy-source` was added after signing (outside `SignedHeaders`, as a proxy could inject it) is 403
 /// SignatureDoesNotMatch at the op gate, with no credential lookup, no decision and no resolution. PRESERVE: the same

@@ -1521,12 +1521,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .authorities
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09): multipart into an encrypted bucket is not served (its parts
-                // are not sealed), so its upload is refused at create, before any storage call, not only at its parts
+                // are not sealed), so its upload is refused at create, before any storage call, not only at its parts.
+                // S4.8 task 3: likewise into a compressed bucket (its parts are not compressed)
                 if p.op() == S3OperationId::CreateMultipartUpload
-                    && !matches!(
+                    && (!matches!(
                         decided.bucket.encryption.mode,
                         nv_stx_types::context::EncryptionSummary::None
-                    )
+                    ) || !matches!(
+                        decided.bucket.compression,
+                        nv_stx_types::profile::Selection::None
+                    ))
                 {
                     return fail(S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay);
                 }

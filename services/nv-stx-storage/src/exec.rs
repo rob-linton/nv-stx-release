@@ -99,8 +99,8 @@ pub(crate) mod complete_sync;
 #[cfg(test)]
 mod complete_sync_tests;
 // q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
-// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
-// the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)
+// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so (q150 P3-2) it answers one-sync only as
+// the ClusterMembership record's sole ack-capable member (`bench_ack::OneSyncFallback::of_membership`)
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod node_window;
 #[cfg(all(test, feature = "bed-config-source"))]
@@ -112,7 +112,8 @@ mod node_window_q4_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod member_clock;
 // S6.23 C1: the writer lease (MemberLease 0x21), checked at a one-sync admission and immediately before its ack; M9-1:
-// in a product build too, run only when the ClusterMembership record names this node
+// in a product build too, run whenever product membership is on (every product node unless the record names it
+// Removed, `membership::product_membership_on_retrying`)
 #[cfg(feature = "data-path")]
 pub(crate) mod writer_lease;
 #[cfg(all(test, feature = "bed-config-source"))]
@@ -121,7 +122,8 @@ mod writer_lease_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod cleared_at_gate;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
-// build too, where a node joins only an entry the record already holds (no record created)
+// build too, where (P3 slice 1) a node seeds the record from its catalog or adds itself, and (q150 P3-2) the record's
+// ack-capable members decide whether it answers one-sync
 #[cfg(feature = "data-path")]
 pub(crate) mod membership;
 #[cfg(all(test, feature = "bed-config-source"))]
