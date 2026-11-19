@@ -20,7 +20,7 @@ use nv_stx_types::id::NodeId;
 use super::member_clock::Boottime;
 use super::membership::{
     DEFAULT_RELEASE_AFTER_MS, Join, MEMBERSHIP_PROTOCOL, MembershipPort, join_once,
-    product_declared, product_declared_retrying,
+    product_membership_on, product_membership_on_retrying,
 };
 use super::writer_lease::{LeaseCas, LeasePort, WriterLease, renew_and_join, spawn_renewals};
 
@@ -113,6 +113,7 @@ fn declared(n: u8) -> Member {
         state: MemberState::DeclaredApi as i32,
         instance_generation: 0,
         protocol: 0,
+        windowless_acks: false,
         fenced_at_generation: 0,
     }
 }
@@ -134,6 +135,7 @@ fn product_join(port: &Arc<Map>) -> Join {
         create: false,
         release_after: Duration::from_millis(DEFAULT_RELEASE_AFTER_MS),
         pending: None,
+        windowless: None,
     }
 }
 
@@ -252,10 +254,12 @@ fn s623_m9_1_a_declared_product_node_acquires_renews_and_joins() {
 
 /// A product start with membership on runs the `writer-lease` thread (counted on the port): the lease is acquired and
 /// the declared entry joined, so the lease is held; a fence at the next renewal ends the thread and the lease is never
-/// held again. The start-time read: a record naming this node turns membership on; no record, a failed read, a record
-/// that names another node, or a read slower than its bound leaves it off.
+/// held again. The start-time read (SKEW-STALE-READ, nv-stx5's P3 slice 1, contract changed from S6.23 M9-1's "only
+/// when declared"): membership is on for a record naming this node, no record, a record naming another node only, a
+/// failed read and a read slower than its bound (the node seeds or adds itself, or joins when it can); DENY: a record
+/// naming this node Removed leaves it off.
 #[test]
-fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
+fn s623_m9_1_skew_product_membership_is_on_unless_removed() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -264,9 +268,13 @@ fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
     let bound = Duration::from_millis(200);
     let named = record(vec![declared(0x4C)]);
     let ok = |r: Option<(ClusterMembership, u64)>| async move { Ok::<_, NvStxError>(r) };
-    assert!(rt.block_on(product_declared(ok(Some((named.clone(), 2))), me, bound)));
-    assert!(!rt.block_on(product_declared(ok(None), me, bound)));
-    assert!(!rt.block_on(product_declared(
+    assert!(rt.block_on(product_membership_on(
+        ok(Some((named.clone(), 2))),
+        me,
+        bound
+    )));
+    assert!(rt.block_on(product_membership_on(ok(None), me, bound)));
+    assert!(rt.block_on(product_membership_on(
         ok(Some((record(vec![declared(0x4D)]), 2))),
         me,
         bound
@@ -281,17 +289,21 @@ fn s623_m9_1_product_membership_runs_the_lease_thread_only_when_declared() {
         let mut m = declared(0x4C);
         m.state = state as i32;
         assert_eq!(
-            rt.block_on(product_declared(ok(Some((record(vec![m]), 3))), me, bound)),
+            rt.block_on(product_membership_on(
+                ok(Some((record(vec![m]), 3))),
+                me,
+                bound
+            )),
             on,
             "{state:?}"
         );
     }
-    assert!(!rt.block_on(product_declared(
+    assert!(rt.block_on(product_membership_on(
         async { Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build()) },
         me,
         bound
     )));
-    assert!(!rt.block_on(product_declared(
+    assert!(rt.block_on(product_membership_on(
         async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok(None)
@@ -341,7 +353,7 @@ fn s623_l1_start_read_fails_twice_then_membership_is_on_and_the_node_renews_befo
     let named = record(vec![declared(0x4E)]);
     let calls = AtomicU64::new(0);
     let started = Instant::now();
-    let on = rt.block_on(product_declared_retrying(
+    let on = rt.block_on(product_membership_on_retrying(
         || {
             let n = calls.fetch_add(1, Ordering::Relaxed);
             let named = named.clone();
@@ -374,7 +386,7 @@ fn s623_l1_start_read_fails_twice_then_membership_is_on_and_the_node_renews_befo
     );
     // DENY: a non-retryable failure is read once and leaves membership off
     let once = AtomicU64::new(0);
-    assert!(!rt.block_on(product_declared_retrying(
+    assert!(!rt.block_on(product_membership_on_retrying(
         || {
             once.fetch_add(1, Ordering::Relaxed);
             async { Err(NvStxError::builder(nv_stx_errors::md::MD_VALUE_MALFORMED).build()) }
@@ -636,4 +648,254 @@ fn s623_ra_c_a_released_single_holder_product_node_returns_and_keeps_every_ack()
         (MemberState::Joining, 2)
     );
     assert!(a2.joined());
+}
+
+/// SKEW-STALE-READ (MAJOR, XO 18 Nov 2026; red first). X starts alone and answers PUTs one-sync, with no window
+/// (a product start keeps none). Y then joins the same ClusterMembership record and serves META reads behind the lb.
+/// DENY 1: X's next pass sees Y, and X answers no further PUT one-sync. DENY 2: Y serves no read of a bucket while X
+/// holds an answered, unpublished PUT of it (retryable refusal; never a stale 404 or an older version). ALLOW: once X
+/// has published, its pass says so, and Y's next pass reads that, Y serves. ALLOW (no single-node regression): before Y
+/// joins, X alone keeps one-sync.
+#[test]
+fn skew_a_lone_one_sync_node_demotes_on_a_join_and_the_joiner_serves_only_after() {
+    use super::bench_ack::BenchAck;
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let (x, y) = (id(0x51), id(0x52));
+    let map = Arc::new(Map::default());
+    *map.record.lock().unwrap() = Some((record(vec![declared(0x51), declared(0x52)]), 4));
+    let node = |me: NodeId, inst: u8| {
+        let ack = Arc::new(BenchAck::default());
+        let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
+        ack.set_lease(Arc::clone(&lease));
+        let a = Arc::clone(&ack);
+        // a product start's windowless gate and settled check (as `serve.rs` sets them), and its seeding join
+        let weak = Arc::downgrade(&ack);
+        let w = Arc::new(super::membership::Windowless {
+            gate: super::membership::PeerGate::unread(),
+            flaggable: true,
+            settled: Arc::new(move || {
+                weak.upgrade()
+                    .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+            }),
+        });
+        ack.set_windowless(Arc::clone(&w));
+        let join = Join {
+            pending: Some(Arc::new(move || a.pending_all())),
+            windowless: Some(w),
+            create: true,
+            ..product_join(&map)
+        };
+        (ack, lease, join, Rows::default())
+    };
+    let (b, key) = (
+        nv_stx_types::id::BucketId::from_bytes([0x42; 16]).unwrap(),
+        b"no/such/key".as_slice(),
+    );
+    let body = resolve_read(b, key);
+    let barrier = |ack: &Arc<BenchAck>| {
+        rt.block_on(ack.meta_barrier(m::RESOLVE_READ, &body, Duration::from_millis(50)))
+    };
+    // X joins alone and answers a PUT one-sync (ALLOW: the lone node's one-sync is kept)
+    let (xa, xl, xj, xr) = node(x, 7);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(xl.held_for_ack(), "X holds its lease");
+    let t = xa.admit(b, key).expect("X alone answers one-sync");
+    // Y joins
+    let (ya, yl, yj, yr) = node(y, 8);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(yl.joined(), "Y joined");
+    // X's next pass reads the record that names Y Joining
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    // DENY 1: no further one-sync answer on X
+    assert!(
+        xa.admit(b, b"another/key").is_none(),
+        "X still answers one-sync after Y joined"
+    );
+    // DENY 2: Y refuses the read while X's answered PUT is unpublished
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(
+        !barrier(&ya),
+        "Y served a read past X's answered, unpublished PUT (stale read)"
+    );
+    // ALLOW: X publishes; its pass records that; Y's pass reads it; Y serves
+    xa.finish(&t);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(barrier(&ya), "Y still refuses after X published");
+}
+
+/// A valid ResolveRead body for `key` of `bucket` (the context `meta_host::tests`' shape; only the bucket and key
+/// matter to the read barrier).
+fn resolve_read(bucket: nv_stx_types::id::BucketId, key: &[u8]) -> Vec<u8> {
+    use core::num::NonZeroU64;
+    use nv_stx_metadata::lb_adapter::{LbVerifiedContext, ResolveRead, wire};
+    use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration, PolicyGeneration};
+    use nv_stx_types::id::{CredentialId, EndpointId, NamespaceId, PrincipalId, TenantId};
+    use nv_stx_types::version::PublicVersionSelector;
+    use nv_stx_types::{CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet};
+    let ctx = LbVerifiedContext {
+        endpoint: EndpointId::from_bytes([0x45; 16]).unwrap(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        scope: NamespaceScope {
+            tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+        },
+        principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            generation: CredentialGeneration::new(3).unwrap(),
+        },
+        policy_generation: PolicyGeneration::new(4).unwrap(),
+        guards: PolicyGuardSet::new(vec![(
+            PolicyGuardKey::NsPolicy { stripe: 3 },
+            NonZeroU64::new(4).unwrap(),
+        )])
+        .unwrap(),
+    };
+    wire::encode_resolve_read(&ResolveRead {
+        ctx,
+        bucket,
+        key: key.to_vec(),
+        version: PublicVersionSelector::Current,
+        range: None,
+        window_pages: 1,
+        lineage_aware: true,
+        expected_selection: None,
+    })
+    .unwrap()
+}
+
+/// A product node's `BenchAck` with its windowless gate (as `serve.rs` sets them): `one_sync` false is the reader-only
+/// form (`bench_ack::product_reader_only`, the flag never set).
+fn product_node(
+    map: &Arc<Map>,
+    me: NodeId,
+    inst: u8,
+    one_sync: bool,
+) -> (Arc<super::bench_ack::BenchAck>, Arc<WriterLease>, Join) {
+    use super::bench_ack::{BenchAck, product_reader_only};
+    let ack = if one_sync {
+        Arc::new(BenchAck::default())
+    } else {
+        product_reader_only(None).unwrap()
+    };
+    let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
+    ack.set_lease(Arc::clone(&lease));
+    let weak = Arc::downgrade(&ack);
+    let w = Arc::new(super::membership::Windowless {
+        gate: super::membership::PeerGate::unread(),
+        flaggable: one_sync,
+        settled: Arc::new(move || {
+            weak.upgrade()
+                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+        }),
+    });
+    ack.set_windowless(Arc::clone(&w));
+    let a = Arc::clone(&ack);
+    let join = Join {
+        pending: Some(Arc::new(move || a.pending_all())),
+        windowless: Some(w),
+        create: true,
+        ..product_join(map)
+    };
+    (ack, lease, join)
+}
+
+/// SKEW-STALE-READ pilot review HIGH-1: the Dispatch-side barriers honour the gate. DENY: while the gate is not Clear,
+/// `read_barrier` (a holder-hinted GET, a DELETE, a Complete) and `cross_node_barrier` (a DeleteBucket, a conditional
+/// PUT, a lock change) refuse. ALLOW: once Clear, both pass.
+#[test]
+fn skew_the_dispatch_barriers_refuse_until_the_gate_is_clear() {
+    use super::bench_ack::{cross_node_barrier, read_barrier};
+    use super::membership::GateState;
+    use nv_stx_rpc::proto::exec as px;
+    let map = Arc::new(Map::default());
+    let (ack, _, join) = product_node(&map, id(0x52), 8, true);
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let b = nv_stx_types::id::BucketId::from_bytes([0x42; 16]).unwrap();
+    let get = px::target_identity::Kind::Read(px::ReadTarget {
+        key: b"k".to_vec(),
+        ..Default::default()
+    });
+    let gate = &join.windowless.as_ref().unwrap().gate;
+    for state in [GateState::Unread, GateState::Blocked] {
+        gate.set(state, &[]);
+        assert!(
+            !read_barrier(&ack, Some(&get), Some(b), &scope),
+            "{state:?}: read"
+        );
+        assert!(
+            !cross_node_barrier(&ack, &scope, b),
+            "{state:?}: cross-node"
+        );
+    }
+    gate.set(GateState::Clear, &[]);
+    assert!(read_barrier(&ack, Some(&get), Some(b), &scope));
+    assert!(cross_node_barrier(&ack, &scope, b));
+}
+
+/// SKEW-STALE-READ pilot review HIGH-2: a product node with one-sync off (reader-only `BenchAck`) still joins. X joins
+/// alone, windowless, and answers one-sync; one-sync-off Y self-adds with its flag never set. ALLOW/DENY: X's next pass
+/// sees Y and goes one-sync off; Y's barrier refuses while X's answered PUT is unpublished, and passes once X has
+/// published and cleared its flag.
+#[test]
+fn skew_a_one_sync_off_product_node_joins_and_gates_until_the_lone_node_clears() {
+    use super::bench_ack::cross_node_barrier;
+    let map = Arc::new(Map::default());
+    let (x, y) = (id(0x51), id(0x52));
+    let (xa, xl, xj) = product_node(&map, x, 7, true);
+    let (ya, yl, yj) = product_node(&map, y, 8, false);
+    let (xr, yr) = (Rows::default(), Rows::default());
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let b = nv_stx_types::id::BucketId::from_bytes([0x42; 16]).unwrap();
+    // X seeds alone (no record) and answers one-sync
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    let t = xa.admit(b, b"k").expect("X alone answers one-sync");
+    // Y (one-sync off) adds itself, flag never set, and never places
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    let rec = map.record.lock().unwrap().clone().unwrap().0;
+    assert!(rec.member(x.as_bytes()).unwrap().windowless_acks);
+    let ym = rec.member(y.as_bytes()).expect("Y self-added");
+    assert!(
+        !ym.windowless_acks,
+        "a one-sync-off node declared windowless acks"
+    );
+    assert!(ya.admit(b, b"y").is_none(), "reader-only places nothing");
+    // X sees Y: one-sync off
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(xl.one_sync_off());
+    assert!(xa.admit(b, b"k2").is_none());
+    // Y's barrier refuses while X's ack is unpublished
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(
+        !cross_node_barrier(&ya, &scope, b),
+        "Y read past X's unpublished ack"
+    );
+    // X publishes and clears; Y passes
+    xa.finish(&t);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert!(
+        !map.record
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .0
+            .member(x.as_bytes())
+            .unwrap()
+            .windowless_acks
+    );
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert!(cross_node_barrier(&ya, &scope, b));
 }

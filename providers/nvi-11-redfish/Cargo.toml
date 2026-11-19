@@ -1,0 +1,69 @@
+[package]
+name = "nv-stx-nvi-11-redfish"
+description = "NVI-11 BMC Redfish read-only inventory adapter provider (process, hosted by nv-stx-agent over nvpv/1); implements SEAM-26 §3.12 and §3.16 inventory.read"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# S4.28 R2 (XO ruling): the entrypoint core configuration names (`releases/<d>/bin/nv-stx-nvi-11-bmc`) carries no vendor
+# protocol token; the package keeps its name
+[[bin]]
+name = "nv-stx-nvi-11-bmc"
+path = "src/main.rs"
+
+[dependencies]
+# S4.28 R2: the provider process (nvpv/1 serve loop, requester and socket activation) and its exit codes, as nvi-06-dts
+nv-stx-runtime = { workspace = true }
+nv-stx-provider-sdk = { workspace = true }
+# S4.28 R2: the E-16 grant's enabling generation (`ConfigGeneration`); an L0 crate already in the graph through
+# nv-stx-net and nv-stx-platform
+nv-stx-types = { workspace = true }
+# S4.28 R1: the observation report body (`status::ObservationReport`), the §3.12 facets and the admitted descriptor
+# (`descriptor::SoftwareIntegrationDescriptor`); L5 -> L2, as nvi-06-dts
+nv-stx-platform = { workspace = true }
+# SEAM-13 INV-ID-58: the one process-uid reader (`proc_ids`) for the credential file's owner rule, as CP-019's
+# `read_private_file`. An L2 crate; rustls and rustix are already in its graph
+nv-stx-net = { workspace = true }
+# TLS 1.3 to the BMC with the certificate pinned (aws-lc-rs provider, SEAM-01 INV-WS-52); the SPKI of the presented
+# leaf through rustls-webpki (no first-party ASN.1 parser, as nv-stx-identity's `leaf_spki`); SHA-256 and the
+# constant-time compare through aws-lc-rs, the one crypto API (SEAM-01 INV-WS-10). All already in the lock file
+rustls = { workspace = true }
+rustls-webpki = { workspace = true }
+aws-lc-rs = { workspace = true }
+# the credential bytes and the request head that carries them are wiped on drop (SEAM-26 INV-NVP-34)
+zeroize = { workspace = true }
+# the Redfish documents (only the few fields read; every other member is ignored, never kept)
+serde = { workspace = true }
+serde_json = { workspace = true }
+# the poll's events (SEAM-18 owns the fields): document label and status code only, never a body
+tracing = { workspace = true }
+# the binary's one stderr subscriber (journald captures it), RUST_LOG else `info`: without it every tracing line of
+# this process, its warn lines included, went nowhere (XO ruling of 17 November 2026, option (i); confined in
+# dependency-policy.toml). The version and features already in the lock file (std, fmt, env-filter)
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# tests: the in-test TLS mock's self-signed certificates, generated in memory per run (aws-lc-rs backend, no `ring`;
+# confined in dependency-policy.toml)
+rcgen = { workspace = true }
+# tests (S4.28 R2): the host end (`HostSession`) of a real `nvpv/1` session that receives the adapter's
+# `integration_status`, as nvi-06-dts
+nv-stx-extension-api = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-12", "SEAM-13", "SEAM-16", "SEAM-18", "SEAM-19", "SEAM-26"]
+layer          = "provider"
+role           = "provider"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["card"]
+owner          = "observability"
+link-mode      = "process"
