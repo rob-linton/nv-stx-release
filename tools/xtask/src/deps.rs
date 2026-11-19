@@ -154,6 +154,10 @@ struct FirstParty {
     /// `nv-stx-secret-mem/inherited-fd`, nv-stx-kms-core only).
     #[serde(rename = "granted-features", default)]
     granted_features: BTreeMap<String, Vec<String>>,
+    /// Crate → the only first-party packages that may depend on it directly in a resolved release graph (S5.4 slice
+    /// 3, nv-stx's SEAM-01 ruling condition 7: openraft and redb only through nv-stx-kms-core and nv-stx-verifier).
+    #[serde(rename = "resolved-parents", default)]
+    resolved_parents: BTreeMap<String, Vec<String>>,
 }
 
 /// One `[first-party] confined` entry (SEAM-01 INV-WS-57).
@@ -256,6 +260,11 @@ impl Policy {
     /// Features only the listed first-party packages may enable, by `"<crate>/<feature>"`.
     pub fn granted_features(&self) -> &BTreeMap<String, Vec<String>> {
         &self.first_party.granted_features
+    }
+    /// Third-party crates whose direct dependents in every resolved release graph must be among the listed
+    /// first-party packages, by crate ([`check_resolved_parents`]).
+    pub fn resolved_parents(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.first_party.resolved_parents
     }
     /// Native-library declarations (name → table).
     pub fn native(&self) -> &BTreeMap<String, toml::Value> {
@@ -905,6 +914,125 @@ pub fn check_optional_via_resolved(
     }
 }
 
+/// Resolves the direct dependents (normal edges) of one third-party crate in one dist build's graph of a package.
+pub type DependentsResolver<'a> =
+    dyn FnMut(&str, &crate::dist::DistBuild, &str) -> Result<Vec<String>> + 'a;
+
+/// S5.4 slice 3 (nv-stx's SEAM-01 ruling, condition 7; the resolved half of INV-WS-57's confinement): every
+/// `[first-party.resolved-parents]` crate is reached ONLY through its listed first-party packages in every release graph.
+/// For every `[artifacts]` package, on every build `xtask dist` accepts (`dist::build_matrix`, dist's own `cargo tree`
+/// arguments, normal edges: the linked graph), whose resolved graph holds the crate, each package that depends on the
+/// crate directly must be listed; every path to the crate then passes through a listed package. The oracle is Cargo's
+/// resolution of the graph (`cargo tree -i`), never the manifests `check-layers` and [`check_confined`] read. It fails
+/// closed: a package with no accepted build, a resolution error, or a graph without the package is a finding.
+pub fn check_resolved_parents(
+    ws: &Workspace,
+    layers: &Layers,
+    parents: &BTreeMap<String, Vec<String>>,
+    resolve: &mut crate::unsafe_check::Resolver<'_>,
+    dependents: &mut DependentsResolver<'_>,
+    f: &mut Findings,
+) {
+    if parents.is_empty() {
+        return;
+    }
+    for pkg in layers.artifacts.keys() {
+        let Some(p) = ws.pkgs.get(pkg) else {
+            continue;
+        };
+        let matrix = crate::dist::build_matrix(p);
+        if matrix.is_empty() {
+            f.err(format!(
+                "INV-WS-57: release package {pkg} has no build dist accepts, so its graph cannot be checked"
+            ));
+        }
+        for b in &matrix {
+            let what = format!(
+                "{pkg} ({} {} {})",
+                b.class,
+                b.target,
+                b.deployment_profile.as_deref().unwrap_or("default")
+            );
+            let nodes = match resolve(pkg, b) {
+                Err(e) => {
+                    f.err(format!(
+                        "INV-WS-57: could not resolve release {what}: {e:#}"
+                    ));
+                    continue;
+                }
+                Ok(nodes) if !nodes.iter().any(|n| n.name == *pkg) => {
+                    f.err(format!(
+                        "INV-WS-57: the resolved graph of release {what} lacks the package itself"
+                    ));
+                    continue;
+                }
+                Ok(nodes) => nodes,
+            };
+            for (krate, allowed) in parents {
+                if !nodes.iter().any(|n| n.name == *krate) {
+                    continue;
+                }
+                match dependents(pkg, b, krate) {
+                    Err(e) => f.err(format!(
+                        "INV-WS-57: could not resolve the dependents of {krate} in release {what}: {e:#}"
+                    )),
+                    Ok(ds) if ds.is_empty() => f.err(format!(
+                        "INV-WS-57: release {what} holds {krate} but its dependents did not resolve"
+                    )),
+                    Ok(ds) => {
+                        for d in ds.iter().filter(|d| !allowed.contains(d)) {
+                            f.err(format!(
+                                "INV-WS-57: release {what}: {d} depends on {krate}, which a release graph reaches only through {allowed:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The real [`DependentsResolver`]: `cargo tree` with dist's own arguments (`nv_stx_build::pipeline::tree_args`, normal
+/// edges, the graph `xtask dist` audits for a binary), inverted at the crate and one level deep.
+pub fn cargo_tree_dependents(
+    root: &Path,
+) -> impl FnMut(&str, &crate::dist::DistBuild, &str) -> Result<Vec<String>> + '_ {
+    move |pkg, b, krate| {
+        let mut a = nv_stx_build::pipeline::tree_args(
+            pkg,
+            &b.target,
+            "normal",
+            b.no_default_features,
+            &b.features,
+        );
+        // dist's arguments with the depth prefix instead of none: depth 0 is the crate, depth 1 its direct dependents
+        let at = a
+            .iter()
+            .position(|x| x == "--prefix")
+            .context("tree_args has --prefix")?;
+        let slot = a.get_mut(at + 1).context("--prefix has a value")?;
+        *slot = "depth".to_owned();
+        a.extend(["-i", krate, "--depth", "1"].map(str::to_owned));
+        let mut c = Command::new("cargo");
+        c.current_dir(root).args(&a);
+        Ok(parse_dependents(&run_capture(&mut c)?))
+    }
+}
+
+/// The depth-1 package names of `cargo tree -i <crate> --prefix depth --depth 1` output (`1<name> v<version> …`).
+pub fn parse_dependents(out: &str) -> Vec<String> {
+    let mut v: Vec<String> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix('1'))
+        .filter(|l| !l.starts_with(|c: char| c.is_ascii_digit()))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_owned)
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// CT-WS-14: a lockfile that changed against the base ref without any manifest change of its workspace is rejected
 /// (a lock-only `cargo update`, including a `--precise` change, must be pinned in the manifest that adopts the
 /// version). `changed` is the merge-base-scoped change list. The `plugins/` lockfile also accepts root and
@@ -1369,6 +1497,15 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
     let mut resolve = crate::unsafe_check::cargo_tree_resolver(root);
     check_test_tier_out_of_release(&ws, &layers, &mut resolve, &mut f);
     check_optional_via_resolved(&ws, &layers, &mut resolve, &mut f);
+    let mut dependents = cargo_tree_dependents(root);
+    check_resolved_parents(
+        &ws,
+        &layers,
+        policy.resolved_parents(),
+        &mut resolve,
+        &mut dependents,
+        &mut f,
+    );
     let files: Vec<String> = walk(root).iter().map(|p| rel(root, p)).collect();
     check_native_sources(root, &files, &mut f);
     let fuzz_deny = root.join(FUZZ_DENY);
@@ -2732,6 +2869,175 @@ mod tests {
         assert!(
             g.iter().any(|n| n.name == "nv-stx-journal"),
             "positive control: storage holds the journal"
+        );
+    }
+
+    /// S5.4 slice 3 (nv-stx's SEAM-01 ruling, condition 7) on synthetic graphs over the real workspace metadata and the
+    /// committed policy. The policy confines openraft and redb to nv-stx-kms-core and nv-stx-verifier. DENY: a storage,
+    /// lb or agent release whose resolved graph holds either crate through an edge of its own (or of another first-party
+    /// crate) is refused. ALLOW: the same crates reached through nv-stx-verifier or nv-stx-kms-core, in every build of
+    /// their artifacts. Fail-closed: a dependents resolution error, and a graph that holds the crate with no resolved
+    /// dependent, are findings.
+    #[test]
+    fn s54_3_openraft_and_redb_are_reached_only_through_kms_core_and_the_verifier() {
+        let (ws, layers) = tt_real();
+        let policy = Policy::load(&crate::root()).expect("policy loads (harness)");
+        let parents = policy.resolved_parents();
+        for c in ["openraft", "redb"] {
+            assert_eq!(
+                parents.get(c).map(Vec::as_slice),
+                Some(["nv-stx-kms-core".to_owned(), "nv-stx-verifier".to_owned()].as_slice()),
+                "{c}"
+            );
+        }
+        // every artifact's graph holds both crates
+        let mut graph =
+            |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                Ok(vec![
+                    tt_node(pkg, &[]),
+                    tt_node("openraft", &["storage-v2"]),
+                    tt_node("redb", &["std"]),
+                ])
+            };
+        let mut seen = Vec::new();
+        let mut dependents =
+            |pkg: &str, b: &crate::dist::DistBuild, krate: &str| -> Result<Vec<String>> {
+                seen.push((
+                    pkg.to_owned(),
+                    b.deployment_profile.clone(),
+                    krate.to_owned(),
+                ));
+                Ok(match pkg {
+                    // DENY: an edge of the artifact itself, and one of a first-party library it links
+                    "nv-stx-storage" | "nv-stx-agent" => vec![pkg.to_owned()],
+                    "nv-stx-lb" => vec!["nv-stx-kernel".to_owned()],
+                    // ALLOW: the grantees
+                    "nv-stx-kms" => vec!["nv-stx-kms-core".to_owned()],
+                    _ => vec!["nv-stx-verifier".to_owned()],
+                })
+            };
+        let mut f = Findings::default();
+        check_resolved_parents(&ws, &layers, parents, &mut graph, &mut dependents, &mut f);
+        for (d, release) in [
+            (
+                "nv-stx-storage",
+                "nv-stx-storage (card aarch64-unknown-linux-gnu default)",
+            ),
+            (
+                "nv-stx-agent",
+                "nv-stx-agent (card aarch64-unknown-linux-gnu default)",
+            ),
+            (
+                "nv-stx-kernel",
+                "nv-stx-lb (card aarch64-unknown-linux-gnu default)",
+            ),
+        ] {
+            for c in ["openraft", "redb"] {
+                assert!(
+                    f.has(&format!("INV-WS-57: release {release}: {d} depends on {c}")),
+                    "{d} {c}: {f:?}"
+                );
+            }
+        }
+        // ALLOW: no finding names a grantee's edge
+        assert!(!f.has("nv-stx-verifier depends on"), "{f:?}");
+        assert!(!f.has("nv-stx-kms-core depends on"), "{f:?}");
+        // both verifier profiles were checked, for both crates
+        for profile in [None, Some("generic-host".to_owned())] {
+            for c in ["openraft", "redb"] {
+                assert!(
+                    seen.iter()
+                        .any(|(p, d, k)| p == "nv-stx-verifier" && *d == profile && k == c),
+                    "verifier {profile:?} {c}: {seen:?}"
+                );
+            }
+        }
+
+        // fail closed
+        let mut failing = |_: &str, _: &crate::dist::DistBuild, _: &str| -> Result<Vec<String>> {
+            anyhow::bail!("cargo tree -i failed")
+        };
+        let mut f = Findings::default();
+        check_resolved_parents(&ws, &layers, parents, &mut graph, &mut failing, &mut f);
+        assert!(
+            f.has(
+                "INV-WS-57: could not resolve the dependents of openraft in release nv-stx-verifier"
+            ),
+            "{f:?}"
+        );
+        let mut none = |_: &str, _: &crate::dist::DistBuild, _: &str| -> Result<Vec<String>> {
+            Ok(Vec::new())
+        };
+        let mut f = Findings::default();
+        check_resolved_parents(&ws, &layers, parents, &mut graph, &mut none, &mut f);
+        assert!(
+            f.has("holds redb but its dependents did not resolve"),
+            "{f:?}"
+        );
+    }
+
+    /// S5.4 slice 3, `parse_dependents` on the shape `cargo tree -i openraft --prefix depth --depth 1 -f '{p}|{f}'`
+    /// prints: the depth-1 names only, never the crate itself at depth 0.
+    #[test]
+    fn s54_3_parse_dependents_reads_depth_one() {
+        let out = "0openraft v0.9.25|storage-v2\n1nv-stx-kms-core v0.1.0 (/w/crates/nv-stx-kms-core)|\n\
+                   1nv-stx-verifier v0.1.0 (/w/services/nv-stx-verifier)|default\n";
+        assert_eq!(
+            parse_dependents(out),
+            vec!["nv-stx-kms-core".to_owned(), "nv-stx-verifier".to_owned()]
+        );
+        assert!(parse_dependents("").is_empty());
+    }
+
+    /// S5.4 slice 3 with real Cargo resolution (the oracle `xtask dist` builds from). ALLOW: today's release graphs
+    /// reach openraft and redb only through nv-stx-kms-core and nv-stx-verifier. Positive controls, so the check is not
+    /// vacuous: both verifier profiles (default and generic-host) hold both crates with nv-stx-verifier their one
+    /// dependent, and the kms artifact holds them through nv-stx-kms-core.
+    #[test]
+    fn s54_3_real_release_graphs_reach_openraft_and_redb_only_through_their_grantees() {
+        let (ws, layers) = tt_real();
+        let root = crate::root();
+        let policy = Policy::load(&root).expect("policy loads (harness)");
+        let mut resolve = crate::unsafe_check::cargo_tree_resolver(&root);
+        let mut real = cargo_tree_dependents(&root);
+        let mut seen: Vec<(String, Option<String>, String, Vec<String>)> = Vec::new();
+        let mut recording =
+            |pkg: &str, b: &crate::dist::DistBuild, krate: &str| -> Result<Vec<String>> {
+                let ds = real(pkg, b, krate)?;
+                seen.push((
+                    pkg.to_owned(),
+                    b.deployment_profile.clone(),
+                    krate.to_owned(),
+                    ds.clone(),
+                ));
+                Ok(ds)
+            };
+        let mut f = Findings::default();
+        check_resolved_parents(
+            &ws,
+            &layers,
+            policy.resolved_parents(),
+            &mut resolve,
+            &mut recording,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        for profile in [None, Some("generic-host".to_owned())] {
+            for c in ["openraft", "redb"] {
+                assert!(
+                    seen.iter().any(|(p, d, k, ds)| p == "nv-stx-verifier"
+                        && *d == profile
+                        && k == c
+                        && ds == &["nv-stx-verifier".to_owned()]),
+                    "positive control: verifier {profile:?} {c}: {seen:?}"
+                );
+            }
+        }
+        assert!(
+            seen.iter().any(|(p, _, k, ds)| p == "nv-stx-kms"
+                && k == "openraft"
+                && ds == &["nv-stx-kms-core".to_owned()]),
+            "positive control: kms through kms-core: {seen:?}"
         );
     }
 
