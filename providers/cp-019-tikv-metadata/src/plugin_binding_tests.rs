@@ -212,7 +212,7 @@ fn s27_the_owners_create_commits_the_binding_head_events_and_record() {
     // the binding pins the installation's schema digest (the route body carries none)
     assert_eq!(b.schema_digest, SCHEMA.to_vec());
     // field 30: the creator is the verified dispatch's principal, the scope's own actor
-    assert_eq!(b.created_by().unwrap(), Some(actor(OWNER)));
+    assert_eq!(b.creator().unwrap(), Some(actor(OWNER)));
     let head = mem
         .get::<BindingSetHead>(&s, &PluginBindingKey::head(bucket(BK)))
         .unwrap();

@@ -326,7 +326,7 @@ impl PluginBinding {
     ///
     /// # Errors
     /// `MD_VALUE_MALFORMED` when a present `created_by` is not a `PrincipalId`.
-    pub fn created_by(&self) -> Result<Option<PrincipalId>, MdCodecError> {
+    pub fn creator(&self) -> Result<Option<PrincipalId>, MdCodecError> {
         self.created_by
             .as_deref()
             .map(|b| {
@@ -504,7 +504,7 @@ impl Body for PluginBinding {
             output.grant()?;
         }
         // SEAM-03 INV-MD-38: a present creator names one PrincipalId, never an empty or zero default
-        self.created_by()?;
+        self.creator()?;
         if let Some(settings) = &self.settings {
             // SEAM-03 INV-MD-38: a bounded canonical object under a schema that has settings (C2 rule 2)
             super::binding_settings::check_settings(settings, &self.schema_digest)?;

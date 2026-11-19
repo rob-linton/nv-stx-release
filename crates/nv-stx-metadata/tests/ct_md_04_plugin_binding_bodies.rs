@@ -585,7 +585,7 @@ fn created_by_field_30_bytes_capability_and_refusals() {
     let mut plain_bytes = Vec::new();
     plain.encode_body(&mut plain_bytes).unwrap();
     assert_eq!(plain_bytes, unhex(VALID_BODY_HEX), "no field 30: v1 bytes");
-    assert_eq!(plain.created_by().unwrap(), None);
+    assert_eq!(plain.creator().unwrap(), None);
     let who = PrincipalId::from_bytes([0x7A; 16]).unwrap();
     let with = PluginBinding {
         created_by: Some(who.as_bytes().to_vec()),
@@ -599,7 +599,7 @@ fn created_by_field_30_bytes_capability_and_refusals() {
     assert_eq!(with_bytes, want, "field 30 is appended, nothing else moves");
     let back = round_trip(&with).unwrap();
     assert_eq!(back, with);
-    assert_eq!(back.created_by().unwrap(), Some(who));
+    assert_eq!(back.creator().unwrap(), Some(who));
     assert_eq!(Record::required_caps(&with), vec![BINDING_CREATED_BY_CAP]);
     let both = PluginBinding {
         output: Some(BindingOutput::of(
