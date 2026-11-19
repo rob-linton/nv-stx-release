@@ -887,12 +887,20 @@ pub(crate) fn renew_and_join(
                 // S6.24 slice 2 (SEAM-05 owner, V2 (2)): a membership past the start's single holder (another member
                 // that may hold an ack, this node demoted or draining) puts every bucket lifted at run time back on
                 // two-sync until the next start reads it
-                if let Some(w) = j.windowless.as_ref()
-                    && (lease.one_sync_off()
-                        || lease.draining()
-                        || lease.ack_members().is_some_and(|n| n > 1))
-                {
-                    (w.demote)("the cluster membership names more than this node, or demoted it");
+                if let Some(w) = j.windowless.as_ref() {
+                    // the reason named from the same lease state the decision reads (nv-stx3, SEAM-11 co-owner)
+                    let why = if lease.draining() {
+                        Some("drain: this node is draining")
+                    } else if lease.one_sync_off() {
+                        Some("demoted: this node's one-sync is off")
+                    } else if lease.ack_members().is_some_and(|n| n > 1) {
+                        Some("membership change: the record names another ack-capable member")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        (w.demote)(why);
+                    }
                 }
                 // q150 P3-2: one INFO line per one-sync/two-sync transition, from this same read
                 super::membership::log_one_sync_mode(lease, j, rec.as_ref().map(|(r, _)| r));

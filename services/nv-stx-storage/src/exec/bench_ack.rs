@@ -1114,6 +1114,13 @@ impl OneSyncFallback {
         for b in &self.puts_only {
             ack.puts_only_bucket(*b);
         }
+        if !self.puts_only.is_empty() {
+            tracing::info!(
+                buckets = self.puts_only.len(),
+                reason = "single-holder start: Enabled at the start's versioning read",
+                "S6.24: Enabled buckets keep one-sync for their PUTs (versioned at their T); their Completes take two-sync"
+            );
+        }
     }
 }
 
@@ -2231,10 +2238,22 @@ impl VersioningChange {
             .get(&self.bucket)
             .is_some_and(|(n, epoch)| *n == 1 && *epoch == self.epoch);
         // single holder as the START read it (never a run-time guess); a later membership change only demotes
-        let lift = alone
-            && enabled_one_sync(to as i32)
-            && ack.single_holder.load(Ordering::Acquire)
-            && !ack.draining();
+        let enabled = enabled_one_sync(to as i32);
+        let single = ack.single_holder.load(Ordering::Acquire);
+        let draining = ack.draining();
+        let lift = alone && enabled && single && !draining;
+        // the reason named from the same reads the decision uses (nv-stx3, SEAM-11 co-owner)
+        let reason = if lift {
+            "single-holder start, this change's own known commit to Enabled"
+        } else if !enabled {
+            "not Enabled (or this build keeps Enabled two-sync)"
+        } else if !alone {
+            "another versioning change of the bucket overlapped"
+        } else if draining {
+            "drain: this node is draining"
+        } else {
+            "not the start's single holder (or demoted by a membership change)"
+        };
         if lift {
             s.two_sync_buckets.remove(&self.bucket);
             s.puts_only.insert(self.bucket);
@@ -2243,11 +2262,13 @@ impl VersioningChange {
         drop(s);
         if lift {
             tracing::info!(
+                reason,
                 "S6.24: a bucket changed to Enabled keeps one-sync for its PUTs (versioned at their T); its Completes take \
                  two-sync"
             );
         } else {
             tracing::info!(
+                reason,
                 alone,
                 to = to as i32,
                 "S6.24: a committed versioning change leaves its bucket's PUTs on two-sync until the next start"
