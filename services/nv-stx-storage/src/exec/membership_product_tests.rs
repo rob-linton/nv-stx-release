@@ -451,7 +451,7 @@ fn s623_m9_1_the_product_arms_fence_then_lease_and_never_start_the_window() {
     );
     let replay = at("let(scopes,upto,reconcile)=super::bench_ack::replay_until_done(");
     let lease = at(
-        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b);}",
+        "ifself.product_membership&&letSome(b)=self.bench.as_ref(){self.start_product_lease(b,product_release_list(product_window.as_ref()));}",
     );
     assert!(
         fence < replay && replay < lease,
@@ -470,7 +470,7 @@ fn s623_m9_1_the_product_arms_fence_then_lease_and_never_start_the_window() {
     let body = &src[start..start + src[start + 3..].find("fn").unwrap()];
     assert!(!body.contains("start_window"), "{body}");
     assert!(
-        body.contains("self.start_lease(bench,node.ok(),&[],"),
+        body.contains("self.start_lease(bench,node.ok(),&[],release,"),
         "{body}"
     );
     assert!(body.contains("true,);}"), "required: {body}");

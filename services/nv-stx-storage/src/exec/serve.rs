@@ -129,6 +129,15 @@ mod lineage_e2e_tests;
 /// the window when the plan names none, and the test doubles' [`StreamIo::max_window`].
 pub(crate) const WINDOW_BYTES: usize = 61_440;
 
+/// q150 P3-3 (the SEAM-03 owner's ruling): a product node's membership release list, from the same one catalog read
+/// `window` (`ExecSource::product_window`) its window rows are written from: the catalog's namespaces, so a release
+/// reads and settles a released peer's rows in each of them. A single-holder or no catalog (`None`): none, as before.
+pub(in crate::exec) fn product_release_list(
+    window: Option<&(Vec<NodeId>, Vec<NamespaceScope>)>,
+) -> &[NamespaceScope] {
+    window.map_or(&[], |(_, namespaces)| namespaces.as_slice())
+}
+
 /// A GET's window: the plan's `window_size` (the lb's receive bound, `validate_event`), capped by what one frame of
 /// this stream can carry. Never 0.
 /// How a GET's windows leave: `window` bytes each, inline frames or (operator q44 R-E, `relay`) slots of the session's
@@ -1548,8 +1557,14 @@ impl<S: ExecSource> ExecHost<S> {
     /// S6.23 M9-1: a declared product node's writer lease and join (required: no one-sync ack until held and joined),
     /// rejoining over a release only when the replay left nothing unpublished, as [`Self::start_window`] decides it. No
     /// namespaces and no window: a release by this node settles no window rows. S6.29-P4a: the buckets the replay left
-    /// unpublished stay noted for [`Self::start_product_window`], which runs after this.
-    fn start_product_lease(&self, bench: &Arc<super::bench_ack::BenchAck>) {
+    /// unpublished stay noted for [`Self::start_product_window`], which runs after this. q150 P3-3: `release` is the
+    /// release list ([`product_release_list`] of the start's one catalog read, the window's own list): a release by
+    /// this node reads and settles a peer's window rows there; the start list stays empty (the seed as before).
+    fn start_product_lease(
+        &self,
+        bench: &Arc<super::bench_ack::BenchAck>,
+        release: &[NamespaceScope],
+    ) {
         let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
         let left = self.left_unpublished.noted();
         let fenced = self.left_unpublished.fenced();
@@ -1557,6 +1572,7 @@ impl<S: ExecSource> ExecHost<S> {
             bench,
             node.ok(),
             &[],
+            release,
             (left.is_empty() && !fenced).then(|| self.left_unpublished.counts()),
             true,
         );
@@ -1585,6 +1601,7 @@ impl<S: ExecSource> ExecHost<S> {
         self.start_lease(
             bench,
             node.as_ref().ok().copied(),
+            &namespaces,
             &namespaces,
             (left.is_empty() && !fenced).then(|| self.left_unpublished.counts()),
             true,
@@ -1619,19 +1636,21 @@ impl<S: ExecSource> ExecHost<S> {
     /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, renewed by its own thread over the bed
     /// metadata. S6.23 M1: required on every bed node, a lone one too (no `holders > 1` exemption). S6.23 M2: held for
     /// an ack only once the same thread has CASed this node's own ClusterMembership entry to Joining
-    /// (`super::membership`, seeded from the bed source's `holders[]`; the record is `created_on_empty` when
-    /// `namespaces`, the bed source's, is empty). S6.23 M6a: the release observer reads and settles window rows in
-    /// `namespaces`; `rejoin`: the start replay left nothing unpublished, so a row its release fenced is re-acquired
-    /// (S6.23 XO design B: with the FINAL record, carrying these counts).
+    /// (`super::membership`, seeded from the bed source's `holders[]`; the record is `created_on_empty` when `start`,
+    /// the bed source's namespaces, is empty). S6.23 M6a: the release observer reads and settles window rows in
+    /// `release` (q150 P3-3: a bed passes its `start` list again; a product start its catalog's, see
+    /// [`Self::start_product_lease`]); `rejoin`: the start replay left nothing unpublished, so a row its release fenced
+    /// is re-acquired (S6.23 XO design B: with the FINAL record, carrying these counts).
     /// With no node identity, an instance ID that cannot be minted or a thread that cannot start, the lease stays
     /// installed and never held: every one-sync write of this process takes two-sync (fail closed), with one ERROR line.
-    /// S6.23 M9-1: a product start ([`Self::product_membership`]) passes no namespaces, seeds nothing (it joins only the
-    /// entry the record holds for it) and keeps no holders.
+    /// S6.23 M9-1: a product start ([`Self::product_membership`]) passes no `start` namespaces, seeds nothing (it joins
+    /// only the entry the record holds for it) and keeps no holders.
     fn start_lease(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
         node: Option<nv_stx_types::id::NodeId>,
-        namespaces: &[NamespaceScope],
+        start: &[NamespaceScope],
+        release: &[NamespaceScope],
         rejoin: Option<super::bench_replay::FinalCounts>,
         required: bool,
     ) {
@@ -1684,12 +1703,14 @@ impl<S: ExecSource> ExecHost<S> {
             port: Arc::new(MdMembership {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
-                namespaces: namespaces.to_vec(),
+                // q150 P3-3: the release list (activity and release read the same one), never the seed's
+                namespaces: release.to_vec(),
                 product: self.product_membership,
                 floor: std::sync::OnceLock::new(),
             }),
             holders,
-            empty: namespaces.is_empty(),
+            // q150 P3-3: the seed semantics from the start list only (a product start's is empty, as before)
+            empty: start.is_empty(),
             // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
             create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
@@ -2565,17 +2586,20 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             {
                 self.start_window(b, namespaces);
             }
+            // q150 P3-3: ONE catalog read for the process's life: the lease's release list and the window's list are
+            // the same namespaces (the catalog is loaded once at start and never refreshed)
+            let product_window = self.source.product_window();
             // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
-                self.start_product_lease(b);
+                self.start_product_lease(b, product_release_list(product_window.as_ref()));
             }
             // S6.29-P4a: then, on a multi-holder catalog only, its window (rows written once the join committed); a
             // single-holder product start keeps none. Multi-node product writes stay two-sync
             // (`bench_ack::product_cluster_one_sync_ready`)
             if let Some(b) = self.bench.as_ref()
-                && let Some((holders, namespaces)) = self.source.product_window()
+                && let Some((holders, namespaces)) = product_window
             {
                 self.start_product_window(b, holders, namespaces);
             }
