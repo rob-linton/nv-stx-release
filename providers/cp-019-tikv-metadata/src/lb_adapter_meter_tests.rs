@@ -194,6 +194,7 @@ fn metered(fx: &LbAdapterFixture) -> (Fx<'_>, Arc<MemLog>) {
     let a = bare(fx).with_meter(MeterPorts {
         log: log.clone(),
         accept: Arc::new(acceptance()),
+        producers: None,
     });
     (a, log)
 }
@@ -474,5 +475,348 @@ fn s420_deny_no_meter_ports_is_feature_disabled_before_the_body() {
             serve(&a, &lb(0x4C), &b).unwrap_err().code(),
             err::ERR_FEATURE_DISABLED
         );
+    }
+}
+
+// ---- S4.21 5b-2: C2 OwnMeterProducer (method 15) through `serve_meta` ------------------------------------------------
+//
+// The acceptance facts are CP-019's `RecordAcceptance` over ServiceAssignment rows written by `put_service_assignment`
+// into an in-memory assignment store; the record half is `RecordProducers` over the same store with a counting test
+// issuer. The oracle is the stored TelemetryAssignment record, decoded.
+// - ALLOW: lb 0x4C (ACTIVE ingress) asks: a producer is minted, recorded and answered (index 0, generation 1); asking
+//   again answers the same id and generation, minting nothing; lb 0x41 (ACTIVE) gets a different id in the same record.
+// - DENY, each the uniform `BIL_EVIDENCE_REJECTED` (byte-identical) with nothing minted or written: a storage peer on
+//   0x4C's node, lb 0x4B whose only row is DRAINING, lb 0x4A with no row, and any lb while the cache is not loaded;
+//   `ERR_FEATURE_DISABLED` with no meter ports or meter ports without the registry; `ERR_MALFORMED_MESSAGE` for a body
+//   that is not protobuf.
+
+mod own_meter_producer {
+    use super::*;
+    use crate::assign_cache::RecordAcceptance;
+    use crate::infra_assign::put_service_assignment;
+    use crate::infra_assign::tests::{MemAssignments, block};
+    use crate::own_producer::{ProducerIssuer, RecordProducers};
+    use nv_stx_metadata::lb_adapter::wire::{
+        decode_own_meter_producer_answer, encode_own_meter_producer,
+    };
+    use nv_stx_metadata::records::service_assignment::{AssignmentState, ServiceAssignmentKey};
+    use nv_stx_metadata::records::telemetry_assignment::{
+        decode_telemetry_assignment, telemetry_assignment_prefix,
+    };
+    use nv_stx_types::DeploymentRole;
+    use nv_stx_types::id::ShardId;
+
+    /// Counts its draws; each draw is distinct.
+    #[derive(Default)]
+    struct Issuer {
+        draws: AtomicU8,
+    }
+
+    impl ProducerIssuer for Issuer {
+        fn producer(&self) -> Result<ProducerId, NvStxError> {
+            let n = self.draws.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(ProducerId::from_bytes([0x70 + n; 16]).unwrap())
+        }
+        fn shard(&self) -> Result<ShardId, NvStxError> {
+            let n = self.draws.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(ShardId::from_bytes([0x70 + n; 16]).unwrap())
+        }
+    }
+
+    /// The assignment store with lb 0x4C and 0x41 ACTIVE, 0x4B DRAINING (all for namespace 0x22), and the cache over
+    /// it, loaded when `load`.
+    fn world(load: bool) -> (Arc<MemAssignments>, Arc<RecordAcceptance<MemAssignments>>) {
+        let m = Arc::new(MemAssignments::default());
+        for (n, state) in [
+            (0x4C, AssignmentState::Active),
+            (0x41, AssignmentState::Active),
+            (0x4B, AssignmentState::Draining),
+        ] {
+            let id = ServiceAssignmentKey {
+                scope: ns(NS),
+                role: DeploymentRole::Ingress,
+                member: node(n),
+            };
+            block(put_service_assignment(&*m, &id, state, None)).unwrap();
+        }
+        let accept = Arc::new(RecordAcceptance::new(Arc::clone(&m)));
+        if load {
+            block(accept.refresh()).unwrap();
+        }
+        (m, accept)
+    }
+
+    fn with_producers<'a>(
+        fx: &'a LbAdapterFixture,
+        m: &Arc<MemAssignments>,
+        accept: Arc<RecordAcceptance<MemAssignments>>,
+        issuer: &Arc<Issuer>,
+    ) -> Fx<'a> {
+        let mem = Mem::default();
+        plant_stripe(&mem, NS);
+        bare(fx).with_meter(MeterPorts {
+            log: Arc::new(MemLog {
+                mem,
+                calls: AtomicUsize::new(0),
+                salt: AtomicU8::new(1),
+            }),
+            accept,
+            producers: Some(Arc::new(RecordProducers::new(
+                Arc::clone(m),
+                Arc::clone(issuer) as Arc<dyn ProducerIssuer>,
+            ))),
+        })
+    }
+
+    fn own(a: &Fx<'_>, peer: &ServiceInstanceRef, body: &[u8]) -> Result<Vec<u8>, NvStxError> {
+        crate::bucket_admin::tests::block_on(a.serve_meta(peer, method::OWN_METER_PRODUCER, body))
+            .map(|z| z.to_vec())
+            .map_err(|e| match e {
+                ServeMetaError::Failed(e) => e,
+                ServeMetaError::MethodUnsupported => panic!("method 15 is a C2 method"),
+            })
+    }
+
+    /// One stored TelemetryAssignment record: (site_rack, generation, producers as (node, kind, index, id)).
+    type StoredRecord = (Vec<u8>, u64, Vec<(NodeId, u8, u16, ProducerId)>);
+
+    /// The stored TelemetryAssignment records.
+    fn records(m: &MemAssignments) -> Vec<StoredRecord> {
+        m.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.starts_with(&telemetry_assignment_prefix()))
+            .map(|(k, v)| {
+                let (id, body) = decode_telemetry_assignment(k, v).unwrap();
+                let ps = body.producers.iter().map(|p| p.parts().unwrap()).collect();
+                (id.site_rack, body.assignment_generation, ps)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn s421_allow_an_assigned_lb_gets_its_producer_minted_recorded_and_answered() {
+        let fx = fixture();
+        let (m, accept) = world(true);
+        let issuer = Arc::new(Issuer::default());
+        let a = with_producers(&fx, &m, accept, &issuer);
+        let req = encode_own_meter_producer();
+        assert!(req.is_empty(), "the empty message");
+        let first = decode_own_meter_producer_answer(&own(&a, &lb(0x4C), &req).unwrap()).unwrap();
+        assert_eq!(
+            (first.producer_index, first.assignment_generation.get()),
+            (0, 1)
+        );
+        // the oracle: the stored record holds exactly that producer for the peer's node
+        assert_eq!(
+            records(&m),
+            vec![(
+                crate::own_producer::CLUSTER_SITE_RACK.to_vec(),
+                1,
+                vec![(node(0x4C), 1, 0, first.producer_id)]
+            )]
+        );
+        let draws = issuer.draws.load(Ordering::SeqCst);
+        assert_eq!(draws, 2, "one shard, one producer");
+        // again: the same id and generation, nothing minted
+        let again = decode_own_meter_producer_answer(&own(&a, &lb(0x4C), &req).unwrap()).unwrap();
+        assert_eq!(again, first);
+        assert_eq!(issuer.draws.load(Ordering::SeqCst), draws);
+        // a second assigned lb: a different id in the same record
+        let other = decode_own_meter_producer_answer(&own(&a, &lb(0x41), &req).unwrap()).unwrap();
+        assert_ne!(other.producer_id, first.producer_id);
+        assert_eq!(other.assignment_generation.get(), 2);
+        let r = records(&m);
+        assert_eq!(r.len(), 1, "one record");
+        assert_eq!(
+            r[0].2,
+            vec![
+                (node(0x4C), 1, 0, first.producer_id),
+                (node(0x41), 1, 0, other.producer_id)
+            ]
+        );
+    }
+
+    #[test]
+    fn s421_deny_a_non_lb_peer_an_unassigned_or_draining_lb_and_an_unloaded_cache() {
+        let fx = fixture();
+        let req = encode_own_meter_producer();
+        let (m, accept) = world(true);
+        let issuer = Arc::new(Issuer::default());
+        let a = with_producers(&fx, &m, accept, &issuer);
+        let before = m.rows.lock().unwrap().clone();
+        let storage_peer = ServiceInstanceRef {
+            node: node(0x4C),
+            role: ServiceRole::Storage,
+        };
+        let refusals: Vec<NvStxError> = [
+            ("a storage peer on an assigned node", storage_peer),
+            ("an lb whose only row is DRAINING", lb(0x4B)),
+            ("an lb with no row", lb(0x4A)),
+        ]
+        .into_iter()
+        .map(|(what, peer)| {
+            let e = own(&a, &peer, &req).expect_err(what);
+            assert_eq!(e.code(), bil::BIL_EVIDENCE_REJECTED, "{what}");
+            e
+        })
+        .collect();
+        // the uniform refusal: byte-identical, no detail
+        for e in &refusals[1..] {
+            assert_eq!(format!("{e:?}"), format!("{:?}", refusals[0]));
+        }
+        // the cache not loaded: the assigned lb is refused too
+        let (m2, cold) = world(false);
+        let a2 = with_producers(&fx, &m2, cold, &issuer);
+        let before2 = m2.rows.lock().unwrap().clone();
+        assert_eq!(
+            own(&a2, &lb(0x4C), &req).unwrap_err().code(),
+            bil::BIL_EVIDENCE_REJECTED
+        );
+        assert_eq!(issuer.draws.load(Ordering::SeqCst), 0, "nothing minted");
+        assert_eq!(*m.rows.lock().unwrap(), before, "nothing written");
+        assert_eq!(*m2.rows.lock().unwrap(), before2, "nothing written");
+        // a body that is not protobuf, before the acceptance rule
+        assert_eq!(
+            own(&a, &lb(0x4C), &[0x0A, 0x10, 0x22]).unwrap_err().code(),
+            err::ERR_MALFORMED_MESSAGE
+        );
+        // PRESERVE: the same adapter answers the assigned lb
+        assert!(own(&a, &lb(0x4C), &req).is_ok());
+    }
+
+    #[test]
+    fn s421_deny_without_meter_ports_or_without_the_registry_is_feature_disabled() {
+        let fx = fixture();
+        let req = encode_own_meter_producer();
+        // no meter ports at all
+        assert_eq!(
+            own(&bare(&fx), &lb(0x4C), &req).unwrap_err().code(),
+            err::ERR_FEATURE_DISABLED
+        );
+        // the bed's shape: meter ports with no producer registry (method 7 is served, method 15 is not)
+        let (a, _log) = metered(&fx);
+        assert!(a.serves_meter());
+        for b in [req.clone(), vec![0xFF; 4]] {
+            assert_eq!(
+                own(&a, &lb(0x4C), &b).unwrap_err().code(),
+                err::ERR_FEATURE_DISABLED
+            );
+        }
+    }
+
+    /// One `CLUSTER_SITE_RACK` record under shard `shard` holding `producers` as (node, id) at (LbRelay, 0).
+    fn seed_cluster(m: &MemAssignments, shard: u8, producers: &[(u8, u8)]) {
+        let id = nv_stx_metadata::records::telemetry_assignment::TelemetryAssignmentKey {
+            site_rack: crate::own_producer::CLUSTER_SITE_RACK.to_vec(),
+            shard: ShardId::from_bytes([shard; 16]).unwrap(),
+        };
+        let ps = producers
+            .iter()
+            .map(|(n, p)| {
+                nv_stx_metadata::records::telemetry_assignment::Producer::new(
+                    &node(*n),
+                    1,
+                    0,
+                    &producer(*p),
+                )
+            })
+            .collect();
+        block(crate::infra_assign::put_telemetry_assignment(
+            m, &id, ps, None,
+        ))
+        .unwrap();
+    }
+
+    /// The method-7 append of lb 0x4C's checkpoint for namespace 0x22 under producer 0x4D at index 0.
+    fn append_4d(a: &Fx<'_>) -> Result<Vec<u8>, NvStxError> {
+        crate::bucket_admin::tests::block_on(a.serve_meta(
+            &lb(0x4C),
+            method::APPEND_METER_CHECKPOINT,
+            &body(NS),
+        ))
+        .map(|z| z.to_vec())
+        .map_err(|e| match e {
+            ServeMetaError::Failed(e) => e,
+            ServeMetaError::MethodUnsupported => panic!("method 7 is a C2 method"),
+        })
+    }
+
+    /// (Pilot review HIGH) A convergence cut short between its move and its delete leaves producer 0x4D (lb 0x4C) in
+    /// both cluster records, W (shard 0x10) and L (0x20). The cache refuses the producers (method 7 stays refused) but
+    /// still answers membership, so the lb's next OwnMeterProducer ask converges the family: one record, W, still
+    /// holding 0x4D; the next refresh loads and the append commits.
+    #[test]
+    fn s421_high_a_half_finished_convergence_is_finished_by_the_next_ask() {
+        let fx = fixture();
+        let (m, accept) = world(false);
+        seed_cluster(&m, 0x10, &[(0x4C, 0x4D)]);
+        seed_cluster(&m, 0x20, &[(0x4C, 0x4D)]);
+        // the cache: producers not loaded, membership kept
+        assert_eq!(
+            block(accept.refresh()).unwrap_err().code(),
+            nv_stx_errors::md::MD_VALUE_MALFORMED
+        );
+        assert!(accept.is_ingress_member(&node(0x4C)));
+        assert_eq!(accept.producer_of(&node(0x4C), 1, 0), None);
+        let issuer = Arc::new(Issuer::default());
+        let a = with_producers(&fx, &m, Arc::clone(&accept), &issuer);
+        // DENY: method 7 while the 0x11 half is not loaded
+        assert_eq!(
+            append_4d(&a).unwrap_err().code(),
+            bil::BIL_EVIDENCE_REJECTED
+        );
+        // ALLOW: method 15 reaches the records and converges them, answering the producer it already has
+        let answer = decode_own_meter_producer_answer(
+            &own(&a, &lb(0x4C), &encode_own_meter_producer()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(answer.producer_id, producer(0x4D));
+        assert_eq!(issuer.draws.load(Ordering::SeqCst), 0, "nothing minted");
+        let r = records(&m);
+        assert_eq!(r.len(), 1, "the loser is deleted: {r:?}");
+        assert_eq!(r[0].2, vec![(node(0x4C), 1, 0, producer(0x4D))]);
+        // the next refresh loads both halves, and the append under 0x4D commits
+        block(accept.refresh()).unwrap();
+        assert_eq!(accept.producer_of(&node(0x4C), 1, 0), Some(producer(0x4D)));
+        assert_eq!(
+            super::answer(&append_4d(&a).unwrap()),
+            AppendMeterCheckpointResult::Committed { commit_order: 1 }
+        );
+    }
+
+    /// (Pilot review HIGH) The different-ids variant: two racing creates recorded lb 0x4C under 0x4D in W (shard 0x10,
+    /// the smaller key) and under 0x63 in L (shard 0x20), and L also holds lb 0x41's 0x62. The next ask keeps W's id for
+    /// 0x4C, drops L's, moves 0x41's producer into W and deletes L; the cache then loads and answers W's id.
+    #[test]
+    fn s421_high_different_ids_for_one_node_converge_on_the_winners() {
+        let fx = fixture();
+        let (m, accept) = world(false);
+        seed_cluster(&m, 0x10, &[(0x4C, 0x4D)]);
+        seed_cluster(&m, 0x20, &[(0x4C, 0x63), (0x41, 0x62)]);
+        assert!(block(accept.refresh()).is_err());
+        assert!(accept.is_ingress_member(&node(0x4C)));
+        let issuer = Arc::new(Issuer::default());
+        let a = with_producers(&fx, &m, Arc::clone(&accept), &issuer);
+        let answer = decode_own_meter_producer_answer(
+            &own(&a, &lb(0x4C), &encode_own_meter_producer()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(answer.producer_id, producer(0x4D), "the winner record's id");
+        let r = records(&m);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].1, 2, "one move into W");
+        assert_eq!(
+            r[0].2,
+            vec![
+                (node(0x4C), 1, 0, producer(0x4D)),
+                (node(0x41), 1, 0, producer(0x62))
+            ]
+        );
+        block(accept.refresh()).unwrap();
+        assert_eq!(accept.producer_of(&node(0x4C), 1, 0), Some(producer(0x4D)));
+        assert_eq!(accept.producer_of(&node(0x41), 1, 0), Some(producer(0x62)));
+        assert_eq!(issuer.draws.load(Ordering::SeqCst), 0, "nothing minted");
     }
 }
