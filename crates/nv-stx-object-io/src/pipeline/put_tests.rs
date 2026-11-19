@@ -199,6 +199,10 @@ mod resume_tests;
 #[path = "put_digest_tests.rs"]
 mod digest_tests;
 
+// S4.8 task 3: a compressed bucket's PUT and GET through the injected record codec
+#[path = "put_compress_tests.rs"]
+mod compress_tests;
+
 struct Counter(u8);
 impl RecordIds for Counter {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {

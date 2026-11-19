@@ -345,9 +345,11 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_CHECKPOINT_ACCEPTED, &LEAF),
         (kinds::BAK_CHECKPOINT_REJECTED, &LEAF),
         (kinds::BAK_CHECKPOINT_ABANDONED, &LEAF),
+        (kinds::BAK_CHECKPOINT_OPENED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_SYSTEM_ROLE_BINDING_CREATED, &MGT_MEMBER),
+        (kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -467,9 +469,11 @@ fn member_number(d: &Details) -> u32 {
         Details::BakCheckpointAccepted(_) => kinds::BAK_CHECKPOINT_ACCEPTED,
         Details::BakCheckpointRejected(_) => kinds::BAK_CHECKPOINT_REJECTED,
         Details::BakCheckpointAbandoned(_) => kinds::BAK_CHECKPOINT_ABANDONED,
+        Details::BakCheckpointOpened(_) => kinds::BAK_CHECKPOINT_OPENED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtSystemRoleBindingCreated(_) => kinds::MGT_SYSTEM_ROLE_BINDING_CREATED,
+        Details::MgtSystemIngressGroupUpdated(_) => kinds::MGT_SYSTEM_INGRESS_GROUP_UPDATED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1374,6 +1378,16 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::BakCheckpointAbandoned(m) => {
             checkpoint_closed_ok(&m.checkpoint_id, &m.policy_id, m.seq, m.attempt, &m.code)
         }
+        Details::BakCheckpointOpened(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the key's 8-byte fingerprint, never the key
+            ensure(id16(&m.checkpoint_id), "details.checkpoint_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(matches!(m.kind, 1 | 2), "details.kind")?;
+            ensure(m.barrier_ts >= 1, "details.barrier_ts")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
@@ -1387,6 +1401,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtDevFault(m) => {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
+        }
+        Details::MgtSystemIngressGroupUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.ingress_group_id), "details.ingress_group_id")?;
+            // SEAM-18 INV-TEL-43: the old and new record revisions; a group's revision is appended, never skipped, and
+            // a create is exactly the write from no record
+            ensure(
+                m.prior_revision.checked_add(1) == Some(m.new_revision),
+                "details.new_revision",
+            )?;
+            ensure(m.created == (m.prior_revision == 0), "details.created")
         }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;

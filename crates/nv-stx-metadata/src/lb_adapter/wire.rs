@@ -36,7 +36,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use core::num::{NonZeroU16, NonZeroU64};
 
-use super::{AppendMeterCheckpoint, AppendMeterCheckpointResult};
+use super::{AppendMeterCheckpoint, AppendMeterCheckpointResult, OwnMeterProducerAnswer};
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
     LbVerifiedContext, LimitsAnswer, ListBuckets, ListBucketsAnswer, ListEntry, ListObjects,
@@ -649,6 +649,21 @@ pub mod pb {
             #[prost(uint64, tag = "2")]
             Duplicate(u64),
         }
+    }
+
+    /// (S4.21 5b-2) `OwnMeterProducerRequest` (C2 method 15): no field. The producer is the authenticated peer's node's.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct OwnMeterProducerRequest {}
+
+    /// (S4.21 5b-2) `OwnMeterProducerAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct OwnMeterProducerAnswer {
+        #[prost(bytes = "vec", tag = "1")]
+        pub producer_id: Vec<u8>,
+        #[prost(uint32, tag = "2")]
+        pub producer_index: u32,
+        #[prost(uint64, tag = "3")]
+        pub assignment_generation: u64,
     }
 
     /// `UploadEntry`.
@@ -2050,6 +2065,65 @@ pub fn decode_append_meter_checkpoint_answer(
             Ok(AppendMeterCheckpointResult::Duplicate { commit_order })
         }
     }
+}
+
+// --- OwnMeterProducer (C2 method 15; S4.21 5b-2) ----------------------------------------------------------------------
+
+const OP_OWN_PRODUCER: &str = "OwnMeterProducer";
+const OP_OWN_PRODUCER_ANSWER: &str = "OwnMeterProducerAnswer";
+
+/// Encodes an `OwnMeterProducerRequest`: the empty message (zero bytes).
+#[must_use]
+pub fn encode_own_meter_producer() -> Vec<u8> {
+    encode(&pb::OwnMeterProducerRequest {})
+}
+
+/// Decodes an `OwnMeterProducerRequest`. It has no field, so any well-formed protobuf is the request (unknown fields
+/// are ignored and never read, as in every message of this file).
+///
+/// # Errors
+/// [`ShapeReject`] for bytes that are not a protobuf message.
+pub fn decode_own_meter_producer(bytes: &[u8]) -> Result<(), ShapeReject> {
+    let _: pb::OwnMeterProducerRequest = wire(bytes, OP_OWN_PRODUCER)?;
+    Ok(())
+}
+
+/// Encodes an `OwnMeterProducerAnswer`.
+#[must_use]
+pub fn encode_own_meter_producer_answer(a: &OwnMeterProducerAnswer) -> Vec<u8> {
+    encode(&pb::OwnMeterProducerAnswer {
+        producer_id: a.producer_id.as_bytes().to_vec(),
+        producer_index: u32::from(a.producer_index),
+        assignment_generation: a.assignment_generation.get(),
+    })
+}
+
+/// Decodes an `OwnMeterProducerAnswer`.
+///
+/// # Errors
+/// [`ShapeReject`] for bytes that are not the message, a `producer_id` that is not a 16-byte non-zero id, a
+/// `producer_index` above 65535, or an `assignment_generation` of 0 (absent).
+pub fn decode_own_meter_producer_answer(
+    bytes: &[u8],
+) -> Result<OwnMeterProducerAnswer, ShapeReject> {
+    let w: pb::OwnMeterProducerAnswer = wire(bytes, OP_OWN_PRODUCER_ANSWER)?;
+    Ok(OwnMeterProducerAnswer {
+        producer_id: id(
+            &w.producer_id,
+            ProducerId::from_bytes,
+            OP_OWN_PRODUCER_ANSWER,
+            "producer_id is not a 16-byte non-zero id",
+        )?,
+        producer_index: u16::try_from(w.producer_index)
+            .map_err(|_| reject(OP_OWN_PRODUCER_ANSWER, "producer_index above 65535"))?,
+        // SEAM-02 INV-DM-22: a record's generation starts at 1; 0 (absent) is refused, never read as a default
+        assignment_generation: generation(
+            w.assignment_generation,
+            NonZeroU64::new,
+            OP_OWN_PRODUCER_ANSWER,
+            "assignment_generation absent or 0",
+        )?,
+    })
 }
 
 // --- ListUploads / ListParts (C2 methods 12, 13; pilot multipart listing) ---------------------------------------------

@@ -1179,3 +1179,7 @@ mod role_binding_admin;
 // S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
 #[path = "namespace_authz_tests.rs"]
 mod namespace_authz;
+
+// S4.8 task 3 slice B: the compression default, from the forwarded update to the new bucket's context
+#[path = "namespace_profile_compression_tests.rs"]
+mod compression;

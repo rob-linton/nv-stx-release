@@ -2487,7 +2487,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 self.start_window(b, namespaces);
             }
             // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
-            // window (multi-node product writes stay two-sync, `bench_ack::catalog_fallback`)
+            // window (q150 P3-2: it answers one-sync only as the membership record's sole ack-capable member)
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
@@ -2623,6 +2623,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
             self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
+        // S4.8 task 3: with CP-010 linked, the GET engine decodes a compressed record; without it the engine holds no
+        // codec and refuses its representation (never read as raw)
+        #[cfg(feature = "provider-cp-010")]
+        engine.set_record_codec(crate::cp010::decoder());
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
         #[cfg(feature = "provider-cp-011")]
@@ -3801,6 +3805,94 @@ fn send_lost(io: &dyn StreamIo) -> proto::ResponseEnvelope {
     }
 }
 
+/// Where a GET stood when it failed, for its diagnostic line.
+#[derive(Clone, Copy)]
+struct GetSpot {
+    /// `open` (planning and opening the stream, before `Accepted`), `slot` (R-E read-into-slot windows), `window`
+    /// (inline or copied-into-slot windows) or `end` (the `StreamEnd` send).
+    phase: &'static str,
+    relay: bool,
+    slot_mode: bool,
+    /// The next window's sequence number and the bytes sent before it.
+    seq: u32,
+    sent: u64,
+    /// Windows the GET had in flight in the read path.
+    in_flight: usize,
+}
+
+/// [`send_lost`], with one WARN (rate-limited) first when the answer is the overload: the send was refused for want of
+/// memory after its bounded retries (the acceptor's "a frame send failed" line has the errno and the wait).
+fn send_lost_at(io: &dyn StreamIo, req: [u8; 16], spot: GetSpot) -> proto::ResponseEnvelope {
+    if io.send_failed_short() {
+        static GATE: super::WarnGate = super::WarnGate::new();
+        if let Some((total, suppressed)) = GATE.tick() {
+            let relay_occ = io.relay_slots().map(|p| p.stats());
+            tracing::warn!(
+                site = "serve.send_short",
+                err.code = "ERR_RESERVE_EXHAUSTED",
+                status = RpcStatus::DeclinedOverload.name(),
+                op = "GET",
+                req = %super::req_text(req),
+                phase = spot.phase,
+                relay = spot.relay,
+                slot_mode = spot.slot_mode,
+                window_seq = spot.seq,
+                sent_bytes = spot.sent,
+                window_cap = io.max_window(),
+                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
+                relay_slots_limit = ?relay_occ.map(|s| s.slots),
+                refused_total = total,
+                suppressed,
+                "exec: GET refused, a window send stayed short of memory after its retries (DECLINED_OVERLOAD ERR_RESERVE_EXHAUSTED)"
+            );
+        }
+    }
+    send_lost(io)
+}
+
+/// A GET failure's answer, `Failed` with its registered code (unchanged). A `GetError::Backpressure` (the GET lease
+/// pool or the read path's stream slots had no room: `ERR_RESERVE_EXHAUSTED`, the lb's 503) is logged first,
+/// rate-limited, with the engine's occupancy now.
+fn get_failed(
+    engine: &GetEngine<SharedAuthority>,
+    io: &dyn StreamIo,
+    e: nv_stx_object_io::pipeline::get::GetError,
+    req: [u8; 16],
+    spot: GetSpot,
+) -> proto::ResponseEnvelope {
+    if matches!(e, nv_stx_object_io::pipeline::get::GetError::Backpressure) {
+        static GATE: super::WarnGate = super::WarnGate::new();
+        if let Some((total, suppressed)) = GATE.tick() {
+            let (pool, free_streams) = engine.backpressure_view();
+            let relay_occ = io.relay_slots().map(|p| p.stats());
+            tracing::warn!(
+                site = "serve.get_backpressure",
+                err.code = "ERR_RESERVE_EXHAUSTED",
+                status = RpcStatus::Failed.name(),
+                op = "GET",
+                req = %super::req_text(req),
+                phase = spot.phase,
+                relay = spot.relay,
+                slot_mode = spot.slot_mode,
+                window_seq = spot.seq,
+                sent_bytes = spot.sent,
+                in_flight = spot.in_flight,
+                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
+                relay_slots_limit = ?relay_occ.map(|s| s.slots),
+                free_streams,
+                lease_slots = pool.slots,
+                lease_in_use = pool.in_use,
+                lease_refusals = pool.refusals,
+                lease_quarantined = pool.quarantined,
+                refused_total = total,
+                suppressed,
+                "exec: GET refused, the GET engine had no room (Backpressure: ERR_RESERVE_EXHAUSTED)"
+            );
+        }
+    }
+    failure(RpcStatus::Failed, &e.into_error())
+}
+
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
 /// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
 /// is read or verified; heartbeat, release, reconcile and break always pass (slice 3: they only reduce a held lock or
@@ -4117,7 +4209,17 @@ impl<S: ExecSource> SessionExec<S> {
                 tracing::debug!("exec: a GET's records are another node's; answered SOURCE_MOVED");
                 return code(RpcStatus::SourceMoved, err::ERR_NOT_AVAILABLE);
             }
-            Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
+            Err(e) => {
+                let spot = GetSpot {
+                    phase: "open",
+                    relay,
+                    slot_mode: false,
+                    seq: 0,
+                    sent: 0,
+                    in_flight: 0,
+                };
+                return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+            }
         };
         let meta = *get.meta();
         let head = get.head();
@@ -4310,7 +4412,17 @@ impl<S: ExecSource> SessionExec<S> {
                 let lease = match next {
                     None => break,
                     Some(Ok(l)) => l,
-                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                    Some(Err(e)) => {
+                        let spot = GetSpot {
+                            phase: "slot",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+                    }
                 };
                 // a whole-object window is a whole record or a whole-record piece: its bytes start at the slot's start
                 let view_len = lease.view().len();
@@ -4376,7 +4488,17 @@ impl<S: ExecSource> SessionExec<S> {
                 let lease = match next {
                     None => break,
                     Some(Ok(l)) => l,
-                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                    Some(Err(e)) => {
+                        let spot = GetSpot {
+                            phase: "window",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+                    }
                 };
                 for (i, chunk) in lease.view().chunks(window).enumerate() {
                     let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
@@ -4393,7 +4515,15 @@ impl<S: ExecSource> SessionExec<S> {
                         }
                     } else if !io.send_window(seq, offset, chunk, crc32c) {
                         // sent from the lease's bytes, with no copy (StreamIo::send_window)
-                        return send_lost(io);
+                        let spot = GetSpot {
+                            phase: "window",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return send_lost_at(io, a.dedupe.request_id, spot);
                     }
                     seq = seq.wrapping_add(1);
                     offset = offset.saturating_add(u64::from(len));
@@ -4405,7 +4535,15 @@ impl<S: ExecSource> SessionExec<S> {
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
         }))) {
-            return send_lost(io);
+            let spot = GetSpot {
+                phase: "end",
+                relay,
+                slot_mode,
+                seq,
+                sent,
+                in_flight: get.in_flight(),
+            };
+            return send_lost_at(io, a.dedupe.request_id, spot);
         }
         // S6 B1: only a GET of the current version that sent every byte lets the read-lease keeper cache its own reads
         if matches!(req.version, VersionSelector::Current) {
@@ -4613,6 +4751,7 @@ impl<S: ExecSource> SessionExec<S> {
                     nv_stx_kernel::authority::op::PUT_BUCKET_VERSIONING => self
                         .put_bucket_versioning(
                             &md_scope,
+                            &scope,
                             *bucket,
                             &t.document,
                             super::versioning::installed(),
@@ -5754,6 +5893,7 @@ impl<S: ExecSource> SessionExec<S> {
     fn put_bucket_versioning(
         &self,
         md_scope: &MetadataScope,
+        scope: &NamespaceScope,
         bucket: BucketId,
         document: &[u8],
         provider: Option<&dyn nv_stx_extension_api::version_lifecycle::VersionLifecycleProvider>,
@@ -5769,16 +5909,19 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(to) = super::versioning::requested(document) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
-        // S6.25 slice 1: one-sync PUTs answered while the bucket was unversioned publish before the change commits, and
-        // its later PUTs take two-sync, so none is ever superseded and dropped under versioning
-        if let Err(e) = self.host.rt.block_on(super::bench_ack::versioning_drain(
+        // S6.24 V4 (q90 Q3, as DeleteBucket): another node's answered PUTs of the bucket are published first. S6.25 slice
+        // 1: then one-sync PUTs answered while the bucket was unversioned publish before the change commits, and its
+        // later PUTs take two-sync, so none is ever superseded and dropped under versioning
+        if let Err(e) = super::bench_ack::versioning_gates(
+            &self.host.rt,
             self.host.bench.as_deref(),
             self.host
                 .replayed
                 .load(std::sync::atomic::Ordering::Acquire),
+            scope,
             bucket,
             md_scope.deadline(),
-        )) {
+        ) {
             let status = engine_status(&e);
             tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
             return failure(status, &e);
@@ -6600,7 +6743,12 @@ impl<S: ExecSource> SessionExec<S> {
             .collect();
         // S2.7 3e: on a resolving host the bucket's records name the Complete's object.pre-publish gate (a bound
         // binding's own worker); a refusal answers before anything is assembled or published
-        let resolved = match (self.host.pre_publish.is_none(), self.host.resolver.as_ref()) {
+        // SEAM-21 INV-ADM-48: a bound Complete holds its plugin_jobs slot (`_job_slot`) until this function returns,
+        // its publication included, as a PUT does
+        let (resolved, _job_slot) = match (
+            self.host.pre_publish.is_none(),
+            self.host.resolver.as_ref(),
+        ) {
             (true, Some(r)) => {
                 let rt = &self.host.rt;
                 match super::put_admit::complete_pre_publish_resolved(
@@ -6616,7 +6764,7 @@ impl<S: ExecSource> SessionExec<S> {
                     }
                 }
             }
-            _ => None,
+            _ => (None, None),
         };
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
         // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
@@ -7306,8 +7454,9 @@ pub(crate) fn fenced_lock_txn<T>(
     deadline: nv_stx_errors::Deadline,
     txn: impl FnOnce() -> Result<T, NvStxError>,
 ) -> Result<Result<T, NvStxError>, NvStxError> {
-    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished
-    let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
+    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished, except one a
+    // writer lock refused and S6.24 slice 3 retries (its lock's heartbeat and release never wait on that retry)
+    let fence = super::bench_ack::fence_lock_op(bench, bucket, key.as_bytes(), deadline)?;
     let done = txn();
     drop(fence);
     Ok(done)

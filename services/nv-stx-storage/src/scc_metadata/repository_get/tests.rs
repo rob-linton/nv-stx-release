@@ -238,10 +238,10 @@ fn s418_b3a_a_verifys_reads_leave_md_state_byte_identical() {
     );
     assert_eq!(p.status, 200, "{}", String::from_utf8_lossy(&p.body));
     assert_eq!((p.etag_revision, p.audit_ref.is_empty()), (None, true));
-    // then the three derived reads
+    // then the three derived reads (S4.18 T2-1d: the seal, then the per-attempt manifest it names)
     let keys = [
-        "ckpt/0000000000000005.mf",
         "ckpt/0000000000000005.seal",
+        "ckpt/0000000000000005-c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5.mf",
         "repository",
     ];
     let fake = Fake {

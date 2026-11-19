@@ -135,6 +135,8 @@ pub const CODES: &[(u32, &str)] = &[
     // system.membership.members.drain and .remove
     (114, "membership.drain"),
     (115, "membership.remove"),
+    // 116-117 are on open PR branches; S4.18 T2-1d takes 118 (its plan, 17 November 2026)
+    (118, "namespaces.backups.create"),
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
@@ -142,6 +144,10 @@ pub const CODES: &[(u32, &str)] = &[
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
     (119, "system.role_bindings.create"),
+    // S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17 ruling, "audit_code 111, re-check at push time"): PUT
+    // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
+    // open PR branches (lane nv-stx8's re-check, 18 November 2026)
+    (136, "system.ingress_groups.update"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

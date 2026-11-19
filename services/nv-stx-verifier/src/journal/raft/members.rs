@@ -1,40 +1,60 @@
-//! Verifier members in the replicated journal (SEAM-13 INV-ID-40, CT-ID-29/30's code half, OD-ID-03 (a); S5.4 P1,
-//! WP-D4-04 task 0).
+//! Verifier members in the replicated journal (SEAM-13 INV-ID-40, INV-ID-41, CT-ID-29/30's code half, OD-ID-03 (a);
+//! S5.4 P1, WP-D4-04 task 0; S5.4 P3, WP-D4-04 task 2).
 //!
 //! **Records.** Beside the revocation entries (slice 1's single-entry feed payloads, CBOR maps) the journal carries
 //! member records, told apart by their magic (a feed payload starts with a CBOR map head, `0xA0..=0xBF`, never `V`).
 //! Every member record is `"VJM1"` ‖ version (1) ‖ kind ‖ body ‖ the first 16 bytes of SHA-256 over everything
-//! before it; integers are big-endian and each kind has one exact length. An unknown magic, version, kind or reason,
-//! a check that does not verify, a truncated record or trailing bytes are refused, never guessed.
+//! before it; integers are big-endian. Kinds 1-3 have one exact length each; kinds 4 and 5 end in one length-prefixed
+//! byte string (u16 length, at least 1 and at most the cap), so their exact length is the fixed part plus that length.
+//! An unknown magic, version, kind or reason, a check that does not verify, a length outside the cap, a truncated
+//! record or trailing bytes are refused, never guessed.
 //!
 //! | Kind | Body |
 //! |---|---|
 //! | 1 `MemberFounded` | `member_id` (16) ‖ `raft_node` (u64) ‖ `member_key_spki_sha256` (32) |
-//! | 2 `MemberAdmitted` | `member_id` (16) ‖ `raft_node` (u64) ‖ `member_key_spki_sha256` (32) ‖ `sponsor_member_id` (16) ‖ `approval_digest` (32) |
+//! | 2 `MemberAdmitted` (v1) | `member_id` (16) ‖ `raft_node` (u64) ‖ `member_key_spki_sha256` (32) ‖ `sponsor_member_id` (16) ‖ `approval_digest` (32) |
 //! | 3 `MemberRemoved` | `member_id` (16) ‖ `reason` (u8: 1 replaced, 2 retired) |
+//! | 4 `CeremonyRecorded` (P3) | `root_pin` (32) ‖ length (u16, 1..=4096) ‖ the root-signed bootstrap artefact (COSE_Sign1) |
+//! | 5 `MemberAdmitted` v2 (P3) | `approval_digest` (32) ‖ length (u16, 1..=2048) ‖ the approval's COSE_Sign1 |
 //!
 //! **The registry** is the fold of the member records in commit order: the current members, the removed ones (an ID,
-//! raft node or key once removed is never admitted again) and the approvals applied. Each journal member keeps it
-//! beside the applied records and rebuilds it from them at open and on a snapshot install.
+//! raft node or key once removed is never admitted again), the approvals applied and (P3) the ceremony. Each journal
+//! member keeps it beside the applied records and rebuilds it from them at open and on a snapshot install; the
+//! rebuild runs every check below that needs no membership, the signatures included, so a snapshot carrying a forged
+//! record is damage on every member.
 //!
-//! **Rules at apply** (the journal-state half of INV-ID-40; every member re-checks them in commit order, so a record
-//! that breaks one is refused alike everywhere and never enters the registry):
-//! * `MemberFounded` only into a group with no member record yet, whose voters are exactly the founder's node (the
-//!   first member; its root-signed bootstrap artefacts are WP-D4-04 task 2's, INV-ID-41).
-//! * `MemberAdmitted` ([`check_admission`]): the sponsor is a current member **and** a voter of the applied
-//!   membership before this record (so a member admitted but not yet promoted sponsors nobody: two new members cannot
-//!   admit each other, CT-ID-30); the candidate is not its sponsor, not a current or removed member ID, not a current
-//!   or removed raft node, and its key is no current or removed member's; the approval was not applied before.
+//! **Rules at apply** (the journal-state half of INV-ID-40; every member re-checks them in commit order, from the
+//! record's bytes and the journal's own state alone, never from its command line or a clock, so a record that breaks
+//! one is refused alike everywhere and never enters the registry):
+//! * `MemberFounded` only into a group with no member record yet, whose voters are exactly the founder's node.
+//! * `CeremonyRecorded` (P3, the bootstrap ceremony of SEAM-13 §3.17): the artefact verifies under the record's root
+//!   pin for this journal's trust domain and cluster (`nv_stx_identity::verifier_bootstrap`, every check but the
+//!   window), the journal has no ceremony yet and the voters are exactly the artefact's node. Into an empty registry
+//!   it founds it; otherwise the registry holds exactly the artefact's member (ID, node, key), no removed member and no
+//!   approval. It pins the artefact's member-approval key in the journal (the key and its SPKI digest).
+//! * `MemberAdmitted` v2 (P3): a ceremony is recorded; the COSE bytes verify under the journal-pinned approval key for
+//!   this trust domain and cluster (every check but the window, which the proposer checked at its own time) and their
+//!   payload digest is the record's; then [`check_candidate`] on the approval's fields, and a replacement names a
+//!   current member other than the candidate. The first one after the ceremony is the second member: the registry
+//!   records it as the member due to issue the founder's replacement artefacts (INV-ID-41).
+//! * `MemberAdmitted` v1 (P1's, digest only, so no member can check its approval): only where it could have been
+//!   written, the pre-ceremony one-member case: no ceremony, the sponsor the only current member, and (at apply) the
+//!   applied membership exactly the sponsor's node (no other voter or learner): a record that every member would have
+//!   to take on the leader's word is refused, never trusted with peers. Then [`check_candidate`].
+//!   [`check_candidate`]: the sponsor is a current member **and** a voter of the applied membership before this record
+//!   (so a member admitted but not yet promoted sponsors nobody: two new members cannot admit each other, CT-ID-30);
+//!   the candidate is not its sponsor, not a current or removed member ID, not a current or removed raft node, and its
+//!   key is no current or removed member's; the approval was not applied before.
 //! * `MemberRemoved`: the member is current and is not the last one.
-//!
-//! The approval's signature, domain, cluster and window are checked by the leader before it proposes the record
-//! (`nv_stx_identity::member_approval`): they need the administrator key and a clock, which apply must not read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use aws_lc_rs::digest;
 use nv_stx_identity::evidence::IdCode;
-use nv_stx_identity::member_approval::MemberApproval;
+use nv_stx_identity::member_approval::{
+    APPROVAL_CAP, MemberApproval, verify_member_approval_record,
+};
+use nv_stx_identity::verifier_bootstrap::{BOOTSTRAP_CAP, verify_verifier_bootstrap_record};
 
 /// Magic of every member record.
 pub(crate) const MAGIC: [u8; 4] = *b"VJM1";
@@ -43,6 +63,8 @@ pub(crate) const VERSION: u8 = 1;
 const KIND_FOUNDED: u8 = 1;
 const KIND_ADMITTED: u8 = 2;
 const KIND_REMOVED: u8 = 3;
+const KIND_CEREMONY: u8 = 4;
+const KIND_ADMITTED_V2: u8 = 5;
 /// The trailing check's length.
 const CHECK_LEN: usize = 16;
 /// `MemberRemoved` reasons.
@@ -50,7 +72,7 @@ pub(crate) const REASON_REPLACED: u8 = 1;
 pub(crate) const REASON_RETIRED: u8 = 2;
 
 /// One member record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MemberRecord {
     /// The group's first member.
     Founded {
@@ -58,7 +80,7 @@ pub(crate) enum MemberRecord {
         raft_node: u64,
         key: [u8; 32],
     },
-    /// A member admitted by `sponsor` under the administrator approval whose payload digest is `approval`.
+    /// (P1, v1) A member admitted by `sponsor` under the administrator approval whose payload digest is `approval`.
     Admitted {
         member_id: [u8; 16],
         raft_node: u64,
@@ -68,6 +90,13 @@ pub(crate) enum MemberRecord {
     },
     /// A member removed for `reason`.
     Removed { member_id: [u8; 16], reason: u8 },
+    /// (P3) The bootstrap ceremony: the root-signed artefact and the root pin it verifies under.
+    Ceremony {
+        root_pin: [u8; 32],
+        artefact: Vec<u8>,
+    },
+    /// (P3, v2) A member admitted under the approval `cose` (COSE_Sign1 bytes) whose payload digest is `approval`.
+    AdmittedV2 { approval: [u8; 32], cose: Vec<u8> },
 }
 
 /// Why a member record did not decode. Carries no record bytes.
@@ -78,7 +107,7 @@ pub(crate) enum RecordError {
     UnknownKind(u8),
     UnknownReason(u8),
     BadCheck,
-    /// Not the kind's exact length (truncated or trailing bytes).
+    /// Not the kind's exact length (truncated or trailing bytes), or a byte string outside its cap.
     Length,
 }
 
@@ -92,6 +121,21 @@ fn check(b: &[u8]) -> [u8; CHECK_LEN] {
     let mut out = [0u8; CHECK_LEN];
     out.copy_from_slice(d.as_ref().get(..CHECK_LEN).unwrap_or(&[0; CHECK_LEN]));
     out
+}
+
+/// The cap of kind `kind`'s trailing byte string, for kinds 4 and 5.
+fn tail_cap(kind: u8) -> usize {
+    if kind == KIND_CEREMONY {
+        BOOTSTRAP_CAP
+    } else {
+        APPROVAL_CAP
+    }
+}
+
+fn push_tail(v: &mut Vec<u8>, b: &[u8]) {
+    // the caps are below u16::MAX; a longer string writes a length that decode refuses
+    v.extend_from_slice(&u16::try_from(b.len()).unwrap_or(0).to_be_bytes());
+    v.extend_from_slice(b);
 }
 
 impl MemberRecord {
@@ -130,6 +174,16 @@ impl MemberRecord {
                 v.extend_from_slice(member_id);
                 v.push(*reason);
             }
+            MemberRecord::Ceremony { root_pin, artefact } => {
+                v.push(KIND_CEREMONY);
+                v.extend_from_slice(root_pin);
+                push_tail(&mut v, artefact);
+            }
+            MemberRecord::AdmittedV2 { approval, cose } => {
+                v.push(KIND_ADMITTED_V2);
+                v.extend_from_slice(approval);
+                push_tail(&mut v, cose);
+            }
         }
         let c = check(&v);
         v.extend_from_slice(&c);
@@ -150,6 +204,18 @@ impl MemberRecord {
             KIND_FOUNDED => 16 + 8 + 32,
             KIND_ADMITTED => 16 + 8 + 32 + 16 + 32,
             KIND_REMOVED => 16 + 1,
+            KIND_CEREMONY | KIND_ADMITTED_V2 => {
+                let len = b
+                    .get(6 + 32..6 + 34)
+                    .and_then(|s| s.try_into().ok())
+                    .map(u16::from_be_bytes)
+                    .ok_or(RecordError::Length)?;
+                let len = usize::from(len);
+                if len == 0 || len > tail_cap(kind) {
+                    return Err(RecordError::Length);
+                }
+                32 + 2 + len
+            }
             k => return Err(RecordError::UnknownKind(k)),
         };
         if b.len() != 6 + body_len + CHECK_LEN {
@@ -176,6 +242,11 @@ impl MemberRecord {
                 .map(u64::from_be_bytes)
                 .ok_or(RecordError::Length)
         };
+        let tail_bytes = || {
+            body.get(34..)
+                .map(<[u8]>::to_vec)
+                .ok_or(RecordError::Length)
+        };
         Ok(match kind {
             KIND_FOUNDED => MemberRecord::Founded {
                 member_id: a16(0)?,
@@ -188,6 +259,14 @@ impl MemberRecord {
                 key: a32(24)?,
                 sponsor: a16(56)?,
                 approval: a32(72)?,
+            },
+            KIND_CEREMONY => MemberRecord::Ceremony {
+                root_pin: a32(0)?,
+                artefact: tail_bytes()?,
+            },
+            KIND_ADMITTED_V2 => MemberRecord::AdmittedV2 {
+                approval: a32(0)?,
+                cose: tail_bytes()?,
             },
             _ => {
                 let reason = *body.get(16).ok_or(RecordError::Length)?;
@@ -216,9 +295,9 @@ impl core::fmt::Display for RecordError {
     }
 }
 
-/// Why a member admission, founding or removal was refused. Each maps to an existing §6.1 code ([`Refusal::code`]).
-/// The approval's own refusals (signature, domain, cluster, window) are `MemberApprovalError`s, raised before the
-/// journal sees anything.
+/// Why a member admission, founding, ceremony or removal was refused. Each maps to an existing §6.1 code
+/// ([`Refusal::code`]). The approval's and the artefact's own refusals at the proposer (signature, domain, cluster,
+/// window) are `MemberApprovalError`s and `VerifierBootstrapError`s, raised before the journal sees anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// The sponsor is not a current member that is a voter (unknown, removed, a learner or newly admitted).
@@ -235,15 +314,24 @@ pub(crate) enum Refusal {
     KeyRemoved,
     /// The approval was applied before.
     ApprovalReused,
-    /// A founding into a group that already has members, or whose voters are not the founder alone.
+    /// A founding into a group that already has members, or whose voters are not the founder alone; (P3) a ceremony
+    /// into a journal that already has one, or whose registry is not the artefact's member alone.
     NotFounding,
     /// A removal of a member that is not current.
     NotAMember,
     /// A removal of the last current member.
     LastMember,
-    /// (XO ruling on #3143) An admission into a group with a peer transport or another member: refused until the v2
-    /// `MemberAdmitted` record (S5.4 P3) lets every member check the approval at apply.
-    MultiMemberNeedsVerifiedRecord,
+    /// (P3) A v2 admission, or an admission with peers, before the ceremony record pinned an approval key.
+    NoCeremony,
+    /// (P3) A v2 admission whose COSE bytes do not verify under the journal-pinned approval key for this trust domain
+    /// and cluster, or whose payload digest is not the record's.
+    ApprovalUnverified,
+    /// (P3) A v1 admission (digest only) outside the pre-ceremony one-member case it could have been written in.
+    V1AdmissionUnverifiable,
+    /// (P3) A ceremony record whose artefact does not verify under its root pin for this trust domain and cluster.
+    CeremonyUnverified,
+    /// (P3) A ceremony artefact naming another member, member key or raft node than the one proposing it.
+    CeremonyForAnotherMember,
 }
 
 impl Refusal {
@@ -252,12 +340,16 @@ impl Refusal {
         match self {
             Refusal::SponsorNotVoter | Refusal::LastMember => IdCode::RoleMismatch,
             Refusal::SelfSponsored => IdCode::SelfApprovalForbidden,
-            Refusal::AlreadyMember | Refusal::KeyInUse => IdCode::DeviceAssociationMismatch,
+            Refusal::AlreadyMember | Refusal::KeyInUse | Refusal::CeremonyForAnotherMember => {
+                IdCode::DeviceAssociationMismatch
+            }
             Refusal::RemovedMember | Refusal::KeyRemoved => IdCode::AdmissionRevoked,
             Refusal::ApprovalReused => IdCode::EvidenceReplay,
-            Refusal::NotFounding | Refusal::MultiMemberNeedsVerifiedRecord => {
-                IdCode::PolicyUnauthorized
-            }
+            Refusal::NotFounding
+            | Refusal::NoCeremony
+            | Refusal::ApprovalUnverified
+            | Refusal::V1AdmissionUnverifiable
+            | Refusal::CeremonyUnverified => IdCode::PolicyUnauthorized,
             Refusal::NotAMember => IdCode::AdmissionMissing,
         }
     }
@@ -276,12 +368,50 @@ pub(crate) struct MemberInfo {
     pub(crate) key: [u8; 32],
 }
 
+/// (P3) The bootstrap ceremony as the registry holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ceremony {
+    /// The cluster identity root pin the artefact verified under.
+    pub(crate) root_pin: [u8; 32],
+    /// The artefact's payload digest.
+    pub(crate) artefact_digest: [u8; 32],
+    /// The pinned member-approval key (uncompressed P-256 point) and its SPKI digest.
+    pub(crate) admin_key: [u8; 65],
+    pub(crate) admin_key_spki_sha256: [u8; 32],
+    /// The first member: its member ID and card.
+    pub(crate) founder: [u8; 16],
+    pub(crate) founder_node_id: [u8; 16],
+    /// The bootstrap listener leaf's SPKI digest the first member serves with.
+    pub(crate) listener_leaf_spki_sha256: [u8; 32],
+    /// The end of the artefact's window, Unix ms.
+    pub(crate) not_after_ms: u64,
+    /// The second member, once admitted: the bootstrap artefacts are then due to be replaced by artefacts it issues
+    /// (INV-ID-41); `None` while the founder is the only member admitted on the ceremony.
+    pub(crate) replacement_issuer: Option<[u8; 16]>,
+}
+
+/// The journal a record applies in: its trust domain and cluster.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Scope<'a> {
+    pub(crate) trust_domain: &'a str,
+    pub(crate) cluster_id: [u8; 16],
+}
+
+/// The applied membership before a record: its voters, and every node (voters and learners).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Membership<'a> {
+    pub(crate) voters: &'a BTreeSet<u64>,
+    pub(crate) nodes: &'a BTreeSet<u64>,
+}
+
 /// The fold of the member records (module docs, "The registry").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Registry {
     pub(crate) current: BTreeMap<[u8; 16], MemberInfo>,
     pub(crate) removed: BTreeMap<[u8; 16], MemberInfo>,
     pub(crate) approvals: BTreeSet<[u8; 32]>,
+    /// (P3) The ceremony, once recorded.
+    pub(crate) ceremony: Option<Ceremony>,
 }
 
 impl Registry {
@@ -302,15 +432,17 @@ impl Registry {
         self.removed.values().any(|m| m.raft_node == node)
     }
 
-    /// Applies `rec`. With `voters` (the applied membership before `rec`) every rule of the module docs is checked;
-    /// without (a rebuild from records that were each checked when they applied) only the registry's own consistency
-    /// is, the voter rules excepted. On a refusal nothing changed.
+    /// Applies `rec` in the journal `scope`. With `members` (the applied membership before `rec`) every rule of the
+    /// module docs is checked; without (a rebuild from stored records, or a snapshot's) every rule but the membership
+    /// ones is, the signature checks included. On a refusal nothing changed.
     pub(crate) fn apply(
         &mut self,
         rec: &MemberRecord,
-        voters: Option<&BTreeSet<u64>>,
+        scope: &Scope<'_>,
+        members: Option<&Membership<'_>>,
     ) -> Result<(), Refusal> {
-        match *rec {
+        let voters = members.map(|m| m.voters);
+        match rec {
             MemberRecord::Founded {
                 member_id,
                 raft_node,
@@ -320,12 +452,17 @@ impl Registry {
                     return Err(Refusal::NotFounding);
                 }
                 if let Some(v) = voters
-                    && *v != BTreeSet::from([raft_node])
+                    && *v != BTreeSet::from([*raft_node])
                 {
                     return Err(Refusal::NotFounding);
                 }
-                self.current
-                    .insert(member_id, MemberInfo { raft_node, key });
+                self.current.insert(
+                    *member_id,
+                    MemberInfo {
+                        raft_node: *raft_node,
+                        key: *key,
+                    },
+                );
             }
             MemberRecord::Admitted {
                 member_id,
@@ -334,20 +471,115 @@ impl Registry {
                 sponsor,
                 approval,
             } => {
-                check_candidate(self, member_id, raft_node, &key, sponsor, &approval, voters)?;
-                self.current
-                    .insert(member_id, MemberInfo { raft_node, key });
-                self.approvals.insert(approval);
+                check_candidate(
+                    self, *member_id, *raft_node, key, *sponsor, approval, voters,
+                )?;
+                // SEAM-13 INV-ID-40: a v1 record carries no approval a member can check, so it applies only where the
+                // leader was the whole group: never on the leader's word with peers
+                let only_sponsor = self.current.len() == 1 && self.current.contains_key(sponsor);
+                let alone = members.is_none_or(|m| {
+                    self.current
+                        .get(sponsor)
+                        .is_some_and(|s| *m.nodes == BTreeSet::from([s.raft_node]))
+                });
+                if self.ceremony.is_some() || !only_sponsor || !alone {
+                    return Err(Refusal::V1AdmissionUnverifiable);
+                }
+                self.current.insert(
+                    *member_id,
+                    MemberInfo {
+                        raft_node: *raft_node,
+                        key: *key,
+                    },
+                );
+                self.approvals.insert(*approval);
             }
             MemberRecord::Removed { member_id, .. } => {
-                if !self.current.contains_key(&member_id) {
+                if !self.current.contains_key(member_id) {
                     return Err(Refusal::NotAMember);
                 }
                 if self.current.len() == 1 {
                     return Err(Refusal::LastMember);
                 }
-                if let Some(m) = self.current.remove(&member_id) {
-                    self.removed.insert(member_id, m);
+                if let Some(m) = self.current.remove(member_id) {
+                    self.removed.insert(*member_id, m);
+                }
+            }
+            MemberRecord::Ceremony { root_pin, artefact } => {
+                // SEAM-13 INV-ID-40: the first member's admission is the security administrator's root signature,
+                // re-verified from the record's bytes on every member
+                let v = verify_verifier_bootstrap_record(
+                    artefact,
+                    root_pin,
+                    scope.trust_domain,
+                    scope.cluster_id,
+                )
+                .map_err(|_| Refusal::CeremonyUnverified)?;
+                if self.ceremony.is_some() {
+                    return Err(Refusal::NotFounding);
+                }
+                let b = v.bootstrap();
+                let founder = MemberInfo {
+                    raft_node: b.raft_node,
+                    key: b.member_key_spki_sha256,
+                };
+                if self.founded() {
+                    let only =
+                        self.current.len() == 1 && self.current.get(&b.member_id) == Some(&founder);
+                    if !only || !self.removed.is_empty() || !self.approvals.is_empty() {
+                        return Err(Refusal::NotFounding);
+                    }
+                }
+                if let Some(v) = voters
+                    && *v != BTreeSet::from([b.raft_node])
+                {
+                    return Err(Refusal::NotFounding);
+                }
+                self.current.insert(b.member_id, founder);
+                self.ceremony = Some(Ceremony {
+                    root_pin: *root_pin,
+                    artefact_digest: v.payload_digest(),
+                    admin_key: b.admin_approval_key,
+                    admin_key_spki_sha256: b.admin_approval_key_spki_sha256(),
+                    founder: b.member_id,
+                    founder_node_id: b.node_id,
+                    listener_leaf_spki_sha256: b.listener_leaf_spki_sha256,
+                    not_after_ms: b.not_after_ms,
+                    replacement_issuer: None,
+                });
+            }
+            MemberRecord::AdmittedV2 { approval, cose } => {
+                let Some(c) = self.ceremony else {
+                    return Err(Refusal::NoCeremony);
+                };
+                // SEAM-13 INV-ID-40: every member verifies the administrator's approval itself, under the key the
+                // ceremony pinned in the journal (never a member's command line), for this domain and cluster
+                let v = verify_member_approval_record(
+                    cose,
+                    &c.admin_key,
+                    scope.trust_domain,
+                    scope.cluster_id,
+                )
+                .map_err(|_| Refusal::ApprovalUnverified)?;
+                if v.payload_digest() != *approval {
+                    return Err(Refusal::ApprovalUnverified);
+                }
+                let a = v.approval();
+                check_approval(self, a, approval, voters)?;
+                self.current.insert(
+                    a.member_id,
+                    MemberInfo {
+                        raft_node: a.raft_node,
+                        key: a.member_key_spki_sha256,
+                    },
+                );
+                self.approvals.insert(*approval);
+                if let Some(c) = self.ceremony.as_mut()
+                    && c.replacement_issuer.is_none()
+                {
+                    // SEAM-13 INV-ID-41: the second member issues the founder's replacements for its root-signed
+                    // bootstrap artefacts; the transition is recorded here
+                    c.replacement_issuer = Some(a.member_id);
                 }
             }
         }
@@ -398,14 +630,13 @@ fn check_candidate(
     Ok(())
 }
 
-/// The journal-state half of INV-ID-40 for a verified `approval` with payload digest `digest`, against `reg` and the
-/// applied membership's `voters`: the rules `MemberAdmitted` re-checks at apply, plus that the member a replacement
-/// names is current and is not the candidate. A pure function: the leader runs it before proposing.
-pub(crate) fn check_admission(
+/// [`check_candidate`] on an approval's fields, plus that the member a replacement names is current and is not the
+/// candidate.
+fn check_approval(
+    reg: &Registry,
     approval: &MemberApproval,
     digest: &[u8; 32],
-    reg: &Registry,
-    voters: &BTreeSet<u64>,
+    voters: Option<&BTreeSet<u64>>,
 ) -> Result<(), Refusal> {
     check_candidate(
         reg,
@@ -414,7 +645,7 @@ pub(crate) fn check_admission(
         &approval.member_key_spki_sha256,
         approval.sponsor_member_id,
         digest,
-        Some(voters),
+        voters,
     )?;
     if let Some(old) = approval.replaces
         && (old == approval.member_id || !reg.current.contains_key(&old))
@@ -422,4 +653,16 @@ pub(crate) fn check_admission(
         return Err(Refusal::NotAMember);
     }
     Ok(())
+}
+
+/// The journal-state half of INV-ID-40 for a verified `approval` with payload digest `digest`, against `reg` and the
+/// applied membership's `voters`: the rules an admission record re-checks at apply, plus that the member a replacement
+/// names is current and is not the candidate. A pure function: the leader runs it before proposing.
+pub(crate) fn check_admission(
+    approval: &MemberApproval,
+    digest: &[u8; 32],
+    reg: &Registry,
+    voters: &BTreeSet<u64>,
+) -> Result<(), Refusal> {
+    check_approval(reg, approval, digest, Some(voters))
 }

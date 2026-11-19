@@ -165,6 +165,25 @@ pub(crate) struct RecoveryHost {
     inner: Arc<Inner>,
 }
 
+/// (S4.18 T2-1d-3b) A handle that does not keep the session alive: the `POST N/backups` handler holds one, so the
+/// start's own [`RecoveryHost`] still decides when the session ends.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RecoveryHostRef(std::sync::Weak<Inner>);
+
+impl RecoveryHostRef {
+    /// The session's handle while one clone of it is alive.
+    pub(crate) fn upgrade(&self) -> Option<RecoveryHost> {
+        self.0.upgrade().map(|inner| RecoveryHost { inner })
+    }
+}
+
+impl RecoveryHost {
+    /// A [`RecoveryHostRef`] of this session.
+    pub(crate) fn downgrade(&self) -> RecoveryHostRef {
+        RecoveryHostRef(Arc::downgrade(&self.inner))
+    }
+}
+
 /// Writes one wake byte; a full pair already holds a pending wake, so `WouldBlock` is success.
 fn poke(wake: &UnixStream) {
     let _ = (&*wake).write(&[1]);
@@ -562,5 +581,14 @@ fn request(
     Ok(())
 }
 
+// S4.18 T2-1d-3b: what `POST N/backups` hands an opened ticket to (the session's attempts and its BuildCheckpoint)
+#[cfg(feature = "data-path")]
+pub(crate) mod runs;
+
 #[cfg(test)]
 mod tests;
+
+// S4.18 T2-1d-3b (M3): the create handler, storage's real recovery methods and writer path, and CP-005's real builder
+// over a socket
+#[cfg(all(test, feature = "provider-cp-019", feature = "data-path"))]
+mod e2e_tests;

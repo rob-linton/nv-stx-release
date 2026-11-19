@@ -66,11 +66,31 @@ fn header(kind: ObjectKind, flags: u16) -> ContainerHeader {
     }
 }
 
+/// The body of a signed `kind` (S4.18 T2-1d-3a: a manifest or seal signs its domain-tagged input, so its body is the
+/// canonical protobuf the signer decodes), written out by field from `schemas/rpc/bak/recovery.v1.proto`: a manifest
+/// (repository 1, checkpoint_id 2, seq 3, kind 4, tenant 7, namespace 8) naming the test header's scope and seq 9, and
+/// a seal's acceptance (checkpoint_id 1, seq 2).
+fn body_of(kind: ObjectKind) -> Vec<u8> {
+    let field = |tag: u8, v: &[u8]| [&[tag, 16][..], v].concat();
+    match kind {
+        ObjectKind::Manifest => [
+            field(0x0a, &[0x33; 16]),
+            field(0x12, &[0xC9; 16]),
+            vec![0x18, 9, 0x20, 1],
+            field(0x3a, &[0x11; 16]),
+            field(0x42, &[0x22; 16]),
+        ]
+        .concat(),
+        ObjectKind::Seal => [field(0x0a, &[0xC9; 16]), vec![0x10, 9]].concat(),
+        _ => b"manifest body".to_vec(),
+    }
+}
+
 /// A container of `kind` signed by `signer`, its trailer naming `named` (the signer's own SPKI unless a test forges it).
 fn signed(kind: ObjectKind, signer: &EcdsaKeyPair, named: &[u8]) -> Container {
     let h = header(kind, FLAG_SIGNED_TRAILER);
-    let body = b"manifest body".to_vec();
-    let input = container::signing_input(&h, &body).unwrap();
+    let body = body_of(kind);
+    let input = container::signing_input(&h, &body, &sha256).unwrap();
     let sig = signer
         .sign(&aws_lc_rs::rand::SystemRandom::new(), &input)
         .unwrap();
@@ -187,8 +207,9 @@ fn s418_a_bad_signature_wrong_anchor_or_missing_trailer_is_refused() {
         Err(Refused::BadSignature)
     );
     // bad signature: the body changed after signing (the digest re-sealed, the signature kept)
+    // (a byte of the checkpoint id, so the body stays a canonical manifest in scope)
     let mut c = signed(ObjectKind::Manifest, &op, &der);
-    c.body[0] ^= 0x01;
+    c.body[20] ^= 0x01;
     assert_eq!(verify_object(&bytes(&c), &a), Err(Refused::BadSignature));
 
     // wrong anchor: a correct signature by a key that is not the trust anchor

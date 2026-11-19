@@ -304,9 +304,11 @@ message AuditDetails {
     BakCheckpointAccepted bak_checkpoint_accepted = 589827;           // 0x00090003, SEAM-24 (S4.18 T2-1b)
     BakCheckpointRejected bak_checkpoint_rejected = 589828;           // 0x00090004, SEAM-24 (S4.18 T2-1b)
     BakCheckpointAbandoned bak_checkpoint_abandoned = 589829;         // 0x00090005, SEAM-24 (S4.18 T2-1b)
+    BakCheckpointOpened bak_checkpoint_opened = 589830;               // 0x00090006, SEAM-24 (S4.18 T2-1d-3b)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
+    MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -509,6 +511,18 @@ message BakCheckpointAbandoned {
   string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
 }
 
+// bak.checkpoint.opened (S4.18 T2-1d-3b; SEAM-24 §3.7.2): the namespace owner's POST N/backups opened a checkpoint
+// ticket, in the open's own transaction (T1). Identifiers and numbers only.
+message BakCheckpointOpened {
+  MgtCommon common = 1;                         // required
+  bytes checkpoint_id = 2;                      // 16 B CheckpointId, never all zero
+  bytes policy_id = 3;                          // 16 B BackupPolicyId, never all zero
+  uint64 seq = 4;                               // >= 1
+  uint32 kind = 5;                              // SEAM-24 checkpoint kind: 1 Full, 2 Incremental; 0 invalid
+  uint64 barrier_ts = 6;                        // the barrier's PD TSO, >= 1
+  bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
 // limits moved to their next generation, committed by CP-019 in the generation's own transaction (T1). No limit
 // values; the Idempotency-Key's fingerprint, never the key.
@@ -517,6 +531,17 @@ message MgtNamespaceLimitsUpdated {
   uint64 from_generation = 2;                   // the replaced generation (0: the namespace had none)
   uint64 to_generation = 3;                     // from_generation + 1
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
+}
+
+// mgt.system.ingress_group_updated (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
+// committed by CP-019 in the group write's own transaction (T2, the system's administrative stream). The group's ID and
+// its record revisions only: never an address, hostname, alias or SNI of the body.
+message MgtSystemIngressGroupUpdated {
+  MgtCommon common = 1;                         // required
+  bytes ingress_group_id = 2;                   // 16 B: the SEAM-02 IngressGroupId
+  uint64 prior_revision = 3;                    // the replaced record revision (0: created)
+  uint64 new_revision = 4;                      // prior_revision + 1
+  bool created = 5;                             // prior_revision == 0
 }
 
 // mgt.dev.fault (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November 2026): the card's relay of a storage
