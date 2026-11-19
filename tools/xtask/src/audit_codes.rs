@@ -135,6 +135,10 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S4.2-C: POST /v1/system/role-bindings (the System super-admin grant). 116-118 are held on open PR branches
+    // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
+    // the XO's number register
+    (119, "system.role_bindings.create"),
     // S4.19 T3 (the code nv-stx3 assigned as SEAM-17/18 owner, 18 November 2026): the owner-only bucket
     // ownership transfer, POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/ownership
     (120, "namespaces.buckets.ownership.transfer"),

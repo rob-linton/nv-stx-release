@@ -826,7 +826,7 @@
         "type": "object",
         "additionalProperties": false,
         "description": "One SEAM-26 §3.12 integrations[] entry of node /capabilities (S4.28 slice 1): nv-stx-mgmt-api `node::IntegrationEntry`. The seven facets, the desired and effective states (blocking names the effective rule's failing conjuncts), and the §3.12 lists; every u64 is a decimal string",
-        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons"],
+        "required": ["integration", "installation", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership", "desired", "effective", "blocking", "observed_config_generation", "supported_operations", "failure_reasons", "inventory"],
         "properties": {
           "integration": { "type": "string", "pattern": "^[a-z0-9-]{3,48}$" },
           "installation": { "type": ["string", "null"] },
@@ -842,7 +842,33 @@
           "blocking": { "type": "array", "items": { "type": "string", "enum": ["desired", "available", "installed", "running", "admitted", "qualified", "healthy", "ownership"] } },
           "observed_config_generation": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "supported_operations": { "type": "array", "items": { "type": "string" } },
-          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } }
+          "failure_reasons": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 256 } },
+          "inventory": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/IntegrationInventory" }] }
+        }
+      },
+      "IntegrationInventory": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The read-only inventory summary of an integrations[] entry (S4.28 R2, SEAM-26 §3.16 inventory.read; nvi-11-bmc): nv-stx-mgmt-api `node::IntegrationInventory`, from the adapter's last report, read without any call to the adapter or the BMC. The system's model and power state, firmware names and versions, the managers' firmware, and its age; never a serial number, UUID or MAC address. S4.28 R2b: each list is capped (the first items in the source's order), truncated says whether a cap dropped any, and firmware_total is the firmware count the source reported",
+        "required": ["system_model", "power_state", "firmware", "manager_firmware", "truncated", "firmware_total", "age_ms"],
+        "properties": {
+          "system_model": { "type": ["string", "null"], "maxLength": 64 },
+          "power_state": { "type": ["string", "null"], "maxLength": 64 },
+          "firmware": { "type": "array", "maxItems": 32, "items": { "$ref": "#/components/schemas/IntegrationFirmware" } },
+          "manager_firmware": { "type": "array", "maxItems": 4, "items": { "$ref": "#/components/schemas/IntegrationFirmware" } },
+          "truncated": { "type": "boolean" },
+          "firmware_total": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "age_ms": { "type": ["string", "null"], "pattern": "^(0|[1-9][0-9]{0,19})$" }
+        }
+      },
+      "IntegrationFirmware": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One firmware item of an IntegrationInventory (S4.28 R2): nv-stx-mgmt-api `node::IntegrationFirmware`",
+        "required": ["name", "version"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "version": { "type": ["string", "null"], "maxLength": 64 }
         }
       },
       "NodeCapabilities": {
@@ -876,7 +902,7 @@
           },
           "integrations": {
             "type": "array",
-            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1, R2): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter; nvi-11-bmc, the read-only BMC inventory adapter, whose entry carries its inventory summary), from the agent's own state only (reading never calls the adapter, DTS or the BMC); [] when none is installed, never a fabricated entry",
             "items": { "$ref": "#/components/schemas/IntegrationEntry" }
           }
         }
@@ -2415,6 +2441,17 @@
         "properties": {
           "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
           "role": { "type": "string", "enum": ["namespace.admin", "namespace.key-admin"] }
+        }
+      },
+      "SystemRoleBindingCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin only; an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
+        "required": ["principal_id", "role"],
+        "properties": {
+          "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "role": { "type": "string", "enum": ["system.super-admin"] },
+          "not_after": { "type": "string", "format": "date-time" }
         }
       },
       "RoleBindingRevoke": {
