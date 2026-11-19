@@ -182,7 +182,7 @@ fn p4c_the_fence_decision_reads_the_catalog_never_the_window() {
     let body = &src[at..at + src[at..].find("}").unwrap()];
     assert_eq!(
         body,
-        "fncatalog_multi_holder(&self)->bool{letcatalog=self.source.product_window().map(|(holders,_)|holders.len());\
+        "fncatalog_multi_holder(&self)->bool{letcatalog=self.source.product_holder_count();\
          letlease=self.bench.as_ref().and_then(|b|b.lease());\
          super::node_window::product_multi_holder(catalog,lease.as_deref())"
     );
