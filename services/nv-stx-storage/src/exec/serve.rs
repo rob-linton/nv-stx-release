@@ -730,9 +730,14 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// PILOT (XO item 2): keeps one main-runtime worker awake while a PUT or part is in flight; `None` when the bed
     /// turned it off (`NVSTX_BED_WARM_WORKER=0`).
     warm: Option<super::warm::WarmWorker>,
-    /// WP-D1-07 slice 2: the `put.admit` gate every PutObject runs before `Accepted`; the zero-plugin host unless a
-    /// `dev-gate` bed configured the development gate ([`ExecHost::with_gate`]).
-    gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+    /// WP-D1-07 slice 2: the `put.admit` gate a `dev-gate` bed configured ([`ExecHost::with_gate`]); `None` in every
+    /// other start, where the binding resolver decides (S2.7 3e: no build that can create a binding runs the
+    /// zero-plugin host, SEAM-16 INV-EXT-79).
+    gate: Option<Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
+    /// (S2.7 3e) The binding resolver ([`ExecHost::with_resolver`]): set by a product start, where a bucket's
+    /// PutObject, CompleteMultipartUpload and GET run the gates its Active bindings name on their own workers. `None`
+    /// on a bed (its bindings are created and enforced only through a development gate).
+    resolver: Option<Arc<super::resolver::Resolver>>,
     /// WP-D1-07 task 6: the release digest of the package answering `put.admit` (the one its `HELLO` must pin), for
     /// the `ext.hook` span. `None` for the zero-plugin host: no hook runs, so no span is written (INV-EXT-38).
     gate_package: Option<[u8; 32]>,
@@ -808,6 +813,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// the membership fence before the replay, then the writer lease and the join after it; never the cross-node window.
     /// `false` (every undeclared product start, and the bed, whose window path runs the lease): none of it.
     product_membership: bool,
+    /// SKEW-STALE-READ: the signed catalog's `holders[]` a product start seeds the ClusterMembership record from
+    /// ([`ExecHost::with_product_holders`]); empty on a bed.
+    product_holders: Vec<nv_stx_types::id::NodeId>,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1065,7 +1073,8 @@ impl<S: ExecSource> ExecHost<S> {
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             quota_ceilings: super::quota_cache::QuotaCeilingCache::default(),
             warm: knobs.warm,
-            gate: super::put_admit::zero_plugin_gate(),
+            gate: None,
+            resolver: None,
             gate_package: None,
             gate_optional: false,
             binding_generation: 1,
@@ -1094,6 +1103,7 @@ impl<S: ExecSource> ExecHost<S> {
             ),
             release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             product_membership: false,
+            product_holders: Vec::new(),
             #[cfg(test)]
             test_now: None,
         }
@@ -1238,6 +1248,11 @@ impl<S: ExecSource> ExecHost<S> {
         if let Some(sink) = sink {
             feed = feed.with_sink(sink);
         }
+        // S3.7 (WP-D2-07 task 3): a bed `dev-failpoints` build arms `ext.outbox.duplicate` from NVSTX_BED_FAILPOINTS
+        #[cfg(all(feature = "dev-failpoints", feature = "bed-config-source"))]
+        {
+            feed = feed.with_duplicates(super::failpoint::outbox_duplicates_from_env());
+        }
         let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
@@ -1318,9 +1333,20 @@ impl<S: ExecSource> ExecHost<S> {
             "exec: put.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
              supervised local worker; local development, never isolation evidence)"
         );
-        self.gate = gate;
+        self.gate = Some(gate);
         self.gate_package = Some(package);
         self.gate_buckets = buckets;
+        self
+    }
+
+    /// (S2.7 3e) The binding resolver every PutObject, CompleteMultipartUpload and GET of this host consults
+    /// ([`super::resolver`]); a `dev-gate` bed's own gates, when set, take precedence on the PUT.
+    pub(crate) fn with_resolver(mut self, resolver: Arc<super::resolver::Resolver>) -> Self {
+        tracing::info!(
+            max_workers = super::resolver::MAX_WORKERS,
+            "exec: bucket bindings resolve to supervised workers (nvstx-worker@<slot>)"
+        );
+        self.resolver = Some(resolver);
         self
     }
 
@@ -1359,8 +1385,8 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load).
-    #[cfg(feature = "bed-config-source")]
+    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load; S6.23 L1: the bed's start
+    /// and the product's).
     pub(crate) fn with_release_after(mut self, ms: u64) -> Self {
         self.release_after_ms = ms;
         self
@@ -1371,6 +1397,12 @@ impl<S: ExecSource> ExecHost<S> {
     /// on (a `bench`); `false` changes nothing.
     pub(crate) fn with_product_membership(mut self, declared: bool) -> Self {
         self.product_membership = declared;
+        self
+    }
+
+    /// SKEW-STALE-READ: the signed catalog's `holders[]`, the product seed's members.
+    pub(crate) fn with_product_holders(mut self, holders: Vec<nv_stx_types::id::NodeId>) -> Self {
+        self.product_holders = holders;
         self
     }
 
@@ -1592,10 +1624,15 @@ impl<S: ExecSource> ExecHost<S> {
     ) {
         use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
+        // SKEW-STALE-READ: a product start seeds from its signed catalog's holders[] (P3 slice 1)
         #[cfg(feature = "bed-config-source")]
-        let holders = self.source.holder_nodes();
+        let holders = if self.product_membership {
+            self.product_holders.clone()
+        } else {
+            self.source.holder_nodes()
+        };
         #[cfg(not(feature = "bed-config-source"))]
-        let holders = Vec::new();
+        let holders = self.product_holders.clone();
         let (instance, ttl_ms, renew_ms) = self.member_lease;
         let instance = instance.or_else(|| {
             use nv_stx_types::id::IdEntropy as _;
@@ -1635,17 +1672,21 @@ impl<S: ExecSource> ExecHost<S> {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
                 namespaces: namespaces.to_vec(),
+                product: self.product_membership,
                 floor: std::sync::OnceLock::new(),
             }),
             holders,
             empty: namespaces.is_empty(),
-            create: !self.product_membership,
+            // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
+            create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
             // S6.23 M9-2b: the drain pass reads this process's unpublished one-sync acks
             pending: Some({
                 let ack = Arc::clone(bench);
                 Arc::new(move || ack.pending_all())
             }),
+            // SKEW-STALE-READ: a product start's gate and settled check (set on the BenchAck before any read)
+            windowless: bench.windowless(),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
@@ -4086,11 +4127,33 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23, INV-EXT-22): get.admit sees the resolved version's
         // Content-Type and x-amz-meta-* (no body, INV-EXT-32), after admission (authentication, ACL), resolution and
         // If-Match; a veto or a failed gate refuses before Accepted, so no transfer authority and no byte is issued
-        if let Some(g) = self.host.get_admit.as_ref()
-            && let Err((status, c)) = super::put_admit::run_get_admit(g, &a.ctx, head)
-        {
-            tracing::info!(code = %c, "exec: GET refused by get.admit");
-            return code(status, c);
+        if let Some(g) = self.host.get_admit.as_ref() {
+            if let Err((status, c)) = super::put_admit::run_get_admit(g, &a.ctx, head) {
+                tracing::info!(code = %c, "exec: GET refused by get.admit");
+                return code(status, c);
+            }
+        } else if let Some(r) = self.host.resolver.as_ref() {
+            // S2.7 3e: on a product start the bucket's records decide, and a bound binding's own worker answers
+            let md: Vec<(&[u8], &[u8])> = head
+                .user_metadata
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .collect();
+            let view = nv_stx_extension_api::dispatch::MetadataView {
+                content_type: &head.content_type,
+                user_metadata: &md,
+            };
+            let rt = &self.host.rt;
+            if let Err((status, c)) = super::put_admit::get_admit_resolved(
+                r,
+                self.host.meta.authority(),
+                |f| rt.block_on(f),
+                &a.ctx,
+                view,
+            ) {
+                tracing::info!(code = %c, "exec: GET refused by get.admit");
+                return code(status, c);
+            }
         }
         // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
         let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {
@@ -4360,6 +4423,7 @@ impl<S: ExecSource> SessionExec<S> {
         scope: NamespaceScope,
         early_windows: u32,
         io: &mut dyn StreamIo,
+        resolved: Option<super::pre_publish::PrePublishGate>,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
             return no_open_pool();
@@ -4456,7 +4520,8 @@ impl<S: ExecSource> SessionExec<S> {
                 }),
             stamp: self.host.stamp,
             early_windows,
-            pre_publish: self.host.pre_publish.clone(),
+            // S2.7 3e: the pre-publish gate the bucket's binding installs on a resolving host, else the bed's
+            pre_publish: resolved.or_else(|| self.host.pre_publish.clone()),
             put_inspect: self.host.put_inspect.clone(),
             part_ready: self.host.part_ready.clone(),
             put_zero_copy: self.host.put_zero_copy,
@@ -4652,6 +4717,8 @@ impl<S: ExecSource> SessionExec<S> {
                     trace_id: Some(*admitted.ctx.request_id().as_bytes()),
                 }
             }),
+            // S4.19 PR-A: created while metering is on, the bucket is counted from its first byte (coverage)
+            metered: super::route_put::metered(self.host.metering),
         };
         match self
             .host
@@ -5873,6 +5940,7 @@ impl<S: ExecSource> SessionExec<S> {
                 .body()
                 .ops
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
+            metered: super::route_put::metered(self.host.metering),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above. A gate
@@ -6528,6 +6596,26 @@ impl<S: ExecSource> SessionExec<S> {
                 checksum: &p.checksum,
             })
             .collect();
+        // S2.7 3e: on a resolving host the bucket's records name the Complete's object.pre-publish gate (a bound
+        // binding's own worker); a refusal answers before anything is assembled or published
+        let resolved = match (self.host.pre_publish.is_none(), self.host.resolver.as_ref()) {
+            (true, Some(r)) => {
+                let rt = &self.host.rt;
+                match super::put_admit::complete_pre_publish_resolved(
+                    r,
+                    self.host.meta.authority(),
+                    |f| rt.block_on(f),
+                    &a.ctx,
+                ) {
+                    Ok(g) => g,
+                    Err((status, c)) => {
+                        tracing::info!(code = %c, "exec: Complete refused by its bucket's bindings");
+                        return code(status, c);
+                    }
+                }
+            }
+            _ => None,
+        };
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
         // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
         // is data-path because main's product crash replay reads carriers on every build)
@@ -6541,7 +6629,8 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
             self.host.pre_publish.is_some(),
             expected_head.is_some() || t.if_none_match_any,
-        ) {
+        ) && resolved.is_none()
+        {
             let tmpl = CompleteRequest {
                 expected_head: None,
                 if_none_match_any: false,
@@ -6569,6 +6658,7 @@ impl<S: ExecSource> SessionExec<S> {
                 gated: None,
                 gate: None,
                 release: None,
+                metered: super::route_put::metered(self.host.metering),
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
                 return answer;
@@ -6630,6 +6720,7 @@ impl<S: ExecSource> SessionExec<S> {
             // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in the Complete's transaction, with
             // this publication's one time sample (7(iii)), taken here, before it
             retention_time: super::put::retention_time_sample(),
+            metered: super::route_put::metered(self.host.metering),
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
@@ -6638,7 +6729,7 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D2-02: the provider calls made on the operation's thread (the pre-publish gate's `ext.hook` among them)
         // are collected there and folded into the Dispatch's span on this, the session, thread
         let done = serving(io, || {
-            super::spans::collect(|| match host.pre_publish.as_ref() {
+            super::spans::collect(|| match resolved.as_ref().or(host.pre_publish.as_ref()) {
                 None => host
                     .rt
                     .block_on(complete_upload(host.meta.authority(), &req)),
@@ -7763,10 +7854,12 @@ impl<S: ExecSource> SessionExec<S> {
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
                 // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. The bucket's
                 // binding records decide, else the bed's list; an unbound bucket takes the empty plan: no provider
-                // call, no span (INV-EXT-38; task 3 (2b)). With no gate provider (no `[dev_gate]`) the zero-plugin
-                // host answers with no metadata read, so a benchmark bed's PUT path is unchanged; bindings are seeded
-                // only on a dev-gate bed (INV-EXT-79's limit on the bed, named in binding_gate)
-                let gate = Arc::clone(&self.host.gate);
+                // call, no span (INV-EXT-38; task 3 (2b)). S2.7 3e: a product start's resolver reads the records and
+                // runs a bound binding's own worker (put.admit here, object.pre-publish at W5). A bed with no gate
+                // provider (no `[dev_gate]`) runs no gate and reads no record, so a benchmark bed's PUT path is
+                // unchanged; bindings are seeded only on a dev-gate bed (INV-EXT-79's limit on the bed, named in
+                // binding_gate)
+                let gate = self.host.gate.clone();
                 let package = self.host.gate_package;
                 let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
@@ -7774,16 +7867,28 @@ impl<S: ExecSource> SessionExec<S> {
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
                 let rt = self.host.rt.clone();
-                match super::put_admit::then_put(
-                    &*gate,
-                    package,
-                    optional,
-                    package.map(|_| (list.as_deref(), meta.authority())),
-                    |f| rt.block_on(f),
-                    &ctx,
-                    t,
-                    || self.put(admitted, scope, early, io),
-                ) {
+                let answer = match (gate, self.host.resolver.clone()) {
+                    (Some(gate), _) => super::put_admit::then_put(
+                        &*gate,
+                        package,
+                        optional,
+                        package.map(|_| (list.as_deref(), meta.authority())),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        t,
+                        || self.put(admitted, scope, early, io, None),
+                    ),
+                    (None, Some(r)) => super::put_admit::then_put_resolved(
+                        &r,
+                        meta.authority(),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        t,
+                        |pre| self.put(admitted, scope, early, io, pre),
+                    ),
+                    (None, None) => Ok(self.put(admitted, scope, early, io, None)),
+                };
+                match answer {
                     Ok(answer) => answer,
                     Err((status, c)) => {
                         tracing::info!(code = %c, "exec: PUT refused by put.admit");
@@ -7825,7 +7930,7 @@ impl<S: ExecSource> SessionExec<S> {
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
                 // a part never posts early (nv-stx-rpc refuses early_windows on it)
-                self.put(admitted, scope, 0, io)
+                self.put(admitted, scope, 0, io, None)
             }
             (
                 Some(px::target_identity::Kind::Upload(t)),
@@ -7834,7 +7939,33 @@ impl<S: ExecSource> SessionExec<S> {
                     upload_id,
                     op,
                 },
-            ) => self.upload(&admitted, t, generation, upload_id, op),
+            ) => {
+                // S2.7 3e (review M1, the XO's fail-closed ruling): on a resolving host, a CreateMultipartUpload on a
+                // bucket whose put.admit binding runs is refused before the upload is stored (nothing minted here,
+                // nothing written), as is one whose plan refuses or whose records cannot be read: no hook covers the
+                // parts yet, so the upload would carry bytes past put.admit. An Abort, a bed's dev gate and a bed with
+                // no gate are unchanged
+                if let (UploadOp::Create, None, Some(_)) =
+                    (op, self.host.gate.as_ref(), self.host.resolver.as_ref())
+                {
+                    let meta = self.host.meta.clone();
+                    let rt = self.host.rt.clone();
+                    let ctx = Arc::clone(&admitted.ctx);
+                    return match super::put_admit::create_upload_resolved(
+                        meta.authority(),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        || self.upload(&admitted, t, generation, upload_id, op),
+                    ) {
+                        Ok(answer) => answer,
+                        Err((status, c)) => {
+                            tracing::info!(code = %c, "exec: CreateMultipartUpload refused by its bucket's bindings");
+                            code(status, c)
+                        }
+                    };
+                }
+                self.upload(&admitted, t, generation, upload_id, op)
+            }
             (
                 Some(px::target_identity::Kind::Complete(t)),
                 AdmittedTarget::Complete {

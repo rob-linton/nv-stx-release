@@ -17,7 +17,8 @@
 //!   bucket's MultipartUpload `0x30` range (any row blocks) and ObjectHead `0x10` range (a head with a current or null
 //!   version blocks; an emptied head, which the pilot DELETE leaves behind, does not); content is
 //!   `MD_BUCKET_NOT_EMPTY` with nothing written. Past 10,000 heads the probe fails closed and reports content. Otherwise the record is rewritten `Deleting` and the name entry deleted (freeing the name), in one commit,
-//!   which CP-019's §3.6.1 coupling check requires anyway.
+//!   which CP-019's §3.6.1 coupling check requires anyway. (S4.19 metering-on follow-up) The same commit folds one page
+//!   of the bucket's unfolded UsageDelta `0x64` rows into its shard 0 and deletes them (`usage_deltas::fold_bucket_in`).
 //!
 //! **Out of scope:** the BucketIdTombstone `0x04`, the `Deleting` → `Tombstoned` step and the reclaim of the bucket's
 //! stripes and policy document (SEAM-03 §3.20) come later; a `Deleting` bucket keeps those records.
@@ -43,8 +44,8 @@ use nv_stx_metadata::authority::{
     OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY,
     OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_BUCKET_POLICY, OP_PUT_BUCKET_VERSIONING,
     OP_PUT_OBJECT_LOCK_CONFIGURATION, OP_REVOKE_DESTINATION_GRANT, OutboxEventDraft,
-    PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions, bucket_content_ranges,
-    commit_placed,
+    PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions, UsageCounterShardKey,
+    bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::outbox::EventClass;
@@ -58,6 +59,9 @@ use nv_stx_metadata::records::policy_state::{
 use nv_stx_metadata::records::publication::Body as _;
 use nv_stx_metadata::records::publication::{
     MarkerOutcome, ObjectHead, PolicyStripe, PublicationMarker,
+};
+use nv_stx_metadata::records::quota::{
+    COVERAGE_SINCE_CREATE, SCOPE_KIND_BUCKET, UsageCounterShard,
 };
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
@@ -402,6 +406,10 @@ pub struct CreateBucketRequest<'a> {
     /// the record is written versioning Enabled with this field 64, in the create's own transaction (nv-stx-8c
     /// condition 6); `None` for a plain bucket (Unversioned, no field 64), exactly as before.
     pub object_lock: Option<LockConfigWrite<'a>>,
+    /// (S4.19 PR-A) The creating node's metering switch is on (`[billing] metering_enabled`): the create also writes
+    /// the bucket's UsageCounterShard `0x61` shard 0 with `coverage` SINCE_CREATE (counted from its first byte).
+    /// `false`: no usage row, so the bucket's coverage is unknown (uncounted), exactly as before.
+    pub metered: bool,
 }
 
 /// One write of a bucket's Object Lock configuration, BucketRecord field 64 (S4.6 Object Lock slice 2), with the
@@ -552,6 +560,18 @@ pub(crate) async fn resolve_encryption<T: BucketAdminTxn>(
     }
 }
 
+/// (S4.19 PR-A) The shard 0 a bucket created while metering is on starts with: nothing counted, coverage SINCE_CREATE.
+fn coverage_row(bucket: BucketId) -> UsageCounterShard {
+    UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket.as_bytes().to_vec(),
+        dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+        shard: 0,
+        coverage: COVERAGE_SINCE_CREATE,
+        ..UsageCounterShard::default()
+    }
+}
+
 pub(crate) async fn stage_create<T: BucketAdminTxn>(
     txn: &mut T,
     req: &CreateBucketRequest<'_>,
@@ -636,6 +656,19 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
         &new.document,
         None,
     )?;
+    // SEAM-21 INV-ADM-03: (S4.19 PR-A, coverage) created while metering is on, the bucket is counted from its first
+    // byte: shard 0 records that (coverage SINCE_CREATE), expected absent, in the create's own transaction
+    if req.metered {
+        txn.put_if_revision(
+            &UsageCounterShardKey {
+                bucket: req.bucket,
+                dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+                shard: 0,
+            },
+            &coverage_row(req.bucket),
+            None,
+        )?;
+    }
     // S4.6 Object Lock slice 2 (nv-stx-8c condition 2): a lock configuration written commits with its
     // `bucket.config-changed` event, last before the commit (OD-MD-06)
     if let Some(lock) = &req.object_lock {
@@ -730,6 +763,15 @@ pub(crate) async fn stage_delete<T: BucketAdminTxn>(
         }
         None => return Err(integrity("an Active bucket has no name entry")),
     }
+    // SEAM-21 INV-ADM-03: (S4.19 metering-on follow-up) the emptied bucket's unfolded UsageDelta 0x64 rows (one page) fold
+    // into its shard 0 and are deleted in this commit, so its usage stays shards + deltas (exactly 0 once counted) with
+    // no delta row left behind; any past the page are folded by storage's background fold
+    nv_stx_metadata::usage_deltas::fold_bucket_in(
+        txn,
+        req.bucket,
+        nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+    )
+    .await?;
     let mut deleting = current.record.clone();
     deleting.state = BucketState::Deleting as i32;
     keeps_lock(&current.record, &deleting)?;

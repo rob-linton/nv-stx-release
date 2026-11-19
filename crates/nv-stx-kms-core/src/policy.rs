@@ -34,9 +34,9 @@ use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceRole;
 
-/// The longest lease any grant carries (SEAM-15 §3.11.3 `standard` revocation class `max_ttl`, 900 s), applied on top of
-/// the domain policy: a policy cannot raise it (S4.3 C1, SEAM-22 owner ruling of 16 Nov 2026).
-pub const LEASE_TTL_CEILING_MS: u32 = 900_000;
+/// The longest lease any grant carries (S4.3 C1, SEAM-22 owner ruling of 16 Nov 2026); defined with the other retirement
+/// timing constants.
+pub use nv_stx_kms_proto::retire::LEASE_TTL_CEILING_MS;
 
 /// Authority-wide revocation sequence (SEAM-22 §3.11; a KMS-private scalar, SEAM-02 §3.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
