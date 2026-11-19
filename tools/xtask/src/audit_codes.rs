@@ -151,6 +151,10 @@ pub const CODES: &[(u32, &str)] = &[
     // S3.7 (nv-stx3's SEAM-18 ruling R45, 18 November 2026): the action of storage's ext.job.replayed record
     // (services/nv-stx-storage/src/exec/jobs/audit.rs `REPLAYED_ACTION`); no route
     (135, "ext.job.replayed"),
+    // S5.8 slice 2 (WP-D4-08; nv-stx3's SEAM-17 ruling, "audit_code 111, re-check at push time"): PUT
+    // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
+    // open PR branches (lane nv-stx8's re-check, 18 November 2026)
+    (136, "system.ingress_groups.update"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

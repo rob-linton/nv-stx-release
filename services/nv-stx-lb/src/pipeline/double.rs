@@ -202,6 +202,9 @@ pub(crate) struct Double {
     /// (WP-M0-20 4c slice 2b) The names of the buckets answered with an encrypted profile (AES-256-GCM v1) instead of
     /// the golden answer's `none`.
     pub(crate) encrypted: Vec<Vec<u8>>,
+    /// (S4.8 task 3) The names of the buckets answered with the built-in CP-010 compression selected instead of the
+    /// golden answer's `none`.
+    pub(crate) compressed: Vec<Vec<u8>>,
     /// (S4.7) The FolderSecurity rows `ReadPolicyState` answers from, as CP-019's 0x40/0x41 records.
     pub(crate) folders: Vec<FolderRow>,
     /// (S4.7) The buckets whose `BucketRecord.folders_ever` is set: (namespace, name).
@@ -648,6 +651,7 @@ impl Double {
             no_list_versions: false,
             not_after_ms: None,
             encrypted: Vec::new(),
+            compressed: Vec::new(),
             folders: Vec::new(),
             folders_ever: Vec::new(),
             folders_from: 0,
@@ -1158,6 +1162,17 @@ impl Double {
                         },
                     )
                     .expect("a payload suite");
+                }
+                if let (Some(ctx), Some(name)) = (a.bucket.as_mut(), req.bucket.as_ref())
+                    && self.compressed.contains(name)
+                {
+                    ctx.compression = nv_stx_types::profile::Selection::Selected(
+                        nv_stx_types::profile::CodecSelection::new(
+                            nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                            nv_stx_types::profile::BUILTIN_CP010_CODEC,
+                        )
+                        .expect("the built-in codec is selectable"),
+                    );
                 }
             }
             None => {

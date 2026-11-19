@@ -382,11 +382,37 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         !text.contains("secret-key") && !text.contains(&hex_str(b"secret-key")),
         "{text}"
     );
-    let lines: Vec<serde_json::Value> = text
+    let all: Vec<serde_json::Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
         .collect();
+    // S3.7 (WP-D2-07 task 1): each attempt's lease steps are `ext.job.<step>` lines beside its delivery line
+    let (lines, steps): (Vec<_>, Vec<_>) = all.into_iter().partition(|v| v["op"] == "ext.hook");
     assert_eq!(lines.len(), 2, "{text}");
+    let ops: Vec<&str> = steps.iter().map(|v| v["op"].as_str().unwrap()).collect();
+    let attempt_ops = [
+        "ext.job.lease",
+        "ext.job.heartbeat",
+        "ext.job.checkpoint",
+        "ext.job.finish",
+    ];
+    assert_eq!(ops, [attempt_ops, attempt_ops].concat(), "{text}");
+    for (i, v) in steps.iter().enumerate() {
+        // the step names the attempt's job and lease, as its delivery line does, and was asked for by the feed
+        let hook = &lines[i / attempt_ops.len()]["ext"];
+        assert_eq!(v["job"]["job_id"], hook["job_id"], "{v}");
+        assert_eq!(v["job"]["lease_fence"], hook["lease_fence"], "{v}");
+        assert_eq!(v["job"]["attempt"], hook["attempt"], "{v}");
+        assert_eq!(v["job"]["by"], "feed");
+        assert_eq!(v["status"], "OK");
+        assert!(v.get("code").is_none(), "{v}");
+        assert_eq!(v["version_generation"], "41".repeat(16));
+        assert_eq!(v["correlation"], "31".repeat(16));
+        assert!(
+            v.get("request_id").is_none() && v.get("ext").is_none(),
+            "{v}"
+        );
+    }
     for (v, (outcome, status)) in lines
         .iter()
         .zip([("EXT_PROVIDER_UNAVAILABLE", "FAILED"), ("ack", "OK")])
@@ -402,8 +428,21 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         assert_eq!(v["ext"]["mode"], "async");
         assert_eq!(v["ext"]["outcome"], outcome);
         assert!(v.get("request_id").is_none() && v.get("parent_span_id").is_none());
+        // S3.7 (WP-D2-07 task 4): the job and the lease the attempt ran under
+        let job = v["ext"]["job_id"].as_str().unwrap();
+        assert!(job.parse::<nv_stx_types::id::JobId>().is_ok(), "{job}");
+        assert!(
+            v["ext"]["lease_fence"].is_u64() && v["ext"]["attempt"].is_u64(),
+            "{v}"
+        );
     }
     assert_ne!(lines[0]["span_id"], lines[1]["span_id"]);
+    // one event, one job: the retry is the same job under a later attempt
+    assert_eq!(lines[0]["ext"]["job_id"], lines[1]["ext"]["job_id"]);
+    assert!(
+        lines[1]["ext"]["attempt"].as_u64() > lines[0]["ext"]["attempt"].as_u64(),
+        "{text}"
+    );
     // a port with no provider: the event is delivered, and nothing is written
     emitted(
         &mem,
@@ -556,7 +595,18 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
     assert_eq!(keys(&port), vec![b"k3".to_vec()]);
     assert_eq!(port.seen.lock().unwrap()[0].bucket, name.as_bytes());
     sink.sync();
-    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+    // one delivery line, and (S3.7, WP-D2-07 task 1) its job's four lease steps: lease, heartbeat, checkpoint, finish
+    let text = std::fs::read_to_string(&file).unwrap();
+    let count = |op: &str| text.lines().filter(|l| l.contains(op)).count();
+    assert_eq!(
+        (
+            count("\"op\":\"ext.hook\""),
+            count("\"op\":\"ext.job."),
+            text.lines().count()
+        ),
+        (1, 4, 5),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&mount);
 }
 
@@ -825,7 +875,13 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
         },
     ));
     let port = WorkerDeliver::new(gate, DEV).unwrap();
-    let f = CommittedFeed::new(Box::new(port), Arc::default(), crate::stamp::tests::ANY)
+    // S3.7 (WP-D2-07 task 4): a spool, so each delivery's `ext.hook` line can be read for its binding generation
+    let mount = std::env::temp_dir().join(format!("nvstx-feed-bound-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mount);
+    let file = crate::pools::spool::spool_dir(&mount).join(spans::SPAN_FILE);
+    let sink = Arc::new(ExecSpans::default());
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
+    let f = CommittedFeed::new(Box::new(port), sink.clone(), crate::stamp::tests::ANY)
         .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     // ALLOW: the binding's settings reach the one launch, under the binding's own key
     bind(1, br#"{"key_prefix":"in/"}"#);
@@ -874,6 +930,26 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
     );
     assert_eq!(launcher.launches.lock().unwrap().len(), 2);
     assert_eq!(acked(&mem, &c), 3);
+    // S3.7 (WP-D2-07 task 4): each delivery's line names the generation of the binding its worker ran under (the
+    // event's, never the lease's, which the feed's jobs never carry): 1, 1, then 2 after the rebind
+    sink.sync();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let generations: Vec<_> = text
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["op"] == "ext.hook")
+        .map(|v| v["ext"]["binding_generation"].clone())
+        .collect();
+    assert_eq!(
+        generations,
+        [
+            serde_json::json!(1),
+            serde_json::json!(1),
+            serde_json::json!(2)
+        ],
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&mount);
 }
 
 /// S4.23 slice 1c (the XO's promoted M2 on #2288): DENY a recorded job whose binding was removed while it waited is
@@ -2954,6 +3030,7 @@ mod s32_output_port {
             &self,
             _: &WorkerKey,
             _: &BindingConfigOffer,
+            _: &nv_stx_extension::supervisor::InvocationCharge,
             hook: HookId,
             object: ObservedObject<'_>,
             deadline: Duration,
