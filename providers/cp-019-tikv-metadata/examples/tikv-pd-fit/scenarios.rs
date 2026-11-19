@@ -3427,7 +3427,8 @@ pub(crate) async fn run(
     ));
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
+        // clippy large_futures (over 16 KiB once S4.18's ticket fields joined the authority): boxed, #3184's pattern
+        Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
         "s35_distinct_keys_share_one_outbox_head",
