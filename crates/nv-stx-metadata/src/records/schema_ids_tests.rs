@@ -31,11 +31,14 @@ const BODIES: &[(&str, u16)] = bodies![
     backup_policy::BackupPolicy,
     bucket_limits::BucketLimitsDocument,
     cluster_bootstrap::ClusterBootstrap,
+    system_first_grant::SystemFirstGrant,
     cluster_membership::ClusterMembership,
     cluster_session::ClusterSessionRecord,
     cluster_session::CredentialHashIndexRecord,
     cluster_session::PrincipalRecord,
     credential::S3CredentialBody,
+    delete_mark::DeleteMarkFloor,
+    delete_mark::UnstampedDeleteMark,
     deployment_gc::DeploymentDescriptor,
     deployment_gc::GcCoordinatorLease,
     deployment_gc::ProtectedTimestampLease,
@@ -81,6 +84,8 @@ const BODIES: &[(&str, u16)] = bodies![
     role_binding::NamespaceRoleBinding,
     role_binding::RoleBinding,
     principal_mirror::PrincipalMirror,
+    service_assignment::ServiceAssignment,
+    telemetry_assignment::TelemetryAssignment,
     publication::ObjectHead,
     publication::ObjectVersion,
     publication::ObjectVersionOrder,
@@ -89,10 +94,12 @@ const BODIES: &[(&str, u16)] = bodies![
     publication::VersionReleaseRow,
     quota::QuotaReservation,
     quota::UsageCounterShard,
+    usage_delta::UsageDelta,
     record_directory::RecordDirectoryEntry,
     record_directory::RecordOwner,
     record_directory::RecordPin,
     record_directory::SupersedingEnvelope,
+    tenant_installation::TenantInstallation,
     tenant_name_index::TenantNameIndex,
     tenant_record::TenantRecord,
     time_state::NodeTimeStatus,
@@ -193,4 +200,8 @@ fn every_schema_id_is_unique() {
     // S6.23 (the SEAM-03 owner's md.cleared_at gate; 0x0341-0x0345 claimed by open branches): 0x0346 is the
     // infrastructure NodeMdCapabilities 0x23 body
     assert_eq!(by_id.get(&0x0346), Some(&vec!["NodeMdCapabilities"]));
+    // S6.23 (b2) (0x0347 claimed by an open branch): 0x0348 the namespace UnstampedDeleteMark 0x1C body, 0x0349 the
+    // infrastructure DeleteMarkFloor 0x24 body
+    assert_eq!(by_id.get(&0x0348), Some(&vec!["UnstampedDeleteMark"]));
+    assert_eq!(by_id.get(&0x0349), Some(&vec!["DeleteMarkFloor"]));
 }

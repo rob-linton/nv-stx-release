@@ -317,6 +317,163 @@ pub fn releasable(
         && l.holder_instance.as_ref() == Some(holder)
 }
 
+/// Why one read of the ProtectedTimestampLease range gave no lease set.
+#[derive(Debug)]
+pub(crate) enum LeaseRowsError {
+    /// More rows than [`MAX_LEASES`].
+    TooMany,
+    /// A row that fails the strict decode ([`dg::decode_lease`]), with the codec's refusal.
+    Malformed(MdError),
+}
+
+/// SEAM-03 §3.14: the bounds and row limit of one read of every ProtectedTimestampLease `0x05` row,
+/// `[01 40 05, 01 40 06)` asking for [`MAX_LEASES`] + 1 rows (one more than the bound, so an overfull range shows). The
+/// coordinator's advancement and (S4.3 C2) the retirement census's pin check read exactly this.
+///
+/// # Errors
+/// The key codec's refusal (never, for these fixed keys).
+pub(crate) fn lease_scan_bounds() -> Result<(Vec<u8>, Vec<u8>, u32), MdError> {
+    let (lo, hi) = dg::lease_range()?;
+    Ok((lo, hi, MAX_LEASES + 1))
+}
+
+/// SEAM-03 §3.14: the rows of one [`lease_scan_bounds`] read, each strictly decoded by [`dg::decode_lease`] (§3.5
+/// header, body rules, the key's `lease_id`), in scan order.
+///
+/// # Errors
+/// [`LeaseRowsError::TooMany`] for more than [`MAX_LEASES`] rows (before any decode); [`LeaseRowsError::Malformed`]
+/// for the first row that does not decode: the whole set fails, never a set without it.
+pub(crate) fn decode_lease_rows(
+    rows: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+) -> Result<Vec<ProtectedTimestampLease>, LeaseRowsError> {
+    let rows: Vec<_> = rows.into_iter().collect();
+    if rows.len() > MAX_LEASES as usize {
+        return Err(LeaseRowsError::TooMany);
+    }
+    rows.iter()
+        // SEAM-03 INV-MD-20: an unreadable lease could be protecting anything; it is never skipped
+        .map(|(k, v)| {
+            dg::decode_lease(k, v)
+                .map(|(l, _)| l)
+                .map_err(|e| LeaseRowsError::Malformed(e.into()))
+        })
+        .collect()
+}
+
+/// (S4.3 C2; SEAM-03 owner nv-stx5's ruling R-S43C1-d) Whether lease `l` blocks a retirement census of namespace
+/// `(tenant, namespace)` taken at `census_ts`. It blocks when its kind, state or owner scope is not a listed one
+/// (whatever its timestamp), and otherwise when it is not Released, its `protected_ts` is below `census_ts`, and its
+/// owner covers the namespace:
+/// - `Namespace` with `owner_namespace` = `namespace` (the tenant is not compared: a stamp naming the namespace under
+///   another tenant still blocks);
+/// - `Administrative` (the tenant scope) with `owner_tenant` = `tenant`, or with no `owner_tenant` (the whole
+///   administrative domain);
+/// - `Deployment`, which covers every namespace;
+/// - `Infrastructure`: the ruling names no rule for it, so it is taken as covering (fail closed; no writer of such a
+///   lease exists today).
+///
+/// Active, Expired and Fenced leases all block: only Released ends a lease for the census.
+///
+/// One exception (R-S43C1-e): a live broker's own self-renewed lease (`BrokerInstance`, Active, not past its
+/// `expires_at_tso_ms` at the census) protects only that broker's read snapshots, and SEAM-03 INV-MD-62 kills each of
+/// those [`MAX_SNAPSHOT_HOLD`] after it opens (`nv_stx_metadata::authority::snapshot_scope` clamps the scope deadline
+/// to open + hold; every snapshot read refuses past it, `MD_DEADLINE`). So it blocks only when its `protected_ts` is
+/// below `census_ts - MAX_SNAPSHOT_HOLD` (TSO milliseconds). A snapshot inside that window can still read after the
+/// census; the KMS waits it out (`nv_stx_kms_proto::retire::RETIRE_SNAPSHOT_HOLD_MS`, asserted equal to
+/// [`MAX_SNAPSHOT_HOLD`] by storage). A fenced or expired broker lease keeps blocking until the sweep deletes it.
+#[must_use]
+pub(crate) fn lease_blocks_census(
+    l: &ProtectedTimestampLease,
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+    census_ts: u64,
+) -> bool {
+    if l.kind == LeaseKind::BrokerInstance as i32
+        && l.state == LeaseState::Active as i32
+        && l.expires_at_tso_ms >= physical_ms(census_ts)
+    {
+        let hold_ms = u64::try_from(MAX_SNAPSHOT_HOLD.as_millis()).unwrap_or(u64::MAX);
+        let floor = ts_at_ms(physical_ms(census_ts).saturating_sub(hold_ms));
+        return l.protected_ts < floor;
+    }
+    // SEAM-03 INV-MD-20: what the census cannot classify could be protecting the namespace
+    if !matches!(LeaseKind::try_from(l.kind), Ok(k) if k != LeaseKind::Unspecified) {
+        return true;
+    }
+    let state = match LeaseState::try_from(l.state) {
+        Ok(LeaseState::Unspecified) | Err(_) => return true,
+        Ok(s) => s,
+    };
+    let covers = match OwnerScopeKind::try_from(l.owner_scope) {
+        Ok(OwnerScopeKind::Unspecified) | Err(_) => return true,
+        Ok(OwnerScopeKind::Namespace) => l.owner_namespace.as_slice() == namespace.as_slice(),
+        Ok(OwnerScopeKind::Administrative) => {
+            l.owner_tenant.is_empty() || l.owner_tenant.as_slice() == tenant.as_slice()
+        }
+        Ok(OwnerScopeKind::Deployment | OwnerScopeKind::Infrastructure) => true,
+    };
+    state != LeaseState::Released && covers && l.protected_ts < census_ts
+}
+
+/// (S4.3 C2; SEAM-03 owner nv-stx5's ruling R-S43C1-d) The retirement census's pin check of namespace
+/// `(tenant, namespace)` in the census's own raw snapshot `snap` at `census_ts`: the SafePoint as of the snapshot
+/// (`MD_SNAPSHOT_TOO_OLD` when the census is at or below it), then the GC coordinator's lease read
+/// ([`lease_scan_bounds`], [`decode_lease_rows`]) in that same snapshot, each lease through [`lease_blocks_census`].
+/// Only the bool leaves CP-019: no lease row, ID or timestamp is returned or logged.
+///
+/// Backup pins (SEAM-24 source pins) and the reclaim floor (§3.15) have no records today, so they count as none. A
+/// future backup-pin or reclaim-floor record family MUST join this predicate (read in the same snapshot, failing
+/// closed on a row it cannot decode) before it holds a pin, or a census could pass while that pin still reads below it.
+///
+/// # Errors
+/// `MD_SNAPSHOT_TOO_OLD`; the SafePoint's or a lease's decode refusal (`MD_VALUE_MALFORMED`, …);
+/// `ERR_LIMIT_EXCEEDED` for more than [`MAX_LEASES`] lease rows; the store's failure class.
+pub(crate) async fn census_pin_blocks<S: crate::lb_adapter::PolicySnapshot>(
+    snap: &mut S,
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+    census_ts: u64,
+) -> Result<bool, MdError> {
+    // SEAM-03 INV-MD-21: never a census read at or below the safe point, as the census's own snapshot sees it
+    let sp_key = dg::safe_point_key()?;
+    if let Some(v) = snap.get(sp_key.clone()).await? {
+        let (sp, _) = dg::decode_record::<SafePoint>(&sp_key, &v)?;
+        if census_ts <= sp.safe_point_ts {
+            tracing::warn!(
+                "cp-019: retirement census pin check: the census snapshot is at or below the GC safe point"
+            );
+            return Err(too_old());
+        }
+    }
+    let (lo, hi, limit) = lease_scan_bounds()?;
+    let rows = snap.scan(lo, hi, limit).await?;
+    let leases = decode_lease_rows(rows).map_err(|e| match e {
+        LeaseRowsError::TooMany => {
+            tracing::warn!(
+                max = MAX_LEASES,
+                "cp-019: retirement census pin check: more leases than the deployment bound"
+            );
+            NvStxError::builder(err::ERR_LIMIT_EXCEEDED).build()
+        }
+        LeaseRowsError::Malformed(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: retirement census pin check: a lease row does not decode");
+            e
+        }
+    })?;
+    let blocking = leases
+        .iter()
+        .filter(|l| lease_blocks_census(l, tenant, namespace, census_ts))
+        .count();
+    if blocking > 0 {
+        tracing::info!(
+            blocking,
+            leases = leases.len(),
+            "cp-019: retirement census pin check: a pin covering the namespace is older than the census"
+        );
+    }
+    Ok(blocking > 0)
+}
+
 fn optimistic() -> TransactionOptions {
     // a dropped GC transaction is logged, never a panic in the storage process
     TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn)
@@ -1298,22 +1455,21 @@ impl GcCoordinator {
         let t = txn.start_timestamp().version();
         let t_ms = physical_ms(t);
         self.guard_epoch(txn, epoch, t_ms).await?;
-        let (lo, hi) = dg::lease_range().map_err(|_| "key")?;
-        let rows: Vec<tikv_client::KvPair> = txn
-            .scan(Key::from(lo)..Key::from(hi), MAX_LEASES + 1)
+        let (lo, hi, limit) = lease_scan_bounds().map_err(|_| "key")?;
+        let rows = txn
+            .scan(Key::from(lo)..Key::from(hi), limit)
             .await
             .map_err(|_| "lease scan failed")?
-            .collect();
-        if rows.len() > MAX_LEASES as usize {
-            return Err(TOO_MANY_LEASES);
-        }
+            .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v));
+        // SEAM-03 INV-MD-20: an unreadable lease could be protecting anything; never advance past it
+        let leases = decode_lease_rows(rows).map_err(|e| match e {
+            LeaseRowsError::TooMany => TOO_MANY_LEASES,
+            LeaseRowsError::Malformed(_) => "a lease is malformed",
+        })?;
         let grace = GcConfig::ms(self.cfg.grace);
         let mut min_protected = u64::MAX;
         let mut expired = Vec::new();
-        for tikv_client::KvPair(k, v) in rows {
-            let k = Vec::<u8>::from(k);
-            // SEAM-03 INV-MD-20: an unreadable lease could be protecting anything; never advance past it
-            let (l, _) = dg::decode_lease(&k, &v).map_err(|_| "a lease is malformed")?;
+        for l in leases {
             match l.lease_state().map_err(|_| "a lease is malformed")? {
                 LeaseState::Active | LeaseState::Expired => {
                     min_protected = min_protected.min(l.protected_ts);

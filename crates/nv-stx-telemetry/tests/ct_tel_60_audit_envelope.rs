@@ -749,6 +749,16 @@ impl Flat {
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::MgtSystemRoleBindingCreated(x)) => {
+                    let p = f.m("details.mgt_system_role_binding_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}role_id"), &x.role_id);
+                    f.t(&format!("{p}first_grant"), x.first_grant);
+                    f.u(&format!("{p}not_after_ns"), x.not_after_ns);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {
@@ -880,6 +890,21 @@ impl Flat {
                     f.e(&format!("{p}prior_state"), x.prior_state);
                     f.u(&format!("{p}revocation_floor"), x.revocation_floor);
                     f.e(&format!("{p}mode"), x.mode);
+                }
+                Some(Details::ExtBindingCreated(x)) => {
+                    let p = f.m("details.ext_binding_created");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.u(&format!("{p}effective_state"), u64::from(x.effective_state));
+                }
+                Some(Details::ExtTenantInstallationCreated(x)) => {
+                    let p = f.m("details.ext_tenant_installation_created");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.b(&format!("{p}schema_digest"), &x.schema_digest);
+                    f.b(&format!("{p}allowed_hooks"), &x.allowed_hooks);
+                    f.u(&format!("{p}generation"), x.generation);
                 }
                 Some(Details::ExtInstallationInstalled(x)) => {
                     let p = f.m("details.ext_installation_installed");

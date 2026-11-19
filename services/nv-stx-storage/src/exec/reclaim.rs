@@ -42,8 +42,8 @@ use nv_stx_object_io::pipeline::reclaim::{
     trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{
-    CopyIntent, Marked, REPAIR_QUEUE_CAP, RepairQueue, Repaired, Suspect, mark_under_protected,
-    repair_copy, repair_member,
+    Admit, CopyIntent, Marked, REPAIR_QUEUE_CAP, RepairQueue, Repaired, Suspect,
+    mark_under_protected, repair_copy, repair_member,
 };
 use nv_stx_object_io::pipeline::scrub_open::{
     MintedOpen, SCRUB_OPENS_PER_PASS, ScrubOpen, ScrubOpenBudget, ScrubOpenMint,
@@ -249,8 +249,12 @@ pub(crate) struct ReclaimRun {
     pub(crate) unrecoverable: usize,
     /// S3.4 (SEAM-21 F7): expired quota reservations released (an abandoned PUT's bytes no longer counted).
     pub(crate) quota_released: usize,
+    /// S4.19 metering-on follow-up (C3): usage delta rows folded into their buckets' shard 0.
+    pub(crate) deltas_folded: usize,
     /// S4.12b part (b): lost data members of sealed stripes the scrub could not verify this pass (its budget or hold, the
-    /// mint, a KMS refusal, a moved revocation sequence): not offered, not in `scrub_bad`, retried next pass.
+    /// mint, a KMS refusal, a moved revocation sequence), and (arm main red, 19 November 2026) members of a namespace with
+    /// a scrub opener whose read failed for a drive-class reason (an fd limit, a device error, a drive latched failed):
+    /// not offered, not in `scrub_bad`, retried next pass.
     pub(crate) scrub_unverifiable: usize,
 }
 
@@ -540,6 +544,20 @@ impl Reclaimer {
         true
     }
 
+    /// S4.4 task 5a (XO condition; review M2): an intent the repair queue evicted, kept for routing whatever the
+    /// allocation's [`SUSPECTS_PER_ALLOCATION`] bound (the queue's own bound, object-io `REPAIR_EVICTED_CAP`, limits
+    /// how many come back per pass), so an evicted repair is never dropped.
+    fn suspect_evicted(&self, allocation: [u8; 16], record: RecordId) {
+        let mut s = self
+            .suspects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = s.entry(allocation).or_default();
+        if !list.contains(&record) {
+            list.push(record);
+        }
+    }
+
     /// S4.4 slice 3: takes the records waiting in `allocation` ([`Reclaimer::suspect`]).
     fn take_suspects(&self, allocation: &[u8; 16]) -> Vec<RecordId> {
         self.suspects
@@ -556,9 +574,11 @@ impl Reclaimer {
     ///   reads that copy whole, checks it against the row and rewrites the corrupt one (R1c).
     /// - A single copy: nothing to repair from; the segment stays held and the record reported.
     ///
-    /// Review MED-1 (XO, 17 November 2026: durability): routes only while the repair queue has room
-    /// ([`REPAIR_QUEUE_CAP`]), and answers `true` when the record was NOT routed and must wait for a later pass (a full
-    /// queue, a stripe scrub that failed, a copy with no readable source now); the caller puts it back
+    /// Review MED-1 (XO, 17 November 2026: durability), with S4.4 task 5a: the repair queue admits an intent by urgency
+    /// (object-io `RepairQueue::admit_copy`; a full queue evicts a less urgent one, which comes back through
+    /// `take_evicted`), and this answers `true` when the record was NOT routed and must wait for a later pass (refused
+    /// by a full queue, a stripe scrub that failed or left a member unqueued, a copy with no readable source now); the
+    /// caller puts it back
     /// ([`Reclaimer::suspect`]). The scrub never re-reads a held segment, so a record dropped here would wait for a
     /// restart.
     #[allow(clippy::too_many_arguments)] // the pass's state the routing reads and counts into
@@ -572,18 +592,14 @@ impl Reclaimer {
         record: RecordId,
         s: Suspect,
     ) -> bool {
-        let full = to.queue.len() >= REPAIR_QUEUE_CAP;
         match s {
             Suspect::Stripe(t) => {
-                if scrubbed.contains(&t.stripe) {
-                    // this pass already scrubbed the stripe, which read the member and queued it if unreadable
-                    run.scrub_routed += 1;
-                    return false;
+                // S4.4 task 5a: scrubbed again even when this pass's sample already did (its offers may have been
+                // refused by a full queue); the queue drops duplicates, and only a first scrub counts its findings
+                let first = !scrubbed.contains(&t.stripe);
+                if first {
+                    scrubbed.push(t.stripe);
                 }
-                if full {
-                    return true;
-                }
-                scrubbed.push(t.stripe);
                 let scope = MetadataScope::for_maintenance(
                     to.origin,
                     Deadline::after(Instant::now(), STEP_DEADLINE),
@@ -604,10 +620,21 @@ impl Reclaimer {
                 )
                 .await
                 {
-                    Ok(bad) => {
-                        run.scrub_routed += 1;
-                        run.scrub_bad += bad.map_or(0, |b| b.len());
-                        false
+                    Ok(None) => false,
+                    Ok(Some(bad)) => {
+                        if first {
+                            run.scrub_bad += bad.len();
+                        }
+                        // routed when every unreadable member is now queued; one left out while the queue is full was
+                        // refused by more urgent intents (retried next pass); one left out with room was never
+                        // offerable (a sealed member, no verified sibling: review M1), so it is not retried
+                        let queued = bad.iter().all(|&m| {
+                            u32::try_from(m).is_ok_and(|m| to.queue.holds_member(t.stripe, m))
+                        });
+                        if queued {
+                            run.scrub_routed += 1;
+                        }
+                        !queued && to.queue.len() >= REPAIR_QUEUE_CAP
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -628,9 +655,8 @@ impl Reclaimer {
                 crc,
                 stored_length,
             } => {
-                if full {
-                    return true;
-                }
+                let group_width =
+                    u32::try_from(sources.len().saturating_add(1)).unwrap_or(u32::MAX);
                 let Some(source) = sources.into_iter().find(|l| {
                     to.reads
                         .iter()
@@ -642,7 +668,8 @@ impl Reclaimer {
                     );
                     return true;
                 };
-                let offered = to.queue.offer_copy(CopyIntent {
+                // S4.4 task 5a: a full queue admits it only over a less urgent intent (evicted and handed back)
+                let admitted = to.queue.admit_copy(CopyIntent {
                     ctx: Arc::clone(to.origin),
                     capability: to.cap,
                     bucket,
@@ -653,16 +680,21 @@ impl Reclaimer {
                     source,
                     crc,
                     stored_length,
+                    group_width,
                 });
-                // with room, a refused offer is the same copy already queued: routed either way
-                run.scrub_routed += 1;
-                if offered {
-                    tracing::warn!(
-                        record = ?record,
-                        "exec: a corrupt copy the scrub found is queued for repair from another copy"
-                    );
+                match admitted {
+                    Admit::Refused => true,
+                    Admit::Queued | Admit::Duplicate => {
+                        run.scrub_routed += 1;
+                        if admitted == Admit::Queued {
+                            tracing::warn!(
+                                record = ?record,
+                                "exec: a corrupt copy the scrub found is queued for repair from another copy"
+                            );
+                        }
+                        false
+                    }
                 }
-                false
             }
             Suspect::Single => {
                 tracing::info!(
@@ -1006,12 +1038,24 @@ impl Reclaimer {
         for space in &spaces {
             run.quota_released += self.sweep_quota(md, &space.ctx).await;
         }
+        // S4.19 metering-on follow-up (C3): each noted namespace's unfolded usage deltas (a metered unlimited bucket's
+        // growth, one row per commit) fold into their buckets' shard 0, one transaction per bucket, off the PUT path
+        // (object-io `quota::fold_deltas`); a conflict waits for the next pass
+        for space in &spaces {
+            run.deltas_folded += self.fold_usage(md, &space.ctx).await;
+        }
         // S4.12b R1a (XO MAJOR, 16 November 2026): every queued data-member repair, whatever namespaces this pass has
         // noted (a namespace that only serves GETs is never noted, and after a restart none is), under the relocation
         // scope the kernel mints for the intent's own context and capability on the lost copy's allocation; an intent
         // with no such scope now (no current placement gate, no open pool) is dropped with a warn, never held, and the
         // member's next degraded GET offers it again
         if let Some(queue) = self.repair.get() {
+            // S4.4 task 5a (XO condition, 17 November 2026): an intent the queue evicted for a more urgent one goes back
+            // to the suspect map, so this pass's routing (or a later one's) queues it again; never left to a scrub that
+            // skips held segments
+            for (allocation, record) in queue.take_evicted() {
+                self.suspect_evicted(allocation, record);
+            }
             for i in queue.take_all() {
                 let allocation = i.replaces.allocation_id;
                 let pairs = scopes_of(&i.ctx, i.capability);
@@ -1417,6 +1461,38 @@ impl Reclaimer {
             Ok(s) => s.released,
             Err(e) => {
                 tracing::warn!(code = %e.code(), "exec: a namespace's expired quota reservations were not swept");
+                0
+            }
+        }
+    }
+
+    /// S4.19 metering-on follow-up (C3): folds `ctx`'s namespace's usage deltas into their buckets' shard 0 under the
+    /// maintenance scope (object-io `quota::fold_deltas`, at most its page bound and within this step's deadline); the
+    /// rows folded. A failure is logged and the next pass retries.
+    pub(crate) async fn fold_usage<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ctx: &RequestContext,
+    ) -> usize {
+        let scope =
+            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+        match nv_stx_object_io::pipeline::quota::fold_deltas(md, &scope, mint).await {
+            Ok(f) => {
+                // the A/B's backlog oracle: rows folded per pass against the PUTs metered (one INFO line per pass that
+                // read a row, never per PUT)
+                if f.scanned > 0 {
+                    tracing::info!(
+                        scanned = f.scanned,
+                        folded = f.folded,
+                        bytes = f.bytes,
+                        failed = f.failed,
+                        "exec: usage deltas folded into their buckets' shard 0"
+                    );
+                }
+                f.folded
+            }
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "exec: a namespace's usage deltas were not folded");
                 0
             }
         }

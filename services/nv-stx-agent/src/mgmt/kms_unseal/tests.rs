@@ -787,7 +787,17 @@ fn unseal_share_deny_the_audit_record_holds_no_byte_of_the_share() {
     let h = host(&d.0, Some(rec as Arc<dyn KmsUnseal>));
     let c = callers(&h);
     let a = share();
-    let b: Vec<u8> = (0..40u8).map(|i| 0x5a ^ i.wrapping_mul(7)).collect();
+    // Every byte of `b` is outside ASCII (0x80..=0xFF): the rendered page is ASCII JSON, so a raw window can match only
+    // a real copy of the share. The earlier `0x5a ^ 7i` held the printable windows "ypkb" and "pkbe", both inside the
+    // typed-ID alphabet, and a random session ID on the page matched one about once per 1,000 runs (arm-main-red
+    // 18729aab3c47; a builder probe caught "cr_0xscfypkb7e8a7jh0qyze48r41": 209 of 409,600 control 4-grams hit).
+    let b: Vec<u8> = (0..40u8)
+        .map(|i| 0x80 | (0x5a ^ i.wrapping_mul(7)))
+        .collect();
+    assert!(
+        a.iter().skip(1).chain(&b).all(|x| *x >= 0x80),
+        "share bytes are outside ASCII, so no ASCII ID can hold a raw window of them"
+    );
     for s in [&a, &b] {
         let (status, _) = ask(&h, &post(Some(&c.admin), s));
         assert_eq!(status, 200);
@@ -812,7 +822,11 @@ fn unseal_share_deny_the_audit_record_holds_no_byte_of_the_share() {
         "the rendered page holds the records"
     );
     for s in [&a, &b] {
-        assert!(!holds_a_share_window(&rendered, s), "rendered page");
+        assert!(
+            !holds_a_share_window(&rendered, s),
+            "rendered page: {:?}",
+            String::from_utf8_lossy(&rendered)
+        );
         assert!(!leaks(&rendered, s));
     }
     let strip = |ev: &nv_stx_telemetry::audit::proto::AuditEvent| {
@@ -991,4 +1005,286 @@ fn unseal_share_deny_operator_read_only_and_a_production_admin_sends_nothing() {
         assert_eq!(status, 200, "{mode:?}");
         assert_eq!(rec.seen().len(), 1, "{mode:?}");
     }
+}
+
+// ---- GET /v1/system/kms/status (the SEAM-17 owner's ruling of 16 November 2026, C1-C3) ----
+
+/// The status route's request as `nv-stxctl keys unseal-share status` sends it (`health::get_request`): no body.
+fn get_status(bearer: Option<&str>) -> Vec<u8> {
+    nv_stx_mgmt_api::health::get_request(
+        nv_stx_mgmt_api::kms::STATUS_PATH,
+        "node",
+        bearer.map(|b| b.strip_prefix("Bearer ").unwrap()),
+        "t",
+    )
+    .unwrap()
+    .into_bytes()
+}
+
+/// The progress a KMS answers to `GetMemberStatus`: `received` of `k` in `state`, no refusal.
+fn status_progress(received: u8, k: u8, state: SealState) -> Vec<u8> {
+    UnsealProgress::new(
+        AdminOp::GetMemberStatus,
+        received,
+        k,
+        state,
+        UnsealRefusal::None,
+    )
+    .encode_body()
+    .unwrap()
+    .to_vec()
+}
+
+/// A node-local account `nobody` holding no role at all, written straight to the account store as
+/// [`officer_account`] (no route creates a roleless account); returns its full session's bearer.
+fn roleless_session(h: &Arc<ClaimHost>) -> String {
+    use nv_stx_auth::local::{LoginName, SecretBytes};
+    use nv_stx_types::id::{CredentialId, PrincipalId};
+    let mut e = OsEntropy(aws_lc_rs::rand::SystemRandom::new());
+    let mut account = nv_stx_auth::node::accounts::new_account(
+        LoginName::new("nobody").unwrap(),
+        &SecretBytes::submitted(PW.as_bytes()),
+        &["node.operator".to_owned()],
+        PrincipalId::generate(&mut e).unwrap(),
+        CredentialId::generate(&mut e).unwrap(),
+        h.realm,
+        h.password_policy(),
+    )
+    .unwrap();
+    account.roles = Vec::new();
+    let audit = crate::mgmt::session_audit::record(
+        *h.node.as_bytes(),
+        1_762_400_000_000_000_000,
+        *account.record.principal_id.as_bytes(),
+        [8; 16],
+        crate::mgmt::session_audit::SessionEvent::Created,
+    )
+    .unwrap();
+    assert_eq!(
+        h.store.create_account(account, audit).unwrap(),
+        crate::bootstrap_store::AccountWrite::Written
+    );
+    login(h, "nobody")
+}
+
+/// Every audit record the host journal holds (any kind).
+fn audit_count(h: &Arc<ClaimHost>) -> usize {
+    h.store.audit_records(None, 10_000).unwrap().records.len()
+}
+
+/// A problem body without the members that differ per request, so two refusals can be compared whole.
+fn refusal_shape(body: &[u8]) -> serde_json::Value {
+    let mut v = json(body);
+    if let Some(o) = v.as_object_mut() {
+        for k in ["request_id", "instance", "trace_id"] {
+            o.remove(k);
+        }
+    }
+    v
+}
+
+/// DENY (ruling C2; SEAM-14 INV-AUZ-13): a caller outside the four roles (the claim's restricted session, a principal
+/// holding no node role) gets the same refusal, status and body, on a KMS card and off one (403 `AUZ_DENIED`), so it
+/// learns nothing about whether the card is a KMS member, and no packet reaches the KMS; no session is the same 401 on
+/// both. ALLOW on the same KMS-card host: `node.read-only` is served and reaches the KMS.
+#[test]
+fn kms_status_deny_outside_the_four_roles_is_the_same_refusal_on_and_off_a_kms_card() {
+    let d_on = tmp("status-deny-on");
+    let d_off = tmp("status-deny-off");
+    let rec = Recorder::answering(Ok(status_progress(1, 3, SealState::Sealed)));
+    let on = host_in(
+        &d_on.0,
+        Some(rec.clone() as Arc<dyn KmsUnseal>),
+        Mode::NoMachine,
+    );
+    let off = host_in(&d_off.0, None, Mode::NoMachine);
+    let (c_on, c_off) = (callers(&on), callers(&off));
+    let (n_on, n_off) = (roleless_session(&on), roleless_session(&off));
+    for (who, b_on, b_off) in [
+        (
+            "restricted",
+            Some(&c_on.restricted),
+            Some(&c_off.restricted),
+        ),
+        ("no node role", Some(&n_on), Some(&n_off)),
+        ("no session", None, None),
+    ] {
+        let (s_on, body_on) = ask(&on, &get_status(b_on.map(String::as_str)));
+        let (s_off, body_off) = ask(&off, &get_status(b_off.map(String::as_str)));
+        let want = if b_on.is_some() {
+            (403, "AUZ_DENIED")
+        } else {
+            (401, "AUZ_TOKEN_INVALID")
+        };
+        assert_eq!(
+            (s_on, code(&body_on).as_str()),
+            want,
+            "{who}: on a KMS card"
+        );
+        assert_eq!(s_on, s_off, "{who}: the status differs by card");
+        assert_eq!(
+            refusal_shape(&body_on),
+            refusal_shape(&body_off),
+            "{who}: the body differs by card"
+        );
+    }
+    assert!(rec.seen().is_empty(), "nothing reached the KMS");
+    // ALLOW
+    let (status, body) = ask(&on, &get_status(Some(&c_on.read_only)));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rec.seen().len(), 1);
+}
+
+/// ALLOW (ruling C1, C2): `node.read-only` reads 200 with the KMS's counts as exactly `state`, `held` and `threshold`
+/// (no refusal, share, holder or officer member), the KMS saw exactly one packet and it decodes, with the KMS's own
+/// decoder, as `Status` (op 0x0120); no audit record is written. Each of the other three roles is served too, in
+/// production (no development interim). Off a KMS card the same read-only caller gets the concealed 404.
+#[test]
+fn kms_status_allow_read_only_gets_the_counts_and_the_kms_sees_one_status_packet() {
+    let d = tmp("status-allow");
+    let rec = Recorder::answering(Ok(status_progress(2, 3, SealState::Sealed)));
+    let h = host_in(
+        &d.0,
+        Some(rec.clone() as Arc<dyn KmsUnseal>),
+        Mode::NoMachine,
+    );
+    let c = callers(&h);
+    let audited = audit_count(&h);
+    let (status, body) = ask(&h, &get_status(Some(&c.read_only)));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"state": "sealed", "held": 2, "threshold": 3})
+    );
+    let seen = rec.seen();
+    assert_eq!(seen.len(), 1, "exactly one packet");
+    assert!(
+        matches!(
+            AdminRequest::decode_packet(&seen[0]).unwrap(),
+            AdminRequest::Status
+        ),
+        "not a Status packet"
+    );
+    assert_eq!(audit_count(&h), audited, "a status read is not audited");
+    for (who, bearer) in [
+        ("admin", &c.admin),
+        ("operator", &c.operator),
+        ("officer", &c.officer),
+    ] {
+        let (status, body) = ask(&h, &get_status(Some(bearer)));
+        assert_eq!(status, 200, "{who}: {}", String::from_utf8_lossy(&body));
+    }
+    assert_eq!(rec.seen().len(), 4);
+    assert_eq!(audit_count(&h), audited, "no read is audited");
+    // off a KMS card: absent, concealed
+    let d2 = tmp("status-absent");
+    let off = host_in(&d2.0, None, Mode::NoMachine);
+    let c = callers(&off);
+    let (status, body) = ask(&off, &get_status(Some(&c.read_only)));
+    assert_eq!(status, 404);
+    assert!(json(&body).get("detail_code").is_none(), "concealed");
+}
+
+/// An unavailable KMS is 503 `ERR_DEPENDENCY_UNAVAILABLE`; an answer that is not the status progress (another op's
+/// progress, a status progress carrying a refusal, bytes that are no progress) is 500 `ERR_INTERNAL`.
+#[test]
+fn kms_status_an_unavailable_kms_is_503_and_another_answer_500() {
+    let d = tmp("status-unavailable");
+    let h = host_in(
+        &d.0,
+        Some(Recorder::answering(Err(UnsealError::Unavailable)) as Arc<dyn KmsUnseal>),
+        Mode::NoMachine,
+    );
+    let c = callers(&h);
+    let (status, body) = ask(&h, &get_status(Some(&c.read_only)));
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE")
+    );
+    let refused = UnsealProgress::new(
+        AdminOp::GetMemberStatus,
+        0,
+        3,
+        SealState::Sealed,
+        UnsealRefusal::AlreadyUnsealed,
+    )
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    for answer in [
+        progress(1, 3, SealState::Sealed, UnsealRefusal::None),
+        refused,
+        vec![0xff, 0x01],
+    ] {
+        let d = tmp("status-garbled");
+        let h = host_in(
+            &d.0,
+            Some(Recorder::answering(Ok(answer)) as Arc<dyn KmsUnseal>),
+            Mode::NoMachine,
+        );
+        let c = callers(&h);
+        let (status, body) = ask(&h, &get_status(Some(&c.read_only)));
+        assert_eq!((status, code(&body).as_str()), (500, "ERR_INTERNAL"));
+    }
+}
+
+/// The agent's own KMS end ([`SupervisorUnseal`]) behind the status route, against the KMS stand-in on a real socket.
+/// ALLOW: the stand-in, running as the injected KMS account, receives exactly one request, op `0x0120` with no share,
+/// and its progress is the 200 answer. DENY: a peer that is not the KMS account receives nothing (the share's peer-uid
+/// rule holds for the status read) and the route is 503.
+#[test]
+fn kms_status_allow_the_supervisor_socket_receives_exactly_one_status_request() {
+    let launched = |socket: PathBuf| {
+        Arc::new(SupervisorScc::launched(
+            socket,
+            InstanceToken::from_wire(&[7u8; 32]).unwrap(),
+        ))
+    };
+    let dir = tmp("status-socket");
+    let standin = kms_standin(&dir.0, status_progress(0, 2, SealState::Unsealed));
+    let end = SupervisorUnseal::new(
+        launched(dir.0.join("supervisor/kms/supervisor.sock")),
+        Some(own_uid()),
+    );
+    let d = tmp("status-socket-host");
+    let h = host_in(
+        &d.0,
+        Some(Arc::new(end) as Arc<dyn KmsUnseal>),
+        Mode::NoMachine,
+    );
+    let c = callers(&h);
+    let (status, body) = ask(&h, &get_status(Some(&c.read_only)));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"state": "unsealed", "held": 0, "threshold": 2})
+    );
+    assert_eq!(
+        standin.join().unwrap(),
+        vec![(nv_stx_kms_proto::admin::OP_GET_MEMBER_STATUS, Vec::new())]
+    );
+    // DENY: an impostor peer
+    let dir = tmp("status-socket-impostor");
+    let standin = kms_standin(&dir.0, status_progress(0, 2, SealState::Unsealed));
+    let other = own_uid().wrapping_add(1).max(1);
+    let end = SupervisorUnseal::new(
+        launched(dir.0.join("supervisor/kms/supervisor.sock")),
+        Some(other),
+    );
+    let d = tmp("status-socket-impostor-host");
+    let h = host_in(
+        &d.0,
+        Some(Arc::new(end) as Arc<dyn KmsUnseal>),
+        Mode::NoMachine,
+    );
+    let c = callers(&h);
+    let (status, body) = ask(&h, &get_status(Some(&c.read_only)));
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE")
+    );
+    assert!(
+        standin.join().unwrap().is_empty(),
+        "the impostor received a packet"
+    );
 }
