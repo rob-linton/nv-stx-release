@@ -1805,11 +1805,18 @@ async fn start_and_serve(
                                     Some(source.clone()),
                                 );
                                 match requested {
-                                    Some(r) => host.with_requested(
-                                        Box::new(r.with_output(output)),
-                                        sink,
-                                        Some(source),
-                                    ),
+                                    Some(r) => {
+                                        // (S4.24 slice 1) a job's catalog_snapshot reads its own bucket, as the
+                                        // job's own kernel-minted context; the broker serves it only to a worker
+                                        // whose grant holds `catalog.snapshot`
+                                        let catalog = host.catalog_reader(ext);
+                                        host.with_requested(
+                                            Box::new(r.with_output(output)),
+                                            sink,
+                                            Some(source),
+                                            Some(catalog),
+                                        )
+                                    }
                                     None => host,
                                 }
                             }

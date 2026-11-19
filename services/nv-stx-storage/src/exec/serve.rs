@@ -117,6 +117,10 @@ mod repository_read;
 #[cfg(feature = "dev-gate")]
 pub(in crate::exec) mod source_read;
 
+// (S4.24 slice 1) a job's `catalog_snapshot`: its own bucket's current objects, from one pinned metadata snapshot
+#[cfg(feature = "dev-gate")]
+pub(in crate::exec) mod catalog_read;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -1272,6 +1276,7 @@ impl<S: ExecSource> ExecHost<S> {
         deliver: Box<dyn super::committed_feed::Deliver>,
         sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
         source: Option<Arc<dyn super::committed_feed::SourceRead>>,
+        catalog: Option<Arc<dyn super::committed_feed::CatalogRead>>,
     ) -> Self {
         // (S3.9 slice 5b B2) each owed job's source context is minted by the kernel, under this process's admitted
         // cluster and audit boot; without either (or without dev-gate) it mints none, and no requested job is delivered
@@ -1298,6 +1303,7 @@ impl<S: ExecSource> ExecHost<S> {
             source,
             super::committed_feed::FeedKind::REQUESTED,
             mint,
+            catalog,
         );
         self.requested = Some(feed);
         // (S3.9 slice 5b, SEAM-03 nv-stx5's condition 1) built only with `[jobs] requested_events` on: its consumer now
@@ -1321,6 +1327,7 @@ impl<S: ExecSource> ExecHost<S> {
             source,
             kind,
             super::committed_feed::RequestedMint::Off,
+            None,
         )
     }
 
@@ -1333,6 +1340,7 @@ impl<S: ExecSource> ExecHost<S> {
         source: Option<Arc<dyn super::committed_feed::SourceRead>>,
         kind: super::committed_feed::FeedKind,
         mint: super::committed_feed::RequestedMint,
+        catalog: Option<Arc<dyn super::committed_feed::CatalogRead>>,
     ) -> Arc<CommittedFeed> {
         // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
         let grants = HostGrantLive {
@@ -1350,6 +1358,10 @@ impl<S: ExecSource> ExecHost<S> {
         }
         if let Some(source) = source {
             feed = feed.with_source(source);
+        }
+        // S4.24 slice 1: the job.requested feed's catalog snapshots
+        if let Some(catalog) = catalog {
+            feed = feed.with_catalog(catalog);
         }
         // S3.7 (WP-D2-07 task 3): a bed `dev-failpoints` build arms `ext.outbox.duplicate` from NVSTX_BED_FAILPOINTS
         #[cfg(all(feature = "dev-failpoints", feature = "bed-config-source"))]

@@ -102,7 +102,7 @@ use super::gate_buckets::GateBuckets;
 use super::jobs::{Finish, JobInput, Jobs, Lease};
 use super::outbox_scan::{self, GrantLive, Minted, ProbeStop};
 use super::spans::{self, ExecSpans};
-use nv_stx_extension::broker::job::JobLease;
+use nv_stx_extension::broker::job::{CatalogPage, JobLease};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_metadata::records::job::JobState;
 
@@ -403,6 +403,49 @@ pub(crate) trait SourceRead: Send + Sync {
     >;
 }
 
+/// (S4.24 slice 1) Why a catalog page was not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatalogReadError {
+    /// The snapshot's metadata hold ended (`MD_SNAPSHOT_TOO_OLD`): the worker gets `ERR_SNAPSHOT_EXPIRED` (SEAM-20
+    /// owner's condition 1: never the MD code).
+    Expired,
+    /// Refused for good (the job's context was not minted for its bucket, a malformed cursor or row): no rows.
+    Refused,
+    /// Not readable now (no source context under an outbox grant, the data path not open, a metadata outage).
+    Retry,
+}
+
+/// (S4.24 slice 1) Where a job's `catalog_snapshot` reads (SEAM-16 §3.12.4 0x0010; SEAM-03 owner's conditions C1-C6 of
+/// 19 November 2026): one page of the current objects of the job's own bucket `bucket` (the event's), as a context
+/// the host mints for this job from `source` (only its tenant, namespace and epoch carry over), at `at` (`None` on the
+/// first page: a fresh timestamp, which the page answers so later pages pin it; never a fresh one mid-snapshot,
+/// rider (a)). Rows are strictly after `after` (a key an earlier page of this snapshot answered), at most `limit`
+/// rows and `max_bytes` bytes (`CatalogRow::size`); only heads whose current version is an object (no delete
+/// marker, no cleared head); every row decodes with the §3.5 owner check or fails the page (C4).
+pub(crate) trait CatalogRead: Send + Sync {
+    /// The page, the timestamp it read at and whether it is the last.
+    #[allow(clippy::type_complexity)]
+    fn page<'a>(
+        &'a self,
+        source: Option<&'a RequestContext>,
+        bucket: BucketId,
+        at: Option<nv_stx_metadata::authority::ReadTs>,
+        after: Option<&'a [u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> core::pin::Pin<
+        Box<
+            dyn core::future::Future<
+                    Output = Result<
+                        (nv_stx_metadata::authority::ReadTs, CatalogPage),
+                        CatalogReadError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
 /// (S3.4) One step a job's worker asks of its lease, from the delivery thread to the feed's coordinator.
 enum LeaseStep {
     Heartbeat,
@@ -414,6 +457,16 @@ enum LeaseStep {
         offset: u64,
         len: u32,
     },
+    /// (S4.24 slice 1) The catalog snapshot's open ([`JobLease::catalog_open`]).
+    CatalogOpen,
+    /// (S4.24 slice 1) A catalog page ([`JobLease::catalog_scan`]).
+    CatalogScan {
+        after: Option<Vec<u8>>,
+        limit: u32,
+        max_bytes: usize,
+    },
+    /// (S4.24 slice 1) The catalog snapshot's close ([`JobLease::catalog_close`]).
+    CatalogClose,
 }
 
 /// (S3.4) What a lease step answers: a lease step nothing, the grant read its record, a source read its bytes.
@@ -421,6 +474,10 @@ enum StepAnswer {
     Done,
     Grant(Option<DestinationGrant>),
     Bytes(Vec<u8>),
+    /// (S4.24 slice 1) The catalog snapshot's lease.
+    Ttl(std::time::Duration),
+    /// (S4.24 slice 1) A catalog page.
+    Page(CatalogPage),
 }
 
 /// (S3.4) A step and where its answer goes.
@@ -462,6 +519,33 @@ impl JobLease for ChannelLease {
             _ => Err(ExtError::DependencyUnavailable),
         }
     }
+
+    fn catalog_open(&self) -> Result<std::time::Duration, ExtError> {
+        match self.ask(LeaseStep::CatalogOpen)? {
+            StepAnswer::Ttl(t) => Ok(t),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
+    }
+
+    fn catalog_scan(
+        &self,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<CatalogPage, ExtError> {
+        match self.ask(LeaseStep::CatalogScan {
+            after: after.map(<[u8]>::to_vec),
+            limit,
+            max_bytes,
+        })? {
+            StepAnswer::Page(p) => Ok(p),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
+    }
+
+    fn catalog_close(&self) {
+        let _ = self.ask(LeaseStep::CatalogClose);
+    }
 }
 
 impl FeedLease for ChannelLease {
@@ -491,6 +575,35 @@ async fn read_destination_grant<M: MetadataAuthority>(
         .await;
     let _ = t.rollback().await;
     Ok(got?.map(|v| v.record))
+}
+
+/// (S4.24 slice 1) A job's open catalog snapshot, kept by the feed task for its one delivery.
+struct Snapshot {
+    expires: std::time::Instant,
+    at: Option<nv_stx_metadata::authority::ReadTs>,
+    last: Option<Vec<u8>>,
+}
+
+/// (S4.24 slice 1) A catalog snapshot's lease: SEAM-03's hold (`MAX_SNAPSHOT_HOLD`), and never longer than what a
+/// successful heartbeat guarantees of the job's lease (`LEASE_MS - RENEW_MIN_MS`: a renewal may be skipped within
+/// `RENEW_MIN_MS` of the last write), so a snapshot never outlives its job's lease.
+pub(crate) fn snapshot_ttl() -> std::time::Duration {
+    let lease = std::time::Duration::from_millis(
+        super::jobs::LEASE_MS.saturating_sub(super::jobs::RENEW_MIN_MS),
+    );
+    lease.min(nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD)
+}
+
+/// (S4.24 slice 1) A refused lease check during a catalog snapshot, as the worker sees it: the job's lease gone is the
+/// snapshot's end (`ERR_SNAPSHOT_EXPIRED`, SEAM-20 owner's condition 1); any other failure is the coordinator's own.
+fn snapshot_refusal(e: &NvStxError) -> ExtError {
+    match lease_refusal(e) {
+        ExtError::LeaseFenced => {
+            tracing::warn!("object.committed feed: a job's lease ended during its catalog snapshot");
+            ExtError::SnapshotExpired
+        }
+        other => other,
+    }
 }
 
 /// (S3.4) The coordinator's refusal of a worker's step, as the worker sees it: a lease the coordinator no longer holds
@@ -645,6 +758,8 @@ pub(crate) struct CommittedFeed {
     /// (S3.9 slice 3) Where a job's worker reads its source version (`read_range`); `None`: every source read answers
     /// `EXT_UNSUPPORTED`.
     source: Option<Arc<dyn SourceRead>>,
+    /// (S4.24 slice 1) Where the job workers' catalog snapshots read; `None`: `EXT_UNSUPPORTED`.
+    catalog: Option<Arc<dyn CatalogRead>>,
     /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, delivering and writing nothing.
     stamp: crate::stamp::TickStamp,
     /// (S6.25 (F)) The live view grants are minted and revalidated against; `None`: no namespace is granted.
@@ -723,6 +838,7 @@ impl CommittedFeed {
             pending: Mutex::new(HashMap::new()),
             sink: None,
             source: None,
+            catalog: None,
             stamp: crate::stamp::TickStamp::new(stamp, "object.committed feed"),
             grant_live: None,
             idle: Mutex::new(IdleList::default()),
@@ -1124,6 +1240,12 @@ impl CommittedFeed {
         self
     }
 
+    /// (S4.24 slice 1) This feed answering its job workers' catalog snapshots through `catalog`.
+    pub(crate) fn with_catalog(mut self, catalog: Arc<dyn CatalogRead>) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
     /// WP-D1-07 task 3, interim: only the buckets `only` lists are delivered; another bucket's event is consumed with no
     /// provider call, no span and no job (the empty plan, SEAM-16 INV-EXT-38), and so is an event whose bucket record is
     /// gone (its name is then unknown). `None` delivers every bucket's events.
@@ -1230,6 +1352,10 @@ impl CommittedFeed {
         // S3.9 slice 3 (#2987 review M2, XO MAJOR): a source read refused for good, after which the worker answered
         // with no output, ends the job refused (dead-lettered), never `succeeded` with its output missing
         let mut read_refused = false;
+        // S4.24 slice 1: the job's catalog snapshot, kept here (never the worker's): when its lease ends, the timestamp
+        // its first page read at (rider (a): every later page pins it) and the last key it answered (C2: the cursor
+        // a scan names must be this one)
+        let mut snapshot: Option<Snapshot> = None;
         loop {
             tokio::select! {
                 r = &mut done => {
@@ -1266,6 +1392,14 @@ impl CommittedFeed {
                             .map(StepAnswer::Grant)
                             .map_err(|e| step_refused(&e)),
                         // S3.9 slice 3: the event's own committed generation, read as the job (never the key's current)
+                        LeaseStep::CatalogOpen => self.catalog_open(&job, &mut snapshot).await,
+                        LeaseStep::CatalogScan { after, limit, max_bytes } => {
+                            self.catalog_scan(&job, ev, &mut snapshot, after, limit, max_bytes).await
+                        }
+                        LeaseStep::CatalogClose => {
+                            snapshot = None;
+                            Ok(StepAnswer::Done)
+                        }
                         LeaseStep::Read { offset, len } => match self.source.as_ref() {
                             None => Err(ExtError::Unsupported),
                             Some(source) => match source.read(job.ctx, ev, offset, len).await {
@@ -1286,6 +1420,86 @@ impl CommittedFeed {
                     let _ = reply.send(r);
                 }
             }
+        }
+    }
+
+    /// (S4.24 slice 1) Opens the job's catalog snapshot: the job's lease is checked (and renewed) through the
+    /// coordinator first, then the snapshot's lease is the earlier of SEAM-03's hold (`MAX_SNAPSHOT_HOLD`) and what a
+    /// renewal guarantees of the job's lease (`LEASE_MS - RENEW_MIN_MS`), so it never outlives the job's lease. Its
+    /// timestamp is pinned by its first page. No catalog: `EXT_UNSUPPORTED`; a lease the coordinator no longer holds:
+    /// `ERR_SNAPSHOT_EXPIRED` (SEAM-20 owner's condition 1).
+    async fn catalog_open<M: MetadataAuthority>(
+        &self,
+        job: &JobStep<'_, M>,
+        snapshot: &mut Option<Snapshot>,
+    ) -> Result<StepAnswer, ExtError> {
+        if self.catalog.is_none() {
+            return Err(ExtError::Unsupported);
+        }
+        if let Err(e) = job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await {
+            return Err(snapshot_refusal(&e));
+        }
+        let ttl = snapshot_ttl();
+        *snapshot = Some(Snapshot {
+            expires: std::time::Instant::now() + ttl,
+            at: None,
+            last: None,
+        });
+        Ok(StepAnswer::Ttl(ttl))
+    }
+
+    /// (S4.24 slice 1) One page of the open catalog snapshot: past its lease, or with the job's lease gone,
+    /// `ERR_SNAPSHOT_EXPIRED` and no rows (the snapshot is dropped); a cursor that is not the last key this snapshot
+    /// answered is refused (`EXT_HANDLE_INVALID`, C2); then the page through [`CatalogRead`] at the pinned timestamp.
+    async fn catalog_scan<M: MetadataAuthority>(
+        &self,
+        job: &JobStep<'_, M>,
+        ev: &CommittedEvent,
+        snapshot: &mut Option<Snapshot>,
+        after: Option<Vec<u8>>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<StepAnswer, ExtError> {
+        let Some(catalog) = self.catalog.as_ref() else {
+            return Err(ExtError::Unsupported);
+        };
+        let Some(snap) = snapshot.as_mut() else {
+            return Err(ExtError::HandleInvalid);
+        };
+        // SEAM-03 owner's condition C2: the cursor is this snapshot's own, never a worker's (or a broker's) choice
+        if after != snap.last {
+            tracing::warn!("object.committed feed: a catalog scan named a cursor this snapshot did not answer; refused");
+            return Err(ExtError::HandleInvalid);
+        }
+        if std::time::Instant::now() >= snap.expires {
+            *snapshot = None;
+            return Err(ExtError::SnapshotExpired);
+        }
+        // the job's lease, on every page (renewed through the coordinator; gone: the snapshot ends)
+        if let Err(e) = job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await {
+            *snapshot = None;
+            return Err(snapshot_refusal(&e));
+        }
+        let page = catalog
+            .page(job.ctx, ev.bucket_id, snap.at, after.as_deref(), limit, max_bytes)
+            .await;
+        match page {
+            Ok((at, page)) => {
+                snap.at = Some(at);
+                if let Some(r) = page.rows.last() {
+                    snap.last = Some(r.key.clone());
+                }
+                Ok(StepAnswer::Page(page))
+            }
+            Err(CatalogReadError::Expired) => {
+                *snapshot = None;
+                Err(ExtError::SnapshotExpired)
+            }
+            Err(CatalogReadError::Refused) => {
+                *snapshot = None;
+                Err(ExtError::HandleInvalid)
+            }
+            Err(CatalogReadError::Retry) => Err(ExtError::DependencyUnavailable),
         }
     }
 
@@ -3447,6 +3661,24 @@ impl JobLease for OutputLease<'_> {
     // S3.9 slice 3: the job's source version, read by the feed (the broker checked the call first)
     fn read_source(&self, offset: u64, len: u32) -> Result<Vec<u8>, ExtError> {
         self.inner.read_source(offset, len)
+    }
+
+    // S4.24 slice 1: the job's catalog snapshot, read by the feed (the broker checked the call first)
+    fn catalog_open(&self) -> Result<std::time::Duration, ExtError> {
+        self.inner.catalog_open()
+    }
+
+    fn catalog_scan(
+        &self,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<CatalogPage, ExtError> {
+        self.inner.catalog_scan(after, limit, max_bytes)
+    }
+
+    fn catalog_close(&self) {
+        self.inner.catalog_close();
     }
 
     fn output_grant(&self) -> Option<[u8; 16]> {

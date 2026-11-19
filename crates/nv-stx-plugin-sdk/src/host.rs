@@ -254,6 +254,86 @@ impl JobHandle {
     ) -> Result<u64, HostError> {
         rt::finish_output(&output.0, sha256).map_err(HostError::from_rt)
     }
+
+    /// (S4.24 slice 1, capability `catalog.snapshot`) Opens a snapshot of this job's own bucket's current objects
+    /// (method 0x0010): one point in time, read in key order with [`CatalogSnapshot::scan`]. The bucket is the job's;
+    /// you never name it. The snapshot may be read for [`CatalogSnapshot::expires_in`] (at most 300 s, and never past
+    /// the job's lease); past it a scan fails with code `ERR_SNAPSHOT_EXPIRED`: open a new snapshot. `Err` with code
+    /// `EXT_WORKER_RESOURCE_EXCEEDED` while another snapshot is open, `EXT_UNSUPPORTED` when the host has no catalog,
+    /// `EXT_CAPABILITY_DENIED` without the capability; otherwise as [`Self::heartbeat`].
+    pub fn catalog_open(&self) -> Result<CatalogSnapshot, HostError> {
+        let (handle, ms) = rt::catalog_open(&self.0).map_err(HostError::from_rt)?;
+        Ok(CatalogSnapshot {
+            job: self.0.clone(),
+            handle,
+            expires_in: std::time::Duration::from_millis(ms),
+        })
+    }
+}
+
+/// The most rows [`CatalogSnapshot::scan`] may ask for.
+pub const CATALOG_ROWS_MAX: u32 = rt::CATALOG_ROWS_MAX;
+
+/// One current object of a catalog snapshot (S4.24 slice 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    /// The object key.
+    pub key: Vec<u8>,
+    /// Its current version's length in bytes.
+    pub size: u64,
+    /// Its ETag.
+    pub etag: Vec<u8>,
+    /// Its last-modified time, Unix nanoseconds.
+    pub last_modified_ns: i64,
+    /// Its storage class.
+    pub storage_class: u32,
+}
+
+/// An open snapshot of the job's bucket ([`JobHandle::catalog_open`]). It means something only during the invocation
+/// that opened it; an author cannot build one.
+pub struct CatalogSnapshot {
+    job: Vec<u8>,
+    handle: Vec<u8>,
+    expires_in: std::time::Duration,
+}
+
+impl CatalogSnapshot {
+    /// How long, from its open, the snapshot may be read.
+    #[must_use]
+    pub fn expires_in(&self) -> std::time::Duration {
+        self.expires_in
+    }
+
+    /// The next page, at most `limit` (1..=[`CATALOG_ROWS_MAX`], refused before sending otherwise) objects in key
+    /// order after the last one the previous page returned, and whether the snapshot is exhausted. A page may hold
+    /// fewer rows than `limit` before the end (the host bounds each page's bytes). `Err` with code
+    /// `ERR_SNAPSHOT_EXPIRED` past the snapshot's lease (the snapshot is closed).
+    pub fn scan(&self, limit: u32) -> Result<(Vec<CatalogEntry>, bool), HostError> {
+        let (rows, done) =
+            rt::catalog_scan(&self.job, &self.handle, limit).map_err(HostError::from_rt)?;
+        let rows = rows
+            .into_iter()
+            .map(|e| CatalogEntry {
+                key: e.key,
+                size: e.logical_length,
+                etag: e.etag,
+                last_modified_ns: e.last_modified_ns,
+                storage_class: e.storage_class,
+            })
+            .collect();
+        Ok((rows, done))
+    }
+
+    /// Closes the snapshot (the host drops it). A snapshot still open when the handler returns is closed by the host.
+    pub fn close(self) -> Result<(), HostError> {
+        rt::catalog_close(&self.job, &self.handle).map_err(HostError::from_rt)
+    }
+}
+
+impl fmt::Debug for CatalogSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CatalogSnapshot(..)")
+    }
 }
 
 impl fmt::Debug for JobHandle {

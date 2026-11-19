@@ -988,6 +988,71 @@ pub struct EgressRequestValue {
     pub extensions: BTreeMap<String, Extension>,
 }
 
+/// `0x0010 catalog_snapshot`'s args (S4.24 slice 1; SEAM-16 §3.12.4, `catalog.snapshot`, job context): at most 128
+/// bytes encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CatalogSnapshotArgs {
+    /// The Job `HandleRef` the broker issued for this invocation.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_handle: Vec<u8>,
+    /// 1 open, 2 scan, 3 close.
+    #[prost(uint32, tag = "2")]
+    pub op: u32,
+    /// 16 bytes (scan, close): the handle open answered.
+    #[prost(bytes = "vec", tag = "3")]
+    pub snapshot_handle: Vec<u8>,
+    /// Scan: 1..=256 rows.
+    #[prost(uint32, tag = "4")]
+    pub limit: u32,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// One current object of a catalog snapshot: exactly these fields (SEAM-03 owner's condition C6).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CatalogEntry {
+    /// The object key.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+    /// Its current version's length.
+    #[prost(uint64, tag = "2")]
+    pub logical_length: u64,
+    /// At most 64 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub etag: Vec<u8>,
+    /// Its last-modified time, Unix nanoseconds.
+    #[prost(int64, tag = "4")]
+    pub last_modified_ns: i64,
+    /// Its storage class.
+    #[prost(uint32, tag = "5")]
+    pub storage_class: u32,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0010 catalog_snapshot`'s value: open fills `snapshot_handle` and `expires_in_ms`; scan fills `entries` and
+/// `done`; close is empty.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CatalogSnapshotValue {
+    /// 16 opaque bytes, meaningful only in this invocation.
+    #[prost(bytes = "vec", tag = "1")]
+    pub snapshot_handle: Vec<u8>,
+    /// The snapshot's remaining lease at open.
+    #[prost(uint64, tag = "2")]
+    pub expires_in_ms: u64,
+    /// The page, in key order.
+    #[prost(message, repeated, tag = "3")]
+    pub entries: Vec<CatalogEntry>,
+    /// No entries follow this page.
+    #[prost(bool, tag = "4")]
+    pub done: bool,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
 /// Whether an `extensions` map holds a critical entry. No extension is defined in 0.3, so every critical entry is
 /// unknown and the frame is a protocol violation (INV-EXT-75, INV-EXT-05).
 pub fn has_unknown_critical(ext: &BTreeMap<String, Extension>) -> bool {

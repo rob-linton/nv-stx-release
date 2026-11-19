@@ -45,6 +45,11 @@
 //! status, no answer, or a refusal) is undelivered: `notify` and `notify_job` answer it `EXT_DEPENDENCY_UNAVAILABLE`
 //! whatever the worker answered, so the host's job retries it (Standard Webhooks v1: only a 2xx is a delivery).
 //!
+//! S4.24 slice 1 adds 0x0010 `catalog_snapshot` (`catalog.snapshot`, a job invocation only, through its Job handle):
+//! open, scan and close one snapshot of the job's own bucket at a time, through the lease's `catalog_open` /
+//! `catalog_scan` / `catalog_close`; the broker keeps the cursor and the snapshot's lease (`ERR_SNAPSHOT_EXPIRED` past
+//! it), and a snapshot still open when its invocation ends is closed.
+//!
 //! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
 //! `notify` refuse any other value before anything is sent.
 //!
@@ -220,6 +225,8 @@ pub struct BrokerSession<T: Transport> {
     read_offset: u64,
     /// S3.2 output methods: the invocation in flight's derived output; reset (an open one dropped) when it ends.
     output: OutputSlot,
+    /// (S4.24 slice 1) The catalog snapshot of the invocation in flight.
+    snapshot: SnapshotSlot,
     /// The deadline of the invocation in flight, which bounds every send of it (`None`: between invocations). A worker
     /// that stops reading fills its socket; the broker's send then fails at this deadline instead of blocking.
     send_until: Option<Instant>,
@@ -295,6 +302,20 @@ struct InFlight {
     /// S3.2 output methods: the key of the object an `object.committed` invocation is invoked on (kernel input, never
     /// the worker's), which a derived output may never replace (`DerivedOutput::check`); empty for any other hook.
     source_key: Vec<u8>,
+}
+
+/// (S4.24 slice 1) The catalog snapshot of the invocation in flight: at most one open at a time.
+enum SnapshotSlot {
+    /// None is open.
+    Idle,
+    /// Open: its handle, when its lease ends, the last key a page answered (the cursor, never the worker's) and
+    /// whether the snapshot is exhausted.
+    Open {
+        token: [u8; OUTPUT_HANDLE_LEN],
+        expires: Instant,
+        after: Option<Vec<u8>>,
+        done: bool,
+    },
 }
 
 /// The derived output of the invocation in flight (S3.2 output methods).
@@ -396,6 +417,23 @@ const METHOD_CHECKPOINT: u16 = 0x0008;
 const METHOD_HEARTBEAT: u16 = 0x0009;
 /// Host method 0x0011 `egress_request` (SEAM-16 §3.12.4, §3.24; S4.23 slice 2 piece A).
 const METHOD_EGRESS: u16 = 0x0011;
+/// Host method 0x0010 `catalog_snapshot` (SEAM-16 §3.12.4, `catalog.snapshot`, job context; S4.24 slice 1).
+const METHOD_CATALOG: u16 = 0x0010;
+/// The most bytes `catalog_snapshot`'s args may have, checked before they are read: a `HandleRef`, a 16-byte snapshot
+/// handle, the op, the limit and their tags and lengths, with room to spare.
+const CATALOG_MAX_ARGS: usize = 128;
+/// `catalog_snapshot`'s ops.
+const CATALOG_OPEN: u32 = 1;
+const CATALOG_SCAN: u32 = 2;
+const CATALOG_CLOSE: u32 = 3;
+/// The most bytes of rows one catalog page carries ([`job::CatalogRow::size`]), and what a page's value may take
+/// beyond its rows: the `HOST_RESULT` around it must fit the worker's `max_control_body` (SEAM-03 owner's condition C5:
+/// a byte budget per page).
+const CATALOG_PAGE_BYTES: usize = 32 * 1024;
+const CATALOG_VALUE_OVERHEAD: usize = 512;
+/// The longest a catalog snapshot is read from its open: SEAM-03's `MAX_SNAPSHOT_HOLD` (300 s), whatever the host
+/// answers (the host also bounds it by the job's lease).
+pub const CATALOG_MAX_HOLD: Duration = Duration::from_secs(300);
 /// The most bytes `heartbeat`'s args may have, checked before they are read (a 17-byte `HandleRef` and its tag).
 const HEARTBEAT_MAX_ARGS: usize = 64;
 /// Host method 0x0003 `begin_output` (SEAM-16 §3.12.4, `derived.create`; S3.2 output methods).
@@ -485,6 +523,7 @@ impl<T: Transport> BrokerSession<T> {
             read_calls: 0,
             read_offset: 0,
             output: OutputSlot::Idle,
+            snapshot: SnapshotSlot::Idle,
             send_until: None,
             egress: None,
             egress_calls: 0,
@@ -862,6 +901,13 @@ impl<T: Transport> BrokerSession<T> {
         self.handles.end_invocation(invocation);
         // S3.2 output methods: an output still open when its invocation ends is dropped; nothing is staged
         self.output = OutputSlot::Idle;
+        // S4.24 slice 1: a snapshot still open when its invocation ends is closed; its handle is never valid again
+        if matches!(self.snapshot, SnapshotSlot::Open { .. })
+            && let Some(l) = lease
+        {
+            l.catalog_close();
+        }
+        self.snapshot = SnapshotSlot::Idle;
         r
     }
 
@@ -952,6 +998,7 @@ impl<T: Transport> BrokerSession<T> {
         self.read_calls = 0;
         self.read_offset = 0;
         self.output = OutputSlot::Idle;
+        self.snapshot = SnapshotSlot::Idle;
         self.egress_calls = 0;
         let inv = proto::Invoke {
             context: Some(context),
@@ -1163,6 +1210,19 @@ impl<T: Transport> BrokerSession<T> {
                                 self.session_tag,
                                 lease,
                                 &mut self.output,
+                                self.max_body as usize,
+                                Instant::now(),
+                            ))
+                        }
+                        // S4.24 slice 1: the job's catalog snapshot, through its lease
+                        CallDecision::Allow if m == METHOD_CATALOG => {
+                            Answer::Reply(host_catalog(
+                                c.args,
+                                inv,
+                                &self.handles,
+                                self.session_tag,
+                                lease,
+                                &mut self.snapshot,
                                 self.max_body as usize,
                                 Instant::now(),
                             ))
@@ -1695,6 +1755,165 @@ fn host_job(
         lease.checkpoint(a.progress)?;
     }
     Ok(Vec::new())
+}
+
+/// 0x0010 `catalog_snapshot` (S4.24 slice 1; SEAM-16 §3.12.4, `catalog.snapshot`, job context): the job's catalog
+/// snapshot, through its lease. Args over [`CATALOG_MAX_ARGS`], that do not read, carry an unknown critical extension
+/// or name an op outside 1..=3, or a scan limit outside 1..=[`job::MAX_CATALOG_ROWS`]: `EXT_WORKER_RESOURCE_EXCEEDED`.
+/// Any handle but the invocation's own Job handle (or an invocation that is not a job): `EXT_HANDLE_INVALID`.
+/// - OPEN: a second open while one is open is `EXT_WORKER_RESOURCE_EXCEEDED`; the port pins the snapshot and answers
+///   its lease, which the broker caps at [`CATALOG_MAX_HOLD`]; the worker gets a fresh 16-byte handle.
+/// - SCAN: a handle this invocation did not open, or closed, is `EXT_HANDLE_INVALID` (a replay is never served); past
+///   the lease the snapshot is closed and the scan is `ERR_SNAPSHOT_EXPIRED` with no rows; an exhausted snapshot
+///   answers an empty `done` page without asking the port. The cursor is the last key a page answered: the worker never
+///   names it (SEAM-03 owner's condition C2). A page that is not strictly after the cursor, in key order, within the
+///   limit and the byte budget is the host's failure (`EXT_DEPENDENCY_UNAVAILABLE`), never passed on.
+/// - CLOSE: the open snapshot's own handle closes it (the port drops its pin); any other is `EXT_HANDLE_INVALID`.
+#[allow(clippy::too_many_arguments)]
+fn host_catalog(
+    args: &[u8],
+    inv: &InFlight,
+    table: &HandleTable,
+    session_tag: u64,
+    lease: Option<&dyn JobLease>,
+    slot: &mut SnapshotSlot,
+    max_body: usize,
+    now: Instant,
+) -> Result<Vec<u8>, ExtError> {
+    if args.len() > CATALOG_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_catalog_args(args) {
+        Ok(a) if !a.unknown_critical => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    // SEAM-16 INV-EXT-32: only the invocation's own Job handle reads its job's catalog
+    let h = handles::parse_handle_ref(a.job_handle, HandleKind::Job, session_tag)
+        .ok_or(ExtError::HandleInvalid)?;
+    table.resolve(h, HandleKind::Job, inv.invocation, now)?;
+    let lease = match (inv.job, lease) {
+        (Some(issued), Some(lease)) if issued == h => lease,
+        _ => return Err(ExtError::HandleInvalid),
+    };
+    match a.op {
+        CATALOG_OPEN => {
+            if matches!(slot, SnapshotSlot::Open { .. }) {
+                return Err(ExtError::WorkerResourceExceeded);
+            }
+            let ttl = lease.catalog_open()?.min(CATALOG_MAX_HOLD);
+            let mut token = [0u8; OUTPUT_HANDLE_LEN];
+            if aws_lc_rs::rand::fill(&mut token).is_err() {
+                lease.catalog_close();
+                return Err(ExtError::DependencyUnavailable);
+            }
+            *slot = SnapshotSlot::Open {
+                token,
+                expires: now + ttl,
+                after: None,
+                done: false,
+            };
+            Ok(proto::CatalogSnapshotValue {
+                snapshot_handle: token.to_vec(),
+                expires_in_ms: u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
+                entries: Vec::new(),
+                done: false,
+                extensions: Default::default(),
+            }
+            .encode_to_vec())
+        }
+        CATALOG_SCAN => {
+            if !(1..=job::MAX_CATALOG_ROWS).contains(&a.limit) {
+                return Err(ExtError::WorkerResourceExceeded);
+            }
+            let SnapshotSlot::Open {
+                token,
+                expires,
+                after,
+                done,
+            } = slot
+            else {
+                return Err(ExtError::HandleInvalid);
+            };
+            if a.snapshot_handle != token.as_slice() {
+                return Err(ExtError::HandleInvalid);
+            }
+            // SEAM-03 INV-MD-62: never a read past the snapshot's lease (the hold, or the job's lease); no rows
+            if now >= *expires {
+                lease.catalog_close();
+                *slot = SnapshotSlot::Idle;
+                return Err(ExtError::SnapshotExpired);
+            }
+            if *done {
+                return Ok(page_value(Vec::new(), true));
+            }
+            let budget = max_body
+                .saturating_sub(CATALOG_VALUE_OVERHEAD)
+                .min(CATALOG_PAGE_BYTES);
+            let page = match lease.catalog_scan(after.as_deref(), a.limit, budget) {
+                Ok(p) => p,
+                Err(ExtError::SnapshotExpired) => {
+                    lease.catalog_close();
+                    *slot = SnapshotSlot::Idle;
+                    return Err(ExtError::SnapshotExpired);
+                }
+                Err(e) => return Err(e),
+            };
+            // the host's page is checked before it is passed on: within the limit and the budget, strictly after the
+            // cursor and in key order (so the cursor only moves forward and a page never repeats a row)
+            let mut last = after.as_deref();
+            let mut bytes = 0usize;
+            for r in &page.rows {
+                bytes = bytes.saturating_add(r.size());
+                if last.is_some_and(|l| r.key.as_slice() <= l) {
+                    tracing::error!("nvwk/1: a catalog page was not in key order after its cursor; refused");
+                    return Err(ExtError::DependencyUnavailable);
+                }
+                last = Some(r.key.as_slice());
+            }
+            if page.rows.len() > a.limit as usize || bytes > budget {
+                tracing::error!("nvwk/1: a catalog page exceeded its bounds; refused");
+                return Err(ExtError::DependencyUnavailable);
+            }
+            if let Some(k) = page.rows.last() {
+                *after = Some(k.key.clone());
+            }
+            *done = page.done;
+            let entries = page
+                .rows
+                .into_iter()
+                .map(|r| proto::CatalogEntry {
+                    key: r.key,
+                    logical_length: r.logical_length,
+                    etag: r.etag,
+                    last_modified_ns: r.last_modified_ns,
+                    storage_class: r.storage_class,
+                    extensions: Default::default(),
+                })
+                .collect();
+            Ok(page_value(entries, page.done))
+        }
+        CATALOG_CLOSE => match slot {
+            SnapshotSlot::Open { token, .. } if a.snapshot_handle == token.as_slice() => {
+                lease.catalog_close();
+                *slot = SnapshotSlot::Idle;
+                Ok(Vec::new())
+            }
+            _ => Err(ExtError::HandleInvalid),
+        },
+        _ => Err(ExtError::WorkerResourceExceeded),
+    }
+}
+
+/// A scan's value.
+fn page_value(entries: Vec<proto::CatalogEntry>, done: bool) -> Vec<u8> {
+    proto::CatalogSnapshotValue {
+        snapshot_handle: Vec::new(),
+        expires_in_ms: 0,
+        entries,
+        done,
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
 }
 
 /// Host methods 0x0003 `begin_output`, 0x0004 `write_output` and 0x0005 `finish_output` (S3.2 output methods; SEAM-16
@@ -4233,5 +4452,375 @@ mod output_tests {
             );
         }
         assert!(lease.staged().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+    use crate::broker::job::{CatalogPage, CatalogRow};
+    use std::sync::Mutex;
+
+    const TAG: u64 = 7;
+
+    /// A host catalog over `keys`: it answers the rows after the cursor it is given, records each cursor, and plays a
+    /// lease of `ttl` (or refuses as `refuse_scan` says).
+    struct Catalog {
+        keys: Vec<&'static str>,
+        ttl: Duration,
+        refuse_scan: Option<ExtError>,
+        disorder: bool,
+        cursors: Mutex<Vec<Option<Vec<u8>>>>,
+        opened: Mutex<u32>,
+        closed: Mutex<u32>,
+    }
+
+    impl Catalog {
+        fn new(keys: Vec<&'static str>) -> Catalog {
+            Catalog {
+                keys,
+                ttl: Duration::from_secs(60),
+                refuse_scan: None,
+                disorder: false,
+                cursors: Mutex::new(Vec::new()),
+                opened: Mutex::new(0),
+                closed: Mutex::new(0),
+            }
+        }
+    }
+
+    impl JobLease for Catalog {
+        fn heartbeat(&self) -> Result<(), ExtError> {
+            Ok(())
+        }
+
+        fn checkpoint(&self, _: &[u8]) -> Result<(), ExtError> {
+            Ok(())
+        }
+
+        fn catalog_open(&self) -> Result<Duration, ExtError> {
+            *self.opened.lock().unwrap() += 1;
+            Ok(self.ttl)
+        }
+
+        fn catalog_scan(
+            &self,
+            after: Option<&[u8]>,
+            limit: u32,
+            max_bytes: usize,
+        ) -> Result<CatalogPage, ExtError> {
+            self.cursors.lock().unwrap().push(after.map(<[u8]>::to_vec));
+            if let Some(e) = self.refuse_scan {
+                return Err(e);
+            }
+            let mut rows: Vec<CatalogRow> = self
+                .keys
+                .iter()
+                .filter(|k| after.is_none_or(|a| k.as_bytes() > a))
+                .take(limit as usize)
+                .map(|k| CatalogRow {
+                    key: k.as_bytes().to_vec(),
+                    logical_length: 3,
+                    etag: b"e".to_vec(),
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                })
+                .collect();
+            assert!(rows.iter().map(CatalogRow::size).sum::<usize>() <= max_bytes);
+            if self.disorder {
+                rows.reverse();
+            }
+            let last = rows.last().map(|r| r.key.clone());
+            let done = last.is_none_or(|l| self.keys.last().unwrap().as_bytes() == l.as_slice());
+            Ok(CatalogPage { rows, done })
+        }
+
+        fn catalog_close(&self) {
+            *self.closed.lock().unwrap() += 1;
+        }
+    }
+
+    /// Job invocation 1 of `job.requested` with its Job handle, and invocation 2's Job handle.
+    fn issued() -> (HandleTable, InFlight, Handle, Handle) {
+        let mut table = HandleTable::new(HANDLE_SLOTS);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        let job = table.issue(HandleKind::Job, 1, later, now).unwrap();
+        let other = table.issue(HandleKind::Job, 2, later, now).unwrap();
+        let inv = InFlight {
+            hook: HookId::from_name("object.committed").unwrap(),
+            invocation_id: vec![1],
+            binding_set_generation: 1,
+            allow: Allowlist::default(),
+            invocation: 1,
+            source: None,
+            job: Some(job),
+            source_key: Vec::new(),
+        };
+        (table, inv, job, other)
+    }
+
+    fn args(job: Handle, op: u32, snapshot: &[u8], limit: u32) -> Vec<u8> {
+        proto::CatalogSnapshotArgs {
+            job_handle: handles::handle_ref(job, TAG).to_vec(),
+            op,
+            snapshot_handle: snapshot.to_vec(),
+            limit,
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    struct Run<'a> {
+        table: &'a HandleTable,
+        inv: &'a InFlight,
+        lease: &'a Catalog,
+    }
+
+    impl Run<'_> {
+        fn call(
+            &self,
+            a: &[u8],
+            slot: &mut SnapshotSlot,
+            now: Instant,
+        ) -> Result<proto::CatalogSnapshotValue, ExtError> {
+            host_catalog(
+                a,
+                self.inv,
+                self.table,
+                TAG,
+                Some(self.lease as &dyn JobLease),
+                slot,
+                DEFAULT_MAX_CONTROL_BODY as usize,
+                now,
+            )
+            .map(|v| proto::CatalogSnapshotValue::decode(v.as_slice()).unwrap())
+        }
+    }
+
+    fn keys(v: &proto::CatalogSnapshotValue) -> Vec<String> {
+        v.entries
+            .iter()
+            .map(|e| String::from_utf8(e.key.clone()).unwrap())
+            .collect()
+    }
+
+    /// S4.24 slice 1, ALLOW: open, then scans of two rows page the snapshot in key order to its end; each scan resumes
+    /// after the last key the broker answered (the port sees the broker's cursor, never the worker's); an exhausted
+    /// snapshot answers an empty `done` page without asking the port; close drops the host's pin, and a new snapshot
+    /// may be opened after it.
+    #[test]
+    fn s424_a_snapshot_pages_in_key_order_under_the_brokers_cursor() {
+        let (table, inv, job, _) = issued();
+        let lease = Catalog::new(vec!["a", "b", "c", "d", "e"]);
+        let run = Run {
+            table: &table,
+            inv: &inv,
+            lease: &lease,
+        };
+        let now = Instant::now();
+        let mut slot = SnapshotSlot::Idle;
+        let open = run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).unwrap();
+        assert_eq!(open.snapshot_handle.len(), 16);
+        assert_eq!(open.expires_in_ms, 60_000);
+        let h = open.snapshot_handle;
+        let mut seen = Vec::new();
+        loop {
+            let p = run.call(&args(job, CATALOG_SCAN, &h, 2), &mut slot, now).unwrap();
+            seen.extend(keys(&p));
+            if p.done {
+                break;
+            }
+        }
+        assert_eq!(seen, ["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            *lease.cursors.lock().unwrap(),
+            vec![None, Some(b"b".to_vec()), Some(b"d".to_vec())]
+        );
+        let again = run.call(&args(job, CATALOG_SCAN, &h, 2), &mut slot, now).unwrap();
+        assert!(again.entries.is_empty() && again.done);
+        assert_eq!(lease.cursors.lock().unwrap().len(), 3, "an exhausted snapshot asks nothing");
+        run.call(&args(job, CATALOG_CLOSE, &h, 0), &mut slot, now).unwrap();
+        assert_eq!(*lease.closed.lock().unwrap(), 1);
+        assert!(run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).is_ok());
+    }
+
+    /// S4.24 slice 1, DENY (tenancy and replay): the snapshot reads only through the invocation's own Job handle and
+    /// its own open snapshot: no job invocation, another invocation's Job handle, a handle this invocation never
+    /// opened, and a closed (replayed) handle are each `EXT_HANDLE_INVALID`, with nothing asked of the port; a second
+    /// open while one is open, a limit outside 1..=256 and an unknown op are `EXT_WORKER_RESOURCE_EXCEEDED`.
+    #[test]
+    fn s424_deny_a_foreign_or_replayed_handle_reads_nothing() {
+        let (table, inv, job, other) = issued();
+        let lease = Catalog::new(vec!["a"]);
+        let run = Run {
+            table: &table,
+            inv: &inv,
+            lease: &lease,
+        };
+        let now = Instant::now();
+        let mut slot = SnapshotSlot::Idle;
+        // not a job invocation
+        let no_job = InFlight {
+            job: None,
+            ..issued().1
+        };
+        let not_job = Run {
+            table: &table,
+            inv: &no_job,
+            lease: &lease,
+        };
+        assert_eq!(
+            not_job.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).err(),
+            Some(ExtError::HandleInvalid)
+        );
+        // another invocation's Job handle
+        assert_eq!(
+            run.call(&args(other, CATALOG_OPEN, &[], 0), &mut slot, now).err(),
+            Some(ExtError::HandleInvalid)
+        );
+        assert_eq!(*lease.opened.lock().unwrap(), 0);
+        let h = run
+            .call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+            .unwrap()
+            .snapshot_handle;
+        // a handle this invocation never opened
+        assert_eq!(
+            run.call(&args(job, CATALOG_SCAN, &[0x5A; 16], 1), &mut slot, now).err(),
+            Some(ExtError::HandleInvalid)
+        );
+        assert_eq!(
+            run.call(&args(job, CATALOG_CLOSE, &[0x5A; 16], 0), &mut slot, now).err(),
+            Some(ExtError::HandleInvalid)
+        );
+        // bounds
+        assert_eq!(
+            run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).err(),
+            Some(ExtError::WorkerResourceExceeded)
+        );
+        for limit in [0, 257] {
+            assert_eq!(
+                run.call(&args(job, CATALOG_SCAN, &h, limit), &mut slot, now).err(),
+                Some(ExtError::WorkerResourceExceeded)
+            );
+        }
+        assert_eq!(
+            run.call(&args(job, 9, &h, 1), &mut slot, now).err(),
+            Some(ExtError::WorkerResourceExceeded)
+        );
+        assert!(lease.cursors.lock().unwrap().is_empty(), "nothing was read");
+        // a replayed (closed) handle
+        run.call(&args(job, CATALOG_CLOSE, &h, 0), &mut slot, now).unwrap();
+        assert_eq!(
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now).err(),
+            Some(ExtError::HandleInvalid)
+        );
+        assert!(lease.cursors.lock().unwrap().is_empty(), "a replay reads nothing");
+    }
+
+    /// S4.24 slice 1 (SEAM-20 owner's conditions 1-3; the XO's lease condition). DENY: a scan past the snapshot's
+    /// lease is `ERR_SNAPSHOT_EXPIRED` with no rows and closes the snapshot (its handle is never served again); a
+    /// host that ends it first (its metadata hold, or the job's lease) answers the same code and the broker closes it
+    /// too. ALLOW: within the lease the scan answers rows. The lease the broker keeps is the host's, capped at the
+    /// 300 s hold: never longer than what the host answered.
+    #[test]
+    fn s424_a_snapshot_never_outlives_its_lease() {
+        let (table, inv, job, _) = issued();
+        let lease = Catalog {
+            ttl: Duration::from_millis(50),
+            ..Catalog::new(vec!["a", "b"])
+        };
+        let run = Run {
+            table: &table,
+            inv: &inv,
+            lease: &lease,
+        };
+        let now = Instant::now();
+        let mut slot = SnapshotSlot::Idle;
+        let open = run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).unwrap();
+        assert_eq!(open.expires_in_ms, 50);
+        let h = open.snapshot_handle;
+        // ALLOW: within the lease
+        let p = run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now).unwrap();
+        assert_eq!(keys(&p), ["a"]);
+        // DENY: past it
+        let late = now + Duration::from_millis(50);
+        assert_eq!(
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, late).err(),
+            Some(ExtError::SnapshotExpired)
+        );
+        assert_eq!(lease.cursors.lock().unwrap().len(), 1, "no read past the lease");
+        assert_eq!(*lease.closed.lock().unwrap(), 1);
+        assert_eq!(
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, late).err(),
+            Some(ExtError::HandleInvalid),
+            "an expired snapshot's handle is never served again"
+        );
+        // DENY: the host's own bound ended it first (the metadata hold, or the job's lease)
+        let held = Catalog {
+            refuse_scan: Some(ExtError::SnapshotExpired),
+            ..Catalog::new(vec!["a"])
+        };
+        let run = Run {
+            table: &table,
+            inv: &inv,
+            lease: &held,
+        };
+        let mut slot = SnapshotSlot::Idle;
+        let h = run
+            .call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+            .unwrap()
+            .snapshot_handle;
+        assert_eq!(
+            run.call(&args(job, CATALOG_SCAN, &h, 1), &mut slot, now).err(),
+            Some(ExtError::SnapshotExpired)
+        );
+        assert_eq!(*held.closed.lock().unwrap(), 1);
+        assert_eq!(ExtError::SnapshotExpired.code_name(), "ERR_SNAPSHOT_EXPIRED");
+        // the broker's cap: a host answering a longer lease than the hold is held to 300 s
+        let long = Catalog {
+            ttl: Duration::from_secs(3600),
+            ..Catalog::new(vec!["a"])
+        };
+        let run = Run {
+            table: &table,
+            inv: &inv,
+            lease: &long,
+        };
+        let mut slot = SnapshotSlot::Idle;
+        let open = run.call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now).unwrap();
+        assert_eq!(open.expires_in_ms, 300_000);
+        let late = now + CATALOG_MAX_HOLD;
+        assert_eq!(
+            run.call(&args(job, CATALOG_SCAN, &open.snapshot_handle, 1), &mut slot, late).err(),
+            Some(ExtError::SnapshotExpired)
+        );
+    }
+
+    /// S4.24 slice 1: a host page out of key order (or not after the cursor) is the host's failure, never passed on.
+    #[test]
+    fn s424_a_host_page_out_of_order_is_refused() {
+        let (table, inv, job, _) = issued();
+        let lease = Catalog {
+            disorder: true,
+            ..Catalog::new(vec!["a", "b", "c"])
+        };
+        let run = Run {
+            table: &table,
+            inv: &inv,
+            lease: &lease,
+        };
+        let now = Instant::now();
+        let mut slot = SnapshotSlot::Idle;
+        let h = run
+            .call(&args(job, CATALOG_OPEN, &[], 0), &mut slot, now)
+            .unwrap()
+            .snapshot_handle;
+        assert_eq!(
+            run.call(&args(job, CATALOG_SCAN, &h, 3), &mut slot, now).err(),
+            Some(ExtError::DependencyUnavailable)
+        );
     }
 }
