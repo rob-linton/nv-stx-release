@@ -311,8 +311,8 @@ impl Resolver {
     }
 }
 
-/// One binding's worker, as the gate a request runs (put.admit, put.inspect, get.admit, object.pre-publish). The worker key and
-/// settings travel with it, so a call never runs under another binding's key or settings.
+/// One binding's worker, as the gate a request runs (put.admit, put.inspect, get.admit, object.pre-publish). The worker
+/// key and settings travel with it, so a call never runs under another binding's key or settings.
 pub(crate) struct BoundWorker {
     supervisor: Arc<WorkerSupervisor<DynLauncher>>,
     key: WorkerKey,

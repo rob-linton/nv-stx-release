@@ -159,9 +159,9 @@ pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
 /// No hook covers a multipart upload yet (no part-ready, and a Complete runs only `object.pre-publish`), so an upload
 /// would carry bytes past `put.admit` (or, S3.8, past `put.inspect`): a bucket whose `put.admit` or `put.inspect` plan
-/// runs refuses the create with `EXT_UNSUPPORTED` (`NotImplemented` 501). The plan's own refusal and a failed records read refuse too (SEAM-16 INV-EXT-18); an unbound
-/// bucket, or one bound to other hooks only, runs `create` as before, with no lookup, launch or worker RPC
-/// (INV-EXT-38). Every refusal answers before `create` is called, so no upload is stored.
+/// runs refuses the create with `EXT_UNSUPPORTED` (`NotImplemented` 501). The plan's own refusal and a failed records
+/// read refuse too (SEAM-16 INV-EXT-18); an unbound bucket, or one bound to other hooks only, runs `create` as before,
+/// with no lookup, launch or worker RPC (INV-EXT-38). Every refusal answers before `create` is called, so no upload is stored.
 ///
 /// # Errors
 /// The refusal's status and registered code.
