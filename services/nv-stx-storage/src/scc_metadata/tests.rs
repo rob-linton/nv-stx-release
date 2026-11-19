@@ -977,6 +977,93 @@ fn kms2e_ii_a2_a_profile_update_needs_its_principal_and_idempotency_binding() {
 /// One change to a request.
 type Mutation = fn(&mut DispatchRequest);
 
+/// The forwarded update body CP-023 sends for the built-in compression default (laid by the independent encoder,
+/// `tools/fixture-ref/md_nsp_body.py`).
+fn update_compression_fixture() -> Vec<u8> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/md/fixtures/namespace-security-profile-bodies/v1/update-compression-builtin.hex",
+    );
+    let hex = std::fs::read_to_string(p).unwrap();
+    let hex = hex.trim();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// S4.8 task 3 slice B (owner rulings R1, 19 November 2026). ALLOW: a linked build admits the built-in default;
+/// an update naming no compression, or `none`, is admitted whether CP-010 is linked or not. DENY, before the grant
+/// (nothing read or written): a selected default in a build without CP-010 and another provider release
+/// (`EXT_PROVIDER_MISSING`), another codec of the built-in release (`ERR_UNSUPPORTED`).
+#[test]
+fn s48_a_compression_default_is_admitted_only_when_linked_and_built_in() {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        COMPRESSION_KIND_NONE, CompressionDefaultBody, DefaultsUpdate, decode_defaults_update,
+    };
+    let builtin = decode_defaults_update(&update_compression_fixture()).unwrap();
+    assert!(builtin.compression.is_some());
+    assert_eq!(admit_compression(&builtin, true), Ok(()));
+    assert_eq!(
+        admit_compression(&builtin, false),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut other_release = builtin.clone();
+    other_release
+        .compression
+        .as_mut()
+        .unwrap()
+        .provider
+        .as_mut()
+        .unwrap()
+        .release = vec![0x41; 16];
+    assert_eq!(
+        admit_compression(&other_release, true),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut block = builtin.clone();
+    block.compression.as_mut().unwrap().codec_version = 1;
+    assert_eq!(admit_compression(&block, true), Err(err::ERR_UNSUPPORTED));
+    let unnamed = DefaultsUpdate {
+        compression: None,
+        ..builtin.clone()
+    };
+    let off = DefaultsUpdate {
+        compression: Some(CompressionDefaultBody {
+            kind: COMPRESSION_KIND_NONE,
+            ..CompressionDefaultBody::default()
+        }),
+        ..builtin
+    };
+    for linked in [true, false] {
+        assert_eq!(admit_compression(&unnamed, linked), Ok(()));
+        assert_eq!(admit_compression(&off, linked), Ok(()));
+    }
+}
+
+/// S4.8 task 3 slice B: the forwarded built-in body through `update_input` in this build: admitted where CP-010 is
+/// linked (`default`, `generic`), `EXT_PROVIDER_MISSING` before the grant in a build without it.
+#[test]
+fn s48_update_input_admits_the_builtin_default_only_in_a_cp010_build() {
+    let mut r = profile_request();
+    r.body = update_compression_fixture();
+    let got = update_input(&r);
+    if cfg!(feature = "provider-cp-010") {
+        let c = got.unwrap().body.compression.unwrap();
+        assert_eq!(
+            c.selection().unwrap(),
+            nv_stx_types::profile::Selection::Selected(
+                nv_stx_types::profile::CodecSelection::new(
+                    nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                    nv_stx_types::profile::BUILTIN_CP010_CODEC,
+                )
+                .unwrap()
+            )
+        );
+    } else {
+        assert_eq!(got.err(), Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING));
+    }
+}
+
 fn profile_event() -> ProfileEvent {
     ProfileEvent {
         event_id: [0xae; 16],
