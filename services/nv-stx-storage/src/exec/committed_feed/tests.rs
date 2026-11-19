@@ -3256,6 +3256,7 @@ mod s32_output_port {
             &self,
             _: &WorkerKey,
             _: &BindingConfigOffer,
+            _: &nv_stx_extension::supervisor::InvocationCharge,
             hook: HookId,
             object: ObservedObject<'_>,
             deadline: Duration,

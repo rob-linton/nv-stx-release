@@ -189,6 +189,7 @@ fn ask(w: &BoundWorker, md: &[(&[u8], &[u8])]) -> Result<GateOutcome, ExtError> 
     w.supervisor.gate_configured(
         &w.key,
         &w.config,
+        None,
         HookId::from_name("put.admit").unwrap(),
         MetadataView {
             content_type: b"text/csv",

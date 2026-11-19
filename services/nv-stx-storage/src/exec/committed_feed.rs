@@ -2300,11 +2300,13 @@ pub(crate) trait Observe: Send + Sync {
     ) -> Result<(), ExtError>;
 
     /// (S4.23 slice 1b) As [`Self::observe`], on the worker of the binding `key` names, launched with its settings
-    /// `config`.
+    /// `config`. (WP-D2-04 task 7) The delivery is charged to `charge` in the broker's plugin-work counters.
+    #[allow(clippy::too_many_arguments)]
     fn observe_bound(
         &self,
         key: &nv_stx_extension::supervisor::WorkerKey,
         config: &nv_stx_extension::supervisor::BindingConfigOffer,
+        charge: &nv_stx_extension::supervisor::InvocationCharge,
         hook: nv_stx_extension_api::hooks::HookId,
         object: nv_stx_extension::supervisor::ObservedObject<'_>,
         deadline: Duration,
@@ -2330,13 +2332,14 @@ impl<L: nv_stx_extension::supervisor::WorkerLauncher> Observe
         &self,
         key: &nv_stx_extension::supervisor::WorkerKey,
         config: &nv_stx_extension::supervisor::BindingConfigOffer,
+        charge: &nv_stx_extension::supervisor::InvocationCharge,
         hook: nv_stx_extension_api::hooks::HookId,
         object: nv_stx_extension::supervisor::ObservedObject<'_>,
         deadline: Duration,
         lease: Option<&dyn JobLease>,
     ) -> Result<(), ExtError> {
         nv_stx_extension::supervisor::SupervisedGate::observe_bound(
-            self, key, config, hook, object, deadline, lease,
+            self, key, config, charge, hook, object, deadline, lease,
         )
     }
 }
@@ -2500,8 +2503,21 @@ impl WorkerDeliver {
                         settings_json,
                     },
                 );
-                self.worker
-                    .observe_bound(&key, &config, self.hook, object, Self::DEADLINE, lease)
+                // WP-D2-04 task 7 (SEAM-16 §3.25): charged to the event's bucket and invoking principal, as the broker
+                // read them with the page, never from the worker
+                let charge = nv_stx_extension::supervisor::InvocationCharge {
+                    bucket: Some(ev.bucket_id),
+                    principal: ev.invoker,
+                };
+                self.worker.observe_bound(
+                    &key,
+                    &config,
+                    &charge,
+                    self.hook,
+                    object,
+                    Self::DEADLINE,
+                    lease,
+                )
             }
             None => self
                 .worker
