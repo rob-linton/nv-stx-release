@@ -90,6 +90,8 @@ pub mod budget_grant;
 pub mod limits_changed;
 // S4.19 T3 user grant: the one SEAM-21 §3.3 `scope_kind` code table every limits and quota key, body and event reads.
 pub mod scope_kind;
+// S4.19 metering-on follow-up: UsageDelta 0x64, one metered growth of an unlimited bucket (pilot schema 0x1507).
+pub mod usage_delta;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
 pub mod identity_mapping;
 // The SEAM-14 §3.14 namespace folder security: FolderSecurity 0x40 and SecurityDescriptor 0x41 (S4.7; pilot
