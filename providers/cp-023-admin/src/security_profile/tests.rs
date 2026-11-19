@@ -755,3 +755,64 @@ fn s48_deny_an_unknown_or_malformed_compression_default_forwards_nothing() {
         assert!(f.seen.borrow().is_empty(), "{body}: forwarded");
     }
 }
+
+/// S4.8 task 3 (review M1, XO 19 Nov): the management API publishes the one accepted `compression_default` value, the
+/// built-in CP-010 ref and codec, and both OpenAPI files name exactly what the PATCH accepts. The published body is
+/// then accepted and forwarded (a client copying the documented values can call the feature).
+#[test]
+fn s48_the_openapi_publishes_the_built_in_cp010_ref_the_patch_accepts() {
+    let builtin = nv_stx_types::profile::BUILTIN_CP010_PROVIDER;
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let docs = [
+        (
+            "schemas/openapi/components.v1.json",
+            "/components/schemas/NamespaceSecurityProfileUpdate/properties/compression_default/properties",
+        ),
+        (
+            "schemas/openapi/nv-stx-management.v1.openapi.json",
+            "/components/schemas/NamespaceSecurityProfileUpdate/properties/compression_default/properties",
+        ),
+    ];
+    for (file, pointer) in docs {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let c = doc
+            .pointer(pointer)
+            .unwrap_or_else(|| panic!("{file}: {pointer}"));
+        let one = |p: &str| {
+            let e = c
+                .pointer(p)
+                .and_then(serde_json::Value::as_array)
+                .unwrap_or_else(|| panic!("{file}: {p} enum"));
+            assert_eq!(e.len(), 1, "{file}: {p} names one value");
+            e[0].clone()
+        };
+        assert_eq!(
+            one("/provider/properties/package/enum"),
+            builtin.package.to_string(),
+            "{file}"
+        );
+        assert_eq!(
+            one("/provider/properties/release/enum"),
+            builtin.release.to_string(),
+            "{file}"
+        );
+        assert_eq!(
+            one("/provider/properties/release_digest/enum"),
+            builtin.release_digest.to_string(),
+            "{file}"
+        );
+        assert_eq!(one("/codec/enum"), "lz4", "{file}");
+        assert_eq!(
+            one("/codec_version/enum"),
+            nv_stx_types::profile::BUILTIN_CP010_CODEC.version,
+            "{file}"
+        );
+    }
+    // the documented literal body is accepted and forwarded
+    let body = r#"{"encryption_default":{"kind":"none"},"compression_default":{"kind":"selected","provider":{"package":"pk_0j2xefwjqg1604ns0nhnnwjtf8","release":"rl_1z6w4e62p0t19bxw23merrnk47","release_digest":"sha256:7cd3a79e7da2adf14926672954b0ab3c2d859addd77540d991cae217d4538f64"},"codec":"lz4","codec_version":3}}"#;
+    let f = Fwd::new(1);
+    let r = update_k(&request(body, Some(1)), &Authz(Ok(())), &f);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(f.seen.borrow().len(), 1, "forwarded once");
+}
