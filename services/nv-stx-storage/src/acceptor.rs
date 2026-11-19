@@ -115,8 +115,25 @@ pub(crate) const KEY_NAME: &str = "storage-service";
 const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 /// The audience a service decision on the nvrpc/1 plane lists (SEAM-13 §3.15a).
 const PEER_AUDIENCE: &str = own_admission::PEER_AUDIENCE;
-/// How long a blocked wait sleeps before it re-checks the stop flag and the session timer.
+/// How long a blocked wait sleeps before it re-checks the stop flag, the session timer and (CT-ID-12) the feed's
+/// revocation of the lb.
 const POLL_SLICE_MS: i64 = 200;
+// SEAM-13 CT-ID-12: the receive slice is the revocation check's period while a session waits, so it must not exceed the
+// close budget (`watch::WATCH_TICK`)
+const _: () = assert!(
+    POLL_SLICE_MS > 0 && (POLL_SLICE_MS as u128) <= watch::WATCH_TICK.as_millis(),
+    "the receive slice bounds CT-ID-12's close: it must not exceed watch::WATCH_TICK"
+);
+
+/// Lower-case hex of an identifier, for a log field.
+fn hex_id(b: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut s = String::with_capacity(b.len().saturating_mul(2));
+    for x in b {
+        let _ = write!(s, "{x:02x}");
+    }
+    s
+}
 /// One blocking send slice (`SO_SNDTIMEO`): a send to a full socket wakes this often to check its idle bound.
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// A send blocked on a full socket fails only after this long: SEAM-08 §3.18's 60 s exec idle, the same rule as the lb's
@@ -2739,6 +2756,52 @@ impl<S: Wire> Conn<S> {
         Recv::Closed
     }
 
+    /// SEAM-13 CT-ID-12 (INV-ID-10, INV-ID-11; §3.16 rule 2): when an entry the running feed applied revokes the lb's
+    /// decision of this Ready session (`keys.admitted`, the per-request check's own O(1) read), closes the session and
+    /// returns `true`; otherwise `false` and nothing is sent. The close is the existing wire: GOAWAY `REVOKED` (4) naming
+    /// the last lb stream storage accepted, so the lb knows every later one was never processed, then the SESSION_ERROR
+    /// `FAILED` `ID_ADMISSION_REVOKED` a revoked lb gets at HELLO; the caller then drops the connection. The drain budget
+    /// is 0 (SEAM-08 §3.6 rule 11: `REVOKED` drains with none), so a Dispatch waiting on the lb ends at once (a PUT the
+    /// lb reconciles, never replays). Every receive of a Ready session looks ([`Conn::recv_into`], and the Dispatch's
+    /// keepalive), at least every [`POLL_SLICE_MS`] while the thread waits on the lb, so the close follows the apply within
+    /// that slice; the budget is `watch::WATCH_TICK` (1 s; SEAM-13 and SEAM-08 name no detection budget, see its
+    /// documentation). Logged at warn with the side, the lb's node, its decision (admission id and generation) and the
+    /// session's lb instance; never a key or the decision's bytes.
+    fn close_if_revoked(&mut self, keys: &ReadyKeys) -> bool {
+        if !keys.admitted.peer_revoked() {
+            return false;
+        }
+        // already closed here (a Dispatch cut mid-wait, then the Ready loop's next turn): nothing more is sent
+        if self.session.phase() == Phase::Closed {
+            return true;
+        }
+        let decision = keys.admitted.peer_decision().map(|d| &d.common);
+        tracing::warn!(
+            side = "storage",
+            peer = "lb",
+            peer_node = %keys.lb_node.to_text(),
+            peer_admission = %hex_id(decision.map_or(&[0; 16], |d| &d.admission_id)),
+            peer_admission_generation = decision.map_or(0, |d| d.generation),
+            lb_instance = %hex_id(&keys.lb.instance.instance_id),
+            lb_instance_generation = keys.lb.instance.generation,
+            code = IdCode::AdmissionRevoked.as_str(),
+            "the lb's admission decision of this session is revoked by the feed: GOAWAY REVOKED and the session is \
+             closed (CT-ID-12)"
+        );
+        let now = self.now();
+        let goaway = self.session.start_drain(GoAwayReason::Revoked, now);
+        let _ = self.exec(goaway);
+        // the machine's own SESSION_ERROR (it closes the machine, so a Dispatch cut here answers nothing more); its
+        // `Close` is not executed, which would send a second, generic one
+        let (status, error) = id_refusal(IdCode::AdmissionRevoked);
+        for a in self.session.session_error(status, &error) {
+            if let Action::Send { header, body } = a {
+                let _ = self.send_frame(&header, &body);
+            }
+        }
+        true
+    }
+
     /// Executes the machine's actions; `true` when the session ended.
     fn exec(&mut self, actions: Vec<Action>) -> bool {
         let mut closed = false;
@@ -2782,8 +2845,15 @@ impl<S: Wire> Conn<S> {
 
     /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call). The Ready
     /// loop's wait for the next frame: the thread holds no request while it waits, so its placement unit is released.
-    fn recv_or_wake(&mut self, stop: &AtomicBool, wake: Option<BorrowedFd<'_>>) -> Recv {
-        self.recv_inner(stop, wake, true)
+    /// With `peer` (the session's keys), the session is closed once the feed revokes the lb's decision (CT-ID-12,
+    /// [`Conn::close_if_revoked`]).
+    fn recv_or_wake(
+        &mut self,
+        stop: &AtomicBool,
+        wake: Option<BorrowedFd<'_>>,
+        peer: Option<&ReadyKeys>,
+    ) -> Recv {
+        self.recv_into(stop, wake, true, None, peer)
     }
 
     /// S6.27 (`put_zero_copy`): [`Conn::recv`] that receives a packet of at most `frame_pool::FRAME_LEN` bytes into a
@@ -2791,9 +2861,15 @@ impl<S: Wire> Conn<S> {
     /// buffer, so a window decoded from it is a slice of the received memory. A larger packet, one whose length cannot
     /// be peeked, and every packet while a descriptor may ride (`take_fd`) are received into the connection's buffer as
     /// [`Conn::recv`] receives them (`frame` stays `None`).
+    /// With `peer`, as [`Conn::recv_or_wake`]'s (CT-ID-12).
     #[cfg(feature = "data-path")]
-    fn recv_owned(&mut self, stop: &AtomicBool, frame: &mut Option<prost::bytes::Bytes>) -> Recv {
-        self.recv_into(stop, None, false, Some(frame))
+    fn recv_owned(
+        &mut self,
+        stop: &AtomicBool,
+        frame: &mut Option<prost::bytes::Bytes>,
+        peer: Option<&ReadyKeys>,
+    ) -> Recv {
+        self.recv_into(stop, None, false, Some(frame), peer)
     }
 
     /// One packet into a pooled buffer ([`Conn::recv_owned`]): `None` when the packet is not for one (too large, or its
@@ -2828,15 +2904,19 @@ impl<S: Wire> Conn<S> {
         wake: Option<BorrowedFd<'_>>,
         idle_wait: bool,
     ) -> Recv {
-        self.recv_into(stop, wake, idle_wait, None)
+        self.recv_into(stop, wake, idle_wait, None, None)
     }
 
+    /// The one receive loop. With `peer` (a Ready session's keys, `None` before Ready), the feed's revocation of the
+    /// lb's decision is looked at on every turn: before each wait of at most [`POLL_SLICE_MS`], and before each packet is
+    /// read, so a REQUEST that arrives after the entry's apply is never served (CT-ID-12, [`Conn::close_if_revoked`]).
     fn recv_into(
         &mut self,
         stop: &AtomicBool,
         wake: Option<BorrowedFd<'_>>,
         idle_wait: bool,
         mut frame: Option<&mut Option<prost::bytes::Bytes>>,
+        peer: Option<&ReadyKeys>,
     ) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -2845,6 +2925,10 @@ impl<S: Wire> Conn<S> {
                 } else {
                     Recv::Closed
                 };
+            }
+            // SEAM-13 INV-ID-11: (CT-ID-12) a revoked lb's session is closed within one slice, not only refused per request
+            if peer.is_some_and(|k| self.close_if_revoked(k)) {
+                return Recv::Closed;
             }
             if wake.is_some_and(|w| matches!(poll_in(w, 0), Ok(true))) {
                 return Recv::Wake;
@@ -2871,6 +2955,10 @@ impl<S: Wire> Conn<S> {
                     Ok((true, false)) => {}
                     Err(_) => return Recv::Closed,
                 }
+            }
+            // SEAM-13 INV-ID-11: (CT-ID-12) a packet that arrived during the wait is read only while the lb is not revoked
+            if peer.is_some_and(|k| self.close_if_revoked(k)) {
+                return Recv::Closed;
             }
             // S6.27: a fresh receive; the previous call's pooled frame (if any) was the caller's
             if let Some(f) = frame.as_deref_mut() {
@@ -3125,11 +3213,21 @@ impl ExecAdmission {
     /// [`exec_peer_admitted_at`] at `now_ms`, with the feed's O(1) revocation check when a feed runs.
     fn peer_at(&self, now_ms: u64) -> Result<(), ExecExpired> {
         // SEAM-13 INV-ID-31: loads and a clock read, no signature check per request
-        exec_peer_admitted_at(self.peer_not_after_ms, now_ms, || {
-            self.peer_revocation
-                .as_ref()
-                .is_some_and(|(f, c)| c.revoked(&f.client))
-        })
+        exec_peer_admitted_at(self.peer_not_after_ms, now_ms, || self.peer_revoked())
+    }
+
+    /// Whether an entry the running feed applied revokes the lb's decision of this session (O(1) while the applied set
+    /// has not grown, [`RevocationCheck`]); `false` without a feed. The per-request check and CT-ID-12's session close
+    /// ([`Conn::close_if_revoked`]) read it alike.
+    fn peer_revoked(&self) -> bool {
+        self.peer_revocation
+            .as_ref()
+            .is_some_and(|(f, c)| c.revoked(&f.client))
+    }
+
+    /// The lb's decision this session's revocation check holds, when a feed runs (for CT-ID-12's log line).
+    fn peer_decision(&self) -> Option<&nv_stx_identity::decision::AdmissionDecision> {
+        self.peer_revocation.as_ref().map(|(_, c)| c.decision())
     }
 }
 
@@ -4074,6 +4172,10 @@ fn send_terminal<S: Wire>(
     stream_id: u64,
     resp: &proto::ResponseEnvelope,
 ) -> bool {
+    // SEAM-08 §3.6 rule 12: a closed session (CT-ID-12's revocation close during the Dispatch) answers nothing more
+    if conn.session.phase() == Phase::Closed {
+        return false;
+    }
     let body = Zeroizing::new(resp.encode_to_vec());
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
@@ -4334,10 +4436,12 @@ impl<S: Wire> ConnStream<'_, S> {
         use crate::exec::route_put::StreamClosed;
         let mut frame: Option<prost::bytes::Bytes> = None;
         let (h, n) = loop {
+            // SEAM-13 INV-ID-11: (CT-ID-12) a Dispatch waiting on a revoked lb ends with the session
             let got = if owned {
-                self.conn.recv_owned(self.stop, &mut frame)
+                self.conn.recv_owned(self.stop, &mut frame, Some(self.keys))
             } else {
-                self.conn.recv(self.stop)
+                self.conn
+                    .recv_into(self.stop, None, false, None, Some(self.keys))
             };
             match got {
                 Recv::Frame(h, n) => break (h, n),
@@ -4605,6 +4709,10 @@ impl<S: Wire> crate::exec::route_put::StreamIo for ConnStream<'_, S> {
             if left.is_zero() {
                 return Ok(());
             }
+            // SEAM-13 INV-ID-11: (CT-ID-12) every slice of the wait looks at the feed's revocation of the lb
+            if self.conn.close_if_revoked(self.keys) {
+                return Err(StreamClosed);
+            }
             // the timer first: it sends the PING that keeps our own view of the lb fresh, and closes on a silent lb
             let now = self.conn.now();
             let timer = self.conn.session.poll(now);
@@ -4841,7 +4949,8 @@ fn serve<S: Wire>(
     }
     loop {
         let wake = inflight.as_ref().map(|q| q.wake.as_fd());
-        match conn.recv_or_wake(stop, wake) {
+        // SEAM-13 INV-ID-11: (CT-ID-12) the wait closes the session once the feed revokes the lb's decision
+        match conn.recv_or_wake(stop, wake, Some(keys)) {
             Recv::Closed => return,
             Recv::Wake => {
                 if inflight.as_mut().is_some_and(|q| !q.flush(conn)) {
@@ -6819,7 +6928,7 @@ mod tests {
         }
         assert_eq!(q.pending, 2, "both calls handed to the host");
         while q.pending > 0 {
-            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd()), None) {
                 Recv::Wake => assert!(q.flush(&mut conn)),
                 _ => panic!("only finished calls wake the session"),
             }
@@ -6898,7 +7007,7 @@ mod tests {
         conn.wipe(n);
         assert!(q.start(&mut conn, h.stream_id(), env, &host, &ready_keys()));
         while q.pending > 0 {
-            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd()), None) {
                 Recv::Wake => assert!(q.flush(&mut conn)),
                 _ => panic!("only finished calls wake the session"),
             }
@@ -7027,7 +7136,7 @@ mod tests {
             assert!(q.start(&mut conn, h.stream_id(), env, &host, &ready_keys()));
         }
         while q.pending > 0 {
-            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd()), None) {
                 Recv::Wake => assert!(q.flush(&mut conn)),
                 _ => panic!("only finished calls wake the session"),
             }

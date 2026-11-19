@@ -562,6 +562,178 @@ fn l2b_stale_feed_a_revoked_storage_is_refused_at_every_unix_session_and_a_valid
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- SEAM-13 CT-ID-12, the lb's half (S5.4 P7): a revocation applied mid-session closes the live storage session ----
+
+/// One META request on `client`, answered within 5 s: `Ok` with the answer's END_STREAM flag, or why not.
+#[cfg(not(feature = "bed-file-identity"))]
+async fn ct_id_12_ask(client: &super::streams::Client) -> Result<bool, String> {
+    use prost::Message as _;
+    let env = zeroize::Zeroizing::new(nv_stx_rpc::proto::Envelope::default().encode_to_vec());
+    let mut s = client
+        .open_unary(env, std::time::Duration::from_secs(5))
+        .await
+        .map_err(|e| format!("open: {e:?}"))?;
+    match tokio::time::timeout(std::time::Duration::from_secs(5), s.recv()).await {
+        Ok(Ok(super::streams::Inbound::Response { end, .. })) => Ok(end),
+        Ok(Ok(other)) => Err(format!("not a RESPONSE: {other:?}")),
+        Ok(Err(ending)) => Err(format!("ended: {ending:?}")),
+        Err(_) => Err("no answer within 5 s".to_owned()),
+    }
+}
+
+/// CT-ID-12's live session on the lb's side: the lb's product identity whose feed is STALE (never read, so only the
+/// entries a test applies count), its storage target on that feed, and storage's stand-in serving META answers on one
+/// Unix connection. `body` gets the feed, the session's [`super::streams::Client`] and its task (the real session task,
+/// [`super::serve`]), Ready and served once; then the acceptor's report.
+#[cfg(not(feature = "bed-file-identity"))]
+fn ct_id_12_live<F>(tag: &str, body: F) -> acceptor::Report
+where
+    F: AsyncFnOnce(
+        &super::LbFeed,
+        &super::streams::Client,
+        std::pin::Pin<&mut (dyn core::future::Future<Output = super::Held> + '_)>,
+        tokio::sync::oneshot::Sender<()>,
+    ),
+{
+    use super::harness::rt;
+    use super::{Inputs, PeerRule, StartParams, establish};
+    let w = World::new(tag);
+    let (me, _, anchors, feed, _) = l2b_stale_lb(&w);
+    let dir = std::env::temp_dir().join(format!("nvstx-{tag}-{}", std::process::id()));
+    let path = dir.join("rpc.sock");
+    let inputs = Inputs {
+        path: path.clone(),
+        anchors,
+        topology: crate::config::Topology {
+            site: "s1".into(),
+            rack: "r1".into(),
+            server: "lb-0".into(),
+        },
+        // the in-process acceptor runs as this process's uid: storage's account here
+        peer: PeerRule::Account {
+            uid: nv_stx_net::proc_ids::current().unwrap().euid,
+        },
+        feed: Some(std::sync::Arc::clone(&feed)),
+        tcp: None,
+        svc_anchors: Vec::new(),
+        meter: false,
+    };
+    let params = StartParams {
+        budget: std::time::Duration::from_secs(10),
+        uids: l2b_lb_uids,
+        ..StartParams::default()
+    };
+    let storage = product_storage(&w);
+    let mut script = acceptor::Script::meta(
+        &storage,
+        vec![acceptor::Answer::Golden("meta-response-credential-answer")],
+    );
+    script.trust_bundle_generation = me.bundle_generation;
+    let h = acceptor::spawn(&path, storage.clone(), script);
+    rt().block_on(async {
+        let ready = establish(&me, &inputs, &params)
+            .await
+            .expect("harness: Ready");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (client, task) = super::serve(ready, async move {
+            let _ = stop_rx.await;
+        });
+        let mut task = std::pin::pin!(task);
+        // the live session: one META request answered
+        let first = tokio::select! {
+            r = ct_id_12_ask(&client) => r,
+            held = &mut task => panic!("harness: the session ended: {held:?}"),
+        };
+        assert_eq!(first, Ok(true), "harness: a live session");
+        body(&feed, &client, task.as_mut(), stop_tx).await;
+    });
+    let r = h.join().expect("harness: the acceptor thread");
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+/// SEAM-13 CT-ID-12 (the lb's half; INV-ID-10, INV-ID-11), DENY: a live, established storage session whose storage
+/// decision is revoked by a feed entry applied mid-session (storage's node, the feed still stale) is closed by the lb
+/// within the budget `watch::WATCH_TICK`, with no request to trigger it: the session task ends `Lost` with the
+/// identity refusal `ID_ADMISSION_REVOKED`, and storage received GOAWAY then SESSION_ERROR `FAILED`
+/// `ID_ADMISSION_REVOKED`. The next request on the session is refused `NotAdmitted` (the revoked storage's refusal) with
+/// nothing sent: storage saw only the first request. The pair: `ct_id_12_lb_keeps_a_live_session_the_entry_does_not_cover`.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn ct_id_12_lb_closes_a_live_session_whose_storage_decision_is_revoked() {
+    use super::streams::OpenError;
+    use super::{Held, SessionError};
+    use nv_stx_identity::revocation::watch::WATCH_TICK;
+    let r = ct_id_12_live("ct-id-12-lb-deny", async |feed, client, mut task, _stop| {
+        let applied = std::time::Instant::now();
+        feed.client
+            .test_enforce(&[l2b_revoke_node(acceptor::STORAGE_NODE)])
+            .unwrap();
+        let held = tokio::time::timeout(WATCH_TICK, &mut task)
+            .await
+            .unwrap_or_else(|_| panic!("DENY: not closed within {WATCH_TICK:?}"));
+        let took = applied.elapsed();
+        assert!(
+            matches!(&held, Held::Lost(SessionError::Identity { code, .. }) if *code == registered(IdCode::AdmissionRevoked)),
+            "DENY: closed as revoked: {held:?}"
+        );
+        assert!(took <= WATCH_TICK, "DENY: {took:?}");
+        // the next request on the session is refused, nothing sent
+        let next = client
+            .open_unary(
+                zeroize::Zeroizing::new(vec![0xA0]),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        assert!(
+            matches!(next, Err(OpenError::NotAdmitted)),
+            "DENY: the next request is refused NotAdmitted"
+        );
+    });
+    assert!(r.goaway, "DENY: storage received the GOAWAY: {r:?}");
+    assert_eq!(
+        r.lb_session_error,
+        Some((
+            nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+            nv_stx_errors::id::ID_ADMISSION_REVOKED.get()
+        )),
+        "DENY: storage received the revoked code"
+    );
+    assert_eq!(
+        r.meta.len(),
+        1,
+        "DENY: only the request before the revocation reached storage"
+    );
+}
+
+/// SEAM-13 CT-ID-12 (the lb's half), ALLOW, one input departing from the DENY (the entry's subject): an entry revoking
+/// another node, applied mid-session, leaves the live session open past the budget (the session task still runs), and
+/// the next request on it succeeds (storage answers it). The session then stops as usual: GOAWAY, no SESSION_ERROR.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn ct_id_12_lb_keeps_a_live_session_the_entry_does_not_cover() {
+    use super::Held;
+    use nv_stx_identity::revocation::watch::WATCH_TICK;
+    let r = ct_id_12_live("ct-id-12-lb-allow", async |feed, client, mut task, stop| {
+        feed.client
+            .test_enforce(&[l2b_revoke_node([0x77; 16])])
+            .unwrap();
+        tokio::select! {
+            () = tokio::time::sleep(WATCH_TICK + std::time::Duration::from_millis(300)) => {}
+            held = &mut task => panic!("ALLOW: the session ended: {held:?}"),
+        }
+        let next = tokio::select! {
+            r = ct_id_12_ask(client) => r,
+            held = &mut task => panic!("ALLOW: the session ended: {held:?}"),
+        };
+        assert_eq!(next, Ok(true), "ALLOW: the next request succeeds");
+        let _ = stop.send(());
+        assert_eq!(task.await, Held::Stopped);
+    });
+    assert_eq!(r.meta.len(), 2, "ALLOW: both requests reached storage");
+    assert_eq!(r.lb_session_error, None, "ALLOW: never refused");
+}
+
 /// WP-D3-17 L2b coverage: a stale feed never extends an expired decision on the lb's side, and the lifetime check runs on
 /// each refreshed decision on a stale feed (`LbFeed::check_lifetime`, what `main::on_each_refresh` calls).
 /// - ALLOW: storage's decision inside its lifetime is accepted at HELLO_ACK on the stale feed.
