@@ -4213,7 +4213,8 @@ fn ct_pf_19_scrub_reports_exactly_the_corrupt_record_of_a_sealed_segment() {
 /// The segment-ID range of a store whose test arms a failpoint keyed by its segment: no other store in this binary
 /// counts from here. The failpoint registry is process-global and keyed by that ID, so with the default start (0)
 /// `s44_scrub_reports_eio_...`'s armed `pf.scrub.read_eio` fired in the concurrent
-/// `s44_scrub_reports_a_bad_segment_header_...`, which sealed the same ID (arm-main-red 1c394f57243e).
+/// `s44_scrub_reports_a_bad_segment_header_...`, which sealed the same ID (arm-main-red, 19 Nov s44_scrub failpoint
+/// collision).
 #[cfg(all(feature = "object-meta", feature = "failpoints"))]
 const FAILPOINT_IDS: u64 = 0xF417 << 32;
 
@@ -4499,8 +4500,8 @@ fn rewrite_record_repairs_only_a_lost_copy_keeping_its_identity() {
     assert_eq!(read_all(&st, &sc, &lost.copy), b);
 }
 
-/// Test isolation (arm-main-red 1c394f57243e): two stores in this binary never seal the same segment ID, so a failpoint
-/// armed for one test's segment cannot fire in another test running at the same time.
+/// Test isolation (arm-main-red, 19 Nov s44_scrub failpoint collision): two stores in this binary never seal the same
+/// segment ID, so a failpoint armed for one test's segment cannot fire in another test running at the same time.
 /// - DENY: a `pf.scrub.read_eio` hit armed for store A's segment leaves store B's clean segment whole (3, 0, false) and
 ///   is still there for A. Before the fix both stores sealed `test_id(0x5B, 1)` and B's verify spent A's hit:
 ///   (0, 1, false) with `PF_IO`, and A's armed hit was gone.
