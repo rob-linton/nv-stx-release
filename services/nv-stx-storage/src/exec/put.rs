@@ -2265,7 +2265,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
-                // S4.12 B1: a part of one stripe commits its descriptor and parity rows with its part row
+                // S4.12 B1, S4.12b B2: a coded part commits every stripe's descriptor and parity rows with its part row,
+                // or (over one page) with the leaf page of the stripe's last data record
                 ec: ready.ec(),
                 // Rob q125: a body written as m + 1 copies under the EC layout publishes every copy as a placement
                 copies: ready.copies(),
