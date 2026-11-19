@@ -1057,7 +1057,7 @@ impl OneSyncFallback {
         let process = (multi && !window).then(|| {
             format!(
                 "{}: {source} names {holders} storage nodes (holders[]) and this start runs no cross-node one-sync \
-                 (its window, if any, serves no cross-node one-sync)",
+                 (its NodeWindow rows, if any, serve no cross-node one-sync)",
                 crate::config::OBJECT_META_ONE_SYNC_KEY
             )
         });
