@@ -87,14 +87,21 @@ pub(crate) fn err(code: nv_stx_errors::ErrorCode, e: Errno) -> NvStxError {
 }
 
 /// A failed `openat2` beneath the pool root. A missing allocation directory, a symlink or a mount crossing is an
-/// isolation alarm (`PF_OWNERSHIP_MISMATCH`), never followed or created; any other failure is `PF_IO`.
+/// isolation alarm (`PF_OWNERSHIP_MISMATCH`), never followed or created; any other failure is [`fd_err`]'s.
 pub(crate) fn open_err(e: Errno) -> NvStxError {
     match e {
         Errno::NOENT | Errno::LOOP | Errno::XDEV | Errno::NOTDIR => {
             err(pf::PF_OWNERSHIP_MISMATCH, e)
         }
-        // arm main red (XO MAJOR, 19 November 2026): the process's or the system's fd limit, never the device's, so no
-        // drive latches failed on it (`PF_IO` is device-class) and the request is retried later
+        e => fd_err(e),
+    }
+}
+
+/// A failed call that takes a file descriptor (an open, a `dup`, a directory read's own open): `PF_BACKPRESSURE` at the
+/// process's or the system's fd limit, otherwise `PF_IO`. Arm main red (XO MAJOR, 19 November 2026): an fd limit is
+/// never the device's, so no drive latches failed on it (`PF_IO` is device-class) and the request is retried later.
+pub(crate) fn fd_err(e: Errno) -> NvStxError {
+    match e {
         Errno::MFILE | Errno::NFILE => err(pf::PF_BACKPRESSURE, e),
         e => err(pf::PF_IO, e),
     }
@@ -679,11 +686,8 @@ impl Lane {
         zeroed: u64,
     ) -> Result<Self, NvStxError> {
         let first = first_record_offset(header.record_alignment);
-        let clone_err = |e: std::io::Error| {
-            NvStxError::builder(pf::PF_IO)
-                .source(Errno::from_io_error(&e).unwrap_or(Errno::IO))
-                .build()
-        };
+        // the `dup` at the fd limit is `PF_BACKPRESSURE`, never device-class (`fd_err`)
+        let clone_err = |e: std::io::Error| fd_err(Errno::from_io_error(&e).unwrap_or(Errno::IO));
         let sync_fd = seg.try_clone().map_err(clone_err)?;
         // the zeroer's own open file description, never a dup of the lane's: Linux reports a write-back error once per
         // open file description, so a shared one could let the zeroer's fdatasync consume a record's error and the
@@ -3316,6 +3320,31 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use nv_stx_format::record::{MAX_RECORD_PAYLOAD, MAX_TOTAL_HEADER_LEN};
+
+    /// Arm main red (XO MAJOR, 19 November 2026): every fd-taking call's errno mapping. ALLOW: at the process's or the
+    /// system's fd limit (`EMFILE`, `ENFILE`) an open (`open_err`), the lane's `dup` (its `std::io::Error`, as
+    /// `try_clone` returns it), the repair's `O_PATH` open and a directory read's own open (`fd_err`) are all
+    /// `PF_BACKPRESSURE`, which no drive latches on. DENY: a device error stays `PF_IO`, and an isolation alarm stays
+    /// `PF_OWNERSHIP_MISMATCH`.
+    #[test]
+    fn an_fd_limit_is_backpressure_on_every_fd_taking_path_and_a_device_error_stays_pf_io() {
+        for e in [Errno::MFILE, Errno::NFILE] {
+            assert_eq!(fd_err(e).code(), pf::PF_BACKPRESSURE, "{e:?}");
+            assert_eq!(open_err(e).code(), pf::PF_BACKPRESSURE, "{e:?}");
+            let io = std::io::Error::from_raw_os_error(e.raw_os_error());
+            let dup = fd_err(Errno::from_io_error(&io).unwrap_or(Errno::IO));
+            assert_eq!(dup.code(), pf::PF_BACKPRESSURE, "the dup's {e:?}");
+        }
+        for e in [Errno::IO, Errno::NOSPC, Errno::ACCESS] {
+            assert_eq!(fd_err(e).code(), pf::PF_IO, "{e:?}");
+            assert_eq!(open_err(e).code(), pf::PF_IO, "{e:?}");
+        }
+        assert_eq!(
+            open_err(Errno::NOENT).code(),
+            pf::PF_OWNERSHIP_MISMATCH,
+            "a missing file is still an isolation alarm"
+        );
+    }
 
     #[test]
     fn max_prefix_len_matches_the_codec_bounds() {
