@@ -366,3 +366,174 @@ fn the_probe_refuses_an_unresolvable_anchor_before_dialing() {
     };
     assert!(p.sample(&src, 100, &Clock::default()).is_err());
 }
+
+// The development test clock: the sampler reads its script for an admitted source only.
+
+/// 2026-11-11T00:00:00Z in Unix ms: the script reads the same time the fake NTS sources agree on.
+const T0_MS: i64 = T0_NS / 1_000_000;
+
+fn tc_source() -> TimePolicySource {
+    TimePolicySource {
+        id: "tc".to_owned(),
+        kind: TimeSourceKind::DevelopmentTestClock as i32,
+        endpoint_ref: String::new(),
+        trust_anchor_ref: String::new(),
+    }
+}
+
+/// A policy whose only source is the test clock, with `min_agreeing_sources` 1 (single-node development).
+fn tc_policy() -> TimePolicy {
+    let mut p = TimePolicy::with_defaults(vec![tc_source()]);
+    p.min_agreeing_sources = 1;
+    p
+}
+
+fn dev_sampler<'a>(
+    s: &'a Store,
+    clock: &Clock,
+    development: bool,
+    script: Option<Script>,
+) -> (Sampler<&'a Store, Fake>, Arc<TimeStatus>) {
+    let status = Arc::new(TimeStatus::new(String::new()));
+    let mut t = Sampler::new(
+        s,
+        Fake { dead: vec![] },
+        Box::new(clock.clone()),
+        NodeId::from_bytes(NODE).unwrap(),
+        development,
+        Arc::clone(&status),
+    );
+    t.set_test_clock(script);
+    (t, status)
+}
+
+/// DENY (SEAM-06 OD-LK-08): with no active development epoch the test-clock source is not admitted, so the script is
+/// never read (it is not in the sampled count). A test-clock-only policy stays unqualified and writes no frontier.
+/// Beside two NTS sources, time qualifies from NTS alone as `Qualified`, never `TestClock`, and the frontier written
+/// carries `test_clock: false`.
+#[test]
+fn deny_no_development_epoch_never_samples_the_test_clock() {
+    let script = || Some(Script::new(T0_MS, 5, vec![]).unwrap());
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let s = store(Some(tc_policy()));
+    let (mut t, status) = dev_sampler(&s, &clock, false, script());
+    let time = t.time();
+    t.tick();
+    assert_eq!(
+        status.text(),
+        "time=unqualified policy_gen=1 sampled=0/0 test_clock=false frontier_ms=none"
+    );
+    assert!(time.now().is_err());
+    assert!(s.cas.lock().unwrap().is_empty());
+
+    let mut mixed = policy();
+    mixed.sources.push(tc_source());
+    let s = store(Some(mixed));
+    let (mut t, status) = dev_sampler(&s, &clock, false, script());
+    let time = t.time();
+    t.tick();
+    assert!(
+        status
+            .text()
+            .starts_with("time=qualified policy_gen=1 sampled=2/2 test_clock=false"),
+        "{}",
+        status.text()
+    );
+    assert_eq!(time.now().unwrap().1, TimeQuality::Qualified);
+    let cas = s.cas.lock().unwrap();
+    assert_eq!(cas.len(), 1);
+    assert!(!cas[0].1.test_clock, "an NTS frontier is not tagged");
+}
+
+/// ALLOW (SEAM-06 OD-LK-08): in an active development epoch with a script, the admitted test-clock source is read and
+/// qualifies (single-node development, `min_agreeing_sources` 1): the request path's reading is `TestClock`, the status
+/// says `test_clock=true`, and the frontier written carries `test_clock: true` at the scripted time. Without a script
+/// the admitted source is not sampled, so nothing qualifies (fail closed).
+#[test]
+fn allow_an_active_epoch_and_a_script_yield_test_clock_and_a_tagged_frontier() {
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let s = store(Some(tc_policy()));
+    let script = Script::new(T0_MS, 5, vec![]).unwrap();
+    let (mut t, status) = dev_sampler(&s, &clock, true, Some(script));
+    let time = t.time();
+    t.tick();
+    assert!(
+        status
+            .text()
+            .starts_with("time=qualified policy_gen=1 sampled=1/1 test_clock=true"),
+        "{}",
+        status.text()
+    );
+    let (q, quality) = time.now().unwrap();
+    assert_eq!(quality, TimeQuality::TestClock);
+    let mid_ms = T0_MS + 1_000;
+    assert_eq!(
+        (q.lower().as_millis(), q.upper().as_millis()),
+        (mid_ms - 5, mid_ms + 5)
+    );
+    {
+        let cas = s.cas.lock().unwrap();
+        assert_eq!(cas.len(), 1);
+        let f = &cas[0].1;
+        assert_eq!(
+            (
+                f.generation,
+                f.certified_by.as_slice(),
+                f.test_clock,
+                f.hwm_lower_ms
+            ),
+            (1, &NODE[..], true, mid_ms - 5)
+        );
+    }
+
+    // no script: the admitted source is not sampled, time does not qualify, nothing is written
+    let s = store(Some(tc_policy()));
+    let (mut t, status) = dev_sampler(&s, &clock, true, None);
+    let time = t.time();
+    t.tick();
+    assert_eq!(
+        status.text(),
+        "time=qualifying policy_gen=1 sampled=0/1 test_clock=true frontier_ms=none"
+    );
+    assert!(time.now().is_err());
+    assert!(s.cas.lock().unwrap().is_empty());
+}
+
+/// DENY: a scripted forward jump reaches the real §3.15.4 step 5 through the sampler: the node qualifies, then the jump
+/// (120 s, past the 60 s `max_forward_step_ms`) blocks it with `ForwardJump`, and no frontier is written at the jump.
+#[test]
+fn deny_a_scripted_forward_jump_blocks_the_sampler() {
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let s = store(Some(tc_policy()));
+    let jump = nv_stx_locks::time::test_clock::Step {
+        at_boottime_ns: 20_000_000_000,
+        delta_ms: 120_000,
+    };
+    let script = Script::new(T0_MS, 5, vec![jump]).unwrap();
+    let (mut t, status) = dev_sampler(&s, &clock, true, Some(script));
+    let time = t.time();
+    t.tick();
+    assert!(
+        status.text().starts_with("time=qualified"),
+        "{}",
+        status.text()
+    );
+    clock.0.store(34_000_000_000, Ordering::SeqCst);
+    t.tick();
+    assert!(
+        status
+            .text()
+            .starts_with("time=blocked:ForwardJump policy_gen=1 sampled=1/1 test_clock=true"),
+        "{}",
+        status.text()
+    );
+    assert!(time.now().is_err());
+    assert_eq!(
+        s.cas.lock().unwrap().len(),
+        1,
+        "only the write before the jump"
+    );
+}

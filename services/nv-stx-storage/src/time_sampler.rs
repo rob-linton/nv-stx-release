@@ -5,10 +5,14 @@
 //! 1. It reads TimePolicy and TimeFrontier at one timestamp (CP-019 `read_time_state`, nv-stx's SEAM-03 ruling (b)).
 //! 2. It samples each `nts` source of the policy. The NTS-KE runs over TLS 1.3 through nv-stx-net
 //!    `tls::nts_ke`, then one authenticated NTPv4 query goes over UDP. Each sample is taken at `CLOCK_BOOTTIME`.
+//!    Each `development_test_clock` source the evaluator admitted (only in an active development-mode epoch) is read
+//!    from the sampler's test-clock script (`nv_stx_locks::time::test_clock`) at the same boottime; an unadmitted one is
+//!    never read.
 //! 3. It feeds the samples to `Evaluator::qualifying`, which is rebuilt whenever the policy generation changes.
 //! 4. It qualifies at the current boottime.
 //! 5. When the qualifier says a frontier write is due, it CASes TimeFrontier from the bytes it read
-//!    (`cas_time_frontier`). The certifier is this authority's writer node, set once from the verified identity.
+//!    (`cas_time_frontier`). The certifier is this authority's writer node, set once from the verified identity. The
+//!    frontier carries `test_clock: true` while the test clock is an admitted source (§3.15.6).
 //!
 //! The result goes to [`TimeStatus`], which the STATUS line reads, and a log line marks each change. The evaluator is
 //! shared through a [`TimeHandle`]: since XO ruling TT-A1 the request path reads it for `internal.auz.session_resolve`
@@ -30,6 +34,7 @@ pub(crate) use crate::time_status::TimeStatus;
 
 use nv_stx_locks::time::nts::{self, KeResponse, Request, Sample, SivKey};
 use nv_stx_locks::time::qualify::{SourceSample, TimePolicyParams};
+use nv_stx_locks::time::test_clock::Script;
 use nv_stx_locks::time::{
     Evaluator, MonotonicClock, QualifiedNow, SourceKind, TimeQuality, TimeSource, TimeState,
     TimeUnavailable, UnixMillis,
@@ -117,12 +122,7 @@ impl TimeHandle {
         let at = self.clock.boottime_ns();
         let mut e = self.lock();
         let q = e.now_at(at)?;
-        let quality = if e.test_clock() {
-            TimeQuality::TestClock
-        } else {
-            TimeQuality::Qualified
-        };
-        Ok((q, quality))
+        Ok((q, e.quality()))
     }
 }
 
@@ -136,6 +136,9 @@ pub(crate) struct Sampler<S, P> {
     /// The evaluator and its clock, shared with the request path; never locked across a probe or a store call.
     time: TimeHandle,
     status: Arc<TimeStatus>,
+    /// The development test-clock script the admitted `development_test_clock` sources read; none until one is
+    /// supplied (only by code or tests so far: there is no route or config key).
+    test_clock: Option<Script>,
 }
 
 impl<S: TimeStore, P: Probe> Sampler<S, P> {
@@ -171,7 +174,15 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
             generation: None,
             time,
             status,
+            test_clock: None,
         }
+    }
+
+    /// Supplies (or, with `None`, removes) the development test-clock script. It is read only for a
+    /// `development_test_clock` source the evaluator admitted.
+    #[cfg(test)]
+    pub(crate) fn set_test_clock(&mut self, script: Option<Script>) {
+        self.test_clock = script;
     }
 
     /// The handle the request path reads.
@@ -241,14 +252,46 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
                 }
             }
         }
+        // SEAM-06 OD-LK-08: only a test-clock source the evaluator admitted (an active development-mode epoch) is read;
+        // outside one the evaluator admitted none, so the script is never read and no reading is TestClock
+        let scripted: Vec<String> = self
+            .time
+            .lock()
+            .admitted()
+            .iter()
+            .filter(|s| s.kind == SourceKind::DevelopmentTestClock)
+            .map(|s| s.id.clone())
+            .collect();
+        for id in &scripted {
+            let reading = self
+                .test_clock
+                .as_ref()
+                .and_then(|script| script.sample(self.time.clock.as_ref()));
+            match reading {
+                Some(s) => {
+                    if self.time.lock().observe(id, s) {
+                        sampled = sampled.saturating_add(1);
+                    }
+                }
+                None => tracing::warn!(
+                    time.source = %id,
+                    script = self.test_clock.is_some(),
+                    "storage: development test clock not sampled (no script, or its reading is out of range)"
+                ),
+            }
+        }
         let now = self.time.clock.boottime_ns();
-        let qualified = self.time.lock().now_at(now);
+        let (qualified, test_clock) = {
+            let mut e = self.time.lock();
+            (e.now_at(now), e.test_clock())
+        };
         let frontier = self.frontier_step(&state.frontier, state.frontier_raw.as_deref(), now);
         self.status.set(status_line(
             &qualified,
             policy.generation,
             sampled,
-            nts.len(),
+            nts.len().saturating_add(scripted.len()),
+            test_clock,
             frontier,
         ));
         Duration::from_millis(u64::from(policy.sample_interval_ms))
@@ -262,7 +305,11 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
         now: u64,
     ) -> Option<i64> {
         // the evaluator is never locked across the store's CAS: the request path reads it meanwhile
-        let due = self.time.lock().qualifier_mut()?.frontier_due(now);
+        let (due, test_clock) = {
+            let mut e = self.time.lock();
+            let test_clock = e.test_clock();
+            (e.qualifier_mut()?.frontier_due(now), test_clock)
+        };
         if let Some(hwm) = due {
             let generation = stored
                 .as_ref()
@@ -272,7 +319,9 @@ impl<S: TimeStore, P: Probe> Sampler<S, P> {
                     hwm_lower_ms: hwm.as_millis(),
                     certified_by: self.node.as_bytes().to_vec(),
                     generation,
-                    test_clock: false,
+                    // SEAM-06 OD-LK-08: a frontier qualified with the test clock admitted is tagged (§3.15.6), so
+                    // production re-entry discards it and a production node never holds it as its rollback floor
+                    test_clock,
                 };
                 use nv_stx_cp_019_tikv_metadata::time_state::FrontierCas;
                 match self.store.cas(stored_raw, &new) {
@@ -338,12 +387,15 @@ fn params(p: &TimePolicy) -> TimePolicyParams {
     }
 }
 
-/// The STATUS form: `time=<state> policy_gen=<n> sampled=<ok>/<nts> frontier_ms=<ms|none>`.
+/// The STATUS form: `time=<state> policy_gen=<n> sampled=<ok>/<read> test_clock=<bool> frontier_ms=<ms|none>`, where
+/// `<read>` counts the `nts` sources and the admitted test-clock sources, and `test_clock` says whether the test clock
+/// is an admitted source (§3.15.6: every status record says so).
 fn status_line(
     q: &Result<QualifiedNow, TimeUnavailable>,
     generation: u64,
     sampled: usize,
     of: usize,
+    test_clock: bool,
     frontier: Option<i64>,
 ) -> String {
     let state = match q {
@@ -356,7 +408,9 @@ fn status_line(
         },
     };
     let frontier = frontier.map_or_else(|| "none".to_owned(), |f| f.to_string());
-    format!("time={state} policy_gen={generation} sampled={sampled}/{of} frontier_ms={frontier}")
+    format!(
+        "time={state} policy_gen={generation} sampled={sampled}/{of} test_clock={test_clock} frontier_ms={frontier}"
+    )
 }
 
 /// One source's NTS session: the exported keys, the cookies left and the NTP server.
