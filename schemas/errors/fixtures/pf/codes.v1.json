@@ -15,6 +15,7 @@
     "PF_FLUSH_FAILED": "0x0400000B device_lost reselect none",
     "PF_LENGTH_OVERFLOW": "0x0400000C limit_exceeded no none",
     "PF_IO": "0x0400000D device_lost reselect none",
-    "PF_REPAIR_NOT_NEEDED": "0x0400000E state_conflict no none"
+    "PF_REPAIR_NOT_NEEDED": "0x0400000E state_conflict no none",
+    "PF_BACKPRESSURE": "0x0400000F overloaded backoff none"
   }
 }

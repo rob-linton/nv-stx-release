@@ -9116,16 +9116,16 @@ async fn s412b_b_an_unwrap_refused_as_unavailable_is_unverifiable_never_scrub_ba
 /// Arm main red, 19 November 2026 (XO MAJOR, the adversary panel's hypothesis): a HEALTHY sealed data member whose
 /// read fails for the process, not the record (CP-014's `pf.read.open_emfile`: its segment's open hits the fd limit, as
 /// on the arm builder under a soft NOFILE of 1024), is unverifiable this pass, never `scrub_bad`: nothing is offered
-/// and no open is spent on it. The next pass is no finding either. (Its drive stays latched failed, S6.27 R2: CP-014
-/// maps `EMFILE` to `PF_IO`, a device-class code; reported to the XO separately, so the second pass's unverifiable count
-/// is not pinned here.)
+/// and no open is spent on it. Since the second MAJOR (CP-014 answers an open's EMFILE `PF_BACKPRESSURE`, never the
+/// device-class `PF_IO`): no drive latches and the node's writes are never stopped, the next pass reads member 2 and
+/// finds nothing, and a GET of member 2's bytes at the fd limit fails retryably (S3 503 SlowDown), rebuilding nothing.
 #[cfg(feature = "failpoints-pf")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_b_a_member_read_failing_at_the_fd_limit_is_unverifiable_never_scrub_bad() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
     use nv_stx_format::locator::decode_locator;
     use nv_stx_object_io::pipeline::repair::RepairQueue;
-    let (bed, md, _req, enc) = sealed_stripe("sb-emfile", 0xD9).await;
+    let (bed, md, req, enc) = sealed_stripe("sb-emfile", 0xD9).await;
     let seg = decode_locator(&stripe_member(&md, 2).placements[0].locator)
         .unwrap()
         .segment_id;
@@ -9149,13 +9149,39 @@ async fn s412b_b_a_member_read_failing_at_the_fd_limit_is_unverifiable_never_scr
         "(scrub_bad, unverifiable, queued, opens): an fd limit is no integrity finding; writes stopped: {}; {run:?}",
         bed.set.writes_stopped()
     );
+    assert!(!bed.set.writes_stopped(), "an fd limit fails no drive");
     let run = pass_without(&bed, &md, &reclaim, None).await;
     assert_eq!(
-        (run.scrub_bad, queue.len(), opener.calls()),
-        (0, 0, 0),
-        "the next pass: no finding; writes stopped: {}; {run:?}",
-        bed.set.writes_stopped()
+        (
+            run.scrub_bad,
+            run.scrub_unverifiable,
+            queue.len(),
+            opener.calls()
+        ),
+        (0, 0, 0, 0),
+        "the fds freed, the next pass reads member 2 and finds nothing: {run:?}"
     );
+
+    // a GET of member 2's bytes at the fd limit: retryable, never rebuilt or offered; once the fds free it reads exact
+    let get = engine(&bed, rows_copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    failpoints::arm(seg, Failpoint::ReadOpenEmfile, 1);
+    let (_, e) = read(
+        &get,
+        &req,
+        Some((2 * RS + 100, 2 * RS + 200)),
+        scopes_without(&bed.pools, &[]),
+    )
+    .await;
+    let left = failpoints::remaining(seg, Failpoint::ReadOpenEmfile);
+    failpoints::disarm(seg);
+    assert_eq!(left, 0, "the GET's read of member 2 hit the fd limit");
+    let e = e.expect("refused").into_error();
+    assert_eq!(e.code(), nv_stx_errors::pf::PF_BACKPRESSURE, "{e:?}");
+    let s3 = nv_stx_errors::map::s3::to_s3(&e, nv_stx_errors::map::s3::S3Resource::Object);
+    assert_eq!((s3.code, s3.http), ("SlowDown", 503));
+    assert!(!bed.set.writes_stopped());
+    reads_exact(&get, &req, &body(), &bed.pools, &[]).await;
 }
 
 /// S4.12b part (b), nv-stx7's R2 (and condition 6): sealed data members 1 and 2 are corrupt and the KMS answers the
