@@ -1762,7 +1762,7 @@ impl<S: ExecSource> ExecHost<S> {
         if !starts_product_window(count) {
             return;
         }
-        // SEAM-05 S6.29-P4d: once multi-node product one-sync is on, this multi-holder node's cross-node read barrier
+        // S6.29-P4d: once multi-node product one-sync is on, this multi-holder node's cross-node read barrier
         // needs its window: set before any return below that leaves none, so a windowless node refuses (fail closed).
         // S6.29-P4e: this is the one place that decides it, from `count` (membership when declared, else the catalog);
         // the prestart's reader-only BenchAck is unconditional on product (SKEW-STALE-READ, XO ruling 19 Nov), so a

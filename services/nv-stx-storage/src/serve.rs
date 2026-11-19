@@ -1073,7 +1073,7 @@ pub(crate) async fn product_prestart(
                     // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
                     ack.set_chained(cfg.object_meta_one_sync_chained);
                 }
-                // SEAM-05 S6.29-P4d (XO ruling 19 Nov): the reader-only BenchAck above is unconditional on product, the
+                // S6.29-P4d (XO ruling 19 Nov): the reader-only BenchAck above is unconditional on product, the
                 // superset of P4d's gated one; behind `bench_ack::product_read_gate` the exec start also requires a
                 // window (`BenchAck::require_window`), so a multi-holder node's reads wait on the other nodes' rows too
                 if let Some(ack) = &bench {

@@ -2013,7 +2013,7 @@ impl BenchAck {
                 if !self.wait_read_async(&r, bound).await {
                     return false;
                 }
-                // SEAM-05 S6.29-P4d: a multi-holder product node that should keep a window and has none refuses
+                // S6.29-P4d: a multi-holder product node that should keep a window and has none refuses
                 if self.windowless_refuses() {
                     return false;
                 }
@@ -2497,7 +2497,7 @@ pub(crate) fn cross_node_barrier_within(
     bucket: BucketId,
     bound: Duration,
 ) -> bool {
-    // SEAM-05 S6.29-P4d: a multi-holder product node that should keep a window and has none never passes. SKEW-STALE-READ
+    // S6.29-P4d: a multi-holder product node that should keep a window and has none never passes. SKEW-STALE-READ
     // (pilot review HIGH-1): a windowless product node's peer gate: while another member may hold one-sync acks no
     // window lists (or this node's membership is not judged), every Dispatch barrier refuses (a read, a DELETE, a
     // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's. Either alone refuses
