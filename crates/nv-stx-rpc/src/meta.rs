@@ -1,7 +1,8 @@
 //! The C2 META service's wire rules (SEAM-08 0.7 §3.20, §3.28 "META bodies"): methods 1 `ResolveRead`,
 //! 4 `LookupCredential`, 8 `ReadPolicyState`, 10 `ListObjects` (XO ruling R1, 6 November 2026), 11 `ListBuckets`,
-//! 12 `ListUploads` and 13 `ListParts`, and (S4.20 slice 1) 7 `AppendMeterCheckpoint` behind feature bit 14, whose
-//! bodies are SEAM-03's `md-lb-adapter.v1` messages.
+//! 12 `ListUploads` and 13 `ListParts`, (S4.20 slice 1) 7 `AppendMeterCheckpoint` and (S4.21 5b-2) 15
+//! `OwnMeterProducer`, both behind feature bit 14, whose bodies are SEAM-03's `md-lb-adapter.v1` messages, and
+//! (S6.23 M5a, bed only) 14 `ReadClusterMembership`.
 //!
 //! `nv-stx-rpc` is L1 and cannot depend on `nv-stx-metadata` (L2), where SEAM-03's prost mirror lives, so it carries
 //! each body as its encoded bytes. That is wire-identical to the embedded message. These checks are structural; the
@@ -42,6 +43,12 @@ pub mod method {
     /// it carries no `EnvelopeScope`. No feature bit: an older storage that does not serve it answers
     /// `METHOD_UNSUPPORTED`, and the lb then keeps its last view (none at first: it fails static).
     pub const READ_CLUSTER_MEMBERSHIP: u32 = 14;
+    /// `OwnMeterProducer` (S4.21 5b-2; the next free ID after main's 14 `ReadClusterMembership`, SEAM-08 owner
+    /// nv-stx, 17 November 2026): the calling lb's own SEAM-18 `LbRelay` producer, which storage mints and records the
+    /// first time it asks. Gated like method 7: feature bit 14 `meta.meter-checkpoint` negotiated and declared as
+    /// required (no new bit). Its envelope carries no `EnvelopeScope` (an infrastructure read, as `ReadTimeState`),
+    /// and its request may be zero bytes.
+    pub const OWN_METER_PRODUCER: u32 = 15;
 }
 
 /// `ReadClusterMembership` request carriage bound: the record's key (`<infrastructure> 22`, a few bytes).
@@ -92,6 +99,11 @@ pub const MAX_LIST_MULTIPART_ANSWER: usize = 48 * 1_024;
 pub const MAX_APPEND_METER_CHECKPOINT: usize = 60 * 1_024;
 /// `AppendMeterCheckpointAnswer` carriage bound: one oneof member of one varint (at most 11 bytes).
 pub const MAX_METER_ANSWER: usize = 64;
+/// `OwnMeterProducerRequest` carriage bound (S4.21 5b-2): the message has no field, so it is zero bytes; a peer's
+/// unknown fields are carried up to this bound and ignored by SEAM-03's decode.
+pub const MAX_OWN_METER_PRODUCER: usize = 64;
+/// `OwnMeterProducerAnswer` carriage bound: a 16-byte ID and two varints (at most 33 bytes).
+pub const MAX_OWN_METER_PRODUCER_ANSWER: usize = 64;
 
 /// A structurally valid META request: the method and its SEAM-03 body bytes, borrowed from the envelope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,6 +126,8 @@ pub enum MetaRequest<'a> {
     AppendMeterCheckpoint(&'a [u8]),
     /// META 14 (S6.23 M5a): the ClusterMembership key's bytes; the envelope carries no scope.
     ReadClusterMembership(&'a [u8]),
+    /// META 15 (S4.21 5b-2): `nvstx.md.lb.v1.OwnMeterProducerRequest`, encoded; may be empty.
+    OwnMeterProducer(&'a [u8]),
 }
 
 impl core::fmt::Debug for MetaRequest<'_> {
@@ -132,6 +146,7 @@ impl core::fmt::Debug for MetaRequest<'_> {
             MetaRequest::ReadClusterMembership(b) => {
                 write!(f, "ReadClusterMembership({} bytes)", b.len())
             }
+            MetaRequest::OwnMeterProducer(b) => write!(f, "OwnMeterProducer({} bytes)", b.len()),
         }
     }
 }
@@ -145,8 +160,9 @@ fn bounded(b: &[u8], max: usize, field: &'static str) -> Result<(), ExecError> {
 }
 
 /// Checks a META `REQUEST` envelope (§3.28 "META bodies"): the shared header checks, a supported method, its own
-/// non-empty and bounded body, no `ids.commit_id`, and bit 15 for method 8. EXEC envelopes go to
-/// [`exec::validate_envelope`].
+/// non-empty and bounded body, no `ids.commit_id`, bit 15 for method 8 and bit 14 for methods 7 and 15. Methods 14
+/// (S6.23 M5a) and 15 (S4.21 5b-2) carry no `EnvelopeScope` (a present one is refused), and method 15's body may be
+/// empty. EXEC envelopes go to [`exec::validate_envelope`].
 pub fn validate_meta_envelope(
     e: &proto::Envelope,
     negotiated: FeatureSet,
@@ -163,6 +179,7 @@ pub fn validate_meta_envelope(
                 | method::LIST_PARTS
                 | method::APPEND_METER_CHECKPOINT
                 | method::READ_CLUSTER_MEMBERSHIP
+                | method::OWN_METER_PRODUCER
         )
     {
         return Err(ExecError::MethodUnsupported {
@@ -172,7 +189,12 @@ pub fn validate_meta_envelope(
     }
     // S6.23 M5a: the membership read is an infrastructure read, bound to no namespace: its envelope carries no scope
     // (as SEAM-08's ReadTimeState), and every other header rule holds
-    let ids = if e.method == method::READ_CLUSTER_MEMBERSHIP {
+    // SEAM-08 INV-RPC-01: (S4.21 5b-2) method 15 reads only infrastructure records, so it binds no namespace either
+    let unscoped = matches!(
+        e.method,
+        method::READ_CLUSTER_MEMBERSHIP | method::OWN_METER_PRODUCER
+    );
+    let ids = if unscoped {
         exec::validate_header_unscoped(e, negotiated)?
     } else {
         exec::validate_header(e, negotiated)?.0
@@ -232,6 +254,22 @@ pub fn validate_meta_envelope(
             bounded(b, MAX_READ_CLUSTER_MEMBERSHIP, "read_cluster_membership")?;
             Ok(MetaRequest::ReadClusterMembership(b))
         }
+        (method::OWN_METER_PRODUCER, Some(Body::OwnMeterProducer(b))) => {
+            // SEAM-08 INV-RPC-05: (S4.21 5b-2) gated like method 7, on bit 14 negotiated and declared as required
+            let required = e.required.map(FeatureSet::from).unwrap_or_default();
+            if !negotiated.contains(Feature::META_METER_CHECKPOINT)
+                || !required.contains(Feature::META_METER_CHECKPOINT)
+            {
+                return Err(ExecError::RequiredFeatureUnknown);
+            }
+            // the message has no field: zero bytes is the request (the member's presence is what the oneof carries)
+            if b.len() > MAX_OWN_METER_PRODUCER {
+                return Err(ExecError::Length {
+                    field: "own_meter_producer",
+                });
+            }
+            Ok(MetaRequest::OwnMeterProducer(b))
+        }
         (_, None) => Err(ExecError::Missing { field: "body" }),
         _ => Err(ExecError::BodyMismatch),
     }
@@ -288,6 +326,11 @@ pub fn take_response_body(
         (method::READ_CLUSTER_MEMBERSHIP, Some(Body::ClusterMembership(_))) => {
             (MAX_CLUSTER_MEMBERSHIP_ANSWER, "cluster_membership", true)
         }
+        (method::OWN_METER_PRODUCER, Some(Body::OwnMeterProducerAnswer(_))) => (
+            MAX_OWN_METER_PRODUCER_ANSWER,
+            "own_meter_producer_answer",
+            false,
+        ),
         (_, None) => return Err(ExecError::Missing { field: "body" }),
         // A foreign body stays in place, untouched, and is refused.
         (_, Some(_)) => return Err(ExecError::BodyMismatch),
@@ -302,7 +345,8 @@ pub fn take_response_body(
             | Body::ListUploadsAnswer(b)
             | Body::ListPartsAnswer(b)
             | Body::AppendMeterCheckpointAnswer(b)
-            | Body::ClusterMembership(b),
+            | Body::ClusterMembership(b)
+            | Body::OwnMeterProducerAnswer(b),
         ) => Zeroizing::new(core::mem::take(b)),
         _ => return Err(ExecError::Missing { field: "body" }),
     };
