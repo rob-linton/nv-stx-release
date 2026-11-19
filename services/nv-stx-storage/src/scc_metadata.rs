@@ -145,6 +145,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_LIMITS_UPDATE,
         ),
+        // (S4.2-C) the System super-admin grant: a super administrator's, or the system root's single-use first one
+        // (CP-019 decides it on the locked System rows and the SystemFirstGrant marker), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE,
+        ),
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
@@ -1719,6 +1726,10 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             // (S4.2-B) admitted for CP-023 only (`allowed`); the super administrator is CP-019's in-transaction decision
             limits::OP_TENANT_LIMITS_UPDATE => self.tenant_limits_update(&id, request),
+            // (S4.2-C) admitted for CP-023 only (`allowed`); the grant is CP-019's in-transaction decision
+            system_role_binding::OP_SYSTEM_ROLE_BINDING_CREATE => {
+                self.system_role_binding_create(&id, request)
+            }
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             tenants::OP_TENANTS_GET | tenants::OP_TENANTS_LIST => self.tenant_read(&id, request),
@@ -1930,6 +1941,8 @@ mod tenant_users;
 mod tenant_namespaces;
 // S4.19 task 1 slice 2: a namespace's buckets, get and list
 mod namespace_buckets;
+// S4.2-C: the System super-admin grant
+mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare
