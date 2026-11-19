@@ -1655,3 +1655,7 @@ pub(crate) fn answer_records_read<D: ProviderOpsDeps>(
 
 #[cfg(test)]
 mod tests;
+
+// S4.20 P1b-3c2: these operations and the purpose-49 registration over the storage tests' in-memory store
+#[cfg(test)]
+pub(crate) mod mem_ops;

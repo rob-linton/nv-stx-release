@@ -328,6 +328,62 @@ fn the_metering_consumer_holds_the_trim_at_its_first_unread_evidence() {
     assert!(retained(&mem).is_empty());
 }
 
+/// S4.20 P1b-3c2 (XO, 19 November 2026; SEAM-25 INV-BIL-03, SEAM-03 §3.12): the trim holds `metering.evidence` until
+/// CP-023 acks it and trims it after. The consumer is registered by the product start's path (purpose 49, cursor 0 in
+/// every partition); five evidence events past the window are written; the trim takes none of them (DENY: held by
+/// `cp023.metering` at cursor 0). CP-023 then acks order 3 through the provider operation `outbox.consumer_ack`
+/// (purpose 47, the kernel's mint); the next trim takes orders 1..=3 and keeps 4 and 5, still held by the consumer
+/// (ALLOW, and PRESERVE past the ack).
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+#[test]
+fn s420_the_trim_holds_metering_evidence_until_cp023_acks_and_trims_it_after() {
+    use crate::scc_metadata::provider_records::mem_ops::{MemOps, OneNamespace, tick_request};
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    let c = ctx();
+    let mut ops = MemOps::new(&mem, OneNamespace::active(*c.scope()));
+    ops.register();
+    for o in 1..=5 {
+        event_of(&mem, o, OLD, EventClass::MeteringEvidence);
+    }
+    ops.set_head(P, 6);
+    // the other mandatory consumers are through all five, so only cp023.metering can hold them
+    cursor(&mem, SEALER, 5);
+    cursor(&mem, RECLAIM_CONSUMER, 5);
+    let held = || {
+        block_on(trim_outbox(
+            &mem,
+            &scope(&c),
+            P,
+            &MANDATORY_CONSUMERS,
+            &HELD,
+            crate::exec::audit_sealer::run_tests::bucket(),
+            NOW,
+            mint,
+        ))
+        .unwrap()
+    };
+    // DENY: nothing is trimmed past the registered cursor 0
+    assert_eq!(trim(&mem, &r, NOW), 0);
+    assert_eq!(retained(&mem), vec![1, 2, 3, 4, 5]);
+    let t = held();
+    assert_eq!((t.trimmed, t.held_by.as_deref()), (0, Some(METERING)));
+    // CP-023 acks order 3 through the provider operation
+    let a = ops.dispatch(&tick_request(
+        crate::scc_metadata::provider_records::OP_CONSUMER_ACK,
+        *c.scope(),
+        &serde_json::json!({"consumer": METERING, "partition": P, "order": 3}),
+    ));
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    // ALLOW: the acked events go, the rest stay held by the consumer
+    assert_eq!(trim(&mem, &r, NOW), 3);
+    assert_eq!(retained(&mem), vec![4, 5]);
+    let t = held();
+    assert_eq!((t.trimmed, t.held_by.as_deref()), (0, Some(METERING)));
+}
+
 /// WP-D3-02 task 2 PRESERVE: a partition with no metering evidence trims as before, though `cp023.metering` has no
 /// row (it never holds another class), and the other consumers still hold their events.
 #[test]

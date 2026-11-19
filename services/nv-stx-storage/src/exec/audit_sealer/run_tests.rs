@@ -639,9 +639,11 @@ impl GuardedTxn for MemTxn<'_> {
     {
         let got = (|| {
             check_scan_limit(limit)?;
-            // S6.25 (F) D3: the purpose's family gate, as CP-019 asks it
-            self.gate.scan_of::<R>()?;
+            // S6.25 (F) D3: the purpose's family gate, as CP-019 asks it; (S4.20 P1b-3c2) in TikvTxn::scan's order, the
+            // bounds under this scope first and the gate with them (`scan_range`), so a purpose whose range reads are
+            // bounded (ProviderOwnedRead, BindingAdmin) is judged on its bounds, as on TiKV
             let b = r.bounds(&self.scope)?;
+            self.gate.scan_range::<R>(&b)?;
             let rows = self.mem.rows.lock().unwrap();
             rows.range(b.start..b.end)
                 .take(usize::try_from(limit).unwrap())

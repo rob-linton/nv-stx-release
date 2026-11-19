@@ -1988,8 +1988,9 @@ mod system_role_binding;
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
-// S4.20 P1b-1: the generic provider operations (consumer read and ack, provider-owned records commit)
-mod provider_records;
+// S4.20 P1b-1: the generic provider operations (consumer read and ack, provider-owned records commit); crate-visible
+// since P1b-3c2 for the trim-after-ack and intake end-to-end tests (`provider_records::mem_ops`)
+pub(crate) mod provider_records;
 // S4.20 P1b-2a: the product start's registration of the pinned outbox consumer (purpose 49)
 pub(crate) mod consumer_register;
 
