@@ -464,6 +464,9 @@ const SCENARIO_VALUE_FLAGS: &[&str] = &[
     "--var",
     "--probes",
     "--fault-controller",
+    "--nvstxctl",
+    // taken out with its value before this check (`scenario_cmd`): its value is nv-stxctl's, never this command's
+    "--nvstxctl-arg",
 ];
 /// `scenario run`'s flags that take no value.
 const SCENARIO_SWITCHES: &[&str] = &["--dry-run-faults"];
@@ -765,6 +768,9 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      nv-stx-scenarios scenario run <scenario.toml> --actor <name>=<ip:port>,<sni>,<0600 creds file>,<bucket>... \
      --ca <ca.pem> --out <dir> [same options]  (one --actor per declared [[actor]]; never with --endpoint, --host, \
      --creds or --bucket)\n       \
+     nv-stx-scenarios scenario run <scenario.toml> --ca <ca.pem> --out <dir> --mgmt ... [same options]  (a scenario \
+     with no S3 step: no --endpoint or --actor binds no S3 endpoint, and --host, --creds, --bucket and --region are \
+     then refused as unused; its [health] lists mgmt-endpoint-reachable, never s3-endpoint-reachable)\n       \
      mgmt steps add [--mgmt <https://host[:port]>,<0600 token file>] (no [[actor]]) or \
      [--mgmt-actor <name>=<https://host[:port]>,<0600 token file>]... (with [[actor]]), under the same --ca, and \
      [--var <name>=<value>]...\n       \
@@ -774,6 +780,9 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      `<path> status|<action> <controller> <target>` (argv, no shell, bounded by --step-timeout-s); \
      [--dry-run-faults] runs every precheck and fires nothing (the run is then HarnessFailure, never Pass, and its \
      record is labelled fault-dry-run)\n       \
+     ctl steps (class = \"tier-b\") need --nvstxctl <path> and take [--nvstxctl-arg <arg>]... (nv-stxctl's target \
+     and session, e.g. --nvstxctl-arg --profile --nvstxctl-arg <name>), run as `<path> <words> <nvstxctl-args> \
+     <step args>` (argv, no shell, stdin closed, bounded by --step-timeout-s; arguments never recorded)\n       \
      any other argument is refused before anything runs (exit 2)";
 
 /// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
@@ -787,7 +796,14 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
 /// printed. `--var <name>=<value>` seeds a placeholder. A tier-B scenario's `fault` steps (WP-D4-02 task 3) go to the
 /// external lab fault controller of `--fault-controller <path>`, required when the scenario has a fault step and
 /// refused when it has none; `--dry-run-faults` (only with it) runs the prechecks and fires nothing, and such a run
-/// exits 3, never 0 (`scenario::run` module docs).
+/// exits 3, never 0 (`scenario::run` module docs). Its `ctl` steps run the nv-stxctl of `--nvstxctl <path>`, required
+/// when the scenario has a ctl step and refused when it has none, with every `--nvstxctl-arg <arg>` (only with it):
+/// those pairs are taken out of the argv before any other flag is read, so a bound `--endpoint` or `--ca` is never
+/// read as this command's own. A scenario with no S3 step (only `mgmt`, `ctl`, `fault` and `wait`) needs no S3
+/// binding: given `--endpoint` (or `--actor`) it is bound and probed exactly as for any scenario; given neither, the run
+/// has no S3 endpoint (`run::run_mgmt_only`) and `--host`, `--creds`, `--bucket` and `--region` are refused as unused
+/// (exit 2). A listed health probe with no endpoint bound for it (`s3-endpoint-reachable` without the S3 binding,
+/// `mgmt-endpoint-reachable` without `--mgmt`/`--mgmt-actor`) is a usage error (`run::check_probes`); nothing runs.
 fn scenario_cmd(args: &[String]) -> ExitCode {
     use nv_stx_scenarios::mgmt;
     use nv_stx_scenarios::s3load::tls;
@@ -798,6 +814,21 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
         eprintln!("nv-stx-scenarios scenario: {e}\nusage: {SCENARIO_USAGE}");
         ExitCode::from(2)
     };
+    // WP-D4-02 task 3: nv-stxctl's bound arguments, out of the argv first (their values may be this command's flags)
+    let mut nvstxctl_args = Vec::new();
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--nvstxctl-arg" {
+            match it.next() {
+                Some(v) => nvstxctl_args.push(v.clone()),
+                None => return usage("--nvstxctl-arg needs a value"),
+            }
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let args = &rest[..];
     let (Some("run"), Some(path)) = (
         args.get(2).map(String::as_str),
         args.get(3).filter(|p| !p.starts_with("--")),
@@ -810,10 +841,12 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
     if let Some(e) = scenario_args_refusal(&args[4..]) {
         return usage(&e);
     }
-    /// The single endpoint, or one per declared `[[actor]]`.
+    /// The single endpoint, one per declared `[[actor]]`, or none (a scenario with no S3 step, run without
+    /// `--endpoint` and `--actor`).
     enum Bound {
         Single(run::Endpoint),
         Actors(Vec<run::ActorEndpoint>),
+        None,
     }
     let parsed = (|| -> Result<(Scenario, Bound, run::Options, PathBuf), String> {
         let sc = Scenario::load(&PathBuf::from(path))?;
@@ -838,7 +871,21 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             .filter(|(_, a)| *a == "--actor")
             .map(|(i, _)| args.get(i + 1).ok_or("--actor needs a value"))
             .collect::<Result<_, _>>()?;
-        let bound = if actor_args.is_empty() {
+        // WP-D4-02 task 3: a scenario with no S3 step needs no S3 binding; without --endpoint and --actor it runs
+        // with none, and the S3 binding's other flags are refused as unused (they would bind nothing)
+        let no_s3 =
+            !sc.has_s3_step() && actor_args.is_empty() && !args.iter().any(|a| a == "--endpoint");
+        let bound = if no_s3 {
+            if let Some(f) = ["--host", "--creds", "--bucket", "--region"]
+                .into_iter()
+                .find(|f| args.iter().any(|a| a == f))
+            {
+                return Err(format!(
+                    "{f} is unused: the scenario has no S3 step and no --endpoint is given (refused, nothing ran)"
+                ));
+            }
+            Bound::None
+        } else if actor_args.is_empty() {
             if !sc.actors.is_empty() {
                 return Err(
                     "the scenario declares [[actor]]: bind each one with --actor".to_owned(),
@@ -979,6 +1026,8 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             });
         }
         run::check_mgmt(&sc, mgmt_bound.iter().map(|m| m.actor.as_deref()))?;
+        // a listed probe with no endpoint bound for it is a usage error: nothing runs
+        run::check_probes(&sc, !matches!(bound, Bound::None), &mgmt_bound)?;
         let mut vars = std::collections::BTreeMap::new();
         for v in all("--var")? {
             let (name, value) = v
@@ -1037,6 +1086,36 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                 Some(p)
             }
         };
+        // WP-D4-02 task 3: nv-stxctl, bound only where the scenario has ctl steps
+        let has_ctl = sc
+            .steps
+            .iter()
+            .any(|s| s.op == nv_stx_scenarios::scenario::Op::Ctl);
+        let nvstxctl = match arg(args, "--nvstxctl") {
+            None if has_ctl => {
+                return Err(
+                    "the scenario has ctl steps: bind nv-stxctl with --nvstxctl <path>".to_owned(),
+                );
+            }
+            None if !nvstxctl_args.is_empty() => {
+                return Err("--nvstxctl-arg needs --nvstxctl <path>".to_owned());
+            }
+            None => None,
+            Some(_) if !has_ctl => {
+                return Err(
+                    "--nvstxctl: the scenario has no ctl step (class = \"tier-b\" only)".to_owned(),
+                );
+            }
+            Some(p) => {
+                use std::os::unix::fs::PermissionsExt;
+                let p = PathBuf::from(p);
+                let meta = std::fs::metadata(&p).map_err(|e| format!("--nvstxctl: {e}"))?;
+                if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                    return Err("--nvstxctl: not an executable file".to_owned());
+                }
+                Some(p)
+            }
+        };
         let opts = run::Options {
             level,
             source_revision,
@@ -1047,6 +1126,8 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             host_probes,
             fault_controller,
             dry_run_faults,
+            nvstxctl,
+            nvstxctl_args: nvstxctl_args.clone(),
         };
         let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
         Ok((sc, bound, opts, out))
@@ -1065,6 +1146,10 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
     let o = match &bound {
         Bound::Single(ep) => rt.block_on(run::run(&sc, ep, &opts)),
         Bound::Actors(actors) => match rt.block_on(run::run_actors(&sc, actors, &opts)) {
+            Ok(o) => o,
+            Err(e) => return usage(&e),
+        },
+        Bound::None => match rt.block_on(run::run_mgmt_only(&sc, &opts)) {
             Ok(o) => o,
             Err(e) => return usage(&e),
         },

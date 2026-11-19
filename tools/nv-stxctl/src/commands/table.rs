@@ -1848,6 +1848,24 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A session card's development state snapshot, relayed from the card.",
     ),
     console(
+        "console.dev.sessions.dumps.capture",
+        &["console", "dev", "sessions", "dumps", "capture"],
+        &[D("dev.sessions.cards.dumps.create")],
+        &[
+            DS,
+            Arg::pos("node_id"),
+            Arg::req("--installation", "installation_id"),
+        ],
+        "Captures a controlled core dump of an installation's provider process on a session card.",
+    ),
+    console(
+        "console.dev.sessions.dumps.list",
+        &["console", "dev", "sessions", "dumps", "list"],
+        &[D("dev.sessions.cards.dumps.list")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's controlled dumps, relayed from the card.",
+    ),
+    console(
         "console.dev.sessions.processes",
         &["console", "dev", "sessions", "processes"],
         &[D("dev.sessions.cards.processes.get")],
@@ -2442,7 +2460,7 @@ pub(crate) const VALUES: &[Value] = &[
     v("profile", "a profile name", "lab"),
     v(
         "profile_install",
-        "<sha256:…>=<instance>: a pinned release and its provider instance",
+        "<sha256:…>[=<instance>]: a pinned release and, for a provider, its instance (a plugin names none)",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff=cp-024",
     ),
     v(
@@ -2654,6 +2672,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("operations.get", "Operation"),
     ("search.query", "SearchPage"),
     ("namespaces.buckets.metadata_indexes.list", "IndexList"),
+    (
+        "namespaces.buckets.plugin_bindings.create",
+        "PluginBindingCreated",
+    ),
     ("namespaces.buckets.version_counts.get", "VersionCounts"),
     (
         "namespaces.security_profile.update",
@@ -2678,6 +2700,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.usage.get", "UsageView"),
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
+    (
+        "tenants.plugin_installations.create",
+        "TenantInstallationCreated",
+    ),
     ("tenants.usage.get", "UsageView"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
@@ -2691,6 +2717,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.membership.members.remove",
         "MembershipMemberChanged",
     ),
+    ("system.role_bindings.create", "RoleBindingView"),
 ];
 
 /// A value form.
