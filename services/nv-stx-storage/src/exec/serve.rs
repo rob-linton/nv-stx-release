@@ -7558,7 +7558,8 @@ pub(super) fn complete_gated_with<R>(
             // WP-D2-03 task 3 (b): the Complete's receipt binds the ordered parts' digest, through the same release
             // decision as a PUT's (a missing or not-clean receipt publishes nothing)
             Some((req.generation, c.parts_digest)),
-            // a Complete has no earlier gate: a bucket bound to put.admit, put.inspect or part-ready refuses its create
+            // a Complete runs no earlier gate here: a bucket bound to put.admit, put.inspect or part-ready refuses the
+            // create (an upload created before such a binding is not covered yet)
             &[],
         )
         .map_err(|(_, code)| NvStxError::builder(code).build())
