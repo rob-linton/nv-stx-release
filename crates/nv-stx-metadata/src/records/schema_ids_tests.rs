@@ -29,6 +29,7 @@ const BODIES: &[(&str, u16)] = bodies![
     backup::BackupCoverage,
     backup::BackupKeyDependency,
     backup_policy::BackupPolicy,
+    binding_state::BindingStateValue,
     bucket_limits::BucketLimitsDocument,
     cluster_bootstrap::ClusterBootstrap,
     system_first_grant::SystemFirstGrant,
@@ -204,4 +205,7 @@ fn every_schema_id_is_unique() {
     // infrastructure DeleteMarkFloor 0x24 body
     assert_eq!(by_id.get(&0x0348), Some(&vec!["UnstampedDeleteMark"]));
     assert_eq!(by_id.get(&0x0349), Some(&vec!["DeleteMarkFloor"]));
+    // S85 (nv-stx5's SEAM-03 ruling of 19 November 2026; 0x034A is HeldKeyMarker's): 0x034B is the namespace
+    // BindingState 0x85 value body
+    assert_eq!(by_id.get(&0x034B), Some(&vec!["BindingStateValue"]));
 }

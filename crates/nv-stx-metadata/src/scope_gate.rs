@@ -172,6 +172,14 @@
 //! operation, every other family and every other domain is refused. It is the one restricted purpose a read snapshot
 //! serves (`authority::snapshot_scope`); the snapshot's reads check this same table (`authority::snapshot_key`,
 //! `snapshot_range`, and the census pages' `directory_census_range` and `staging_lease_range`).
+//!
+//! (S85; SEAM-03 owner nv-stx5's ruling of 19 November 2026) [`ScopePurpose::BindingState`] serves one plugin binding's
+//! private state call: its own binding's BindingState `0x85` rows (`header ‖ 0x85 ‖ binding_id ‖ …`) by point get and
+//! by a write that is insert-if-absent or a compare-and-set at a revision (no plain put, no range read, no delete), and
+//! its own binding's PluginBinding `0x80` rows in its bucket (`header ‖ 0x80 ‖ bucket_id ‖ binding_id ‖ …`) by point get
+//! and by a range read that starts at that binding and ends inside the bucket's prefix, for the Active check. Every
+//! other family, binding, bucket and namespace, every marker (the scope is self-marked), the unchecked operations and
+//! any call past the scope's deadline are refused.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -184,6 +192,7 @@ use crate::authority::BACKUP_KIND_POLICY;
 use crate::authority::BucketRecordKey;
 use crate::authority::FAMILY_ADMIN_IDEMPOTENCY;
 use crate::authority::FAMILY_BACKUP_RECORD;
+use crate::authority::FAMILY_BINDING_STATE;
 use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
 use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
@@ -287,6 +296,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::AdminAuditSeal
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::BindingAdmin
+            | ScopePurpose::BindingState
             | ScopePurpose::ClusterAccountLookup
             | ScopePurpose::ClusterBootstrap
             | ScopePurpose::ClusterSessionIssue
@@ -675,6 +685,13 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S85, nv-stx5's ruling of 19 November 2026) the binding's own 0x85 rows by point get and
+        // write (narrowed by `ScopeGate::put` to insert-if-absent or compare-and-set; no range read, no delete), and its
+        // own 0x80 rows read only for the Active check; `ScopeGate` pins each key to the scope's binding and bucket
+        ScopePurpose::BindingState => matches!(
+            (family, op),
+            (FAMILY_BINDING_STATE, Get | Put) | (FAMILY_PLUGIN_BINDING, Get | Scan)
+        ),
         _ => true,
     }
 }
@@ -720,8 +737,12 @@ pub struct ScopeGate {
     /// `BindingAdmin` (nv-stx5's item 3): the scope tenant's TenantInstallation `0x07` key prefix
     /// (`01 20 01 ‖ tenant ‖ 07`); a key is admitted only as that prefix and one 16-byte `install_id`.
     installations: Option<Vec<u8>>,
+    /// `BindingState` (S85): the key prefix of the scope binding's `0x85` rows (`header ‖ 0x85 ‖ binding_id`), of its
+    /// `0x80` rows (`header ‖ 0x80 ‖ bucket_id ‖ binding_id`), and of its bucket's `0x80` rows (`header ‖ 0x80 ‖
+    /// bucket_id`, a range read's outer bound); `None` for every other purpose, and for a scope that names no binding.
+    state: Option<StatePrefixes>,
     /// `BindingAdmin` (nv-stx5's condition 5): the scope's deadline, checked at every gate call; `None` for every other
-    /// purpose (their transactions check the deadline as before).
+    /// purpose (their transactions check the deadline as before). (S85) `BindingState` too.
     deadline: Option<nv_stx_errors::Deadline>,
     /// `ClusterBootstrap` under a grant that carries the latched tenant (P9 9b-3): that tenant's administrative header
     /// (`01 20 01 ‖ tenant`), the one header its TenantRecord `0x01` and root Principal `0x04` keys may have.
@@ -756,6 +777,51 @@ pub struct ScopeGate {
 
 /// A `0x28` row a revoke read: its value and revision (`None`: absent).
 type SessionSeen = Option<(ClusterSessionRecord, u64)>;
+
+/// (S85) A `BindingState` gate's key prefixes, each built from the verified scope alone.
+#[derive(Debug)]
+struct StatePrefixes {
+    /// `header ‖ 0x85 ‖ binding_id`: the binding's own state rows.
+    state: Vec<u8>,
+    /// `header ‖ 0x80 ‖ bucket_id ‖ binding_id`: the binding's own generations in its bucket.
+    binding: Vec<u8>,
+    /// `header ‖ 0x80 ‖ bucket_id`: the bucket's binding rows, a range read's outer bound.
+    bucket: Vec<u8>,
+}
+
+impl StatePrefixes {
+    /// The prefixes of `scope`'s binding under `header`; `None` for any other purpose or a scope without a bucket or
+    /// binding (no product constructor builds one), which then reaches no row.
+    fn of(scope: &MetadataScope, header: &[u8]) -> Option<Self> {
+        let (bucket, binding) = (scope.binding_bucket()?, scope.state_binding()?);
+        if scope.purpose() != ScopePurpose::BindingState || header.is_empty() {
+            return None;
+        }
+        let mut state = header.to_vec();
+        state.push(FAMILY_BINDING_STATE);
+        state.extend_from_slice(binding.as_bytes());
+        let mut b = header.to_vec();
+        b.push(FAMILY_PLUGIN_BINDING);
+        b.extend_from_slice(bucket.as_bytes());
+        let mut own = b.clone();
+        own.extend_from_slice(binding.as_bytes());
+        Some(Self {
+            state,
+            binding: own,
+            bucket: b,
+        })
+    }
+
+    /// Whether `key` of `family` is one of the binding's own rows: under its prefix, with a tuple after it.
+    fn owns(&self, family: u8, key: &[u8]) -> bool {
+        let p = match family {
+            FAMILY_BINDING_STATE => &self.state,
+            FAMILY_PLUGIN_BINDING => &self.binding,
+            _ => return false,
+        };
+        key.len() > p.len() && key.starts_with(p)
+    }
+}
 
 /// An administrative key header (`01 20 scope [tenant]`): a family key under `scope` less its family byte.
 fn admin_header(scope: AdminScope) -> Result<Vec<u8>, MdError> {
@@ -976,9 +1042,13 @@ impl ScopeGate {
             ),
             _ => None,
         };
+        // SEAM-03 INV-MD-02: (S85) the binding's own rows only, built from the verified scope alone
+        let state = StatePrefixes::of(scope, &header);
         let deadline = matches!(
             scope.purpose(),
-            ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+            ScopePurpose::BindingAdmin
+                | ScopePurpose::InstallationAdmin
+                | ScopePurpose::BindingState
         )
         .then(|| scope.deadline());
         // SEAM-03 INV-MD-02: (S4.19 PR-A, /usage owners[]) a namespace target's LimitsAdmin scope may point-get any
@@ -1081,6 +1151,7 @@ impl ScopeGate {
             profile_admin,
             binding,
             installations,
+            state,
             deadline,
             boot_tenant_header,
             bindings: Vec::new(),
@@ -1253,6 +1324,12 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        // SEAM-03 INV-MD-02: (S85, nv-stx5's ruling) a BindingState scope names only its own binding's 0x85 rows and its
+        // own binding's 0x80 rows in its bucket; another binding's, bucket's or namespace's key is refused
+        if self.purpose == ScopePurpose::BindingState {
+            let own = self.state.as_ref().is_some_and(|s| s.owns(family, key));
+            return if own { Ok(()) } else { Err(violation()) };
         }
         // SEAM-03 INV-MD-02: (S4.2-C) the System grant names exactly one System 0x06 row per key, its actor's or its
         // subject's system-home 0x04, the first-grant marker, one of its own actor's 0x0B rows, and one 0x20/0x21/0x22
@@ -1509,8 +1586,11 @@ impl ScopeGate {
     /// `MD_SCOPE_VIOLATION` outside the purpose's set.
     pub fn scan(&self, family: u8) -> Result<(), MdError> {
         // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read is bounded to its bucket: only `scan_range` sees
-        // the bounds, so every named range read is refused
-        if self.purpose == ScopePurpose::BindingAdmin {
+        // the bounds, so every named range read is refused; (S85) a BindingState range read likewise
+        if matches!(
+            self.purpose,
+            ScopePurpose::BindingAdmin | ScopePurpose::BindingState
+        ) {
             return Err(violation());
         }
         self.admit(DomainClass::Namespace, family, FamilyOp::Scan)
@@ -1524,8 +1604,11 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: a grant scope range-reads only the ruled families, through `scan` as through the named reads
     pub fn scan_of<R: Record>(&self) -> Result<(), MdError> {
         // SEAM-03 INV-MD-02: (S2.7 task 3) a BindingAdmin range read needs its bounds checked (`scan_range`); a
-        // transaction that asks without them is refused, never widened to the namespace
-        if self.purpose == ScopePurpose::BindingAdmin {
+        // transaction that asks without them is refused, never widened to the namespace; (S85) BindingState likewise
+        if matches!(
+            self.purpose,
+            ScopePurpose::BindingAdmin | ScopePurpose::BindingState
+        ) {
             return Err(violation());
         }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
@@ -1562,6 +1645,22 @@ impl ScopeGate {
             if R::FAMILY != FAMILY_PLUGIN_BINDING
                 || !range.start.starts_with(prefix.as_slice())
                 || range.end.as_slice() > end.as_slice()
+            {
+                return Err(violation());
+            }
+            return Ok(());
+        }
+        if self.purpose == ScopePurpose::BindingState {
+            // SEAM-03 INV-MD-07: (S85) the Active check's range starts at the scope's own binding and ends inside its
+            // bucket's 0x80 prefix: never another bucket's rows, never a range that starts at another binding
+            let Some(s) = &self.state else {
+                return Err(violation());
+            };
+            let end = crate::key::strinc(&s.bucket)?;
+            if R::FAMILY != FAMILY_PLUGIN_BINDING
+                || !range.start.starts_with(s.binding.as_slice())
+                || range.end.as_slice() > end.as_slice()
+                || range.start >= range.end
             {
                 return Err(violation());
             }
@@ -1655,6 +1754,11 @@ impl ScopeGate {
         // SEAM-03 INV-MD-16: (S5.8 slice 2, nv-stx5's ruling (D)) a group is written only by compare-and-put: created
         // expected absent, replaced at the revision this transaction read; never a plain put
         if self.purpose == ScopePurpose::IngressGroupsWrite && expected.is_none() {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-16: (S85, nv-stx5's ruling) a state value is created expected absent or replaced by a
+        // compare-and-set at the revision the call read; never a plain put (the version is the record revision)
+        if self.purpose == ScopePurpose::BindingState && expected.is_none() {
             return Err(violation());
         }
         // SEAM-03 INV-MD-16: (S4.21 cluster logout, nv-stx5's conditions 1 and 2 and nv-stx7's condition 2 of 16
@@ -1902,6 +2006,8 @@ impl ScopeGate {
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
             | ScopePurpose::BindingAdmin
+            // (S85) self-marked by its per-call CommitId, as BindingAdmin
+            | ScopePurpose::BindingState
             // (S1.18 issuer) the lookup writes nothing; the issue's commit is self-marked (its scope's CommitId), as the
             // bootstrap latch's: a standalone 0x16 needs a namespace header the administrative system scope lacks
             | ScopePurpose::ClusterAccountLookup
