@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::exec::jobs::test_audit_node;
 use nv_stx_errors::md;
 use nv_stx_kernel::authority::LiveNamespace;
 use nv_stx_metadata::authority::{BucketRecordKey, ObjectVersionKey, RecordKey};
@@ -517,7 +518,7 @@ fn s625f_condition_3_a_job_under_the_grant_equals_one_under_a_live_context() {
                 .await
                 .unwrap();
             assert_eq!(
-                jobs.finish(mem, s, bucket(), &lease, Finish::Done)
+                jobs.finish(mem, s, bucket(), &lease, Finish::Done, test_audit_node())
                     .await
                     .unwrap(),
                 JobState::Succeeded
@@ -544,6 +545,102 @@ fn s625f_condition_3_a_job_under_the_grant_equals_one_under_a_live_context() {
     );
     let under_ctx = run(&live_ctx, &scope(&ctx()));
     assert_eq!(under_grant, under_ctx);
+}
+
+/// S3.7 task 4a (rulings of 18 November 2026: SEAM-03 nv-stx5, SEAM-14 nv-stx7, SEAM-18 nv-stx3), through the gated
+/// double. ALLOW: a job ended under a page's `FeedDelivery` scope (the grant) by `finish` done, `finish` refused or
+/// `cancel` commits with exactly one `ext.job.finished` event in partition 0, by the system actor `storage`, sourced at
+/// the given node, naming that job and its outcome (the refusal's code for a dead-letter). DENY: the same finish or
+/// cancel run again is refused and writes no second event.
+#[test]
+fn s37_4a_a_job_ended_under_the_grant_writes_one_audit_event_and_a_rerun_none() {
+    use nv_stx_telemetry::audit::proto::{
+        ExtJobOutcome, actor::Actor, audit_details::Details, audit_source::Source,
+    };
+    fn now() -> u64 {
+        90_000_000
+    }
+    let g = grant();
+    let node = test_audit_node();
+    for case in 0..3u8 {
+        let mem = Mem::default();
+        let s = delivery_scope(
+            &live(ns(), Some(live_ns(1))),
+            &local(),
+            &g,
+            CONSUMER,
+            deadline(),
+        )
+        .unwrap();
+        let jobs = Jobs::with_holder([0xA1; 16], now);
+        let input = JobInput {
+            binding: None,
+            hook: "object.committed",
+            partition: P,
+            order: 1,
+            commit_id: Some([0x33; 16]),
+            idempotency: [0x5A + case; 32],
+        };
+        let job = block_on(async {
+            let job = jobs.enqueue(&mem, &s, bucket(), input).await.unwrap();
+            let lease = jobs.claim(&mem, &s, bucket(), job).await.unwrap();
+            jobs.heartbeat(&mem, &s, bucket(), &lease).await.unwrap();
+            match case {
+                0 => {
+                    jobs.finish(&mem, &s, bucket(), &lease, Finish::Done, node)
+                        .await
+                        .unwrap();
+                    let again = jobs.finish(&mem, &s, bucket(), &lease, Finish::Done, node);
+                    assert!(again.await.is_err(), "a re-run finish is refused");
+                }
+                1 => {
+                    let how = || Finish::Refused("EXT_HOOK_DENIED");
+                    jobs.finish(&mem, &s, bucket(), &lease, how(), node)
+                        .await
+                        .unwrap();
+                    let again = jobs.finish(&mem, &s, bucket(), &lease, how(), node);
+                    assert!(again.await.is_err(), "a re-run finish is refused");
+                }
+                _ => {
+                    jobs.cancel(&mem, &s, bucket(), job, node).await.unwrap();
+                    let again = jobs.cancel(&mem, &s, bucket(), job, node);
+                    assert!(again.await.is_err(), "a second cancel is refused");
+                }
+            }
+            job
+        });
+        let audits: Vec<(u16, Vec<u8>)> = mem
+            .outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (_, e))| e.r#type == event_type(EventClass::AuditRequired))
+            .map(|(&(p, _), (_, e))| (p, e.data.clone()))
+            .collect();
+        assert_eq!(audits.len(), 1, "case {case}: one event per job end");
+        assert_eq!(audits[0].0, 0, "partition 0");
+        let d = nv_stx_telemetry::audit::decode(&audits[0].1).unwrap();
+        let ev = d.event();
+        assert!(matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(Actor::System(a)) if a.service == "storage"
+        ));
+        assert!(matches!(
+            ev.source.as_ref().and_then(|x| x.source.as_ref()),
+            Some(Source::Live(l)) if l.node_id == node.0.as_bytes().to_vec()
+        ));
+        let Some(Details::ExtJobFinished(x)) = ev.details.as_ref().and_then(|x| x.details.clone())
+        else {
+            panic!("case {case}: not ext.job.finished");
+        };
+        assert_eq!(x.job_id, job.as_bytes().to_vec());
+        let want = match case {
+            0 => (ExtJobOutcome::Succeeded as i32, ""),
+            1 => (ExtJobOutcome::DeadLetter as i32, "EXT_HOOK_DENIED"),
+            _ => (ExtJobOutcome::Cancelled as i32, ""),
+        };
+        assert_eq!((x.outcome, x.outcome_code.as_str()), want, "case {case}");
+    }
 }
 
 /// The bucket the delivered events name, and its record's name.
@@ -846,11 +943,7 @@ fn s625f_acceptance_an_idle_namespaces_two_sync_event_is_delivered_once_after_re
         Some(nv_stx_metadata::records::job::JobState::Succeeded)
     );
     assert_eq!(acked(&mem), 1);
-    assert_eq!(
-        mem.outbox.lock().unwrap().len(),
-        1,
-        "no new event: no commit"
-    );
+    only_the_job_audit_added(&mem, 1);
     // a further restart: nothing is owed, nothing is redelivered, no job is added
     let (again, seen) = feed(Some(steady()));
     again.scan_idle(&[ns()]);
@@ -908,11 +1001,26 @@ fn delivered_once(mem: &Mem, seen: &Seen, acked_at: u64, events: usize) {
     assert_eq!(j.len(), 1, "one job");
     assert_eq!(j[0].job_state(), Some(JobState::Succeeded));
     assert_eq!(acked(mem), acked_at);
-    assert_eq!(
-        mem.outbox.lock().unwrap().len(),
-        events,
-        "no new event: no commit"
-    );
+    only_the_job_audit_added(mem, events);
+}
+
+/// (S3.7 task 4a; rulings of 18 November 2026) The one event a delivery under the grant adds: its finished job's
+/// `ext.job.finished` audit event in partition 0. Nothing else is emitted (no publication, no other class or kind).
+fn only_the_job_audit_added(mem: &Mem, events: usize) {
+    let outbox = mem.outbox.lock().unwrap();
+    let audits: Vec<&OutboxEvent> = outbox
+        .values()
+        .map(|(_, e)| e)
+        .filter(|e| {
+            e.r#type == event_type(EventClass::AuditRequired)
+                && nv_stx_telemetry::audit::decode(&e.data).is_ok_and(|d| {
+                    d.event().kind_code == nv_stx_telemetry::audit::kinds::EXT_JOB_FINISHED
+                })
+        })
+        .collect();
+    assert_eq!(audits.len(), 1, "one ext.job.finished for the finished job");
+    assert_eq!(audits[0].partition, 0, "in partition 0");
+    assert_eq!(outbox.len(), events + 1, "no other new event");
 }
 
 /// S3.4 G1 ALLOW (INV-MD-30, at least once): the namespace's first live-view read (its mint's) fails, so no grant and

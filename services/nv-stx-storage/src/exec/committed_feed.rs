@@ -99,7 +99,7 @@ use nv_stx_types::scope::NamespaceScope;
 use super::binding_gate::{Bound, JOB_REQUESTED, OBJECT_COMMITTED, Plan, committed_plan_in};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
-use super::jobs::{Finish, JobInput, Jobs, Lease};
+use super::jobs::{AuditNode, Finish, JobInput, Jobs, Lease};
 use super::outbox_scan::{self, GrantLive, Minted, ProbeStop};
 use super::spans::{self, ExecSpans};
 use nv_stx_extension::broker::job::{CatalogPage, JobLease};
@@ -1315,6 +1315,44 @@ impl CommittedFeed {
             .and_then(|p| p.get(&(ns, partition, order)).copied())
     }
 
+    /// The registered code name a refused lease step names on its span line (S3.7), `None` when it was not refused.
+    fn refused<T>(r: &Result<T, nv_stx_errors::NvStxError>) -> Option<&'static str> {
+        r.as_ref().err().and_then(|e| e.code().name())
+    }
+
+    /// Records one step `ev`'s job took under `lease` as an `ext.job.<step>` root line (S3.7, WP-D2-07 task 1), timed
+    /// from `at`; only when the port names its package, as [`Self::deliver_one`] records the delivery itself. `code` is
+    /// the registered code name of a refusal.
+    fn lease_step(
+        &self,
+        ev: &CommittedEvent,
+        lease: &super::jobs::Lease,
+        at: (u64, Instant),
+        ok: bool,
+        step: spans::JobStepSpan,
+    ) {
+        if self.deliver.package().is_none() {
+            return;
+        }
+        let took = u64::try_from(at.1.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Some(span) = spans::span_id() {
+            self.spans.record(&spans::job_line(
+                span,
+                ev.operation_id,
+                at.0,
+                took,
+                ok,
+                step,
+                ev.generation,
+                spans::JobSpan {
+                    job: lease.job,
+                    fence: lease.fence,
+                    attempt: lease.attempt,
+                },
+            ));
+        }
+    }
+
     /// Delivers `ev` and, when the port names its package, records the call as an `ext.hook` root line (WP-D1-07 task
     /// 6; SEAM-18 §3.14): hook `object.committed`, mode `async`, the outcome, and the commit as its correlation. A
     /// failed delivery is a `failed` span, and so is an observer's own error; each retry of an event is its own line.
@@ -1326,6 +1364,19 @@ impl CommittedFeed {
         let Some(package) = self.deliver.package() else {
             return self.call_port(ev, job).await;
         };
+        // S3.7 (WP-D2-07 task 4): the lease this attempt runs under, named on its line; the binding generation is the
+        // one the worker runs under, the bucket's binding the event carries (`observe`'s `WorkerKey`), null for a bucket
+        // with no binding records. Never the lease's: the feed enqueues its jobs with no binding, so that reads 0.
+        let lease = job.lease;
+        let delivered = spans::Delivered {
+            version: ev.generation,
+            job: Some(spans::JobSpan {
+                job: lease.job,
+                fence: lease.fence,
+                attempt: lease.attempt,
+            }),
+        };
+        let binding_generation = ev.binding.as_deref().map(|b| b.generation);
         let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
         let (delivery, outcome, output) = self.call_port(ev, job).await;
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1341,9 +1392,11 @@ impl CommittedFeed {
                     package,
                     mode: "async",
                     outcome,
-                    binding_generation: None,
+                    binding_generation,
+                    receipt: None,
+                    release: None,
                 },
-                Some(ev.generation),
+                Some(&delivered),
             ));
         }
         (delivery, outcome, output)
@@ -1402,22 +1455,29 @@ impl CommittedFeed {
                     return r;
                 }
                 Some((step, reply)) = steps.recv() => {
+                    let at = (spans::now_unix_ns(), Instant::now());
+                    // the span line of a step under the lease: (step, ok, refusal code); a read has none
+                    let mut span: Option<(&'static str, bool, Option<&'static str>)> = None;
                     let r = match step {
-                        LeaseStep::Heartbeat => job
-                            .jobs
-                            .heartbeat(job.md, job.scope, job.bucket, job.lease)
-                            .await
-                            .map(|_| StepAnswer::Done)
-                            .map_err(|e| step_refused(&e)),
+                        LeaseStep::Heartbeat => {
+                            let b = job
+                                .jobs
+                                .heartbeat(job.md, job.scope, job.bucket, job.lease)
+                                .await;
+                            span = Some(("heartbeat", b.is_ok(), Self::refused(&b)));
+                            b.map(|_| StepAnswer::Done).map_err(|e| step_refused(&e))
+                        }
                         LeaseStep::Checkpoint(p) => {
                             // slice 5b: the worker's checkpoint is rate bounded; the feed's own outcome write is not
-                            job.jobs
+                            let c = job
+                                .jobs
                                 .worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p)
-                                .await
-                                .map(|_| StepAnswer::Done)
-                                .map_err(|e| step_refused(&e))
+                                .await;
+                            span = Some(("checkpoint", c.is_ok(), Self::refused(&c)));
+                            c.map(|_| StepAnswer::Done).map_err(|e| step_refused(&e))
                         }
-                        // S3.2 output methods: the output port's grant read, under the job's own namespace scope
+                        // S3.2 output methods: the output port's grant read, under the job's own namespace scope; a
+                        // read, not a step under the lease, so it has no span line
                         LeaseStep::Grant(g) => read_destination_grant(job.md, job.scope, g)
                             .await
                             .map(StepAnswer::Grant)
@@ -1448,6 +1508,20 @@ impl CommittedFeed {
                             },
                         },
                     };
+                    // S3.7 (WP-D2-07 task 1): the worker's step under the job's lease
+                    if let Some((name, ok, code)) = span {
+                        self.lease_step(
+                            ev,
+                            job.lease,
+                            at,
+                            ok,
+                            spans::JobStepSpan {
+                                step: name,
+                                by: "worker",
+                                code,
+                            },
+                        );
+                    }
                     let _ = reply.send(r);
                 }
             }
@@ -1636,7 +1710,7 @@ impl CommittedFeed {
     async fn deliver_job<M: MetadataAuthority>(
         &self,
         md: &M,
-        ctx: Option<&RequestContext>,
+        (ctx, node): (Option<&RequestContext>, AuditNode),
         scope: &MetadataScope,
         bucket: BucketId,
         ns: NsKey,
@@ -1680,7 +1754,7 @@ impl CommittedFeed {
                 return Settled::Retry;
             }
             tracing::warn!(job = ?j, "object.committed feed: no binding may run a recorded job any more; cancelled");
-            if jobs.cancel(md, scope, bucket, j).await.is_ok() {
+            if jobs.cancel(md, scope, bucket, j, node).await.is_ok() {
                 return Settled::Recorded;
             }
             // a job that already ended settles as its record says; anything else is tried again
@@ -1724,8 +1798,19 @@ impl CommittedFeed {
                 }
             }
         };
+        // S3.7 (WP-D2-07 task 1): each step the job takes under its lease is a span line (`lease_step`); a claim that
+        // was refused has no lease to name, so only a granted lease is recorded
+        let feed = |step: &'static str, code: Option<&'static str>| spans::JobStepSpan {
+            step,
+            by: "feed",
+            code,
+        };
+        let at = (spans::now_unix_ns(), Instant::now());
         let lease = match jobs.claim(md, scope, bucket, job).await {
-            Ok(l) => l,
+            Ok(l) => {
+                self.lease_step(ev, &l, at, true, feed("lease", None));
+                l
+            }
             Err(_) => {
                 // a job whose finish committed although its commit answered an error is not claimable again: it is
                 // delivered, so the partition moves on instead of stopping at it (review M1)
@@ -1744,7 +1829,16 @@ impl CommittedFeed {
                 return Settled::Retry;
             }
         };
-        if jobs.heartbeat(md, scope, bucket, &lease).await.is_err() {
+        let at = (spans::now_unix_ns(), Instant::now());
+        let beat = jobs.heartbeat(md, scope, bucket, &lease).await;
+        self.lease_step(
+            ev,
+            &lease,
+            at,
+            beat.is_ok(),
+            feed("heartbeat", Self::refused(&beat)),
+        );
+        if beat.is_err() {
             return Settled::Retry;
         }
         let step = JobStep {
@@ -1760,7 +1854,17 @@ impl CommittedFeed {
         // delivery never publishes
         let (delivery, outcome) = match (delivery, output) {
             (Delivery::Delivered, Some(o)) => {
-                match self.publish_output(ctx, ns, &lease, ev, o).await {
+                // the output proposal: published (OK), refused for good or for now (its code), or the fence moved
+                // (FAILED with no code: nothing was published)
+                let at = (spans::now_unix_ns(), Instant::now());
+                let published = self.publish_output(ctx, ns, &lease, ev, o).await;
+                let (ok, code) = match published {
+                    Some((Delivery::Delivered, _)) => (true, None),
+                    Some((_, code)) => (false, Some(code)),
+                    None => (false, None),
+                };
+                self.lease_step(ev, &lease, at, ok, feed("output", code));
+                match published {
                     Some(d) => d,
                     None => return Settled::Retry,
                 }
@@ -1769,11 +1873,18 @@ impl CommittedFeed {
         };
         // the checkpoint records what the observer answered; a lease lost meanwhile refuses it, and the event is then
         // delivered again (at least once, SEAM-16 INV-EXT-34)
-        if jobs
+        let at = (spans::now_unix_ns(), Instant::now());
+        let checkpoint = jobs
             .checkpoint(md, scope, bucket, &lease, outcome.as_bytes())
-            .await
-            .is_err()
-        {
+            .await;
+        self.lease_step(
+            ev,
+            &lease,
+            at,
+            checkpoint.is_ok(),
+            feed("checkpoint", Self::refused(&checkpoint)),
+        );
+        if checkpoint.is_err() {
             return Settled::Retry;
         }
         let how = match delivery {
@@ -1782,7 +1893,16 @@ impl CommittedFeed {
             // slice 5: a refusal is recorded once, never retried or replayed
             Delivery::Refused => Finish::Refused(outcome),
         };
-        let settled = match jobs.finish(md, scope, bucket, &lease, how).await {
+        let at = (spans::now_unix_ns(), Instant::now());
+        let finished = jobs.finish(md, scope, bucket, &lease, how, node).await;
+        self.lease_step(
+            ev,
+            &lease,
+            at,
+            finished.is_ok(),
+            feed("finish", Self::refused(&finished)),
+        );
+        let settled = match finished {
             Ok(JobState::Succeeded) => Settled::Delivered,
             Ok(JobState::DeadLetter) => Settled::Recorded,
             Ok(_) | Err(_) => return Settled::Retry,
@@ -1900,6 +2020,7 @@ impl CommittedFeed {
             }
             Err(_) => return Ok(()),
         };
+        let node = audit_node(auth);
         for (order, job) in owed {
             let (scope, bucket) = match self.page_scope(auth).await {
                 PageScope::Ready(scope, bucket) => (scope, bucket),
@@ -1946,6 +2067,7 @@ impl CommittedFeed {
                         bucket,
                         job,
                         code_name(nv_stx_errors::md::MD_FEED_GAP),
+                        node,
                     )
                     .await
                 }
@@ -1961,6 +2083,7 @@ impl CommittedFeed {
                         bucket,
                         job,
                         code_name(nv_stx_errors::ext::EXT_CAPABILITY_DENIED),
+                        node,
                     )
                     .await
                 }
@@ -1974,13 +2097,14 @@ impl CommittedFeed {
                     };
                     match minted {
                         Some(MintStep::Refused(code)) => {
-                            self.refuse_owed(md, &scope, Some(bucket), job, code).await
+                            self.refuse_owed(md, &scope, Some(bucket), job, code, node)
+                                .await
                         }
                         Some(MintStep::Retry) => Settled::Retry,
                         Some(MintStep::Context(c)) => {
                             self.deliver_job(
                                 md,
-                                Some(&*c),
+                                (Some(&*c), node),
                                 &scope,
                                 bucket,
                                 ns,
@@ -1994,7 +2118,7 @@ impl CommittedFeed {
                         Some(MintStep::PageSource) | None => {
                             self.deliver_job(
                                 md,
-                                source,
+                                (source, node),
                                 &scope,
                                 bucket,
                                 ns,
@@ -2008,7 +2132,7 @@ impl CommittedFeed {
                         None => {
                             self.deliver_job(
                                 md,
-                                source,
+                                (source, node),
                                 &scope,
                                 bucket,
                                 ns,
@@ -2059,6 +2183,7 @@ impl CommittedFeed {
         bucket: Option<BucketId>,
         job: nv_stx_types::id::JobId,
         code: &'static str,
+        node: AuditNode,
     ) -> Settled {
         let (Some(jobs), Some(bucket)) = (self.jobs.as_ref(), bucket) else {
             return Settled::Retry;
@@ -2067,7 +2192,7 @@ impl CommittedFeed {
             return Settled::Retry;
         };
         match jobs
-            .finish(md, scope, bucket, &lease, Finish::Refused(code))
+            .finish(md, scope, bucket, &lease, Finish::Refused(code), node)
             .await
         {
             Ok(_) => Settled::Recorded,
@@ -2127,7 +2252,17 @@ impl CommittedFeed {
             let Ok(partition) = u16::try_from(j.input_partition) else {
                 continue;
             };
-            match replay_requested(md, &scope, jobs, *job, j, partition, self.kind).await {
+            match replay_requested(
+                md,
+                &scope,
+                jobs,
+                *job,
+                j,
+                partition,
+                (self.kind, audit_node(auth)),
+            )
+            .await
+            {
                 Ok(()) => {
                     if let Ok(mut p) = self.pending.lock() {
                         p.insert((ns, partition, j.input_order), *job);
@@ -2339,8 +2474,14 @@ impl CommittedFeed {
                         FeedAuthority::Live { ctx, .. } => Some(&**ctx),
                         FeedAuthority::Grant(_) => None,
                     };
+                    // (S3.7 task 4a) a job's ext.job.finished event names this storage instance as its source: the
+                    // context's issuer, or the grant's minter (SEAM-14 condition 2: never a principal)
+                    let node = AuditNode(match &auth {
+                        FeedAuthority::Live { ctx, .. } => ctx.issuer().node,
+                        FeedAuthority::Grant(g) => g.minted_by().node,
+                    });
                     match self
-                        .drain_page(md, source, &scope, bucket, ns, p, &mut run)
+                        .drain_page(md, (source, node), &scope, bucket, ns, p, &mut run)
                         .await
                     {
                         Ok(Drained::More) => {}
@@ -2517,10 +2658,13 @@ impl CommittedFeed {
                 return;
             }
         }
+        // (SEAM-18 ruling R45) a replay's ext.job.replayed event names this storage instance, the context's issuer, as
+        // its source; the actor is the system service (the timed revive), never a principal
+        let node = AuditNode(ctx.issuer().node);
         let mut revived = 0usize;
         for (job, j) in &due {
             if u16::try_from(j.input_partition).is_ok_and(|p| back.contains_key(&p))
-                && jobs.replay(md, &scope, bucket, *job).await.is_ok()
+                && jobs.replay(md, &scope, bucket, *job, node).await.is_ok()
             {
                 revived = revived.saturating_add(1);
             }
@@ -2656,7 +2800,7 @@ impl CommittedFeed {
     async fn drain_page<M: MetadataAuthority>(
         &self,
         md: &M,
-        ctx: Option<&RequestContext>,
+        (ctx, node): (Option<&RequestContext>, AuditNode),
         scope: &MetadataScope,
         bucket: Option<BucketId>,
         ns: NsKey,
@@ -2740,7 +2884,16 @@ impl CommittedFeed {
                 break;
             }
             match self
-                .deliver_job(md, ctx, scope, bucket, ns, partition, *order, (*plan, ev))
+                .deliver_job(
+                    md,
+                    (ctx, node),
+                    scope,
+                    bucket,
+                    ns,
+                    partition,
+                    *order,
+                    (*plan, ev),
+                )
                 .await
             {
                 Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
@@ -2780,7 +2933,16 @@ impl CommittedFeed {
                 "bed failpoint hit: ext.outbox.duplicate delivers a settled object.committed event again"
             );
             let settled = self
-                .deliver_job(md, ctx, scope, bucket, ns, partition, order, (plan, ev))
+                .deliver_job(
+                    md,
+                    (ctx, node),
+                    scope,
+                    bucket,
+                    ns,
+                    partition,
+                    order,
+                    (plan, ev),
+                )
                 .await;
             tracing::info!(
                 ?settled,
@@ -3028,6 +3190,15 @@ async fn owed_read<T: GuardedTxn + Send>(
     }))
 }
 
+/// (S3.7 task 4a; SEAM-14 condition 2: never a principal) The storage instance a job's audit event names as its source:
+/// the live context's issuer, or the grant's minter.
+fn audit_node(auth: &FeedAuthority) -> AuditNode {
+    AuditNode(match auth {
+        FeedAuthority::Live { ctx, .. } => ctx.issuer().node,
+        FeedAuthority::Grant(g) => g.minted_by().node,
+    })
+}
+
 /// (S3.9 slice 5b) Replays the dead-letter `job` (row `j`) of a feed of `kind`, at `partition`: its request event is
 /// read first, under `scope`; one the retention trim removed refuses the replay with `MD_FEED_GAP` and nothing written
 /// (never a rebuild of the event, never a replay without it); otherwise the job is queued again
@@ -3039,7 +3210,7 @@ async fn replay_requested<M: MetadataAuthority>(
     job: nv_stx_types::id::JobId,
     j: &nv_stx_metadata::records::job::Job,
     partition: u16,
-    kind: FeedKind,
+    (kind, node): (FeedKind, AuditNode),
 ) -> Result<(), NvStxError> {
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -3058,7 +3229,7 @@ async fn replay_requested<M: MetadataAuthority>(
         .and_then(|ev| source_of(kind.class, &ev.data))
         .map(|(c, _)| c.bucket)
         .ok_or_else(|| internal("a dead-letter's position holds no request event of its class"))?;
-    jobs.replay(md, scope, bucket, job).await
+    jobs.replay(md, scope, bucket, job, node).await
 }
 
 /// (S3.9 slice 5a) Whether `ev`'s `type` names exactly `class` (a feed decodes only its own class's events).
@@ -3432,11 +3603,13 @@ pub(crate) trait Observe: Send + Sync {
     ) -> Result<(), ExtError>;
 
     /// (S4.23 slice 1b) As [`Self::observe`], on the worker of the binding `key` names, launched with its settings
-    /// `config`.
+    /// `config`. (WP-D2-04 task 7) The delivery is charged to `charge` in the broker's plugin-work counters.
+    #[allow(clippy::too_many_arguments)]
     fn observe_bound(
         &self,
         key: &nv_stx_extension::supervisor::WorkerKey,
         config: &nv_stx_extension::supervisor::BindingConfigOffer,
+        charge: &nv_stx_extension::supervisor::InvocationCharge,
         hook: nv_stx_extension_api::hooks::HookId,
         object: nv_stx_extension::supervisor::ObservedObject<'_>,
         deadline: Duration,
@@ -3462,13 +3635,14 @@ impl<L: nv_stx_extension::supervisor::WorkerLauncher> Observe
         &self,
         key: &nv_stx_extension::supervisor::WorkerKey,
         config: &nv_stx_extension::supervisor::BindingConfigOffer,
+        charge: &nv_stx_extension::supervisor::InvocationCharge,
         hook: nv_stx_extension_api::hooks::HookId,
         object: nv_stx_extension::supervisor::ObservedObject<'_>,
         deadline: Duration,
         lease: Option<&dyn JobLease>,
     ) -> Result<(), ExtError> {
         nv_stx_extension::supervisor::SupervisedGate::observe_bound(
-            self, key, config, hook, object, deadline, lease,
+            self, key, config, charge, hook, object, deadline, lease,
         )
     }
 }
@@ -3609,8 +3783,21 @@ impl WorkerDeliver {
                         settings_json,
                     },
                 );
-                self.worker
-                    .observe_bound(&key, &config, self.hook, object, Self::DEADLINE, lease)
+                // WP-D2-04 task 7 (SEAM-16 §3.25): charged to the event's bucket and invoking principal, as the broker
+                // read them with the page, never from the worker
+                let charge = nv_stx_extension::supervisor::InvocationCharge {
+                    bucket: Some(ev.bucket_id),
+                    principal: ev.invoker,
+                };
+                self.worker.observe_bound(
+                    &key,
+                    &config,
+                    &charge,
+                    self.hook,
+                    object,
+                    Self::DEADLINE,
+                    lease,
+                )
             }
             None => self
                 .worker

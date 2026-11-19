@@ -13,12 +13,13 @@
 //! supervisor's (`nv_stx_extension::supervisor`): storage starts the plugin worker itself on first use, pinned to the
 //! release digest, and replaces it when it crashes, misses its deadline or breaks its session (SEAM-16 §3.21, §6.2).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nv_stx_errors::{ErrorCode, ext};
+use nv_stx_errors::{ErrorCode, NvStxError, adm, ext};
 use nv_stx_extension_api::dispatch::{BindingRef, HookDispatcher, MetadataView};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -26,6 +27,7 @@ use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope, ScopePurpose}
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::BucketId;
 
 use super::binding_gate::{self, Bound, Plan};
 use super::gate_buckets::GateBuckets;
@@ -82,18 +84,142 @@ fn worker_of(
 }
 
 /// (S2.7 3e) The `object.pre-publish` gate one plan installs on a PUT or a Complete: the binding's worker, a required
-/// gate (`deny`), named by its release on each `ext.hook` span. It mints no receipts: the worker's answer decides,
-/// rechecked by the kernel in the publication (SEAM-16 INV-EXT-26).
+/// gate (`deny`), named by its release on each `ext.hook` span. S3.3 (WP-D2-03 tasks 1-2): on a resolver with a node,
+/// each answer mints a receipt authored by the stored binding at the bucket's binding-set generation, the kernel's
+/// release decision needs it clean for this exact candidate, and the version release row records it
+/// ([`ReceiptBook::for_binding`](super::receipts::ReceiptBook::for_binding)). A resolver with no node mints none: the
+/// worker's answer decides alone, rechecked by the kernel in the publication (SEAM-16 INV-EXT-26).
 fn pre_publish_of(
     resolver: &Resolver,
     plan: (Plan, Option<Bound>),
 ) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
-    Ok(worker_of(resolver, plan)?.map(|(w, b)| PrePublishGate {
-        gate: Arc::new(w),
-        package: b.release,
-        optional: false,
-        receipts: None,
-    }))
+    worker_of(resolver, plan)?
+        .map(|(w, b)| {
+            let receipts = match resolver.node() {
+                None => None,
+                // SEAM-16 INV-EXT-18: a bound gate whose receipts cannot be authored is refused, never run receiptless
+                Some(node) => Some(Arc::new(
+                    super::receipts::ReceiptBook::for_binding(node, &b)
+                        .ok_or((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL))?,
+                )),
+            };
+            Ok(PrePublishGate {
+                gate: Arc::new(w),
+                package: b.release,
+                optional: false,
+                receipts,
+            })
+        })
+        .transpose()
+}
+
+/// S3.4 T5 (SEAM-21 INV-ADM-48): each bound bucket's `plugin_jobs` held by this process's PUTs in flight. A PUT whose
+/// plans run a binding's worker takes one slot before any byte is staged and holds it until its publication ends; the
+/// slot returns on every exit, a refusal, a panic or a cancelled client included ([`JobSlot`]'s `Drop`).
+#[derive(Debug, Default)]
+pub(crate) struct ProcessingSlots(Mutex<HashMap<BucketId, u64>>);
+
+impl ProcessingSlots {
+    /// One slot of `bucket` under the ceiling `max` (`None`: unlimited, still counted), or `None` when its PUTs
+    /// already hold `max`.
+    pub(crate) fn take(&self, bucket: BucketId, max: Option<u64>) -> Option<JobSlot<'_>> {
+        // SEAM-21 INV-ADM-48: §3.11 interim: share = ceiling per node (exact on one card; N nodes admit up to N x Max)
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = held.entry(bucket).or_insert(0);
+        if max.is_some_and(|m| *n >= m) {
+            return None;
+        }
+        *n += 1;
+        Some(JobSlot {
+            slots: self,
+            bucket,
+        })
+    }
+
+    /// The slots `bucket`'s PUTs hold now.
+    pub(crate) fn held(&self, bucket: BucketId) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&bucket)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// One PUT's `plugin_jobs` slot; dropping it returns the slot.
+#[derive(Debug)]
+pub(crate) struct JobSlot<'a> {
+    slots: &'a ProcessingSlots,
+    bucket: BucketId,
+}
+
+impl Drop for JobSlot<'_> {
+    fn drop(&mut self) {
+        let mut held = self.slots.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = held.get_mut(&self.bucket) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                held.remove(&self.bucket);
+            }
+        }
+    }
+}
+
+/// (S3.4 T5) A gated write's one records read on a resolving host: its hooks' plans and, when any runs a binding's
+/// worker, the bucket's `plugin_jobs` ceiling (`None` when no plan runs).
+pub(crate) struct GateRead<const N: usize> {
+    plans: Plans<N>,
+    jobs: Option<Result<Option<u64>, NvStxError>>,
+}
+
+/// A PutObject's read: the `put.admit` and `object.pre-publish` plans.
+pub(crate) type PutRead = GateRead<2>;
+
+/// A CompleteMultipartUpload's read: the `object.pre-publish` plan.
+pub(crate) type CompleteRead = GateRead<1>;
+
+/// (S3.4 T5, SEAM-21 INV-ADM-48) One records read for `hooks` and, when a plan runs a binding's worker, one of the
+/// bucket's `plugin_jobs` slots, taken before any worker call or staged byte and held by the caller until its
+/// publication ends. At the ceiling: `ADM_RATE_LIMITED` (503 SlowDown); an unreadable ceiling refuses with its read's
+/// code (never unlimited); no plan runs: no slot and no ceiling read.
+fn plans_and_slot<'r, M: MetadataAuthority, const N: usize>(
+    resolver: &'r Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateRead<N>>>) -> GateRead<N>,
+    ctx: &RequestContext,
+    hooks: [u32; N],
+) -> Result<(PlanSet<N>, Option<JobSlot<'r>>), (RpcStatus, ErrorCode)> {
+    let (Some(b), Ok(scope)) = (
+        ctx.bucket(),
+        MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
+    ) else {
+        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    };
+    let bucket = b.bucket;
+    let read = block_on(std::pin::pin!(async {
+        let plans = binding_gate::resolved_plans(md, &scope, bucket, hooks).await;
+        let runs = matches!(&plans, Ok(p) if p.iter().any(|(plan, _)| matches!(plan, Plan::Run)));
+        let jobs = if runs {
+            Some(nv_stx_object_io::pipeline::quota::plugin_jobs_ceiling(md, ctx, bucket).await)
+        } else {
+            None
+        };
+        GateRead { plans, jobs }
+    }));
+    let plans = read.plans.map_err(|e| (RpcStatus::Failed, e.code()))?;
+    // SEAM-21 INV-ADM-48: plugin_jobs at B only (interim; N/P and the principal chain owed)
+    let slot = match read.jobs {
+        None => None,
+        Some(Err(e)) => return Err((RpcStatus::Failed, e.code())),
+        Some(Ok(max)) => Some(
+            resolver
+                .jobs()
+                .take(bucket, max)
+                .ok_or((RpcStatus::Failed, adm::ADM_RATE_LIMITED))?,
+        ),
+    };
+    Ok((plans, slot))
 }
 
 /// (S2.7 3e) A PutObject's gates on a resolving host (a product start, [`Resolver`]): one read of the bucket's records
@@ -101,41 +227,111 @@ fn pre_publish_of(
 /// runs with the pre-publish gate its plan installs. Every refusal answers before `put` is called, so no byte is
 /// staged (D36 (c)); an unbound bucket runs no gate.
 ///
+/// S3.4 T5 (SEAM-21 INV-ADM-48): when a plan runs a binding's worker, the PUT first takes one of the bucket's
+/// `plugin_jobs` slots ([`ProcessingSlots`]) and holds it through `put`, so its processing is reserved at admission. At
+/// the ceiling it is refused `ADM_RATE_LIMITED` (503 SlowDown, a concurrency share exhausted), before any worker call or
+/// staged byte; a ceiling that cannot be read refuses it with the read's code (never read as unlimited). An unbound
+/// bucket takes no slot.
+///
 /// # Errors
 /// The refusal's status and registered code.
 pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
     resolver: &Resolver,
     md: &M,
-    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<2>>>) -> Plans<2>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = PutRead>>) -> PutRead,
     ctx: &RequestContext,
     t: &px::PutTarget,
     put: impl FnOnce(Option<PrePublishGate>) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    let [admit, pre] = resolved(
+    then_put_resolved_audited(None, resolver, md, block_on, ctx, t, put)
+}
+
+/// [`then_put_resolved`], whose refusal is also handed to `audit` as `ext.hook.denied` (S3.7: a refused hook is audited
+/// on the resolver path as on the gate path, [`then_put_audited`]): a refusal of the records read, of the `put.admit`
+/// plan or of its bound worker is the `put.admit` hook's, one of the `object.pre-publish` plan that hook's. The
+/// `plugin_jobs` ceiling's `ADM_RATE_LIMITED` (S3.4 T5) is admission, not a hook's refusal, and is not handed over.
+/// The refusal returned is exactly `then_put_resolved`'s, whatever the hand-over does, and an admitted PUT hands
+/// nothing over.
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn then_put_resolved_audited<M: MetadataAuthority, R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    resolver: &Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = PutRead>>) -> PutRead,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    put: impl FnOnce(Option<PrePublishGate>) -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    let denied = |hook: &'static str| {
+        move |e: (RpcStatus, ErrorCode)| {
+            super::hook_denied::record(audit, ctx, hook, e.1);
+            e
+        }
+    };
+    let admit_denied = denied(super::hook_denied::PUT_ADMIT);
+    let ([admit, pre], _slot) = plans_and_slot(
+        resolver,
         md,
+        block_on,
         ctx,
         [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
-        block_on,
-    )?;
-    if let Some((w, b)) = worker_of(resolver, admit)? {
-        run_bound(&w, Some(w.release()), false, ctx, t, Some(&b))?;
+    )
+    .map_err(|e| {
+        if e.1 == adm::ADM_RATE_LIMITED {
+            e
+        } else {
+            admit_denied(e)
+        }
+    })?;
+    if let Some((w, b)) = worker_of(resolver, admit).map_err(admit_denied)? {
+        run_bound(&w, Some(w.release()), false, ctx, t, Some(&b)).map_err(admit_denied)?;
     }
-    let pre = pre_publish_of(resolver, pre)?;
+    let pre = pre_publish_of(resolver, pre).map_err(denied(super::hook_denied::PRE_PUBLISH))?;
     Ok(put(pre))
 }
 
 /// (S2.7 3e) A CompleteMultipartUpload's `object.pre-publish` gate on a resolving host, from the bucket's records.
 ///
+/// S3.4 T5 (SEAM-21 INV-ADM-48, the XO's MAJOR on review M1): a Complete whose plan runs a binding's worker takes one
+/// of the bucket's `plugin_jobs` slots at admission, exactly as a PutObject does ([`then_put_resolved`]), so multipart
+/// is no way around the quota: at the ceiling it is refused `ADM_RATE_LIMITED` (503 SlowDown) before anything is
+/// assembled or published. The caller holds the returned slot until the Complete's publication ends; dropping it
+/// returns the slot on every exit.
+///
 /// # Errors
 /// The refusal's status and registered code.
-pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
-    resolver: &Resolver,
+pub(crate) fn complete_pre_publish_resolved<'r, M: MetadataAuthority>(
+    resolver: &'r Resolver,
     md: &M,
-    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = CompleteRead>>) -> CompleteRead,
     ctx: &RequestContext,
-) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
-    let [pre] = resolved(md, ctx, [binding_gate::PRE_PUBLISH], block_on)?;
-    pre_publish_of(resolver, pre)
+) -> Result<(Option<PrePublishGate>, Option<JobSlot<'r>>), (RpcStatus, ErrorCode)> {
+    complete_pre_publish_resolved_audited(None, resolver, md, block_on, ctx)
+}
+
+/// [`complete_pre_publish_resolved`], whose refusal (the records read or the `object.pre-publish` plan) is also handed
+/// to `audit` as that hook's `ext.hook.denied` (S3.7); the `plugin_jobs` ceiling's `ADM_RATE_LIMITED` is admission
+/// and is not handed over. The refusal returned is unchanged, and a gate or no gate hands nothing over.
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn complete_pre_publish_resolved_audited<'r, M: MetadataAuthority>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    resolver: &'r Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = CompleteRead>>) -> CompleteRead,
+    ctx: &RequestContext,
+) -> Result<(Option<PrePublishGate>, Option<JobSlot<'r>>), (RpcStatus, ErrorCode)> {
+    let out = plans_and_slot(resolver, md, block_on, ctx, [binding_gate::PRE_PUBLISH])
+        .and_then(|([pre], slot)| Ok((pre_publish_of(resolver, pre)?, slot)));
+    if let Err((_, c)) = &out
+        && *c != adm::ADM_RATE_LIMITED
+    {
+        super::hook_denied::record(audit, ctx, super::hook_denied::PRE_PUBLISH, *c);
+    }
+    out
 }
 
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
@@ -242,7 +438,7 @@ pub(crate) const DEV_WORKER_BINDING: [u8; 16] = [0; 16];
 pub(crate) fn supervised_gate(
     w: &crate::config::DevWorkerConfig,
 ) -> std::io::Result<Arc<dyn HookDispatcher>> {
-    supervised(w).map(|s| s.gate)
+    supervised(w, None).map(|s| s.gate)
 }
 
 /// (S3.4) The supervised worker of `w` as both its ports: the `put.admit` gate and the committed feed's observer, one
@@ -253,9 +449,26 @@ pub(crate) struct Supervised {
     pub(crate) observe: Arc<dyn super::committed_feed::Observe>,
 }
 
-/// (S3.4) [`supervised_gate`], with the same supervisor as the committed feed's observer.
+/// (S3.4 T7 follow-up M1) `gate` counting its worker calls in the broker's plugin-work counters `meters`, when the bed
+/// assigned a producer (`crate::plugin_metering`); `None` counts nothing (SEAM-25 owner ruling B2).
 #[cfg(feature = "dev-worker")]
-pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<Supervised> {
+pub(crate) fn metered<L: nv_stx_extension::supervisor::WorkerLauncher>(
+    gate: nv_stx_extension::supervisor::SupervisedGate<L>,
+    meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
+) -> nv_stx_extension::supervisor::SupervisedGate<L> {
+    match meters {
+        Some(m) => gate.with_meters(m),
+        None => gate,
+    }
+}
+
+/// (S3.4) [`supervised_gate`], with the same supervisor as the committed feed's observer. (S3.4 T7 follow-up M1) With
+/// `meters`, every call that reached the worker is counted there ([`metered`]).
+#[cfg(feature = "dev-worker")]
+pub(crate) fn supervised(
+    w: &crate::config::DevWorkerConfig,
+    meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
+) -> std::io::Result<Supervised> {
     use nv_stx_extension::supervisor::{LocalDevLauncher, SupervisedGate, WorkerKey};
     let key = WorkerKey {
         binding: DEV_WORKER_BINDING,
@@ -278,9 +491,10 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
             None => launcher,
         };
         // S3.7: `ext.hook.timeout` and `ext.worker.kill` from the bed fault path (a `dev-failpoints` build only)
-        let s = Arc::new(
+        let s = Arc::new(metered(
             super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)),
-        );
+            meters,
+        ));
         return Ok(Supervised {
             gate: s.clone(),
             observe: s,
@@ -292,8 +506,10 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
         Some(g) => launcher.with_grants(g),
         None => launcher,
     };
-    let s =
-        Arc::new(super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)));
+    let s = Arc::new(metered(
+        super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)),
+        meters,
+    ));
     Ok(Supervised {
         gate: s.clone(),
         observe: s,
@@ -481,6 +697,8 @@ fn run_view_bound(
             outcome,
             // S3.7 gap 1: the bucket's own binding's generation on the bound path, unknown (null) otherwise
             binding_generation: binding.map(|b| b.generation),
+            receipt: None,
+            release: None,
         },
         answer.is_ok(),
     );
@@ -587,6 +805,30 @@ pub(crate) fn then_put<M: MetadataAuthority, R>(
         )))?,
     }
     Ok(put())
+}
+
+/// [`then_put`], whose refusal is also handed to `audit` as `ext.hook.denied` (S3.7 task 4b; [`super::hook_denied`]):
+/// the refusal returned is exactly `then_put`'s, whatever the hand-over does, and an admitted PUT hands nothing over.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "then_put's inputs, one each, and the audit sink"
+)]
+pub(crate) fn then_put_audited<M: MetadataAuthority, R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    optional: bool,
+    bound: Option<(Option<&GateBuckets>, &M)>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateAnswer>>) -> GateAnswer,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    put: impl FnOnce() -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    let out = then_put(gate, package, optional, bound, block_on, ctx, t, put);
+    if let Err((_, c)) = &out {
+        super::hook_denied::record(audit, ctx, super::hook_denied::PUT_ADMIT, *c);
+    }
+    out
 }
 
 /// The registered code a failed gate refuses with: a missing provider, a worker that missed its deadline or crashed

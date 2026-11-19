@@ -36,6 +36,9 @@ use nv_stx_types::id::{BucketId, CommitKind, IdEntropy, InternalGenerationKind, 
 
 use super::entropy::OsEntropy;
 use crate::stamp::StampClock;
+pub(crate) use audit::AuditNode;
+#[cfg(test)]
+pub(crate) use audit::test_audit_node;
 
 /// SEAM-16 §3.18.2: a lease lasts 60 s.
 pub(crate) const LEASE_MS: u64 = 60_000;
@@ -308,7 +311,7 @@ impl Jobs {
     ) -> Result<Lease, NvStxError> {
         let holder = self.holder;
         let j = self
-            .step(md, scope, bucket, job, |b, now| {
+            .step(md, scope, bucket, job, None, |b, now| {
                 let state = b.job_state();
                 let claimable = match state {
                     Some(JobState::Queued) => true,
@@ -366,7 +369,7 @@ impl Jobs {
                 return held(&b, &holder, lease, now);
             }
         }
-        self.step(md, scope, bucket, lease.job, |b, now| {
+        self.step(md, scope, bucket, lease.job, None, |b, now| {
             held(b, &holder, lease, now)?;
             b.state = u32::from(JobState::Running.code());
             b.lease_expires_ms = now.saturating_add(LEASE_MS);
@@ -391,7 +394,7 @@ impl Jobs {
             return Err(internal("a checkpoint exceeds 4 KiB"));
         }
         let holder = self.holder;
-        self.step(md, scope, bucket, lease.job, |b, now| {
+        self.step(md, scope, bucket, lease.job, None, |b, now| {
             held(b, &holder, lease, now)?;
             if b.job_state() != Some(JobState::Running) {
                 return Err(internal("a checkpoint before the job runs"));
@@ -457,7 +460,8 @@ impl Jobs {
     ///   replay.
     ///
     /// Retry and Refused record their code as the job's `outcome`; the refused or exhausted event is accounted for by
-    /// its durable job, never lost.
+    /// its durable job, never lost. (S3.7 task 4a) A step that ends the job writes its `ext.job.finished` audit event,
+    /// sourced at `audit`, in the same transaction.
     pub(crate) async fn finish<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -465,6 +469,7 @@ impl Jobs {
         bucket: BucketId,
         lease: &Lease,
         how: Finish,
+        audit: AuditNode,
     ) -> Result<JobState, NvStxError> {
         let holder = self.holder;
         let draw = match how {
@@ -472,7 +477,7 @@ impl Jobs {
             Finish::Done | Finish::Refused(_) => 0,
         };
         let j = self
-            .step(md, scope, bucket, lease.job, |b, now| {
+            .step(md, scope, bucket, lease.job, Some(audit), |b, now| {
                 held(b, &holder, lease, now)?;
                 let next = match how {
                     Finish::Done => JobState::Succeeded,
@@ -509,14 +514,16 @@ impl Jobs {
     /// one becomes `cancelled` with `fence + 1`, so its holder's later checkpoint or finish is refused and nothing it
     /// does under the old lease counts. A job that already ended (succeeded, dead-letter, cancelled) is refused
     /// explicitly, with nothing written. The cancel needs no lease: it is the coordinator's, not a holder's, step.
+    /// (S3.7 task 4a) It writes the job's `ext.job.finished` audit event, sourced at `audit`, in the same transaction.
     pub(crate) async fn cancel<M: MetadataAuthority>(
         &self,
         md: &M,
         scope: &MetadataScope,
         bucket: BucketId,
         job: JobId,
+        audit: AuditNode,
     ) -> Result<(), NvStxError> {
-        self.step(md, scope, bucket, job, |b, _| {
+        self.step(md, scope, bucket, job, Some(audit), |b, _| {
             match b.job_state() {
                 Some(JobState::Queued) => {}
                 Some(JobState::Leased | JobState::Running | JobState::Retryable) => {
@@ -548,7 +555,7 @@ impl Jobs {
         binding: &[u8; 16],
         generation: u64,
     ) -> Result<(), NvStxError> {
-        self.step(md, scope, bucket, job, |b, now| {
+        self.step(md, scope, bucket, job, None, |b, now| {
             if b.binding_id.as_slice() != binding.as_slice() || generation <= b.binding_generation {
                 return Err(fenced(
                     job,
@@ -670,15 +677,17 @@ impl Jobs {
     /// (Slice 5) Replays a dead-letter job (SEAM-16 §3.18.1 `dead_letter --> queued`): only one [`Self::replayable`]
     /// would return, once [`revive_due_ms`] has passed. It is `queued` and due now, its attempts restart and `replays`
     /// counts it; its fence and last outcome stay. Anything else (a refusal, a job that is not dead-letter, or one not
-    /// yet due) is refused explicitly, with nothing written.
+    /// yet due) is refused explicitly, with nothing written. (S3.7, ruling R45) A committed replay writes the job's
+    /// `ext.job.replayed` audit event, sourced at `audit`, in the same transaction; a refused one writes none.
     pub(crate) async fn replay<M: MetadataAuthority>(
         &self,
         md: &M,
         scope: &MetadataScope,
         bucket: BucketId,
         job: JobId,
+        audit: AuditNode,
     ) -> Result<(), NvStxError> {
-        self.step(md, scope, bucket, job, |b, now| {
+        self.step(md, scope, bucket, job, Some(audit), |b, now| {
             if !replayable(b) || now < revive_due_ms(b) {
                 return Err(fenced(
                     job,
@@ -712,13 +721,18 @@ impl Jobs {
     }
 
     /// One locked read-check-write of `job`: `f` checks and changes the body at the transaction's `now`; the index entry
-    /// follows the new state (removed for a job off the queue). Nothing is written when `f` refuses.
+    /// follows the new state (removed for a job off the queue). Nothing is written when `f` refuses. (S3.7 task 4a) A
+    /// step that moves the job from a non-terminal state to a terminal one writes the job's `ext.job.finished` audit
+    /// event (outbox partition 0) in the same transaction, sourced at `audit`; only `finish` and `cancel` can end a
+    /// job, and an ending step without an `audit` is refused, writing nothing. (S3.7, ruling R45) Likewise a step that
+    /// moves the job from dead-letter back to queued (only `replay` does) writes its `ext.job.replayed` event.
     async fn step<M, F>(
         &self,
         md: &M,
         scope: &MetadataScope,
         bucket: BucketId,
         job: JobId,
+        audit: Option<AuditNode>,
         f: F,
     ) -> Result<Job, NvStxError>
     where
@@ -747,6 +761,23 @@ impl Jobs {
             }
             if let Some((k, e)) = new {
                 t.put(&k, &e)?;
+            }
+            // SEAM-18 INV-TEL-02: (S3.7 task 4a, A2) the job's end and its audit event commit together, exactly once
+            let ended = cur.record.job_state().is_some_and(|s| !audit::terminal(s))
+                && b.job_state().is_some_and(audit::terminal);
+            if ended {
+                let node =
+                    audit.ok_or_else(|| internal("a job-ending step without its audit source"))?;
+                t.emit(audit::draft(scope, bucket, node, &b, now)?).await?;
+            }
+            // (SEAM-18 ruling R45, A2; S3.7) a dead-letter replay and its audit event commit together, exactly once:
+            // the job row's compare-and-set above makes a raced replay's commit fail, writing neither
+            let replayed = cur.record.job_state() == Some(JobState::DeadLetter)
+                && b.job_state() == Some(JobState::Queued);
+            if replayed {
+                let node = audit.ok_or_else(|| internal("a replay without its audit source"))?;
+                t.emit(audit::replayed_draft(scope, bucket, node, &b, now)?)
+                    .await?;
             }
             Ok::<_, NvStxError>(b)
         }
@@ -929,6 +960,8 @@ fn fresh<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], NvStxError> {
         .map(|id| *id.as_bytes())
         .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())
 }
+
+mod audit;
 
 #[cfg(test)]
 mod tests;

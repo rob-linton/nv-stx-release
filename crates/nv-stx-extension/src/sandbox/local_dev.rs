@@ -271,6 +271,11 @@ impl LocalDevWorker {
         self.digest
     }
 
+    /// (WP-D2-04 task 7) What the broker observed of the last invocation (`BrokerSession::last_usage`).
+    pub fn last_usage(&self) -> crate::broker::meters::InvocationUsage {
+        self.session.last_usage()
+    }
+
     /// Sets the codes the package declares in its manifest `errors[]` (WP-D2-02 slice 6; `nv-stx-plugin dev` reads
     /// them through V12): a `Deny` with one of them reports it, any other code `ERR_PLUGIN_CODE_UNDECLARED`. Without
     /// this call every code is undeclared.

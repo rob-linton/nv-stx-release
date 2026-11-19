@@ -93,6 +93,7 @@ fn metered_host(
     .with_meter(MeterPorts {
         log: Arc::new(StorageMeterLog::new(md)),
         accept: Arc::new(accept),
+        producers: None,
     });
     MetaHost::from_adapter(adapter, rt.handle().clone())
 }
