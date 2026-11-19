@@ -28,6 +28,9 @@ use nv_stx_mgmt_api::provider_records::{
 
 use super::*;
 
+// S4.20 P2-4: the closer's tests, over this file's fake storage
+mod closer;
+
 const TA: [u8; 16] = [0x7A; 16];
 const NA: [u8; 16] = [0x4A; 16];
 const TB: [u8; 16] = [0x7B; 16];
@@ -319,8 +322,15 @@ fn read(m: &Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::ErrorC
     let (t, n) = chain_of(r);
     let b: RecordsRead = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(unhex(&b.namespace_id).unwrap(), n);
-    // storage's C1 amendment: the tick reads 0x16 by key only
-    assert!(b.family != 0x16 || (b.prefix.is_none() && b.after.is_none()));
+    // storage's C1 amendment and nv-stx5's Q3: the tick reads 0x16 by key, or under exactly interval ‖ meter ‖
+    // namespace (26 bytes) with no cursor
+    assert!(
+        b.family != 0x16
+            || (b.after.is_none()
+                && b.prefix
+                    .as_ref()
+                    .is_none_or(|p| unhex(p).unwrap().len() == 26))
+    );
     let header = KeyBuf::administrative(AdminScope::Tenant(t), b.family)
         .unwrap()
         .as_bytes()
