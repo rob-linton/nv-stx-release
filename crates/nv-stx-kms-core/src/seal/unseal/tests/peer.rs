@@ -16,10 +16,10 @@ use super::*;
 use crate::consensus::peer::tests::{World, after_hello, member_31, mid};
 use crate::consensus::peer::{PeerFrameType, PeerGateError, PeerSession};
 use crate::seal::peer_unseal::{
-    PeerUnsealError, PeerUnsealPolicy, UnsealRefused, UnsealRequest, answer_request,
+    PeerUnsealError, PeerUnsealPolicy, TransferBody, UnsealRefused, UnsealRequest, answer_request,
     receive_transfer,
 };
-use crate::seal::unseal::{HeldArr, open_store_from_peer, open_store_keep_arr};
+use crate::seal::unseal::{HeldArr, PeerArr, open_store_from_peer, open_store_keep_arr};
 
 /// A copy of `g`'s store directory: the sealed member B's replicated state.
 fn copy_store(g: &Genesis, tag: &str) -> TempDir {
@@ -75,13 +75,27 @@ fn a_transfer(g: &Genesis, req: &UnsealRequest) -> (UnsealedStore, HeldArr, Vec<
     (a, held, wire)
 }
 
-fn b_open(
-    g: &Genesis,
-    b: &TempDir,
-    mut wire: Vec<u8>,
-    n: &[u8; 32],
-) -> Result<UnsealedStore, String> {
-    let t = receive_transfer(&mut wire, n).map_err(|e| format!("receive: {e:?}"))?;
+/// `wire` read into a locked body, as the transport does ([`TransferBody::locked`], then [`TransferBody::fill`]).
+fn locked(wire: &[u8]) -> TransferBody {
+    let mut body = TransferBody::locked(wire.len()).unwrap();
+    body.fill(|d| d.copy_from_slice(wire)).unwrap();
+    body
+}
+
+/// [`receive_transfer`] on `wire` in a locked body; the body's slot is wiped afterwards, whatever the outcome.
+fn receive_wiped(wire: &[u8], n: &[u8; 32]) -> Result<PeerArr, PeerUnsealError> {
+    let body = locked(wire);
+    let (arena, i) = body.arena_slot();
+    let r = receive_transfer(body, n);
+    assert!(
+        arena.raw_slot(i).iter().all(|b| *b == 0),
+        "the received bytes are wiped"
+    );
+    r
+}
+
+fn b_open(g: &Genesis, b: &TempDir, wire: Vec<u8>, n: &[u8; 32]) -> Result<UnsealedStore, String> {
+    let t = receive_wiped(&wire, n).map_err(|e| format!("receive: {e:?}"))?;
     open_store_from_peer(b.path(), &g.opts, &[g.pinned()], &g.manifest, t, true)
         .map(|(s, held)| {
             assert!(held.is_some(), "peer_unseal = true keeps ARR on B too");
@@ -110,10 +124,9 @@ fn u1_allow_a_committed_member_is_unsealed_by_an_admitted_peer() {
         open_store_keep_arr(g.dir.path(), &g.opts, &[g.pinned()], &g.manifest, &g.shares).unwrap();
     let body = answer_request(PeerUnsealPolicy::default(), &giver, &got, Some(&held)).unwrap();
     giver.send(PeerFrameType::UnsealTransfer).unwrap();
-    let mut wire = body.expose(<[u8]>::to_vec).unwrap();
+    let wire = body.expose(<[u8]>::to_vec).unwrap();
     sealed.receive(PeerFrameType::UnsealTransfer).unwrap();
-    let t = receive_transfer(&mut wire, &req.nonce).unwrap();
-    assert!(wire.iter().all(|b| *b == 0), "the received bytes are wiped");
+    let t = receive_wiped(&wire, &req.nonce).unwrap();
     let (opened, held_b) =
         open_store_from_peer(b.path(), &g.opts, &[g.pinned()], &g.manifest, t, true).unwrap();
     assert_eq!(opened.applied, a.applied, "B opens at A's applied stamp");
@@ -124,8 +137,8 @@ fn u1_allow_a_committed_member_is_unsealed_by_an_admitted_peer() {
     // under peer_unseal = false a member unseals the same way and keeps no ARR
     let req2 = request(&g);
     let body = answer_request(PeerUnsealPolicy::default(), &asked(), &req2, Some(&held)).unwrap();
-    let mut wire = body.expose(<[u8]>::to_vec).unwrap();
-    let t = receive_transfer(&mut wire, &req2.nonce).unwrap();
+    let wire = body.expose(<[u8]>::to_vec).unwrap();
+    let t = receive_wiped(&wire, &req2.nonce).unwrap();
     let (_, none) =
         open_store_from_peer(c.path(), &g.opts, &[g.pinned()], &g.manifest, t, false).unwrap();
     assert!(none.is_none());
@@ -276,16 +289,23 @@ fn u1_deny_at_the_receiver_nonce_malformed_generation_arr_sek() {
         w
     };
     // the nonce of another request
-    let mut w = wire.clone();
+    // (receive_wiped asserts the body is wiped on refusal too)
     assert!(matches!(
-        receive_transfer(&mut w, &nonce()),
+        receive_wiped(&wire, &nonce()),
         Err(PeerUnsealError::NonceMismatch)
     ));
-    assert!(w.iter().all(|b| *b == 0), "wiped on refusal too");
     // truncated
-    let mut w = wire[..wire.len() - 1].to_vec();
     assert!(matches!(
-        receive_transfer(&mut w, &req.nonce),
+        receive_wiped(&wire[..wire.len() - 1], &req.nonce),
+        Err(PeerUnsealError::Malformed(_))
+    ));
+    // a received body of no bytes or over the largest transfer has no locked slot at all
+    assert!(matches!(
+        TransferBody::locked(0),
+        Err(PeerUnsealError::Malformed(_))
+    ));
+    assert!(matches!(
+        TransferBody::locked(crate::seal::peer_unseal::UNSEAL_TRANSFER_MAX + 1),
         Err(PeerUnsealError::Malformed(_))
     ));
     // another recovery generation
