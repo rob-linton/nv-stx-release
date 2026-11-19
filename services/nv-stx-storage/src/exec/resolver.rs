@@ -20,8 +20,8 @@
 //! only turns that binding into its worker. Ending a replaced or evicted worker runs systemd's kill and stop while the
 //! resolver's lock is held (bounded by systemctl's own deadline).
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use nv_stx_extension::broker::meters::PluginMeters;
 use nv_stx_extension::sandbox::unit_launch::PinnedExecutable;
@@ -99,6 +99,8 @@ struct State {
     entries: Vec<Entry>,
     free: Vec<u32>,
     tick: u64,
+    /// S3.4: set by [`Resolver::stop_all`]; no worker is started after it.
+    stopped: bool,
 }
 
 /// The binding resolver (module doc).
@@ -107,7 +109,7 @@ pub(crate) struct Resolver {
     slots: Arc<dyn SlotLaunch>,
     state: Mutex<State>,
     /// S3.4 (XO MAJOR, 19 November 2026): the broker's plugin-work counters, attached to every binding supervisor
-    /// this resolver creates; `None` counts nothing (no `[metering]` producer, SEAM-25 owner ruling B2).
+    /// this resolver creates; `None` counts nothing (no assigned producer, SEAM-25 owner ruling B2 as amended).
     meters: Option<Arc<PluginMeters>>,
 }
 
@@ -128,6 +130,7 @@ impl Resolver {
                 entries: Vec::new(),
                 free,
                 tick: 0,
+                stopped: false,
             }),
             meters: None,
         }
@@ -190,6 +193,11 @@ impl Resolver {
             .state
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?;
+        // S3.4 (SEAM-25 owner condition (b)): after the stop no supervisor is created, so none counts after the final
+        // seal
+        if s.stopped {
+            return Err(ExtError::ProviderUnavailable);
+        }
         s.tick = s.tick.wrapping_add(1);
         let tick = s.tick;
         // another request may have started it meanwhile
@@ -276,6 +284,42 @@ impl Resolver {
                 config: config.clone(),
             }
         }))
+    }
+
+    /// S3.4 (SEAM-25 owner condition (b), 19 November 2026): the graceful stop, before the plugin-work producer's final
+    /// seal. No worker is started after it ([`Self::bound`] refuses `ProviderUnavailable`); each running entry is
+    /// taken out, its in-flight calls (a [`BoundWorker`] still held) are waited for up to `join` in all, and its worker
+    /// is ended. A call still running past `join` is logged here once; if it ends after the final seal, the producer
+    /// refuses its count (SEAM-25 INV-BIL-04, the broker's WARN): it is never counted outside a checkpoint. Returns the
+    /// number of workers ended.
+    pub(crate) fn stop_all(&self, join: Duration) -> usize {
+        let entries = {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.stopped = true;
+            let entries = std::mem::take(&mut s.entries);
+            s.free.extend(entries.iter().map(|e| e.slot));
+            entries
+        };
+        let until = Instant::now() + join;
+        let mut busy: usize = 0;
+        let ended = entries.len();
+        for e in entries {
+            while Arc::strong_count(&e.supervisor) > 1 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if Arc::strong_count(&e.supervisor) > 1 {
+                busy = busy.saturating_add(1);
+            }
+            e.supervisor.stop();
+        }
+        if busy > 0 {
+            tracing::warn!(
+                busy,
+                join_ms = u64::try_from(join.as_millis()).unwrap_or(u64::MAX),
+                "resolver: binding calls outlived the stop; a count after the final seal is refused, never added"
+            );
+        }
+        ended
     }
 
     /// The slots in use, by binding (tests and diagnostics).

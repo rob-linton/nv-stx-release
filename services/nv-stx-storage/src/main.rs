@@ -75,8 +75,9 @@ mod meta_host;
 // since S4.21 5a, the product's (`product_meta::meter_ports`)
 #[cfg(feature = "provider-cp-019")]
 mod meter_log;
-// S3.4 T7 follow-up M1: the plugin-work producer of the dev worker's supervisor, built only from the bed's `[metering]`
-#[cfg(feature = "dev-worker")]
+// S3.4 T7 follow-up M1: the plugin-work producer of the dev worker's supervisor, from the bed's `[metering]`; S3.4 (A):
+// and of the product binding resolver's supervisors, from the cluster's TelemetryAssignment records
+#[cfg(feature = "data-path")]
 mod plugin_metering;
 // S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
 // shared by the bed's host and the product's

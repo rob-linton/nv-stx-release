@@ -8,8 +8,10 @@
 //! - B1: metering stays disabled. Every sealed checkpoint is logged and released by `discard_unappended`, never
 //!   appended: storage has no append path for this producer and `[metering]` has no `append` key. `[billing]
 //!   metering_enabled` does not change it.
-//! - B2: no producer without an installed `ProducerId`: without `[metering]` (a product build has no such key) no
-//!   [`PluginMeters`] is built and nothing is counted. The ID is taken as assigned, never derived.
+//! - B2 (as amended 19 November 2026): no producer without an assigned `ProducerId`, taken from the bed's `[metering]`
+//!   key in a bed build, or from the cluster's TelemetryAssignment `0x11` `producers[]` in a product build ([`product`]),
+//!   never from local configuration, a plugin or a request. Without one no [`PluginMeters`] is built and nothing is
+//!   counted. The ID is taken as assigned, never derived.
 //! - B3-B6: the broker's (`PluginMeters`): forced seals, `seq` per (producer, epoch, namespace), a cut every
 //!   [`CHECKPOINT_PERIOD_MS`] of monotonic time (`time_quality = unqualified`), one INFO line per sealed checkpoint.
 //!
@@ -25,7 +27,9 @@
 
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "dev-worker")]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,9 +38,14 @@ use nv_stx_billing::producer::{CHECKPOINT_PERIOD_MS, ProducerEpoch};
 use nv_stx_extension::broker::meters::PluginMeters;
 use nv_stx_telemetry::producer::next_boot_seq;
 
+#[cfg(feature = "dev-worker")]
 use crate::config::MeteringConfig;
+use nv_stx_cp_019_tikv_metadata::infra_assign::AssignmentStore;
+use nv_stx_types::id::{NodeId, ProducerId};
 
-/// SEAM-19 §3.9: storage's producer account directory under `producers/`.
+/// SEAM-19 §3.9: storage's producer account directory under `producers/` (the bed's; the product's is
+/// [`PRODUCT_STATE_DIR`]).
+#[cfg(feature = "dev-worker")]
 pub(crate) const ACCOUNT: &str = "nvstx-storage";
 /// SEAM-18 §3.18: the counter file.
 pub(crate) const BOOT_SEQ_FILE: &str = "boot-seq";
@@ -45,7 +54,11 @@ const BOOT_SEQ_TMP: &str = "boot-seq.tmp";
 /// The longest `boot-seq` file read (a `u32` and a newline fit many times over).
 const BOOT_SEQ_MAX: u64 = 64;
 
+/// A product node's producer state directory (SEAM-19 §3.9, as nv-stx-lb's `/var/lib/nv-stx/producers/nvstx-lb`).
+pub(crate) const PRODUCT_STATE_DIR: &str = "/var/lib/nv-stx/producers/nvstx-storage";
+
 /// The bed's producer state directory: `<runtime_dir>/producers/nvstx-storage`.
+#[cfg(feature = "dev-worker")]
 pub(crate) fn bed_state_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("producers").join(ACCOUNT)
 }
@@ -100,12 +113,16 @@ pub(crate) fn next_boot(dir: &Path) -> io::Result<(u32, bool)> {
     Ok((boot_seq, reset_seen))
 }
 
-/// The producer of assignment `m`, its epoch from the counter in `state_dir` and a fresh boot nonce. Not started: see
-/// [`start`].
+/// The producer `producer_id` at `producer_index`, its epoch from the counter in `state_dir` and a fresh boot nonce. Not
+/// started: see [`started`].
 ///
 /// # Errors
 /// The counter cannot be read and written durably, the nonce cannot be drawn, or the counter set refuses the producer.
-pub(crate) fn open(m: &MeteringConfig, state_dir: &Path) -> io::Result<PluginMeters> {
+pub(crate) fn open(
+    producer_id: ProducerId,
+    producer_index: u16,
+    state_dir: &Path,
+) -> io::Result<PluginMeters> {
     let (boot_seq, reset_seen) = next_boot(state_dir)?;
     let mut nonce = [0u8; 4];
     SystemRandom::new()
@@ -115,16 +132,73 @@ pub(crate) fn open(m: &MeteringConfig, state_dir: &Path) -> io::Result<PluginMet
         boot_seq,
         boot_nonce: u32::from_be_bytes(nonce),
     };
-    PluginMeters::new(m.producer_id, m.producer_index, epoch, reset_seen)
+    PluginMeters::new(producer_id, producer_index, epoch, reset_seen)
         .map_err(|e| io::Error::other(e.code()))
 }
 
-/// The started producer of assignment `m` under `runtime_dir` ([`bed_state_dir`]), its period task cutting every
-/// [`CHECKPOINT_PERIOD_MS`]. Metering is disabled (B1), so a producer that cannot start is a warning and storage
-/// serves, and counts nothing, without it (`None`), as the lb does.
+/// The started producer of the bed's assignment `m` under `runtime_dir` ([`bed_state_dir`]) ([`started`]).
+#[cfg(feature = "dev-worker")]
 pub(crate) fn start(m: &MeteringConfig, runtime_dir: &Path) -> Option<Arc<PluginMeters>> {
-    let dir = bed_state_dir(runtime_dir);
-    let meters = match open(m, &dir) {
+    started(m.producer_id, m.producer_index, &bed_state_dir(runtime_dir))
+}
+
+/// S3.4 (SEAM-25 owner ruling B2 as amended, 19 November 2026): a product node's producer. Its `ProducerId` is the one
+/// the cluster's TelemetryAssignment `0x11` records hold for `(node, ExtensionHost, 0)`, recorded by CP-019's record half
+/// on the first start (`own_extension_host_producer`, minted by the storage kernel, [`crate::meter_log::StorageProducerIssuer`])
+/// and answered as stored on every later one; `node` is the verified product identity's, never configuration. Fail
+/// closed (owner condition (3)): when the family cannot be read, is past its bound or still races, there is no producer
+/// (`None`, nothing is counted), with one WARN naming the code only; never a retry loop and never a local ID. The epoch
+/// counter lives in `state_dir` ([`PRODUCT_STATE_DIR`]), so `seq` is never reused across restarts.
+pub(crate) async fn product<S: AssignmentStore + ?Sized>(
+    store: &S,
+    node: &NodeId,
+    state_dir: &Path,
+) -> Option<Arc<PluginMeters>> {
+    let (producer_id, producer_index) = assigned(store, node).await?;
+    let meters = started(producer_id, producer_index, state_dir)?;
+    tracing::info!(
+        scope = "node",
+        producer_kind = "ExtensionHost",
+        "plugin metering: the product producer is assigned (sealed checkpoints are inspected, not appended)"
+    );
+    Some(meters)
+}
+
+/// The `(ProducerId, index)` the cluster's TelemetryAssignment records hold for `(node, ExtensionHost, 0)`, recorded on
+/// the first ask ([`product`]'s rules); `None`, with its one WARN, when there is none.
+pub(crate) async fn assigned<S: AssignmentStore + ?Sized>(
+    store: &S,
+    node: &NodeId,
+) -> Option<(ProducerId, u16)> {
+    match nv_stx_cp_019_tikv_metadata::own_producer::own_extension_host_producer(
+        store,
+        &crate::meter_log::StorageProducerIssuer,
+        node,
+    )
+    .await
+    {
+        Ok(a) => Some((a.producer_id, a.producer_index)),
+        Err(e) => {
+            // SEAM-25 INV-BIL-04 (owner condition (3)): no assignment, no producer: nothing is counted, never guessed
+            tracing::warn!(
+                scope = "node",
+                code = %e.code(),
+                "plugin metering: no ExtensionHost producer is assigned to this node; plugin calls are not counted"
+            );
+            None
+        }
+    }
+}
+
+/// The started producer `producer_id` at `producer_index` with its counter in `state_dir`, its period task cutting
+/// every [`CHECKPOINT_PERIOD_MS`]. Metering is disabled (B1), so a producer that cannot start is a warning and storage
+/// serves, and counts nothing, without it (`None`), as the lb does.
+pub(crate) fn started(
+    producer_id: ProducerId,
+    producer_index: u16,
+    dir: &Path,
+) -> Option<Arc<PluginMeters>> {
+    let meters = match open(producer_id, producer_index, dir) {
         Ok(p) => Arc::new(p),
         Err(e) => {
             tracing::warn!(
@@ -163,5 +237,9 @@ pub(crate) fn drain(meters: &PluginMeters) {
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-worker"))]
 mod tests;
+
+#[cfg(test)]
+#[path = "plugin_metering/product_tests.rs"]
+mod product_tests;

@@ -93,7 +93,7 @@ fn s34t7_m1_the_boot_seq_increments_across_two_starts() {
     let file = dir.join(BOOT_SEQ_FILE);
     let m = assignment(2);
     let epoch = |p: &PluginMeters| p.counters().producer().epoch;
-    let first = open(&m, &dir).expect("first start");
+    let first = open(m.producer_id, m.producer_index, &dir).expect("first start");
     assert_eq!(epoch(&first).boot_seq, 1);
     assert_eq!(std::fs::read_to_string(&file).expect("counter"), "1\n");
     drop(first);

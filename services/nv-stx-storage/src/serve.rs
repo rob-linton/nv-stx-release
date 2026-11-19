@@ -609,6 +609,9 @@ pub(crate) struct ProductExec {
     instance: nv_stx_types::topology::InstanceRef,
     /// S3.4: the binding resolver the exec server consults, kept so step 9 stops its supervisors before the final seal.
     resolver: Arc<crate::exec::resolver::Resolver>,
+    /// S3.4 (A): the resolver's plugin-work producer (`None`: nothing is counted), drained at step 9 after the resolver
+    /// stops.
+    plugin_meters: Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
 }
 
 /// The product acceptor's context: storage's product `identity` on `path` with `topology`, the META host `meta`,
@@ -682,6 +685,20 @@ impl ProductReady {
                 Arc::clone(&e.host) as Arc<dyn crate::exec::serve::DataSink>,
             )
         })
+    }
+
+    /// S3.4: the binding resolver and its plugin-work producer, for step 9's stop and final seal; `None` without an
+    /// exec server.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn plugin_work(
+        &self,
+    ) -> Option<(
+        Arc<crate::exec::resolver::Resolver>,
+        Option<Arc<nv_stx_extension::broker::meters::PluginMeters>>,
+    )> {
+        self.exec
+            .as_ref()
+            .map(|e| (Arc::clone(&e.resolver), e.plugin_meters.clone()))
     }
 
     /// The nvrpc/1 acceptor on `listener` (bound at `path`) over the product identity, admitting only the lb account.
@@ -1132,11 +1149,34 @@ pub(crate) async fn product_prestart(
                 // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
                 let releases: Arc<dyn crate::releases::ReleaseStore> =
                     Arc::new(crate::releases::ReleaseTree::system());
-                // S3.4 (XO MAJOR; SEAM-25 owner YES (a)-(e), 19 November 2026): the one plugin-work producer, when
-                // the bed built one, counts every binding supervisor's calls; stopped before the final seal (step 9)
+                // S3.4 (XO MAJOR (A); SEAM-25 owner ruling B2 as amended, 19 November 2026): the ONE plugin-work
+                // producer of this process counts every binding supervisor's calls: the bed's when it built one,
+                // otherwise this node's ExtensionHost producer from the cluster's TelemetryAssignment records, for the
+                // verified product identity's node (fail closed: none, nothing counted). Its supervisors are stopped
+                // and joined before its final seal (step 9)
+                let plugin_meters = match plugin_meters {
+                    Some(m) => Some(m),
+                    None => match nv_stx_types::id::NodeId::from_bytes(start.identity.node_id()) {
+                        Ok(node) => {
+                            crate::plugin_metering::product(
+                                authority.authority(),
+                                &node,
+                                Path::new(crate::plugin_metering::PRODUCT_STATE_DIR),
+                            )
+                            .await
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                scope = "node",
+                                "plugin metering: the product identity names no node; plugin calls are not counted"
+                            );
+                            None
+                        }
+                    },
+                };
                 let resolver = Arc::new(
                     crate::exec::resolver::Resolver::product(Arc::clone(&releases))
-                        .with_meters(plugin_meters),
+                        .with_meters(plugin_meters.clone()),
                 );
                 let e = e.with_resolver(Arc::clone(&resolver));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
@@ -1213,6 +1253,7 @@ pub(crate) async fn product_prestart(
                     meta: authority,
                     instance,
                     resolver,
+                    plugin_meters,
                 });
             }
             // S4.2: storage.broker.local is served by this META host (the agent's version counts, search and
@@ -1879,6 +1920,9 @@ async fn start_and_serve(
     // P3b-2 S5: the product exec server is the pool opening's data sink (the GET engine over the shared authority)
     #[cfg(all(not(feature = "bed-config-source"), feature = "data-path"))]
     let product_sink = product.as_ref().and_then(ProductReady::data_sink);
+    // S3.4: the product binding resolver and its producer, held for step 9's stop and final seal
+    #[cfg(feature = "data-path")]
+    let product_plugin_work = product.as_ref().and_then(ProductReady::plugin_work);
     // a READY storage that serves nothing must say so (plan §9.1 M9)
     #[cfg(not(feature = "bed-file-identity"))]
     let base = match &product {
@@ -2160,10 +2204,24 @@ async fn start_and_serve(
     // the rows are written through it). A process that keeps no rows does nothing
     #[cfg(feature = "bed-config-source")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
+    // S3.4 (SEAM-25 owner condition (b)): the product binding resolver's supervisors are stopped and joined before the
+    // final seal, so no binding call counts after it
+    #[cfg(feature = "data-path")]
+    let final_meters = match product_plugin_work {
+        Some((resolver, meters)) => {
+            let _ =
+                tokio::task::spawn_blocking(move || resolver.stop_all(RESOLVER_STOP_JOIN)).await;
+            meters
+        }
+        None => None,
+    };
+    // the process has ONE producer (owner condition (a)): the product resolver's, else the dev worker's
+    #[cfg(feature = "dev-worker")]
+    let final_meters = final_meters.or_else(|| plugin_meters.clone());
     // S3.4 T7 follow-up M1: the plugin-work producer's `final` checkpoints, once the listeners are closed (SEAM-25 §3.9
     // rule 3); sealed, logged and discarded unappended (owner ruling B1)
-    #[cfg(feature = "dev-worker")]
-    if let Some(m) = &plugin_meters {
+    #[cfg(feature = "data-path")]
+    if let Some(m) = &final_meters {
         crate::plugin_metering::drain(m);
     }
     #[cfg(feature = "provider-cp-019")]
@@ -2174,6 +2232,10 @@ async fn start_and_serve(
     payload.file.unlink();
     Ok(())
 }
+
+/// S3.4: the longest step 9 waits for in-flight binding calls before the plugin-work producer's final seal.
+#[cfg(feature = "data-path")]
+const RESOLVER_STOP_JOIN: Duration = Duration::from_secs(2);
 
 /// Where step 8 hears a stop: the service's signals (a channel in tests).
 pub(crate) trait StopSource {
