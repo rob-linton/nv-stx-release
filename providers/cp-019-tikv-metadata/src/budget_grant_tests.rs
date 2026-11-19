@@ -42,7 +42,6 @@ fn deadline() -> Deadline {
 /// each step with its own CommitId (never the doc write's).
 pub(crate) struct Steps {
     issue: MetadataScope,
-    install: MetadataScope,
     accept: MetadataScope,
     grant_id: GrantId,
 }
@@ -66,13 +65,6 @@ impl Steps {
         g[0] = n.as_bytes()[0];
         Self {
             issue: budget(0xB1),
-            install: MetadataScope::for_test_limits_admin(
-                t,
-                Some(n),
-                commit(0xB2),
-                deadline(),
-                Some(who),
-            ),
             accept: budget(0xB3),
             grant_id: GrantId::from_bytes(g).unwrap(),
         }
@@ -80,7 +72,6 @@ impl Steps {
     pub(crate) fn enforce(&self) -> EnforceFirst<'_> {
         EnforceFirst {
             issue_scope: &self.issue,
-            install_scope: &self.install,
             accept_scope: &self.accept,
             grant_id: self.grant_id,
             envelope_id: GrantId::from_bytes([0xE7; 16]).unwrap(),
@@ -589,22 +580,24 @@ fn a_replayed_put_issues_once() {
     assert_eq!(counts(&mem), (2, 1, 1, 1));
 }
 
-/// Retry after a failed doc write: issue, install and accept commit (transactions 2-4), the doc write (transaction 5)
-/// fails at commit; the retry under the same key finds the grant with equal amounts (no second issue, no second audit
-/// row), and the document is then written at generation 1.
+/// Retry after a failed doc write: the issue commits (transaction 2), the install-and-document transaction
+/// (transaction 3, #3002 M1) fails at commit and leaves neither the instance, the shard nor the document (the grant
+/// stays `Issued`, never installed); the retry under the same key finds the grant with equal amounts (no second
+/// issue, no second audit row), installs it with the document at generation 1 and accepts it.
 #[test]
 fn a_retry_after_a_failed_doc_write_issues_once_and_writes_the_document() {
     let mem = owned();
-    mem.on_begin(5, |m| m.fail_next_commit(md::MD_AUTHORITY_UNAVAILABLE));
+    mem.on_begin(3, |m| m.fail_next_commit(md::MD_AUTHORITY_UNAVAILABLE));
     assert_eq!(code(put(&mem, 2, 0, 4096, 9)), md::MD_AUTHORITY_UNAVAILABLE);
     assert_eq!(doc_generation(&mem, 2), 0);
     let g = grant(&mem, 2).unwrap().record;
-    assert_eq!((g.state, g.grant_generation), (GRANT_STATE_ACCEPTED, 1));
-    assert_eq!(counts(&mem), (2, 1, 1, 1));
+    assert_eq!((g.state, g.grant_generation), (GRANT_STATE_ISSUED, 1));
+    assert_eq!(counts(&mem), (2, 0, 0, 1));
     let w = put(&mem, 2, 0, 4096, 9).unwrap();
     assert_eq!((w.generation, w.replayed), (1, false));
     assert_eq!(doc_generation(&mem, 2), 1);
-    assert_eq!(grant(&mem, 2).unwrap().record.grant_generation, 1);
+    let g = grant(&mem, 2).unwrap().record;
+    assert_eq!((g.state, g.grant_generation), (GRANT_STATE_ACCEPTED, 1));
     assert_eq!(counts(&mem), (2, 1, 1, 1));
 }
 
@@ -636,6 +629,53 @@ fn an_increase_reissues_at_generation_two_and_a_decrease_is_refused() {
     assert_eq!(code(put(&mem, 2, 2, 1024, 13)), err::ERR_FEATURE_PLANNED);
     assert_eq!(mem.snapshot(), before);
     assert_eq!(doc_generation(&mem, 2), 2);
+}
+
+/// #3002 review M1 (MAJOR, XO 18 Nov; owner yeses nv-stx8, nv-stx7, nv-stx5): two PUTs at the same `If-Match` race.
+/// The first PUT takes transactions 1-4 (PRE, ISSUE, INSTALL + DOCUMENT, ACCEPT). B passes its PRE check (transaction
+/// 5); A (6000) then commits every step and its document before B's issue (transaction 6); B (8192) issues, and its
+/// install-and-document transaction is refused `ERR_REVISION_CONFLICT`.
+/// DENY: B installs nothing. Its GrantInstance `0x62` and shard `0x61` are exactly as A left them, the document stays
+/// at generation 2 with 6000, and what the namespace enforces equals its configured document (SEAM-21 §3.8.3
+/// enforced-first). B's grant stays `Issued` (generation 3, never installed, counted toward Σ: the owed reconciler).
+/// ALLOW: B again at the fresh `If-Match` 2 (a new key) carries the issued grant forward, installs 8192 with the
+/// document at generation 3 and accepts it.
+#[test]
+fn deny_a_put_that_loses_the_document_race_leaves_enforcement_at_the_winners_document() {
+    use std::sync::{Arc, Mutex};
+    let mem = owned();
+    put(&mem, 2, 0, 4096, 31).unwrap();
+    let after_a = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&after_a);
+    mem.on_begin(6, move |m| {
+        let a = put(m, 2, 1, 6000, 32).unwrap();
+        assert_eq!((a.generation, a.replayed), (2, false));
+        *seen.lock().unwrap() = Some((
+            instance(m, 2, grant_id_of(2)).unwrap(),
+            shard(m, 2).unwrap(),
+        ));
+    });
+    assert_eq!(code(put(&mem, 2, 1, 8192, 33)), err::ERR_REVISION_CONFLICT);
+    let (i_a, s_a) = after_a.lock().unwrap().take().expect("A ran inside B");
+    let i = instance(&mem, 2, grant_id_of(2)).unwrap();
+    let s = shard(&mem, 2).unwrap();
+    assert_eq!((&i, &s), (&i_a, &s_a));
+    assert_eq!((i.amounts, s.allowance), (max(6000), 6000));
+    assert_eq!(doc_generation(&mem, 2), 2);
+    assert_eq!(enforced(&mem, 2), Some(2));
+    let g = grant(&mem, 2).unwrap().record;
+    assert_eq!(
+        (g.state, g.grant_generation, g.amounts),
+        (GRANT_STATE_ISSUED, 3, max(8192))
+    );
+    // ALLOW: B at the fresh If-Match
+    let w = put(&mem, 2, 2, 8192, 34).unwrap();
+    assert_eq!((w.generation, w.replayed), (3, false));
+    let i = instance(&mem, 2, grant_id_of(2)).unwrap();
+    assert_eq!((i.grant_generation, i.amounts), (3, max(8192)));
+    assert_eq!(shard(&mem, 2).unwrap().allowance, 8192);
+    let g = grant(&mem, 2).unwrap().record;
+    assert_eq!((g.state, g.grant_generation), (GRANT_STATE_ACCEPTED, 3));
 }
 
 /// Envelope (SEAM-21 INV-ADM-04): with the tenant's ceiling at 10000, namespace 2's grant of 6000 fits and writes the
@@ -784,7 +824,7 @@ fn deny_step_scopes_that_are_not_this_changes() {
     b.issue_scope = &foreign.issue;
     cases.push(b);
     let mut c = ok.enforce();
-    c.install_scope = &foreign.install;
+    c.accept_scope = &foreign.accept;
     cases.push(c);
     let mut d = ok.enforce();
     d.envelope_id = d.grant_id;
@@ -857,7 +897,8 @@ fn allow_an_install_appends_one_limits_changed_at_the_enforced_generation() {
     let e = &ev[0];
     assert_eq!(e.partition, 0);
     assert_eq!(e.id, vec![0xE2; 16]);
-    assert_eq!(e.commit_id, commit(0xB2).as_bytes().to_vec());
+    // #3002 M1: the install commits in the doc write's transaction, under its CommitId
+    assert_eq!(e.commit_id, commit(0x72).as_bytes().to_vec());
     let d = LimitsChanged::decode_data(&e.data).unwrap();
     assert_eq!(d, LimitsChanged::namespace(*namespace(2).as_bytes(), 1));
     assert_eq!(enforced(&mem, 2), Some(d.limits_generation));
@@ -865,7 +906,8 @@ fn allow_an_install_appends_one_limits_changed_at_the_enforced_generation() {
 }
 
 /// Same transaction (independent oracle: the store's own atomicity): the install's commit fails (transaction 3:
-/// PRE, ISSUE, INSTALL), and neither the instance nor the event exists; the retry installs and emits exactly one.
+/// PRE, ISSUE, INSTALL + DOCUMENT), and neither the instance nor the event exists; the retry installs and emits
+/// exactly one.
 #[test]
 fn a_failed_install_commit_leaves_neither_the_instance_nor_the_event() {
     let mem = owned();

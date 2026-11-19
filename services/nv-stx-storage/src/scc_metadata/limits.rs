@@ -6,9 +6,9 @@
 //!   namespace's accepted grant's generation, `"0"` with none and for a tenant, `apply_state` `"pending"`) with its
 //!   generation as the ETag revision.
 //! - (S4.19 T3, SEAM-21 §3.8.3) the update is applied enforced-first: this handler mints the issue and accept
-//!   `BudgetGrantAdminGrant`s, a second `LimitsAdminGrant` for the install, a fresh CommitId per step, two fresh
-//!   GrantIds and the issue record's AuditEventId (`enforce_steps`); CP-019 issues, installs and accepts the grant, then
-//!   writes the document (`nv_stx_cp_019_tikv_metadata::budget_grant`). No reconciler issues or widens a grant.
+//!   `BudgetGrantAdminGrant`s, a fresh CommitId per step, two fresh GrantIds and the issue record's AuditEventId
+//!   (`enforce_steps`); CP-019 issues the grant, installs it with the document in the doc write's one transaction, then
+//!   accepts it (`nv_stx_cp_019_tikv_metadata::budget_grant`). No reconciler issues or widens a grant.
 //! - `metadata.namespace_limits.update` (`[tenant, namespace]`, `If-Match` required, fields 4, 9 and 14 required): the
 //!   body is the PATCH JSON (`nv_stx_admission::bucket::LimitsPatch::from_json`). It names no role: CP-019 decides it,
 //!   by the security-profile route's owner check in the write's own transaction (only the tenant's Active root, at the
@@ -124,7 +124,6 @@ impl nv_stx_kernel::authority::LiveAuthority for TenantLive {
 /// S4.19 T3: the owned scopes and identities of a namespace limits change's enforced-first steps.
 struct EnforceSteps {
     issue: nv_stx_metadata::authority::MetadataScope,
-    install: nv_stx_metadata::authority::MetadataScope,
     accept: nv_stx_metadata::authority::MetadataScope,
     grant_id: nv_stx_types::id::GrantId,
     envelope_id: nv_stx_types::id::GrantId,
@@ -137,7 +136,6 @@ impl EnforceSteps {
     fn enforce(&self) -> EnforceFirst<'_> {
         EnforceFirst {
             issue_scope: &self.issue,
-            install_scope: &self.install,
             accept_scope: &self.accept,
             grant_id: self.grant_id,
             envelope_id: self.envelope_id,
@@ -507,7 +505,8 @@ impl ProductHandler {
             commit,
             input.caller.principal,
         );
-        // S4.19 T3 (SEAM-21 §3.8.3 enforced-first): the issue, install and accept steps' scopes and identities
+        // S4.19 T3 (SEAM-21 §3.8.3 enforced-first): the issue and accept steps' scopes and identities (the install runs
+        // in the doc write's own transaction and scope)
         let steps =
             match self.enforce_steps(scope, &input, id, request.deadline_unix_ms, boot_epoch) {
                 Ok(s) => s,
@@ -540,8 +539,7 @@ impl ProductHandler {
     }
 
     /// S4.19 T3: the enforced-first steps of a namespace limits change (SEAM-21 §3.8.3): two kernel-minted
-    /// `BudgetGrantAdminGrant`s (issue, accept) and a second `LimitsAdminGrant` (install), each scope with its own fresh
-    /// CommitId, a fresh GrantId for a first grant and another for a first envelope (storage pilot mint), and the issue
+    /// `BudgetGrantAdminGrant`s (issue, accept), each scope with its own fresh CommitId, a fresh GrantId for a first grant and another for a first envelope (storage pilot mint), and the issue
     /// record's facts as the T1 draft takes them (a fresh AuditEventId, this node, boot, the dispatch's request ID and
     /// actor key digest).
     fn enforce_steps(
@@ -573,13 +571,6 @@ impl ProductHandler {
         };
         let issue_grant = budget()?;
         let accept_grant = budget()?;
-        let install_grant = mint_grant(
-            &live,
-            &self.local,
-            scope.tenant,
-            Some(scope.namespace),
-            deadline,
-        )?;
         // the install's limits.changed carries the namespace's policy generation as the live view holds it (the doc
         // write's audit reads the same source)
         let policy_generation = live
@@ -595,7 +586,7 @@ impl ProductHandler {
             )
             .map_err(|_| err::ERR_INTERNAL)
         };
-        let (issue_commit, install_commit, accept_commit) = (commit()?, commit()?, commit()?);
+        let (issue_commit, accept_commit) = (commit()?, commit()?);
         let ids = (
             nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Storage, nv_stx_types::id::GrantKind>(
                 &mut entropy,
@@ -621,11 +612,6 @@ impl ProductHandler {
                 issue_grant,
                 actor,
                 issue_commit,
-            ),
-            install: nv_stx_metadata::authority::MetadataScope::for_limits_admin(
-                install_grant,
-                install_commit,
-                actor,
             ),
             accept: nv_stx_metadata::authority::MetadataScope::for_budget_grant_admin(
                 accept_grant,
