@@ -281,7 +281,7 @@ where
         },
         None,
     )?;
-    // SEAM-06: the publication path refuses every write of a namespace without its fence
+    // the fence at the first epoch: the publication path refuses every write of a namespace without one
     txn.put_if_revision(
         &NamespaceFenceKey,
         &NamespaceFence::active(NEW_NAMESPACE_EPOCH),
