@@ -741,7 +741,7 @@ fn p4d_ready_multi_holder_one_sync_off_gets_a_reader_only_bench_ack() {
             .unwrap();
     let exec = once(
         &src,
-        "lete=e.with_bench(bench).with_product_membership(declared);",
+        "lete=e.with_bench(bench).with_product_membership(declared).with_product_holders(holders);",
     );
     assert!(gate < reader && reader < fallback && fallback < meta && meta < exec);
 }
