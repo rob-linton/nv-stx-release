@@ -46,6 +46,8 @@ pub(crate) fn run(
             mode: "sync",
             outcome,
             binding_generation: None,
+            receipt: None,
+            release: None,
         },
         out.is_ok(),
     );

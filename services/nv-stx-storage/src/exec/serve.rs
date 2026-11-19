@@ -2485,7 +2485,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 self.start_window(b, namespaces);
             }
             // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
-            // window (multi-node product writes stay two-sync, `bench_ack::catalog_fallback`)
+            // window (q150 P3-2: it answers one-sync only as the membership record's sole ack-capable member)
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
@@ -2621,6 +2621,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
             self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
+        // S4.8 task 3: with CP-010 linked, the GET engine decodes a compressed record; without it the engine holds no
+        // codec and refuses its representation (never read as raw)
+        #[cfg(feature = "provider-cp-010")]
+        engine.set_record_codec(crate::cp010::decoder());
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
         #[cfg(feature = "provider-cp-011")]
@@ -4745,6 +4749,7 @@ impl<S: ExecSource> SessionExec<S> {
                     nv_stx_kernel::authority::op::PUT_BUCKET_VERSIONING => self
                         .put_bucket_versioning(
                             &md_scope,
+                            &scope,
                             *bucket,
                             &t.document,
                             super::versioning::installed(),
@@ -5886,6 +5891,7 @@ impl<S: ExecSource> SessionExec<S> {
     fn put_bucket_versioning(
         &self,
         md_scope: &MetadataScope,
+        scope: &NamespaceScope,
         bucket: BucketId,
         document: &[u8],
         provider: Option<&dyn nv_stx_extension_api::version_lifecycle::VersionLifecycleProvider>,
@@ -5901,16 +5907,19 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(to) = super::versioning::requested(document) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
-        // S6.25 slice 1: one-sync PUTs answered while the bucket was unversioned publish before the change commits, and
-        // its later PUTs take two-sync, so none is ever superseded and dropped under versioning
-        if let Err(e) = self.host.rt.block_on(super::bench_ack::versioning_drain(
+        // S6.24 V4 (q90 Q3, as DeleteBucket): another node's answered PUTs of the bucket are published first. S6.25 slice
+        // 1: then one-sync PUTs answered while the bucket was unversioned publish before the change commits, and its
+        // later PUTs take two-sync, so none is ever superseded and dropped under versioning
+        if let Err(e) = super::bench_ack::versioning_gates(
+            &self.host.rt,
             self.host.bench.as_deref(),
             self.host
                 .replayed
                 .load(std::sync::atomic::Ordering::Acquire),
+            scope,
             bucket,
             md_scope.deadline(),
-        )) {
+        ) {
             let status = engine_status(&e);
             tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
             return failure(status, &e);
@@ -6732,7 +6741,12 @@ impl<S: ExecSource> SessionExec<S> {
             .collect();
         // S2.7 3e: on a resolving host the bucket's records name the Complete's object.pre-publish gate (a bound
         // binding's own worker); a refusal answers before anything is assembled or published
-        let resolved = match (self.host.pre_publish.is_none(), self.host.resolver.as_ref()) {
+        // SEAM-21 INV-ADM-48: a bound Complete holds its plugin_jobs slot (`_job_slot`) until this function returns,
+        // its publication included, as a PUT does
+        let (resolved, _job_slot) = match (
+            self.host.pre_publish.is_none(),
+            self.host.resolver.as_ref(),
+        ) {
             (true, Some(r)) => {
                 let rt = &self.host.rt;
                 match super::put_admit::complete_pre_publish_resolved(
@@ -6748,7 +6762,7 @@ impl<S: ExecSource> SessionExec<S> {
                     }
                 }
             }
-            _ => None,
+            _ => (None, None),
         };
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
         // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
