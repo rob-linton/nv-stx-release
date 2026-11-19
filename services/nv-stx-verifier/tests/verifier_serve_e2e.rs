@@ -1132,3 +1132,188 @@ fn l2a_a_renewal_of_the_same_key_supersedes_nothing_and_a_new_key_does() {
         verify_in(&view, &third).expect("the new key's decision verifies");
     });
 }
+
+/// S5.4 slice 1 (WP-D4-04 task 0, OD-ID-03 (a)): `serve --journal` keeps the revocation feed across a restart. A new
+/// service key supersedes the first decision (a feed entry); the verifier is stopped and started again on the same
+/// `--journal` and `--member-key`. DENY: the restarted member's snapshot still revokes the superseded decision (before
+/// the journal, a restart lost it). ALLOW: the decision that superseded it still verifies, and the feed's generation
+/// did not fall.
+#[test]
+fn s54_the_journalled_feed_survives_a_verifier_restart() {
+    journalled_feed_survives_a_restart("--journal", "verifier.journal");
+}
+
+/// S5.4 slice 2 (WP-D4-04 task 0, OD-ID-03 (a)): the same restart with `serve --journal-raft DIR`, the replicated
+/// journal as a one-member group (initialized on the first start, restored on the second). DENY: the superseded
+/// decision stays revoked across the restart. ALLOW: the newer decision verifies and the generation did not fall.
+#[test]
+fn s54_the_raft_journalled_feed_survives_a_verifier_restart() {
+    journalled_feed_survives_a_restart("--journal-raft", "verifier.raft");
+}
+
+/// The restart case of the two journals: `flag` names the journal, `name` its file or directory under the case's
+/// scratch directory (absent before the first start; the server creates it).
+fn journalled_feed_survives_a_restart(flag: &str, name: &str) {
+    let base = std::env::temp_dir().join(format!(
+        "nvstx-verifier-s54-{}-{}",
+        flag.trim_start_matches('-'),
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let _tmp = Tmp(base.clone());
+    let root = DevRoot::create(&base.join("dev-root"), IssueTime(now_s())).unwrap();
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = Card::new(&base.join("host"), [0x11; 16]);
+    let assoc = base.join("associations");
+    fs::write(
+        &assoc,
+        format!(
+            "{} {} 1\n{} {} 1\n",
+            card.node.to_text(),
+            card.pin.fingerprint.display(),
+            host.node.to_text(),
+            host.pin.fingerprint.display(),
+        ),
+    )
+    .unwrap();
+    let start = |run_file: &Path| {
+        Server(
+            Command::new(env!("CARGO_BIN_EXE_nv-stx-verifier"))
+                .arg("serve")
+                .arg("--dir")
+                .arg(base.join("dev-root"))
+                .arg("--node")
+                .arg(host.node.to_text())
+                .arg("--listen")
+                .arg("127.0.0.1:0")
+                .arg("--associations")
+                .arg(&assoc)
+                .arg("--run-file")
+                .arg(run_file)
+                .arg("--member-key")
+                .arg(base.join("member.key"))
+                .arg(flag)
+                .arg(base.join(name))
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run_file = base.join("serve-1.run");
+    let mut server = start(&run_file);
+    let run = read_run_file(&run_file, &mut server);
+    let snapshot = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+    let feed_of = |m: Message| match m {
+        Message::RevocationFeed(f) => f.feed,
+        other => panic!("expected a feed message, got {other:?}"),
+    };
+    let (first, second, generation_before) = rt.block_on(async {
+        let mut s = connect(&run, &root, &card).await.unwrap();
+        let challenge = call(&mut s, 1, &open(card.node_bytes())).await.unwrap();
+        let Message::Decision(d) = call(&mut s, 2, &bundle(&card, &challenge)).await.unwrap()
+        else {
+            panic!("expected a device decision");
+        };
+        let members = [MemberKey {
+            member_id: run.member_id,
+            public_key: &run.member_public,
+        }];
+        let cluster = *dev_cluster(&card.node).unwrap().as_bytes();
+        let device_ctx = VerifyContext {
+            trust_domain: &run.trust_domain,
+            cluster_id: cluster,
+            audience: "svc-issuer",
+            expected_kind: DecisionKind::Device,
+            now_ms: now_s() * 1000,
+            member_keys: &members,
+            require_production: false,
+            is_revoked: &never_revoked,
+            presented_spki_sha256: None,
+        };
+        let device_id = verify_decision(&d.decision, &device_ctx)
+            .unwrap()
+            .decision
+            .common
+            .admission_id;
+        let mut a = connect_as(&run, &root, agent_leaf(&root, &card.node))
+            .await
+            .unwrap();
+        let st = ServiceRole::Storage;
+        let ask = |key: &ServiceKey| {
+            Message::ServiceAdmission(ServiceAdmissionRequest {
+                service_key: key.point(),
+                pop: key.pop(&run.trust_domain, &card.node, st, &device_id, 1),
+                role: u64::from(st.code()),
+                qualifier: String::new(),
+                device_decision: d.decision.clone(),
+                config_generation: 1,
+            })
+        };
+        let admitted = |m: Message| match m {
+            Message::ServiceDecision(sd) => sd,
+            other => panic!("expected a service decision, got {other:?}"),
+        };
+        let first = admitted(call(&mut a, 1, &ask(&ServiceKey::new())).await.unwrap());
+        // a new key for the same (node, role): the first decision is superseded (one journalled feed entry)
+        let second = admitted(call(&mut a, 2, &ask(&ServiceKey::new())).await.unwrap());
+        let mut view = RevocationView::new(&run.trust_domain, run.feed_cluster);
+        view.apply(
+            &feed_of(call(&mut a, 3, &snapshot).await.unwrap()),
+            &members,
+        )
+        .unwrap();
+        assert_eq!(
+            view.entries().len(),
+            1,
+            "the superseding entry is published"
+        );
+        (first, second, view.generation().unwrap())
+    });
+    drop(server);
+    // the restart: same journal, same member key
+    let run_file = base.join("serve-2.run");
+    let mut server = start(&run_file);
+    let run2 = read_run_file(&run_file, &mut server);
+    assert_eq!(run2.member_id, run.member_id, "the same member");
+    rt.block_on(async {
+        let members = [MemberKey {
+            member_id: run2.member_id,
+            public_key: &run2.member_public,
+        }];
+        let mut a = connect_as(&run2, &root, agent_leaf(&root, &card.node))
+            .await
+            .unwrap();
+        let mut view = RevocationView::new(&run2.trust_domain, run2.feed_cluster);
+        view.apply(
+            &feed_of(call(&mut a, 1, &snapshot).await.unwrap()),
+            &members,
+        )
+        .unwrap();
+        assert!(view.generation().unwrap() >= generation_before);
+        let cluster = *dev_cluster(&card.node).unwrap().as_bytes();
+        let verify_in = |sd: &ServiceAdmissionResponse| {
+            let leaf = CertificateDer::from(sd.chain[0].clone());
+            let ctx = VerifyContext {
+                trust_domain: &run2.trust_domain,
+                cluster_id: cluster,
+                audience: "peers",
+                expected_kind: DecisionKind::Service,
+                now_ms: now_s() * 1000,
+                member_keys: &members,
+                require_production: false,
+                is_revoked: &never_revoked,
+                presented_spki_sha256: Some(leaf_spki_sha256(leaf.as_ref()).unwrap()),
+            };
+            view.verify_decision(&sd.decision, &ctx)
+        };
+        // DENY: the superseded decision stays revoked across the restart
+        assert_eq!(verify_in(&first).unwrap_err(), DecisionError::Revoked);
+        // ALLOW: the decision that superseded it still verifies
+        verify_in(&second).expect("the newer decision verifies after the restart");
+    });
+}
