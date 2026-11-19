@@ -436,3 +436,212 @@ fn s58_i_a_provider_origin_is_refused_before_anything_is_read() {
     assert_eq!(d.counts(), (0, 0, 0));
     assert!(matches!(ask(&d, &r), SystemAnswer::Allow { .. }));
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5.8 slice 2 (nv-stx7's write-mint conditions 1 and 3, ruling (a)): the write's System decision, sealed. Storage reads
+// the subject's rows under the write's own evaluate read grant (CP-023's origin), and `decide_write` seals an ALLOW on
+// one binding as the typed allow the kernel's write mint consumes. Security-relevant: each refusal beside its allow.
+
+const WRITE: &str = "mgmt:system.ingress_groups.write";
+
+/// The write's evaluate over `d` at `now`: CP-019's read under `mint_ingress_write_authz_read_grant` (CP-023's
+/// forwarded dispatch), then [`evaluate_system::decide_write`].
+fn ask_write(
+    d: &Deps,
+    r: &SystemEvaluateRequest,
+    now: Option<&wire::ServedTime>,
+) -> Result<
+    nv_stx_types::context::SystemWriteAllow,
+    Result<SystemAnswer, evaluate_system::TimeUntrusted>,
+> {
+    let live = AdmissionLive {
+        local: d.local,
+        admission: Some(d.local.admission),
+    };
+    let g = nv_stx_kernel::authority::mint_ingress_write_authz_read_grant(
+        &live,
+        &d.local,
+        DispatchOriginRef::Provider {
+            code: nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023",
+        },
+        r.principal,
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(5)),
+    )
+    .unwrap();
+    let scope = MetadataScope::for_role_binding_read(g);
+    let facts = d
+        .block_on(
+            nv_stx_cp_019_tikv_metadata::system_authz::read_system_authz(
+                &d.store,
+                &scope,
+                r.principal,
+            ),
+        )
+        .unwrap();
+    evaluate_system::decide_write(r, &facts, now)
+}
+
+/// ALLOW: an Active System `system.infrastructure-admin` binding seals an allow naming the write action, this cluster,
+/// the principal at the request's generation, and that binding at the record revision read. DENY on the same subject
+/// (`CONCEALED`): no binding; the system-home root with no binding of its own (its implicit grant still reads: ALLOW
+/// beside it, and names no binding, so it never writes); a `system.super-admin`, a namespace-admin and an unknown
+/// (`system.read-only`'s, not built in) role bound at System; the infra-admin binding Revoked; another principal's.
+#[test]
+fn s58w_only_an_infrastructure_admin_binding_seals_a_write_allow() {
+    use nv_stx_auth::catalogue::ROLE_SYSTEM_SUPER_ADMIN;
+    let d = system_deps();
+    d.system_bind(
+        0x41,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    let r = srq(fresh(), WRITE, GEN);
+    let a = ask_write(&d, &r, None).unwrap();
+    assert_eq!(a.action().as_str(), WRITE);
+    assert_eq!(a.cluster(), ClusterId::from_bytes(CLUSTER).unwrap());
+    assert_eq!(
+        (a.principal(), a.principal_state_generation()),
+        (pid(), GEN)
+    );
+    assert_eq!(
+        (a.binding(), a.binding_revision()),
+        (RoleBindingId::from_bytes([0x41; 16]).unwrap(), 1)
+    );
+
+    let d = system_deps();
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+    d.make_root();
+    assert!(
+        matches!(
+            ask(&d, &srq(fresh(), READ, GEN)),
+            SystemAnswer::Allow { .. }
+        ),
+        "PRESERVE: the root reads implicitly"
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Ok(SystemAnswer::Concealed),
+        "the root's implicit grant names no binding"
+    );
+    let read_only = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x04];
+    for role in [ROLE_SYSTEM_SUPER_ADMIN, ROLE_NAMESPACE_ADMIN, read_only] {
+        let d = system_deps();
+        d.system_bind(0x42, PID, role, RoleBindingState::Active);
+        assert_eq!(
+            ask_write(&d, &r, None).unwrap_err(),
+            Ok(SystemAnswer::Concealed),
+            "{role:02x?}"
+        );
+    }
+    let d = system_deps();
+    d.system_bind(
+        0x43,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Revoked,
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+    let d = system_deps();
+    d.system_bind(
+        0x44,
+        OTHER_PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+}
+
+/// DENY: a principal moved since its session (`STALE`), and a tenant-home principal holding an Active infra-admin
+/// System binding (`CONCEALED`); ALLOW beside each: the same binding for the system-home subject at its generation.
+#[test]
+fn s58w_a_stale_or_tenant_home_principal_seals_nothing() {
+    let d = system_deps();
+    d.system_bind(
+        0x45,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert!(ask_write(&d, &srq(fresh(), WRITE, GEN), None).is_ok());
+    assert_eq!(
+        ask_write(&d, &srq(fresh(), WRITE, GEN + 1), None).unwrap_err(),
+        Ok(SystemAnswer::Stale)
+    );
+    let d = Deps::new();
+    d.system_subject(Some([0x61; 16]), GEN);
+    d.system_bind(
+        0x45,
+        PID,
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        RoleBindingState::Active,
+    );
+    assert_eq!(
+        ask_write(&d, &srq(fresh(), WRITE, GEN), None).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+}
+
+/// A time-limited infra-admin binding: with no qualified time the write is `TimeUntrusted` (never a deny, never the
+/// local clock); with a qualified reading inside its window both ends grant and the allow names it; a reading whose
+/// upper end is past `not_after` seals nothing.
+#[test]
+fn s58w_a_time_limited_binding_seals_only_on_qualified_time_inside_its_window() {
+    let d = system_deps();
+    let not_after_ms: u64 = 1_900_000_000_000;
+    let b = RoleBinding {
+        binding_id: vec![0x46; 16],
+        subject: Some(Subject::PrincipalId(PID.to_vec())),
+        role_id: ROLE_SYSTEM_INFRASTRUCTURE_ADMIN.to_vec(),
+        scope: Some(BindingScope {
+            kind: BindingScopeKind::System as i32,
+            tenant_id: Vec::new(),
+            namespace_id: Vec::new(),
+            bucket_id: Vec::new(),
+            prefix: Vec::new(),
+        }),
+        conditions: Vec::new(),
+        delegable: false,
+        granted_by: vec![0x5A; 16],
+        generation: 1,
+        state: RoleBindingState::Active as i32,
+        not_after_ns: Some(not_after_ms * 1_000_000),
+    };
+    d.put_system(
+        &RoleBindingKey {
+            binding: RoleBindingId::from_bytes([0x46; 16]).unwrap(),
+        },
+        &b,
+    );
+    let r = srq(fresh(), WRITE, GEN);
+    assert_eq!(
+        ask_write(&d, &r, None).unwrap_err(),
+        Err(evaluate_system::TimeUntrusted)
+    );
+    let inside = wire::ServedTime {
+        lower_ms: not_after_ms - 10_000,
+        upper_ms: not_after_ms - 5_000,
+        quality: wire::QUALITY_QUALIFIED,
+    };
+    let a = ask_write(&d, &r, Some(&inside)).unwrap();
+    assert_eq!(a.binding(), RoleBindingId::from_bytes([0x46; 16]).unwrap());
+    let straddling = wire::ServedTime {
+        lower_ms: not_after_ms - 1_000,
+        upper_ms: not_after_ms + 1_000,
+        quality: wire::QUALITY_QUALIFIED,
+    };
+    assert_eq!(
+        ask_write(&d, &r, Some(&straddling)).unwrap_err(),
+        Ok(SystemAnswer::Concealed)
+    );
+}

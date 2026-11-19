@@ -192,6 +192,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             ingress_groups::OP_INGRESS_GROUP_GET,
         ),
+        // S5.8 slice 2 part E: one ingress group's write (nv-stx5's SEAM-03 rulings (A)-(D); the kernel mints its
+        // evaluate read grant and its write grant for CP-023 only)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            ingress_groups::put::OP_INGRESS_GROUP_PUT,
+        ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1820,6 +1827,15 @@ impl MetadataHandler for ProductHandler {
             ingress_groups::OP_INGRESS_GROUP_GET => {
                 ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
             }
+            // S5.8 slice 2 part E: admitted for CP-023 only (`allowed`, then the kernel's two mints)
+            ingress_groups::put::OP_INGRESS_GROUP_PUT => ingress_groups::put::answer(
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+                self.boot_epoch,
+            ),
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
                 self.membership_declare(AdminOp::Declare, &id, request)

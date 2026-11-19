@@ -679,12 +679,15 @@
         "Managed is 501 ERR_FEATURE_PLANNED until agent-managed reload), renders the group at its IngressRevision and answers the text with its SHA-256;",
         "a group that does not render is NET_FRONTEND_RENDER_INVALID with no text.",
         "Planned, not user-callable outside a bed: the agent dispatches the System chain only on storage's System ALLOW (part H;",
-        "CONCEALED renders as the AUZ_DENIED 403), and records and the System 0x06 binding are written only by the bed seed (part J);",
-        "the PUT, member, routing-policy, capacity and health routes follow once a system audit stream exists."
+        "CONCEALED renders as the AUZ_DENIED 403), and the System 0x06 binding is written only by the bed seed (part J);",
+        "the member, routing-policy, capacity and health routes follow.",
+        "S5.8 slice 2 (WP-D4-08): PUT /v1/system/ingress-groups/{ingress_group_id} (system.ingress_groups.update, audit_code 136), If-Match and Idempotency-Key required (\"0\" or \"r0\" creates only, \"r<n>\" replaces at record revision n, missing 428), forwarded by CP-023 as metadata.ingress_group.put with the IngressGroupNet body parsed, validated and rendered first.",
+        "The agent's evaluate for mgmt:system.ingress_groups.write (system.infrastructure-admin only) is the edge gate; storage evaluates again, seals the allow on the granting binding, and CP-019 locks that binding and the principal, compares and puts the 0x0B row and appends mgt.system.ingress_group_updated to the system's T2 stream in one transaction."
       ],
       "operations": [
         "system.ingress_groups.frontend_config",
-        "system.ingress_groups.get"
+        "system.ingress_groups.get",
+        "system.ingress_groups.update"
       ],
       "requirement_refs": [
         "COV API-B19",
@@ -715,7 +718,9 @@
         "s58_h_deny_an_unbound_system_principal_is_the_denied_403_byte_for_byte",
         "s58_h_deny_another_path_param_is_planned_501",
         "s58_h_stale_re_resolves_once_and_asks_once_more",
-        "s58_path_params_query_and_the_system_chain"
+        "s58_path_params_query_and_the_system_chain",
+        "s58w_h_allow_an_infrastructure_administrator_writes_the_group",
+        "s58w_h_deny_who_and_the_rows_own_refusals_with_nothing_sent"
       ],
       "title": "storage-aware 1+N ingress"
     },

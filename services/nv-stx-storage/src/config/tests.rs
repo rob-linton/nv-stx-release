@@ -2332,6 +2332,103 @@ fn a_build_without_the_data_path_refuses_the_metering_switch() {
     assert!(parse_t(&file(values("meter-nobed-ok"), ROLE)).is_ok());
 }
 
+/// A canonical `tp_` text (an independent spelling: SEAM-02's text form of fixed bytes).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn producer_text() -> String {
+    nv_stx_types::id::ProducerId::from_bytes([0x3C; 16])
+        .expect("producer id")
+        .to_text()
+}
+
+/// S3.4 T7 follow-up M1 (SEAM-25 owner ruling B2, INV-BIL-30): the bed's `[metering]` table, as nv-stx-lb's.
+/// PRESERVE: absent, or an empty table, is no producer; a canonical `tp_` ID and an index 0-65535 are carried. DENY
+/// (exit 78, as the lb): another kind's ID, a non-canonical spelling, an empty ID, an index past u16, one field without
+/// the other, and an unknown key (the lb's `append` included: this producer has no append path).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s34t7_m1_the_bed_metering_table_is_a_canonical_producer_id_and_a_u16_index() {
+    let c = parse_t(&file(values("pmeter-absent"), ROLE)).expect("valid");
+    assert_eq!(c.metering, None, "absent: no producer");
+    let mut v = values("pmeter-empty");
+    v["metering"] = json!({});
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").metering,
+        None,
+        "empty: no producer"
+    );
+    for index in [0u32, 65_535] {
+        let mut v = values(&format!("pmeter-ok-{index}"));
+        v["metering"] = json!({ "producer_id": producer_text(), "producer_index": index });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").metering,
+            Some(MeteringConfig {
+                producer_id: nv_stx_types::id::ProducerId::from_bytes([0x3C; 16])
+                    .expect("producer id"),
+                producer_index: u16::try_from(index).expect("u16"),
+            })
+        );
+    }
+    let node_text = nv_stx_types::id::NodeId::from_bytes([0x3C; 16])
+        .expect("node id")
+        .to_text();
+    for (what, id) in [
+        ("another kind", node_text),
+        ("upper case", producer_text().to_uppercase()),
+        ("empty", String::new()),
+    ] {
+        let mut v = values(&format!("pmeter-{}", what.replace(' ', "-")));
+        v["metering"] = json!({ "producer_id": id, "producer_index": 0 });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: "metering.producer_id",
+                    ..
+                }
+            ),
+            "{what}"
+        );
+    }
+    let mut v = values("pmeter-index");
+    v["metering"] = json!({ "producer_id": producer_text(), "producer_index": 65_536 });
+    assert!(matches!(
+        refused(v),
+        StorageConfigError::Field {
+            key: "metering.producer_index",
+            ..
+        }
+    ));
+    let mut v = values("pmeter-no-index");
+    v["metering"] = json!({ "producer_id": producer_text() });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+    let mut v = values("pmeter-no-id");
+    v["metering"] = json!({ "producer_index": 0 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+    for unknown in ["append", "boot_seq"] {
+        let mut v = values(&format!("pmeter-unknown-{unknown}"));
+        v["metering"] = json!({ "producer_id": producer_text(), "producer_index": 0 });
+        v["metering"][unknown] = json!(true);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{unknown}");
+    }
+}
+
+/// S3.4 T7 follow-up M1 (SEAM-25 owner ruling B2): a product build (`default`, `generic`) has no producer assignment
+/// input: `[metering]` is an unknown key (exit 78), so no producer is ever built there. PRESERVE: the same values
+/// without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s34t7_m1_a_product_build_refuses_the_metering_table() {
+    let mut v = values("pmeter-product");
+    v["metering"] = json!({
+        "producer_id": nv_stx_types::id::ProducerId::from_bytes([0x3C; 16])
+            .expect("producer id")
+            .to_text(),
+        "producer_index": 0
+    });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("pmeter-product-ok"), ROLE)).is_ok());
+}
+
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
 /// (9 November 2026): absent is ON; only an explicit `false` turns it off.
 #[cfg(feature = "data-path")]

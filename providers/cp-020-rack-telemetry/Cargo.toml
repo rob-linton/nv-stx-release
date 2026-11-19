@@ -90,6 +90,9 @@ required-features = ["quic"]
 # WP-M0-14 task 3 path probe (P-30 card loopback, P-31 fsp01 host -> card oob_net0; tests/benchmarks/m0/telemetry/)
 name = "quic_path_probe"
 required-features = ["quic"]
+# its unit tests (the P-31 bind decision, SEAM-12 INV-NET-01, and the kernel interface-table reader) run with
+# `cargo test --features quic --example quic_path_probe`
+test = true
 
 [[example]]
 # WP-M0-14 task 2 single-publisher prototype (P-20 cadence, P-21 scope, P-22 stale assignment; card loopback). Its
