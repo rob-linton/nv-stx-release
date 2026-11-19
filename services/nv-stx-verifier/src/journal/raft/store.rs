@@ -357,13 +357,15 @@ impl RedbStateMachine {
             snapshot_seq: Arc::new(AtomicU64::new(0)),
             registry: Arc::new(RwLock::new(Registry::default())),
         };
+        // (S5.4 P3) the tables' registry first, so a snapshot file ahead of them is held to the ceremony they hold
+        sm.set_registry(rebuild_registry(&sm.records()?, &sm.scope())?);
         if let Some(img) = sm.read_snapshot_file()?
             && img.last_applied > sm.last_applied()?
         {
-            sm.check_image(&img)?;
+            let reg = sm.check_image(&img)?;
             sm.load_image(&img)?;
+            sm.set_registry(reg);
         }
-        sm.set_registry(rebuild_registry(&sm.records()?, &sm.scope())?);
         Ok(sm)
     }
 
@@ -454,9 +456,29 @@ impl RedbStateMachine {
     }
 
     /// Every record of `img` passes the apply checks; otherwise the image is damage and is not loaded.
-    fn check_image(&self, img: &SnapshotImage) -> Result<(), StoreError> {
+    /// Returns the image's registry. (S5.4 P3) When this member holds a ceremony, the image must carry the same one
+    /// (root pin, artefact digest, pinned approval key): a leader's snapshot never replaces the ceremony a member
+    /// pinned, as a second ceremony record is refused at apply.
+    fn check_image(&self, img: &SnapshotImage) -> Result<Registry, StoreError> {
         // (S5.4 P1) the member records fold into a registry, or the image is damage
-        rebuild_registry(&img.applied, &self.scope())?;
+        let reg = rebuild_registry(&img.applied, &self.scope())?;
+        if let Some(held) = self.registry().ceremony {
+            let same = reg.ceremony.is_some_and(|c| {
+                c.root_pin == held.root_pin
+                    && c.artefact_digest == held.artefact_digest
+                    && c.admin_key == held.admin_key
+            });
+            // SEAM-13 INV-ID-40: the approval key a member pinned at the ceremony is never swapped by a snapshot
+            if !same {
+                tracing::error!(
+                    "verifier raft journal: a snapshot carries no bootstrap ceremony or another one than this member \
+                     holds; refused"
+                );
+                return Err(r(std::io::Error::other(
+                    "snapshot carries another bootstrap ceremony than this member holds",
+                )));
+            }
+        }
         for (i, rec) in &img.applied {
             if !is_member_record(rec)
                 && decode_record(rec, &self.trust_domain, self.cluster_id).is_err()
@@ -470,7 +492,7 @@ impl RedbStateMachine {
                 ))));
             }
         }
-        Ok(())
+        Ok(reg)
     }
 
     /// Replaces the tables with `img` in one durable transaction.
@@ -667,10 +689,10 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
         img.snapshot_id.clone_from(&meta.snapshot_id);
         img.last_applied = meta.last_log_id;
         img.membership = meta.last_membership.clone();
-        self.check_image(&img)?;
+        let reg = self.check_image(&img)?;
         write_snapshot_file(&self.dir, &codec::encode_snapshot(&img)).map_err(w)?;
         self.load_image(&img)?;
-        self.set_registry(rebuild_registry(&img.applied, &self.scope())?);
+        self.set_registry(reg);
         Ok(())
     }
 

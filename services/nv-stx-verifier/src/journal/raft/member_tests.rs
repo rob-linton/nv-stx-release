@@ -1097,3 +1097,133 @@ fn s54_p1_a_replacement_removes_the_old_member_and_refuses_its_rpcs_and_its_retu
         g.wait_applied(id, &[entry(2)]);
     }
 }
+
+// -------------------------------------------------------------------------------------------------------------
+// (e) snapshots (P3 review MED): an install never swaps the ceremony a member holds, and never carries a forged record
+
+/// A one-member journal in `dir` on the ceremony of `root` pinning `admin`, with each of `members` admitted through a
+/// v2 record signed by `admin` (sponsor 1), and the snapshot built from it.
+fn snapshot_after_ceremony(
+    dir: &std::path::Path,
+    root: &BedRoot,
+    admin: &Admin,
+    members: &[u8],
+    rt: &tokio::runtime::Runtime,
+) -> openraft::Snapshot<VerifierRaft> {
+    use openraft::RaftSnapshotBuilder as _;
+    use openraft::storage::RaftStateMachine as _;
+    let (j, _) = ReplicatedJournal::open(dir, TD, CL).unwrap();
+    let c = j.members().unwrap();
+    c.record_ceremony(mid(1), key(1), &ceremony(root, admin))
+        .unwrap();
+    for n in members {
+        assert_eq!(c.admit(&admin.approve(*n, 1, None)), Ok(Admitted::Pending));
+    }
+    let mut sm = j.member().unwrap().sm.clone();
+    let snap = rt
+        .block_on(async { sm.get_snapshot_builder().await.build_snapshot().await })
+        .unwrap();
+    drop((c, sm));
+    j.close().unwrap();
+    snap
+}
+
+/// S5.4 P3 (pilot review MED, store.rs `check_image`). ALLOW: a member with no ceremony installs a snapshot carrying
+/// one, and a member holding that ceremony installs a later snapshot with the same one (its new admission included).
+/// DENY, each refused as damage with the target's records and registry unchanged: a snapshot whose ceremony is another
+/// root's and another approval key's (a malicious leader's own ceremony, with v2 admissions signed by its own key); a
+/// snapshot with no ceremony at all; and (review LOW) the member's own snapshot carrying a forged kind-5 record (a v2
+/// admission another key signed) or its kind-4 record re-pinned to another root.
+#[test]
+fn s54_p3_a_snapshot_never_swaps_the_ceremony_a_member_holds() {
+    use openraft::storage::RaftStateMachine as _;
+    let s = Scratch::new("p3-snap");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (root, admin) = (BedRoot::new().unwrap(), Admin::new());
+    let first = snapshot_after_ceremony(&s.member(1), &root, &admin, &[2], &rt);
+    let later = snapshot_after_ceremony(&s.member(2), &root, &admin, &[2, 3], &rt);
+    let (evil_root, evil_admin) = (BedRoot::new().unwrap(), Admin::new());
+    let evil = snapshot_after_ceremony(&s.member(3), &evil_root, &evil_admin, &[2, 4], &rt);
+    let bare = {
+        use openraft::RaftSnapshotBuilder as _;
+        let (j, _) = ReplicatedJournal::open(&s.member(4), TD, CL).unwrap();
+        let c = j.members().unwrap();
+        c.found(mid(1), key(1)).unwrap();
+        let mut sm = j.member().unwrap().sm.clone();
+        let snap = rt
+            .block_on(async { sm.get_snapshot_builder().await.build_snapshot().await })
+            .unwrap();
+        drop((c, sm));
+        j.close().unwrap();
+        snap
+    };
+    let target = s.member(5);
+    prepare_dir(&target).unwrap();
+    let mut sm = store::RedbStateMachine::open(&target, TD, CL).unwrap();
+    // ALLOW: no ceremony held yet: the snapshot's is installed and pinned
+    rt.block_on(sm.install_snapshot(&first.meta, first.snapshot.clone()))
+        .unwrap();
+    let pinned = sm.registry().ceremony.unwrap();
+    assert_eq!(
+        (pinned.root_pin, pinned.admin_key),
+        (root.pin(), admin.point())
+    );
+    // ALLOW: the same ceremony, a later snapshot
+    rt.block_on(sm.install_snapshot(&later.meta, later.snapshot.clone()))
+        .unwrap();
+    let (records, reg) = (sm.records().unwrap(), sm.registry());
+    assert!(reg.current.contains_key(&mid(3)));
+    assert_eq!(reg.ceremony, Some(pinned));
+    // DENY: another ceremony; no ceremony
+    for (what, snap) in [("another ceremony", &evil), ("no ceremony", &bare)] {
+        assert!(
+            rt.block_on(sm.install_snapshot(&snap.meta, snap.snapshot.clone()))
+                .is_err(),
+            "{what}"
+        );
+        assert_eq!(sm.records().unwrap(), records, "{what}: records unchanged");
+        assert_eq!(sm.registry(), reg, "{what}: registry unchanged");
+    }
+    // DENY (review LOW): the held ceremony's own snapshot with a forged v2, or its ceremony re-pinned to another root
+    let img = codec::decode_snapshot(later.snapshot.get_ref()).unwrap();
+    let ceremony_at = img
+        .applied
+        .iter()
+        .find_map(|(i, r)| {
+            matches!(MemberRecord::decode(r), Ok(MemberRecord::Ceremony { .. })).then_some(*i)
+        })
+        .unwrap();
+    let mut forged_v2 = img.clone();
+    forged_v2
+        .applied
+        .insert(999, v2(&Admin::new().approve(5, 1, None)).encode());
+    let mut repinned = img.clone();
+    repinned.applied.insert(
+        ceremony_at,
+        MemberRecord::Ceremony {
+            root_pin: evil_root.pin(),
+            artefact: ceremony(&root, &admin).cose_bytes().to_vec(),
+        }
+        .encode(),
+    );
+    for (what, bad) in [
+        ("a forged kind 5", forged_v2),
+        ("a re-pinned kind 4", repinned),
+    ] {
+        let bytes = Box::new(std::io::Cursor::new(codec::encode_snapshot(&bad)));
+        assert!(
+            rt.block_on(sm.install_snapshot(&later.meta, bytes))
+                .is_err(),
+            "{what}"
+        );
+        assert_eq!(sm.records().unwrap(), records, "{what}: records unchanged");
+        assert_eq!(sm.registry(), reg, "{what}: registry unchanged");
+    }
+    // the reopened member keeps the held ceremony
+    drop(sm);
+    let sm = store::RedbStateMachine::open(&target, TD, CL).unwrap();
+    assert_eq!(sm.registry(), reg);
+}
