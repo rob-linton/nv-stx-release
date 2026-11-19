@@ -10,20 +10,25 @@
 //!   in redb with the applied index in the same durable transaction, and builds and installs snapshots (`snap.tmp`,
 //!   sync, rename to `snapshot`, directory sync). A record that fails the checks is refused at apply on every member
 //!   alike (it is never stored and never reaches the feed); a snapshot carrying one is damage and is not installed.
+//!   (S5.4 P1) A member record ([`super::members`]) is applied only when it decodes and passes the registry's rules
+//!   against the membership applied before it; the state machine keeps the registry (the fold of the stored member
+//!   records) in memory beside the tables, rebuilt at open and on a snapshot install. (S5.4 P3) The rules read only
+//!   the record, the registry, the membership and this journal's trust domain and cluster, never configuration or a
+//!   clock: the ceremony's and every v2 admission's signature are re-verified here, on every member.
 
 // openraft's storage traits fix the error type to `openraft::StorageError`, which is large; boxing it in the helpers
 // would only be unboxed again at every trait boundary.
 #![allow(clippy::result_large_err)]
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write as _};
 use std::ops::RangeBounds;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
@@ -33,6 +38,7 @@ use openraft::{
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::codec::{self, SnapshotImage};
+use super::members::{MemberRecord, Membership, Registry, Scope, is_member_record};
 use super::{Applied, VerifierRaft};
 use crate::journal::decode_record;
 
@@ -292,6 +298,37 @@ pub(crate) struct RedbStateMachine {
     trust_domain: Arc<str>,
     cluster_id: [u8; 16],
     snapshot_seq: Arc<AtomicU64>,
+    /// (S5.4 P1) The fold of the stored member records; replaced only after the write that changed them committed.
+    registry: Arc<RwLock<Registry>>,
+}
+
+/// (S5.4 P1) The registry of `records` (the stored records, or a snapshot's) in the journal `scope`: every rule but the
+/// membership ones is re-checked, (P3) the ceremony's and v2 admissions' signatures included, so a snapshot carrying a
+/// forged member record is damage; a member record that does not decode or fold is damage.
+fn rebuild_registry<'a>(
+    records: impl IntoIterator<Item = (&'a u64, &'a Vec<u8>)>,
+    scope: &Scope<'_>,
+) -> Result<Registry, StoreError> {
+    let mut reg = Registry::default();
+    for (i, rec) in records {
+        if !is_member_record(rec) {
+            continue;
+        }
+        let folded = MemberRecord::decode(rec)
+            .map_err(|e| e.to_string())
+            .and_then(|m| reg.apply(&m, scope, None).map_err(|e| e.to_string()));
+        if let Err(e) = folded {
+            tracing::error!(
+                journal.index = i,
+                reason = %e,
+                "verifier raft journal: a stored member record does not decode or fold; refused"
+            );
+            return Err(r(std::io::Error::other(format!(
+                "member record at index {i} is damaged"
+            ))));
+        }
+    }
+    Ok(reg)
 }
 
 impl RedbStateMachine {
@@ -318,14 +355,64 @@ impl RedbStateMachine {
             trust_domain: Arc::from(trust_domain),
             cluster_id,
             snapshot_seq: Arc::new(AtomicU64::new(0)),
+            registry: Arc::new(RwLock::new(Registry::default())),
         };
+        // (S5.4 P3) the tables' registry first, so a snapshot file ahead of them is held to the ceremony they hold
+        sm.set_registry(rebuild_registry(&sm.records()?, &sm.scope())?);
         if let Some(img) = sm.read_snapshot_file()?
             && img.last_applied > sm.last_applied()?
         {
-            sm.check_image(&img)?;
+            let reg = sm.check_image(&img)?;
             sm.load_image(&img)?;
+            sm.set_registry(reg);
         }
         Ok(sm)
+    }
+
+    /// (S5.4 P3) The journal's trust domain and cluster, every member record's scope.
+    pub(crate) fn scope(&self) -> Scope<'_> {
+        Scope {
+            trust_domain: &self.trust_domain,
+            cluster_id: self.cluster_id,
+        }
+    }
+
+    fn set_registry(&self, reg: Registry) {
+        *self
+            .registry
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = reg;
+    }
+
+    /// (S5.4 P1) The member registry as applied here.
+    pub(crate) fn registry(&self) -> Registry {
+        self.registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// (S5.4 P1) The voters of the membership applied here.
+    pub(crate) fn voters(&self) -> Result<BTreeSet<u64>, StoreError> {
+        Ok(self.membership()?.voter_ids().collect())
+    }
+
+    /// (S5.4 P1) Every node (voters and learners) of the membership applied here.
+    pub(crate) fn nodes(&self) -> Result<BTreeSet<u64>, StoreError> {
+        Ok(self.membership()?.nodes().map(|(id, _)| *id).collect())
+    }
+
+    /// (S5.4 P1) Whether this member answers a vote or append from raft node `from`: never from a removed member's
+    /// node (SEAM-13 INV-ID-13, CT-ID-29: a returning node is not trusted again). Every peer transport calls it before
+    /// it hands an RPC to the engine (the tests' in-memory network does; a multi-card transport is a later slice).
+    // the one-member production group has no peer transport yet (NoPeers): its only caller is the tests' network
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn peer_allowed(&self, from: u64) -> bool {
+        !self
+            .registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_removed_node(from)
     }
 
     /// A weak handle to the database (see [`RedbLogStore::db_handle`]).
@@ -369,9 +456,33 @@ impl RedbStateMachine {
     }
 
     /// Every record of `img` passes the apply checks; otherwise the image is damage and is not loaded.
-    fn check_image(&self, img: &SnapshotImage) -> Result<(), StoreError> {
+    /// Returns the image's registry. (S5.4 P3) When this member holds a ceremony, the image must carry the same one
+    /// (root pin, artefact digest, pinned approval key): a leader's snapshot never replaces the ceremony a member
+    /// pinned, as a second ceremony record is refused at apply.
+    fn check_image(&self, img: &SnapshotImage) -> Result<Registry, StoreError> {
+        // (S5.4 P1) the member records fold into a registry, or the image is damage
+        let reg = rebuild_registry(&img.applied, &self.scope())?;
+        if let Some(held) = self.registry().ceremony {
+            let same = reg.ceremony.is_some_and(|c| {
+                c.root_pin == held.root_pin
+                    && c.artefact_digest == held.artefact_digest
+                    && c.admin_key == held.admin_key
+            });
+            // SEAM-13 INV-ID-40: the approval key a member pinned at the ceremony is never swapped by a snapshot
+            if !same {
+                tracing::error!(
+                    "verifier raft journal: a snapshot carries no bootstrap ceremony or another one than this member \
+                     holds; refused"
+                );
+                return Err(r(std::io::Error::other(
+                    "snapshot carries another bootstrap ceremony than this member holds",
+                )));
+            }
+        }
         for (i, rec) in &img.applied {
-            if decode_record(rec, &self.trust_domain, self.cluster_id).is_err() {
+            if !is_member_record(rec)
+                && decode_record(rec, &self.trust_domain, self.cluster_id).is_err()
+            {
                 tracing::error!(
                     journal.index = i,
                     "verifier raft journal: a snapshot carries a record of another trust domain or cluster, or not one entry; refused"
@@ -381,7 +492,7 @@ impl RedbStateMachine {
                 ))));
             }
         }
-        Ok(())
+        Ok(reg)
     }
 
     /// Replaces the tables with `img` in one durable transaction.
@@ -462,15 +573,62 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
         // only committed entries reach apply(); each is applied in one durable transaction with the new applied
         // index, so a crash never leaves an applied record without its index
         let (td, cluster) = (Arc::clone(&self.trust_domain), self.cluster_id);
-        write_txn(&self.db, |t| {
+        let mut reg = self.registry();
+        let out = write_txn(&self.db, |t| {
             let mut meta = t.open_table(SM_META).map_err(w)?;
             let mut applied = t.open_table(APPLIED).map_err(w)?;
+            // (S5.4 P1) the voters before each entry: the applied membership, advanced by every membership entry of
+            // this batch in log order
+            // (S5.4 P3) and every node (voters and learners), for the v1 admission rule
+            let (mut voters, mut nodes): (BTreeSet<u64>, BTreeSet<u64>) =
+                match meta.get(KEY_MEMBERSHIP).map_err(r)? {
+                    Some(v) => {
+                        let m = codec::decode_stored_membership(v.value()).map_err(r)?;
+                        (
+                            m.voter_ids().collect(),
+                            m.nodes().map(|(id, _)| *id).collect(),
+                        )
+                    }
+                    None => (BTreeSet::new(), BTreeSet::new()),
+                };
+            let scope = Scope {
+                trust_domain: &td,
+                cluster_id: cluster,
+            };
             let mut out = Vec::new();
             for e in entries {
                 let index = e.log_id.index;
                 let mut accepted = true;
+                let mut refusal = None;
                 match &e.payload {
                     EntryPayload::Blank => {}
+                    // (S5.4 P1) a member record: applied only when it decodes and the registry's rules hold against the
+                    // voters before it, on every member alike (members.rs, "Rules at apply")
+                    EntryPayload::Normal(rec) if is_member_record(&rec.0) => {
+                        let folded = MemberRecord::decode(&rec.0)
+                            .map_err(|_| None)
+                            .and_then(|m| {
+                                let members = Membership {
+                                    voters: &voters,
+                                    nodes: &nodes,
+                                };
+                                reg.apply(&m, &scope, Some(&members)).map_err(Some)
+                            });
+                        match folded {
+                            Ok(()) => {
+                                applied.insert(index, rec.0.as_slice()).map_err(w)?;
+                            }
+                            Err(why) => {
+                                accepted = false;
+                                refusal = why;
+                                tracing::warn!(
+                                    journal.index = index,
+                                    code = why.map_or("malformed", |x| x.code().as_str()),
+                                    "verifier raft journal: a member record is refused"
+                                );
+                            }
+                        }
+                    }
                     EntryPayload::Normal(rec) => {
                         // the slice 1 record checks, on every member alike: a record of another trust domain or
                         // cluster, or one that is not exactly one entry, is refused and never reaches the feed
@@ -485,6 +643,8 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
                         }
                     }
                     EntryPayload::Membership(m) => {
+                        voters = m.voter_ids().collect();
+                        nodes = m.nodes().map(|(id, _)| *id).collect();
                         let sm = StoredMembership::new(Some(e.log_id), m.clone());
                         meta.insert(
                             KEY_MEMBERSHIP,
@@ -498,10 +658,17 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
                     codec::encode_opt_log_id(&Some(e.log_id)).as_slice(),
                 )
                 .map_err(w)?;
-                out.push(Applied { index, accepted });
+                out.push(Applied {
+                    index,
+                    accepted,
+                    refusal,
+                });
             }
             Ok(out)
-        })
+        })?;
+        // the registry moves only once the batch that changed it is durable
+        self.set_registry(reg);
+        Ok(out)
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -522,9 +689,11 @@ impl RaftStateMachine<VerifierRaft> for RedbStateMachine {
         img.snapshot_id.clone_from(&meta.snapshot_id);
         img.last_applied = meta.last_log_id;
         img.membership = meta.last_membership.clone();
-        self.check_image(&img)?;
+        let reg = self.check_image(&img)?;
         write_snapshot_file(&self.dir, &codec::encode_snapshot(&img)).map_err(w)?;
-        self.load_image(&img)
+        self.load_image(&img)?;
+        self.set_registry(reg);
+        Ok(())
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<VerifierRaft>>, StoreError> {

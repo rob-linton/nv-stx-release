@@ -296,6 +296,9 @@ pub enum IdCode {
     /// The consumer holds no current verified revocation feed: a feed or delta that does not verify, does not extend
     /// the held generation, or names a subject this build cannot apply (§6.1; raised by `revocation`, WP-D3-17 task 2).
     RevocationFeedStale,
+    /// A change that needs security-administrator approval has none that verifies under the pinned administrator key
+    /// (§6.1; raised by `member_approval`, a verifier member admission without its approval, INV-ID-40).
+    PolicyUnauthorized,
 }
 
 impl IdCode {
@@ -328,6 +331,7 @@ impl IdCode {
             IdCode::TimeUntrusted => "ID_TIME_UNTRUSTED",
             IdCode::RoleMismatch => "ID_ROLE_MISMATCH",
             IdCode::RevocationFeedStale => "ID_REVOCATION_FEED_STALE",
+            IdCode::PolicyUnauthorized => "ID_POLICY_UNAUTHORIZED",
         }
     }
 }

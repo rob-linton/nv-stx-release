@@ -22,12 +22,19 @@
 //!    The answer is the card's 202 `InstallationAccepted`: the installation, its `plugin_installation` operation and
 //!    the plugin-change warning, whose code is copied to the rollout (INV-CON-50; nothing is acknowledged). An answer
 //!    that is not that shape, for another installation, is an unknown outcome.
-//! 3. **Outcome**: `GET /v1/operations/{operation_id}` (group `observe`). `succeeded` → `active`, with the delivered
-//!    digest as `loaded_digest` and `n + 1` as `effective_generation` (`install`, `update`); `failed` → `failed` with
-//!    the card's `detail_code` (a registered name, else `ERR_UNKNOWN_CODE`); `cancelled` → `failed` `ERR_CANCELLED`;
-//!    `queued`, `running` and `cancelling` keep the card `installing`; `awaiting_reconciliation`, an operation that is
-//!    not this installation's, or a refused read → `waiting` with `ERR_OUTCOME_UNKNOWN`, read again every
-//!    [`UNCERTAIN_RECHECK_MS`]. The accepted call alone is never `active` (PDE §4 L91).
+//! 3. **Outcome**: `GET /v1/operations/{operation_id}` (group `observe`). `succeeded` means only that the card's call
+//!    settled (a plugin create's `InstallRelease` answered), not that anything was activated, so the card's own
+//!    installation is read next, `GET S/plugin-installations/{installation_id}` (group `observe`), and its effective
+//!    `state` decides: `active` → `active`; `installed` (a plugin release staged and never activated, S2.7 3e B1) →
+//!    `installed`; both with the delivered digest as `loaded_digest` and `n + 1` as `effective_generation` (`install`,
+//!    `update`). Any other state (`activating`, `failed`, `revoked`, …), an `installed` whose create the card still
+//!    calls `install_pending`, a view of another installation or a refused read → `waiting` with
+//!    `ERR_OUTCOME_UNKNOWN`, never `active`. Nothing of the answer is persisted: the rollout stays `installing` with its
+//!    operation until the view settles it, so a restart reads the operation and the view again. `failed` → `failed`
+//!    with the card's `detail_code` (a registered name, else `ERR_UNKNOWN_CODE`); `cancelled` → `failed`
+//!    `ERR_CANCELLED`; `queued`, `running` and `cancelling` keep the card `installing`; `awaiting_reconciliation`, an
+//!    operation that is not this installation's, or a refused read → `waiting` with `ERR_OUTCOME_UNKNOWN`, read again
+//!    every [`UNCERTAIN_RECHECK_MS`]. The accepted call alone is never `active` (PDE §4 L91).
 //! 4. **Lost answers** (SEAM-20 INV-ERR-13): a call handed over whose answer never came is `waiting`/
 //!    `channel_unavailable` with `ERR_OUTCOME_UNKNOWN`. The next pass replays the same call under its same key (the card
 //!    answers its first record); a refusal of such a replay never proves a failure (the first call may have been
@@ -41,7 +48,7 @@ use nv_stx_errors::err;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
     DESIRED_ACTIVE, INSTALLATIONS_PATH, InstallationAccepted, InstallationCreate,
-    InstallationRelease,
+    InstallationRelease, InstallationView, STATE_INSTALLED, STATE_REASON_INSTALL_PENDING,
 };
 use nv_stx_mgmt_api::operation::{Operation, OperationKind, OperationState};
 
@@ -62,6 +69,8 @@ pub(crate) const SET_STATE: &str = "set_state";
 pub(crate) const DESIRED_STATES: [&str; 2] = ["enabled", "disabled"];
 /// The node's operations (SEAM-17 §3.7), read for the installation's outcome.
 pub(crate) const OPERATIONS_PATH: &str = "/v1/operations";
+/// The card's effective installation state that is activation (SEAM-17 §3.14.3 `InstallationView::state`).
+pub(crate) const STATE_ACTIVE: &str = "active";
 /// How often a connected card whose installation outcome is unknown is read again.
 pub(crate) const UNCERTAIN_RECHECK_MS: u64 = 30_000;
 
@@ -295,7 +304,7 @@ async fn send(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) {
     // a replay after an unknown outcome: the first call may have been applied
     let replay = s.rollout.error_code == outcome_unknown();
     match call(link, node, op).await {
-        Call::Ok(r) => accepted(c, s, node, &r),
+        Call::Ok(r) => accepted(c, link, s, node, &r).await,
         Call::Wait(WaitReason::ChannelUnavailable, code) => {
             lost(c, s, node, code.map(code_name));
         }
@@ -350,7 +359,7 @@ fn is_operation_of(op: &Operation, id: &str) -> bool {
 }
 
 /// Step 2's answer: the card's `InstallationAccepted`, checked and recorded, then its operation applied.
-fn accepted(c: &Console, s: &Snapshot, node: &str, r: &ChannelResponse) {
+async fn accepted(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, r: &ChannelResponse) {
     let job = &s.job;
     // the card's answer is untrusted: only its strict shape, for this job's installation, is recorded
     let Some(a) = serde_json::from_slice::<InstallationAccepted>(body(r))
@@ -377,6 +386,7 @@ fn accepted(c: &Console, s: &Snapshot, node: &str, r: &ChannelResponse) {
         f.installation_id = %installation_id,
         f.operation_id = %operation_id,
         f.warnings = %warnings.join(","),
+        f.state = a.state.as_deref().unwrap_or(""),
         "console: the card accepted the plugin installation; reading its operation"
     );
     if transition(
@@ -392,7 +402,7 @@ fn accepted(c: &Console, s: &Snapshot, node: &str, r: &ChannelResponse) {
         },
     ) && let Some(s) = snapshot(c, &job.id, node)
     {
-        apply(c, &s, node, &a.operation);
+        apply(c, link, &s, node, &a.operation).await;
     }
 }
 
@@ -424,7 +434,7 @@ async fn read(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, id: &s
     let installation = s.rollout.installation_id.as_deref().unwrap_or_default();
     match serde_json::from_slice::<Operation>(body(&r)) {
         Ok(op) if op.id.to_text() == id && is_operation_of(&op, installation) => {
-            apply(c, s, node, &op);
+            apply(c, link, s, node, &op).await;
         }
         _ => uncertain(
             c,
@@ -436,7 +446,7 @@ async fn read(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, id: &s
 }
 
 /// The card's operation `op` applied to the `installing` rollout (module doc, step 3).
-fn apply(c: &Console, s: &Snapshot, node: &str, op: &Operation) {
+async fn apply(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, op: &Operation) {
     let job = &s.job;
     match op.state {
         OperationState::Queued | OperationState::Running | OperationState::Cancelling => {
@@ -446,33 +456,7 @@ fn apply(c: &Console, s: &Snapshot, node: &str, op: &Operation) {
                 transition(c, &job.id, node, RolloutState::Installing, Move::default());
             }
         }
-        OperationState::Succeeded => {
-            // SEAM-23 INV-CON-22: active only from the card's own operation record, never from the accepted call
-            // install and update delivered a release: the card now runs its digest at generation n + 1
-            let delivered = stages(&job.action);
-            let generation = delivered
-                .then(|| job.expected_generation.and_then(|n| n.checked_add(1)))
-                .flatten();
-            tracing::info!(
-                f.deployment_job_id = %job.id,
-                f.node_id = %node,
-                f.installation_id = s.rollout.installation_id.as_deref().unwrap_or(""),
-                f.operation_id = %op.id.to_text(),
-                f.effective_generation = generation.unwrap_or(0),
-                "console: the card's plugin installation operation succeeded; the installation is active"
-            );
-            transition(
-                c,
-                &job.id,
-                node,
-                RolloutState::Active,
-                Move {
-                    loaded_digest: delivered.then(|| job.artifact.clone()),
-                    effective_generation: generation,
-                    ..Move::default()
-                },
-            );
-        }
+        OperationState::Succeeded => settled(c, link, s, node, op).await,
         OperationState::Failed => {
             let code = card_code(op.error.as_ref().map(|e| e.detail_code.as_str()));
             tracing::warn!(
@@ -497,4 +481,94 @@ fn apply(c: &Console, s: &Snapshot, node: &str, op: &Operation) {
             uncertain(c, s, node, "the card's operation awaits reconciliation")
         }
     }
+}
+
+/// Step 3 after a `succeeded` operation `op`: the card's own installation view decides (module doc). The operation
+/// says only that the card's call settled; `active` and `installed` come from the card's effective state alone.
+async fn settled(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, op: &Operation) {
+    let job = &s.job;
+    let installation = s.rollout.installation_id.as_deref().unwrap_or_default();
+    let get = HttpOp {
+        method: HttpMethod::Get,
+        path: format!("{INSTALLATIONS_PATH}/{installation}"),
+        group: ActionGroup::Observe,
+        operation_key: None,
+        expected_revision: None,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let r = match call(link, node, get).await {
+        Call::Ok(r) => r,
+        Call::Wait(WaitReason::ChannelUnavailable, _) => return lost(c, s, node, None),
+        // busy, or the card asked to back off: the operation and the view are read again next pass
+        Call::Wait(..) => return,
+        Call::Refused(code) => {
+            return uncertain(
+                c,
+                s,
+                node,
+                &format!(
+                    "the card's operation succeeded but its installation read was refused ({})",
+                    code_name(code)
+                ),
+            );
+        }
+    };
+    // the card's answer is untrusted: only its strict view of this rollout's installation is read
+    let Some(view) = serde_json::from_slice::<InstallationView>(body(&r))
+        .ok()
+        .filter(|v| v.installation_id.to_text() == installation)
+    else {
+        return uncertain(
+            c,
+            s,
+            node,
+            "the card's installation view is not this installation's",
+        );
+    };
+    // SEAM-23 INV-CON-22: active only from the card's own installation saying active, never from the accepted call
+    // or the succeeded operation alone; installed is a plugin release the card staged and never activated
+    let to = match (view.state.as_str(), view.state_reason.as_deref()) {
+        (STATE_ACTIVE, _) => RolloutState::Active,
+        (STATE_INSTALLED, reason) if reason != Some(STATE_REASON_INSTALL_PENDING) => {
+            RolloutState::Installed
+        }
+        (state, reason) => {
+            return uncertain(
+                c,
+                s,
+                node,
+                &format!(
+                    "the card's operation succeeded but its installation is {state} ({})",
+                    reason.unwrap_or("no reason")
+                ),
+            );
+        }
+    };
+    // install and update delivered a release: the card holds its digest at generation n + 1
+    let delivered = stages(&job.action);
+    let generation = delivered
+        .then(|| job.expected_generation.and_then(|n| n.checked_add(1)))
+        .flatten();
+    tracing::info!(
+        f.deployment_job_id = %job.id,
+        f.node_id = %node,
+        f.installation_id = %installation,
+        f.operation_id = %op.id.to_text(),
+        f.state = %view.state,
+        f.desired_state = %view.desired_state,
+        f.effective_generation = generation.unwrap_or(0),
+        "console: the card's plugin installation operation succeeded; the rollout takes the card's installation state"
+    );
+    transition(
+        c,
+        &job.id,
+        node,
+        to,
+        Move {
+            loaded_digest: delivered.then(|| job.artifact.clone()),
+            effective_generation: generation,
+            ..Move::default()
+        },
+    );
 }

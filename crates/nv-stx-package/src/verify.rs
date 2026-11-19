@@ -1034,6 +1034,9 @@ pub struct Precheck {
     pub mode: AdmissionMode,
     pub signature_status: SignatureStatus,
     pub provenance_status: ProvenanceStatus,
+    /// Step 10's admitted signers, as [`Verified::signers`] (empty when no signature was required). S5.3 T2: the
+    /// offline `nv-stxctl package verify` names the publisher key that verified.
+    pub signers: Vec<VerifiedSigner>,
     pub trust_generation: u64,
     /// Each step 2-14 in order with its outcome.
     pub steps: Vec<(u8, StepResult)>,
@@ -1103,6 +1106,7 @@ pub fn verify_target_independent<R: Read>(
         mode: v.mode,
         signature_status: v.signature_status,
         provenance_status: v.provenance_status,
+        signers: v.signers,
         trust_generation: v.trust_generation,
         steps,
     })

@@ -273,8 +273,12 @@ pub(crate) struct ReclaimRun {
     pub(crate) unrecoverable: usize,
     /// S3.4 (SEAM-21 F7): expired quota reservations released (an abandoned PUT's bytes no longer counted).
     pub(crate) quota_released: usize,
+    /// S4.19 metering-on follow-up (C3): usage delta rows folded into their buckets' shard 0.
+    pub(crate) deltas_folded: usize,
     /// S4.12b part (b): lost data members of sealed stripes the scrub could not verify this pass (its budget or hold, the
-    /// mint, a KMS refusal, a moved revocation sequence): not offered, not in `scrub_bad`, retried next pass.
+    /// mint, a KMS refusal, a moved revocation sequence), and (arm main red, 19 November 2026) members of a namespace with
+    /// a scrub opener whose read failed for a drive-class reason (an fd limit, a device error, a drive latched failed):
+    /// not offered, not in `scrub_bad`, retried next pass.
     pub(crate) scrub_unverifiable: usize,
 }
 
@@ -1240,6 +1244,12 @@ impl Reclaimer {
         for space in &spaces {
             run.quota_released += self.sweep_quota(md, &space.ctx).await;
         }
+        // S4.19 metering-on follow-up (C3): each noted namespace's unfolded usage deltas (a metered unlimited bucket's
+        // growth, one row per commit) fold into their buckets' shard 0, one transaction per bucket, off the PUT path
+        // (object-io `quota::fold_deltas`); a conflict waits for the next pass
+        for space in &spaces {
+            run.deltas_folded += self.fold_usage(md, &space.ctx).await;
+        }
         // S4.12b R1a (XO MAJOR, 16 November 2026): every queued data-member repair, whatever namespaces this pass has
         // noted (a namespace that only serves GETs is never noted, and after a restart none is), under the relocation
         // scope the kernel mints for the intent's own context and capability on the lost copy's allocation; an intent
@@ -1665,6 +1675,38 @@ impl Reclaimer {
             Ok(s) => s.released,
             Err(e) => {
                 tracing::warn!(code = %e.code(), "exec: a namespace's expired quota reservations were not swept");
+                0
+            }
+        }
+    }
+
+    /// S4.19 metering-on follow-up (C3): folds `ctx`'s namespace's usage deltas into their buckets' shard 0 under the
+    /// maintenance scope (object-io `quota::fold_deltas`, at most its page bound and within this step's deadline); the
+    /// rows folded. A failure is logged and the next pass retries.
+    pub(crate) async fn fold_usage<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ctx: &RequestContext,
+    ) -> usize {
+        let scope =
+            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+        match nv_stx_object_io::pipeline::quota::fold_deltas(md, &scope, mint).await {
+            Ok(f) => {
+                // the A/B's backlog oracle: rows folded per pass against the PUTs metered (one INFO line per pass that
+                // read a row, never per PUT)
+                if f.scanned > 0 {
+                    tracing::info!(
+                        scanned = f.scanned,
+                        folded = f.folded,
+                        bytes = f.bytes,
+                        failed = f.failed,
+                        "exec: usage deltas folded into their buckets' shard 0"
+                    );
+                }
+                f.folded
+            }
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "exec: a namespace's usage deltas were not folded");
                 0
             }
         }
