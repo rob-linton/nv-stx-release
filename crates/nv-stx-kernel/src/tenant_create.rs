@@ -12,13 +12,20 @@
 //!   listed caller (storage's `scc_metadata/tenant_create.rs`), and any enabler of the feature other than nv-stx-storage.
 //! - **Never reused.** The draw is a fresh 128-bit CSPRNG ID per mint; CP-019's `insert_tenant` inserts if absent, so a
 //!   collision refuses the write instead of overwriting a tenant.
+//! - **(S3.6 slice 1b, nv-stx's Q1 YES) The namespace create.** [`mint_namespace_create_grant`] is the one product
+//!   function that draws a later NamespaceId 0x0002 (its own private draw, `draw_namespace`, never the tenant draw's and
+//!   never the bootstrap funnel's), for one forwarded `metadata.tenant.namespace.create`; its one caller is storage's
+//!   `scc_metadata/namespace_create.rs`. The tenant is the dispatch's chain (the route's path), never drawn and never a
+//!   body field; CP-019's create inserts every row if absent, so a collision refuses the write.
 
 use std::time::Instant;
 
 use nv_stx_errors::Deadline;
 use nv_stx_types::DomainError;
-use nv_stx_types::context::TenantCreateGrant;
-use nv_stx_types::id::{IdEntropy, PrincipalId, PrincipalKind, TenantId, TenantKind};
+use nv_stx_types::context::{NamespaceCreateGrant, TenantCreateGrant};
+use nv_stx_types::id::{
+    IdEntropy, NamespaceId, NamespaceKind, PrincipalId, PrincipalKind, TenantId, TenantKind,
+};
 
 use crate::authority::{
     LiveAuthority, LocalService, NAMESPACE_PROFILE_GRANT_MAX, SEAL, storage_admitted_now,
@@ -63,6 +70,44 @@ pub fn mint_tenant_create_grant(
         &SEAL,
         tenant,
         root,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// The namespace-create draw: a new namespace, from `entropy` (the OS CSPRNG in production).
+// SEAM-02 INV-DM-32: (nv-stx's Q1 YES, S3.6 slice 1b) the one product draw site of a later 0x0002
+fn draw_namespace(entropy: &mut impl IdEntropy) -> Result<NamespaceId, DomainError> {
+    ids::mint::<Storage, NamespaceKind>(entropy)
+}
+
+/// (S3.6 slice 1b) Mints the [`NamespaceCreateGrant`] one forwarded `metadata.tenant.namespace.create` dispatch writes
+/// its new namespace under (`MetadataScope::for_namespace_create`), in `tenant` (the dispatch's chain), drawing the
+/// namespace from `entropy` here. Checked and capped as [`mint_tenant_create_grant`]; the grant grants nothing about the
+/// actor (the decision, and the tenant's existence, are CP-019's, in the write's own transaction).
+///
+/// # Errors
+/// As [`mint_tenant_create_grant`]; nothing is drawn on a refusal.
+// SEAM-02 INV-DM-09: the grant's authority comes from the live view; the namespace from the kernel's draw, never a caller
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else
+pub fn mint_namespace_create_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    tenant: TenantId,
+    entropy: &mut impl IdEntropy,
+    deadline: Deadline,
+) -> Result<NamespaceCreateGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let now = Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    let namespace = draw_namespace(entropy)?;
+    Ok(NamespaceCreateGrant::mint(
+        &SEAL,
+        tenant,
+        namespace,
         local.issuer,
         deadline,
     ))
@@ -193,6 +238,73 @@ mod tests {
         assert_eq!(e.0, 0, "a refused mint draws nothing");
         assert_eq!(
             mint_tenant_create_grant(&Live(Some(s.admission)), &s, &mut Zeros, soon()).unwrap_err(),
+            DomainError::InvalidId
+        );
+    }
+
+    /// (S3.6 slice 1b) ALLOW: an admitted storage instance gets a grant naming the given tenant and a fresh namespace
+    /// (`ns_`) drawn here, and the product `NamespaceCreate` scope built from it carries that tenant and namespace.
+    #[test]
+    fn s36b_an_admitted_storage_instance_gets_a_grant_with_a_drawn_namespace() {
+        let s = local(ServiceRole::Storage, 2);
+        let tenant = TenantId::from_bytes([0x61; 16]).unwrap();
+        let g = mint_namespace_create_grant(
+            &Live(Some(s.admission)),
+            &s,
+            tenant,
+            &mut Counter(0),
+            soon(),
+        )
+        .unwrap();
+        assert_eq!(g.tenant(), tenant);
+        assert_eq!(g.namespace().as_bytes(), &[1; 16]);
+        assert!(g.namespace().to_text().starts_with("ns_"));
+        assert_eq!(g.minted_by(), s.issuer);
+        let actor = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+        let commit = CommitId::from_bytes([9; 16]).unwrap();
+        let scope =
+            nv_stx_metadata::authority::MetadataScope::for_namespace_create(g, commit, actor);
+        assert_eq!(
+            scope.purpose(),
+            nv_stx_metadata::authority::ScopePurpose::NamespaceCreate
+        );
+        assert_eq!(scope.tenant_id(), Some(tenant));
+        assert_eq!(
+            scope.namespace_id(),
+            Some(NamespaceId::from_bytes([1; 16]).unwrap())
+        );
+        assert_eq!(scope.profile_actor(), Some(&actor));
+        assert_eq!(scope.self_marked_commit(), Some(&commit));
+    }
+
+    /// (S3.6 slice 1b) DENY: an lb instance, an unadmitted storage instance and a spent deadline get no namespace grant
+    /// and draw nothing; a zero source draws nothing.
+    #[test]
+    fn s36b_no_namespace_grant_and_no_draw_without_a_live_storage_admission() {
+        let tenant = TenantId::from_bytes([0x61; 16]).unwrap();
+        let lb = local(ServiceRole::Lb, 2);
+        let mut e = Counter(0);
+        assert_eq!(
+            mint_namespace_create_grant(&Live(Some(lb.admission)), &lb, tenant, &mut e, soon())
+                .unwrap_err(),
+            DomainError::ScopeMismatch
+        );
+        let s = local(ServiceRole::Storage, 2);
+        assert_eq!(
+            mint_namespace_create_grant(&Live(None), &s, tenant, &mut e, soon()).unwrap_err(),
+            DomainError::ScopeMismatch
+        );
+        let spent = Deadline::after(Instant::now(), Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            mint_namespace_create_grant(&Live(Some(s.admission)), &s, tenant, &mut e, spent)
+                .unwrap_err(),
+            DomainError::StaleGeneration
+        );
+        assert_eq!(e.0, 0, "a refused mint draws nothing");
+        assert_eq!(
+            mint_namespace_create_grant(&Live(Some(s.admission)), &s, tenant, &mut Zeros, soon())
+                .unwrap_err(),
             DomainError::InvalidId
         );
     }
