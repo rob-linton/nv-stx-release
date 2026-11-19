@@ -752,11 +752,14 @@ fn provider_process() -> Pkg {
     p
 }
 
-const ALL_TICK_CAPABILITIES: [&str; 4] = [
+/// Written out, not taken from `TICK_CAPABILITIES`: the names the seam's closed set holds (P1b-2b's four and P1b-3b's
+/// `records.read`).
+const ALL_TICK_CAPABILITIES: [&str; 5] = [
     "outbox.consumer_read",
     "outbox.consumer_ack",
     "records.commit",
     "outbox.consumer_namespaces",
+    "records.read",
 ];
 
 impl Pkg {
@@ -807,6 +810,27 @@ fn s420_p1b2b_tick_s_out_of_bounds_is_refused_never_clamped() {
     let mut v2 = provider_process().with_tick(Some(60), Some(&["records.commit"]));
     v2.manifest["extension"]["tick_capabilities"][0]["version"] = json!("2");
     refused_at_step_3(&v2);
+}
+
+/// ALLOW (S4.20 P1b-3b): `records.read` is a tick capability, alone or with the other four, and the closed set holds
+/// exactly these five names; a sixth entry (one named twice) is refused.
+#[test]
+fn s420_p1b3b_records_read_is_a_tick_capability() {
+    assert_eq!(
+        nv_stx_package::extension::manifest::TICK_CAPABILITIES,
+        ALL_TICK_CAPABILITIES
+    );
+    assert_eq!(
+        node(&provider_process().with_tick(Some(30), Some(&["records.read"]))),
+        Ok(())
+    );
+    assert_eq!(
+        node(&provider_process().with_tick(Some(30), Some(&ALL_TICK_CAPABILITIES))),
+        Ok(())
+    );
+    let mut six = ALL_TICK_CAPABILITIES.to_vec();
+    six.push("records.read");
+    refused_at_step_3(&provider_process().with_tick(Some(30), Some(&six)));
 }
 
 /// DENY (nv-stx6's (1)a): a plugin manifest (`nvwk/1` bucket plugin) carrying `tick_s` is refused at verify (V10,

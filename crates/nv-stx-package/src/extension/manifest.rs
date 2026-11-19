@@ -320,11 +320,14 @@ pub const TICK_S_MAX: u32 = 3600;
 /// `metadata.dispatch` operations a provider may name inside a host-driven tick. `tick_capabilities[].name` is one of
 /// these; the agent's relay grants at most the declared ones, capped per installation. These are not §3.14.1 registry
 /// capabilities (those are `nvwk/1` broker calls of bucket plugins), so they are declared in their own array.
-pub const TICK_CAPABILITIES: [&str; 4] = [
+/// (S4.20 P1b-3b) `records.read` joins the set: the tick reads its own cursor rows before it commits (SEAM-03 owner
+/// nv-stx5's C1; storage's (provider, caller) table stays the outer ceiling of which families it reads).
+pub const TICK_CAPABILITIES: [&str; 5] = [
     "outbox.consumer_read",
     "outbox.consumer_ack",
     "records.commit",
     "outbox.consumer_namespaces",
+    "records.read",
 ];
 
 /// Whether `name` matches `^[a-z][a-z0-9_]{0,47}$` (the schema's `metric_decl.name` pattern).

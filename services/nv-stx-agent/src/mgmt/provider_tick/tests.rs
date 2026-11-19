@@ -189,6 +189,38 @@ fn s420_p1b2b_relay_allows_a_ticks_granted_consumer_read() {
     );
 }
 
+/// ALLOW (S4.20 P1b-3b): cp-023's ceiling row grants `records.read` when declared, and the relay forwards it; an
+/// installation that does not declare it is refused it, with nothing forwarded.
+#[test]
+fn s420_p1b3b_the_ceiling_grants_a_declared_records_read() {
+    assert!(TICK_CAPABILITIES.contains(&"records.read"));
+    let declared: BTreeSet<&str> = ["records.read"].into_iter().collect();
+    let g = grant(CP023, &declared, &TICK_CEILING);
+    assert_eq!(g, granted(&["records.read"]));
+    let t = tick();
+    let body = nested_of(&t, "records.read").encode_to_vec();
+    let storage = Storage::default();
+    assert!(matches!(
+        relay_one(&storage, &g, &t, &body, METHOD_METADATA_DISPATCH),
+        NestedAnswer::Respond(Ok(_))
+    ));
+    assert_eq!(storage.forwards.lock().unwrap().len(), 1);
+    let without = grant(
+        CP023,
+        &["records.commit"].into_iter().collect(),
+        &TICK_CEILING,
+    );
+    let storage = Storage::default();
+    denied(&relay_one(
+        &storage,
+        &without,
+        &t,
+        &body,
+        METHOD_METADATA_DISPATCH,
+    ));
+    assert!(storage.forwards.lock().unwrap().is_empty());
+}
+
 /// DENY (nv-stx6's (1)c): an operation the manifest did not declare is refused `EXT_CAPABILITY_DENIED` and nothing is
 /// forwarded; the declared one next to it still passes.
 #[test]
