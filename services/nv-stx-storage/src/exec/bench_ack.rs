@@ -2099,6 +2099,40 @@ pub(crate) async fn versioning_drain(
         .build())
 }
 
+/// S6.24 V4 (found by nv-stx5): the exec server's gates in front of a PutBucketVersioning, in order. First the
+/// cross-node barrier a DeleteBucket takes (q90 Q3, [`cross_node_barrier`], run here before `rt` is entered, as it
+/// waits on this thread): while another node may still hold answered one-sync PUTs of the bucket, the change is
+/// refused as unavailable before anything is drained or committed, so no ack another member holds is superseded and
+/// dropped under the new versioning. Then [`versioning_drain`] on `rt`. With no background publications (`ack` `None`)
+/// both pass.
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` (effect `none`, retryable, as DeleteBucket's) when the barrier refuses; otherwise
+/// [`versioning_drain`]'s.
+pub(crate) fn versioning_gates(
+    rt: &tokio::runtime::Handle,
+    ack: Option<&BenchAck>,
+    replayed: bool,
+    scope: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<(), NvStxError> {
+    if let Some(a) = ack
+        && !cross_node_barrier(a, scope, bucket)
+    {
+        tracing::warn!(
+            "exec: a bucket versioning change refused uncommitted (retryable): another node's answered one-sync PUTs \
+             of the bucket are not yet published past it"
+        );
+        return Err(
+            NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)
+                .effect(Effect::None)
+                .build(),
+        );
+    }
+    rt.block_on(versioning_drain(ack, replayed, bucket, deadline))
+}
+
 /// E1 (promotion, XO HIGH): the exec server's gate in front of a DeleteBucket. CP-019's emptiness probe reads published
 /// heads only, so a bucket whose objects are all answered but not yet published would look empty and become `Deleting`;
 /// their publications would then be refused (the bucket no longer `Active`), the process would stop, and the next

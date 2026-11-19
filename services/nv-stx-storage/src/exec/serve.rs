@@ -4745,6 +4745,7 @@ impl<S: ExecSource> SessionExec<S> {
                     nv_stx_kernel::authority::op::PUT_BUCKET_VERSIONING => self
                         .put_bucket_versioning(
                             &md_scope,
+                            &scope,
                             *bucket,
                             &t.document,
                             super::versioning::installed(),
@@ -5886,6 +5887,7 @@ impl<S: ExecSource> SessionExec<S> {
     fn put_bucket_versioning(
         &self,
         md_scope: &MetadataScope,
+        scope: &NamespaceScope,
         bucket: BucketId,
         document: &[u8],
         provider: Option<&dyn nv_stx_extension_api::version_lifecycle::VersionLifecycleProvider>,
@@ -5901,16 +5903,19 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(to) = super::versioning::requested(document) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
-        // S6.25 slice 1: one-sync PUTs answered while the bucket was unversioned publish before the change commits, and
-        // its later PUTs take two-sync, so none is ever superseded and dropped under versioning
-        if let Err(e) = self.host.rt.block_on(super::bench_ack::versioning_drain(
+        // S6.24 V4 (q90 Q3, as DeleteBucket): another node's answered PUTs of the bucket are published first. S6.25 slice
+        // 1: then one-sync PUTs answered while the bucket was unversioned publish before the change commits, and its
+        // later PUTs take two-sync, so none is ever superseded and dropped under versioning
+        if let Err(e) = super::bench_ack::versioning_gates(
+            &self.host.rt,
             self.host.bench.as_deref(),
             self.host
                 .replayed
                 .load(std::sync::atomic::Ordering::Acquire),
+            scope,
             bucket,
             md_scope.deadline(),
-        )) {
+        ) {
             let status = engine_status(&e);
             tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
             return failure(status, &e);
