@@ -1064,7 +1064,8 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
                             | (0x06, Get | Scan)
                     ),
                     // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
-                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put or delete of either
+                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put or delete of either; (S4.19 metering-on
+                    // follow-up) UsageDelta 0x64 by range read only
                     DomainClass::Namespace => matches!(
                         (family, op),
                         (0x0B, Get | Put)
@@ -1072,6 +1073,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
                             | (0x71, Get | Put)
                             | (0x03, Get | Scan)
                             | (0x61, Get | Scan)
+                            | (0x64, Scan)
                     ),
                     _ => false,
                 };
@@ -1084,7 +1086,8 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    assert_eq!(admitted, 21);
+    // 12 administrative + 10 namespace (S4.19 metering-on follow-up: + UsageDelta 0x64 range read)
+    assert_eq!(admitted, 22);
     let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
@@ -1305,6 +1308,84 @@ fn s625f_k_the_typed_scan_is_gated_by_its_records_family() {
 /// and read snapshots.
 /// ALLOW: the same scope gets and range-reads UsageCounterShard 0x61 of its own namespace and range-reads
 /// UsageReconciliation 0x63.
+/// S4.19 metering-on follow-up: UsageDelta `0x64` at the gate's typed entries (tenancy DENY + ALLOW).
+/// ALLOW: a namespace target's LimitsAdmin scope range-reads its own namespace's `0x64` rows (`/usage` sums shards and
+/// deltas in one snapshot, C1); the publication's ObjectIo scope inserts one and the reclaimer's GcPlanning scope folds
+/// (range-reads and deletes) them, both unrestricted purposes.
+/// DENY: the usage read's get, insert and delete of a `0x64` row; another namespace's `0x64` key; every access under a
+/// restricted purpose not listed for `0x64` (MeteringReconcile, OutboxScan, NamespaceAuthzRead, NamespaceProfileAdmin);
+/// a scrub's insert or delete.
+#[test]
+fn s419_usage_delta_rows_are_range_read_only_under_the_usage_read() {
+    use crate::authority::UsageDeltaKey;
+    use crate::records::usage_delta::UsageDelta;
+    use nv_stx_types::id::{CommitId, PrincipalId};
+    // (S4.19 metering-on follow-up) a namespace target's LimitsAdmin scope, the `/usage` read
+    let s = MetadataScope::for_test_limits_admin(
+        tenant(),
+        Some(ns(2)),
+        CommitId::from_bytes([0xC2; 16]).unwrap(),
+        deadline(),
+        Some(PrincipalId::from_bytes([0x5A; 16]).unwrap()),
+    );
+    let mut g = ScopeGate::new(&s).unwrap();
+    let key = UsageDeltaKey {
+        bucket: BucketId::from_bytes([0x30; 16]).unwrap(),
+        dimension: 0x0004,
+        commit: CommitId::from_bytes([0x61; 16]).unwrap(),
+    };
+    let own = key.encode(&s).unwrap();
+    let body = UsageDelta {
+        scope_kind: 0x04,
+        scope_id: vec![0x30; 16],
+        dimension: 0x0004,
+        commit_id: vec![0x61; 16],
+        delta: 60,
+    };
+    // ALLOW: the bucket's deltas by range read, beside its shards, in the one usage snapshot (C1)
+    g.scan(0x64).unwrap();
+    g.scan_of::<UsageDelta>().unwrap();
+    // DENY: nothing else of 0x64 under the usage read: no get, no insert, no delete
+    scope_violation(g.get::<UsageDelta>(&own), "a 0x64 get");
+    scope_violation(g.put(&own, &body, Some(None)), "a 0x64 insert");
+    scope_violation(g.delete::<UsageDelta>(&own), "a 0x64 delete");
+    // DENY: another namespace's row, though the family is admitted (the key is refused at its header)
+    let foreign = key.encode(&scope(ScopePurpose::ObjectIo, 3)).unwrap();
+    scope_violation(
+        g.get::<UsageDelta>(&foreign),
+        "another namespace's 0x64 row",
+    );
+    // DENY: a restricted purpose not listed for 0x64 reaches none of it, by range or by key
+    for purpose in [
+        ScopePurpose::MeteringReconcile,
+        ScopePurpose::OutboxScan,
+        ScopePurpose::NamespaceAuthzRead,
+        ScopePurpose::NamespaceProfileAdmin,
+    ] {
+        let sc = scope(purpose, 2);
+        let mut g = ScopeGate::new(&sc).unwrap();
+        let k = key.encode(&sc).unwrap();
+        scope_violation(g.scan(0x64), "a 0x64 range read");
+        scope_violation(g.put(&k, &body, Some(None)), "a 0x64 insert");
+        scope_violation(g.delete::<UsageDelta>(&k), "a 0x64 delete");
+    }
+    // DENY: the scrub reads every family but writes or deletes no delta (the fold is the reclaimer's, never a scrub's)
+    let sc = scope(ScopePurpose::ParityScrub, 2);
+    let mut g = ScopeGate::new(&sc).unwrap();
+    let k = key.encode(&sc).unwrap();
+    scope_violation(g.put(&k, &body, Some(None)), "a scrub's 0x64 insert");
+    scope_violation(g.delete::<UsageDelta>(&k), "a scrub's 0x64 delete");
+    // ALLOW pair: the publication's (ObjectIo) insert-if-absent and the reclaimer's (GcPlanning) fold, both unrestricted
+    for purpose in [ScopePurpose::ObjectIo, ScopePurpose::GcPlanning] {
+        let sc = scope(purpose, 2);
+        let mut g = ScopeGate::new(&sc).unwrap();
+        let k = key.encode(&sc).unwrap();
+        g.put(&k, &body, Some(None)).unwrap();
+        g.scan(0x64).unwrap();
+        g.delete::<UsageDelta>(&k).unwrap();
+    }
+}
+
 #[test]
 fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     use crate::authority::UsageCounterShardKey;

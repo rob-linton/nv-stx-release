@@ -2126,6 +2126,41 @@ fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
     assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
+/// S4.19: a product build (`data-path` without the bed's file identity) takes `[billing] metering_enabled`. ALLOW:
+/// absent and an empty `[billing]` are OFF (the XO's ruling of 19 November 2026: off until CP-023's intake reads the
+/// evidence, or the held trim grows the outbox without bound); `false` is off; `true` is on. DENY: a value that is not
+/// a boolean is refused, and another key inside `[billing]` is an unknown key; every refusal is `main::run`'s exit 78
+/// (`EXIT_CONFIG`), never read as on or off.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn product_config_takes_the_metering_switch_default_off() {
+    assert!(
+        !parse_t(&file(values("p-meter-absent"), ROLE))
+            .expect("valid")
+            .metering_enabled,
+        "S4.19: absent is off in product until CP-023's intake lands"
+    );
+    for (tag, billing, on) in [
+        ("p-meter-empty", json!({}), false),
+        ("p-meter-off", json!({ "metering_enabled": false }), false),
+        ("p-meter-on", json!({ "metering_enabled": true }), true),
+    ] {
+        let mut v = values(tag);
+        v["billing"] = billing;
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").metering_enabled,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("p-meter-bad");
+    v["billing"] = json!({ "metering_enabled": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    let mut v = values("p-meter-unknown");
+    v["billing"] = json!({ "metering_enabled": true, "metering": true });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
 /// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
 /// the defaults (20 000 ms TTL, 5 000 ms renewal); tuned values inside the rule reach the validated config. DENY: a
 /// TTL plus 1 s at or above 60 s (SEAM-11 OD-TOP-07's failure-declaration minimum) is refused naming the TTL key; a renewal
@@ -2284,9 +2319,9 @@ fn s623_l1_a_product_build_takes_release_after_with_its_refusals_and_a_default()
     }
 }
 
-/// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
-/// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
-#[cfg(not(feature = "bed-config-source"))]
+/// S6.25 item 1(b) (owner ruling STOP-4; S4.19 opened it to every `data-path` build): a build without the data path
+/// refuses `[billing]` as an unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
+#[cfg(not(feature = "data-path"))]
 #[test]
 fn a_build_without_the_data_path_refuses_the_metering_switch() {
     for on in [true, false] {
@@ -2762,6 +2797,65 @@ fn s423_the_dev_worker_grant_and_webhook_destinations_are_checked() {
     extra["token"] = json!("x");
     v["dev_worker"] =
         worker(json!({"webhook_trust_anchors": anchors, "webhook_destination": [extra]}));
+    assert!(parse_t(&file(v, ROLE)).is_err());
+}
+
+/// S4.23 task 5 slice 1c: a product start's `[webhook_egress]`. ALLOW: destinations with absolute paths, an `ns_`
+/// namespace and trust anchors, read as `[dev_worker]`'s are; absent or empty, none. DENY (exit 78, keyed to the table):
+/// a destination without trust anchors, a relative key file, a namespace that is not an `ns_` ID, two destinations of one
+/// name; an unknown key refuses the file.
+#[cfg(feature = "data-path")]
+#[test]
+fn s423_the_product_webhook_egress_table_is_checked() {
+    let ns = "ns_00000000000000000000000002";
+    let dest = |name: &str, key_file: &str, namespace: &str| json!({"name": name, "url": "https://hooks.example.com/in", "key_file": key_file, "namespace": namespace});
+    let anchors = json!("/etc/nv-stx/anchors.pem");
+    let mut v = values("we-ok");
+    v["webhook_egress"] = json!({
+        "webhook_trust_anchors": anchors,
+        "webhook_destination": [dest("ops-hook", "/etc/nv-stx/ops.key", ns)],
+    });
+    let h = parse_t(&file(v, ROLE))
+        .expect("valid")
+        .webhook_egress
+        .expect("destinations");
+    assert_eq!(h.trust_anchors, PathBuf::from("/etc/nv-stx/anchors.pem"));
+    assert_eq!(h.destinations.len(), 1);
+    assert_eq!(h.destinations[0].name, "ops-hook");
+    assert_eq!(
+        h.destinations[0].namespace,
+        *nv_stx_types::id::NamespaceId::parse_text(ns)
+            .unwrap()
+            .as_bytes()
+    );
+    for absent in [None, Some(json!({}))] {
+        let mut v = values("we-none");
+        if let Some(t) = absent {
+            v["webhook_egress"] = t;
+        }
+        assert!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .webhook_egress
+                .is_none()
+        );
+    }
+    for bad in [
+        json!({"webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "k", ns)]}),
+        json!({"webhook_trust_anchors": "anchors.pem", "webhook_destination": [dest("a", "/k", ns)]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", "tn_00000000000000000000000002")]}),
+        json!({"webhook_trust_anchors": anchors, "webhook_destination": [dest("a", "/k", ns), dest("a", "/k2", ns)]}),
+    ] {
+        let mut v = values("we-bad");
+        v["webhook_egress"] = bad.clone();
+        assert!(
+            matches!(refused(v), StorageConfigError::Field { key, .. } if key == WEBHOOK_EGRESS_KEY),
+            "{bad} was accepted"
+        );
+    }
+    let mut v = values("we-unknown");
+    v["webhook_egress"] = json!({"webhook_trust_anchors": anchors, "capabilities": ["log.emit"]});
     assert!(parse_t(&file(v, ROLE)).is_err());
 }
 

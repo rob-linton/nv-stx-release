@@ -1,5 +1,5 @@
 //! CT-DEP-83: IP accounting on every shipped core unit (SEAM-19 §3.5, INV-DEP-67). Every `.service`, `.socket` and
-//! `.slice` file under `packaging/core/systemd/` and `packaging/console/systemd/` sets `IPAccounting=yes` exactly once, in its own type section
+//! `.slice` file under `packaging/core/systemd/`, `packaging/console/systemd/` and `packaging/verifier/systemd/` sets `IPAccounting=yes` exactly once, in its own type section
 //! (`[Service]`, `[Socket]`, `[Slice]`), and no `.path` or `.timer` unit names it: those units have no cgroup. The
 //! oracle is the file text read against that unit-type rule, never a list of the files this change edited. A unit
 //! type the rule does not name fails the test, so a new kind of unit gets a decision rather than a silent pass.
@@ -110,6 +110,20 @@ fn ct_dep_83_every_console_unit_accounts_ip() {
         "harness: the console unit set is not the one shipped (NO DATA): {names:?}"
     );
     let bad = violations(&console_unit_dir(), &names);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The same rule over the verifier release's units (packaging/verifier/systemd; S5.4 P2).
+#[test]
+fn ct_dep_83_every_verifier_unit_accounts_ip() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/verifier/systemd");
+    let names = unit_names(&dir);
+    // Non-vacuity: the verifier release ships nv-stx-verifier.service.
+    assert!(
+        names.iter().any(|n| n == "nv-stx-verifier.service"),
+        "harness: the verifier unit set is not the one shipped (NO DATA): {names:?}"
+    );
+    let bad = violations(&dir, &names);
     assert!(bad.is_empty(), "{bad:#?}");
 }
 

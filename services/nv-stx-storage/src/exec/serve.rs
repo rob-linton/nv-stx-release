@@ -1230,7 +1230,6 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
     /// background thread delivers the events through `deliver` (its own provider session, never the gate's) at least
     /// once, after their PUTs were answered (SEAM-16 INV-EXT-24, INV-EXT-34).
-    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
@@ -1262,18 +1261,38 @@ impl<S: ExecSource> ExecHost<S> {
     /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
     /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
     /// after [`Self::with_config_limits`].
-    #[cfg(feature = "dev-worker")]
+    #[cfg_attr(
+        not(feature = "dev-worker"),
+        allow(
+            dead_code,
+            reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+        )
+    )]
     pub(crate) fn inline_max(&self) -> u64 {
         self.limits.inline_max
     }
 
-    /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
-    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
-    /// bucket's decision reads; (SEAM-14 §3.16) `authz` the authorization providers the invoking principal's product
-    /// decision may resolve (`None`: none admitted). Build it after [`Self::with_config_limits`] and
-    /// [`Self::with_content_type_index`].
-    #[cfg(feature = "dev-gate")]
+    /// (S4.23 t5 slice 2) The grant check's clock of this host: its stamp clock's ([`super::derived::grant_clock`]),
+    /// the one its derived sink reads, so a job's output port and the sink check a grant on the same clock.
+    pub(crate) fn grant_clock(&self) -> fn() -> u64 {
+        super::derived::grant_clock(self.stamp)
+    }
+
+    /// (WP-D2-05 slice 1; S3.5 part (c): every `data-path` build) The derived-output sink over this host's metadata,
+    /// pool, keys, limits, audit sealer, index feed and reclaimer, for the extension `ext`. A job under a PluginBinding
+    /// publishes under that binding's `output.destination_grant`; `grant` is the host's own pointer for a job under no
+    /// binding record (the bed's `[dev_gate]`/`[dev_worker] output_grant`; `None`, a product host's: such an output is
+    /// refused; WP-D2-05 slice D). (S4.7) `time` is the qualified time a folder bucket's decision reads; (SEAM-14
+    /// §3.16) `authz` the authorization providers the invoking principal's product decision may resolve (`None`: none
+    /// admitted). The grant check reads the host's stamp clock (`derived::grant_clock`). Build it after
+    /// [`Self::with_config_limits`] and [`Self::with_content_type_index`].
+    #[cfg_attr(
+        not(feature = "dev-gate"),
+        allow(
+            dead_code,
+            reason = "S3.5 part (c): a product start builds no sink until a product worker port delivers jobs (S4.23 task 5)"
+        )
+    )]
     pub(crate) fn derived_sink(
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
@@ -1281,13 +1300,10 @@ impl<S: ExecSource> ExecHost<S> {
         lineage: Option<super::derived::LineageBinding>,
         time: super::derived::FolderClock,
         authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
-    ) -> Arc<super::derived::DerivedSink>
-    where
-        S: ExecSource<StandIns = SharedBedSource>,
-    {
+    ) -> Arc<super::derived::DerivedSink<S::StandIns>> {
         if grant.is_none() {
             tracing::warn!(
-                "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+                "exec: no host destination grant is named ([dev_gate] output_grant): a derived output of a job under no binding record is refused; a bound job's grant is its binding's output.destination_grant"
             );
         }
         if lineage.is_some() {
@@ -1306,7 +1322,7 @@ impl<S: ExecSource> ExecHost<S> {
             index: self.index.clone(),
             reclaim: self.reclaim.clone(),
             grant,
-            now_ms: super::derived::bed_now_ms,
+            now_ms: super::derived::grant_clock(self.stamp),
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
@@ -3799,6 +3815,94 @@ fn send_lost(io: &dyn StreamIo) -> proto::ResponseEnvelope {
     }
 }
 
+/// Where a GET stood when it failed, for its diagnostic line.
+#[derive(Clone, Copy)]
+struct GetSpot {
+    /// `open` (planning and opening the stream, before `Accepted`), `slot` (R-E read-into-slot windows), `window`
+    /// (inline or copied-into-slot windows) or `end` (the `StreamEnd` send).
+    phase: &'static str,
+    relay: bool,
+    slot_mode: bool,
+    /// The next window's sequence number and the bytes sent before it.
+    seq: u32,
+    sent: u64,
+    /// Windows the GET had in flight in the read path.
+    in_flight: usize,
+}
+
+/// [`send_lost`], with one WARN (rate-limited) first when the answer is the overload: the send was refused for want of
+/// memory after its bounded retries (the acceptor's "a frame send failed" line has the errno and the wait).
+fn send_lost_at(io: &dyn StreamIo, req: [u8; 16], spot: GetSpot) -> proto::ResponseEnvelope {
+    if io.send_failed_short() {
+        static GATE: super::WarnGate = super::WarnGate::new();
+        if let Some((total, suppressed)) = GATE.tick() {
+            let relay_occ = io.relay_slots().map(|p| p.stats());
+            tracing::warn!(
+                site = "serve.send_short",
+                err.code = "ERR_RESERVE_EXHAUSTED",
+                status = RpcStatus::DeclinedOverload.name(),
+                op = "GET",
+                req = %super::req_text(req),
+                phase = spot.phase,
+                relay = spot.relay,
+                slot_mode = spot.slot_mode,
+                window_seq = spot.seq,
+                sent_bytes = spot.sent,
+                window_cap = io.max_window(),
+                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
+                relay_slots_limit = ?relay_occ.map(|s| s.slots),
+                refused_total = total,
+                suppressed,
+                "exec: GET refused, a window send stayed short of memory after its retries (DECLINED_OVERLOAD ERR_RESERVE_EXHAUSTED)"
+            );
+        }
+    }
+    send_lost(io)
+}
+
+/// A GET failure's answer, `Failed` with its registered code (unchanged). A `GetError::Backpressure` (the GET lease
+/// pool or the read path's stream slots had no room: `ERR_RESERVE_EXHAUSTED`, the lb's 503) is logged first,
+/// rate-limited, with the engine's occupancy now.
+fn get_failed(
+    engine: &GetEngine<SharedAuthority>,
+    io: &dyn StreamIo,
+    e: nv_stx_object_io::pipeline::get::GetError,
+    req: [u8; 16],
+    spot: GetSpot,
+) -> proto::ResponseEnvelope {
+    if matches!(e, nv_stx_object_io::pipeline::get::GetError::Backpressure) {
+        static GATE: super::WarnGate = super::WarnGate::new();
+        if let Some((total, suppressed)) = GATE.tick() {
+            let (pool, free_streams) = engine.backpressure_view();
+            let relay_occ = io.relay_slots().map(|p| p.stats());
+            tracing::warn!(
+                site = "serve.get_backpressure",
+                err.code = "ERR_RESERVE_EXHAUSTED",
+                status = RpcStatus::Failed.name(),
+                op = "GET",
+                req = %super::req_text(req),
+                phase = spot.phase,
+                relay = spot.relay,
+                slot_mode = spot.slot_mode,
+                window_seq = spot.seq,
+                sent_bytes = spot.sent,
+                in_flight = spot.in_flight,
+                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
+                relay_slots_limit = ?relay_occ.map(|s| s.slots),
+                free_streams,
+                lease_slots = pool.slots,
+                lease_in_use = pool.in_use,
+                lease_refusals = pool.refusals,
+                lease_quarantined = pool.quarantined,
+                refused_total = total,
+                suppressed,
+                "exec: GET refused, the GET engine had no room (Backpressure: ERR_RESERVE_EXHAUSTED)"
+            );
+        }
+    }
+    failure(RpcStatus::Failed, &e.into_error())
+}
+
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
 /// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
 /// is read or verified; heartbeat, release, reconcile and break always pass (slice 3: they only reduce a held lock or
@@ -4115,7 +4219,17 @@ impl<S: ExecSource> SessionExec<S> {
                 tracing::debug!("exec: a GET's records are another node's; answered SOURCE_MOVED");
                 return code(RpcStatus::SourceMoved, err::ERR_NOT_AVAILABLE);
             }
-            Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
+            Err(e) => {
+                let spot = GetSpot {
+                    phase: "open",
+                    relay,
+                    slot_mode: false,
+                    seq: 0,
+                    sent: 0,
+                    in_flight: 0,
+                };
+                return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+            }
         };
         let meta = *get.meta();
         let head = get.head();
@@ -4308,7 +4422,17 @@ impl<S: ExecSource> SessionExec<S> {
                 let lease = match next {
                     None => break,
                     Some(Ok(l)) => l,
-                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                    Some(Err(e)) => {
+                        let spot = GetSpot {
+                            phase: "slot",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+                    }
                 };
                 // a whole-object window is a whole record or a whole-record piece: its bytes start at the slot's start
                 let view_len = lease.view().len();
@@ -4374,7 +4498,17 @@ impl<S: ExecSource> SessionExec<S> {
                 let lease = match next {
                     None => break,
                     Some(Ok(l)) => l,
-                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                    Some(Err(e)) => {
+                        let spot = GetSpot {
+                            phase: "window",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return get_failed(&data.engine, &*io, e, a.dedupe.request_id, spot);
+                    }
                 };
                 for (i, chunk) in lease.view().chunks(window).enumerate() {
                     let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
@@ -4391,7 +4525,15 @@ impl<S: ExecSource> SessionExec<S> {
                         }
                     } else if !io.send_window(seq, offset, chunk, crc32c) {
                         // sent from the lease's bytes, with no copy (StreamIo::send_window)
-                        return send_lost(io);
+                        let spot = GetSpot {
+                            phase: "window",
+                            relay,
+                            slot_mode,
+                            seq,
+                            sent,
+                            in_flight: get.in_flight(),
+                        };
+                        return send_lost_at(io, a.dedupe.request_id, spot);
                     }
                     seq = seq.wrapping_add(1);
                     offset = offset.saturating_add(u64::from(len));
@@ -4403,7 +4545,15 @@ impl<S: ExecSource> SessionExec<S> {
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
         }))) {
-            return send_lost(io);
+            let spot = GetSpot {
+                phase: "end",
+                relay,
+                slot_mode,
+                seq,
+                sent,
+                in_flight: get.in_flight(),
+            };
+            return send_lost_at(io, a.dedupe.request_id, spot);
         }
         // S6 B1: only a GET of the current version that sent every byte lets the read-lease keeper cache its own reads
         if matches!(req.version, VersionSelector::Current) {

@@ -115,6 +115,11 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-worker")]
     #[serde(default)]
     dev_worker: Option<DevWorkerValues>,
+    /// S4.23 task 5 slice 1c: the product's webhook destinations ([`WebhookEgressValues`]); only a `data-path` build
+    /// accepts it (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    webhook_egress: Option<WebhookEgressValues>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
     /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
     /// (`exec::bench_ack::gate`).
@@ -273,9 +278,9 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "one_sync_audit_reserve_default")]
     one_sync_audit_reserve_events: u64,
-    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): only a data-path build
-    /// (`bed-config-source`) accepts `[billing]` (every other build: unknown key, exit 78); absent or `false` is off.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): every `data-path` build accepts
+    /// `[billing]` since S4.19 (every other build: unknown key, exit 78); absent takes [`metering_enabled_default`].
+    #[cfg(feature = "data-path")]
     #[serde(default)]
     billing: BillingValues,
     /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
@@ -363,20 +368,38 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     Some(p)
 }
 
-/// `[billing]` (bed only, `bed-config-source` builds): SEAM-25's node switches.
-#[cfg(feature = "bed-config-source")]
-#[derive(Debug, Default, Deserialize)]
+/// `[billing]` (`data-path` builds): SEAM-25's node switches.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BillingValues {
-    /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
-    /// development-only lifecycle evidence (retained for the registered `cp023.metering` consumer, which nothing reads
-    /// yet; one WARN at start).
-    #[serde(default)]
+    /// SEAM-25 §3.22.4 `metering_enabled`: absent takes [`metering_enabled_default`] (off in every build until CP-023's
+    /// intake lands). `true` writes lifecycle evidence, retained for the registered `cp023.metering` consumer until CP-023's
+    /// intake reads it (one WARN at start).
+    #[serde(default = "metering_enabled_default")]
     metering_enabled: bool,
 }
 
+#[cfg(feature = "data-path")]
+impl Default for BillingValues {
+    fn default() -> Self {
+        Self {
+            metering_enabled: metering_enabled_default(),
+        }
+    }
+}
+
+/// (S4.19) The metering switch when `[billing] metering_enabled` is absent: off in every build. The XO's ruling of
+/// 19 November 2026: until CP-023's intake reads the evidence, the registered `cp023.metering` consumer holds each
+/// outbox partition's trim at its first unread event, so a default-on node's outbox would grow without bound. Plan
+/// #2861's default on lands with that intake (S4.20).
+#[cfg(feature = "data-path")]
+const fn metering_enabled_default() -> bool {
+    false
+}
+
 /// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
 
 /// `[membership]` (`data-path` builds): T of the release observer in every one (S6.23 L1), and the S6.23 C1 writer
@@ -1111,7 +1134,7 @@ struct DevWorkerValues {
 /// S4.23 piece B: one webhook destination the operator configures for a namespace. A binding's settings name it; the
 /// broker signs with the key (a 0600 or 0400 regular file, never followed through a symlink) and the worker never
 /// sees it.
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WebhookDestinationValues {
@@ -1128,7 +1151,7 @@ struct WebhookDestinationValues {
 
 /// S4.23 piece B: a validated webhook destination; its key is read at start, by the broker's reader. `Debug` names the
 /// destination and its namespace only (the URL is class S3, the key file's path is not needed in a log).
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DevWebhookDestination {
     pub(crate) name: String,
@@ -1137,7 +1160,7 @@ pub(crate) struct DevWebhookDestination {
     pub(crate) namespace: [u8; 16],
 }
 
-#[cfg(feature = "dev-worker")]
+#[cfg(feature = "data-path")]
 impl std::fmt::Debug for DevWebhookDestination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DevWebhookDestination")
@@ -1147,13 +1170,34 @@ impl std::fmt::Debug for DevWebhookDestination {
     }
 }
 
-/// S4.23 piece B: the operator's webhook configuration of `[dev_worker]`.
-#[cfg(feature = "dev-worker")]
+/// S4.23 piece B: the operator's webhook configuration of `[dev_worker]` (S4.23 slice 1c: and of a product start's
+/// `[webhook_egress]`).
+#[cfg(feature = "data-path")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DevWebhooks {
     pub(crate) trust_anchors: PathBuf,
     pub(crate) destinations: Vec<DevWebhookDestination>,
 }
+
+/// S4.23 task 5 slice 1c: a product start's `[webhook_egress]`, the webhook destinations the bindings' workers may reach
+/// (each worker only its own namespace's, and only when its release declares `egress:https-webhook-v1`). Absent: no
+/// worker gets egress. A bad table refuses the start (exit 78); a key or anchor file that cannot be read stops it.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookEgressValues {
+    /// The PEM certificates the destinations' servers must chain to (never the OS store); absolute. Required with a
+    /// destination.
+    #[serde(default)]
+    webhook_trust_anchors: Option<String>,
+    /// The destinations (`[[webhook_egress.webhook_destination]]`), each for one namespace.
+    #[serde(default)]
+    webhook_destination: Vec<WebhookDestinationValues>,
+}
+
+/// The key path of a product start's webhook destinations (S4.23 task 5 slice 1c).
+#[cfg(feature = "data-path")]
+pub(crate) const WEBHOOK_EGRESS_KEY: &str = "webhook_egress";
 
 /// The key path of the supervised worker's table.
 #[cfg(feature = "dev-worker")]
@@ -1262,8 +1306,27 @@ fn dev_worker_grant(
             "capabilities need slot_uid: only the worker unit route applies a grant",
         ));
     }
-    if v.webhook_destination.is_empty() {
-        return Ok((v.capabilities.clone(), None));
+    Ok((
+        v.capabilities.clone(),
+        webhook_destinations(
+            DEV_WORKER_KEY,
+            v.webhook_trust_anchors.as_deref(),
+            &v.webhook_destination,
+        )?,
+    ))
+}
+
+/// S4.23 piece B (slice 1c: shared with the product's `[webhook_egress]`): the webhook destinations of table `key`.
+/// DENY (exit 78): a destination without trust anchors, a relative path, a namespace that is not an `ns_` ID, or two
+/// destinations of one name. No destination: `None`.
+#[cfg(feature = "data-path")]
+fn webhook_destinations(
+    key: &'static str,
+    trust_anchors: Option<&str>,
+    destination: &[WebhookDestinationValues],
+) -> Result<Option<DevWebhooks>, StorageConfigError> {
+    if destination.is_empty() {
+        return Ok(None);
     }
     let absolute = |p: &str| {
         let p = PathBuf::from(p);
@@ -1271,34 +1334,30 @@ fn dev_worker_grant(
             Ok(p)
         } else {
             Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "webhook_trust_anchors and every key_file must be absolute paths",
             ))
         }
     };
-    let trust_anchors = match &v.webhook_trust_anchors {
+    let trust_anchors = match trust_anchors {
         Some(p) => absolute(p)?,
         None => {
             return Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "a webhook_destination needs webhook_trust_anchors",
             ));
         }
     };
     let mut destinations: Vec<DevWebhookDestination> = Vec::new();
-    for d in &v.webhook_destination {
+    for d in destination {
         if destinations.iter().any(|e| e.name == d.name) {
             return Err(field(
-                DEV_WORKER_KEY,
+                key,
                 "webhook_destination: two destinations have one name",
             ));
         }
-        let namespace = nv_stx_types::id::NamespaceId::parse_text(&d.namespace).map_err(|_| {
-            field(
-                DEV_WORKER_KEY,
-                "webhook_destination: namespace is not an ns_ ID",
-            )
-        })?;
+        let namespace = nv_stx_types::id::NamespaceId::parse_text(&d.namespace)
+            .map_err(|_| field(key, "webhook_destination: namespace is not an ns_ ID"))?;
         destinations.push(DevWebhookDestination {
             name: d.name.clone(),
             url: d.url.clone(),
@@ -1306,13 +1365,10 @@ fn dev_worker_grant(
             namespace: *namespace.as_bytes(),
         });
     }
-    Ok((
-        v.capabilities.clone(),
-        Some(DevWebhooks {
-            trust_anchors,
-            destinations,
-        }),
-    ))
+    Ok(Some(DevWebhooks {
+        trust_anchors,
+        destinations,
+    }))
 }
 
 /// The validated `[dev_gate] buckets` list (WP-D1-07 task 3, interim); `None` binds every bucket.
@@ -2015,6 +2071,9 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 task 2 t2b: the supervised local-development worker ([`DEV_WORKER_KEY`]); `None`: none.
     #[cfg(feature = "dev-worker")]
     pub(crate) dev_worker: Option<DevWorkerConfig>,
+    /// S4.23 task 5 slice 1c: the product's webhook destinations ([`WEBHOOK_EGRESS_KEY`]); `None`: no worker egress.
+    #[cfg(feature = "data-path")]
+    pub(crate) webhook_egress: Option<DevWebhooks>,
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
@@ -2065,9 +2124,9 @@ pub(crate) struct StorageConfig {
     /// WP-M0-20 task 4c: the data-KMS storage's key provider dials ([`KMS_KEY`]); `None` keeps the provider `Absent`.
     #[cfg(feature = "data-path")]
     pub(crate) kms: Option<KmsConfig>,
-    /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
-    /// metering evidence.
-    #[cfg(feature = "bed-config-source")]
+    /// S6.25 item 1(b), S4.19: `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` writes no metering
+    /// evidence. Absent: off in every build ([`metering_enabled_default`]).
+    #[cfg(feature = "data-path")]
     pub(crate) metering_enabled: bool,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
@@ -2740,6 +2799,15 @@ fn parse_inner(
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-worker")]
         dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
+        #[cfg(feature = "data-path")]
+        webhook_egress: match &v.webhook_egress {
+            None => None,
+            Some(w) => webhook_destinations(
+                WEBHOOK_EGRESS_KEY,
+                w.webhook_trust_anchors.as_deref(),
+                &w.webhook_destination,
+            )?,
+        },
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
@@ -2780,7 +2848,7 @@ fn parse_inner(
         ec_provider,
         #[cfg(feature = "data-path")]
         kms: kms_config(v.kms.as_ref())?,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(feature = "provider-cp-018")]
         cp018_provider,

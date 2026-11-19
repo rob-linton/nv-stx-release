@@ -2632,6 +2632,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "zeroize",
 ]
@@ -3189,7 +3190,9 @@ dependencies = [
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "openraft",
  "prost 0.14.4",
+ "redb",
  "rustls",
  "tokio",
  "tokio-rustls",

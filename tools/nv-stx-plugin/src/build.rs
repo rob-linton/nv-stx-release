@@ -6,7 +6,9 @@
 //! Owner rulings applied (2 November 2026; WP-D1-06 task 4 scoping, #275): Q3 (SEAM-01/19) a project without a git
 //! commit, or with uncommitted or untracked files, is refused (provenance is never invented); Q4 (SEAM-16)
 //! `nv-stx-plugin.toml` is authoritative for name and version, and a different `Cargo.toml` is refused; Q6
-//! (SEAM-01, D35) `--target` is required, and only `aarch64-unknown-linux-gnu` is accepted until #269 lands.
+//! (SEAM-01, D35) `--target` is required: `aarch64-unknown-linux-gnu` for either profile, and `x86_64-unknown-linux-gnu`
+//! for `--deployment-profile generic-host` only (D35 item 2: both step-9 verifiers key the loader by triple, SEAM-19
+//! 0.16 §3.28.2).
 
 use crate::failure::Failure;
 use nv_stx_build::graph::{Node, forbidden_feature, rustc_matches_pin};
@@ -16,8 +18,12 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The one target a plugin build accepts until the step-9 verifiers accept x86_64 (#269, SEAM-19 §3.28.2).
+/// The target every plugin profile accepts: a BlueField card, or an aarch64 generic host.
 pub(crate) const PLUGIN_TARGET: &str = "aarch64-unknown-linux-gnu";
+
+/// The generic-host-only target (D35 item 2): the build record's pairs admit it with `generic-host` alone, and a
+/// BlueField card is never x86_64 (SEAM-19 0.16 §3.28.2).
+pub(crate) const GENERIC_X86_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// The first-party crates a plugin's resolved graph may contain besides the project itself (SEAM-01 INV-WS-17,
 /// SEAM-16 INV-EXT-58).
@@ -82,21 +88,24 @@ pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
             other => return Err(format!("unknown pack --dir argument {other:?}")),
         }
     }
+    // Q6 (SEAM-01, D35): no default target
+    let target = target.ok_or("pack --dir needs --target (no default; SEAM-01 §3.22)")?;
     Ok(BuildArgs {
         build_only,
         dir: PathBuf::from(dir.ok_or("pack --dir needs a project directory")?),
-        // Q6 (SEAM-01, D35): no default target
-        target: target.ok_or("pack --dir needs --target (no default; SEAM-01 §3.22)")?,
-        // one of the record's builder kinds (SEAM-01 §3.16): the target is aarch64 (Q6), so an aarch64 host builds
-        // natively and an x86_64 host cross-builds
+        // one of the record's builder kinds (SEAM-01 §3.16): an aarch64 host builds aarch64 natively; an x86_64 host
+        // builds x86_64 natively and cross-builds aarch64
         builder_kind: kind.unwrap_or_else(|| {
             if cfg!(target_arch = "aarch64") {
                 "native-aarch64"
+            } else if target == GENERIC_X86_TARGET {
+                "x86_64-native"
             } else {
                 "x86_64-cross"
             }
             .to_owned()
         }),
+        target,
         builder_image: image.unwrap_or_else(|| "unknown".to_owned()),
         allow_cargo_offline: offline,
         jobs,
@@ -112,17 +121,21 @@ pub(crate) fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     })
 }
 
-/// Q6: only aarch64 until both step-9 verifiers accept x86_64 (#269).
-pub(crate) fn check_target(target: &str) -> Result<(), Failure> {
-    if target == PLUGIN_TARGET {
+/// Q6: aarch64 for either profile; x86_64 for a generic host only (the build record's pairs, SEAM-19 §3.28.2).
+pub(crate) fn check_target(target: &str, deployment_profile: Option<&str>) -> Result<(), Failure> {
+    if target == PLUGIN_TARGET
+        || (target == GENERIC_X86_TARGET && deployment_profile == Some("generic-host"))
+    {
         return Ok(());
     }
+    let why = if target == GENERIC_X86_TARGET {
+        "an x86_64 plugin needs --deployment-profile generic-host (a BlueField card is aarch64)"
+    } else {
+        "a plugin builds for aarch64-unknown-linux-gnu, or x86_64-unknown-linux-gnu on a generic host"
+    };
     Err(Failure::new(
         ErrorKind::UnsupportedFeature,
-        format!(
-            "--target {target}: a plugin builds only for {PLUGIN_TARGET} until the step-9 verifiers accept \
-             x86_64 (#269, SEAM-19 §3.28.2)"
-        ),
+        format!("--target {target}: {why} (SEAM-19 §3.28.2)"),
     ))
 }
 
@@ -678,7 +691,7 @@ impl Gates for PluginGates {
 
 /// Runs `pack --dir … --build-only`; returns the summary JSON.
 pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
-    check_target(&a.target)?;
+    check_target(&a.target, a.deployment_profile.as_deref())?;
     let root = std::fs::canonicalize(&a.dir).map_err(|e| Failure::io(&a.dir, &e))?;
     let (name, version) = identity(&root)?;
     // WP-D2-01 slice 3: the pipeline builds in the cargo workspace (its lock, pin and `target/`), which is the project
@@ -825,12 +838,34 @@ mod tests {
     }
 
     #[test]
-    fn q6_target_is_required_and_only_aarch64() {
+    fn q6_target_is_required_and_x86_64_only_for_a_generic_host() {
         let base = ["--dir", "/p", "--build-only"];
         assert!(parse_build(&v(&base)).unwrap_err().contains("--target"));
         let a = parse_build(&v(&[&base[..], &["--target", PLUGIN_TARGET]].concat())).unwrap();
-        check_target(&a.target).unwrap();
-        let e = check_target("x86_64-unknown-linux-gnu").unwrap_err();
+        check_target(&a.target, None).unwrap();
+        check_target(PLUGIN_TARGET, Some("generic-host")).unwrap();
+        // ALLOW: x86_64 for a generic host (D35 item 2), built natively by default on an x86_64 host
+        let x = parse_build(&v(&[
+            &base[..],
+            &[
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--deployment-profile",
+                "generic-host",
+            ],
+        ]
+        .concat()))
+        .unwrap();
+        check_target(&x.target, x.deployment_profile.as_deref()).unwrap();
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(x.builder_kind, "x86_64-native");
+            assert_eq!(a.builder_kind, "x86_64-cross");
+        }
+        // DENY: x86_64 for a BlueField card (absent profile), and any other triple
+        let e = check_target("x86_64-unknown-linux-gnu", None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UnsupportedFeature);
+        assert!(e.to_string().contains("generic-host"), "{e}");
+        let e = check_target("riscv64gc-unknown-linux-gnu", Some("generic-host")).unwrap_err();
         assert_eq!(e.kind, ErrorKind::UnsupportedFeature);
         assert!(a.build_only);
         // slice 3: without --build-only the form goes on to the package (pack.rs), with the same Q6 target rule
