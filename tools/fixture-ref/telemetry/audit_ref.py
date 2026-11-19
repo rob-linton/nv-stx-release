@@ -263,6 +263,10 @@ def id16(b):
     return len(b) == 16 and any(b)
 
 
+def digest32(b):
+    return len(b) == 32 and any(b)
+
+
 def opt_len(b, n):
     return len(b) in (0, n)
 
@@ -634,6 +638,12 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_system_role_binding_created":
+        # S4.2-C: the granted principal and the role by their 16-byte IDs; the root's first grant carries no expiry
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(id16(m.get("role_id", b"")), "details.role_id")
+        need(not (m.get("first_grant", False) and m.get("not_after_ns", 0) != 0), "details.not_after_ns")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -702,8 +712,9 @@ def validate_member(name, m):
         # (uint32), never a list
         member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
         need(id16(member), "details.member")
-        need(st in (1, 2, 3, 4, 5), "details.status")
-        if st in (3, 4, 5):
+        need(st in (1, 2, 3, 4, 5, 6, 7), "details.status")
+        # (SKEW-STALE-READ, R38) 6 SEEDED and 7 SELF_ADDED, a product node's own seed and self-add, as DECLARED
+        if st in (3, 4, 5, 6, 7):
             # S6.23 M9-2: 3 DECLARED, a cluster administrator's declare: no release, so no releasing member, TSO or count;
             # (M9-2b, R28) 4 DRAINING and 5 REMOVED, an administrator's drain and remove, take the same rules
             need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
@@ -755,6 +766,22 @@ def validate_member(name, m):
         need(m.get("prior_state", 0) == STATE_ACTIVE, "details.prior_state")
         need(m.get("revocation_floor", 0) >= 1, "details.revocation_floor")
         need(m.get("mode", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.mode")
+    elif name == "ext_binding_created":
+        # S2.7 task 3: the binding, its installation, the pinned release (not all-zero) and Pending (1) or Active (2)
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
+        need(m.get("effective_state", 0) in (1, 2), "details.effective_state")
+    elif name == "ext_tenant_installation_created":
+        # S2.7 task 3: the installation, its release (not all-zero) and schema digest (32 B), the allowed hook codes
+        # packed one per byte (1..=26 of them, each 1..=27, strictly increasing) and the generation (>= 1)
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
+        need(len(m.get("schema_digest", b"")) == 32, "details.schema_digest")
+        h = m.get("allowed_hooks", b"")
+        need(1 <= len(h) <= 26 and all(1 <= c <= 27 for c in h) and all(a < b for a, b in zip(h, h[1:])),
+             "details.allowed_hooks")
+        need(m.get("generation", 0) >= 1, "details.generation")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
                   "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
@@ -1003,6 +1030,9 @@ MEMBERSHIP_RECONCILE = 112
 MEMBERSHIP_DECLARE = 113
 # S6.23 M9-2b: MGT actions 114 `membership.drain` and 115 `membership.remove` (the XO's register)
 MEMBERSHIP_DRAIN, MEMBERSHIP_REMOVE = 114, 115
+# SKEW-STALE-READ (nv-stx3's R38, 18 Nov 2026): MGT actions 133 `membership.seed` and 134 `membership.self_add`: a product
+# storage node's own creation of the record from its catalog, and its own addition of its entry (a system actor)
+MEMBERSHIP_SEED, MEMBERSHIP_SELF_ADD = 133, 134
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -1037,6 +1067,12 @@ K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 # S4.7 slice 5: the tenant root's namespace role-binding create (action 95) and revoke (96); no details message
 K_RB_CREATED, ROLE_BINDINGS_CREATE = 0x00070012, 95
 K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
+# S2.7 task 3 slice 1 (renumbered at the merge of #2382, which holds actions 95 and 96): a bucket owner's plugin binding create (T1,
+# namespace stream, action 107) and a tenant root's tenant installation create (T2, administrative stream, action 106);
+# 94 is dev.faults.disarm_all_at_start's on main
+K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 107
+K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 106
+PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
 # S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
 K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
@@ -1049,6 +1085,9 @@ K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the ca
 K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 # S4.2-B: PATCH /v1/tenants/{tenant_id}/limits's T2 record, action 100 (SEAM-17 MGT audit_code); no details message
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
+# S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
+K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1368,6 +1407,19 @@ def goldens():
     ev.update(event_id=eid(75), occurred_unix_ns=T0 + 75, action=MEMBERSHIP_REMOVE)
     ev["details"] = {"top_membership_changed": {"member": PEER, "cluster_epoch": 2, "status": 5}}
     g["top-membership-changed-removed"] = ev
+    # SKEW-STALE-READ (nv-stx3's R38): SEEDED, a product storage node that found no record and created it from its
+    # signed catalog (action 133 membership.seed), and SELF_ADDED, one that added its own entry to a record not naming
+    # it (action 134 membership.self_add): written by CP-019 in the 0x22 write's own transaction; storage's system
+    # actor, the member is the writing node itself, no request; field rules as DECLARED
+    ev = _copy(g["kind-top-membership-changed"])
+    ev.update(event_id=eid(84), occurred_unix_ns=T0 + 84, action=MEMBERSHIP_SEED,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": NODE})
+    ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 1, "status": 6}}
+    g["top-membership-changed-seeded"] = ev
+    ev = _copy(ev)
+    ev.update(event_id=eid(85), occurred_unix_ns=T0 + 85, action=MEMBERSHIP_SELF_ADD)
+    ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 3, "status": 7}}
+    g["top-membership-changed-self-added"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1766,6 +1818,33 @@ def goldens():
                   target={"scope": dict(profile_ns), "resource_kind": "role_binding", "resource_id": b"\xb1" * 16},
                   action=action, request_id=REQ)
         g[name] = ev
+    # S2.7 task 3: CP-019 commits a bucket's plugin binding (generation 1, Active: its release staged here) for POST
+    # /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings, its T1 record in outbox partition 0; actor the
+    # bucket owner, target the bucket, action 107; IDs, the digest and the state code only
+    ev = base(86, K_BINDING_CREATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_PLUGIN_BINDINGS_CREATE, request_id=REQ)
+    ev["details"] = {"ext_binding_created": {
+        "binding_id": PLUGIN_BINDING, "installation_id": INSTALLATION, "release_digest": ARTIFACT, "effective_state": 2}}
+    g["kind-ext-binding-created"] = ev
+    # S2.7 task 3: CP-019 commits a tenant installation (0x07) for POST /v1/tenants/{tenant_id}/plugin-installations,
+    # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
+    # target the installation, action 106; allowed hooks put.admit (1) and object.committed (8), a configless release
+    tenant_scope = {"kind": 3, "tenant_id": TENANT}
+    ev = base(87, K_TENANT_INSTALLATION_CREATED)
+    ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(tenant_scope), "resource_kind": "tenant_installation",
+                      "resource_id": INSTALLATION},
+              action=TENANT_PLUGIN_INSTALLATIONS_CREATE, request_id=REQ)
+    ev["details"] = {"ext_tenant_installation_created": {
+        "installation_id": INSTALLATION, "release_digest": ARTIFACT, "schema_digest": bytes(32),
+        "allowed_hooks": bytes([1, 8]), "generation": 1}}
+    g["kind-ext-tenant-installation-created"] = ev
     # S1.6 part 3: a node.admin session applies the node's desired configuration document (generation 1), in the
     # 0x8081 batch; the node's desired_config as the target, no resource ID, no details message
     ev = base(83, K_CONFIG_APPLIED)
@@ -1819,6 +1898,24 @@ def goldens():
               action=TENANT_LIMITS_UPDATE, request_id=REQ, idempotency_digest=IDEM,
               revisions={"old_revision": 1, "new_revision": 2})
     g["kind-mgt-tenant-limits-updated"] = ev
+    # S4.2-C: CP-019 commits a System-scope system.super-admin binding for POST /v1/system/role-bindings, its T2 record
+    # appended in the binding's transaction (the system's administrative stream, partition 0); actor the granter, target
+    # the binding, action 119, the actor key digest in field 15. The root's first grant names reason
+    # "first-super-admin" and no expiry; a super administrator's later grant may carry one
+    for n, name, first, not_after in ((87, "kind-mgt-system-role-binding-created-first", True, 0),
+                                      (88, "kind-mgt-system-role-binding-created", False, 1_900_000_000_000_000_000)):
+        ev = base(n, K_SYSTEM_ROLE_BINDING_CREATED)
+        ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "role_binding", "resource_id": eid(n + 100)},
+                  action=SYSTEM_ROLE_BINDINGS_CREATE, request_id=REQ, idempotency_digest=IDEM)
+        if first:
+            ev["reason"] = "first-super-admin"
+        ev["details"] = {"mgt_system_role_binding_created": {
+            "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
+            "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
+        g[name] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2283,6 +2380,14 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # S4.2-C: a System grant record naming no principal or role, or a first grant carrying an expiry
+    srb = "mgt_system_role_binding_created"
+    mutate("refuse-system-role-binding-no-principal", "kind-mgt-system-role-binding-created",
+           "Invalid(details.principal_id)", lambda e: e["details"][srb].update(principal_id=bytes(16)))
+    mutate("refuse-system-role-binding-no-role", "kind-mgt-system-role-binding-created",
+           "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
+    mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
+           "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (
@@ -2432,6 +2537,31 @@ def refusals(g):
            lambda e: e["details"][irw].update(mode=0))
     mutate("refuse-installation-revoked-mode-3", irv, "Invalid(details.mode)",
            lambda e: e["details"][irw].update(mode=3))
+    # S2.7 task 3: ExtBindingCreated's IDs, digest and state; ExtTenantInstallationCreated's digests, hooks, generation
+    bcv, bcw = "kind-ext-binding-created", "ext_binding_created"
+    mutate("refuse-binding-created-id-zero", bcv, "Invalid(details.binding_id)",
+           lambda e: e["details"][bcw].update(binding_id=bytes(16)))
+    mutate("refuse-binding-created-installation-15", bcv, "Invalid(details.installation_id)",
+           lambda e: e["details"][bcw].update(installation_id=INSTALLATION[:15]))
+    mutate("refuse-binding-created-release-zero", bcv, "Invalid(details.release_digest)",
+           lambda e: e["details"][bcw].update(release_digest=bytes(32)))
+    mutate("refuse-binding-created-state-disabled", bcv, "Invalid(details.effective_state)",
+           lambda e: e["details"][bcw].update(effective_state=6))
+    tcv, tcw = "kind-ext-tenant-installation-created", "ext_tenant_installation_created"
+    mutate("refuse-tenant-installation-created-id-zero", tcv, "Invalid(details.installation_id)",
+           lambda e: e["details"][tcw].update(installation_id=bytes(16)))
+    mutate("refuse-tenant-installation-created-release-zero", tcv, "Invalid(details.release_digest)",
+           lambda e: e["details"][tcw].update(release_digest=bytes(32)))
+    mutate("refuse-tenant-installation-created-schema-31", tcv, "Invalid(details.schema_digest)",
+           lambda e: e["details"][tcw].update(schema_digest=bytes(31)))
+    mutate("refuse-tenant-installation-created-hooks-empty", tcv, "Invalid(details.allowed_hooks)",
+           lambda e: e["details"][tcw].update(allowed_hooks=b""))
+    mutate("refuse-tenant-installation-created-hooks-unordered", tcv, "Invalid(details.allowed_hooks)",
+           lambda e: e["details"][tcw].update(allowed_hooks=bytes([8, 1])))
+    mutate("refuse-tenant-installation-created-hook-28", tcv, "Invalid(details.allowed_hooks)",
+           lambda e: e["details"][tcw].update(allowed_hooks=bytes([1, 28])))
+    mutate("refuse-tenant-installation-created-generation-zero", tcv, "Invalid(details.generation)",
+           lambda e: e["details"][tcw].update(generation=0))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     # S4.22 S1: the generation never stays or goes back, and the audit sinks are a subset of the sinks
@@ -2706,8 +2836,13 @@ def refusals(g):
     # carries no FINAL count and names its release in full; the releasing member is never the member
     mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
     mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
-    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED, so the first value the enum does not define is 6)
-    mutate("refuse-membership-status-6", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=6))
+    # (S6.23 M9-2: 3 is DECLARED; M9-2b: 4 DRAINING and 5 REMOVED; SKEW-STALE-READ R38: 6 SEEDED and 7 SELF_ADDED, so
+    # the first value the enum does not define is 8)
+    mutate("refuse-membership-status-8", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=8))
+    # (R38) a SEEDED or SELF_ADDED record names no release either
+    for st_name in ("seeded", "self-added"):
+        mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",
+               "Invalid(details.released_by)", lambda e: mcd(e).update(released_by=PEER))
     # S6.23 M9-2b (R28): a DRAINING or REMOVED record names no release either
     for st_name in ("draining", "removed"):
         mutate(f"refuse-membership-{st_name}-released-by", f"top-membership-changed-{st_name}",

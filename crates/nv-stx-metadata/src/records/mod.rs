@@ -29,6 +29,10 @@ pub mod admin_audit;
 pub mod principal_mirror;
 // PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
 pub mod plugin_binding;
+// TenantInstallation 0x07 body v1, administrative tenant scope (S2.7 task 3; pilot schema 0x033C).
+pub mod tenant_installation;
+#[cfg(test)]
+mod tenant_installation_tests;
 // A binding's settings values, PluginBinding field 32, and capability `md.binding-settings` (WP-D1-08 task 2, C2).
 pub mod binding_settings;
 // The MVCC GC coordination records: SafePoint 0x02, RegistrationEpoch 0x03, GcCoordinatorLease 0x04 and
@@ -80,6 +84,8 @@ pub mod bucket_limits;
 pub mod limits_config;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
+// S4.19 metering-on follow-up: UsageDelta 0x64, one metered growth of an unlimited bucket (pilot schema 0x1507).
+pub mod usage_delta;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
 pub mod identity_mapping;
 // The SEAM-14 §3.14 namespace folder security: FolderSecurity 0x40 and SecurityDescriptor 0x41 (S4.7; pilot
@@ -95,6 +101,11 @@ pub mod node_window;
 // MemberLease infrastructure 0x21: one storage node's writer lease and membership heartbeat (S6.23 slice C1; pilot
 // schema 0x033A; CP-019 bed-only access).
 pub mod member_lease;
+// S4.21 5a: the infrastructure assignment records behind AppendMeterCheckpoint's acceptance rule, ServiceAssignment
+// 0x0E (pilot schema 0x0343) and TelemetryAssignment 0x11 with the SEAM-18 producer mapping (pilot schema 0x0344);
+// CP-019 access only (`infra_assign`, `assign_cache`).
+pub mod service_assignment;
+pub mod telemetry_assignment;
 // NodeMdCapabilities infrastructure 0x23: the metadata capabilities one storage node's binary supports, written with
 // its MemberLease acquire or rejoin (S6.23, the md.cleared_at gate; pilot schema 0x0346; CP-019 access only).
 pub mod node_md_capabilities;
@@ -109,6 +120,8 @@ pub mod infra_audit;
 pub mod cluster_membership;
 // P9 9b-1: the administrative system-scope first-tenant bootstrap latch, ClusterBootstrap 0x2B (pilot schema 0x0324).
 pub mod cluster_bootstrap;
+// S4.2-C: the administrative system-scope single-use first-grant marker, SystemFirstGrant 0x2C (pilot schema 0x0345).
+pub mod system_first_grant;
 // S4.7 S1 (WP-D3-07): SEAM-14 §3.9 role bindings, administrative RoleBinding 0x06 and NamespaceRoleBinding 0x43
 // (schemas 0x0E02/0x0E01, the SEAM-03 owner's ruling of 14 November 2026).
 pub mod role_binding;
