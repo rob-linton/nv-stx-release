@@ -84,14 +84,15 @@ impl core::fmt::Display for StartError {
 }
 
 /// S4.2 (h) review M1 option (b): the start-time pass over the switched-off built-in index definitions is refused
-/// (the node does not start) past this long; so is the metering consumer's registration (every `data-path` build).
-#[cfg(feature = "data-path")]
+/// (the node does not start) past this long; so is the bed's metering consumer registration.
+#[cfg(feature = "bed-config-source")]
 const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// WP-D3-02 task 2 (the bed's start; S4.19: a product start with metering on too): CP-023's mandatory `cp023.metering`
-/// consumer (metering.evidence only) in every partition of `namespaces`, before anything is served, so their evidence
-/// is retained for CP-023; a stored registration is kept. A failure or a timeout refuses the start (fail closed).
-#[cfg(feature = "data-path")]
+/// WP-D3-02 task 2 (the BED start only): CP-023's mandatory `cp023.metering` consumer (metering.evidence only) in every
+/// partition of `namespaces`, before anything is served, so their evidence is retained for CP-023; a stored
+/// registration is kept. A failure or a timeout refuses the start (fail closed). A product start registers through
+/// [`register_assigned_at_start`] instead (the scoped purpose-49 grant; SEAM-03 owner nv-stx5's ruling on #3148).
+#[cfg(feature = "bed-config-source")]
 pub(crate) async fn register_metering_consumer_at_start<
     S: crate::exec::metering_consumer::StartRegister,
 >(
@@ -1002,26 +1003,20 @@ pub(crate) async fn product_prestart(
             // CP-023's pinned outbox consumer in every namespace the signed catalog assigns this node, under one
             // deadline, before the META host or the supervisor endpoint serves anything and before READY; a refusal
             // refuses the start, no assignment registers nothing. The namespaces registered are the 0x0101 operations'
-            // served set
+            // served set. S4.19: only with `[billing] metering_enabled` on (absent: on since S4.20's intake); off, no
+            // consumer is registered and none is served. This is the product start's only registration: the raw
+            // CP-019 pass over every catalog namespace is bed-only again (SEAM-03 owner nv-stx5's ruling on #3148)
             #[cfg(feature = "data-path")]
-            let served = product_register_consumer(&authority, &start, &own, service).await?;
+            let served = if cfg.metering_enabled {
+                product_register_consumer(&authority, &start, &own, service).await?
+            } else {
+                crate::scc_metadata::consumer_register::ServedSet::none(
+                    crate::exec::metering_consumer::CONSUMER,
+                )
+            };
             let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
-                // S4.19: with `[billing] metering_enabled` on (absent: on since S4.20's intake), CP-023's mandatory
-                // consumer in every namespace of the signed catalog, before anything is served, so the evidence this
-                // node's PUTs write is retained for CP-023's intake; a failure or a timeout refuses the start
-                if cfg.metering_enabled {
-                    let namespaces = match &start.catalog {
-                        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::Catalog(c) => {
-                            c.namespaces()
-                        }
-                        nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns::None => Vec::new(),
-                    };
-                    // SEAM-03 INV-MD-05: (owner ruling, S4.19) a start-time registration for the signed catalog's
-                    // namespaces only, each row owner-stamped to its scope by the broker
-                    register_metering_consumer_at_start(authority.authority(), &namespaces).await?;
-                }
                 // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
                 // whose boot its T1 events name (ii-a2)
                 let scc_own = Arc::clone(&own);
@@ -1249,22 +1244,42 @@ async fn product_register_consumer(
     own: &crate::acceptor::OwnAdmission,
     service: nv_stx_kernel::authority::LocalService,
 ) -> Result<crate::scc_metadata::consumer_register::ServedSet, StartError> {
-    use crate::scc_metadata::consumer_register::{
-        ProductRegister, REGISTER_START_TIMEOUT, register_at_product_start,
-    };
-    let deps = ProductRegister {
+    let deps = crate::scc_metadata::consumer_register::ProductRegister {
         authority,
         stand_ins: &start.catalog,
         own,
         local: service,
     };
     let assigned = start.catalog.assigned_namespaces(&service.issuer.node);
+    register_assigned_at_start(&deps, &assigned).await
+}
+
+/// S4.20 P1b-2a: [`product_register_consumer`]'s registration over any [`RegisterDeps`] (the product's
+/// `ProductRegister`; the tests' in-memory store): `cp023.metering` through the scoped purpose-49 grant in each of
+/// `assigned`, under the one [`REGISTER_START_TIMEOUT`] (fail closed).
+///
+/// [`RegisterDeps`]: crate::scc_metadata::consumer_register::RegisterDeps
+/// [`REGISTER_START_TIMEOUT`]: crate::scc_metadata::consumer_register::REGISTER_START_TIMEOUT
+///
+/// # Errors
+/// [`StartError::Internal`] (exit 70) after one ERROR naming the namespace and the code: a permanent refusal, a
+/// transient error past its retries, or the deadline spent.
+#[cfg(feature = "data-path")]
+pub(crate) async fn register_assigned_at_start<
+    D: crate::scc_metadata::consumer_register::RegisterDeps,
+>(
+    deps: &D,
+    assigned: &[nv_stx_types::NamespaceScope],
+) -> Result<crate::scc_metadata::consumer_register::ServedSet, StartError> {
+    use crate::scc_metadata::consumer_register::{
+        REGISTER_START_TIMEOUT, register_at_product_start,
+    };
     let updated_ns = nv_stx_kernel_clock::read()
         .ok()
         .and_then(|r| i64::try_from(r.realtime_ns).ok())
         .unwrap_or(0);
     let end = std::time::Instant::now() + REGISTER_START_TIMEOUT;
-    let pass = register_at_product_start(&deps, &assigned, end, updated_ns);
+    let pass = register_at_product_start(deps, assigned, end, updated_ns);
     match tokio::time::timeout(REGISTER_START_TIMEOUT, pass).await {
         Ok(Ok(served)) => Ok(served),
         // register_at_product_start logged the one ERROR naming the namespace and the code
