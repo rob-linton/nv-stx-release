@@ -154,6 +154,26 @@ impl MembershipPort for Store {
             audit_seq: u64::try_from(audit.len()).unwrap(),
         })
     }
+
+    // q162 C1: CP-019's `add_pending_bucket` rule over the in-memory record
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: nv_stx_types::id::BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        let mut rec = self.rec.lock().unwrap();
+        let (out, new) = nv_stx_cp_019_tikv_metadata::authority::pending_bucket_step(
+            rec.as_ref().map(|(r, rev)| (r, *rev)),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        )?;
+        if let Some(new) = new {
+            *rec = Some((new, expected + 1));
+        }
+        Ok(out)
+    }
 }
 
 /// A metadata store that grants every write of X's lease row at `generation`.
@@ -190,6 +210,8 @@ fn declared(n: [u8; 16]) -> Member {
         protocol: 0,
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 

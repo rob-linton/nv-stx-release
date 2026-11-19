@@ -85,8 +85,9 @@ use nv_stx_metadata::records::binding_settings::{
     check_lineage_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
-    decode_cluster_membership, encode_cluster_membership, released_record,
+    ClusterMembership, MemberState, PendingStep, check_own_change, check_release,
+    cluster_membership_key, decode_cluster_membership, encode_cluster_membership, released_record,
+    with_pending_bucket,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
@@ -2265,6 +2266,99 @@ pub(crate) fn cluster_membership_apply(
     Ok((revision, v))
 }
 
+/// q162 C (C1): what [`TikvAuthority::add_pending_bucket`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingAddOutcome {
+    /// Committed: the bucket is listed on the writer's own entry, the record at `revision`.
+    Added {
+        /// The record's new revision.
+        revision: u64,
+    },
+    /// The bucket was already listed (or the entry already has `pending_all`): nothing written.
+    Listed,
+    /// Committed: the list was full, so the entry's `pending_all` is set and its list cleared, the record at
+    /// `revision`.
+    AllPending {
+        /// The record's new revision.
+        revision: u64,
+    },
+    /// The record is absent or not at the expected revision: nothing written (the caller re-reads).
+    Changed,
+}
+
+/// q162 C (C1, pure; the rule [`TikvAuthority::add_pending_bucket`] runs over the record it read locked, and test
+/// stand-ins run over theirs): `stored` (the record and its revision) with `bucket` added to `writer`'s own pending
+/// list ([`with_pending_bucket`]), only at revision `expected`. Answers the outcome and the record to write at
+/// `expected + 1` (`None`: nothing written).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` when the step is refused (a floor below 3, no own entry, an entry without the windowless flag
+/// or not in an own state, a zero bucket) or the result breaks the own-entry rule; `MD_VALUE_MALFORMED` at revision
+/// overflow. Nothing is written on any of them.
+pub fn pending_bucket_step(
+    stored: Option<(&ClusterMembership, u64)>,
+    writer: &[u8; 16],
+    bucket: &[u8; 16],
+    expected: u64,
+) -> Result<(PendingAddOutcome, Option<ClusterMembership>), MdError> {
+    let Some((old, rev)) = stored else {
+        return Ok((PendingAddOutcome::Changed, None));
+    };
+    // SEAM-03 INV-MD-16: written only over the revision its writer read
+    if rev != expected {
+        return Ok((PendingAddOutcome::Changed, None));
+    }
+    let revision = rev.checked_add(1).ok_or_else(malformed)?;
+    let (outcome, new) = match with_pending_bucket(old, writer, bucket) {
+        PendingStep::Unchanged => return Ok((PendingAddOutcome::Listed, None)),
+        PendingStep::Refused => {
+            return Err(MdCodecError::ScopeViolation(
+                "a pending bucket added other than to the writer's own windowless entry at floor 3",
+            )
+            .into());
+        }
+        PendingStep::Added(new) => (PendingAddOutcome::Added { revision }, new),
+        PendingStep::Overflow(new) => (PendingAddOutcome::AllPending { revision }, new),
+    };
+    // M8: the add is an own-entry change, never another member's
+    check_own_change(Some(old), &new, writer)?;
+    Ok((outcome, Some(new)))
+}
+
+/// q162 C (C1): the byte half of [`TikvAuthority::add_pending_bucket`] over the `stored` value at `key`
+/// ([`pending_bucket_step`]), the new value encoded and read back through the reader's checks.
+///
+/// # Errors
+/// As [`pending_bucket_step`]; `MD_VALUE_MALFORMED` for a stored record that does not decode (never overwritten).
+pub(crate) fn pending_bucket_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    writer: &[u8; 16],
+    bucket: &[u8; 16],
+    expected: u64,
+) -> Result<(PendingAddOutcome, Option<Vec<u8>>), MdError> {
+    let current = stored
+        .map(|v| decode_cluster_membership(key, v))
+        .transpose()?;
+    let (outcome, new) = pending_bucket_step(
+        current.as_ref().map(|(r, rev)| (r, *rev)),
+        writer,
+        bucket,
+        expected,
+    )?;
+    let (
+        Some(new),
+        PendingAddOutcome::Added { revision } | PendingAddOutcome::AllPending { revision },
+    ) = (new, outcome)
+    else {
+        return Ok((outcome, None));
+    };
+    let v = encode_cluster_membership(key, &new, revision)?;
+    // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
+    decode_cluster_membership(key, &v)?;
+    Ok((outcome, Some(v)))
+}
+
 /// The infrastructure audit head as a product membership write read it locked ([`product_membership_apply`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeadRead<'a> {
@@ -3478,6 +3572,69 @@ impl TikvAuthority {
                 let _ = txn.rollback().await;
                 return Err(map_client_error(&e, None));
             }
+        }
+        match txn.commit().await {
+            Ok(_) => Ok(outcome),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
+    }
+
+    /// q162 C (C1): adds `bucket` to `writer`'s OWN pending bucket list in the ClusterMembership record, in ONE
+    /// pessimistic transaction that reads the record locked and writes it at the next revision only if it is at
+    /// `expected` ([`pending_bucket_apply`]): insert only, kept sorted, no other entry, no cluster-wide field and no lease
+    /// row touched; past the cap the entry's `pending_all` is set instead. Nothing in production calls it yet (C2: a
+    /// windowless node, before the first one-sync ack in a bucket it does not list).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` (no own windowless entry at floor 3, a zero bucket), `MD_VALUE_MALFORMED` (a stored record
+    /// that does not decode, never overwritten), the metadata store's (the outcome may be unknown: an over-listing,
+    /// which is safe). Nothing is written on a refusal or on [`PendingAddOutcome::Changed`].
+    pub async fn add_pending_bucket(
+        &self,
+        writer: nv_stx_types::id::NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<PendingAddOutcome, MdError> {
+        let rkey = cluster_membership_key()?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let stored = match txn.get_for_update(rkey.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        let (outcome, value) = match pending_bucket_apply(
+            &rkey,
+            stored.as_deref(),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let Some(value) = value else {
+            let _ = txn.rollback().await;
+            return Ok(outcome);
+        };
+        if let Err(e) = txn.put(rkey, value).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
         }
         match txn.commit().await {
             Ok(_) => Ok(outcome),

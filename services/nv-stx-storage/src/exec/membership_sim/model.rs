@@ -915,6 +915,28 @@ impl MembershipPort for Port {
             },
         )
     }
+
+    // q162 C1: CP-019's `add_pending_bucket` rule over the serial store (nothing in the sim calls it before C2)
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        self.call(|w| {
+            let mut db = w.db();
+            let (out, new) = nv_stx_cp_019_tikv_metadata::authority::pending_bucket_step(
+                db.members.as_ref().map(|(r, rev)| (r, *rev)),
+                writer.as_bytes(),
+                bucket.as_bytes(),
+                expected,
+            )?;
+            if let Some(new) = new {
+                db.members = Some((new, expected + 1));
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// S6.23 M6a: `node`'s lease row and window row with their revisions, as the store holds them.

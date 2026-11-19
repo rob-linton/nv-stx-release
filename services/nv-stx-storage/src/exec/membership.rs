@@ -55,18 +55,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
+use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, PendingAddOutcome, ReleaseOutcome};
 use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, err, md, tel};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, Member, MemberState, WINDOWLESS_PROTOCOL,
+    ClusterMembership, Member, MemberState, PENDING_LIST_PROTOCOL, WINDOWLESS_PROTOCOL,
 };
 use nv_stx_metadata::records::member_lease::{
     ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS, MemberLease,
 };
 use nv_stx_types::id::AuditEventKind;
-use nv_stx_types::id::NodeId;
+use nv_stx_types::id::{BucketId, NodeId};
 
 use super::member_clock::WindowClock;
 use super::writer_lease::WriterLease;
@@ -132,6 +132,24 @@ pub(crate) trait MembershipPort: Send + Sync {
     ) -> Result<ReleaseOutcome, NvStxError> {
         Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
+    /// q162 C (C1): adds `bucket` to `writer`'s own pending bucket list over record revision `expected` (CP-019
+    /// `add_pending_bucket`: insert only, own windowless entry at floor 3). Nothing calls it before C2.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` (not an own windowless entry at floor 3), the store's (the outcome may be unknown).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "q162 C2 calls it before a windowless one-sync ack"
+        )
+    )]
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<PendingAddOutcome, NvStxError>;
     /// S6.23 (b2): the S6.23 floor's TSO, inserted when every member advertises md.cleared_at and md.delete-mark at its
     /// current lease (CP-019 `ensure_delete_mark_floor`); `None` while it may not be written. A port with none (a test
     /// double) answers `None`.
@@ -187,8 +205,12 @@ pub(crate) enum GateState {
     /// Not judged: no record read yet, or this node's own entry missing or not one that may hold an ack (a record
     /// deleted or re-created, Removed, Fenced): refused (retryable, fail closed).
     Unread,
-    /// Another member that may hold an ack declares windowless acks: refused until it clears them.
+    /// Another member that may hold an ack declares windowless acks with no bucket list it can be trusted to keep
+    /// (`pending_all`, an empty list, or a protocol below `PENDING_LIST_PROTOCOL`): refused until it clears them.
     Blocked,
+    /// q162 C: every other flagged member that may hold an ack lists its pending buckets (and Fenced members may keep
+    /// theirs): META reads of a listed bucket are refused, every other bucket is served ([`PeerGate::serves`]).
+    Listed,
     /// No other member declares windowless acks, and this node's own entry may hold an ack (so any later joiner sees it
     /// and can never be windowless): served.
     Clear,
@@ -199,12 +221,18 @@ pub(crate) enum GateState {
 /// joined as the sole member starts Clear; any other starts Unread. One WARN at the start of a refusing gate and at
 /// every change.
 #[derive(Debug)]
-pub(crate) struct PeerGate(std::sync::atomic::AtomicU8);
+pub(crate) struct PeerGate {
+    state: std::sync::atomic::AtomicU8,
+    /// q162 C: the refused buckets while [`GateState::Listed`] (written before the state, so a reader that sees
+    /// `Listed` sees its set).
+    listed: std::sync::RwLock<Arc<BTreeSet<[u8; 16]>>>,
+}
 
 impl PeerGate {
     const UNREAD: u8 = 0;
     const BLOCKED: u8 = 1;
     const CLEAR: u8 = 2;
+    const LISTED: u8 = 3;
 
     /// A gate in `Unread` (one WARN: the start's refusal window).
     pub(crate) fn unread() -> Self {
@@ -212,35 +240,82 @@ impl PeerGate {
             "SKEW-STALE-READ: this node's META reads are refused (retryable) until its first ClusterMembership read \
              shows no other member holding windowless one-sync acks"
         );
-        Self(std::sync::atomic::AtomicU8::new(Self::UNREAD))
+        Self {
+            state: std::sync::atomic::AtomicU8::new(Self::UNREAD),
+            listed: std::sync::RwLock::new(Arc::new(BTreeSet::new())),
+        }
     }
 
     /// The gate's state.
     pub(crate) fn state(&self) -> GateState {
-        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+        match self.state.load(std::sync::atomic::Ordering::Acquire) {
             Self::CLEAR => GateState::Clear,
             Self::BLOCKED => GateState::Blocked,
+            Self::LISTED => GateState::Listed,
             _ => GateState::Unread,
         }
     }
 
-    /// Whether a META read may be served now.
+    /// Whether every META read may be served now (`Clear`; a `Listed` gate is not clear).
     pub(crate) fn clear(&self) -> bool {
         self.state() == GateState::Clear
     }
 
-    /// Sets the gate (one line at a change: INFO to Clear, WARN to a refusing state naming `blocking`).
+    /// q162 C: whether a META read (or a Dispatch barrier) of `bucket` may be served now: always while `Clear`, while
+    /// `Listed` only for a bucket no other member lists, never while `Blocked` or `Unread`.
+    pub(crate) fn serves(&self, bucket: &[u8; 16]) -> bool {
+        match self.state() {
+            GateState::Clear => true,
+            GateState::Listed => !self
+                .listed
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(bucket),
+            GateState::Blocked | GateState::Unread => false,
+        }
+    }
+
+    /// Sets the gate with no bucket list ([`Self::set_listed`]).
     pub(crate) fn set(&self, to: GateState, blocking: &[NodeId]) {
+        self.set_listed(to, blocking, BTreeSet::new());
+    }
+
+    /// Sets the gate, and the refused buckets `listed` (used only while [`GateState::Listed`]). One line at a change of
+    /// the state or, while `Listed`, of the set: INFO to Clear, WARN to a refusing state naming `blocking`.
+    pub(crate) fn set_listed(
+        &self,
+        to: GateState,
+        blocking: &[NodeId],
+        listed: BTreeSet<[u8; 16]>,
+    ) {
         let v = match to {
             GateState::Unread => Self::UNREAD,
             GateState::Blocked => Self::BLOCKED,
             GateState::Clear => Self::CLEAR,
+            GateState::Listed => Self::LISTED,
         };
-        let old = self.0.swap(v, std::sync::atomic::Ordering::AcqRel);
-        if old == v {
+        let buckets = listed.len();
+        let moved = {
+            let mut l = self.listed.write().unwrap_or_else(PoisonError::into_inner);
+            let moved = **l != listed;
+            if moved {
+                *l = Arc::new(listed);
+            }
+            moved
+        };
+        let old = self.state.swap(v, std::sync::atomic::Ordering::AcqRel);
+        if old == v && !(to == GateState::Listed && moved) {
             return;
         }
-        if to == GateState::Clear {
+        if to == GateState::Listed {
+            let members: Vec<String> = blocking.iter().map(NodeId::to_text).collect();
+            tracing::warn!(
+                ?members,
+                buckets,
+                "q162 C: this node's META reads of the buckets other members list as pending are refused \
+                 (retryable); every other bucket is served"
+            );
+        } else if to == GateState::Clear {
             tracing::info!(
                 "SKEW-STALE-READ: no other cluster member holds windowless one-sync acks; this node's META reads are \
                  served"
@@ -278,29 +353,74 @@ impl core::fmt::Debug for Windowless {
     }
 }
 
-/// SKEW-STALE-READ (pure): the gate `rec` gives `own` ([`GateState`]) and the members blocking it.
+/// SKEW-STALE-READ (pure): the gate `rec` gives `own` ([`GateState`]) and the members blocking it
+/// ([`peer_verdict`]).
 pub(crate) fn peer_gate_of(rec: &ClusterMembership, own: NodeId) -> (GateState, Vec<NodeId>) {
+    let (state, blocking, _) = peer_verdict(rec, own);
+    (state, blocking)
+}
+
+/// q162 C (pure): the buckets `rec` refuses to `own` while its gate is [`GateState::Listed`] ([`peer_verdict`]).
+pub(crate) fn peer_buckets_of(rec: &ClusterMembership, own: NodeId) -> BTreeSet<[u8; 16]> {
+    peer_verdict(rec, own).2
+}
+
+/// SKEW-STALE-READ (pure), narrowed per bucket by q162 C (C1):
+///
+/// - `Unread` while `own`'s entry is missing or not one that may hold an ack.
+/// - `Blocked` (every META read refused) when another member that may hold an ack declares windowless acks with
+///   `pending_all`, an EMPTY list, or a protocol below [`PENDING_LIST_PROTOCOL`] (today's writers list nothing, so
+///   this is the gate before C exactly), or a Fenced member keeps `pending_all`.
+/// - Otherwise `Listed` with the union of the lists of every other flagged member that may hold an ack and of every
+///   Fenced member (a released member keeps its list until it returns), or `Clear` when that union is empty.
+///
+/// Answers the state, the members it names and the refused buckets (empty unless `Listed`).
+fn peer_verdict(
+    rec: &ClusterMembership,
+    own: NodeId,
+) -> (GateState, Vec<NodeId>, BTreeSet<[u8; 16]>) {
     let mine = rec
         .member(own.as_bytes())
         .is_some_and(|m| may_hold_ack(m.member_state()));
     if !mine {
-        return (GateState::Unread, Vec::new());
+        return (GateState::Unread, Vec::new(), BTreeSet::new());
     }
-    let blocking: Vec<NodeId> = rec
+    let mut all = false;
+    let mut blocking = Vec::new();
+    let mut listed = BTreeSet::new();
+    for m in rec
         .members
         .iter()
-        .filter(|m| {
-            m.node.as_slice() != own.as_bytes()
-                && m.windowless_acks
-                && may_hold_ack(m.member_state())
-        })
-        .filter_map(|m| <[u8; 16]>::try_from(m.node.as_slice()).ok())
-        .filter_map(|b| NodeId::from_bytes(b).ok())
-        .collect();
-    if blocking.is_empty() {
-        (GateState::Clear, blocking)
+        .filter(|m| m.node.as_slice() != own.as_bytes())
+    {
+        let fenced = m.member_state() == MemberState::Fenced;
+        if m.windowless_acks && may_hold_ack(m.member_state()) {
+            // q162 C: a list counts only where its member keeps it (C2 writes it before the ack)
+            all |=
+                m.pending_all || m.pending_buckets.is_empty() || m.protocol < PENDING_LIST_PROTOCOL;
+        } else if fenced && m.lists_pending() {
+            all |= m.pending_all;
+        } else {
+            continue;
+        }
+        listed.extend(
+            m.pending_buckets
+                .iter()
+                .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok()),
+        );
+        if let Some(n) = <[u8; 16]>::try_from(m.node.as_slice())
+            .ok()
+            .and_then(|b| NodeId::from_bytes(b).ok())
+        {
+            blocking.push(n);
+        }
+    }
+    if all {
+        (GateState::Blocked, blocking, BTreeSet::new())
+    } else if listed.is_empty() {
+        (GateState::Clear, blocking, listed)
     } else {
-        (GateState::Blocked, blocking)
+        (GateState::Listed, blocking, listed)
     }
 }
 
@@ -335,6 +455,8 @@ fn own_entry(node: NodeId, generation: u64) -> Member {
         protocol: MEMBERSHIP_PROTOCOL,
         windowless_acks: false,
         fenced_at_generation: 0,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 
@@ -387,6 +509,18 @@ pub(crate) fn joined_record_as(
     {
         m.windowless_acks = windowless
             && (kept || (join && sole && floor && m.member_state() == MemberState::Joining));
+        // q162 C: the own pending list rides with the flag: carried while the flag is (never shrunk by a join), and
+        // never without it (a body rule)
+        match prev.filter(|_| m.windowless_acks) {
+            Some(p) => {
+                m.pending_buckets.clone_from(&p.pending_buckets);
+                m.pending_all = p.pending_all;
+            }
+            None => {
+                m.pending_buckets.clear();
+                m.pending_all = false;
+            }
+        }
     }
     Some(next)
 }
@@ -932,7 +1066,8 @@ pub(crate) fn windowless_pass(
     let (rec, revision) = stored;
     let node = lease.node();
     let (gate, blocking) = peer_gate_of(rec, node);
-    w.gate.set(gate, &blocking);
+    w.gate
+        .set_listed(gate, &blocking, peer_buckets_of(rec, node));
     if !lease.joined() {
         return;
     }
@@ -966,6 +1101,9 @@ pub(crate) fn windowless_pass(
         return;
     };
     m.windowless_acks = false;
+    // q162 C: the list clears with the flag (a body rule: no list on an unflagged running entry)
+    m.pending_buckets.clear();
+    m.pending_all = false;
     match join.port.put(node, Some(*revision), &next) {
         Ok(_) => tracing::info!(
             node_id = %node.to_text(),
@@ -1511,5 +1649,18 @@ impl MembershipPort for MdMembership {
             &self.namespaces,
             ids,
         ))
+    }
+
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<PendingAddOutcome, NvStxError> {
+        self.rt.block_on(
+            self.meta
+                .authority()
+                .add_pending_bucket(writer, bucket, expected),
+        )
     }
 }
