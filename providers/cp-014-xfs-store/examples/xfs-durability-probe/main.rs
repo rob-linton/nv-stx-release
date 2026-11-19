@@ -88,6 +88,10 @@ struct Opts {
     /// Test tooling: stop each lane after this many records (0 = time-bound only). Makes a functional test
     /// volume-bound, so it never depends on the host's throughput (no card run plan sets it).
     max_records: u64,
+    /// Test tooling: end each lane's warm-up after its first N records instead of at `--warmup-seconds` (0 = the time
+    /// rule). The boundary is then a record, which a loaded host cannot move records across (a startup fsync stalled
+    /// past a 1 s warm-up made every record post-warm-up, 19 Nov); no card run plan sets it.
+    warmup_records: u64,
     allow_offcard: bool,
     keep: bool,
     self_test: bool,
@@ -96,7 +100,7 @@ struct Opts {
 const USAGE: &str = "usage: xfs-durability-probe --dir <dir> --expected-source <dev> --variant \
 buf-pool|direct-pool|dsync-write|nosync-reference [--lanes 4] [--record-bytes 1048576] [--window-ms 2] \
 [--batch-bytes 8388608] [--seconds 60] [--warmup-seconds 10] [--segment-bytes 268435456] \
-[--space-cap-bytes 68719476736] [--fail-sync-at N] [--max-records N] [--allow-offcard-dir] [--keep] [--self-test]";
+[--space-cap-bytes 68719476736] [--fail-sync-at N] [--max-records N] [--warmup-records N] [--allow-offcard-dir] [--keep] [--self-test]";
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
@@ -113,6 +117,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         space_cap: 64 << 30,
         fail_sync_at: None,
         max_records: 0,
+        warmup_records: 0,
         allow_offcard: false,
         keep: false,
         self_test: false,
@@ -143,6 +148,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--space-cap-bytes" => o.space_cap = num(val()?)?,
             "--fail-sync-at" => o.fail_sync_at = Some(num(val()?)?),
             "--max-records" => o.max_records = num(val()?)?,
+            "--warmup-records" => o.warmup_records = num(val()?)?,
             "--allow-offcard-dir" => o.allow_offcard = true,
             "--keep" => o.keep = true,
             "--self-test" => o.self_test = true,
@@ -306,7 +312,8 @@ struct Segment {
     prealloc: u64,
     step: u64,
     commit: Commit,
-    submitted: VecDeque<Instant>,
+    /// Each pending record's submission time and whether it counts toward throughput ([`measured`]).
+    submitted: VecDeque<(Instant, bool)>,
     pending_bytes: u64,
     payload: u64,
 }
@@ -344,6 +351,16 @@ fn open_segment(o: &Opts, dir: &Path, idx: u64) -> Result<Segment, String> {
         pending_bytes: 0,
         payload: 0,
     })
+}
+
+/// Whether a lane's `n`-th record (1-based), submitted at `at`, counts toward throughput and durable latency: with
+/// `--warmup-records` past that many records, otherwise submitted at or after the warm-up's end `warm`.
+fn measured(o: &Opts, warm: Instant, at: Instant, n: u64) -> bool {
+    if o.warmup_records > 0 {
+        n > o.warmup_records
+    } else {
+        at >= warm
+    }
 }
 
 fn run_lane(
@@ -393,8 +410,8 @@ fn run_lane(
         match res {
             Ok(k) => {
                 let now = Instant::now();
-                for st in seg.submitted.drain(..k) {
-                    if st >= warm {
+                for (st, counts) in seg.submitted.drain(..k) {
+                    if counts {
                         r.durable_us
                             .push(now.duration_since(st).as_secs_f64() * 1e6);
                         r.measured_payload += o.record_bytes; // throughput counts post-warm-up submissions only
@@ -476,7 +493,7 @@ fn run_lane(
         match o.variant {
             Variant::DsyncWrite => {
                 // the RWF_DSYNC write returned the full span: it is its own barrier
-                if t >= warm {
+                if measured(o, warm, t, records_written) {
                     r.durable_us.push(t.elapsed().as_secs_f64() * 1e6);
                     r.measured_payload += o.record_bytes;
                 }
@@ -488,9 +505,10 @@ fn run_lane(
             Variant::NosyncReference => r.nondurable_us.push(t.elapsed().as_secs_f64() * 1e6),
             Variant::BufPool | Variant::DirectPool => {
                 seg.commit.completed(from, to);
-                seg.submitted.push_back(t);
+                seg.submitted
+                    .push_back((t, measured(o, warm, t, records_written)));
                 seg.pending_bytes += rec;
-                let first = seg.submitted.front().copied().unwrap_or(t);
+                let first = seg.submitted.front().map_or(t, |&(s, _)| s);
                 if seg.pending_bytes >= o.batch_bytes || first.elapsed() >= o.window {
                     do_sync(&mut seg, &mut r)?;
                 }
@@ -799,7 +817,7 @@ fn run(o: &Opts) -> Result<serde_json::Value, String> {
         "cell": {"variant": o.variant.name(), "barrier_set": o.variant.barrier(), "lanes": o.lanes,
                  "record_payload_bytes": o.record_bytes, "record_on_disk_bytes": s.span,
                  "window_ms": o.window.as_millis() as u64, "batch_bytes": o.batch_bytes, "seconds": o.seconds,
-                 "warmup_seconds": o.warmup, "segment_bytes": o.segment_bytes, "space_cap_bytes": o.space_cap,
+                 "warmup_seconds": o.warmup, "warmup_records": o.warmup_records, "segment_bytes": o.segment_bytes, "space_cap_bytes": o.space_cap,
                  "fail_sync_at": o.fail_sync_at},
         "durable_latency_us": if durable { pct(&all.durable_us) } else { serde_json::Value::Null },
         "nondurable_latency_us": if durable { serde_json::Value::Null } else { pct(&all.nondurable_us) },
@@ -808,6 +826,7 @@ fn run(o: &Opts) -> Result<serde_json::Value, String> {
         // receipted payload of records submitted after warm-up, over the measured seconds
         "durable_mib_per_s": if durable { all.measured_payload as f64 / measured_s / f64::from(1u32 << 20) } else { 0.0 },
         "receipted_payload_bytes": all.receipted_payload,
+        "measured_payload_bytes": all.measured_payload,
         "bytes_written": all.bytes_written, "flush_failed_records": all.flush_failed_records,
         "poisoned_segments": all.poisoned_segments, "segments_created": all.segments_created,
         "segments_deleted": all.segments_deleted,
@@ -1089,30 +1108,66 @@ mod tests {
 
     #[test]
     fn throughput_excludes_warm_up_receipts() {
-        // time-bound on purpose (the warm-up split is a time rule): it needs only one record on each side of 1 s
-        let v = tmp_run(
-            "buf-pool",
-            &[
-                "--warmup-seconds",
-                "1",
-                "--lanes",
-                "1",
-                "--max-records",
-                "0",
-                "--seconds",
-                "1",
-            ],
-        );
-        if v.get("skipped").is_some() {
-            return;
+        // volume-bound with the warm-up ending at a record (`--warmup-records`), so no host load can move a record
+        // across the boundary: the time-bound form went red on loaded gates (19 Nov, u436 and u450: the run took 4.5 s
+        // and every record was submitted after its 1 s warm-up). Both accounting paths: the batched barrier and RWF_DSYNC
+        for variant in ["buf-pool", "dsync-write"] {
+            let v = tmp_run(
+                variant,
+                &[
+                    "--lanes",
+                    "1",
+                    "--max-records",
+                    "6",
+                    "--warmup-records",
+                    "2",
+                ],
+            );
+            if v.get("skipped").is_some() {
+                return;
+            }
+            assert_eq!(v["receipted_records"], 6, "{variant}");
+            assert_eq!(v["receipted_payload_bytes"], 6 * 65536, "{variant}");
+            assert_eq!(
+                v["measured_payload_bytes"],
+                4 * 65536,
+                "{variant}: the 2 warm-up records' receipts must not count"
+            );
+            assert_eq!(v["durable_latency_us"]["n"], 4, "{variant}");
+            assert!(v["durable_mib_per_s"].as_f64().unwrap() > 0.0, "{variant}");
         }
-        let measured = v["durable_mib_per_s"].as_f64().unwrap() * f64::from(1u32 << 20); // over 1 measured second
-        let all = v["receipted_payload_bytes"].as_u64().unwrap() as f64;
-        assert!(measured > 0.0);
+    }
+
+    /// The warm-up split on fixed instants (no clock read): the time rule the card runs use counts a record submitted
+    /// at or after the warm-up's end only; with `--warmup-records` the record count decides, whatever the time.
+    #[test]
+    fn the_warm_up_split_is_the_warm_up_instant_or_the_record_count() {
+        let args = |extra: &[&str]| -> Vec<String> {
+            [
+                "--dir",
+                "/nonexistent",
+                "--variant",
+                "buf-pool",
+                "--allow-offcard-dir",
+            ]
+            .iter()
+            .chain(extra)
+            .map(|s| (*s).to_string())
+            .collect()
+        };
+        let o = parse(&args(&[])).unwrap();
+        let warm = Instant::now();
+        let before = warm.checked_sub(Duration::from_millis(1)).unwrap();
+        let after = warm + Duration::from_millis(1);
         assert!(
-            measured < all,
-            "warm-up receipts must not count: {measured} vs {all}"
+            !measured(&o, warm, before, 1_000),
+            "a record submitted in the warm-up never counts"
         );
+        assert!(measured(&o, warm, warm, 1));
+        assert!(measured(&o, warm, after, 1));
+        let o = parse(&args(&["--warmup-records", "2"])).unwrap();
+        assert!(!measured(&o, warm, after, 2), "the record count decides");
+        assert!(measured(&o, warm, before, 3), "the record count decides");
     }
 
     #[test]

@@ -71,7 +71,7 @@
     "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
     "step": {
       "type": "object",
-      "required": ["svc", "op", "kind", "span_id", "parent_span_id", "depth", "start_unix_ns", "duration_ns", "status", "code", "calls", "failed", "hook", "policy_generation", "quota", "version_generation"],
+      "required": ["svc", "op", "kind", "span_id", "parent_span_id", "depth", "start_unix_ns", "duration_ns", "status", "code", "calls", "failed", "hook", "policy_generation", "quota", "version_generation", "outbox_events"],
       "additionalProperties": false,
       "properties": {
         "svc": { "$ref": "#/$defs/svc" },
@@ -88,19 +88,25 @@
         "failed": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
         "hook": {
           "type": ["object", "null"],
-          "required": ["hook", "package_digest", "binding_generation", "mode", "outcome"],
+          "required": ["hook", "package_digest", "binding_generation", "mode", "outcome", "receipt", "release", "job_id", "lease_fence", "attempt"],
           "additionalProperties": false,
           "properties": {
             "hook": { "type": "string" },
             "package_digest": { "type": "string" },
             "binding_generation": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
             "mode": { "type": "string" },
-            "outcome": { "type": "string" }
+            "outcome": { "type": "string" },
+            "receipt": { "enum": ["minted", "reused", null] },
+            "release": { "enum": ["released", "pending", "denied", "indeterminate", "error", "expired", null] },
+            "job_id": { "oneOf": [{ "type": "string", "pattern": "^jb_[0-9a-hjkmnp-tv-z]{26}$" }, { "type": "null" }] },
+            "lease_fence": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+            "attempt": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] }
           }
         },
         "policy_generation": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
         "quota": { "enum": ["unlimited", "reserved", "admitted_local", "refused", null] },
-        "version_generation": { "oneOf": [{ "type": "string", "pattern": "^[0-9a-f]{32}$" }, { "type": "null" }] }
+        "version_generation": { "oneOf": [{ "type": "string", "pattern": "^[0-9a-f]{32}$" }, { "type": "null" }] },
+        "outbox_events": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] }
       }
     }
   }

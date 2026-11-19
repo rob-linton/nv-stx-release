@@ -2632,6 +2632,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "zeroize",
 ]
@@ -3069,6 +3070,7 @@ dependencies = [
  "nv-stx-backup",
  "nv-stx-billing",
  "nv-stx-config",
+ "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-013-placement",
  "nv-stx-cp-014-xfs-store",

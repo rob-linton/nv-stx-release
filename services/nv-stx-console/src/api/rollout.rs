@@ -29,9 +29,11 @@
 //!
 //! - **Plugin installation** (WP-D1-02 task 5; SEAM-23 §3.18.1 `JobAction::Install`, `Update`, `SetState`): an
 //!   `install` or `update` job stages the release exactly as above, then goes on `staged` → `installing` → `active`,
-//!   `failed` or `waiting` through the card's `S/plugin-installations` route and its operation ([`install`]); a
-//!   `set_state` job delivers nothing and goes `desired` → `installing` directly. `active` comes only from the card's
-//!   own operation record; an accepted call is never activation (PDE §4 L91).
+//!   `installed`, `failed` or `waiting` through the card's `S/plugin-installations` route, its operation and its
+//!   installation view ([`install`]); a `set_state` job delivers nothing and goes `desired` → `installing` directly.
+//!   `active` comes only from the card's own installation saying `active`, `installed` (a plugin release staged and
+//!   never activated) only from it saying `installed`; an accepted call or a succeeded operation alone is never
+//!   activation (PDE §4 L91). Both are the job's terminal success.
 //!
 //! - **Service upgrade** (S1.10 slice 2, WP-D0-10 task 8; SEAM-23 §3.19): a `service_upgrade` job stages a
 //!   `native-dependency` artifact exactly as above (group `packages`), then goes on `staged` → `installing` → `active`,
@@ -86,12 +88,15 @@ pub(crate) enum RolloutState {
     Staged,
     Installing,
     Active,
+    /// Terminal for a plugin-installation job whose card answered its installation `installed`: the plugin release
+    /// staged on the card and never activated (the card's plugin create, S2.7 3e B1). Never `active`.
+    Installed,
     Failed,
     Cancelled,
 }
 
 impl RolloutState {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Desired,
         Self::Waiting,
         Self::Downloading,
@@ -99,6 +104,7 @@ impl RolloutState {
         Self::Staged,
         Self::Installing,
         Self::Active,
+        Self::Installed,
         Self::Failed,
         Self::Cancelled,
     ];
@@ -112,6 +118,7 @@ impl RolloutState {
             Self::Staged => "staged",
             Self::Installing => "installing",
             Self::Active => "active",
+            Self::Installed => "installed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
@@ -127,21 +134,26 @@ impl RolloutState {
     }
 
     /// Terminal for a job of `action`: a `core_upgrade`, `install`, `update` or `set_state` card is done only at
-    /// `active`, `failed` or `cancelled` (`staged` is a step on its way, SEAM-23 §3.18.2).
+    /// `active`, `failed` or `cancelled`, and a plugin-installation card at `installed` too (`staged` is a step on its
+    /// way, SEAM-23 §3.18.2).
     pub(crate) fn is_done_for(self, action: &str) -> bool {
         if activates(action) {
             matches!(self, Self::Active | Self::Failed | Self::Cancelled)
+                || (self == Self::Installed && install::is_action(action))
         } else {
             self.is_done()
         }
     }
 
-    /// The terminal success of a job of `action` (§3.18.1): `staged` for `stage`, `active` for the others.
-    pub(crate) fn success_for(action: &str) -> Self {
-        if activates(action) {
-            Self::Active
+    /// Whether this is a terminal success of a job of `action` (§3.18.1): `staged` for `stage`; `active` for the
+    /// others, or `installed` for a plugin-installation job (the card's own state for a staged plugin release).
+    pub(crate) fn is_success_for(self, action: &str) -> bool {
+        if !activates(action) {
+            self == Self::Staged
+        } else if install::is_action(action) {
+            matches!(self, Self::Active | Self::Installed)
         } else {
-            Self::Staged
+            self == Self::Active
         }
     }
 }
@@ -244,17 +256,18 @@ const CORE_EDGES: [(RolloutState, RolloutState); 6] = {
 /// The §3.18.2 edges a plugin-installation job (`install`, `update`, `set_state`; WP-D1-02 task 5) adds: the card's
 /// installation call starts after staging (`staged` → `installing`) or, for `set_state`, which delivers nothing, from
 /// `desired` or a cleared wait (`desired` → `installing`, the docs PR owes its row; `waiting` → `installing`); the
-/// channel drops (`installing` → `waiting`, reconciled by the card's operation); only the card's operation or its
-/// refusal ends it (`installing` → `active` or `failed`). The revalidation before the card's call refuses from
-/// `installing`. `installing` → `cancelled` is never one.
-const PLUGIN_EDGES: [(RolloutState, RolloutState); 6] = {
-    use RolloutState::{Active, Desired, Failed, Installing, Staged, Waiting};
+/// channel drops (`installing` → `waiting`, reconciled by the card's operation); only the card's operation and its
+/// installation view, or its refusal, end it (`installing` → `active`, `installed` or `failed`). The revalidation
+/// before the card's call refuses from `installing`. `installing` → `cancelled` is never one.
+const PLUGIN_EDGES: [(RolloutState, RolloutState); 7] = {
+    use RolloutState::{Active, Desired, Failed, Installed, Installing, Staged, Waiting};
     [
         (Staged, Installing),
         (Desired, Installing),
         (Waiting, Installing),
         (Installing, Waiting),
         (Installing, Active),
+        (Installing, Installed),
         (Installing, Failed),
     ]
 };
@@ -493,12 +506,11 @@ struct Move {
 }
 
 /// The job state its rollouts give (§3.18.4): `completed` when every card reached the action's terminal success
-/// (`staged` for `stage`, `active` for `core_upgrade`), `failed` when every card is terminal and one did not, else
-/// `running`.
+/// (`staged` for `stage`, `active` for `core_upgrade`, `active` or `installed` for a plugin installation), `failed`
+/// when every card is terminal and one did not, else `running`.
 pub(crate) fn job_state(action: &str, states: &[RolloutState]) -> &'static str {
     if states.iter().all(|s| s.is_done_for(action)) {
-        let success = RolloutState::success_for(action);
-        if states.iter().all(|s| *s == success) {
+        if states.iter().all(|s| s.is_success_for(action)) {
             "completed"
         } else {
             "failed"
