@@ -241,5 +241,4 @@ pub(crate) fn drain(meters: &PluginMeters) {
 mod tests;
 
 #[cfg(test)]
-#[path = "plugin_metering/product_tests.rs"]
 mod product_tests;
