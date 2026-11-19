@@ -3024,7 +3024,7 @@ pub(crate) fn publish_settled_with(
     budget: Duration,
     pause: impl Fn(u32) -> Duration,
 ) -> Result<(), NvStxError> {
-    settle_with(publisher, rt, job, budget, pause).map(|_| ())
+    settle_with(publisher, rt, job, budget, pause, true).map(|_| ())
 }
 
 /// S6.23 restart replay: [`publish_settled`] for the start's replay, except that a writer lock's refusal over an absent
@@ -3040,7 +3040,7 @@ pub(crate) fn publish_replayed(
     rt: &tokio::runtime::Handle,
     job: &Job,
 ) -> Result<Published, NvStxError> {
-    match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)? {
+    match settle_in_order(publisher, rt, job, VERSIONED_ORDER_BUDGET, settle_pause)? {
         Settled::Committed => Ok(Published::Committed),
         Settled::Superseded => Ok(Published::Superseded),
         Settled::Unordered => Ok(Published::Unordered),
@@ -3063,7 +3063,7 @@ pub(crate) enum Published {
 
 /// How [`settle_with`] settled a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Settled {
+pub(crate) enum Settled {
     /// This job's own commit landed (or its marker says it did).
     Committed,
     /// A newer version of the key was current: nothing was written.
@@ -3097,6 +3097,79 @@ pub(crate) fn member_fenced(e: &NvStxError) -> bool {
     e.code() == nv_stx_errors::md::MD_INSTANCE_FENCED
 }
 
+/// S6.24 slice 3 (XO ruling (B), 19 November 2026): how long [`settle_in_order`] retries a versioned answered PUT a
+/// writer lock refused, holding its key's turn, before it falls back to keeping it (the existing settle bound).
+pub(crate) const VERSIONED_ORDER_BUDGET: Duration = SETTLE_BUDGET;
+
+/// S6.24 slice 3 (XO ruling (B)): [`settle_with`] that never lets a newer version of a versioned bucket's key overtake
+/// an older answered one. A versioned job refused by a writer lock ([`Settled::LockRefused`], not the membership fence:
+/// nothing of this node commits then) is re-published after a pause until it settles or `budget` is spent. The live
+/// caller holds its key's turn throughout ([`BenchAck::wait_turn`]; each publication runs on its own thread), so a later
+/// job of the same key waits and other keys go on; the replay runs its records in `(bucket, key, stamp)` order, so its
+/// later records of the key wait too. Once the budget is spent it answers the refusal as today (fail closed: kept off
+/// the replay floor for the next start, with the alarm), and the key is released. Every other outcome, and every
+/// unversioned job, is [`settle_with`]'s first answer.
+///
+/// # Errors
+/// As [`settle_with`].
+pub(crate) fn settle_in_order(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    budget: Duration,
+    pause: fn(u32) -> Duration,
+) -> Result<Settled, NvStxError> {
+    if !job.versioned() {
+        return settle_with(publisher, rt, job, SETTLE_BUDGET, pause, true);
+    }
+    let started = Instant::now();
+    let mut retries = 0u32;
+    loop {
+        let settled = settle_with(publisher, rt, job, SETTLE_BUDGET, pause, false)?;
+        let Settled::LockRefused(code) = settled else {
+            if retries > 0 {
+                tracing::info!(
+                    retries,
+                    waited_ms = started.elapsed().as_millis(),
+                    "S6.24 slice 3: a versioned answered PUT a writer lock refused settled in its key's order"
+                );
+            }
+            return Ok(settled);
+        };
+        // the membership fence is never retried (its own ERROR was logged by the settle)
+        if code == nv_stx_errors::md::MD_INSTANCE_FENCED {
+            return Ok(settled);
+        }
+        if started.elapsed() >= budget {
+            // SEAM-05 INV-IO-45: the bound is spent; kept as before (fail closed), and its key's later versions go on
+            tracing::error!(
+                commit_id = ?job.commit_id,
+                bucket = ?job.put.bucket,
+                generation = ?job.put.generation,
+                code = %code,
+                audit_kind = "0x00020003",
+                committed_at_ns = job.committed_at_ns,
+                retries,
+                waited_ms = started.elapsed().as_millis(),
+                "OPTION (A) INTEGRITY ALARM: a writer lock refused a versioned answered PUT's publication after its \
+                 answer through its in-order retry bound; dropped for this process (marker absent and unwritten, head \
+                 untouched), its key released to later versions; its namespace's segments are kept off the replay \
+                 floor, so the next start's replay retries it"
+            );
+            return Ok(settled);
+        }
+        retries = retries.saturating_add(1);
+        if retries == 1 {
+            tracing::warn!(
+                code = %code,
+                "S6.24 slice 3: a writer lock refused a versioned answered PUT's publication; retried in its key's \
+                 order (later versions of the key wait, other keys go on)"
+            );
+        }
+        std::thread::sleep(pause(retries));
+    }
+}
+
 /// [`publish_settled_with`], answering whether the job committed or was superseded.
 fn settle_with(
     publisher: &dyn BgPublish,
@@ -3104,6 +3177,7 @@ fn settle_with(
     job: &Job,
     budget: Duration,
     pause: impl Fn(u32) -> Duration,
+    alarm: bool,
 ) -> Result<Settled, NvStxError> {
     use nv_stx_object_io::pipeline::engine::PutCondition;
     use nv_stx_object_io::pipeline::reconcile::MarkerState;
@@ -3200,6 +3274,11 @@ fn settle_with(
                 // one stays absent, so the next start's replay retries the publication (and alarms again if it is refused).
                 Err(e) if writer_lock_refusal(&e) => {
                     let absent = |read_failure: Option<&NvStxError>| {
+                        // S6.24 slice 3: a versioned job's refusal is retried in order first ([`settle_in_order`]),
+                        // which raises this alarm itself once its bound is spent
+                        if !alarm {
+                            return Ok(Settled::LockRefused(e.code()));
+                        }
                         tracing::error!(
                             commit_id = ?job.commit_id,
                             bucket = ?job.put.bucket,
@@ -3324,9 +3403,23 @@ pub(crate) fn publish_answered(
     job: &Job,
     ack: &BenchAck,
 ) -> Result<(), NvStxError> {
+    publish_answered_within(publisher, rt, job, ack, VERSIONED_ORDER_BUDGET)
+}
+
+/// [`publish_answered`] with the in-order retry bound given (tests shorten it).
+///
+/// # Errors
+/// As [`publish_answered`].
+pub(crate) fn publish_answered_within(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    ack: &BenchAck,
+    order_budget: Duration,
+) -> Result<(), NvStxError> {
     // SEAM-05 INV-IO-44: an answer carrying a T1 carried ref is never withdrawn (C1): the marker is only read, never CASed
     if ack.settles().is_some() {
-        return match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause)? {
+        return match settle_in_order(publisher, rt, job, order_budget, settle_pause)? {
             Settled::Committed => Ok(()),
             // SEAM-05 INV-IO-01: S6.24 slice 1 (c), an acked version is never dropped: a versioned job meeting a newer
             // head is kept unpublished for the next start, with an ERROR alarm
@@ -3400,7 +3493,8 @@ fn superseded_alarm(ack: &BenchAck, job: &Job) {
 /// next start ([`BenchAck::hold_versioned_kept`], its marker absent and never CASed), counted
 /// ([`BenchAck::answered_versioned_kept`]) and logged at ERROR naming its bucket, key (in its redacted form, SEAM-18
 /// INV-TEL-10) and generation. Unreachable on one node while every key writer fences the key and publications run in
-/// stamp order; slice 2 publishes such a version noncurrent.
+/// stamp order; S6.24 slice 3 (XO ruling (B)) retries a writer lock's refusal of an older version in its key's order
+/// ([`settle_in_order`]), so a newer one overtakes it only after that bound is spent (this fail-closed state).
 fn versioned_kept_alarm(ack: &BenchAck, job: &Job) {
     ack.hold_versioned_kept(job);
     let n = ack
