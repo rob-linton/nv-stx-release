@@ -428,6 +428,37 @@ details_schema = "audit-event.v1.proto#ExtInstallationRevoked"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §5 L172 (revocation fences the release, distinct from disable); SEAM-16 §3.7.2 (Active -> Revoked by revoke)"
 
+# `binding.created` (S2.7 task 3 slice 1; nv-stx3's SEAM-18 allocation of 14 November 2026): POST
+# /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings created a plugin binding at generation 1, in the
+# same CP-019 transaction as its 0x80 rows and idempotency record (A1, T1 `audit.required` outbox row, partition 0; no
+# answer before the commit, INV-TEL-02). `action` 107 = `namespaces.buckets.plugin_bindings.create`; the actor is the
+# bucket owner; the target is the bucket (resource_kind "bucket", resource_id its 16-byte ID) in the namespace scope.
+# Details: IDs, the digest and the state code only (the binding, its installation, the pinned release and the effective
+# state Pending or Active, R22's codes); never settings, names or principal-supplied text. A refused create writes no
+# event.
+[[kind]]
+code           = 0x0008000C
+name           = "ext.binding.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtBindingCreated"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.8 (bindings)"
+
+# `tenant_installation.created` (S2.7 task 3 slice 1; nv-stx3's SEAM-18 allocation of 14 November 2026): POST
+# /v1/tenants/{tenant_id}/plugin-installations created a tenant installation (0x07) pinning an admitted release, in the
+# same CP-019 transaction (A1, administrative T2, written only by append_admin_audit; no answer before the commit).
+# `action` 106 = `tenants.plugin_installations.create`; the actor is the tenant root; the scope is the tenant. Details:
+# the installation ID, the release and schema digests, the allowed hook codes and the generation; nothing else.
+[[kind]]
+code           = 0x0008000D
+name           = "ext.tenant_installation.created"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtTenantInstallationCreated"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7 (installations)"
+
 # `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
 # slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5
 # `installed` record (state 6, InstallStateCode INSTALLED), in the same host-journal batch as that record and its
@@ -750,7 +781,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # 0x00070012/13 are the role-binding kinds (#2293), 0x00070014 is nv-stx3's (#2471, `mgt.config.applied`) and
 # 0x00070015 nv-stx5's (#2348), so this is 0x00070016 (owner ruling, XO-verified ledger, 15 November 2026). Reserved
 # after it (XO ledger, 17 November 2026): 0x00070017 = #2821 (nv-stx6, `mgt.bucket.integrity_updated`), 0x00070018 =
-# `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 is the next free code.
+# `mgt.tenant.limits_updated` (S4.2-B, below); 0x00070019 = `mgt.system.role_binding_created` (S4.2-C, below);
+# 0x0007001A is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -790,6 +822,23 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §6 L208 (the super administrator sets tenant ceilings); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
+# S4.2-C (nv-stx7's SEAM-14 owner ruling of 18 November 2026): a System-scope `system.super-admin` RoleBinding 0x06
+# created for a system-home principal (`POST /v1/system/role-bindings`, MGT audit_code 119), by the system root's
+# single-use first grant or by a super administrator. Written by CP-019 into the system's T2 administrative stream
+# (partition 0) by `append_admin_audit`, in the binding's own transaction; never sampled. Actor the dispatch's
+# principal, target the binding (`resource_kind` "role_binding", the binding ID, as the namespace create's), the
+# request key's binding the field 15 `idempotency_digest` (never the key); field 22 `reason` is "first-super-admin" on
+# the root's first grant and empty otherwise. Details: the granted principal, the role, whether it was the first grant,
+# and the binding's expiry (0: none). Code 0x00070019, the next free code of the ledger above.
+[[kind]]
+code           = 0x00070019
+name           = "mgt.system.role_binding_created"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtSystemRoleBindingCreated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1087 (security audit); SEAM-14 §3.9 (role bindings; INV-AUZ-17 delegation); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes

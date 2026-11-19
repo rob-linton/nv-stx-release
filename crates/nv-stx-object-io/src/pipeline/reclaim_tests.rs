@@ -352,6 +352,7 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         },
     ))
     .unwrap();
@@ -1261,6 +1262,7 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         },
     ))
     .unwrap();
@@ -1600,6 +1602,7 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         },
     ))
     .unwrap();
@@ -1736,6 +1739,7 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         },
     ))
     .unwrap();
@@ -1793,6 +1797,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         },
     ))
     .unwrap();
@@ -2041,6 +2046,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             marker_generation: None,
             bypass_governance: false,
             versioning: None,
+            metered: false,
         },
     ))
     .unwrap();
@@ -2096,6 +2102,7 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             withdraw: &[],
             withdraw_ids: &[],
             withdraw_chunks: &[],
+            metered: false,
         },
     ))
     .unwrap();
@@ -2183,6 +2190,7 @@ fn c7_a_deleted_completes_paged_part_is_walked_to_every_leaf_record() {
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         ))
         .unwrap();

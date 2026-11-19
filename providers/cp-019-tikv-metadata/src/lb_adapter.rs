@@ -115,8 +115,8 @@ pub trait EndpointDirectory: Send + Sync {
 }
 
 /// Whether an LB member is assigned to a namespace (SEAM-11 ServiceAssignment; SEAM-03 §3.16 acceptance rule).
-// SEAM-03 INV-MD-61 OD-MD-29: a skeleton port; its only implementations are sealed test-doubles fixtures until the
-// ServiceAssignment body (owner SEAM-11) replaces them
+// SEAM-03 INV-MD-61 OD-MD-29: (S4.21 5a) `assign_cache::RecordAcceptance` answers it from the ServiceAssignment 0x0E
+// records; the adapters still built over the stand-ins (the catalog, the bed source, the fixtures) answer from those
 pub trait ServiceAssignments: Send + Sync {
     /// True only when `peer` holds a current assignment for `scope`.
     fn is_assigned(&self, peer: &ServiceInstanceRef, scope: &NamespaceScope) -> bool;

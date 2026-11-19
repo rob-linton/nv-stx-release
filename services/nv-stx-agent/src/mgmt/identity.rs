@@ -44,6 +44,7 @@ use crate::bootstrap_store::Journal;
 use crate::identity_floors::{JournalFloorStore, Keys, Settled};
 use crate::journal::store::{PersistError, Store};
 use crate::mgmt::core_audit::{self, CoreAuditError};
+use crate::mgmt::leaf_renew::MgmtLeaf;
 
 /// The agent's state root in production (SEAM-19 §3.9: `nvstx-agent` owns `/var/lib/nv-stx/agent`).
 pub(crate) const PRODUCTION_STATE_ROOT: &str = "/var/lib/nv-stx/agent";
@@ -60,8 +61,14 @@ pub(crate) struct NodeIdentity {
     pub(crate) node_id: NodeId,
     /// `nvfp1:` fingerprint over `node_id` and `MK`.
     pub(crate) fingerprint: NodeFingerprint,
-    /// `[MTK leaf, MK certificate]` with the key store's `MTK` as signer.
+    /// `[MTK leaf, MK certificate]` with the key store's `MTK` as signer, as issued at start.
     pub(crate) certified: Arc<CertifiedKey>,
+    /// The chain `agent.mgmt` serves: `certified` until [`super::leaf_renew::Renewer`] re-mints it.
+    pub(crate) leaf: Arc<MgmtLeaf>,
+    /// When `certified` was issued (Unix s, the clock the start read).
+    pub(crate) issued_at_s: u64,
+    /// The key store name of `certified`'s `MTK`.
+    pub(crate) mtk_name: String,
     /// Where the public `MK` certificate was written.
     pub(crate) ca_file: PathBuf,
     /// Whether this start activated the node.
@@ -302,13 +309,17 @@ pub(crate) fn start(
         .cloned()
         .ok_or(IdentityError::Tls(TlsConfigError::ChainShape))?;
     let certified =
-        mgmt_certified_key(chain, keys.clone(), &mtk_name).map_err(IdentityError::Tls)?;
+        Arc::new(mgmt_certified_key(chain, keys.clone(), &mtk_name).map_err(IdentityError::Tls)?);
+    let leaf = MgmtLeaf::new(Arc::clone(&certified));
     let ca_file = root.join(MGMT_CA_FILE);
     write_public(&ca_file, pem_certificate(&mk_cert).as_bytes()).map_err(IdentityError::CaFile)?;
     Ok(NodeIdentity {
         node_id,
         fingerprint,
-        certified: Arc::new(certified),
+        certified,
+        leaf,
+        issued_at_s: now,
+        mtk_name,
         ca_file,
         first_enable,
         journal,
@@ -317,8 +328,8 @@ pub(crate) fn start(
     })
 }
 
-/// Issues the chain under the first free `mtk-<now>-<n>` name.
-fn issue(
+/// Issues the chain under the first free `mtk-<now>-<n>` name (at start, and by [`super::leaf_renew::Renewer`]).
+pub(crate) fn issue(
     keys: &(dyn ServiceKeyStore + Send + Sync),
     node_id: &NodeId,
     sans: &[MgmtSan],
@@ -366,7 +377,7 @@ pub(crate) fn pem_certificate(der: &CertificateDer<'_>) -> String {
 }
 
 /// Writes `bytes` to `path` as a world-readable file (public material only): temp file, `fsync`, rename.
-fn write_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("pem.tmp");
     let _ = fs::remove_file(&tmp);
     let mut f = fs::OpenOptions::new()

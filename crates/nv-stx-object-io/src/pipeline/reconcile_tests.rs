@@ -108,6 +108,7 @@ fn delete(md: &Mem, ctx: &RequestContext) -> Result<(), NvStxError> {
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         },
     ))
     .map(|_| ())
