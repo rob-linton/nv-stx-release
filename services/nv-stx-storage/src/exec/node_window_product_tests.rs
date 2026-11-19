@@ -1,7 +1,8 @@
 //! S6.29-P4a: the q90 NodeWindow in a product build (built in every `data-path` test build, the product's included).
 //! A single-holder product start keeps no window and makes no NodeWindow call; a multi-holder one keeps its rows,
-//! written only once its join committed, started after the lease and before the META reads open; its writes stay
-//! two-sync behind `bench_ack::product_cluster_one_sync_ready`; and a namespace whose rows do not cover the holders
+//! written only once its join committed, started after the lease and before the META reads open; its writes follow
+//! its ClusterMembership record (q150 P3-2: one-sync only as the sole ack-capable member), whatever its window; and a
+//! namespace whose rows do not cover the holders
 //! refuses a cross-node read (retryable), never serves it stale.
 //!
 //! S6.29-P4c (q79 C8d in the product build): every start, a product's included, installs CP-017's cross-node reclaim
@@ -336,31 +337,125 @@ fn p4a_product_rows_are_written_only_after_the_join() {
     assert!(port.writes.load(Ordering::Relaxed) >= 1);
 }
 
-/// Writes stay two-sync on a multi-holder product (counted reason, the client never refused), with or without the
-/// window kept, until the one product predicate flips.
-#[test]
-fn p4a_multi_holder_product_writes_stay_two_sync() {
-    assert!(!product_cluster_one_sync_ready(), "P4b + P4c flip it");
-    let f = OneSyncFallback::of_holders(
-        true,
-        2,
-        "the signed catalog",
-        product_cluster_one_sync_ready(),
-    );
-    let why = f.process.as_deref().expect("two-sync for the process");
-    assert!(why.contains("2 storage nodes"), "{why}");
-    assert!(why.contains("no cross-node one-sync"), "{why}");
-    let ack: Arc<BenchAck> = object_meta_gate(None, true).expect("on");
+/// A ClusterMembership member entry of node `n` in `state` (protocol 2, generation 1).
+fn member(n: u8, state: MemberState) -> Member {
+    Member {
+        node: vec![n; 16],
+        state: state as i32,
+        instance_generation: 1,
+        protocol: super::membership::MEMBERSHIP_PROTOCOL,
+        windowless_acks: false,
+        fenced_at_generation: 0,
+    }
+}
+
+/// The record `map` holds before node A's start (`None`: no record yet, so A's join seeds it from the catalog).
+fn membership_map(members: Option<Vec<Member>>) -> Arc<super::membership_product_tests::Map> {
+    let map = Arc::new(super::membership_product_tests::Map::default());
+    *map.record.lock().unwrap() = members.map(|m| {
+        (
+            ClusterMembership {
+                cluster_epoch: 3,
+                protocol_floor: super::membership::MEMBERSHIP_PROTOCOL,
+                created_on_empty: false,
+                members: m,
+            },
+            4,
+        )
+    });
+    map
+}
+
+/// Node A's product start on the two-holder catalog [A, B], as `serve.rs` runs it after q150 P3-2: the catalog fallback
+/// (`bench_ack::catalog_fallback`'s `OneSyncFallback::of_membership(2)`), the membership lease and join (seeding from
+/// the catalog's holders when there is no record), and its window kept (the most permissive case: a start whose count
+/// was not known yet keeps one). Answers the BenchAck, the lease, the join and the window's port.
+fn membership_start(
+    map: &Arc<super::membership_product_tests::Map>,
+) -> (
+    Arc<BenchAck>,
+    Arc<WriterLease>,
+    super::membership::Join,
+    Arc<Rows>,
+) {
+    let (ack, lease, join) = super::membership_product_tests::product_node(map, id(A), 7, true);
+    let join = super::membership::Join {
+        holders: vec![id(A), id(B)],
+        ..join
+    };
+    let f = OneSyncFallback::of_membership(2);
+    assert_eq!(f.process, None, "no process fallback over holders[]");
+    assert!(f.multi_holder);
     f.apply(&ack);
     let port = Arc::new(Rows::default());
     ack.set_window(Arc::new(NodeWindows::new(id(A), Arc::clone(&port) as _)));
-    assert!(ack.window_kept());
-    assert!(ack.two_sync_everywhere());
-    assert!(
-        ack.admit(bucket(), b"k").is_none(),
-        "no early place: two-sync"
+    let _ = super::writer_lease::renew_and_join(
+        &lease,
+        &super::membership_product_tests::Rows::default(),
+        Some(&join),
     );
-    assert_eq!(port.calls(), 0, "a two-sync PUT lists nothing");
+    assert!(
+        lease.joined() && lease.held_for_ack(),
+        "harness: joined, the lease held"
+    );
+    (ack, lease, join, port)
+}
+
+/// S6.29-P4a after q150 P3-2 (XO COMPOSE ruling): on a two-holder catalog a product node's PUT decision follows its
+/// ClusterMembership record, not the catalog's `holders[]`, not its window and not `product_cluster_one_sync_ready`
+/// (still false). DENY: with another ack-capable member (a peer the join seeded Declared-seeded from the catalog, with
+/// no record yet; or a live Active peer) the node answers no PUT one-sync (no early place, counted with the no-lease
+/// PUTs, its rows list nothing) and the window start counts two holders. ALLOW: as the record's sole ack-capable member
+/// (the other catalog holder Removed) it answers one-sync under its own windowless flag with `holders[]` still 2, and
+/// the window start counts one holder.
+#[test]
+fn p4a_multi_holder_product_writes_follow_membership() {
+    use super::membership_product_tests::mode_of;
+    assert!(
+        !product_cluster_one_sync_ready(),
+        "the flip lands on its own"
+    );
+    // DENY: no record (the join seeds B Declared-seeded), then a live Active B
+    for (tag, members) in [
+        ("seeded", None),
+        ("live", Some(vec![member(B, MemberState::Active)])),
+    ] {
+        let map = membership_map(members);
+        let (ack, lease, join, port) = membership_start(&map);
+        assert!(!ack.two_sync_everywhere(), "{tag}: a process fallback");
+        let before = ack.no_lease_count();
+        assert!(
+            ack.admit(bucket(), b"k").is_none(),
+            "{tag}: one-sync beside another ack-capable member"
+        );
+        assert_eq!(ack.no_lease_count(), before + 1, "{tag}: counted");
+        assert_eq!(port.calls(), 0, "{tag}: a two-sync PUT lists nothing");
+        let (on, n, _) = mode_of(&map, &lease, &join);
+        assert_eq!((on, n), (false, Some(2)), "{tag}");
+        assert!(
+            starts_product_window(product_holders(2, Some(&lease))),
+            "{tag}: the window start counts the membership's two"
+        );
+    }
+    // ALLOW: B Removed, A the sole ack-capable member, holders[] still 2
+    let map = membership_map(Some(vec![member(B, MemberState::Removed)]));
+    let (ack, lease, join, _) = membership_start(&map);
+    assert!(
+        ack.admit(bucket(), b"k").is_some(),
+        "the sole ack-capable member stayed two-sync on a two-holder catalog"
+    );
+    assert_eq!(
+        mode_of(&map, &lease, &join),
+        (
+            true,
+            Some(1),
+            "the sole ack-capable member, under its own windowless flag"
+        )
+    );
+    assert!(
+        !starts_product_window(product_holders(2, Some(&lease))),
+        "the window start counts the membership's one"
+    );
 }
 
 /// DENY (fail closed, never a stale read). A newcomer B on a two-holder catalog next to a node A that ran alone (no
@@ -439,8 +534,8 @@ fn p4a_holder_floor_covers_only_whole_namespaces() {
     );
 }
 
-/// ALLOW (XO on #2996 review M1, q134 rolling upgrade). While multi-node product writes stay two-sync
-/// (`product_cluster_one_sync_ready` is false), the start sets no holders floor, so a mixed multi-holder product (a
+/// ALLOW (XO on #2996 review M1, q134 rolling upgrade). While window-backed multi-node product one-sync is off
+/// (`product_cluster_one_sync_ready` is false; q150 P3-2: only a sole ack-capable member answers one-sync), the start sets no holders floor, so a mixed multi-holder product (a
 /// holder that is pre-P4a or has one-sync off writes no row) still serves its cross-node reads, never a 503.
 #[test]
 fn p4a_mixed_holder_read_is_served_while_multi_node_one_sync_is_off() {
@@ -608,13 +703,16 @@ impl nv_stx_object_io::pipeline::reclaim::RemoteWindows for Installed {
     }
 }
 
-/// S6.29-P4c DENY (q79 C10 with the hook installed on a product start): a multi-holder product node keeps its window
-/// and has CP-017's barrier installed (and, at best, advertised by every member), yet while
-/// `product_cluster_one_sync_ready` is false its Complete takes two-sync and is counted as a fallback (`ack.fell_back`,
-/// `COMPLETE_MULTI_HOLDER`): its window does not count (`complete_window`). PRESERVE: a bed window under the barrier
-/// keeps one-sync; the product window counts once the predicate flips. The arm's gate is pinned in the source.
+/// S6.29-P4c after q150 P3-2 (XO COMPOSE ruling; q79 C10 with the hook installed on a product start). A product node
+/// on a two-holder catalog keeps its window and has CP-017's barrier installed (and, at best, advertised by every
+/// member); its PUT decision follows its ClusterMembership record: ALLOW, as the sole ack-capable member (the other
+/// holder Removed) a PUT takes an early place; DENY, beside a live Active member it takes none. DENY in both cases:
+/// while `product_cluster_one_sync_ready` is false its Complete takes two-sync and is counted as a fallback
+/// (`ack.fell_back`, `COMPLETE_MULTI_HOLDER`): its window does not count (`complete_window`), whatever membership
+/// decides for its PUTs. PRESERVE: a bed window under the barrier keeps one-sync; the product window counts once the
+/// predicate flips. The arm's gate is pinned in the source.
 #[test]
-fn p4c_a_multi_holder_product_complete_takes_two_sync_with_the_barrier_installed() {
+fn p4c_a_product_complete_takes_two_sync_with_the_barrier_installed_whatever_membership_decides() {
     use super::complete_sync::{COMPLETE_MULTI_HOLDER, complete_window, one_sync_membership};
     let live = nv_stx_object_io::pipeline::reclaim::LiveLeases::default();
     assert!(
@@ -622,31 +720,36 @@ fn p4c_a_multi_holder_product_complete_takes_two_sync_with_the_barrier_installed
         "the hook is installed"
     );
     assert!(!product_cluster_one_sync_ready());
-    let ack = object_meta_gate(None, true).expect("on");
-    OneSyncFallback::of_holders(
-        true,
-        2,
-        "the signed catalog",
-        product_cluster_one_sync_ready(),
-    )
-    .apply(&ack);
-    ack.set_window(Arc::new(NodeWindows::new(
-        id(A),
-        Arc::new(Rows::default()) as _,
-    )));
-    let (fell, counted) = (
-        ack.fallbacks(),
-        COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed),
-    );
-    // the arm's gate on a product start: no bed window; the barrier installed and advertised (the most permissive case)
-    let advertised = true;
-    let window = complete_window(false, ack.window_kept(), product_cluster_one_sync_ready());
-    assert!(!window, "a product window does not count yet");
-    if !one_sync_membership(window, live.has_remote() && advertised) {
-        ack.fell_back();
+    for (tag, peer, put_one_sync) in [
+        ("sole", MemberState::Removed, true),
+        ("beside a live peer", MemberState::Active, false),
+    ] {
+        let map = membership_map(Some(vec![member(B, peer)]));
+        let (ack, _, _, _) = membership_start(&map);
+        assert!(ack.window_kept(), "{tag}: harness: the window kept");
+        assert_eq!(
+            ack.admit(bucket(), b"put").is_some(),
+            put_one_sync,
+            "{tag}: the PUT decision does not follow membership"
+        );
+        let (fell, counted) = (
+            ack.fallbacks(),
+            COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed),
+        );
+        // the arm's gate on a product start: no bed window; the barrier installed and advertised (the most permissive
+        // case)
+        let advertised = true;
+        let window = complete_window(false, ack.window_kept(), product_cluster_one_sync_ready());
+        assert!(!window, "{tag}: a product window does not count yet");
+        if !one_sync_membership(window, live.has_remote() && advertised) {
+            ack.fell_back();
+        }
+        assert_eq!(ack.fallbacks(), fell + 1, "{tag}: counted as a fallback");
+        assert!(
+            COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > counted,
+            "{tag}"
+        );
     }
-    assert_eq!(ack.fallbacks(), fell + 1, "counted as a fallback");
-    assert!(COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > counted);
     // PRESERVE
     assert!(complete_window(true, true, false), "a bed window");
     assert!(complete_window(false, true, true), "after the flip");

@@ -104,6 +104,16 @@ pub(crate) fn ctx_for_format(
     encryption: BucketEncryptionSummary,
     storage_format: u16,
 ) -> Arc<RequestContext> {
+    ctx_for_transforms(scope, encryption, storage_format, Selection::None)
+}
+
+/// (S4.8 task 3) [`ctx_for_format`] for a bucket whose compression selection is `compression`.
+pub(crate) fn ctx_for_transforms(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+    storage_format: u16,
+    compression: Selection<nv_stx_types::profile::CodecSelection>,
+) -> Arc<RequestContext> {
     let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
@@ -157,7 +167,7 @@ pub(crate) fn ctx_for_format(
                 bucket_generation: BucketGeneration::new(1).unwrap(),
                 pipeline_generation: PipelineGeneration::new(1).unwrap(),
                 deduplication: Selection::None,
-                compression: Selection::None,
+                compression,
                 encryption,
             },
         }),

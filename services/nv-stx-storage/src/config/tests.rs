@@ -2397,7 +2397,7 @@ fn e3b3_the_audit_reserve_budget_defaults_and_is_bounded() {
 
 /// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
 /// one-sync under the cross-node window (never a refused start), and a single node needs no window. (A product start
-/// keeps no window: its multi-holder fallback is `bench_ack_tests`'.)
+/// keeps no window: its membership rule is `membership_product_tests`'.)
 #[cfg(feature = "data-path")]
 #[test]
 fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {

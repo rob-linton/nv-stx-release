@@ -3033,6 +3033,31 @@
       }
     },
     {
+      "operation": "namespaces.buckets.plugin_bindings.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.plugin_bindings.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "PluginBindingView",
+      "openapi": {
+        "summary": "Read one plugin binding of a bucket: its desired and effective state (ADMIN §5 L167; SEAM-16 §3.7.3, §3.8; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). plugin_binding_id is the plugin binding's bd_ ID, a sub-resource of the bucket: it is dispatched as a path parameter beside the [tenant, namespace, bucket] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The bucket owner only, as for the create, enable and disable: anyone else, a system principal, an absent bucket, another tenant's or namespace's, or a binding the bucket does not have is the same concealed 404. A read: no Idempotency-Key and no If-Match are read, no body, nothing is written or audited; CP-019 reads the owner check and the binding's live row at one snapshot, unlocked, in one read-only transaction. The answer is the binding's ID, its generation (a JSON decimal string, also the ETag r<generation>), its desired state, its effective state (pending until its release is staged on the node, active, disabled, or suspended by the host), its pinned release digest and its subscriptions as the create named them. No settings",
+        "success": { "status": 200, "description": "The binding's desired and effective state at its current generation" },
+        "problems": [400, 401, 403, 404, 421, 500, 503]
+      }
+    },
+    {
       "operation": "tenants.plugin_installations.create",
       "method": "POST",
       "path_template": "/v1/tenants/{tenant_id}/plugin-installations",

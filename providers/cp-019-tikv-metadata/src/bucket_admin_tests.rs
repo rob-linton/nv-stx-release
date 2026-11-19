@@ -97,6 +97,8 @@ pub(crate) struct Mem {
     /// put and delete and shows it every point read's answer, in `TikvTxn`'s order. Off by default (the family rule
     /// only), so every other test sees the double unchanged.
     gated: bool,
+    /// (S2.7 binding read) Each transaction's options as `begin` was asked for them, in order.
+    opened: Mutex<Vec<TxnOptions>>,
 }
 
 impl Mem {
@@ -136,6 +138,10 @@ impl Mem {
     }
     pub(crate) fn begins(&self) -> usize {
         self.begins.load(Ordering::SeqCst)
+    }
+    /// Every transaction's options so far, in order.
+    pub(crate) fn opened(&self) -> Vec<TxnOptions> {
+        self.opened.lock().unwrap().clone()
     }
     /// Every point read so far: its key and whether it was locking.
     pub(crate) fn read_log(&self) -> Vec<(Vec<u8>, bool)> {
@@ -350,10 +356,16 @@ impl GuardedTxn for MemTxn<'_> {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
-        if let Some(g) = &self.gate {
-            g.scan_of::<R>()?;
-        }
         let b = r.bounds(&self.scope)?;
+        if let Some(g) = &self.gate {
+            // (S2.7 binding read) a BindingAdmin scan asks the gate with its bounds, as `TikvTxn::scan` does
+            // (`scan_range`; the bound-less `scan_of` refuses every BindingAdmin scan); every other purpose as before
+            if self.scope.purpose() == ScopePurpose::BindingAdmin {
+                g.scan_range::<R>(&b)?;
+            } else {
+                g.scan_of::<R>()?;
+            }
+        }
         let rows = self.mem.visible();
         rows.range(b.start..b.end)
             .take(usize::try_from(limit).unwrap())
@@ -572,6 +584,7 @@ impl MetadataAuthority for Mem {
     async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<MemTxn<'_>, MdError> {
         opts.check()?;
         self.begins.fetch_add(1, Ordering::SeqCst);
+        self.opened.lock().unwrap().push(opts);
         // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
         // `TikvTxn` does, even on an ungated store, and (S4.2-C) so does the System grant's; other scopes are gated
         // only on a `Mem::gated` store

@@ -1745,8 +1745,9 @@ impl<S: ExecSource> ExecHost<S> {
     /// the lease's join committed (`node_window::spawn_ticks_after_join`), and a cross-node read is served only while the
     /// namespace's rows cover the holders (`node_window::HolderFloor`). As a bed's, its rows advertise CP-017's
     /// cross-node barrier (S6.29-P4c: every start installs it before the reclaimer spawns, so q79 C10 reads the same
-    /// bit). Its writes stay two-sync (`bench_ack::product_cluster_one_sync_ready`). With one holder (membership off)
-    /// nothing is started and no NodeWindow call is made.
+    /// bit). The window serves no one-sync (`bench_ack::product_cluster_one_sync_ready`); q150 P3-2: its writes follow
+    /// the ClusterMembership record (one-sync only as the sole ack-capable member, `membership::windowless_pass`, so
+    /// two-sync whenever the record holds another). With one holder nothing is started and no NodeWindow call is made.
     fn start_product_window(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
@@ -1791,8 +1792,9 @@ impl<S: ExecSource> ExecHost<S> {
         if let Some(l) = &lease {
             windows.gate_on(Arc::clone(l));
         }
-        // XO on #2996 review M1 (q134 rolling upgrade): the holders floor guards answered, unpublished cross-node writes,
-        // and there are none while multi-node product writes stay two-sync; a mixed (pre-P4a or one-sync-off) holder
+        // XO on #2996 review M1 (q134 rolling upgrade): the holders floor guards answered, unpublished cross-node writes
+        // of window-keeping members, and there are none while the predicate is false (q150 P3-2: only a sole
+        // ack-capable member answers one-sync, behind the membership read gate); a mixed (pre-P4a or one-sync-off) holder
         // must not turn every read into a 503, so the floor is required only once multi-node one-sync is on
         if super::bench_ack::product_cluster_one_sync_ready() {
             windows.require_holders(HolderFloor {
@@ -1811,7 +1813,7 @@ impl<S: ExecSource> ExecHost<S> {
             namespaces = namespaces.len(),
             membership = lease.is_some(),
             "S6.29-P4a: this multi-holder product node keeps its window rows; its reads wait on the other nodes' rows \
-             and its writes take two-sync"
+             and its writes follow the cluster membership (one-sync only as the sole ack-capable member)"
         );
         if spawn_ticks_after_join(windows, pending, namespaces, lease).is_err() {
             tracing::error!(
@@ -2612,15 +2614,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // q150 P3-3: ONE catalog read for the process's life: the lease's release list and the window's list are
             // the same namespaces (the catalog is loaded once at start and never refreshed)
             let product_window = self.source.product_window();
-            // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served
+            // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served (q150
+            // P3-2: it answers one-sync only as the membership record's sole ack-capable member)
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
                 self.start_product_lease(b, product_release_list(product_window.as_ref()));
             }
-            // S6.29-P4a: then, on a multi-holder catalog only, its window (rows written once the join committed); a
-            // single-holder product start keeps none. Multi-node product writes stay two-sync
-            // (`bench_ack::product_cluster_one_sync_ready`)
+            // S6.29-P4a: then, when the membership-aware holder count is more than one (or not known yet), its window
+            // (rows written once the join committed); a single-holder product start keeps none. q150 P3-2: such a node
+            // has another ack-capable member, so membership keeps its writes two-sync (`membership::windowless_pass`)
             if let Some(b) = self.bench.as_ref()
                 && let Some((holders, namespaces)) = product_window
             {
@@ -2762,6 +2765,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
             self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
+        // S4.8 task 3: with CP-010 linked, the GET engine decodes a compressed record; without it the engine holds no
+        // codec and refuses its representation (never read as raw)
+        #[cfg(feature = "provider-cp-010")]
+        engine.set_record_codec(crate::cp010::decoder());
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
         #[cfg(feature = "provider-cp-011")]

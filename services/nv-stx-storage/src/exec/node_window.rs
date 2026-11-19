@@ -75,8 +75,11 @@
 //!   too; one with a single holder keeps none, takes no barrier and makes no NodeWindow call. Its start order is the
 //!   lease and join first, then the window, then the META reads open (`ExecHost::start_product_window`), and its rows
 //!   are written only once the join committed ([`spawn_ticks_after_join`]): a row written before the node's lease row
-//!   would make it unreleasable. Its writes stay two-sync (`bench_ack::product_cluster_one_sync_ready`), so its rows
-//!   list no bucket of its own (a held bucket of a replay excepted). S6.29-P4c: like a bed's, its rows advertise
+//!   would make it unreleasable. Its window serves no one-sync (`bench_ack::product_cluster_one_sync_ready`) and its
+//!   writes follow the membership record (q150 P3-2): with another ack-capable member they are two-sync and its rows
+//!   list no bucket of its own (a held bucket of a replay excepted); a node that kept its window while its count was
+//!   not known yet and is the sole ack-capable member answers one-sync, and its rows list those buckets (extra waits
+//!   only). S6.29-P4c: like a bed's, its rows advertise
 //!   CP-017's cross-node barrier, which every start installs before its reclaimer spawns ([`RemoteReclaimWindows`]).
 //!   - **Rows fewer than holders** ([`HolderFloor`]): a lone product node keeps no window, so its answered,
 //!     unpublished one-sync writes are listed nowhere. On a multi-holder catalog a read is served across nodes only

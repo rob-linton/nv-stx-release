@@ -867,26 +867,32 @@ pub(crate) fn object_meta_gate(
 /// Option (A) on more than one storage node (q90, XO ruling under the operator's standing order, 10 November 2026,
 /// amending MASTER_PLAN §9.12 A3; Rob may reverse). The per-process read barrier ([`BenchAck::wait_bucket`],
 /// [`BenchAck::meta_barrier`]) cannot see another node's answered PUTs, so with more than one storage node (`holders`,
-/// the bed source's `holders[]` rows, CP-019 `BedConfigSource::holder_count`, or a product start's signed catalog's,
-/// `Catalog::holder_count`, S1.23 P3b-2 S6) this node keeps its NodeWindow rows (`super::node_window`) and every read,
-/// DELETE, Complete and DeleteBucket also waits on the other nodes' rows ([`cross_node_barrier`]). `true` means that
-/// window is needed. Until q90 Q3 this was S6.19's automatic two-sync fallback, which still applies where the window
-/// serves no cross-node one-sync: a product start on a multi-holder catalog keeps its rows (S6.29-P4a) but takes
-/// two-sync until [`product_cluster_one_sync_ready`] ([`OneSyncFallback::of_holders`]). Every one-sync write is single-holder: an eligible PUT holds
+/// the bed source's `holders[]` rows, CP-019 `BedConfigSource::holder_count`) this node keeps its NodeWindow rows
+/// (`super::node_window`) and every read, DELETE, Complete and DeleteBucket also waits on the other nodes' rows
+/// ([`cross_node_barrier`]). `true` means that window is needed. Until q90 Q3 this was S6.19's automatic two-sync
+/// fallback, which still applies on a bed whose window serves no cross-node one-sync ([`OneSyncFallback::of_holders`]).
+/// A product start (S6.29-P4a) keeps its rows when its membership-aware holder count is more than one, and since q150
+/// P3-2 its one-sync peers are decided by the ClusterMembership record, not by its catalog's `holders[]`
+/// ([`OneSyncFallback::of_membership`]: it answers one-sync only as the record's sole ack-capable member,
+/// `super::membership::windowless_pass`). Every one-sync write is single-holder: an eligible PUT holds
 /// exactly one record, on this node's pool (`PutExec::early_eligible`); a replicated profile (S6.22 slices B and C) has
 /// no one-sync writer.
 pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
-/// S6.29-P4a: THE product predicate for multi-node one-sync writes. `false`: a product start on a multi-holder catalog
-/// keeps its window (its reads wait on the other nodes' rows) but every PUT of the process takes two-sync, counted, the
-/// client never refused ([`catalog_fallback`] through [`OneSyncFallback::of_holders`]). Multi-node one-sync needs the
-/// cross-node fences on DeleteBucket and writer-lock changes (P4b: wired, [`product_fences`]) and CP-017's cross-node
-/// reclaim barrier, C8d, in a product build (P4c: installed on every start); both are in, and this stays `false` until
-/// the flip lands on its own. Flipping this one function is all that gates product multi-node one-sync (a product
-/// Complete's window counts only behind it, `complete_sync::complete_window`). A gate of its own: it is not "the C8d
-/// hook is installed" (q79 C10 reads that hook separately).
+/// S6.29-P4a: the product predicate for WINDOW-backed multi-node one-sync: several ack-capable members answering
+/// one-sync at once, each listed in its NodeWindow rows. `false`: a product node's window does not serve one-sync (its
+/// reads still wait on the other nodes' rows), a product Complete's window does not count
+/// (`complete_sync::complete_window`), and the start requires neither a window for its reads ([`product_read_gate`])
+/// nor a holders floor. Since q150 P3-2 a product node's PUTs are decided by the ClusterMembership record
+/// ([`catalog_fallback`] through [`OneSyncFallback::of_membership`]): the sole ack-capable member answers one-sync
+/// under its windowless flag, and a node with another ack-capable member is demoted to two-sync
+/// (`super::membership::windowless_pass`). Window-backed multi-node one-sync needs the cross-node fences on DeleteBucket
+/// and writer-lock changes (P4b: wired, [`product_fences`]) and CP-017's cross-node reclaim barrier, C8d, in a product
+/// build (P4c: installed on every start); both are in, and this stays `false` until the flip lands on its own. Flipping
+/// it alone does not admit a second member's one-sync: the membership demotion must also learn to let a window-keeping
+/// member ack. A gate of its own: it is not "the C8d hook is installed" (q79 C10 reads that hook separately).
 pub(crate) const fn product_cluster_one_sync_ready() -> bool {
     false
 }
@@ -1013,8 +1019,8 @@ pub(crate) fn enabled_one_sync(state: i32) -> bool {
 
 /// S6.19 (automatic fallback, MASTER_PLAN §9.12.4 item 2): where option (A)'s one-sync cannot serve safely yet. Never a
 /// refused start: the PUTs concerned take two-sync. S1.23 P3b-2 S6: computed by the bed's start (`meta_host::build`,
-/// from the bed source) and by a product start ([`catalog_fallback`], from the signed catalog), both through the
-/// rules here.
+/// from the bed source, [`Self::of_holders`]) and by a product start ([`catalog_fallback`], from the signed catalog,
+/// [`Self::of_membership`]), then the versioning rule shared by both ([`Self::read_versioning`]).
 #[derive(Debug, Default)]
 pub(crate) struct OneSyncFallback {
     /// Every PUT of the process takes two-sync, for this reason.
@@ -1025,7 +1031,8 @@ pub(crate) struct OneSyncFallback {
     /// two-sync ([`BenchAck::puts_only`]). Always empty outside `bed-config-source` builds, and empty when `holders`
     /// names more than one storage node ([`Self::multi_holder`]).
     pub(crate) puts_only: Vec<BucketId>,
-    /// More than one storage node in `holders[]` ([`Self::of_holders`]). S6.24 slice 1 is single-node only (XO,
+    /// More than one storage node in `holders[]` ([`Self::of_holders`], [`Self::of_membership`]). S6.24 slice 1 is
+    /// single-node only (XO,
     /// 17 November 2026): another node may commit a versioning change while this one holds an answered version, so
     /// every versioned bucket's PUTs take two-sync here.
     pub(crate) multi_holder: bool,
@@ -1034,10 +1041,10 @@ pub(crate) struct OneSyncFallback {
 impl OneSyncFallback {
     /// The multi-node rule ([`cluster_window`]; q90 Q3): with one-sync on and more than one storage node in
     /// `source`'s `holders[]`, a start whose window serves cross-node one-sync (`window`: a bed's, whose exec host
-    /// installs its rows and CP-017's barrier) goes on one-sync under the cross-node barrier, and any other (a product
-    /// start until [`product_cluster_one_sync_ready`]; S6.29-P4a/P4b: it keeps rows and its fences) sends every PUT
-    /// of the process to two-sync (S6.19's fallback, never a refused start). S6.23 M1: a bed keeps its window on any
-    /// number of nodes (`starts_window`), so a bed never takes this fallback.
+    /// installs its rows and CP-017's barrier) goes on one-sync under the cross-node barrier, and any other sends every
+    /// PUT of the process to two-sync (S6.19's fallback, never a refused start). S6.23 M1: a bed keeps its window on any
+    /// number of nodes (`starts_window`), so a bed never takes this fallback. A product start does not use this rule
+    /// since q150 P3-2 ([`Self::of_membership`]).
     pub(crate) fn of_holders(one_sync: bool, holders: usize, source: &str, window: bool) -> Self {
         let multi = cluster_window(one_sync, holders);
         if one_sync && window {
@@ -1050,13 +1057,27 @@ impl OneSyncFallback {
         let process = (multi && !window).then(|| {
             format!(
                 "{}: {source} names {holders} storage nodes (holders[]) and this start runs no cross-node one-sync \
-                 (a product start keeps NodeWindow rows, but its writes take two-sync until its cross-node fences \
-                 and CP-017's cross-node barrier are in)",
+                 (its window, if any, serves no cross-node one-sync)",
                 crate::config::OBJECT_META_ONE_SYNC_KEY
             )
         });
         Self {
             process,
+            buckets: Vec::new(),
+            puts_only: Vec::new(),
+            multi_holder: holders > 1,
+        }
+    }
+
+    /// q150 P3-2: a product start's multi-node rule. A product start keeps no NodeWindow rows, so it answers one-sync
+    /// only as the ClusterMembership record's sole ack-capable member, under its own windowless flag
+    /// (`super::membership::joined_record_as`, demoted by `super::membership::windowless_pass` when another member
+    /// appears, the lease checked at every admission). The record decides who is a one-sync peer, not the catalog's
+    /// `holders[]` count: no process fallback here. `holders` (the catalog's count) still keeps every versioned bucket's
+    /// PUTs on two-sync when more than one (S6.24 slice 1's single-node rule, [`Self::multi_holder`]).
+    pub(crate) fn of_membership(holders: usize) -> Self {
+        Self {
+            process: None,
             buckets: Vec::new(),
             puts_only: Vec::new(),
             multi_holder: holders > 1,
@@ -1128,9 +1149,10 @@ impl OneSyncFallback {
     }
 }
 
-/// S1.23 P3b-2 S6: a product start's one-sync fallback, from its signed catalog (`stand_ins`): the multi-node rule
-/// over the catalog's `holders[]` (CP-019 `Catalog::holder_count`; S6.29-P4a: a multi-holder product start keeps q90
-/// NodeWindow rows, but until [`product_cluster_one_sync_ready`] more than one holder sends every PUT to two-sync), then the versioning rule over every namespace the
+/// S1.23 P3b-2 S6: a product start's one-sync fallback, from its signed catalog (`stand_ins`): q150 P3-2's multi-node
+/// rule ([`OneSyncFallback::of_membership`]: no process fallback over the catalog's `holders[]`, since the
+/// ClusterMembership record decides who is a one-sync peer, whether or not the start keeps S6.29-P4a's window; more
+/// than one holder still keeps versioned buckets on two-sync), then the versioning rule over every namespace the
 /// catalog lists (`Catalog::namespaces`, the superset, as the bed's start reads every namespace of its source), each read
 /// through `read` within `bound`. No catalog: every PUT takes two-sync (fail-safe; a product start without a catalog
 /// has no `holders[]` row and builds no exec server). No writer-lock rule: a product exec server refuses every
@@ -1153,14 +1175,9 @@ where
             multi_holder: false,
         };
     };
-    // S6.29-P4a: a multi-holder product start keeps its NodeWindow rows, but more than one holder still takes two-sync
-    // until the one product predicate says multi-node one-sync is ready
-    let mut f = OneSyncFallback::of_holders(
-        one_sync,
-        catalog.holder_count(),
-        "the signed catalog",
-        product_cluster_one_sync_ready(),
-    );
+    // SEAM-05 INV-IO-01: (q150 P3-2) the membership record, not holders[], decides; a product start's window (S6.29-P4a)
+    // adds waits only
+    let mut f = OneSyncFallback::of_membership(catalog.holder_count());
     f.read_versioning(one_sync, &catalog.namespaces(), bound, read)
         .await;
     f
@@ -1478,8 +1495,8 @@ impl BenchAck {
     }
 
     /// S6.23 M9-1 (part 3 guard): whether this process keeps a cross-node window (NodeWindow rows). S6.29-P4a: a product
-    /// start keeps one only on a multi-holder catalog, and its writes stay two-sync there
-    /// ([`product_cluster_one_sync_ready`]).
+    /// start keeps one only when its membership-aware holder count is more than one (or not known yet); the window
+    /// serves no one-sync ([`product_cluster_one_sync_ready`]) and its writes follow the membership record (q150 P3-2).
     pub(crate) fn window_kept(&self) -> bool {
         self.window.get().is_some()
     }
