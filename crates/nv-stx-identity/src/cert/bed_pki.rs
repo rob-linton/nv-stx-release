@@ -205,6 +205,62 @@ impl BedCa {
     }
 }
 
+/// (S5.4 P3) A run-scoped cluster identity root: a self-signed P-384 CA whose key lives only in memory, for tests that
+/// sign root-signed statements (the verifier bootstrap artefact, [`crate::verifier_bootstrap`]).
+pub struct BedRoot {
+    der: Vec<u8>,
+    key: aws_lc_rs::signature::EcdsaKeyPair,
+}
+
+impl core::fmt::Debug for BedRoot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-13 INV-ID-14: never key bytes, even in test tooling
+        f.debug_struct("BedRoot")
+            .field("cert_der_len", &self.der.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BedRoot {
+    /// A fresh root.
+    ///
+    /// # Errors
+    /// [`CertError`] when the key cannot be generated or the certificate encoded.
+    pub fn new() -> Result<Self, CertError> {
+        use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair};
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).map_err(encode)?;
+        let mut p = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "bed cluster identity root");
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let der = p.self_signed(&key).map_err(encode)?.der().to_vec();
+        let pkcs8 = Zeroizing::new(key.serialize_der());
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &pkcs8)
+            .map_err(|_| CertError::Encode("root key".to_owned()))?;
+        Ok(BedRoot { der, key })
+    }
+
+    /// The root certificate, DER.
+    pub fn cert_der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// The root pin: SHA-256 of its DER SubjectPublicKeyInfo.
+    pub fn pin(&self) -> [u8; 32] {
+        crate::trust::cert_spki_sha256(&self.der).unwrap_or([0; 32])
+    }
+
+    /// The root's ECDSA P-384 SHA-384 signature over `tbs`, fixed `r || s`.
+    pub fn sign(&self, tbs: &[u8]) -> Option<Vec<u8>> {
+        self.key
+            .sign(&aws_lc_rs::rand::SystemRandom::new(), tbs)
+            .ok()
+            .map(|s| s.as_ref().to_vec())
+    }
+}
+
 /// `content` signed as a v1 trust bundle (§3.4) by a fresh run-scoped cluster identity root (a self-signed P-384 CA
 /// whose key lives only in this call), and that root's pin: SHA-256 of its DER SubjectPublicKeyInfo. For the agent's
 /// KMS relay tests (S4.17), which load the bundle through the product verifier.

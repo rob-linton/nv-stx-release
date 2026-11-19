@@ -503,8 +503,8 @@ mod tests {
                 "PF_",
                 0x04,
                 // the 13 rows of the SEAM-04 §6 table, and PF_REPAIR_NOT_NEEDED (S4.12b R1-S, ordinal 14), then
-                // PF_BACKPRESSURE (15), arm main red code first (the SEAM-04 §6 and SEAM-20 §3.6 rows are owed in the
-                // daily docs PR)
+                // PF_BACKPRESSURE (15), arm main red code first and retired the same day (operator order: no
+                // client-visible throttle; the SEAM-04 §6 and SEAM-20 §3.6 rows are owed in the daily docs PR)
                 15,
             ),
             (
