@@ -824,6 +824,22 @@ details_schema = "audit-event.v1.proto#MgtSystemRoleBindingCreated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1087 (security audit); SEAM-14 §3.9 (role bindings; INV-AUZ-17 delegation); SEAM-18 §3.7 T2; SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
+# Test-clock slice (a) (nv-stx3's SEAM-17/19/18 ruling of 19 November 2026, condition 4; nv-stx5's SEAM-03 condition 4,
+# the release_member form): a production re-entry discarded the stored test-clock TimeFrontier 0x16 (SEAM-06 §3.15.6).
+# Written by CP-019 on the infrastructure T2 stream (partition 0) inside the discard's own transaction, so the delete and
+# its record commit together or not at all; only a Discarded outcome writes it (Kept and Absent write none). Actor the
+# system `nv-stx-agent` (the local agent's re-entry asked over its SCC), target the node, `action` 105
+# `local.development.requalify` (the re-entry it is part of). Details: the discarded frontier's generation and the
+# node, nothing else. Code 0x0007001F (the ruling's assignment; 0x0007001A-0x0007001E are held by open branches).
+[[kind]]
+code           = 0x0007001F
+name           = "mgt.devmode.test_clock_frontier_discarded"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtDevmodeTestClockFrontierDiscarded"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1095 (security-relevant events audited); SEAM-06 §3.15.6 (development test clock never a production floor); SEAM-18 §3.7 T2"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

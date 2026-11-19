@@ -638,6 +638,10 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_devmode_test_clock_frontier_discarded":
+        # test-clock slice (a), nv-stx3's condition 4: the discarded frontier's generation and the node only
+        need(m.get("generation", 0) >= 1, "details.generation")
+        need(id16(m.get("node", b"")), "details.node")
     elif name == "mgt_system_role_binding_created":
         # S4.2-C: the granted principal and the role by their 16-byte IDs; the root's first grant carries no expiry
         common_ok(m.get("common"))
@@ -1087,6 +1091,9 @@ K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+# test-clock slice (a): a production re-entry's discard of the test-clock TimeFrontier, CP-019's T2 record in the
+# discard's transaction, action 105 local.development.requalify (the re-entry it is part of)
+K_TEST_CLOCK_FRONTIER_DISCARDED = 0x0007001F
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
@@ -1916,6 +1923,17 @@ def goldens():
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
         g[name] = ev
+    # test-clock slice (a): CP-019 discards the test-clock TimeFrontier at generation 7 for a production re-entry, its
+    # T2 record appended in the discard's transaction (the infrastructure stream, partition 0); actor the system
+    # nv-stx-agent (the local agent's re-entry asked over its SCC), target the node, action 105, no request
+    ev = base(140, K_TEST_CLOCK_FRONTIER_DISCARDED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "nv-stx-agent"}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": NODE},
+              action=LOCAL_DEVELOPMENT_REQUALIFY, request_id=b"",
+              details={"mgt_devmode_test_clock_frontier_discarded": {"generation": 7, "node": NODE}})
+    g["kind-mgt-devmode-test-clock-frontier-discarded"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2388,6 +2406,12 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # test-clock slice (a): a discard record naming generation 0 or no node
+    tcf = "mgt_devmode_test_clock_frontier_discarded"
+    mutate("refuse-test-clock-frontier-discarded-generation-zero", "kind-mgt-devmode-test-clock-frontier-discarded",
+           "Invalid(details.generation)", lambda e: e["details"][tcf].update(generation=0))
+    mutate("refuse-test-clock-frontier-discarded-no-node", "kind-mgt-devmode-test-clock-frontier-discarded",
+           "Invalid(details.node)", lambda e: e["details"][tcf].update(node=bytes(16)))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

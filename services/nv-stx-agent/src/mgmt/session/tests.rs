@@ -2909,7 +2909,7 @@ fn the_node_capabilities_are_self_only_and_need_a_node_role() {
 
 /// Ruling R24 (amended): the capabilities' development projection is the state machine's, and its re-entry list is
 /// exactly the local development view's `reentry_requirements` (one source, `reentry_states`; SEAM-17 §3.18.3).
-/// ALLOW: before the enable `production` with none; in development all four requirements owed (`pending`), the same as
+/// ALLOW: before the enable `production` with none; in development all five requirements owed (`pending`), the same as
 /// the local view; after the disable `production_ineligible` at the disable's epoch with the local view's list; each
 /// `development` equals readiness's.
 #[test]
@@ -2952,14 +2952,16 @@ fn the_node_capabilities_reentry_is_the_local_views() {
         .unwrap();
     let v = caps();
     assert_eq!(v["development"]["mode"], "development");
-    // a development node owes all four, remotely as locally (never `[]`)
+    // a development node owes all five, remotely as locally (never `[]`); (test clock (a)) the fifth is pending with
+    // no frontier source on this card (fail closed)
     assert_eq!(
         v["production_reentry"],
         serde_json::json!([
             {"requirement": "verified_core_restored", "state": "pending"},
             {"requirement": "unsigned_artifacts_removed", "state": "pending"},
             {"requirement": "credentials_rotated", "state": "pending"},
-            {"requirement": "fresh_admission", "state": "pending"}
+            {"requirement": "fresh_admission", "state": "pending"},
+            {"requirement": "test_clock_frontiers_discarded", "state": "pending"}
         ])
     );
     assert_eq!(v["production_reentry"], local());
@@ -2983,7 +2985,7 @@ fn the_node_capabilities_reentry_is_the_local_views() {
     assert_eq!(v["production_reentry"], local());
     assert_eq!(
         v["production_reentry"].as_array().map(Vec::len),
-        Some(4),
+        Some(5),
         "{v}"
     );
     assert_eq!(v["integrations"], serde_json::json!([]));

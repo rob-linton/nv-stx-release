@@ -545,7 +545,8 @@ fn the_view_of_a_disabled_node_is_requalification_pending() {
     assert!(!v.production_eligible);
     assert!(v.transition.is_none());
     assert_eq!(v.verification_policy, "production_signed");
-    assert_eq!(v.reentry_requirements.len(), 4);
+    // (test clock (a)) five, the fifth pending too: no frontier source is set on this card (fail closed)
+    assert_eq!(v.reentry_requirements.len(), 5);
     assert!(v.reentry_requirements.iter().all(|r| r.state == "pending"));
     let json = serde_json::to_value(&v).unwrap();
     assert_eq!(json["mode"], "production_ineligible");
@@ -1064,13 +1065,78 @@ fn decision(key_epoch: u64) -> crate::attest::DeviceDecision {
     }
 }
 
-/// A card disabled after one development cycle (`ProductionIneligible` at epoch 3), with `facts` set.
+/// Test clock (a): storage's test-clock frontier as a test scripts it. `stored` is the frontier inspect reads; a discard
+/// at its generation removes it when `honours` (storage's CP-019), and leaves it when not (a lost race). `None` stored
+/// with `reachable` false is storage down.
+struct FakeFrontiers {
+    stored: Mutex<Option<FrontierInspect>>,
+    honours: bool,
+    reachable: bool,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeFrontiers {
+    fn new(stored: FrontierInspect, honours: bool) -> Arc<Self> {
+        Arc::new(Self {
+            stored: Mutex::new(Some(stored)),
+            honours,
+            reachable: true,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+    fn down() -> Arc<Self> {
+        Arc::new(Self {
+            stored: Mutex::new(None),
+            honours: false,
+            reachable: false,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl test_clock::FrontierSource for FakeFrontiers {
+    fn inspect(&self) -> Option<FrontierInspect> {
+        self.calls.lock().unwrap().push("inspect".into());
+        if !self.reachable {
+            return None;
+        }
+        *self.stored.lock().unwrap()
+    }
+    fn discard(&self, expected_generation: u64) -> Option<test_clock::Discard> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("discard {expected_generation}"));
+        if !self.reachable {
+            return None;
+        }
+        let mut s = self.stored.lock().unwrap();
+        match *s {
+            Some(FrontierInspect::TestClock { generation })
+                if generation == expected_generation && self.honours =>
+            {
+                *s = Some(FrontierInspect::Absent);
+                Some(test_clock::Discard::Discarded)
+            }
+            Some(FrontierInspect::Absent) => Some(test_clock::Discard::Absent),
+            _ => Some(test_clock::Discard::Kept),
+        }
+    }
+}
+
+/// A card disabled after one development cycle (`ProductionIneligible` at epoch 3), with `facts` set and a frontier
+/// source answering that the test clock was never used (no frontier).
 fn disabled_card(tag: &str, facts: FakeFacts) -> (TmpDir, DevCard) {
     let d = tmp(tag);
     let c = dev_card(&d.0, true);
     c.dev.enable(ROOT, &request(Some("area"))).unwrap();
     c.dev.disable(ROOT, "done").unwrap();
     c.dev.set_requalification_facts(Arc::new(facts));
+    c.dev
+        .set_test_clock_frontiers(FakeFrontiers::new(FrontierInspect::Absent, true));
     (d, c)
 }
 
@@ -1138,6 +1204,7 @@ fn a_requalification_without_an_mk_rotation_is_refused_and_says_so() {
             ("unsigned_artifacts_removed", "met"),
             ("credentials_rotated", "pending"),
             ("fresh_admission", "met"),
+            ("test_clock_frontiers_discarded", "met"),
         ]
     );
     let json = serde_json::to_value(&v).unwrap();
@@ -1148,7 +1215,8 @@ fn a_requalification_without_an_mk_rotation_is_refused_and_says_so() {
 }
 
 /// DENY (CT-ID-20: a flag cleared by hand never completes it): with no live facts at all every requirement but the
-/// sanitized state (the development root is gone after the disable) is named, in key order.
+/// sanitized state (the development root is gone after the disable) is named, in key order, and (test clock (a)) with
+/// no frontier source the fifth requirement last.
 #[test]
 fn a_requalification_without_live_facts_names_every_requirement() {
     let d = tmp("requalify-no-facts");
@@ -1163,6 +1231,7 @@ fn a_requalification_without_live_facts_names_every_requirement() {
             "providers_or_config_not_restored",
             "credentials_not_rotated",
             "no_fresh_admission",
+            "test_clock_frontiers_discarded",
         ])
     );
     assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
@@ -1336,6 +1405,8 @@ fn an_interrupted_requalification_stays_ineligible_and_a_retry_after_restart_rea
     assert_eq!(c.mode_frames(), modes);
     // ALLOW: the retry, with every requirement still met live, completes
     c.dev.set_requalification_facts(facts());
+    c.dev
+        .set_test_clock_frontiers(FakeFrontiers::new(FrontierInspect::Absent, true));
     assert_eq!(
         c.dev.requalify(ROOT, "re-entry"),
         Ok(state(NodeMode::Production, 3))
@@ -1348,4 +1419,149 @@ fn an_interrupted_requalification_stays_ineligible_and_a_retry_after_restart_rea
     let c = dev_card(&d.0, true);
     assert_eq!(c.dev.state(), state(NodeMode::Production, 3));
     assert!(c.dev.view().unwrap().production_eligible);
+}
+
+// ---- Test-clock slice (a): the fifth re-entry requirement `test_clock_frontiers_discarded` (nv-stx3's SEAM-17/19
+// rulings (1)-(5), SCC-op ruling (5); nv-stx5's SEAM-03 condition 5)
+
+/// A disabled card with every other requirement met (restored, MK-rotated, a fresh production admission at the rotated
+/// key epoch), and `frontiers` as storage's test-clock frontier.
+fn ready_card(tag: &str, frontiers: Arc<FakeFrontiers>) -> (TmpDir, DevCard) {
+    let d = tmp(tag);
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    c.dev.set_requalification_facts(Arc::new(FakeFacts {
+        packages: RESTORED,
+        decision: Some(decision(2)),
+    }));
+    assert_eq!(
+        c.dev.rotate_mk(ROOT, "dev exit").unwrap().key_epoch.get(),
+        2
+    );
+    c.dev.set_test_clock_frontiers(frontiers);
+    (d, c)
+}
+
+fn reentry(v: &DevelopmentModeView) -> Vec<(&'static str, &'static str)> {
+    v.reentry_requirements
+        .iter()
+        .map(|q| (q.requirement, q.state))
+        .collect()
+}
+
+/// The first four requirements met, the fifth `state`.
+fn first_four_met_and(state: &'static str) -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("verified_core_restored", "met"),
+        ("unsigned_artifacts_removed", "met"),
+        ("credentials_rotated", "met"),
+        ("fresh_admission", "met"),
+        ("test_clock_frontiers_discarded", state),
+    ]
+}
+
+/// ALLOW (ruling (2)): a card whose test clock was never used (no frontier) meets the fifth requirement at once: one
+/// inspect, no discard, and the re-entry reaches `Production`. A production frontier is the same, and never discarded.
+#[test]
+fn tclk_a_a_never_used_card_meets_the_requirement_and_reenters() {
+    for (i, stored) in [FrontierInspect::Absent, FrontierInspect::Production]
+        .into_iter()
+        .enumerate()
+    {
+        let f = FakeFrontiers::new(stored, true);
+        let (_d, c) = ready_card(&format!("tclk-never-used-{i}"), Arc::clone(&f));
+        assert_eq!(reentry(&c.dev.view().unwrap()), first_four_met_and("met"));
+        f.calls.lock().unwrap().clear();
+        assert_eq!(
+            c.dev.requalify(ROOT, "re-entry"),
+            Ok(state(NodeMode::Production, 3))
+        );
+        assert_eq!(f.calls(), ["inspect"], "{stored:?}: no discard");
+        assert!(c.dev.view().unwrap().production_eligible);
+    }
+}
+
+/// DENY (rulings (3), (5)): a test-clock frontier storage keeps (the discard lost a race, or another generation) leaves
+/// the requirement pending, and the re-entry is refused naming `test_clock_frontiers_discarded` alone, audited, the
+/// node still `ProductionIneligible`. The view lists five, the first four unchanged and met.
+#[test]
+fn tclk_a_a_test_clock_frontier_left_refuses_the_reentry_naming_the_requirement() {
+    let f = FakeFrontiers::new(FrontierInspect::TestClock { generation: 7 }, false);
+    let (_d, c) = ready_card("tclk-left", Arc::clone(&f));
+    let v = c.dev.view().unwrap();
+    assert_eq!(reentry(&v), first_four_met_and("pending"));
+    assert_eq!(f.calls(), ["inspect"], "the view never discards");
+    f.calls.lock().unwrap().clear();
+    let refused_before = audit_events(&c, DEV_MODE_REFUSED).len();
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        refused_with(&["test_clock_frontiers_discarded"])
+    );
+    // the discard ran before the evaluation, at the inspected generation, and the evaluation read again
+    assert_eq!(f.calls(), ["inspect", "discard 7", "inspect"]);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert_eq!(audit_events(&c, DEV_MODE_REFUSED).len(), refused_before + 1);
+    assert!(!c.dev.view().unwrap().production_eligible);
+}
+
+/// ALLOW (ruling (4)): the re-entry discards a test-clock frontier first, so after the discard the requirement is met
+/// and the re-entry reaches `Production`; the view of the requalified node lists five, all met.
+#[test]
+fn tclk_a_after_the_discard_the_requirement_is_met_and_the_reentry_completes() {
+    let f = FakeFrontiers::new(FrontierInspect::TestClock { generation: 7 }, true);
+    let (_d, c) = ready_card("tclk-discarded", Arc::clone(&f));
+    assert_eq!(
+        reentry(&c.dev.view().unwrap()),
+        first_four_met_and("pending")
+    );
+    f.calls.lock().unwrap().clear();
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        Ok(state(NodeMode::Production, 3))
+    );
+    assert_eq!(f.calls(), ["inspect", "discard 7", "inspect"]);
+    assert_eq!(*f.stored.lock().unwrap(), Some(FrontierInspect::Absent));
+    let v = c.dev.view().unwrap();
+    assert!(v.production_eligible);
+    assert_eq!(reentry(&v), first_four_met_and("met"));
+}
+
+/// DENY (rulings (3), (5); SCC-op (5)): storage down (no answer) and no frontier source at all are pending, and the
+/// re-entry is refused naming the requirement; nothing is written.
+#[test]
+fn tclk_a_storage_down_or_no_source_is_pending_and_refused() {
+    let f = FakeFrontiers::down();
+    let (_d, c) = ready_card("tclk-down", Arc::clone(&f));
+    assert_eq!(
+        reentry(&c.dev.view().unwrap()),
+        first_four_met_and("pending")
+    );
+    let modes = c.mode_frames();
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        refused_with(&["test_clock_frontiers_discarded"])
+    );
+    assert_eq!(c.mode_frames(), modes, "no 0x8050 record written");
+    // a card with every fact met but no frontier source (never wired) is refused the same way
+    let d = tmp("tclk-no-source");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    c.dev.set_requalification_facts(Arc::new(FakeFacts {
+        packages: RESTORED,
+        decision: Some(decision(2)),
+    }));
+    assert_eq!(
+        c.dev.rotate_mk(ROOT, "dev exit").unwrap().key_epoch.get(),
+        2
+    );
+    assert_eq!(
+        reentry(&c.dev.view().unwrap()),
+        first_four_met_and("pending")
+    );
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        refused_with(&["test_clock_frontiers_discarded"])
+    );
 }

@@ -749,6 +749,11 @@ impl Flat {
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::MgtDevmodeTestClockFrontierDiscarded(x)) => {
+                    let p = f.m("details.mgt_devmode_test_clock_frontier_discarded");
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.b(&format!("{p}node"), &x.node);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {
