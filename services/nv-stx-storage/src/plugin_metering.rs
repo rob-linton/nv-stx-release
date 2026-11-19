@@ -237,7 +237,7 @@ pub(crate) fn drain(meters: &PluginMeters) {
     );
 }
 
-#[cfg(all(test, feature = "dev-worker"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

@@ -1,5 +1,8 @@
 //! S3.4 T7 follow-up M1: storage's plugin-work producer, from the bed's `[metering]` table to a sealed checkpoint, and
 //! its boot epoch across starts.
+// the bed's `[metering]` table exists only in dev-worker builds (the parent declares this module `#[cfg(test)]`, the
+// form pools::tests' write-path scan accepts for a `tests.rs`)
+#![cfg(feature = "dev-worker")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::path::PathBuf;
