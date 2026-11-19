@@ -861,10 +861,7 @@ impl<S: ExecSource> ExecHost<S> {
     /// (`node_window::product_multi_holder` over the catalog's `holders[]` and this process's writer lease), whether or
     /// not it kept a window. `false` for a bed source. No metadata call.
     fn catalog_multi_holder(&self) -> bool {
-        let catalog = self
-            .source
-            .product_window()
-            .map(|(holders, _)| holders.len());
+        let catalog = self.source.product_holder_count();
         let lease = self.bench.as_ref().and_then(|b| b.lease());
         super::node_window::product_multi_holder(catalog, lease.as_deref())
     }
