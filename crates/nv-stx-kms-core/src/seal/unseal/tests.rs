@@ -1450,3 +1450,6 @@ fn the_store_file_holds_no_root_in_the_clear() {
         "the sealed NRK is itself sealed under the SEK"
     );
 }
+
+// U1 peer unseal (S5.7 slice 4)
+mod peer;

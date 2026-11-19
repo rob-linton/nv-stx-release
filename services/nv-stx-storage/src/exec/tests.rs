@@ -4339,7 +4339,7 @@ fn allow_2_a_burst_at_twice_the_c32_rate_never_exhausts_the_default_table() {
 #[cfg(feature = "data-path")]
 mod put_admit_gate {
     use super::*;
-    use crate::exec::put_admit::{run as run_with, zero_plugin_gate};
+    use crate::exec::put_admit::run as run_with;
     use crate::exec::spans;
     use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
     use nv_stx_extension_api::errors::ExtError;
@@ -4722,6 +4722,7 @@ mod put_admit_gate {
             gated: None,
             gate: None,
             release: None,
+            metered: false,
         };
         let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
         let book = Arc::new(ReceiptBook::with_clock(node, PKG, 1, Some(60_000), || 1_000).unwrap());
@@ -4857,6 +4858,7 @@ mod put_admit_gate {
             gated: None,
             gate: None,
             release: None,
+            metered: false,
         };
         let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
         let gate = |receipts| crate::exec::pre_publish::PrePublishGate {
@@ -4980,13 +4982,54 @@ mod put_admit_gate {
         Fixed(r, Mutex::new(Vec::new()))
     }
 
+    /// The zero-plugin host as a gate value (the extension's own; storage installs it nowhere since S2.7 3e).
+    fn zero_plugin_gate() -> Arc<dyn HookDispatcher> {
+        Arc::new(nv_stx_extension::zero_plugin::ZeroPluginHost)
+    }
+
+    /// S2.7 3e (SEAM-16 INV-EXT-79): replaces "the default gate is the zero-plugin host". A binding is creatable in
+    /// every build with the exec server, so no storage source outside its tests names the zero-plugin host: a product
+    /// start runs the binding resolver, and a bed with no development gate runs no gate. An independent oracle for the
+    /// wiring: the source text itself, not the code under test.
     #[test]
-    fn the_default_gate_is_the_zero_plugin_host_and_lets_every_put_through() {
-        // PRESERVE: a default build (no binding can exist) vetoes nothing, with or without metadata
-        let ctx = put_ctx();
-        let g = zero_plugin_gate();
-        assert_eq!(run(&*g, &ctx, &target(false)), Ok(()));
-        assert_eq!(run(&*g, &ctx, &target(true)), Ok(()));
+    fn s27_3e_no_storage_source_outside_tests_names_the_zero_plugin_host() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n != "tests") {
+                        walk(&p, out);
+                    }
+                } else if p.extension().is_some_and(|x| x == "rs")
+                    && !p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("tests"))
+                {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        assert!(
+            files.len() > 50,
+            "the walk found the sources: {}",
+            files.len()
+        );
+        let named: Vec<_> = files
+            .iter()
+            .filter(|p| {
+                let t = std::fs::read_to_string(p).unwrap();
+                t.contains("ZeroPluginHost")
+                    || t.contains("zero_plugin_gate")
+                    || t.contains("zero_plugin::")
+            })
+            .collect();
+        assert!(named.is_empty(), "{named:?}");
     }
 
     #[test]
@@ -6153,6 +6196,9 @@ mod put_admit_gate {
         assert_eq!(r, Ok(()));
         assert_eq!(read.get(), 1);
     }
+
+    // S2.7 3e: the binding resolver on the PUT, Complete and GET paths, over the real release-tree reader
+    mod resolved;
 }
 
 /// nv-stx2's card profile of 10 November 2026 (71 ms of an 82.5 ms DELETE outside every span): a DELETE's root read and
@@ -6186,6 +6232,7 @@ mod delete_spans {
             versioning: None,
             marker_generation: None,
             bypass_governance: false,
+            metered: false,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

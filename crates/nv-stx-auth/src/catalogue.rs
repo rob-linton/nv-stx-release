@@ -56,6 +56,14 @@ pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.
 /// `system.infrastructure-admin` does not hold it.
 pub const ACTION_TENANT_LIMITS_UPDATE: &str = "mgmt:tenants.limits.update";
 
+/// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
+/// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
+/// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
+/// `system.super-admin` alone, through an Active System-scope binding; the system-home root's implicit
+/// `system.infrastructure-admin` does NOT hold it: the root's single-use first grant is a separate gate, decided by
+/// storage and CP-019 in the write's own transaction, never through [`crate::rbac::system_permission`].
+pub const ACTION_SYSTEM_ROLE_BINDINGS_CREATE: &str = "mgmt:system.role_bindings.create";
+
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -171,6 +179,16 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S4.2-C, nv-stx7's ruling item 1) the request names its subject and role; no reason is ruled
+    ActionRow {
+        id: ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     ActionRow {
         id: ACTION_NAMESPACE_METRICS_GET,
         scope_kind: ScopeKind::Namespace,
@@ -201,7 +219,8 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 /// (S4.2-B) The reserved RoleId of the built-in `system.super-admin`, row 1 of the SEAM-14 §3.9 built-in role table (an
 /// existing role, not a new one): fourteen zero bytes, then `01 01`, its ID taken from its table position as
 /// `0x0103` (row 3, `system.infrastructure-admin`), `0x010B` (row 11) and `0x010D` (row 13) are (nv-stx7's SEAM-14
-/// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update`.
+/// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update` and (S4.2-C)
+/// `mgmt:system.role_bindings.create`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
@@ -271,13 +290,16 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         never_combined_with: &[],
     },
     // (S4.2-B) the tenant limits change only, for now; the role's other §3.9 areas join route by route. Management only:
-    // no data action (§3.9: management roles imply no data rights)
+    // no data action (§3.9: management roles imply no data rights). (S4.2-C) plus the System super-admin grant
     BuiltinRole {
         id: ROLE_SYSTEM_SUPER_ADMIN,
         name: "system.super-admin",
         scope_kind: ScopeKind::System,
         system_only: true,
-        actions: &[ACTION_TENANT_LIMITS_UPDATE],
+        actions: &[
+            ACTION_TENANT_LIMITS_UPDATE,
+            ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+        ],
         never_combined_with: &[],
     },
 ];

@@ -1,7 +1,7 @@
 //! `nv-stx-pdk-mcp`: thin MCP adapter for Claude Code over the same management API as `nv-stxctl` (WP-D1-15; PDE §4
 //! L72, L74; MVP §20 L1534).
 //!
-//! It serves MCP over stdio (JSON-RPC 2.0, one message per line; logs to stderr only) with 38 tools, 23 read-only and
+//! It serves MCP over stdio (JSON-RPC 2.0, one message per line; logs to stderr only) with 39 tools, 24 read-only and
 //! fifteen that write on the PDK console's `/dev/v1`: three create, start and stop a development session, eight add or
 //! update a record in one, two arm and disarm a fault on a session's card, and two reset and reseed the session's
 //! workspace on its cards, dropping the session's faults there ([`tools`]). Each runs one `nv-stxctl` verb as a child

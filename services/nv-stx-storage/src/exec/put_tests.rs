@@ -7607,6 +7607,7 @@ mod bed_rerun {
                             release: None,
                             versioning: None,
                             retention_time: None,
+                            metered: false,
                         },
                     ))
                     .expect("the Complete over the paged part commits");
@@ -8130,6 +8131,172 @@ mod bed_rerun {
                 assert!(
                     m.coded && m.descriptors == 1 && m.data == n - 2 && m.parity == 2,
                     "coded k'+2, never copied: {m:?}"
+                );
+                assert_eq!(m.get, "ok", "healthy GET: {m:?}");
+                let rows = || {
+                    let r = Mem::default();
+                    *r.rows.lock().unwrap() = mem.rows.lock().unwrap().clone();
+                    r
+                };
+                for a in 0..n {
+                    for b in a + 1..n {
+                        let (got, e) = rt.block_on(read_back(bed, rows(), KEY, len, &[a, b]));
+                        assert!(e.is_none(), "pools {a} and {b} lost: {e:?}");
+                        assert!(
+                            got == body,
+                            "pools {a} and {b} lost: {} bytes back",
+                            got.len()
+                        );
+                    }
+                }
+                for lost in [[0, 1, 2], [n - 3, n - 2, n - 1], [0, 2, n - 1]] {
+                    let (got, e) = rt.block_on(read_back(bed, rows(), KEY, len, &lost));
+                    assert!(
+                        got.is_empty(),
+                        "{lost:?} lost: {} bytes released",
+                        got.len()
+                    );
+                    let e = e.unwrap_or_else(|| panic!("{lost:?} lost: read back whole"));
+                    assert_eq!(
+                        e.into_error().code(),
+                        nv_stx_errors::io::IO_INTEGRITY_FAILURE,
+                        "{lost:?} lost"
+                    );
+                }
+            }
+
+            /// S4.12b B2 oracle (nv-stx5's, 15 November 2026; group digests per R-F) of an object `body` the route
+            /// acknowledged on `bed` as one multipart part (completed), `n` of whose pools (0..n) took the namespace's
+            /// writes: coded as `stripes` stripes of `k' + 2` (`k' = n - 2`), never copied, its part manifest `leaves`
+            /// leaf pages under an Interior root (0: one page). Each decoded StripeDescriptor (`0x25`) row carries k'
+            /// and m 2 and one fragment length (`ec_limits`' even cut: `ceil(len / (stripes x k'))`), the stripes'
+            /// data lengths add up to the part, the stored spans are the part plus `2 x stripes` fragments (`(k' + 2)
+            /// / k'` of the bytes), and the group digest is the part's own SHA-256 for one stripe and none (zero) for
+            /// several (R-F, XO ruling of 17 November 2026, option (d)), never the part's then; one directory entry per
+            /// member with one placement, member `i` of every stripe on pool `i` (so each stripe's `n` members on `n`
+            /// distinct pools); CP-014's own scan finds, on pool `i < n`, exactly the stripes' member `i` records and
+            /// nothing on the refused pools. A GET reads it back exact with every pool open and with EVERY pair of the
+            /// `n` write pools lost. DENY: three of them lost is refused `IO_INTEGRITY_FAILURE` and releases no byte.
+            fn b2_assert_route_striped(
+                rt: &tokio::runtime::Runtime,
+                bed: &crate::exec::serve::drive_tests::ec_tests::Bed,
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                body: &[u8],
+                n: usize,
+                stripes: usize,
+                leaves: usize,
+            ) {
+                use nv_stx_format::stripe::{
+                    CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor,
+                };
+                use nv_stx_metadata::records::record_directory::{
+                    ManifestPageBody, RecordDirectoryEntry, StripeDescriptorBody,
+                };
+
+                use crate::exec::audit_sealer::run_tests::Mem;
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    ec_plain_measure, on_pools, read_back,
+                };
+
+                let sha = |b: &[u8]| {
+                    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
+                        .as_ref()
+                        .to_vec()
+                };
+                let len = body.len() as u64;
+                let k = u8::try_from(n - 2).unwrap();
+                let rs = len.div_ceil(stripes as u64 * u64::from(k));
+                let ds: Vec<_> = mem
+                    .rows_of::<StripeDescriptorBody>()
+                    .iter()
+                    .map(|d| decode_stripe_descriptor(d.as_bytes()).unwrap())
+                    .collect();
+                assert_eq!(
+                    ds.len(),
+                    stripes,
+                    "one StripeDescriptor (0x25) row per stripe"
+                );
+                let mut total = 0u64;
+                let mut spans = 0u64;
+                for d in &ds {
+                    assert_eq!(
+                        (d.coding_scheme, d.k, d.m, d.members.len()),
+                        (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, 2, n),
+                        "k' = n - m, m kept"
+                    );
+                    assert_eq!(d.fragment_length, rs, "the even cut");
+                    total += d.stripe_data_length;
+                    spans += d.members.iter().map(|m| u64::from(m.span)).sum::<u64>();
+                    if stripes == 1 {
+                        assert_eq!(d.group_sha256.to_vec(), sha(body), "one stripe: the part's");
+                    } else {
+                        assert_eq!(
+                            d.group_sha256, [0u8; 32],
+                            "R-F: none for a raw stripe of several"
+                        );
+                    }
+                }
+                assert_eq!(total, len, "the stripes are the whole part");
+                assert_eq!(
+                    spans,
+                    len + 2 * stripes as u64 * rs,
+                    "k' data members and m parity of rs per stripe: (k' + 2) / k' of the part"
+                );
+                // the part's manifest: one page, or `leaves` leaf pages under its Interior root; and Complete's root
+                assert_eq!(
+                    mem.rows_of::<ManifestPageBody>().len(),
+                    if leaves == 0 { 2 } else { 2 + leaves },
+                    "the part's pages and the assembly root"
+                );
+                let entries = mem.rows_of::<RecordDirectoryEntry>();
+                assert_eq!(
+                    entries.len(),
+                    stripes * n,
+                    "k' data and m parity records per stripe, nothing else"
+                );
+                for e in &entries {
+                    let s = e.stripe.as_ref().expect("every record names its stripe");
+                    let i = s.member_index as usize;
+                    let d = ds
+                        .iter()
+                        .find(|d| d.stripe_id.to_vec() == s.stripe_id)
+                        .expect("its stripe has a descriptor");
+                    assert_eq!(e.record_id, d.members[i].record_id.to_vec(), "member {i}");
+                    assert_eq!(
+                        e.placements.len(),
+                        1,
+                        "member {i}: one placement, no copies"
+                    );
+                    assert_eq!(
+                        e.placements[0].pool_id,
+                        vec![0x90 + i as u8; 16],
+                        "member {i}'s pool"
+                    );
+                }
+                // CP-014's own scan: pool p holds member p of every stripe, nothing on a refused pool
+                let scanned = rt.block_on(on_pools(bed));
+                for (p, held) in scanned.iter().enumerate() {
+                    if p < n {
+                        let mut want: Vec<[u8; 16]> =
+                            ds.iter().map(|d| d.members[p].record_id).collect();
+                        let mut got: Vec<[u8; 16]> = held.iter().map(|r| *r.as_bytes()).collect();
+                        want.sort_unstable();
+                        got.sort_unstable();
+                        assert_eq!(got, want, "pool {p}: member {p} of every stripe");
+                    } else {
+                        assert!(
+                            held.is_empty(),
+                            "refused pool {p} took a write: {scanned:?}"
+                        );
+                    }
+                }
+                let m = rt.block_on(ec_plain_measure(bed, mem, KEY, body));
+                assert!(
+                    m.coded
+                        && m.descriptors == stripes
+                        && m.data == stripes * (n - 2)
+                        && m.parity == stripes * 2,
+                    "coded k'+2 in {stripes} stripes, never copied: {m:?}"
                 );
                 assert_eq!(m.get, "ok", "healthy GET: {m:?}");
                 let rows = || {
@@ -8692,6 +8859,7 @@ mod bed_rerun {
                         release: None,
                         versioning: None,
                         retention_time: None,
+                        metered: false,
                     },
                 ));
                 assert_eq!(
@@ -8797,6 +8965,7 @@ mod bed_rerun {
                     release: None,
                     versioning: None,
                     retention_time: None,
+                    metered: false,
                 };
                 let initiated = |mem: &crate::exec::audit_sealer::run_tests::Mem| {
                     mem.rows_of::<MultipartUpload>()
@@ -8934,30 +9103,52 @@ mod bed_rerun {
                 }
             }
 
-            /// S4.12 B1 test (4), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at 128-byte
-            /// records, so one stripe is 512 bytes). PRESERVE (Rob q125, B2 not yet built): an UploadPart of 1000
-            /// bytes, larger than one stripe (k x the record size), is never coded and never one copy:
-            /// it stays 3 full copies on pools 0, 1 and 2 (8 records, each entry with 3 placements, no descriptor and
-            /// no parity), and the completed object reads back with any 2 of those pools lost and is refused with all 3.
+            /// S4.12 B1 test (4), CONVERTED by S4.12b B2 (nv-stx5's conversion of 15 November 2026; it asserted B1's
+            /// interim rule, a part over one stripe stays 3 copies; B2 codes a part in several stripes), through the
+            /// REAL `route_put_with` ([`b1_route_part_and_complete`] at 128-byte records, so one stripe is 512 bytes).
+            /// ALLOW: an UploadPart of 1000 bytes, over one stripe and within one page (`ec_limits`: 2 stripes of 4
+            /// records of 125 bytes), is coded by its part commit as two 4+2 stripes, never copied: two `0x25` rows,
+            /// each stripe's 6 members on the 6 pools (CP-014's scan); after CompleteMultipartUpload the object reads
+            /// back exact with every pair of the six pools lost. DENY: three lost releases nothing
+            /// ([`b2_assert_route_striped`]).
             #[test]
-            fn s412_b1_a_part_larger_than_one_stripe_stays_three_copies() {
-                use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, ec_plain_measure,
-                };
-
+            fn s412b_b2_a_part_over_one_stripe_is_coded_as_two_4_plus_2_stripes() {
                 let limits = EngineLimits {
                     record_size: 128,
                     ..RECORD_PATH
                 };
-                // S4.12b A1 merge: `ec_limits` cuts several stripes within one page; `exec::ec::limits` copies a part
-                // over one stripe (k x the record size) on its own
-                assert!(
-                    1000 > 4 * limits.record_size,
-                    "harness: the part is over one stripe"
+                assert_eq!(
+                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits)
+                        .map(|l| 1000u64.div_ceil(l.record_size)),
+                    Ok(8),
+                    "harness: the part is two stripes within one page"
                 );
-                let (bed, mem, body, rt) = b1_route_part_and_complete("b1-over", limits);
-                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
-                assert_three_copies(&m, 8, "a part over one stripe, completed");
+                assert!(1000 > 4 * limits.record_size, "harness: over one stripe");
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b2-over", limits);
+                b2_assert_route_striped(&rt, &bed, &mem, &body, 6, 2, 0);
+            }
+
+            /// S4.12b B2 (part over one page, riding A2's chunk rule), through the REAL `route_put_with`
+            /// ([`b1_route_part_and_complete`] at 50-byte records): an UploadPart of 1000 bytes needs 20 records, 5
+            /// stripes, more than one page holds (at the 4 MiB default: a part over 64 MiB). Before B2 it was 3 full
+            /// copies (`MultiStripe`). ALLOW: the arm codes it as five 4+2 stripes and its part commit stages two leaf
+            /// pages (16 + 4 records) under an Interior root, each stripe's rows with the leaf of its last data record;
+            /// never copied; after CompleteMultipartUpload it reads back exact with every pair of the six pools lost.
+            /// DENY: three lost releases nothing ([`b2_assert_route_striped`]).
+            #[test]
+            fn s412b_b2_a_part_over_one_page_is_five_4_plus_2_stripes_over_two_leaf_pages() {
+                let limits = EngineLimits {
+                    record_size: 50,
+                    ..RECORD_PATH
+                };
+                assert_eq!(
+                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits)
+                        .map(|l| 1000u64.div_ceil(l.record_size)),
+                    Ok(20),
+                    "harness: 5 stripes, 20 records, over one page"
+                );
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b2-page", limits);
+                b2_assert_route_striped(&rt, &bed, &mem, &body, 6, 5, 2);
             }
 
             /// S4.12 D1 x B1, through the REAL `route_put_with` ([`b1_route_part_and_complete_on`] at the record path,
@@ -8972,37 +9163,60 @@ mod bed_rerun {
                 d1_assert_route_coded(&rt, &bed, &mem, &body, 5);
             }
 
-            /// S4.12 D1 x B1, PRESERVE (the part-size rule takes the stripe's own k'), through the REAL
-            /// `route_put_with` at 300-byte records with pool 5 past high-water: the 1000-byte part fits one 4+2 stripe
-            /// (4 x 300 >= 1000, coded on six pools) but not one 3+2 stripe (3 x 300 < 1000: `exec::ec::limits` copies
-            /// a part over k' x the record size as `MultiStripe`, B1's rule with the plan's k), so it is never coded
-            /// short of its own stripe and never one copy: 3 full copies on pools 0, 1 and 2 (4 records, each with 3
-            /// placements, no descriptor or parity), read back after Complete with any 2 of them lost and refused with
-            /// all 3.
+            /// S4.12 D1 x B1, CONVERTED by S4.12b B2 (nv-stx5's conversion; it asserted that a part over one k' stripe
+            /// stays 3 copies; B2 codes a part in several stripes of the plan's own k'), through the REAL
+            /// `route_put_with` at 300-byte records with pool 5 past high-water (five write pools). ALLOW: the
+            /// 1000-byte part is over one 3+2 stripe (3 x 300 < 1000) and within one page, so `ec_limits` with k' = 3
+            /// cuts it into 2 stripes of 3 records of 167 bytes, and its part commit codes it as two 3+2 stripes on
+            /// pools 0..5, nothing on pool 5 (CP-014's scan), never copied; after Complete it reads back with every
+            /// pair of the 5 lost. DENY: 3 of them lost releases nothing ([`b2_assert_route_striped`]).
             #[test]
-            fn s412_d1_a_part_on_five_write_pools_over_k_prime_records_is_three_copies() {
-                use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, ec_plain_measure,
-                };
+            fn s412b_b2_a_part_on_five_write_pools_over_one_k_prime_stripe_is_two_3_plus_2_stripes()
+            {
+                use nv_stx_object_io::pipeline::ec::ec_limits;
 
                 let limits = EngineLimits {
                     record_size: 300,
                     ..RECORD_PATH
                 };
-                // S4.12b A1 merge: `ec_limits` cuts several stripes within one page (a whole PUT of 1000 bytes is two
-                // 3+2 stripes); `exec::ec::limits` copies a part over one stripe (k' x the record size) on its own
-                assert!(
-                    1000 <= 4 * limits.record_size,
-                    "harness: the part fits one 4+2 stripe"
-                );
                 assert!(
                     1000 > 3 * limits.record_size,
                     "harness: the part is over one 3+2 stripe"
                 );
+                assert_eq!(
+                    ec_limits(1000, 3, &limits).map(|l| l.record_size),
+                    Ok(167),
+                    "harness: two stripes of 3 records"
+                );
                 let (bed, mem, body, rt) =
-                    b1_route_part_and_complete_on("d1-part-over", limits, &[5]);
-                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
-                assert_three_copies(&m, 4, "a part over k' records on five write pools");
+                    b1_route_part_and_complete_on("b2-d1-part", limits, &[5]);
+                b2_assert_route_striped(&rt, &bed, &mem, &body, 5, 2, 0);
+            }
+
+            /// S4.12b B2 x D1, a part over one page at a k' that does not divide 16, through the REAL `route_put_with`
+            /// at 50-byte records with pool 5 past high-water (five write pools, so 3+2): the 1000-byte part cuts into
+            /// 7 stripes of 3 records of 48 bytes, 21 records over two leaf pages (16 + 5), so stripe 5 (records
+            /// 15..18) spans the leaves and its rows commit with the second. ALLOW: coded as seven 3+2 stripes on pools
+            /// 0..5, nothing on pool 5, never copied; after Complete it reads back exact with every pair of the 5 lost.
+            /// DENY: 3 of them lost releases nothing ([`b2_assert_route_striped`]).
+            #[test]
+            fn s412b_b2_a_part_over_one_page_on_five_write_pools_is_seven_3_plus_2_stripes_spanning_its_leaves()
+             {
+                use nv_stx_object_io::pipeline::ec::ec_limits;
+
+                let limits = EngineLimits {
+                    record_size: 50,
+                    ..RECORD_PATH
+                };
+                assert_eq!(
+                    ec_limits(1000, 3, &limits)
+                        .map(|l| (l.record_size, 1000u64.div_ceil(l.record_size))),
+                    Ok((48, 21)),
+                    "harness: 7 stripes of 3, 21 records over one page"
+                );
+                let (bed, mem, body, rt) =
+                    b1_route_part_and_complete_on("b2-d1-page", limits, &[5]);
+                b2_assert_route_striped(&rt, &bed, &mem, &body, 5, 7, 2);
             }
 
             /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject
@@ -10316,6 +10530,7 @@ mod bed_rerun {
                             versioning: None,
                             marker_generation: None,
                             bypass_governance: false,
+                            metered: false,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -10440,6 +10655,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect("the DELETE commits");
@@ -10638,6 +10854,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect("the DELETE commits");
@@ -10875,6 +11092,7 @@ mod bed_rerun {
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
+                        metered: false,
                     },
                 )
                 .expect_err("the DELETE's reconcile fails");
@@ -17015,4 +17233,32 @@ fn background_tick_skips_without_a_synced_stamp() {
             "the noted namespace's sweep visits"
         );
     }
+}
+
+/// S4.3 C2 (SEAM-03 ruling R-S43C1-c): the G and D storage hands object-io's publication guard are the KMS's own
+/// retirement numbers (`nv_stx_kms_client::retire`, which the KMS's RetireKey gate reads), and, as a second oracle,
+/// the ruling's literal values (G = 3 600 s, D = 30 s); a body with no lease deadline gets no guard.
+#[test]
+fn s43c2_storage_passes_the_retire_g_and_d_to_the_publication_guard() {
+    use nv_stx_kms_client::retire;
+    use nv_stx_object_io::pipeline::lease_guard::PublicationTiming;
+    let g = super::super::put::lease_guard(Some(7)).expect("a deadline is guarded");
+    assert_eq!(
+        g.timing(),
+        PublicationTiming {
+            grace_ms: retire::PUBLISH_GRACE_MS,
+            commit_max_ms: retire::PUBLICATION_COMMIT_MAX_MS,
+        }
+    );
+    assert_eq!(
+        (g.timing().grace_ms, g.timing().commit_max_ms),
+        (3_600_000, 30_000)
+    );
+    assert_eq!(g.oldest_deadline_ns(), 7);
+    assert!(super::super::put::lease_guard(None).is_none());
+    // the guard's clock is CLOCK_BOOTTIME: it never runs backwards and is past boot
+    use nv_stx_locks::time::MonotonicClock;
+    let c = super::super::put::LeaseClock;
+    let (a, b) = (c.boottime_ns(), c.boottime_ns());
+    assert!(a > 0 && b >= a);
 }

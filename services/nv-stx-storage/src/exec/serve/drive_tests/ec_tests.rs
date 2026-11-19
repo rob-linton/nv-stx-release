@@ -1603,6 +1603,7 @@ async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
@@ -2043,6 +2044,7 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2168,6 +2170,7 @@ async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> Mo
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2287,6 +2290,7 @@ async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears()
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
+                    metered: false,
                 },
             )
         })
@@ -2526,8 +2530,20 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
 
 /// S4.4 slice 3: the S4.3 bed's mostly dead segment, sealed; CONTROL (taken before `damage`): the reclaimer proposes
 /// it. Then `damage` and one ON scrub pass. Returns the run's corrupt records, the counter, whether the segment is held,
-/// and the reclaimer's candidates over one pass under the default policy after.
-async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64, bool, usize) {
+/// and the reclaimer's candidates over one pass under the default policy after. Boxed (clippy `large_futures`: the
+/// bed's future is over 16 KiB).
+fn scrub_after<'a>(tag: &'a str, damage: impl FnOnce(&MostlyDead) + 'a) -> ScrubAfter<'a> {
+    Box::pin(scrub_after_unboxed(tag, damage))
+}
+
+/// [`scrub_after`]'s boxed future: (corrupt records, counter, held, candidates).
+type ScrubAfter<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (usize, u64, bool, usize)> + 'a>>;
+
+async fn scrub_after_unboxed(
+    tag: &str,
+    damage: impl FnOnce(&MostlyDead),
+) -> (usize, u64, bool, usize) {
     use super::super::scrub::Scrubber;
     use crate::exec::reclaim::Reclaimer;
     use nv_stx_cp_017_gc::compaction::CompactionPolicy;
@@ -2567,11 +2583,11 @@ async fn scrub_after(tag: &str, damage: impl FnOnce(&MostlyDead)) -> (usize, u64
 /// holds the segment, so CP-017 (which proposed it in the CONTROL) proposes 0 candidates after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
-    let got = scrub_after("s44-hdr", |m| {
+    let got = Box::pin(scrub_after("s44-hdr", |m| {
         let mut b = std::fs::read(&m.source_file).unwrap();
         b[200] ^= 0x01;
         std::fs::write(&m.source_file, b).unwrap();
-    })
+    }))
     .await;
     assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
 }
@@ -2581,7 +2597,7 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
 /// followed by zeros. Nothing is counted or held, and CP-017 still proposes the source segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durable() {
-    let (corrupt, total, held, candidates) = scrub_after("s44-undurable", |m| {
+    let (corrupt, total, held, candidates) = Box::pin(scrub_after("s44-undurable", |m| {
         for (last, len) in [(0xa1u8, 100usize), (0xa2, 4096 + 8192)] {
             let mut id = m.source.segment_id;
             id[15] = last;
@@ -2593,7 +2609,7 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
             )
             .unwrap();
         }
-    })
+    }))
     .await;
     assert_eq!(
         (corrupt, total, held),
@@ -2612,9 +2628,9 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    let got = scrub_after("s44-eio", |m| {
+    let got = Box::pin(scrub_after("s44-eio", |m| {
         failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
-    })
+    }))
     .await;
     assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
 }
@@ -2625,7 +2641,7 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
     use nv_stx_cp_014_xfs_store::failpoints;
-    let (corrupt, total, held, _) = scrub_after("s44-m2", |m| {
+    let (corrupt, total, held, _) = Box::pin(scrub_after("s44-m2", |m| {
         flip_record_byte(&m.source_file, &m.objects[3].1[0]);
         let path = m.source_file.clone();
         failpoints::before_scrub_recheck(m.source.segment_id, move || {
@@ -2635,7 +2651,7 @@ async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
             std::fs::write(&tmp, b).unwrap();
             std::fs::rename(&tmp, &path).unwrap();
         });
-    })
+    }))
     .await;
     assert_eq!(
         (corrupt, total, held),
@@ -4412,6 +4428,7 @@ async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() 
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
@@ -5628,10 +5645,11 @@ fn b1_etag(tag: u8) -> Vec<u8> {
     format!("\"{tag:02x}{}\"", "3d".repeat(15)).into_bytes()
 }
 
-/// S4.12 B1: an UploadPart of `body` at `key` written on `bed`, as `exec::ec::limits` routes one: coded, one 4+2 stripe
-/// of `k` records of `ceil(len / 4)` (the storage plan from home pool 0, member `i` on pool `i`); or, a part over one
-/// stripe at `record_size` (over `k x record_size`, asserted), 3 copies on pools 0, 1 and 2
-/// (`exec::ec::copy_plan`). IDs tagged `tag`, the part's generation `[0x31, tag, ..]`.
+/// S4.12 B1: an UploadPart of `body` at `key` written on `bed`, as `exec::ec::limits` routes one: coded, 4+2 stripes of
+/// `ec_limits`' even cut (S4.12b B2: one stripe, or several, within one page or over it; the storage plan from home pool
+/// 0, member `i` of every stripe on pool `i`); or copied at `record_size`, 3 copies on pools 0, 1 and 2
+/// (`exec::ec::copy_plan`, as `exec::ec::limits` copies a part the node cannot code, e.g. where only `m + 1` pools take
+/// the writes). IDs tagged `tag`, the part's generation `[0x31, tag, ..]`.
 async fn b1_write(
     bed: &Bed,
     key: &[u8],
@@ -5645,19 +5663,12 @@ async fn b1_write(
     let mut req = put_req(body.len() as u64, key);
     req.generation = InternalGenerationId::from_bytes(id16(0x31, tag)).unwrap();
     let limits = if coded {
-        ec_limits(body.len() as u64, 4, &EngineLimits::DEFAULT).expect("harness: one stripe")
+        ec_limits(body.len() as u64, 4, &EngineLimits::DEFAULT).expect("harness: a coded cut")
     } else {
-        let l = EngineLimits {
+        EngineLimits {
             record_size,
             ..EngineLimits::DEFAULT
-        };
-        // S4.12b A1 merge: `ec_limits` now cuts a body of several stripes within one page, and `exec::ec::limits`
-        // copies a part over one stripe (k x the record size) on its own
-        assert!(
-            body.len() as u64 > 4 * record_size,
-            "harness: the copied part is over one stripe"
-        );
-        l
+        }
     };
     let mut s = PutSession::begin(
         &ctx,
@@ -5707,7 +5718,8 @@ async fn b1_write(
 }
 
 /// S4.12 B1: the part commit (`multipart::commit_part`, two-sync) of `p` as part `part_number` of upload `n`, with its
-/// stripe rows (`ec`) or its copies, as `PutExec`'s part arm builds its request.
+/// stripe rows (`ec`) or its copies, as `PutExec`'s part arm builds its request. S4.12b B2: a part over one page gets
+/// one fresh leaf commit per 16 records (`[0x6C, tag, leaf, ..]`) and its kind-7 handoff ID, as the arm mints them.
 async fn b1_commit(
     md: &Mem,
     p: &B1Part,
@@ -5715,8 +5727,18 @@ async fn b1_commit(
     part_number: u16,
 ) -> Result<nv_stx_object_io::pipeline::multipart::PartOutcome, NvStxError> {
     use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, commit_part};
+    use nv_stx_object_io::pipeline::publication::chunk_count;
     let ctx = ctx();
     let tag = p.tag;
+    let leaves: Vec<CommitId> = (0..chunk_count(p.ready.receipts().len()))
+        .map(|i| {
+            let mut id = id16(0x6C, tag);
+            id[2] = u8::try_from(i).unwrap();
+            CommitId::from_bytes(id).unwrap()
+        })
+        .collect();
+    let staged_event_id =
+        (!leaves.is_empty()).then(|| OutboxEventId::from_bytes(id16(0x24, tag)).unwrap());
     let sha = *p.ready.sha256().expect("whole digest");
     let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
     let verdict = p
@@ -5732,7 +5754,7 @@ async fn b1_commit(
         audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
         outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
         handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
-        staged_event_id: None,
+        staged_event_id,
         ec: p.ready.ec(),
         copies: p.ready.copies(),
         ..publish_request_default(&ctx, &p.req, &verdict)
@@ -5745,7 +5767,7 @@ async fn b1_commit(
             part_number,
             checksum_alg: 0,
             checksum: None,
-            leaves: &[],
+            leaves: &leaves,
         },
     )
     .await
@@ -5796,6 +5818,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
             release: None,
             versioning: None,
             retention_time: None,
+            metered: false,
         },
     )
     .await
@@ -5987,8 +6010,9 @@ async fn s412_b1_aborting_a_coded_upload_leaves_no_parity_record_and_no_descript
 }
 
 /// S4.12 B1 test (3), plan review M-2 (mixed copies and coded parts). ALLOW: a multipart object of two parts, part 1
-/// coded (one 4+2 stripe of 10 MiB, member `i` on pool `i`) and part 2 over one stripe and so copied (5 records of
-/// 512 KiB, 3 copies each on pools 0, 1 and 2), completed (it reads back exact, and with pools 1 and 4 lost), then
+/// coded (one 4+2 stripe of 10 MiB, member `i` on pool `i`) and part 2 copied (5 records of 512 KiB, 3 copies each on
+/// pools 0, 1 and 2; S4.12b B2 codes a part over one stripe, so it stands for a part copied on a node where only `m + 1`
+/// pools take the writes), completed (it reads back exact, and with pools 1 and 4 lost), then
 /// deleted through the exec DELETE arm's commit (`serve::delete_commit`). The removed version is its upload's
 /// completion (it owns no record), so CP-017's upload-level gate retires the parts no live completion references, part
 /// by part ([`b1_gate`]); then the product reclaimer's passes. CP-014's own scan finds no record of either part on any
@@ -6015,7 +6039,8 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
     b1_commit(&md, &coded, 2, 1)
         .await
         .expect("the coded part commits");
-    // 2.5 MiB in 512 KiB records: 5 records, over one stripe (4 x 512 KiB); one batch, its own segment on each pool
+    // 2.5 MiB in 512 KiB records: 5 records, copied (S4.12b B2: as on a node where only m + 1 pools take the writes);
+    // one batch, its own segment on each pool
     let copied_body = body_of(5 << 19);
     let copied = b1_write(&bed, key, &copied_body, false, 1 << 19, 0xC5).await;
     b1_commit(&md, &copied, 2, 2)
@@ -6076,6 +6101,7 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
+                metered: false,
             },
         )
     })
@@ -9701,4 +9727,788 @@ async fn s412_d1_a1_five_write_pools_cut_16_mib_plus_1_into_two_3_plus_2_stripes
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412_d1_a1_four_write_pools_cut_16_mib_plus_1_into_three_2_plus_2_stripes() {
     d1_multi_stripe("d1-a1-four", &[4, 5], 2, 3).await;
+}
+
+// ---- S4.12b B2: every multipart part is coded, in several 4+2 stripes, within one page or over it (its leaf pages) ----
+// nv-stx5's B2 tests of 15 November 2026 (6ea8a1691a), group digests per R-F, plus the page-crossing cases on A2's rule
+
+/// [`M3_SEGMENT`]'s rule for the page-crossing reclaim cases, whose 64 MiB + 1 part's records are 3355444 bytes (over
+/// `M3_SEGMENT`, which a record must fit): every record of those tests (2 MiB + 1 to about 3.2 MiB) fits, and no two
+/// fit together, so each segment holds one record and a dead record's segment no live neighbour.
+const B2_SEGMENT: u64 = 4 << 20;
+
+/// S4.12b B2: each stripe of the coded part `p`, from its own session's rows: its ID and its members (data `j × 4..`,
+/// then its parity), in object order.
+fn b2_stripes(p: &B1Part) -> Vec<([u8; 16], Vec<RecordId>)> {
+    let rows = p.ready.ec().expect("harness: a coded part");
+    rows.stripes()
+        .iter()
+        .enumerate()
+        .map(|(j, s)| {
+            let members = p.ready.receipts()[j * 4..j * 4 + 4]
+                .iter()
+                .chain(s.parity())
+                .map(|r| r.record_id)
+                .collect();
+            (*s.stripe_id().as_bytes(), members)
+        })
+        .collect()
+}
+
+/// S4.12b B2 oracle of the committed coded part `p` of `body` on `bed` and `md`: `stripes` 4+2 stripes of the even cut,
+/// never copied; each stripe's committed StripeDescriptor `0x25` row decodes to k 4, m 2, its own data length, and names
+/// its 6 members in order; its group digest is the part's own SHA-256 (the test's) for one stripe and none (zero) for a
+/// raw stripe of several (R-F, XO ruling of 17 November 2026, option (d)), never the part's then; every member's
+/// RecordDirectory entry names its stripe and member and has one placement, member `i` on pool `i`; and CP-014's own scan
+/// finds member `i` of every stripe on pool `i` and on no other pool, so each stripe's 6 members sit on 6 distinct pools.
+async fn b2_assert_part_striped(bed: &Bed, md: &Mem, p: &B1Part, body: &[u8], stripes: usize) {
+    let len = body.len();
+    let rs = usize::try_from(
+        ec_limits(len as u64, 4, &EngineLimits::DEFAULT)
+            .unwrap()
+            .record_size,
+    )
+    .unwrap();
+    assert_eq!(len.div_ceil(rs), stripes * 4, "the even cut: n x k records");
+    assert!(p.ready.copies().is_none(), "never copied");
+    let ours = b2_stripes(p);
+    assert_eq!(ours.len(), stripes, "{stripes} stripes");
+    let descriptors: Vec<_> = md
+        .rows_of::<StripeDescriptorBody>()
+        .iter()
+        .map(|d| decode_stripe_descriptor(d.as_bytes()).unwrap())
+        .collect();
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    let scanned = on_pools(bed).await;
+    let whole = sha256_of(body);
+    for (j, (id, members)) in ours.iter().enumerate() {
+        let d = descriptors
+            .iter()
+            .find(|d| d.stripe_id == *id)
+            .unwrap_or_else(|| panic!("stripe {j}'s 0x25 row committed with its part"));
+        assert_eq!(
+            (d.coding_scheme, d.k, d.m, d.members.len()),
+            (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, 4, 2, 6),
+            "stripe {j}"
+        );
+        assert_eq!(d.fragment_length, rs as u64, "stripe {j}");
+        let (a, b) = (j * 4 * rs, ((j + 1) * 4 * rs).min(len));
+        assert_eq!(d.stripe_data_length, (b - a) as u64, "stripe {j}");
+        if stripes == 1 {
+            assert_eq!(d.group_sha256, whole, "one stripe: the part's digest");
+        } else {
+            assert_eq!(d.group_sha256, [0u8; 32], "stripe {j}: no group digest");
+        }
+        for (i, r) in members.iter().enumerate() {
+            assert_eq!(
+                d.members[i].record_id,
+                *r.as_bytes(),
+                "stripe {j} member {i}"
+            );
+            let e = entries
+                .iter()
+                .find(|e| e.record_id == r.as_bytes())
+                .unwrap_or_else(|| panic!("stripe {j} member {i}: committed with its part"));
+            let named = e.stripe.as_ref().expect("names its stripe");
+            assert_eq!(
+                (named.stripe_id.as_slice(), named.member_index),
+                (&id[..], u32::try_from(i).unwrap()),
+                "stripe {j} member {i}"
+            );
+            assert_eq!(e.placements.len(), 1, "stripe {j} member {i}: no copies");
+            assert_eq!(
+                e.placements[0].pool_id,
+                vec![0x90 + u8::try_from(i).unwrap(); 16],
+                "stripe {j} member {i}'s pool"
+            );
+            let on: Vec<usize> = (0..scanned.len())
+                .filter(|q| scanned[*q].contains(r))
+                .collect();
+            assert_eq!(on, vec![i], "stripe {j} member {i}: CP-014's scan");
+        }
+    }
+}
+
+/// S4.12b B2: the stored bytes of the coded parts `parts` (data and parity, by their receipts) and the non-zero bytes
+/// on `bed`'s disks (the pseudo-random bodies and their parity, plus framing; padding and zero-ahead tails are zeros),
+/// each as a multiple of the parts' bodies: both 1.5x at 4+2 (copies would be 3.0x).
+fn b2_ratio(bed: &Bed, parts: &[&B1Part]) -> (f64, f64) {
+    let logical: u64 = parts.iter().map(|p| p.req.len).sum();
+    let stored: u64 = parts
+        .iter()
+        .flat_map(|p| {
+            p.ready.receipts().iter().chain(
+                p.ready
+                    .ec()
+                    .expect("harness: coded")
+                    .stripes()
+                    .iter()
+                    .flat_map(|s| s.parity()),
+            )
+        })
+        .map(|r| r.stored_length)
+        .sum();
+    let nonzero: u64 = bed.roots.iter().map(|r| nonzero_bytes(&r.0)).sum();
+    (
+        stored as f64 / logical as f64,
+        nonzero as f64 / logical as f64,
+    )
+}
+
+/// [`gone`] or [`kept`] for each stripe of `p` (a stripe's 6 members: member `i` on pool `i`).
+fn b2_each_stripe(pools: &[Vec<RecordId>], p: &B1Part, keep: bool, what: &str) {
+    for (j, (_, members)) in b2_stripes(p).iter().enumerate() {
+        let what = format!("{what}, stripe {j}");
+        if keep {
+            kept(pools, members, &what);
+        } else {
+            gone(pools, members, &what);
+        }
+    }
+}
+
+/// S4.12b B2 test (1), within one page (nv-stx5's). ALLOW: a multipart upload of a 64 MiB part (4 stripes of 4 records
+/// of 4 MiB) and a 16 MiB + 1 part (2 stripes of 4 records of 2 MiB + 1, the last 2 MiB - 6), each written by the PUT
+/// session with the storage EC plan (home pool 0) and committed by its part commit: 6 StripeDescriptor `0x25` rows,
+/// every stripe's 6 members on the 6 distinct pools by CP-014's scan, one placement each (0 copies), 24 + 12 records,
+/// 1.5x the bytes by the receipts and on disk ([`b2_assert_part_striped`], [`b2_ratio`]). After
+/// CompleteMultipartUpload the 80 MiB + 1 object reads back exact, whole and across the parts' boundary and a stripe
+/// boundary, and with EVERY pair of the six pools lost (15 pairs, each stripe of both parts rebuilt). Before B2 both
+/// parts were 3 copies (over one stripe).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b2_a_64_mib_part_and_a_16_mib_plus_1_part_are_4_and_2_stripes_and_read_with_every_pair_lost()
+ {
+    let bed = bed("b2-big");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let key: &[u8] = b"b2-big";
+    b1_create(&md, key, 0x21).await;
+    let big = ec_plain_body(64 << 20, 0x0B2B_0001);
+    let odd = ec_plain_body((16 << 20) + 1, 0x0B2B_0002);
+    let p1 = b1_write(&bed, key, &big, true, 0, 0xD1).await;
+    let p2 = b1_write(&bed, key, &odd, true, 0, 0xD2).await;
+    b1_commit(&md, &p1, 0x21, 1)
+        .await
+        .expect("the 4-stripe part commits");
+    b1_commit(&md, &p2, 0x21, 2)
+        .await
+        .expect("the 2-stripe part commits");
+    assert_eq!(
+        md.rows_of::<StripeDescriptorBody>().len(),
+        6,
+        "one 0x25 row per stripe, committed with its part"
+    );
+    assert_eq!(
+        md.rows_of::<RecordDirectoryEntry>().len(),
+        24 + 12,
+        "16 + 8 data and 8 + 4 parity entries, nothing else"
+    );
+    b2_assert_part_striped(&bed, &md, &p1, &big, 4).await;
+    b2_assert_part_striped(&bed, &md, &p2, &odd, 2).await;
+    let scanned = on_pools(&bed).await;
+    for (q, held) in scanned.iter().enumerate() {
+        assert_eq!(
+            held.len(),
+            6,
+            "pool {q}: one member of each of the 6 stripes"
+        );
+    }
+    let (receipts, disk) = b2_ratio(&bed, &[&p1, &p2]);
+    assert!((1.5..1.6).contains(&receipts), "receipts: {receipts} x");
+    assert!(
+        (1.5 * 0.99..1.6).contains(&disk),
+        "non-zero on disk: {disk} x"
+    );
+    let len = b1_complete(&md, key, 0x21, &[(1, 0xD1), (2, 0xD2)]).await;
+    let whole: Vec<u8> = big.iter().chain(&odd).copied().collect();
+    assert_eq!(len, whole.len() as u64);
+    let object = put_req(len, key);
+    let engine = engine(&bed, md);
+    reads_back(&bed, &engine, &object, &whole, "the 2-part object").await;
+    let p2_rs = ((16usize << 20) + 1).div_ceil(8);
+    for range in [
+        ((64 << 20) - 4321, (64 << 20) + 5000),
+        ((64 << 20) + 4 * p2_rs - 777, (64 << 20) + 4 * p2_rs + 999),
+        ((16 << 20) - 3, (16 << 20) + 3),
+    ] {
+        let (got, e) = read(
+            &engine,
+            &object,
+            Some(range),
+            scopes_without(&bed.pools, &[]),
+        )
+        .await;
+        assert!(
+            e.is_none() && got == whole[range.0..range.1],
+            "{range:?}: {e:?}"
+        );
+    }
+    for a in 0..6 {
+        for b in a + 1..6 {
+            let (got, e) = read(&engine, &object, None, scopes_without(&bed.pools, &[a, b])).await;
+            assert!(
+                e.is_none() && got == whole,
+                "pools {a} and {b} lost: {e:?}, {} bytes",
+                got.len()
+            );
+        }
+    }
+}
+
+/// S4.12b B2 test (1b), over one page (A2's chunk rule for a part's leaf pages). ALLOW: a multipart upload of a 200 MiB
+/// part (13 stripes, 52 records of 4032985 bytes: four leaf pages of 16, 16, 16 and 4 records under an Interior root,
+/// each stripe's rows committed with its leaf) and a 10 MiB final part (one stripe, one page): 14 StripeDescriptor rows,
+/// every stripe's 6 members on the 6 distinct pools by CP-014's scan, one placement each (0 copies), 84 records, 1.5x
+/// the bytes by the receipts and on disk. After CompleteMultipartUpload the 210 MiB object reads back exact, whole,
+/// across a stripe boundary, each leaf-page boundary and the parts' boundary, healthy and with pools 1 and 4 lost, and
+/// whole with pools {0, 1}, {2, 5} and {3, 4} lost. DENY (m + 1 lost): with pools {0, 1, 2} or {3, 4, 5} lost the GET is
+/// refused `IO_INTEGRITY_FAILURE` with 0 bytes. Before B2 the 200 MiB part was 3 copies (3.0x).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b2_a_200_mib_part_over_four_leaf_pages_is_13_4_2_stripes_and_reads_with_two_pools_lost()
+ {
+    use nv_stx_metadata::records::record_directory::ManifestPageBody;
+    const BIG: usize = 200 << 20;
+    let bed = bed("b2-200");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let key: &[u8] = b"b2-200";
+    b1_create(&md, key, 0x26).await;
+    let big = ec_plain_body(BIG, 0x0B2B_0200);
+    let last = body();
+    let p1 = b1_write(&bed, key, &big, true, 0, 0xE1).await;
+    let p2 = b1_write(&bed, key, &last, true, 0, 0xE2).await;
+    let rs = usize::try_from(
+        ec_limits(BIG as u64, 4, &EngineLimits::DEFAULT)
+            .unwrap()
+            .record_size,
+    )
+    .unwrap();
+    assert_eq!(
+        (p1.ready.receipts().len(), rs),
+        (52, 4_032_985),
+        "harness: 13 stripes of 4 records, over one page"
+    );
+    b1_commit(&md, &p1, 0x26, 1)
+        .await
+        .expect("the 200 MiB part commits over its four leaf pages");
+    b1_commit(&md, &p2, 0x26, 2)
+        .await
+        .expect("the one-stripe final part commits");
+    assert_eq!(
+        md.rows_of::<ManifestPageBody>().len(),
+        1 + 4 + 1,
+        "part 1: an Interior root over 4 leaf pages; part 2: one page"
+    );
+    assert_eq!(md.rows_of::<StripeDescriptorBody>().len(), 14);
+    assert_eq!(
+        md.rows_of::<RecordDirectoryEntry>().len(),
+        14 * 6,
+        "52 + 4 data and 26 + 2 parity entries, nothing else"
+    );
+    b2_assert_part_striped(&bed, &md, &p1, &big, 13).await;
+    b2_assert_part_striped(&bed, &md, &p2, &last, 1).await;
+    let (receipts, disk) = b2_ratio(&bed, &[&p1, &p2]);
+    assert!((1.5..1.6).contains(&receipts), "receipts: {receipts} x");
+    assert!(
+        (1.5 * 0.99..1.6).contains(&disk),
+        "non-zero on disk: {disk} x"
+    );
+    let len = b1_complete(&md, key, 0x26, &[(1, 0xE1), (2, 0xE2)]).await;
+    let whole: Vec<u8> = big.iter().chain(&last).copied().collect();
+    assert_eq!(len, whole.len() as u64);
+    let object = put_req(len, key);
+    let engine = engine(&bed, md);
+    reads_back(&bed, &engine, &object, &whole, "the 2-part object").await;
+    for lost in [&[][..], &[1, 4]] {
+        for (what, edge) in [
+            ("stripe 0 / 1", 4 * rs),
+            ("leaf 1 / 2", 16 * rs),
+            ("leaf 2 / 3", 32 * rs),
+            ("leaf 3 / 4", 48 * rs),
+            ("part 1 / 2", BIG),
+        ] {
+            let range = (edge - 4321, edge + 5000);
+            let (got, e) = read(
+                &engine,
+                &object,
+                Some(range),
+                scopes_without(&bed.pools, lost),
+            )
+            .await;
+            assert!(
+                e.is_none() && got == whole[range.0..range.1],
+                "across {what}, pools {lost:?} lost: {e:?}"
+            );
+        }
+    }
+    for lost in [[0, 1], [2, 5], [3, 4]] {
+        let (got, e) = read(&engine, &object, None, scopes_without(&bed.pools, &lost)).await;
+        assert!(
+            e.is_none() && got == whole,
+            "pools {lost:?} lost: {e:?}, {} bytes",
+            got.len()
+        );
+    }
+    for lost in [[0, 1, 2], [3, 4, 5]] {
+        let (got, e) = read(&engine, &object, None, scopes_without(&bed.pools, &lost)).await;
+        refused(&format!("pools {lost:?} lost"), &got, e);
+    }
+}
+
+/// S4.12b B2 test (2), A3's per-stripe behaviour on a coded part (nv-stx5's). A completed object of part 1, 16 MiB + 1
+/// coded as 2 stripes, and part 2, 10 MiB coded as 1 stripe; the GET's store fails every read of the lost records
+/// ([`CountingStore`]). DENY: m + 1 = 3 members of part 1's stripe 0 lost (data 0 and 1, parity 0): a GET of the whole
+/// object, and one of a range inside that stripe, are refused `IO_INTEGRITY_FAILURE` with 0 bytes released. PRESERVE,
+/// with the same three still lost: a range inside part 1's intact stripe 1, one inside part 2, and one across their
+/// boundary read back exact, and none of them reads a lost member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b2_deny_m_plus_1_lost_in_one_stripe_of_a_part_refuses_it_and_an_intact_stripe_reads()
+{
+    let bed = bed("b2-deny");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let key: &[u8] = b"b2-deny";
+    b1_create(&md, key, 0x22).await;
+    let first = ec_plain_body((16 << 20) + 1, 0x0B2B_0003);
+    let second = body();
+    let p1 = b1_write(&bed, key, &first, true, 0, 0xD3).await;
+    let p2 = b1_write(&bed, key, &second, true, 0, 0xD4).await;
+    b1_commit(&md, &p1, 0x22, 1).await.expect("part 1 commits");
+    b1_commit(&md, &p2, 0x22, 2).await.expect("part 2 commits");
+    b2_assert_part_striped(&bed, &md, &p1, &first, 2).await;
+    b2_assert_part_striped(&bed, &md, &p2, &second, 1).await;
+    let len = b1_complete(&md, key, 0x22, &[(1, 0xD3), (2, 0xD4)]).await;
+    let whole: Vec<u8> = first.iter().chain(&second).copied().collect();
+    assert_eq!(len, whole.len() as u64);
+    let object = put_req(len, key);
+    let s0 = &b2_stripes(&p1)[0].1;
+    let lost = [s0[0], s0[1], s0[4]];
+    let (engine, store) = counting_engine(&bed, md);
+    let all = || scopes_without(&bed.pools, &[]);
+    // harness: with nothing lost the object reads back whole
+    store.take(&[]);
+    let (got, e) = read(&engine, &object, None, all()).await;
+    assert!(e.is_none() && got == whole, "harness, nothing lost: {e:?}");
+    store.take(&lost);
+    let rs = ((16usize << 20) + 1).div_ceil(8);
+    let (got, e) = read(&engine, &object, None, all()).await;
+    refused("whole object, m + 1 of part 1's stripe 0 lost", &got, e);
+    let (got, e) = read(&engine, &object, Some((1000, 3 * rs)), all()).await;
+    refused("a range inside part 1's stripe 0", &got, e);
+    store.settle().await;
+    store.take(&lost);
+    let lost_set: std::collections::BTreeSet<[u8; 16]> =
+        lost.iter().map(|r| *r.as_bytes()).collect();
+    for (what, range) in [
+        ("inside part 1's stripe 1", (4 * rs + 5, 8 * rs - 9)),
+        ("inside part 2", (first.len() + 77, whole.len() - 3)),
+        (
+            "across the parts' boundary",
+            (first.len() - 4096, first.len() + 4096),
+        ),
+    ] {
+        let (got, e) = read(&engine, &object, Some(range), all()).await;
+        assert!(
+            e.is_none() && got == whole[range.0..range.1],
+            "PRESERVE {what}: {e:?}"
+        );
+        store.settle().await;
+        let read = store.take(&lost);
+        assert!(
+            read.is_disjoint(&lost_set),
+            "PRESERVE {what}: a lost member was read: {read:?}"
+        );
+    }
+}
+
+/// S4.12b B2 test (3a), plan review M-2 on multi-stripe parts within one page and over it. DENY (an aborted coded upload
+/// publishes nothing and keeps nothing): part 1 coded as 2 stripes within one page (16 MiB + 1: 8 data and 4 parity
+/// records) and part 2 as 5 stripes over one page (64 MiB + 1: 20 data records in two leaf pages, 10 parity), both
+/// committed by their part commits; then a third 2-stripe part written while the upload is aborted, before its commit.
+/// The Abort commits and the late part's commit is refused with none of its rows committed; a Complete of the aborted
+/// upload is refused and a GET of the key finds nothing. Then the product reclaimer's passes and CP-017's upload gate:
+/// part 2's staged leaves retire through the kind-7 handoff its first leaf committed (the upload is aborted, so nothing
+/// names its manifest: 30 rows, every stripe's data and parity, and its five `0x25` rows dropped), and the upload gate
+/// retires part 1 (12 rows, both stripes). CP-014's own scan then finds none of the three parts' 54 records on any pool,
+/// and all seven `0x25` rows are gone. PRESERVE, in the same passes: a live 4+2 object keeps its six records and its
+/// `0x25` row, and reads back exact with two pools lost. Falsification: a reclaim that found only a part's first stripe,
+/// or a leaf path that retired only data, would leave parity records and `0x25` rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b2_aborting_an_upload_with_multi_stripe_and_page_crossing_parts_leaves_no_parity_and_no_descriptor()
+ {
+    use crate::exec::reclaim::Reclaimer;
+    let bed = bed_sized("b2-abort", B2_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let live_body: Vec<u8> = body().iter().rev().copied().collect();
+    let (live_req, live) = put_into(&bed, &md, b"b2-live", &live_body, true, 0xF1, 0x51).await;
+    let key: &[u8] = b"b2-abort";
+    b1_create(&md, key, 0x23).await;
+    let small = ec_plain_body((16 << 20) + 1, 0x0B2B_0004);
+    let paged = ec_plain_body((64 << 20) + 1, 0x0B2B_0014);
+    let committed = b1_write(&bed, key, &small, true, 0, 0xD5).await;
+    b1_commit(&md, &committed, 0x23, 1)
+        .await
+        .expect("the 2-stripe part commits");
+    let crossing = b1_write(&bed, key, &paged, true, 0, 0xDA).await;
+    assert_eq!(
+        crossing.ready.receipts().len(),
+        20,
+        "harness: 5 stripes over one page"
+    );
+    b1_commit(&md, &crossing, 0x23, 2)
+        .await
+        .expect("the 5-stripe part commits over its two leaf pages");
+    b2_assert_part_striped(&bed, &md, &committed, &small, 2).await;
+    b2_assert_part_striped(&bed, &md, &crossing, &paged, 5).await;
+    let late = b1_write(&bed, key, &small, true, 0, 0xD6).await;
+    assert_eq!(
+        b2_stripes(&late).len(),
+        2,
+        "harness: the late part is 2 stripes"
+    );
+    b1_abort(&md, key, 0x23).await;
+    let refused_part = b1_commit(&md, &late, 0x23, 3).await;
+    assert_eq!(
+        refused_part.map(|_| ()).map_err(|e| e.code()),
+        Err(err::ERR_CONCEALED_NOT_FOUND),
+        "a part committing after the Abort is refused"
+    );
+    let descriptors = b1_descriptors(&md);
+    assert!(
+        b2_stripes(&late)
+            .iter()
+            .all(|(id, _)| !descriptors.contains(id)),
+        "the refused part committed no 0x25 row"
+    );
+    let mut want: Vec<[u8; 16]> = b2_stripes(&committed)
+        .iter()
+        .chain(&b2_stripes(&crossing))
+        .map(|(id, _)| *id)
+        .collect();
+    want.push(b1_stripe(0xF1));
+    want.sort_unstable();
+    assert_eq!(
+        descriptors, want,
+        "harness: the committed parts' seven 0x25 rows and the live object's"
+    );
+    {
+        use nv_stx_object_io::pipeline::multipart::{
+            CompleteAudit, CompleteRequest, ListedPart, complete_upload,
+        };
+        let c = ctx();
+        let etags = [b1_etag(0xD5), b1_etag(0xDA)];
+        let listed: Vec<ListedPart<'_>> = etags
+            .iter()
+            .zip(1u32..)
+            .map(|(etag, n)| ListedPart {
+                part_number: n,
+                etag,
+                checksum_alg: 0,
+                checksum: &[],
+            })
+            .collect();
+        let e = complete_upload(
+            &md,
+            &CompleteRequest {
+                expected_head: None,
+                if_none_match_any: false,
+                ctx: &c,
+                bucket: bucket(),
+                key: &ObjectKey::from_wire_bytes(key).unwrap(),
+                upload_id: b1_upload(0x23),
+                generation: InternalGenerationId::from_bytes(id16(0x75, 0x23)).unwrap(),
+                commit_id: CommitId::from_bytes(id16(0x76, 0x23)).unwrap(),
+                manifest_id: ManifestId::from_bytes(id16(0x77, 0x23)).unwrap(),
+                parts: &listed,
+                committed_at_ns: 3,
+                placement_generation: 1,
+                handoff_event_id: OutboxEventId::from_bytes(id16(0x78, 0x23)).unwrap(),
+                committed_event_id: None,
+                audit: CompleteAudit {
+                    audit_event_id: AuditEventId::from_bytes(id16(0x79, 0x23)).unwrap(),
+                    outbox_event_id: OutboxEventId::from_bytes(id16(0x7A, 0x23)).unwrap(),
+                },
+                metadata: None,
+                gated: None,
+                gate: None,
+                release: None,
+                versioning: None,
+                retention_time: None,
+                metered: false,
+            },
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(
+            e.code(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "an aborted upload completes nothing"
+        );
+    }
+    let before = on_pools(&bed).await;
+    b2_each_stripe(&before, &committed, true, "harness: the 2-stripe part");
+    b2_each_stripe(&before, &crossing, true, "harness: the page-crossing part");
+    b2_each_stripe(&before, &late, true, "harness: the late part");
+    kept(&before, &live, "harness: the live 4+2 object");
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.note(&ctx(), CAP);
+    b1_passes(&bed, &md, &reclaim, 2).await;
+    let flipped = b1_gate(&md, key, 0x23).await;
+    assert_eq!(
+        flipped,
+        Some(12),
+        "the upload gate retires part 1's 8 data and 4 parity rows (part 2's 30 retired through its kind-7 handoff)"
+    );
+    b1_passes(&bed, &md, &reclaim, 3).await;
+    let after = on_pools(&bed).await;
+    b2_each_stripe(&after, &committed, false, "the aborted 2-stripe part");
+    b2_each_stripe(&after, &crossing, false, "the aborted page-crossing part");
+    b2_each_stripe(
+        &after,
+        &late,
+        false,
+        "the aborted upload's uncommitted part",
+    );
+    kept(&after, &live, "the live 4+2 object");
+    assert_eq!(
+        b1_descriptors(&md),
+        vec![b1_stripe(0xF1)],
+        "all seven of the aborted parts' 0x25 rows are dropped; the live object's stays"
+    );
+    let engine = engine(&bed, md);
+    let (got, e) = read(
+        &engine,
+        &put_req(1, key),
+        None,
+        scopes_without(&bed.pools, &[]),
+    )
+    .await;
+    assert!(
+        got.is_empty() && e.is_some(),
+        "the aborted upload published nothing"
+    );
+    reads_back(&bed, &engine, &live_req, &live_body, "the live 4+2 object").await;
+    let (got, e) = read(
+        &engine,
+        &live_req,
+        None,
+        scopes_without(&bed.pools, &[1, 4]),
+    )
+    .await;
+    assert!(
+        e.is_none() && got == live_body,
+        "the live object, 2 pools lost: {e:?}"
+    );
+}
+
+/// S4.12b B2 test (3b), q79 C8a's PartReplaced on a page-crossing coded part. ALLOW: part 1 of an upload is committed as
+/// 5 stripes over two leaf pages (64 MiB + 1), then re-uploaded as a one-stripe 10 MiB part (its part commit replaces
+/// the row and commits the `PartReplaced` handoff). The product reclaimer's passes consume the handoffs (the replaced
+/// part's kind 7 and kind 8; no part row names its manifest): CP-014's own scan finds none of the replaced part's 30
+/// records (every stripe's data and parity) on any pool, and its five `0x25` rows are gone. PRESERVE: the replacement's
+/// 6 records and its `0x25` row stay, and a live 4+2 object's; after Complete the object is the replacement's bytes,
+/// exact with pools 0 and 5 lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b2_replacing_a_page_crossing_part_reclaims_every_stripes_parity_and_descriptor() {
+    use crate::exec::reclaim::Reclaimer;
+    let bed = bed_sized("b2-replace", B2_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let live_body: Vec<u8> = body().iter().rev().copied().collect();
+    let (live_req, live) = put_into(&bed, &md, b"b2-live", &live_body, true, 0xF2, 0x52).await;
+    let key: &[u8] = b"b2-replace";
+    b1_create(&md, key, 0x24).await;
+    let old_body = ec_plain_body((64 << 20) + 1, 0x0B2B_0005);
+    let old = b1_write(&bed, key, &old_body, true, 0, 0xD7).await;
+    b1_commit(&md, &old, 0x24, 1)
+        .await
+        .expect("the 5-stripe part commits over its two leaf pages");
+    b2_assert_part_striped(&bed, &md, &old, &old_body, 5).await;
+    let new_body = body();
+    let new = b1_write(&bed, key, &new_body, true, 0, 0xD8).await;
+    b1_commit(&md, &new, 0x24, 1)
+        .await
+        .expect("the re-upload of part 1 commits");
+    let before = on_pools(&bed).await;
+    b2_each_stripe(&before, &old, true, "harness: the replaced part");
+    b2_each_stripe(&before, &new, true, "harness: the replacement");
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.note(&ctx(), CAP);
+    b1_passes(&bed, &md, &reclaim, 4).await;
+    let after = on_pools(&bed).await;
+    b2_each_stripe(&after, &old, false, "the replaced 5-stripe part");
+    b2_each_stripe(&after, &new, true, "the replacement");
+    kept(&after, &live, "the live 4+2 object");
+    let mut want = vec![b1_stripe(0xF2), b2_stripes(&new)[0].0];
+    want.sort_unstable();
+    assert_eq!(
+        b1_descriptors(&md),
+        want,
+        "all five of the replaced part's 0x25 rows are dropped; the replacement's and the live object's stay"
+    );
+    let len = b1_complete(&md, key, 0x24, &[(1, 0xD8)]).await;
+    assert_eq!(len, new_body.len() as u64);
+    let object = put_req(len, key);
+    let engine = engine(&bed, md);
+    reads_back(
+        &bed,
+        &engine,
+        &object,
+        &new_body,
+        "the completed replacement",
+    )
+    .await;
+    let (got, e) = read(&engine, &object, None, scopes_without(&bed.pools, &[0, 5])).await;
+    assert!(
+        e.is_none() && got == new_body,
+        "the replacement, 2 pools lost: {e:?}"
+    );
+    reads_back(&bed, &engine, &live_req, &live_body, "the live 4+2 object").await;
+}
+
+/// S4.12b B2 test (mixed object, nv-stx5's). ALLOW: a completed object of three parts, a small coded part (10 MiB, one
+/// 4+2 stripe), a multi-stripe coded part (16 MiB + 1, two 4+2 stripes) and a copied part (5 records of 512 KiB, 3
+/// copies on pools 0, 1 and 2, as on a node where only `m + 1` pools take the writes), reads back exact whole, across
+/// both part boundaries, and with EVERY pair of the six pools lost. Then it is deleted through the exec DELETE arm's
+/// commit and CP-017's upload gate retires all three parts (6 + 12 + 5 = 23 rows: every stripe's data and parity, every
+/// copied record), and after the product reclaimer's passes CP-014's own scan finds none of their records on any pool
+/// and all three `0x25` rows are gone. PRESERVE: a live 4+2 object keeps its six records and its `0x25` row and reads
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b2_a_mixed_object_of_one_stripe_multi_stripe_and_copied_parts_reads_back_and_deletes_clean()
+ {
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    let bed = bed_sized("b2-mixed", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let live_body: Vec<u8> = body().iter().rev().copied().collect();
+    let (live_req, live) = put_into(&bed, &md, b"b2-live", &live_body, true, 0xF3, 0x53).await;
+    let key: &[u8] = b"b2-mixed";
+    b1_create(&md, key, 0x25).await;
+    let small_body = body();
+    let multi_body = ec_plain_body((16 << 20) + 1, 0x0B2B_0006);
+    let copied_body = ec_plain_body(5 << 19, 0x0B2B_0007);
+    let small = b1_write(&bed, key, &small_body, true, 0, 0xC1).await;
+    let multi = b1_write(&bed, key, &multi_body, true, 0, 0xC2).await;
+    let copied = b1_write(&bed, key, &copied_body, false, 1 << 19, 0xC3).await;
+    for (p, n) in [(&small, 1), (&multi, 2), (&copied, 3)] {
+        b1_commit(&md, p, 0x25, n)
+            .await
+            .unwrap_or_else(|e| panic!("part {n} commits: {e:?}"));
+    }
+    b2_assert_part_striped(&bed, &md, &small, &small_body, 1).await;
+    b2_assert_part_striped(&bed, &md, &multi, &multi_body, 2).await;
+    assert_eq!(copied.records.len(), 5, "harness: 5 copied records");
+    on_exactly(
+        &on_pools(&bed).await,
+        &copied.records,
+        &[0, 1, 2],
+        "harness: the copied part",
+    );
+    let len = b1_complete(&md, key, 0x25, &[(1, 0xC1), (2, 0xC2), (3, 0xC3)]).await;
+    let whole: Vec<u8> = small_body
+        .iter()
+        .chain(&multi_body)
+        .chain(&copied_body)
+        .copied()
+        .collect();
+    assert_eq!(len, whole.len() as u64);
+    let object = put_req(len, key);
+    {
+        let rows = Mem::default();
+        *rows.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let engine = engine(&bed, rows);
+        reads_back(&bed, &engine, &object, &whole, "the mixed object").await;
+        let (b1, b2) = (small_body.len(), small_body.len() + multi_body.len());
+        for range in [(b1 - 999, b1 + 999), (b2 - 4096, b2 + 4096)] {
+            let (got, e) = read(
+                &engine,
+                &object,
+                Some(range),
+                scopes_without(&bed.pools, &[]),
+            )
+            .await;
+            assert!(
+                e.is_none() && got == whole[range.0..range.1],
+                "across a part boundary {range:?}: {e:?}"
+            );
+        }
+        for a in 0..6 {
+            for b in a + 1..6 {
+                let (got, e) =
+                    read(&engine, &object, None, scopes_without(&bed.pools, &[a, b])).await;
+                assert!(
+                    e.is_none() && got == whole,
+                    "the mixed object, pools {a} and {b} lost: {e:?}"
+                );
+            }
+        }
+    }
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let c = ctx();
+    tokio::task::block_in_place(|| {
+        super::super::delete_commit(
+            &md,
+            &tokio::runtime::Handle::current(),
+            None,
+            &reclaim,
+            &sealer,
+            CAP,
+            &DeleteRequest {
+                ctx: &c,
+                bucket: bucket(),
+                key: &ObjectKey::from_wire_bytes(key).unwrap(),
+                generation: InternalGenerationId::from_bytes(id16(0x75, 0x25)).unwrap(),
+                commit_id: CommitId::from_bytes(id16(0x65, 0xD9)).unwrap(),
+                handoff_event_id: OutboxEventId::from_bytes(id16(0x66, 0xD9)).unwrap(),
+                now_ns: 0,
+                removed_event_id: None,
+                versioning: None,
+                marker_generation: None,
+                bypass_governance: false,
+                withdraw: &[],
+                withdraw_ids: &[],
+                withdraw_chunks: &[],
+                metered: false,
+            },
+        )
+    })
+    .expect("the DELETE commits");
+    b1_passes(&bed, &md, &reclaim, 2).await;
+    let flipped = b1_gate(&md, key, 0x25).await;
+    assert_eq!(
+        flipped,
+        Some(23),
+        "every part's records retire: 4 + 2, 8 + 4 and the copied part's 5"
+    );
+    b1_passes(&bed, &md, &reclaim, 3).await;
+    let after = on_pools(&bed).await;
+    b2_each_stripe(
+        &after,
+        &small,
+        false,
+        "the deleted object's one-stripe part",
+    );
+    b2_each_stripe(&after, &multi, false, "the deleted object's 2-stripe part");
+    on_exactly(
+        &after,
+        &copied.records,
+        &[],
+        "the deleted object's copied part",
+    );
+    kept(&after, &live, "the live 4+2 object");
+    assert_eq!(
+        b1_descriptors(&md),
+        vec![b1_stripe(0xF3)],
+        "all three of the deleted object's 0x25 rows are dropped; the live object's stays"
+    );
+    let engine = engine(&bed, md);
+    reads_back(&bed, &engine, &live_req, &live_body, "the live 4+2 object").await;
+    let (got, e) = read(&engine, &object, None, scopes_without(&bed.pools, &[])).await;
+    assert!(got.is_empty() && e.is_some(), "the deleted object is gone");
 }

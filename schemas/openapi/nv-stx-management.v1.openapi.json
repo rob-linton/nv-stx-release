@@ -831,6 +831,9 @@
           "installation": { "type": ["string", "null"] },
           "installed": { "$ref": "#/components/schemas/IntegrationFacet" },
           "integration": { "pattern": "^[a-z0-9-]{3,48}$", "type": "string" },
+          "inventory": {
+            "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/IntegrationInventory" }]
+          },
           "observed_config_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
           "ownership": { "$ref": "#/components/schemas/IntegrationFacet" },
           "qualified": { "$ref": "#/components/schemas/IntegrationFacet" },
@@ -852,7 +855,8 @@
           "blocking",
           "observed_config_generation",
           "supported_operations",
-          "failure_reasons"
+          "failure_reasons",
+          "inventory"
         ],
         "type": "object"
       },
@@ -883,6 +887,47 @@
           "source",
           "observed_boottime_ns",
           "freshness",
+          "age_ms"
+        ],
+        "type": "object"
+      },
+      "IntegrationFirmware": {
+        "additionalProperties": false,
+        "description": "One firmware item of an IntegrationInventory (S4.28 R2): nv-stx-mgmt-api `node::IntegrationFirmware`",
+        "properties": {
+          "name": { "maxLength": 64, "minLength": 1, "type": "string" },
+          "version": { "maxLength": 64, "type": ["string", "null"] }
+        },
+        "required": ["name", "version"],
+        "type": "object"
+      },
+      "IntegrationInventory": {
+        "additionalProperties": false,
+        "description": "The read-only inventory summary of an integrations[] entry (S4.28 R2, SEAM-26 §3.16 inventory.read; nvi-11-bmc): nv-stx-mgmt-api `node::IntegrationInventory`, from the adapter's last report, read without any call to the adapter or the BMC. The system's model and power state, firmware names and versions, the managers' firmware, and its age; never a serial number, UUID or MAC address. S4.28 R2b: each list is capped (the first items in the source's order), truncated says whether a cap dropped any, and firmware_total is the firmware count the source reported",
+        "properties": {
+          "age_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
+          "firmware": {
+            "items": { "$ref": "#/components/schemas/IntegrationFirmware" },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "firmware_total": { "maximum": 4294967295, "minimum": 0, "type": "integer" },
+          "manager_firmware": {
+            "items": { "$ref": "#/components/schemas/IntegrationFirmware" },
+            "maxItems": 4,
+            "type": "array"
+          },
+          "power_state": { "maxLength": 64, "type": ["string", "null"] },
+          "system_model": { "maxLength": 64, "type": ["string", "null"] },
+          "truncated": { "type": "boolean" }
+        },
+        "required": [
+          "system_model",
+          "power_state",
+          "firmware",
+          "manager_firmware",
+          "truncated",
+          "firmware_total",
           "age_ms"
         ],
         "type": "object"
@@ -1256,7 +1301,7 @@
             "type": "object"
           },
           "integrations": {
-            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1, R2): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter; nvi-11-bmc, the read-only BMC inventory adapter, whose entry carries its inventory summary), from the agent's own state only (reading never calls the adapter, DTS or the BMC); [] when none is installed, never a fabricated entry",
             "items": { "$ref": "#/components/schemas/IntegrationEntry" },
             "type": "array"
           },
@@ -2106,6 +2151,46 @@
           }
         },
         "required": ["operations"],
+        "type": "object"
+      },
+      "PluginBindingCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. No selectors, output, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "properties": {
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "release_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "settings": { "type": "object" },
+          "subscriptions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "deadline_ms": { "maximum": 30000, "minimum": 1, "type": "integer" },
+                "hook": { "pattern": "^[a-z]+(\\.[a-z-]+)+$", "type": "string" },
+                "mode": {
+                  "enum": ["sync", "streaming", "async", "job", "best-effort"],
+                  "type": "string"
+                },
+                "required": { "type": "boolean" }
+              },
+              "required": ["hook", "mode"],
+              "type": "object"
+            },
+            "maxItems": 26,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": ["installation_id", "release_digest", "subscriptions"],
+        "type": "object"
+      },
+      "PluginBindingCreated": {
+        "additionalProperties": false,
+        "description": "A plugin binding as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "properties": {
+          "binding_id": { "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+        },
+        "required": ["binding_id", "generation"],
         "type": "object"
       },
       "PrincipalRef": {
@@ -3372,6 +3457,17 @@
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
         "type": "object"
       },
+      "SystemRoleBindingCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin only; an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
+        "properties": {
+          "not_after": { "format": "date-time", "type": "string" },
+          "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "role": { "enum": ["system.super-admin"], "type": "string" }
+        },
+        "required": ["principal_id", "role"],
+        "type": "object"
+      },
       "TelemetrySinksDocument": {
         "additionalProperties": false,
         "description": "The candidate export-sink document nv-stx.telemetry-sinks.v1 (SEAM-18 §3.29; WP-D3-22 task 3, owner rulings S4-S7), validated by nv_stx_telemetry::export::sink::SinkSet::configure; the full shape is schemas/telemetry/telemetry-sinks.v1.schema.json. The S2 audit rule (an audit sink is nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone) is checked after the shape and is not expressible here",
@@ -3444,6 +3540,32 @@
           }
         },
         "required": ["schema", "sinks"],
+        "type": "object"
+      },
+      "TenantInstallationCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/plugin-installations (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.7 TenantInstallation): the admitted release to install for the tenant, by digest only (a name is never resolved), and the hooks its bindings may subscribe (1-26 distinct subscribable hook names). The release must be the one staged on the storage node. automatic_bucket_activation, when present, must be false; config is not accepted in slice 1 (the release is configless)",
+        "properties": {
+          "allowed_hooks": {
+            "items": { "pattern": "^[a-z]+(\\.[a-z-]+)+$", "type": "string" },
+            "maxItems": 26,
+            "minItems": 1,
+            "type": "array"
+          },
+          "automatic_bucket_activation": { "enum": [false], "type": "boolean" },
+          "release_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": ["release_digest", "allowed_hooks"],
+        "type": "object"
+      },
+      "TenantInstallationCreated": {
+        "additionalProperties": false,
+        "description": "A tenant installation as created (S2.7 task 3 slice 1, API-B29): its ID and generation (1), a JSON decimal string. A replay of the same request answers the same body",
+        "properties": {
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["installation_id", "generation"],
         "type": "object"
       },
       "TrustPolicyDocument": {
@@ -3774,13 +3896,29 @@
       },
       "UsageView": {
         "additionalProperties": false,
-        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
+        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. A bucket is counted since its creation only when it was created while storage's metering switch was on (S4.19 PR-A); its level is the sum of every usage shard it has. A namespace's view (scope \"namespace\") also lists owners[]: per bucket owner homed in the caller's own tenant (an owner of another tenant or the system is never listed; its buckets stay in the sums), the sum of its buckets' levels, with counted false when any of them is uncounted (the sums then a lower bound). A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
         "properties": {
           "dimensions": {
             "items": {
               "additionalProperties": false,
               "properties": {
                 "dimension": { "type": "string" },
+                "owners": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "buckets": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                      "committed": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                      "counted": { "type": "boolean" },
+                      "principal_id": { "type": "string" },
+                      "reserved": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+                    },
+                    "required": ["principal_id", "buckets", "committed", "reserved", "counted"],
+                    "type": "object"
+                  },
+                  "maxItems": 256,
+                  "type": "array"
+                },
                 "unit": { "type": "string" },
                 "usage": {
                   "additionalProperties": false,
@@ -4326,6 +4464,71 @@
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.buckets.plugin_bindings.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PluginBindingCreated" } }
+            },
+            "description": "The binding as created at generation 1"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Bind a tenant installation to a bucket (S2.7 task 3 slice 1; SEAM-16 §3.8 PluginBinding; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only. The bucket owner only: anyone else, an absent bucket or another tenant's is the concealed 404, with nothing written. The installation must be the caller's tenant's (another's is the concealed 404), Enabled and unfloored, pin the same release digest and allow every subscribed hook, else 422 MGT_FIELD_INVALID. A storage node with no staged release refuses 503 EXT_PROVIDER_MISSING. No config in slice 1 (422 MGT_FIELD_INVALID). If-Match is refused (412); Idempotency-Key is required, and a replay with the same body answers the first 201 (a different body is 409)",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.plugin_bindings.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 8192,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts": {
       "get": {
@@ -4880,7 +5083,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_usage.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Only the tenant's Active root reads it (403 AUZ_DENIED for any other principal of the tenant). The one counted dimension, logical_total_bytes, with coverage \"complete\" only when every bucket is provably counted since its creation; otherwise \"partial\", the sums a lower bound, with uncounted_buckets. No ETag: usage is server-owned",
+        "summary": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_usage.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Only the tenant's Active root reads it (403 AUZ_DENIED for any other principal of the tenant). The one counted dimension, logical_total_bytes, with coverage \"complete\" only when every bucket is provably counted since its creation; otherwise \"partial\", the sums a lower bound, with uncounted_buckets. owners[] (S4.19 PR-A): per bucket owner homed in the caller's own tenant (others concealed), the sum of its buckets' levels, counted false if any is uncounted; a namespace of more than 256 buckets is refused MD_BOUND_EXCEEDED, never truncated. No ETag: usage is server-owned",
         "x-nv-stx-action": "mgmt:namespaces.usage.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -7227,6 +7430,55 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/role-bindings": {
+      "post": {
+        "operationId": "system.role_bindings.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SystemRoleBindingCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RoleBindingView" } }
+            },
+            "description": "The binding as recorded: its ID, state active and revision 1"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Grant a system-home principal the built-in system.super-admin role at System scope (S4.2-C; SEAM-14 §3.9 row 1; SEAM-03 RoleBinding 0x06; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, a tenant's root included, is 403. Who may call it is decided inside the write's one CP-019 transaction on the System rows it locks: a super administrator (an Active System-scope system.super-admin binding; no self-grant, SEAM-14 may_grant), or the system root once, for the first super administrator, while the single-use first-grant marker is absent (403 after it; the losing one of two concurrent first grants is 409 AUZ_POLICY_CHANGED). The first grant carries no not_after. The principal must be an Active system-home principal other than the caller (404 otherwise). The binding and its T2 administrative audit event (mgt.system.role_binding_created) commit together. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:system.role_bindings.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
     "/v1/system/service-upgrades": {
       "get": {
         "operationId": "system.service_upgrades.list",
@@ -7806,6 +8058,65 @@
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/plugin-installations": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.plugin_installations.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TenantInstallationCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantInstallationCreated" } }
+            },
+            "description": "The tenant installation as created at generation 1"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Install an admitted release for a tenant (S2.7 task 3 slice 1; SEAM-16 §3.7 TenantInstallation 0x07; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only. The tenant's Active root principal only: any other caller, another tenant and a system principal are the concealed 404, with nothing written. The release must be the one staged on the storage node, else 503 EXT_PROVIDER_MISSING. automatic_bucket_activation true and config are refused 422 MGT_FIELD_INVALID in slice 1. If-Match is refused (412); Idempotency-Key is required, and a replay with the same body answers the first 201 (a different body is 409)",
+        "x-nv-stx-action": "mgmt:tenants.plugin_installations.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 4096,
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
