@@ -256,6 +256,17 @@ fn open_fds() -> Option<usize> {
         .map(|d| d.count().saturating_sub(1))
 }
 
+/// The error line of a call that failed at the fd limit again after [`XfsStore::fd_relief`] (any other error: none).
+fn fd_still(during: &'static str, e: &PfError) {
+    if crate::lane::is_fd_limit(e) {
+        tracing::error!(
+            during,
+            fds = ?open_fds(),
+            "cp-014: still at the fd limit after closing every idle lane; the call fails as an internal error (raise the unit's LimitNOFILE; storage logs the limit at start)"
+        );
+    }
+}
+
 fn poisoned_lock() -> NvStxError {
     // a panic while a lane or the lane map was held; the store fails closed rather than reuse unknown state
     NvStxError::builder(pf::PF_IO).build()
@@ -492,6 +503,15 @@ impl XfsStore {
         profile: &Tlv,
         reserved_to: u64,
     ) -> Result<Lane, PfError> {
+        // `pf.lane.create_emfile` (failpoints builds): this lane's creation fails before any I/O as its segment open
+        // does at the process's fd limit
+        #[cfg(feature = "failpoints")]
+        if crate::failpoints::hit(
+            &self.cfg.pool_id,
+            crate::failpoints::Failpoint::LaneCreateEmfile,
+        ) {
+            return Err(crate::lane::open_err(Errno::MFILE));
+        }
         // SEAM-04 INV-PF-34: the ID is drawn first, so a failing source returns before any I/O and burns no generation
         let segment_id = self.ids.segment_id()?;
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -837,7 +857,8 @@ impl XfsStore {
         // SEAM-04 INV-PF-09: the scope grants WRITE and names the writer's epoch before any byte is written
         scope.ops.check(StoreOps::WRITE)?;
         let writer_epoch = scope.writer_epoch.ok_or_else(mismatch)?;
-        let reserved_to = self.check_allocation(scope)?;
+        // the allocation descriptor's open, before any group is written: retried once at the fd limit
+        let reserved_to = self.fd_retry("write", || self.check_allocation(scope))?;
         // group record indices by lane, in first-seen order; every record is checked before any I/O
         let stream = batch.stream.map(|s| *s.as_bytes());
         let mut groups: Vec<(LaneKey, Vec<usize>)> = Vec::new();
@@ -948,12 +969,28 @@ impl XfsStore {
                 }
             };
             let mut attempt = 0u8;
+            // #3177 review M1: the fd-limit retry is this group's own. Every fd this write path opens (the lane's
+            // segment, its dup and zeroer, the O_DIRECT descriptor) is opened before the group's first byte, so a group
+            // that meets the limit has written nothing: the idle lanes are sealed and this group alone runs once more.
+            // The groups before it are durable and keep their receipts, never written twice.
+            let mut relieved = false;
             // zero-ahead's load: this group's write is in flight from its lane write through its sync
             let _busy = self.load.enter();
             // the records are written under the lane's lock; their sync is waited for after it is released, so the
             // writers that append meanwhile share the next `fdatasync` (§3.15 step 5 group commit)
             let (lane, sync, end) = loop {
-                let lane = self.lane_for(key, make)?;
+                let lane = match self.lane_for(key, make) {
+                    Ok(l) => l,
+                    Err(e) if !relieved && crate::lane::is_fd_limit(&e) => {
+                        relieved = true;
+                        self.fd_relief("write", &e);
+                        continue;
+                    }
+                    Err(e) => {
+                        fd_still("write", &e);
+                        return Err(e);
+                    }
+                };
                 let mut l = lane.lock().map_err(|_| poisoned_lock())?;
                 // S6.29 q121: this batch's hint, set under the lane's lock for this one write (the lane takes it), so
                 // a batch's records are never written under another batch's hint (SEAM-04 owner's condition 2)
@@ -968,7 +1005,27 @@ impl XfsStore {
                     Err(e) if e.code() == pf::PF_NO_CAPACITY && attempt == 0 => {
                         attempt = 1;
                         drop(l);
-                        self.replace_lane(key, &lane, || make().map(Some))?;
+                        match self.replace_lane(key, &lane, || make().map(Some)) {
+                            Ok(()) => {}
+                            // the successor's open at the fd limit: relieved once; the next turn's `lane_for` opens it.
+                            // The roll-over is granted again: a full lane the relief could not seal (another writer held
+                            // it) refuses again and rolls over, never reaching the client as PF_NO_CAPACITY
+                            Err(e) if !relieved && crate::lane::is_fd_limit(&e) => {
+                                relieved = true;
+                                attempt = 0;
+                                self.fd_relief("write", &e);
+                            }
+                            Err(e) => {
+                                fd_still("write", &e);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    // the O_DIRECT open at the fd limit, before any byte of this group: relieved once and retried
+                    Err(e) if !relieved && crate::lane::is_fd_limit(&e) => {
+                        relieved = true;
+                        drop(l);
+                        self.fd_relief("write", &e);
                     }
                     Err(e) => {
                         // SEAM-04 INV-PF-12: a lane that failed I/O is poisoned; drop it so the next call opens a
@@ -977,6 +1034,7 @@ impl XfsStore {
                             drop(l);
                             self.replace_lane(key, &lane, || Ok(None))?;
                         }
+                        fd_still("write", &e);
                         return Err(e);
                     }
                 }
@@ -1242,6 +1300,13 @@ impl XfsStore {
             Err(e) if crate::lane::is_fd_limit(&e) => e,
             r => return r,
         };
+        self.fd_relief(during, &e);
+        f().inspect_err(|e| fd_still(during, e))
+    }
+
+    /// [`Self::fd_retry`]'s relief after `e`, a failure at the fd limit: every idle lane is sealed and closed. The
+    /// caller holds no lane or map lock.
+    fn fd_relief(&self, during: &'static str, e: &PfError) {
         let before = open_fds();
         let sealed = self.seal_lanes_blocking(std::time::Duration::ZERO);
         tracing::warn!(
@@ -1252,15 +1317,6 @@ impl XfsStore {
             sealed = ?sealed.as_ref().ok(),
             "cp-014: the process is at its fd limit; its idle lanes are sealed and closed and the call runs once more"
         );
-        f().inspect_err(|e| {
-            if crate::lane::is_fd_limit(e) {
-                tracing::error!(
-                    during,
-                    fds = ?open_fds(),
-                    "cp-014: still at the fd limit after closing every idle lane; the call fails as an internal error (raise the unit's LimitNOFILE; storage logs the limit at start)"
-                );
-            }
-        })
     }
 
     /// The segment reader for `req`, after the checks every read makes before it opens a segment.
@@ -2527,9 +2583,9 @@ impl EncodedStore for XfsStore {
         scope: &StoreScope,
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
-        // an fd-limit failure is a lane's or a segment's open, before any record byte: the batch runs once more after
-        // idle lanes are closed (`fd_retry`)
-        self.fd_retry("write", || self.write_blocking(scope, batch))
+        // an fd-limit failure is a lane's or a segment's open, before any byte of its group: that group alone runs once
+        // more after idle lanes are closed (`write_blocking_any`), never the whole batch (#3177 review M1)
+        self.write_blocking(scope, batch)
     }
 
     // S6.27: the parts as they are, never joined (the trait's default would copy them into one buffer)
@@ -2538,7 +2594,7 @@ impl EncodedStore for XfsStore {
         scope: &StoreScope,
         batch: GatherBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
-        self.fd_retry("write", || self.write_gathered_blocking(scope, batch))
+        self.write_gathered_blocking(scope, batch)
     }
 
     async fn read_record<'b>(

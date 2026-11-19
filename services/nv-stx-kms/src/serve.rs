@@ -11,7 +11,16 @@
 //!                   [--svc-ca F] [--trust-domain T] [--cluster-id HEX] [--node-id HEX] [--feed-file F]
 //!                   [--verifier-members F]
 //!                   [--verifier-api ADDR --verifier-node HEX --svc-cert-chain F --svc-key-dir D]]
+//!                  [--member-id HEX --peer-cert-chain F --peer-key-file F --peer-ca F
+//!                   --peer-admission-result F --peer-members F
+//!                   [--peer-listen ADDR:PORT --peer-interface IF] [--peer-unseal true|false]
+//!                   [--peer-unseal-from ADDR:PORT --peer-unseal-from-uri URI]]
 //! ```
+//!
+//! - **`kms.peer` and U1 peer unseal** (S5.7 slice 4b, [`crate::peer`]): the listener 7461 (SEAM-12 0x0031) and the
+//!   sealed member's dial to its giver, every session admitted on both ends (SEAM-22 §3.13, INV-KMS-09). Under
+//!   `--peer-unseal true` (default false, SEAM-22 OD-KMS-05) ARR is kept after unseal, at start or by the ceremony, and
+//!   given only in an `UNSEAL_TRANSFER` to an admitted, committed member; under false nothing is held.
 //!
 //! - **Supervisor channel** (with `--agent-uid`): the launch's `NVSTX_INSTANCE_TOKEN` (64 lowercase hex digits, not
 //!   all zero) is read once at start; missing, malformed or all zero refuses the start (exit 78, one stderr line naming
@@ -86,9 +95,11 @@ use nv_stx_identity::cert;
 use nv_stx_identity::keystore;
 use nv_stx_identity::tls::kms_server_config;
 use nv_stx_kms_core::backup::export::{read_share_fds, share_arena};
-use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
+use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, SecretKind, UnsealManifest};
 use nv_stx_kms_core::seal::shamir::{SHARE_LEN, Share};
-use nv_stx_kms_core::seal::unseal::{UnsealError, open_store};
+use nv_stx_kms_core::seal::unseal::{
+    HeldArr, PeerArr, UnsealError, open_store, open_store_from_peer, open_store_keep_arr,
+};
 use nv_stx_kms_core::secret_memory::SecretSlot;
 use nv_stx_kms_core::state::{OpenOptions, Store, StoreError};
 use nv_stx_kms_proto::lease_types::Separation;
@@ -112,6 +123,7 @@ use nv_stx_config::instance_token::{INSTANCE_TOKEN_ENV, InstanceToken};
 use crate::admin::{AdminArgs, AdminState, Signer, load_signer};
 use crate::ceremony::{self, Ceremony, Unsealer};
 use crate::client_admission::{self, Admission, AdmissionArgs};
+use crate::peer::{PeerArgs, PeerState};
 use crate::refusal_line;
 use crate::session::{self, Authority, CUSTODY_DEV, Ended};
 use crate::supervisor::{
@@ -207,6 +219,8 @@ pub(crate) struct ServeArgs {
     pub(crate) admin: AdminArgs,
     /// The `kms.local` client admission inputs ([`crate::client_admission`]): all three or none.
     pub(crate) admission: AdmissionArgs,
+    /// The `kms.peer` and U1 peer unseal inputs ([`crate::peer`]): whole sets or none.
+    pub(crate) peer: PeerArgs,
 }
 
 /// What `serve`'s command line asks for.
@@ -257,7 +271,18 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
         opts.push((name, value));
     }
-    const KNOWN: [&str; 26] = [
+    const KNOWN: [&str; 37] = [
+        "member-id",
+        "peer-cert-chain",
+        "peer-key-file",
+        "peer-ca",
+        "peer-admission-result",
+        "peer-members",
+        "peer-listen",
+        "peer-interface",
+        "peer-unseal",
+        "peer-unseal-from",
+        "peer-unseal-from-uri",
         "admission-signers",
         "admission-trust-domain",
         "admission-cluster-id",
@@ -368,6 +393,25 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
                 .to_owned(),
         );
     }
+    let peer = PeerArgs {
+        member_id: one("member-id")?.map(str::to_owned),
+        cert_chain: one("peer-cert-chain")?.map(PathBuf::from),
+        key_file: one("peer-key-file")?.map(PathBuf::from),
+        ca: one("peer-ca")?.map(PathBuf::from),
+        admission_result: one("peer-admission-result")?.map(PathBuf::from),
+        members: one("peer-members")?.map(PathBuf::from),
+        listen: one("peer-listen")?.map(str::to_owned),
+        interface: one("peer-interface")?.map(str::to_owned),
+        peer_unseal: match one("peer-unseal")? {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(other) => return Err(format!("--peer-unseal {other}: expected true or false")),
+        },
+        unseal_from: one("peer-unseal-from")?.map(str::to_owned),
+        unseal_from_uri: one("peer-unseal-from-uri")?.map(str::to_owned),
+    };
+    // SEAM-22 INV-KMS-09: a partial peer set would leave peer admission half configured; refused, never defaulted
+    peer.check(share_fds.is_empty())?;
     // SEAM-22 INV-KMS-13: without shares at start the member starts sealed, and only the agent's supervisor socket
     // can bring the ceremony's shares (SEAM-22 §3.14), never an argument
     if share_fds.is_empty() && agent_uid.is_none() {
@@ -416,6 +460,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             .to_owned(),
         admin,
         admission,
+        peer,
     })
 }
 
@@ -520,6 +565,14 @@ pub(crate) struct SealedFacts {
     pub(crate) k: u8,
     /// Every officer's share `x`.
     pub(crate) officers: Vec<u8>,
+    /// The manifest's authority (the store's, checked).
+    pub(crate) authority_id: KeyAuthorityId,
+    /// The manifest's `AuthorityEpoch`.
+    pub(crate) epoch: u32,
+    /// The manifest's `RecoveryGeneration` (what a U1 `UNSEAL_REQUEST` names).
+    pub(crate) recovery_generation: u64,
+    /// The highest SEK generation the manifest escrows (what a U1 `UNSEAL_REQUEST` names).
+    pub(crate) sek_generation_known: u32,
 }
 
 /// The pre-unseal checks of a sealed start, with no share and no secret (module docs "Sealed start"): the manifest
@@ -553,9 +606,21 @@ pub(crate) fn check_sealed(state_dir: &Path, ausk_public: &[u8]) -> Result<Seale
     // SEAM-22 INV-KMS-29: a manifest whose signature does not verify against the pinned AuSK is never used
     m.verify_signatures(&pinned)
         .map_err(|e| format!("manifest refused: {}", UnsealError::Manifest(e)))?;
+    let sek_generation_known = m
+        .sek_escrows
+        .iter()
+        .filter(|e| e.secret_kind == SecretKind::Sek)
+        .filter_map(|e| e.secret_generation)
+        .map(std::num::NonZeroU32::get)
+        .max()
+        .unwrap_or(0);
     Ok(SealedFacts {
         k: m.threshold,
         officers: m.officers.iter().map(|o| o.share_x).collect(),
+        authority_id: opts.authority_id,
+        epoch: m.epoch,
+        recovery_generation: m.recovery_generation,
+        sek_generation_known,
     })
 }
 
@@ -614,26 +679,34 @@ fn open_options(m: &UnsealManifest) -> Result<OpenOptions, String> {
     ))
 }
 
-/// Opens the authority's state (module docs "The state"): the manifest's release floor, then
-/// `nv_stx_kms_core::seal::unseal::open_store` over `<state-dir>/state` with `shares`. `Err` is a refusal; it names the
-/// SEAM-22 code where one applies.
+/// Opens the authority's state (module docs "The state") under `peer_unseal = false`: [`open_authority_keep`] with
+/// nothing kept. The in-crate tests' path; `serve` and the ceremony call [`open_authority_keep`] with the policy.
+#[cfg(test)]
 pub(crate) fn open_authority(
     state_dir: &Path,
     ausk_public: &[u8],
     shares: &[Share],
     separation: Separation,
 ) -> Result<Authority, String> {
-    open_authority_classified(state_dir, ausk_public, shares, separation)
+    open_authority_keep(state_dir, ausk_public, shares, separation, false)
+        .map(|(a, _held)| a)
         .map_err(OpenRefusal::into_text)
 }
 
-/// [`open_authority`], telling a share refusal from the others (the ceremony reports which).
-pub(crate) fn open_authority_classified(
+/// Opens the authority's state (module docs "The state"): the manifest's release floor, then
+/// `nv_stx_kms_core::seal::unseal::open_store` over `<state-dir>/state` with `shares`. `Err` is a refusal; it names the
+/// SEAM-22 code where one applies, telling a share refusal from the others (the ceremony reports which).
+///
+/// Under policy `peer_unseal` (SEAM-22 OD-KMS-05 (a)), with `keep_arr`, the store opens through
+/// `open_store_keep_arr` instead and ARR stays in its locked slot as the returned [`HeldArr`], so this member can
+/// answer a U1 `UNSEAL_TRANSFER`; without it the store opens through `open_store`, unchanged, and nothing is held.
+pub(crate) fn open_authority_keep(
     state_dir: &Path,
     ausk_public: &[u8],
     shares: &[Share],
     separation: Separation,
-) -> Result<Authority, OpenRefusal> {
+    keep_arr: bool,
+) -> Result<(Authority, Option<HeldArr>), OpenRefusal> {
     let m = load_manifest(state_dir).map_err(OpenRefusal::Other)?;
     let signer = manifest_signer(&m).map_err(OpenRefusal::Other)?;
     let pinned = [PinnedKey {
@@ -642,19 +715,62 @@ pub(crate) fn open_authority_classified(
         public_key: ausk_public,
     }];
     let opts = open_options(&m).map_err(OpenRefusal::Other)?;
-    // SEAM-22 INV-KMS-06: serve opens only a store genesis created; an absent or empty one is refused, never created
-    // SEAM-22 INV-KMS-31: an arena that cannot be locked refuses unseal here (exit 78), never a pageable fallback
-    let opened = open_store(&store_dir(state_dir), &opts, &pinned, &m, shares).map_err(|e| {
+    let refusal = |e: UnsealError| {
         let text = format!("state store refused: {e}");
         match e {
             UnsealError::Shares(_) => OpenRefusal::Shares(text),
             _ => OpenRefusal::Other(text),
         }
-    })?;
+    };
+    let dir = store_dir(state_dir);
+    // SEAM-22 INV-KMS-06: serve opens only a store genesis created; an absent or empty one is refused, never created
+    // SEAM-22 INV-KMS-31: an arena that cannot be locked refuses unseal here (exit 78), never a pageable fallback
+    let (opened, held) = if keep_arr {
+        // SEAM-22 OD-KMS-05: ARR is kept (in its locked slot) only under peer_unseal = true
+        let (o, h) = open_store_keep_arr(&dir, &opts, &pinned, &m, shares).map_err(refusal)?;
+        (o, Some(h))
+    } else {
+        (
+            open_store(&dir, &opts, &pinned, &m, shares).map_err(refusal)?,
+            None,
+        )
+    };
     if !opened.rejected.is_empty() {
         tracing::warn!(rejected_x = ?opened.rejected, "unseal: shares that took part in no passing subset");
     }
-    Ok(Authority::new(opened, separation))
+    Ok((Authority::new(opened, separation), held))
+}
+
+/// U1 peer unseal, the receiving side's open (SEAM-22 §3.13-§3.14): the same manifest and pre-unseal steps as
+/// [`open_authority_keep`], then `open_store_from_peer` with the ARR and SEKs an admitted giver sent (checked there
+/// against this member's own `arr_commitment`, canary and escrows). `keep_arr` is policy `peer_unseal`. `Err` names the
+/// refusal, never a key byte.
+pub(crate) fn open_authority_from_peer(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    transfer: PeerArr,
+    separation: Separation,
+    keep_arr: bool,
+) -> Result<(Authority, Option<HeldArr>), String> {
+    let m = load_manifest(state_dir)?;
+    let signer = manifest_signer(&m)?;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    let opts = open_options(&m)?;
+    // SEAM-22 INV-KMS-14: a peer's keys open the store only when they are the authority's (commitment, canary, escrows)
+    let (opened, held) = open_store_from_peer(
+        &store_dir(state_dir),
+        &opts,
+        &pinned,
+        &m,
+        transfer,
+        keep_arr,
+    )
+    .map_err(|e| format!("state store refused: {e}"))?;
+    Ok((Authority::new(opened, separation), held))
 }
 
 /// Prepares the socket's directory (module docs) and returns the runtime directory `bind_unix` starts from.
@@ -758,8 +874,16 @@ pub(crate) struct Service {
     pub(crate) signer: Signer,
     /// The `KmsAdmin` path's feed view and replay cache, one request at a time ([`crate::admin`]).
     pub(crate) admin: Mutex<AdminState>,
-    /// What every `HELLO`'s admission decision is verified against ([`crate::client_admission`]).
+    /// What every `HELLO`'s admission decision is verified against ([`crate::client_admission`]); the `kms.peer`
+    /// sessions verify each member's decision against the same inputs ([`crate::peer`]).
     pub(crate) admission: Admission,
+    /// ARR in its locked slot, set (once, beside the authority) only when the member unsealed under policy
+    /// `peer_unseal = true` (SEAM-22 OD-KMS-05 (a)); never set under false. Only a U1 `UNSEAL_TRANSFER` reads it.
+    pub(crate) held_arr: OnceLock<HeldArr>,
+    /// The `kms.peer` inputs ([`crate::peer`]); `None` when the member takes no part in peer unseal.
+    pub(crate) peer: Option<Arc<PeerState>>,
+    /// `kms.peer` sessions being served.
+    pub(crate) peer_active: AtomicUsize,
 }
 
 impl std::fmt::Debug for Service {
@@ -772,6 +896,8 @@ impl std::fmt::Debug for Service {
             .field("client_uids", &self.client_uids)
             .field("agent_uid", &self.agent_uid)
             .field("active", &self.active.load(Ordering::Relaxed))
+            .field("arr_held", &self.held_arr.get().is_some())
+            .field("peer", &self.peer)
             .finish_non_exhaustive()
     }
 }
@@ -802,6 +928,9 @@ impl Service {
             admin: Mutex::new(AdminState::default()),
             // fail closed until [`start`] loads the configured inputs: every HELLO is refused
             admission: Admission::NotConfigured,
+            held_arr: OnceLock::new(),
+            peer: None,
+            peer_active: AtomicUsize::new(0),
         }
     }
 
@@ -826,6 +955,9 @@ impl Service {
             signer: Signer::Missing(Vec::new()),
             admin: Mutex::new(AdminState::default()),
             admission: Admission::NotConfigured,
+            held_arr: OnceLock::new(),
+            peer: None,
+            peer_active: AtomicUsize::new(0),
         }
     }
 }
@@ -904,6 +1036,8 @@ pub(crate) struct Started {
     pub(crate) svc: Arc<Service>,
     pub(crate) listener: UnixListenerHandle,
     pub(crate) supervisor: Option<Arc<SupervisorListener>>,
+    /// `kms.peer` (SEAM-12 0x0031), bound only with `--peer-listen` ([`crate::peer`]).
+    pub(crate) peer_listener: Option<std::net::TcpListener>,
 }
 
 impl std::fmt::Debug for Started {
@@ -1033,20 +1167,46 @@ pub(crate) fn start(
     if shares.len() != args.share_fds.len() {
         return Err("one share per --share-fd descriptor".to_owned());
     }
+    // SEAM-22 INV-KMS-09: the kms.peer inputs (identity, own decision, the development membership stand-in) are
+    // checked before anything is opened or bound; a product build refuses the membership file (exit 78)
+    let peer = crate::peer::load(
+        &args.peer,
+        &admission,
+        &facts,
+        crate::peer::OpenInputs {
+            state_dir: args.state_dir.clone(),
+            ausk_public: ausk_public.clone(),
+            separation: args.separation,
+        },
+    )?
+    .map(Arc::new);
+    // SEAM-22 OD-KMS-05: ARR is kept after unseal only under peer_unseal = true
+    let keep_arr = args.peer.peer_unseal;
     let authority = if args.share_fds.is_empty() {
         None
     } else {
         let decoded = decode_shares(&args.share_fds, &shares)?;
-        let a = open_authority(&args.state_dir, &ausk_public, &decoded, args.separation)?;
+        let a = open_authority_keep(
+            &args.state_dir,
+            &ausk_public,
+            &decoded,
+            args.separation,
+            keep_arr,
+        )
+        .map_err(OpenRefusal::into_text)?;
         drop(decoded);
         drop(shares);
         Some(a)
     };
     let tls = Arc::new(load_tls(&args.cert_chain, &args.key_file, &args.client_ca)?);
     let svc = match (authority, args.agent_uid) {
-        (Some(a), agent_uid) => {
+        (Some((a, held)), agent_uid) => {
             let mut s = Service::unsealed(tls, a, facts.k, args.client_uids.clone(), ids);
             s.agent_uid = agent_uid;
+            if let Some(h) = held {
+                // a fresh OnceLock: this set cannot fail
+                let _ = s.held_arr.set(h);
+            }
             s
         }
         (None, Some(agent_uid)) => {
@@ -1057,6 +1217,7 @@ pub(crate) fn start(
                     ausk_public,
                     separation: args.separation,
                     officers: facts.officers.clone(),
+                    peer_unseal: keep_arr,
                 },
             )?;
             Service::sealed(tls, ceremony, args.client_uids.clone(), agent_uid, ids)
@@ -1080,13 +1241,38 @@ pub(crate) fn start(
         }
         None => None,
     };
+    // the kms.peer listener (SEAM-12 row 0x0031), bound last (after the local sockets), only with --peer-listen
+    let peer_listener = match peer.as_ref().and_then(|p| p.listen()) {
+        Some((addr, interface)) => match crate::peer::bind_peer(addr, interface) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                let _ = fs::remove_file(listener.path());
+                if let Some(s) = &supervisor {
+                    let _ = fs::remove_file(s.path());
+                }
+                return Err(e);
+            }
+        },
+        None => None,
+    };
     let svc = Arc::new(Service {
         notifier,
         scc,
         signer,
         admission,
+        peer,
         ..svc
     });
+    if let Some(p) = &svc.peer {
+        tracing::info!(
+            member = %p.member_id(),
+            listen = ?peer_listener.as_ref().and_then(|l| l.local_addr().ok()),
+            peer_unseal = keep_arr,
+            arr_held = svc.held_arr.get().is_some(),
+            unseal_from = ?p.unseal_from(),
+            "kms.peer configured (U1 peer unseal; engine-harness evidence only, never HA)"
+        );
+    }
     match svc.authority.get() {
         Some(authority) => {
             let applied = authority.applied.lock().map_or(0, |a| *a);
@@ -1112,6 +1298,7 @@ pub(crate) fn start(
         svc,
         listener,
         supervisor,
+        peer_listener,
     })
 }
 
@@ -1216,6 +1403,7 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             svc,
             listener,
             supervisor,
+            peer_listener,
         } = match start(&args, inputs, ids, &etc_group_gid, notifier.clone(), token) {
             Ok(s) => s,
             Err(e) => {
@@ -1284,9 +1472,39 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
                 return ExitCode::from(exit::INTERNAL);
             }
         }
+        if let Some(pl) = peer_listener {
+            let peer_svc = Arc::clone(&svc);
+            let spawned = std::thread::Builder::new()
+                .name("kms-peer-accept".to_owned())
+                .spawn(move || crate::peer::accept_loop(&pl, &peer_svc));
+            if let Err(e) = spawned {
+                tracing::error!(error = %e, "the kms.peer accept thread could not start");
+                refusal_line(
+                    WHO,
+                    "internal",
+                    &format!("the kms.peer accept thread could not start: {e}"),
+                );
+                remove_sockets();
+                return ExitCode::from(exit::INTERNAL);
+            }
+        }
         // READY=1 means bound and checked, never unsealed: the STATUS= line says which
         if let Err(e) = notify_ready(&svc) {
             tracing::warn!(error = %e, "READY=1 cannot be sent");
+        }
+        // U1 peer unseal (SEAM-22 §3.14): a sealed member with --peer-unseal-from dials its giver after READY=1 (bound
+        // and checked); a refusal leaves it sealed and the officer ceremony stays possible
+        if svc.authority.get().is_none()
+            && svc.peer.as_ref().is_some_and(|p| p.unseal_from().is_some())
+        {
+            let recv_svc = Arc::clone(&svc);
+            let spawned = std::thread::Builder::new()
+                .name("kms-peer-unseal".to_owned())
+                .spawn(move || crate::peer::unseal_from_giver(&recv_svc));
+            if let Err(e) = spawned {
+                // the member stays sealed; the officer ceremony is still possible
+                tracing::error!(error = %e, "the peer unseal thread could not start; still sealed");
+            }
         }
         loop {
             match signals.next().await {

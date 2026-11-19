@@ -317,7 +317,7 @@ pub(crate) fn member_31() -> PeerMemberView {
     PeerMemberView {
         member_id: mid(0x31),
         kms_cert_spki_sha256: [0xc1; 32],
-        hardening_digest: [0xd1; 32],
+        hardening_digest: Some([0xd1; 32]),
         admission_id: [0xa1; 16],
     }
 }
@@ -349,7 +349,7 @@ impl World {
         let other = PeerMemberView {
             member_id: mid(0x32),
             kms_cert_spki_sha256: [0xc2; 32],
-            hardening_digest: [0xd2; 32],
+            hardening_digest: Some([0xd2; 32]),
             admission_id: [0xa2; 16],
         };
         World {
@@ -363,12 +363,13 @@ impl World {
                 floor: AdmissionFloorRead::Clear,
             }),
             tls_profile_verified: true,
-            presented_hardening_digest: Some(member_31().hardening_digest),
+            presented_hardening_digest: member_31().hardening_digest,
             hello: PeerHelloView {
                 authority_id: authority(0x0a),
                 epoch: 4,
                 member_id: mid(0x31),
                 trust_domain: TrustDomain::production(),
+                admission_result: vec![],
             },
             authority_id: authority(0x0a),
             epoch: 4,
@@ -513,6 +514,75 @@ fn deny_each_of_the_eight_checks_alone() {
             Err(PeerAdmissionRefusal::HardeningMismatch)
         );
     }
+}
+
+/// [`World::ok`] moved into the development trust domain `dev-a1` (this member's and the hello's).
+fn dev_world() -> World {
+    let mut w = World::ok();
+    let dev = TrustDomain::new("dev-a1").unwrap();
+    w.trust_domain = dev.clone();
+    w.hello.trust_domain = dev;
+    w
+}
+
+/// Check 8 by trust domain (SEAM-22 INV-KMS-38 / INV-KMS-27, the [PROPOSED] reading of §3.13 check 8). DENY: a
+/// production-domain peer with every other fact valid and no presented digest is refused `HardeningMismatch` (no
+/// source produces one yet: production peers stay refused). ALLOW (the paired case): the same peer in a `dev-*` domain
+/// is admitted, with or without a digest in the member's record.
+#[test]
+fn check_8_absent_digest_refused_in_prod_and_accepted_in_dev() {
+    let mut prod = World::ok();
+    prod.presented_hardening_digest = None;
+    assert_eq!(
+        check_peer_admission(&prod.facts()),
+        Err(PeerAdmissionRefusal::HardeningMismatch),
+        "prod: no presented digest"
+    );
+    // prod refuses an absent digest even when the record holds none either
+    prod.committed[0].hardening_digest = None;
+    assert_eq!(
+        check_peer_admission(&prod.facts()),
+        Err(PeerAdmissionRefusal::HardeningMismatch),
+        "prod: neither side holds a digest"
+    );
+    let admitted = Ok(PeerAdmitted {
+        member_id: mid(0x31),
+        pending_join: false,
+    });
+    let mut dev = dev_world();
+    dev.presented_hardening_digest = None;
+    assert_eq!(
+        check_peer_admission(&dev.facts()),
+        admitted,
+        "dev: no presented digest"
+    );
+    dev.committed[0].hardening_digest = None;
+    assert_eq!(
+        check_peer_admission(&dev.facts()),
+        admitted,
+        "dev: no digest in the record either"
+    );
+    // a dev peer that does present the record's digest is admitted too
+    assert_eq!(check_peer_admission(&dev_world().facts()), admitted);
+}
+
+/// DENY: in a `dev-*` domain a presented digest must still equal the member's record: another digest, or one the
+/// record does not name, is refused `HardeningMismatch`.
+#[test]
+fn check_8_dev_presented_digest_must_equal_the_record() {
+    let mut w = dev_world();
+    w.presented_hardening_digest = Some([0xd2; 32]);
+    assert_eq!(
+        check_peer_admission(&w.facts()),
+        Err(PeerAdmissionRefusal::HardeningMismatch)
+    );
+    let mut w = dev_world();
+    w.committed[0].hardening_digest = None;
+    assert_eq!(
+        check_peer_admission(&w.facts()),
+        Err(PeerAdmissionRefusal::HardeningMismatch),
+        "a digest the record does not name"
+    );
 }
 
 /// Through the session: a refused admission closes the gate, so no consensus, snapshot or unseal frame can follow;

@@ -13,9 +13,15 @@
 //!              "feed_file": "/…"?, "verifier_members": "/…"?, "verifier_api": "<ip>:<port>"?,
 //!              "verifier_node": "<32 hex>"?,
 //!              "svc_cert_chain": "/…"?, "svc_key_dir": "/…"? }?,
-//!   "admission": { "signers": "/…", "trust_domain": "…", "cluster_id": "<32 hex>" }?
+//!   "admission": { "signers": "/…", "trust_domain": "…", "cluster_id": "<32 hex>" }?,
+//!   "peer": { "member_id": "<32 hex>", "cert_chain": "/…", "key_file": "/…", "ca": "/…",
+//!             "admission_result": "/…", "members": "/…", "listen": "<ip>:<port>"?, "interface": "<ifname>"?,
+//!             "peer_unseal": bool?, "unseal_from": { "address": "<ip>:<port>", "uri": "nvstx://…" }? }?
 //! }
 //! ```
+//!
+//! `peer` holds the `kms.peer` and U1 peer unseal inputs ([`crate::peer`]), under the flag form's set rules; a partial
+//! or contradictory set is refused (78).
 //!
 //! `admission` holds the `kms.local` client admission inputs ([`crate::client_admission`]): all three keys or the
 //! section absent (then every `HELLO` is refused, never the start). `signers` names the SEAM-13 §3.15a
@@ -40,6 +46,7 @@ use serde_json::Value;
 
 use crate::admin::AdminArgs;
 use crate::client_admission::AdmissionArgs;
+use crate::peer::PeerArgs;
 use crate::serve::{CLIENT_GROUP_DEFAULT, KMS_LOCAL_DEFAULT, ServeArgs, check_uids};
 use crate::supervisor::{AGENT_GROUP_DEFAULT, SUPERVISOR_DEFAULT};
 
@@ -63,6 +70,36 @@ struct Values {
     admin: Option<AdminValues>,
     #[serde(default)]
     admission: Option<AdmissionValues>,
+    #[serde(default)]
+    peer: Option<PeerValues>,
+}
+
+/// `values.peer` ([`crate::peer`], S5.7 slice 4b): the identity set whole, then a listener, a giver, or both.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerValues {
+    member_id: String,
+    cert_chain: String,
+    key_file: String,
+    ca: String,
+    admission_result: String,
+    members: String,
+    #[serde(default)]
+    listen: Option<String>,
+    #[serde(default)]
+    interface: Option<String>,
+    #[serde(default)]
+    peer_unseal: bool,
+    #[serde(default)]
+    unseal_from: Option<UnsealFromValues>,
+}
+
+/// `values.peer.unseal_from`: the giver a sealed member dials.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnsealFromValues {
+    address: String,
+    uri: String,
 }
 
 /// `values.admission` ([`crate::client_admission`]): all three keys, or the section absent.
@@ -234,6 +271,34 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
             cluster_id: Some(a.cluster_id),
         },
     };
+    let peer = match v.peer {
+        None => PeerArgs::default(),
+        Some(p) => {
+            let (unseal_from, unseal_from_uri) = match p.unseal_from {
+                Some(u) => (Some(u.address), Some(u.uri)),
+                None => (None, None),
+            };
+            PeerArgs {
+                member_id: Some(p.member_id),
+                cert_chain: Some(abs_path("values.peer.cert_chain", &p.cert_chain)?),
+                key_file: Some(abs_path("values.peer.key_file", &p.key_file)?),
+                ca: Some(abs_path("values.peer.ca", &p.ca)?),
+                admission_result: Some(abs_path(
+                    "values.peer.admission_result",
+                    &p.admission_result,
+                )?),
+                members: Some(abs_path("values.peer.members", &p.members)?),
+                listen: p.listen,
+                interface: p.interface,
+                peer_unseal: p.peer_unseal,
+                unseal_from,
+                unseal_from_uri,
+            }
+        }
+    };
+    // SEAM-22 INV-KMS-09: the same set rules as the flag form; a `--config` start is always sealed
+    peer.check(true)
+        .map_err(|e| format!("`values.peer`: {e}"))?;
     let args = ServeArgs {
         state_dir: abs_path("values.state_dir", &v.state_dir)?,
         ausk_public: abs_path("values.ausk_public", &v.ausk_public)?,
@@ -261,6 +326,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
             .unwrap_or_else(|| AGENT_GROUP_DEFAULT.to_owned()),
         admin,
         admission,
+        peer,
     };
     Ok(args)
 }
