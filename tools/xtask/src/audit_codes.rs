@@ -115,6 +115,9 @@ pub const CODES: &[(u32, &str)] = &[
     // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
     (106, "tenants.plugin_installations.create"),
     (107, "namespaces.buckets.plugin_bindings.create"),
+    // S2.7 task 3 slice 3: the binding enable and disable (nv-stx3's SEAM-17/18 allocation of 15 November 2026)
+    (108, "namespaces.buckets.plugin_bindings.enable"),
+    (109, "namespaces.buckets.plugin_bindings.disable"),
     // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
@@ -135,6 +138,10 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S4.2-C: POST /v1/system/role-bindings (the System super-admin grant). 116-118 are held on open PR branches
+    // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
+    // the XO's number register
+    (119, "system.role_bindings.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
