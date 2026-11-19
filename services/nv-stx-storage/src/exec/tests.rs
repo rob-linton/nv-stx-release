@@ -795,8 +795,83 @@ fn preserve_a_consistent_get_is_admitted() {
         request_id: raw(REQUEST),
         route_attempt: 1,
     };
-    assert!(!fx.credits.redeem(session, a.grant.id(), what, at));
+    assert!(fx.credits.redeem(session, a.grant.id(), what, at).is_err());
     assert_eq!(fx.credits.live(at), 1);
+}
+
+/// Diagnostics only (the `ERR_RESERVE_EXHAUSTED` WARN): each credit refusal names the rule that refused and the table's
+/// occupancy, and the answer is unchanged (a refused redemption is still refused, a declined reservation still
+/// `Overload`).
+#[test]
+fn a_credit_refusal_names_its_rule_and_the_tables_occupancy() {
+    let credits = Arc::new(WorkerCredits::new(2, credits::GRANT_TTL));
+    let t0 = Instant::now();
+    let s1 = credits.open_session().unwrap();
+    let s2 = credits.open_session().unwrap();
+    let what = |class, route_attempt| GrantFor {
+        scope: ns(A),
+        class,
+        request_id: raw(REQUEST),
+        route_attempt,
+    };
+    let read = what(CreditClass::Read, 1);
+    let g = credits.reserve(s1, read, t0).unwrap();
+    let why = |r: Result<(), CreditMiss>| r.unwrap_err().why;
+    assert_eq!(
+        why(credits.redeem(s1, g.grant_id + 100, read, t0)),
+        "unknown_grant"
+    );
+    assert_eq!(
+        why(credits.redeem(s2, g.grant_id, read, t0)),
+        "other_session"
+    );
+    let wrong = credits
+        .redeem(s1, g.grant_id, what(CreditClass::Write, 1), t0)
+        .unwrap_err();
+    assert_eq!(
+        (wrong.why, wrong.grant_class),
+        ("terms.class", Some(CreditClass::Read))
+    );
+    assert_eq!(
+        why(credits.redeem(s1, g.grant_id, read, t0 + credits::GRANT_TTL)),
+        "expired"
+    );
+    // none of the refusals spent it
+    assert_eq!(credits.redeem(s1, g.grant_id, read, t0), Ok(()));
+    let again = credits.redeem(s1, g.grant_id, read, t0).unwrap_err();
+    assert_eq!(
+        (again.why, again.running, again.unused, again.capacity),
+        ("consumed", 1, 0, 2)
+    );
+    // a second reservation fills the table; a third is declined Overload, as before, named `table_full`
+    credits.reserve(s1, what(CreditClass::Read, 2), t0).unwrap();
+    let full = credits
+        .reserve(s1, what(CreditClass::Read, 3), t0)
+        .unwrap_err();
+    assert_eq!(full.decline, Decline::Overload);
+    assert_eq!(
+        (full.miss.why, full.miss.running, full.miss.unused),
+        ("table_full", 1, 1)
+    );
+    let other = credits
+        .reserve(s1, what(CreditClass::Write, 2), t0)
+        .unwrap_err();
+    assert_eq!(
+        (other.decline, other.miss.why),
+        (Decline::Overload, "key_other_terms")
+    );
+    assert_eq!(credits.miss_now("no_session", t0).why, "no_session");
+}
+
+/// SEAM-18 §3.4 (WARN only rate-limited, with a `suppressed` count): the first 32 events of a site are logged, then the
+/// 64th, 128th, 256th ..., each with the events skipped since the previous logged one.
+#[test]
+fn the_warn_gate_logs_the_first_events_then_powers_of_two_with_the_skipped_count() {
+    let gate = WarnGate::new();
+    let logged: Vec<(u64, u64)> = (0..300).filter_map(|_| gate.tick()).collect();
+    let first: Vec<(u64, u64)> = (1..=32).map(|n| (n, 0)).collect();
+    assert_eq!(logged[..32], first[..]);
+    assert_eq!(logged[32..], [(64, 31), (128, 63), (256, 127)]);
 }
 
 /// SEAM-08 L860 (T1 dry run 5): a redeemed grant is its operation's slot. It holds the slot past the grant's TTL while
@@ -2196,8 +2271,9 @@ fn ct_rpc_53_b_put_generation_match_admitted() {
         route_attempt: 1,
     };
     assert!(
-        !fx.credits
+        fx.credits
             .redeem(fx.s.session.unwrap(), a.grant.id(), what, at)
+            .is_err()
     );
 }
 
@@ -6305,7 +6381,10 @@ mod put_lock {
         };
         let unspent = r.is_err()
             && fx.s.dedupe_len() == 0
-            && fx.credits.redeem(fx.s.session.unwrap(), grant, what, at);
+            && fx
+                .credits
+                .redeem(fx.s.session.unwrap(), grant, what, at)
+                .is_ok();
         (r, events, unspent)
     }
 
