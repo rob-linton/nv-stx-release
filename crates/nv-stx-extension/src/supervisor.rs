@@ -360,10 +360,18 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.gate_configured(key, &BindingConfigOffer::default(), hook, input, deadline)
+        self.gate_configured(
+            key,
+            &BindingConfigOffer::default(),
+            None,
+            hook,
+            input,
+            deadline,
+        )
     }
 
-    /// As [`Self::gate`], on the worker for `key` launched with the binding's settings `config` (S4.23 slice 1c).
+    /// As [`Self::gate`], on the worker for `key` launched with the binding's settings `config` (S4.23 slice 1c),
+    /// charged to `charge` when given (module docs, "Plugin-work counters").
     ///
     /// # Errors
     /// As [`Self::gate`].
@@ -371,11 +379,12 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
+        charge: Option<&InvocationCharge>,
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.gate_on(key, config, None, None, hook, input, deadline)
+        self.gate_on(key, config, None, charge, hook, input, deadline)
     }
 
     /// As [`Self::gate_configured`], for the request on the object key `object`, when it names one (the failpoints'
@@ -495,7 +504,8 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
     }
 
     /// As [`Self::pre_publish`], on the worker for `key` launched with the binding's settings `config` (S2.7 3e: the
-    /// same worker, and the same settings, as the binding's `put.admit`; INV-EXT-29).
+    /// same worker, and the same settings, as the binding's `put.admit`; INV-EXT-29), charged to `charge` when given
+    /// (module docs, "Plugin-work counters").
     ///
     /// # Errors
     /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
@@ -503,18 +513,17 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         &self,
         key: &WorkerKey,
         config: &BindingConfigOffer,
+        charge: Option<&InvocationCharge>,
         hook: HookId,
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        // DESIGN (WP-D2-04 task 7, merged with main's pre-publish gate): no charge yet, so a pre-publish call is not
-        // counted until its storage caller passes an `InvocationCharge` (follow-up; module docs, "Plugin-work counters")
         self.serve(
             key,
             config,
             hook,
             Some(input.key),
-            None,
+            charge,
             deadline,
             |w, d| w.pre_publish(hook, input, d),
         )
@@ -854,8 +863,10 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
 }
 
 /// (WP-D2-04 task 7) What a kernel-minted request context charges a plugin call to: its bucket and its verified
-/// principal (the invoking principal; [`InvocationCharge`]).
-fn charge_of(ctx: &RequestContext) -> InvocationCharge {
+/// principal (the invoking principal; [`InvocationCharge`]). Public for a host's own [`HookDispatcher`] over the
+/// supervisor (storage's bound worker), so every route charges a call alike.
+#[must_use]
+pub fn charge_of(ctx: &RequestContext) -> InvocationCharge {
     InvocationCharge {
         bucket: ctx.bucket().map(|b| b.bucket),
         principal: Some(ctx.principal().principal),
