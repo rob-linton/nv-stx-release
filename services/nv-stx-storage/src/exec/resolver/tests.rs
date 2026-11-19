@@ -21,10 +21,14 @@ pub(crate) enum Answer {
 /// One launch: the slot, the key and the settings it was launched with.
 pub(crate) type Launches = Arc<Mutex<Vec<(u32, WorkerKey, Vec<u8>)>>>;
 
+/// (S3.8) The capabilities each launcher was made with, by slot, in order.
+pub(crate) type Grants = Arc<Mutex<Vec<(u32, Vec<String>)>>>;
+
 /// The test slots: each launcher measures its executable and starts an in-process worker answering `answer`.
 pub(crate) struct TestSlots {
     pub(crate) launches: Launches,
     pub(crate) answer: Answer,
+    pub(crate) grants: Grants,
 }
 
 impl SlotLaunch for TestSlots {
@@ -32,7 +36,9 @@ impl SlotLaunch for TestSlots {
         &self,
         slot: u32,
         exe: PinnedExecutable,
+        granted: Vec<String>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
+        self.grants.lock().unwrap().push((slot, granted));
         Ok(Box::new(TestLauncher {
             slot,
             exe,
@@ -123,16 +129,24 @@ impl LiveWorker for TestWorker {
 
 /// A resolver over the trees under `root`, with `n` slots from 1_000_000, launching through [`TestSlots`].
 pub(crate) fn resolver(root: &std::path::Path, n: u32, answer: Answer) -> (Resolver, Launches) {
+    let (r, launches, _) = granting(root, n, answer);
+    (r, launches)
+}
+
+/// [`resolver`], with the grants its slots' launchers were made with.
+fn granting(root: &std::path::Path, n: u32, answer: Answer) -> (Resolver, Launches, Grants) {
     let launches = Launches::default();
+    let grants = Grants::default();
     let r = Resolver::new(
         Arc::new(ReleaseTree::at(root, me())),
         Arc::new(TestSlots {
             launches: Arc::clone(&launches),
             answer,
+            grants: Arc::clone(&grants),
         }),
         1_000_000..1_000_000 + n,
     );
-    (r, launches)
+    (r, launches, grants)
 }
 
 /// The namespace the test bindings are read under (the verified scope's, `binding_gate::resolved_plans`).
@@ -373,11 +387,45 @@ fn s27_3e_slots_are_bounded_evicted_when_idle_and_reused_by_a_new_generation() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// S3.8 (SEAM-16 INV-EXT-14). ALLOW: a release requesting `state.private` and `metric.emit`, under an operator grant
+/// of `state.private` and `log.emit`, is launched with `state.private` only. DENY: with no operator grant, or a release
+/// that requests nothing, the launcher is granted nothing (every host call denied), whatever the other side names.
+#[test]
+fn s3_8_a_bound_worker_is_granted_its_requests_the_operator_grants_only() {
+    let root = scratch("grant");
+    let mut p = Plugin::new(WORKER);
+    p.manifest["extension"]["capabilities"] = serde_json::json!([
+        {"name": "state.private", "version": "1", "reason": "r"},
+        {"name": "metric.emit", "version": "1", "reason": "r"},
+    ]);
+    let requesting = p.install(&root);
+    let plain = Plugin::new(WORKER).install(&root);
+    let operator = || vec!["state.private".to_owned(), "log.emit".to_owned()];
+    // ALLOW
+    let (r, _, grants) = granting(&root, 2, Answer::Policy);
+    let r = r.with_operator_grant(operator());
+    r.bound(&bound(1, 1, requesting, None)).unwrap();
+    assert_eq!(
+        grants.lock().unwrap().as_slice(),
+        [(1_000_000, vec!["state.private".to_owned()])]
+    );
+    // DENY: no operator grant
+    let (r, _, grants) = granting(&root, 2, Answer::Policy);
+    r.bound(&bound(1, 1, requesting, None)).unwrap();
+    assert_eq!(grants.lock().unwrap().as_slice(), [(1_000_000, Vec::new())]);
+    // DENY: the release requests nothing
+    let (r, _, grants) = granting(&root, 2, Answer::Policy);
+    let r = r.with_operator_grant(operator());
+    r.bound(&bound(2, 1, plain, None)).unwrap();
+    assert_eq!(grants.lock().unwrap().as_slice(), [(1_000_000, Vec::new())]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The product resolver's slots are storage's own, at most [`MAX_WORKERS`], from the first slot uid.
 #[test]
 fn s27_3e_the_product_resolver_uses_storage_slots_only() {
     let root = scratch("product");
-    let r = Resolver::product(Arc::new(ReleaseTree::at(&root, me())));
+    let r = Resolver::product(Arc::new(ReleaseTree::at(&root, me())), Vec::new());
     let s = r.state.lock().unwrap();
     let mut free = s.free.clone();
     free.sort_unstable();

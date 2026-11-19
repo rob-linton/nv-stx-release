@@ -1473,6 +1473,35 @@ fn s44_scrub_is_off_by_default_and_refuses_a_bad_rate() {
     }
 }
 
+/// S3.8: `[plugins] capabilities`, the operator's grant to bound workers on the product binding route. Absent: none
+/// (every host call denied). ALLOW: `state.private`, `log.emit` and `metric.emit` load as given. DENY: the webhook
+/// egress (no destinations on this route), an unknown or misspelt name, a name twice, a non-list and an unknown key in
+/// the table refuse the start (exit 78), never dropped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s3_8_plugins_capabilities_are_the_operators_grant() {
+    let d = parse_t(&file(values("plugins-default"), ROLE)).expect("the default config starts");
+    assert!(d.plugin_capabilities.is_empty(), "no grant by default");
+    let mut v = values("plugins-set");
+    v["plugins"] = json!({ "capabilities": ["state.private", "log.emit", "metric.emit"] });
+    let c = parse_t(&file(v, ROLE)).expect("[plugins] loads");
+    assert_eq!(
+        c.plugin_capabilities,
+        ["state.private", "log.emit", "metric.emit"]
+    );
+    for bad in [
+        json!({ "capabilities": ["egress:https-webhook-v1"] }),
+        json!({ "capabilities": ["state.privat"] }),
+        json!({ "capabilities": ["state.private", "state.private"] }),
+        json!({ "capabilities": "state.private" }),
+        json!({ "grant": ["state.private"] }),
+    ] {
+        let mut v = values("plugins-bad");
+        v["plugins"] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.

@@ -255,6 +255,11 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     scrub: ScrubValues,
+    /// S3.8 (`[plugins] capabilities`, [`PLUGIN_CAPABILITIES_KEY`]): the operator's grant to bound plugin workers on the
+    /// product binding route. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    plugins: PluginsValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
     /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
     /// `ec_layout` (the library is loaded only when the EC profile is selected).
@@ -313,6 +318,47 @@ struct AcceleratorsValues {
 /// S4.13 slice 2: the key path of the selected shim release (R34 (1): `"sha256:"` + 64 lowercase hex, digest only).
 #[cfg(feature = "provider-cp-015")]
 pub(crate) const SHIM_RELEASE_KEY: &str = nv_stx_config::admitted_native::SELECTOR_KEY;
+
+/// S3.8: the `[plugins]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginsValues {
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+/// S3.8: the key path of the operator's grant to bound plugin workers ([`StorageConfig::plugin_capabilities`]).
+#[cfg(feature = "data-path")]
+pub(crate) const PLUGIN_CAPABILITIES_KEY: &str = "plugins.capabilities";
+
+/// S3.8: the capabilities `[plugins] capabilities` may name: those a worker unit implements
+/// (`nv_stx_extension::sandbox::unit_launch::UNIT_PLATFORM_CAPABILITIES`) except the webhook egress, which only the
+/// `[dev_worker]` route configures destinations for.
+#[cfg(feature = "data-path")]
+pub(crate) const PRODUCT_PLUGIN_CAPABILITIES: [&str; 3] =
+    ["log.emit", "metric.emit", "state.private"];
+
+/// S3.8: the operator's grant, checked: each name one of [`PRODUCT_PLUGIN_CAPABILITIES`], none twice.
+#[cfg(feature = "data-path")]
+fn plugin_capabilities(v: &PluginsValues) -> Result<Vec<String>, StorageConfigError> {
+    if v.capabilities
+        .iter()
+        .any(|c| !PRODUCT_PLUGIN_CAPABILITIES.contains(&c.as_str()))
+    {
+        return Err(field(
+            PLUGIN_CAPABILITIES_KEY,
+            "each must be one a bound worker is granted on this route (log.emit, metric.emit, state.private)",
+        ));
+    }
+    let mut seen = v.capabilities.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    if seen.len() != v.capabilities.len() {
+        return Err(field(PLUGIN_CAPABILITIES_KEY, "names a capability twice"));
+    }
+    Ok(v.capabilities.clone())
+}
 
 /// S4.4 slice 2: the `[scrub]` table.
 #[cfg(feature = "data-path")]
@@ -2092,6 +2138,11 @@ pub(crate) struct StorageConfig {
     /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
     #[cfg(feature = "data-path")]
     pub(crate) scrub_bytes_per_s: u64,
+    /// S3.8: the capabilities the operator grants bound plugin workers on the product binding route
+    /// ([`PLUGIN_CAPABILITIES_KEY`]). A worker gets the ones its release also requests (SEAM-16 INV-EXT-14: no input
+    /// adds a capability); empty (the default) grants none, so every host call is denied.
+    #[cfg(feature = "data-path")]
+    pub(crate) plugin_capabilities: Vec<String>,
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
@@ -2809,6 +2860,8 @@ fn parse_inner(
         ec_layout,
         #[cfg(feature = "data-path")]
         scrub_bytes_per_s: v.scrub.bytes_per_s,
+        #[cfg(feature = "data-path")]
+        plugin_capabilities: plugin_capabilities(&v.plugins)?,
         #[cfg(feature = "data-path")]
         ec_provider,
         #[cfg(feature = "data-path")]

@@ -1126,8 +1126,10 @@ pub(crate) async fn product_prestart(
                 // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
                 let releases: Arc<dyn crate::releases::ReleaseStore> =
                     Arc::new(crate::releases::ReleaseTree::system());
+                // S3.8: under the operator's grant (`[plugins] capabilities`)
                 let e = e.with_resolver(Arc::new(crate::exec::resolver::Resolver::product(
                     Arc::clone(&releases),
+                    cfg.plugin_capabilities.clone(),
                 )));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node

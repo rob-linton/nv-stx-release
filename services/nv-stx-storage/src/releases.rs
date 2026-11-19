@@ -14,7 +14,10 @@
 //! - it must be a `plugin` release; the worker is the entrypoint `extension.hosting.entry` names, a `bin/` file
 //!   listed `0555`, launched only when its bytes hash to its `files[]` entry (checked again on the descriptor that is
 //!   sent, `PinnedExecutable`); the configuration descriptor is `config.descriptor_path`, read here and held to its
-//!   `files[]` entry, with `config.schema_sha256` as the schema digest an installation pins.
+//!   `files[]` entry, with `config.schema_sha256` as the schema digest an installation pins;
+//! - (S3.8) the capabilities the package requests are `extension.capabilities[].name`; a member that is not an array
+//!   of objects with a string `name` refuses the release (never read as "none requested"). A request grants nothing
+//!   by itself: the resolver intersects it with the operator's `[plugins] capabilities` (SEAM-16 INV-EXT-14).
 //!
 //! A missing tree or manifest is `EXT_PROVIDER_MISSING` (the selected release is not on this node); a present tree
 //! whose bytes or layout fail any rule is `EXT_PROVIDER_UNAVAILABLE`, with the reason in one `warn` line. Neither is
@@ -53,6 +56,8 @@ pub(crate) struct PluginRelease {
     pub(crate) descriptor: Vec<u8>,
     /// The manifest's `config.schema_sha256`.
     pub(crate) schema_digest: [u8; 32],
+    /// (S3.8) The capability names the manifest requests (`extension.capabilities[].name`), in its order.
+    pub(crate) capabilities: Vec<String>,
 }
 
 /// Where the plugin releases staged on this node come from.
@@ -288,6 +293,15 @@ impl ReleaseTree {
         if sha256(&descriptor) != ddigest {
             return Err(bad("the descriptor is not its files[] entry"));
         }
+        let capabilities = match &m["extension"]["capabilities"] {
+            Value::Null => Vec::new(),
+            Value::Array(cs) => cs
+                .iter()
+                .map(|c| c["name"].as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| bad("an extension.capabilities[] entry has no string name"))?,
+            _ => return Err(bad("extension.capabilities is not an array")),
+        };
         let mut exe_path = self.root();
         exe_path.push(hex);
         exe_path.push(path);
@@ -296,6 +310,7 @@ impl ReleaseTree {
             exe: PinnedExecutable::of_release(exe_path, file_digest, release),
             descriptor,
             schema_digest,
+            capabilities,
         })
     }
 }

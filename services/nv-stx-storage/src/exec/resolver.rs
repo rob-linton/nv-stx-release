@@ -15,6 +15,9 @@
 //!   a rule, a launch that fails, or a worker that crashes or misses its deadline refuses with the supervisor's code.
 //! - **Unbound buckets** take the empty plan before anything here is asked: no lookup, launch or worker RPC
 //!   (INV-EXT-38; the callers in `put_admit`).
+//! - **Grant** (S3.8, INV-EXT-14): a worker's host grant is the capabilities its release requests that the operator's
+//!   `[plugins] capabilities` also names, and the worker unit implements (`HostGrant::of`). No input adds one: an
+//!   unrequested or ungranted capability is never granted, and with none every host call is denied.
 //!
 //! The resolver never reads metadata: the bucket's records decide which binding runs (`binding_gate`), and this module
 //! only turns that binding into its worker. Ending a replaced or evicted worker runs systemd's kill and stop while the
@@ -44,7 +47,8 @@ pub(crate) const MAX_WORKERS: usize = 7;
 
 /// Makes the launcher of one slot for one release's executable.
 pub(crate) trait SlotLaunch: Send + Sync {
-    /// The launcher of slot `slot` serving `exe`.
+    /// The launcher of slot `slot` serving `exe`, its workers granted `granted` (the release's requests the operator
+    /// grants; module doc).
     ///
     /// # Errors
     /// Why no launcher exists for the slot (a uid outside the pool).
@@ -52,6 +56,7 @@ pub(crate) trait SlotLaunch: Send + Sync {
         &self,
         slot: u32,
         exe: PinnedExecutable,
+        granted: Vec<String>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError>;
 }
 
@@ -63,9 +68,20 @@ impl SlotLaunch for SystemdSlots {
         &self,
         slot: u32,
         exe: PinnedExecutable,
+        granted: Vec<String>,
     ) -> Result<Box<dyn WorkerLauncher>, ExtError> {
+        use nv_stx_extension::sandbox::unit_launch::HostGrant;
         use nv_stx_extension::sandbox::unit_launch::systemd::{SystemdLauncher, WorkerUnits};
         SystemdLauncher::for_release(WorkerUnits::system(crate::workers::POOL), slot, exe)
+            .map(|l| {
+                // no grant at all when nothing is granted: every host call denied, as before S3.8
+                if granted.is_empty() {
+                    l
+                } else {
+                    // SEAM-16 INV-EXT-15: no egress on this route (no destinations are configured for it)
+                    l.with_grants(Arc::new(move |_| Some(HostGrant::of(&granted, None))))
+                }
+            })
             .map(|l| Box::new(l) as Box<dyn WorkerLauncher>)
             .map_err(|e| {
                 tracing::error!(slot, error = ?e, "resolver: no launcher for a storage slot");
@@ -104,6 +120,8 @@ struct State {
 pub(crate) struct Resolver {
     store: Arc<dyn ReleaseStore>,
     slots: Arc<dyn SlotLaunch>,
+    /// The operator's grant (`[plugins] capabilities`; module doc).
+    operator: Vec<String>,
     state: Mutex<State>,
 }
 
@@ -120,6 +138,7 @@ impl Resolver {
         Resolver {
             store,
             slots,
+            operator: Vec::new(),
             state: Mutex::new(State {
                 entries: Vec::new(),
                 free,
@@ -128,14 +147,23 @@ impl Resolver {
         }
     }
 
-    /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through systemd.
-    pub(crate) fn product(store: Arc<dyn ReleaseStore>) -> Self {
+    /// This resolver with the operator's grant `capabilities` (`[plugins] capabilities`; module doc).
+    #[must_use]
+    pub(crate) fn with_operator_grant(mut self, capabilities: Vec<String>) -> Self {
+        self.operator = capabilities;
+        self
+    }
+
+    /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through systemd, under the
+    /// operator's grant `capabilities`.
+    pub(crate) fn product(store: Arc<dyn ReleaseStore>, capabilities: Vec<String>) -> Self {
         Self::new(
             store,
             Arc::new(SystemdSlots),
             nv_stx_config::worker_slots::SlotUid::all()
                 .map(nv_stx_config::worker_slots::SlotUid::get),
         )
+        .with_operator_grant(capabilities)
     }
 
     /// The worker of the binding `b` (module rules): its entry, or a new one on a free or evicted slot.
@@ -217,7 +245,13 @@ impl Resolver {
                 }
             },
         };
-        let launcher = match self.slots.launcher(slot, release.exe) {
+        // SEAM-16 INV-EXT-14: the release's requests the operator grants, never more
+        let granted: Vec<String> = release
+            .capabilities
+            .into_iter()
+            .filter(|c| self.operator.contains(c))
+            .collect();
+        let launcher = match self.slots.launcher(slot, release.exe, granted) {
             Ok(l) => l,
             Err(e) => {
                 s.free.push(slot);
