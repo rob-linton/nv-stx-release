@@ -108,6 +108,17 @@ pub(crate) trait SessionResolveDeps {
     /// (S4.21) Whether the verified catalog knows `scope`'s namespace as its tenant's (matched on the whole pair, as the
     /// namespace-profile grant's live view is): `false` for an unknown namespace or another tenant's.
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool;
+    /// (S3.6 slice 1b, nv-stx5's condition) Asked only when [`Self::namespace_known`] answered `false`: whether the
+    /// store's NamespaceOwnership row names `scope`'s namespace as `scope`'s tenant's, read for `subject`'s evaluate
+    /// ([`evaluate::namespace_owned_by_row`]). `false` by default (no row is read) and on any failure: never an allow.
+    fn namespace_owned(
+        &self,
+        scope: &nv_stx_types::NamespaceScope,
+        subject: nv_stx_types::id::PrincipalId,
+    ) -> bool {
+        let _ = (scope, subject);
+        false
+    }
     /// (S5.8 slice 1, SEAM-14 part I) The cluster's system-home root principal as an authority record names it, which
     /// holds an implicit `system.infrastructure-admin` (`rbac::Grounds::ImplicitSystemRoot`; nv-stx7's ruling). `None`:
     /// no record names one. No record on main does yet (the bootstrap root of #2402 is the first tenant's root, homed in

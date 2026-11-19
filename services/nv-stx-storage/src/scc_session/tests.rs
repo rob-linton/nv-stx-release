@@ -288,6 +288,9 @@ struct Deps {
     known: Mutex<Vec<nv_stx_types::NamespaceScope>>,
     /// (S5.8 slice 1, part I) The system-home root an authority record names (`None`: none, the product's answer).
     system_root: Mutex<Option<PrincipalId>>,
+    /// (S3.6 slice 1b) When set, `namespace_owned` reads the NamespaceOwnership row as the product does; off by
+    /// default (the trait's `false`), so every other test sees the catalog alone.
+    owner_rows: std::sync::atomic::AtomicBool,
 }
 
 impl Deps {
@@ -303,6 +306,7 @@ impl Deps {
                 .unwrap(),
             known: Mutex::new(Vec::new()),
             system_root: Mutex::new(None),
+            owner_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn counts(&self) -> (usize, usize, usize) {
@@ -380,6 +384,10 @@ impl SessionResolveDeps for Deps {
     }
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
         self.known.lock().unwrap().contains(scope)
+    }
+    fn namespace_owned(&self, scope: &nv_stx_types::NamespaceScope, subject: PrincipalId) -> bool {
+        self.owner_rows.load(Ordering::SeqCst)
+            && evaluate::namespace_owned_by_row(self, scope, subject)
     }
     fn system_root(&self) -> Option<PrincipalId> {
         *self.system_root.lock().unwrap()

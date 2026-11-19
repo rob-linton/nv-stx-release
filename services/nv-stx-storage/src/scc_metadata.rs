@@ -165,6 +165,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_create::OP_TENANT_CREATE,
         ),
+        // (S3.6 slice 1b) a super administrator's namespace create in the path's tenant (decided as the tenant create;
+        // the namespace is drawn in the kernel's NamespaceCreate grant), with its T2 audit event
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            namespace_create::OP_NAMESPACE_CREATE,
+        ),
         (
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
@@ -1647,6 +1654,14 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         // never an allow and never generation 0
         self.stand_ins.namespace_authority(scope).is_some()
     }
+    fn namespace_owned(
+        &self,
+        scope: &nv_stx_types::NamespaceScope,
+        subject: nv_stx_types::id::PrincipalId,
+    ) -> bool {
+        // (S3.6 slice 1b) a namespace created after the catalog: its NamespaceOwnership row, read under its own grant
+        crate::scc_session::evaluate::namespace_owned_by_row(self, scope, subject)
+    }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
@@ -1738,6 +1753,8 @@ impl MetadataHandler for ProductHandler {
             }
             // (S3.6 slice 1a) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
             tenant_create::OP_TENANT_CREATE => self.tenant_create(&id, request),
+            // (S3.6 slice 1b) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
+            namespace_create::OP_NAMESPACE_CREATE => self.namespace_create(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
@@ -1943,6 +1960,8 @@ mod limits;
 mod system_role_binding;
 // S3.6 slice 1a: the super administrator's tenant create
 mod tenant_create;
+// S3.6 slice 1b: the super administrator's namespace create in a tenant
+mod namespace_create;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
 // S6.23 M9-2: the cluster membership read and declare

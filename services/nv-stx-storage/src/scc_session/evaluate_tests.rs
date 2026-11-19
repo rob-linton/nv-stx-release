@@ -545,6 +545,91 @@ fn s421_od_md_36_no_stand_in_loaded_is_concealed_even_with_rows_stored() {
     assert_eq!(d.counts(), (0, 0, 0), "nothing read without the catalog");
 }
 
+/// The NamespaceOwnership row S3.6 slice 1b's create writes: namespace `ns` owned by `owner`, stored at `(tenant, ns)`'s
+/// key (a row naming another tenant than its key's is a forged fixture no writer stores).
+fn owned(d: &Deps, tenant: [u8; 16], ns: [u8; 16], owner: [u8; 16]) {
+    use nv_stx_metadata::authority::NamespaceOwnershipKey;
+    use nv_stx_metadata::records::namespace_create::{
+        NAMESPACE_OWNERSHIP_ACTIVE, NamespaceOwnership,
+    };
+    d.put_in(
+        &d.authz_scope(tenant, ns),
+        &NamespaceOwnershipKey {
+            scope: scope_of(tenant, ns),
+        },
+        &NamespaceOwnership {
+            namespace_id: ns.to_vec(),
+            tenant_id: owner.to_vec(),
+            created_unix_ms: 1_800_000_000_000,
+            state: NAMESPACE_OWNERSHIP_ACTIVE,
+        },
+    );
+}
+
+/// S3.6 slice 1b (nv-stx5's read-side condition; tenancy, so DENY and ALLOW): a namespace the catalog's stand-in does
+/// not know is decided once its NamespaceOwnership row names the asked tenant. ALLOW: with the row, the subject's
+/// `namespace.admin` binding allows. DENY (concealed, byte for byte an unknown namespace): no row; another tenant's
+/// scope on the same namespace ID; a row at the asked pair whose value names another tenant.
+#[test]
+fn s36b_a_namespace_known_by_its_ownership_row_is_decided_and_never_for_another_tenant() {
+    let (l, d) = (launch(), Deps::new());
+    d.owner_rows.store(true, Ordering::SeqCst);
+    d.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    d.put_in(
+        &d.authz_scope(TENANT, NS_A),
+        &PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        },
+        &PolicyStripe {
+            policy_generation: POLICY,
+        },
+    );
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let rid = [0x7A; 16];
+    let r = rq(rid, TENANT, NS_A, GEN);
+    // DENY: no ownership row (nor stand-in): concealed
+    let none = evaluate_as(&mut s, &host(), &r);
+    assert_eq!(answered(&none, &r), Answer::Concealed);
+    // ALLOW: the row names TENANT
+    owned(&d, TENANT, NS_A, TENANT);
+    let r2 = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r2), &r2),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    let pid = PrincipalId::from_bytes(PID).unwrap();
+    assert!(evaluate::namespace_owned_by_row(
+        &d,
+        &scope_of(TENANT, NS_A),
+        pid
+    ));
+    // DENY: TENANT_2's scope on the same namespace ID reads its own pair's key, which holds nothing
+    assert!(!evaluate::namespace_owned_by_row(
+        &d,
+        &scope_of(TENANT_2, NS_A),
+        pid
+    ));
+    let r3 = rq(rid, TENANT_2, NS_A, GEN);
+    let other = evaluate_as(&mut opened(&launch(), &d), &host(), &r3);
+    assert_eq!(answered(&other, &r3), Answer::Concealed);
+    // DENY: a row at TENANT_2's pair whose value names TENANT is never TENANT_2's (the stored tenant decides)
+    owned(&d, TENANT_2, NS_B, TENANT);
+    assert!(!evaluate::namespace_owned_by_row(
+        &d,
+        &scope_of(TENANT_2, NS_B),
+        pid
+    ));
+    // the no-row answer is byte for byte the unknown-namespace answer of a store without the switch
+    let (l2, d2) = (launch(), Deps::new());
+    d2.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    let unknown = evaluate_as(&mut opened(&l2, &d2), &host(), &r);
+    assert_eq!(none.body, unknown.body);
+}
+
 /// nv-stx5's condition 3: the echoed generation is NsPolicy stripe 0's value at each evaluate's own read, never kept
 /// from an earlier dispatch on the same session: a bump between two evaluates is answered at once.
 #[test]
