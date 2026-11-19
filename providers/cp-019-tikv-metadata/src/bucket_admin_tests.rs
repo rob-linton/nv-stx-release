@@ -449,7 +449,11 @@ impl GuardedTxn for MemTxn<'_> {
             let (kh, _) = validate_key(&w.key)?;
             let current = staged
                 .get(&w.key)
-                .map(|b| decode_value(&kh, b, &[]).map(|v| v.header.record_revision))
+                // the broker's own revision read (`authority::revision_of`): every capability this binary knows
+                .map(|b| {
+                    decode_value(&kh, b, crate::authority::KNOWN_CAPS)
+                        .map(|v| v.header.record_revision)
+                })
                 .transpose()?;
             let next = next_revision(current, w.expect)?;
             match w.put {
