@@ -723,6 +723,36 @@ impl FaultRegistry {
         }
     }
 
+    /// The live entries the development session `dev_session` armed, at `now`, ascending by `seq`, each with its
+    /// failpoint and hits so far (`dev.bundles.capture`, S2.13 PR-4). Always empty without `dev-failpoints`. Call
+    /// under the development-mode state's read lock, after the mode check.
+    pub(crate) fn session_armed(
+        &self,
+        dev_session: [u8; 16],
+        now: Instant,
+    ) -> Vec<nv_stx_console_proto::envelope::DevBundleFault> {
+        #[cfg(feature = "dev-failpoints")]
+        {
+            let mut g = self.lock();
+            g.purge(now);
+            // the map is keyed (dev_session, seq), so one session's entries come out ascending by seq
+            g.entries
+                .iter()
+                .filter(|(k, _)| k.dev_session == dev_session)
+                .map(|(_, a)| nv_stx_console_proto::envelope::DevBundleFault {
+                    seq: a.fault.seq,
+                    failpoint: a.fault.failpoint.clone(),
+                    hits: a.hits,
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "dev-failpoints"))]
+        {
+            let _ = (dev_session, now);
+            Vec::new()
+        }
+    }
+
     /// The live entries at `now`.
     #[cfg(test)]
     pub(crate) fn len(&self, now: Instant) -> usize {
@@ -1325,6 +1355,86 @@ mod tests {
             };
             assert_eq!(run(), want);
             assert_eq!(run(), want, "the same seed replays the same hits");
+        }
+
+        /// S2.13 PR-4, `dev.bundles.capture`'s faults. ALLOW: the session's live entries come back ascending by seq
+        /// (armed out of order) with their failpoints and hits. DENY: another session's entry and an ended one are
+        /// left out.
+        #[test]
+        fn session_armed_lists_only_the_sessions_live_entries_by_seq() {
+            let reg = FaultRegistry::default();
+            let t = Instant::now();
+            let delay = || FaultAction::Delay { ms: 1 };
+            arm(
+                &reg,
+                fault(
+                    5,
+                    MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+                    delay(),
+                    FaultTrigger::Always,
+                    10,
+                ),
+                t,
+            );
+            arm(
+                &reg,
+                fault(
+                    2,
+                    MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC,
+                    delay(),
+                    FaultTrigger::Always,
+                    10,
+                ),
+                t,
+            );
+            // one hit on seq 2 (the first live entry for its point)
+            assert!(reg.fire(MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC, t).is_some());
+            // ended at its first hit
+            let ended = arm(
+                &reg,
+                fault(
+                    9,
+                    MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+                    delay(),
+                    FaultTrigger::Always,
+                    1,
+                ),
+                t,
+            );
+            assert!(reg.hit(&ended, t));
+            // another session's entry
+            let other = ArmKey {
+                dev_session: [0x63; 16],
+                seq: 1,
+            };
+            reg.arm(
+                other,
+                fault(
+                    1,
+                    MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
+                    delay(),
+                    FaultTrigger::Always,
+                    10,
+                ),
+                t,
+                t + Duration::from_secs(60),
+                t,
+            )
+            .unwrap();
+            let got: Vec<(u32, String, u64)> = reg
+                .session_armed([0x62; 16], t)
+                .into_iter()
+                .map(|f| (f.seq.get(), f.failpoint, f.hits))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    (2, MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC.to_owned(), 1),
+                    (5, MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY.to_owned(), 0),
+                ]
+            );
+            assert_eq!(reg.session_armed([0x63; 16], t).len(), 1);
+            assert!(reg.session_armed([0x64; 16], t).is_empty());
         }
     }
 }
