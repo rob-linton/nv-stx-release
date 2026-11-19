@@ -297,6 +297,39 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
     t: &px::PutTarget,
     put: impl FnOnce(ResolvedPut) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
+    then_put_resolved_audited(None, resolver, md, block_on, ctx, pinned, t, put)
+}
+
+/// [`then_put_resolved`], whose refusal is also handed to `audit` as `ext.hook.denied` (S3.7: a refused hook is audited
+/// on the resolver path as on the gate path, [`then_put_audited`]): a refusal of the records read, of the `put.admit`
+/// plan or of its bound worker is the `put.admit` hook's, one of the `object.pre-publish` plan that hook's. The
+/// `plugin_jobs` ceiling's `ADM_RATE_LIMITED` (S3.4 T5) is admission, not a hook's refusal, and is not handed over.
+/// The refusal returned is exactly `then_put_resolved`'s, whatever the hand-over does, and an admitted PUT hands
+/// nothing over. A `put.inspect` plan's refusal is not handed over (S3.7 audits `put.admit` and `object.pre-publish`).
+///
+/// # Errors
+/// The refusal's status and registered code.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "then_put_resolved's inputs, one each, and the audit sink"
+)]
+pub(crate) fn then_put_resolved_audited<M: MetadataAuthority, R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    resolver: &Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = PutRead>>) -> PutRead,
+    ctx: &RequestContext,
+    pinned: u64,
+    t: &px::PutTarget,
+    put: impl FnOnce(ResolvedPut) -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    let denied = |hook: &'static str| {
+        move |e: (RpcStatus, ErrorCode)| {
+            super::hook_denied::record(audit, ctx, hook, e.1);
+            e
+        }
+    };
+    let admit_denied = denied(super::hook_denied::PUT_ADMIT);
     let ([admit, inspect, pre], _slot) = plans_and_slot(
         resolver,
         md,
@@ -307,11 +340,18 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
             binding_gate::PUT_INSPECT,
             binding_gate::PRE_PUBLISH,
         ],
-    )?;
+    )
+    .map_err(|e| {
+        if e.1 == adm::ADM_RATE_LIMITED {
+            e
+        } else {
+            admit_denied(e)
+        }
+    })?;
     let mut prior = Vec::new();
-    if let Some((w, b)) = worker_of(resolver, admit, pinned)? {
-        run_bound(&w, Some(w.release()), false, ctx, t, Some(&b))?;
-        prior.extend(prior_gate(resolver, &b, "put.admit", Some(0))?);
+    if let Some((w, b)) = worker_of(resolver, admit, pinned).map_err(admit_denied)? {
+        run_bound(&w, Some(w.release()), false, ctx, t, Some(&b)).map_err(admit_denied)?;
+        prior.extend(prior_gate(resolver, &b, "put.admit", Some(0)).map_err(admit_denied)?);
     }
     let put_inspect = match worker_of(resolver, inspect, pinned)? {
         Some((w, b)) => {
@@ -326,7 +366,8 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
         }
         None => None,
     };
-    let pre_publish = pre_publish_of(resolver, pre, pinned)?;
+    let pre_publish =
+        pre_publish_of(resolver, pre, pinned).map_err(denied(super::hook_denied::PRE_PUBLISH))?;
     Ok(put(ResolvedPut {
         pre_publish,
         put_inspect,
@@ -358,6 +399,31 @@ pub(crate) fn complete_pre_publish_resolved<'r, M: MetadataAuthority>(
     ctx: &RequestContext,
     pinned: u64,
 ) -> Result<(Option<PrePublishGate>, Option<JobSlot<'r>>), (RpcStatus, ErrorCode)> {
+    complete_pre_publish_resolved_audited(None, resolver, md, block_on, ctx, pinned)
+}
+
+/// [`complete_pre_publish_resolved`], whose refusal (the records read or the `object.pre-publish` plan) is also handed
+/// to `audit` as that hook's `ext.hook.denied` (S3.7); the `plugin_jobs` ceiling's `ADM_RATE_LIMITED` is admission
+/// and is not handed over. The refusal returned is unchanged, and a gate or no gate hands nothing over. A refusal
+/// because a `put.admit`, `put.inspect` or `multipart.part-ready` plan runs (S3.3 M1) is not `object.pre-publish`'s
+/// and is not handed over.
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn complete_pre_publish_resolved_audited<'r, M: MetadataAuthority>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    resolver: &'r Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = CompleteRead>>) -> CompleteRead,
+    ctx: &RequestContext,
+    pinned: u64,
+) -> Result<(Option<PrePublishGate>, Option<JobSlot<'r>>), (RpcStatus, ErrorCode)> {
+    let denied = |e: (RpcStatus, ErrorCode)| {
+        if e.1 != adm::ADM_RATE_LIMITED {
+            super::hook_denied::record(audit, ctx, super::hook_denied::PRE_PUBLISH, e.1);
+        }
+        e
+    };
     let ([admit, inspect, part, pre], slot) = plans_and_slot(
         resolver,
         md,
@@ -369,9 +435,11 @@ pub(crate) fn complete_pre_publish_resolved<'r, M: MetadataAuthority>(
             binding_gate::PART_READY,
             binding_gate::PRE_PUBLISH,
         ],
-    )?;
+    )
+    .map_err(denied)?;
     unhosted_on_uploads([admit.0, inspect.0, part.0])?;
-    Ok((pre_publish_of(resolver, pre, pinned)?, slot))
+    let pre = pre_publish_of(resolver, pre, pinned).map_err(denied)?;
+    Ok((pre, slot))
 }
 
 /// S3.3: whether an upload may be created or completed under `plans`, the bucket's `put.admit`, `put.inspect` and
@@ -909,6 +977,33 @@ pub(crate) fn then_put<M: MetadataAuthority, R>(
         )))?,
     }
     Ok(put())
+}
+
+/// [`then_put`], whose refusal is also handed to `audit` as `ext.hook.denied` (S3.7 task 4b; [`super::hook_denied`]):
+/// the refusal returned is exactly `then_put`'s, whatever the hand-over does, and an admitted PUT hands nothing over.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "then_put's inputs, one each, and the audit sink"
+)]
+pub(crate) fn then_put_audited<M: MetadataAuthority, R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    optional: bool,
+    bound: Option<(Option<&GateBuckets>, &M)>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = GateAnswer>>) -> GateAnswer,
+    ctx: &RequestContext,
+    pinned: u64,
+    t: &px::PutTarget,
+    put: impl FnOnce() -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    let out = then_put(
+        gate, package, optional, bound, block_on, ctx, pinned, t, put,
+    );
+    if let Err((_, c)) = &out {
+        super::hook_denied::record(audit, ctx, super::hook_denied::PUT_ADMIT, *c);
+    }
+    out
 }
 
 /// The registered code a failed gate refuses with: a missing provider, a worker that missed its deadline or crashed

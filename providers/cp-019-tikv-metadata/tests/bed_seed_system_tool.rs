@@ -2,7 +2,8 @@
 //! arguments and group file, MD's record rules before any connection, its trust-domain gate before the one store
 //! write, and its report (as `bed_seed_time_policy_tool`). With `--login`: the password file's rules (a 0600 regular
 //! file of this user, never through a symlink, judged on the descriptor's `fstat`), the login and password rules, and a
-//! report and error stream that never carry the password.
+//! report and error stream that never carry the password. `tenant` (S2.9): its arguments (the three login flags
+//! required), SEAM-02's tenant-name rule before any connection, and a report of IDs and the login only.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -20,19 +21,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nv_stx_cp_019_tikv_metadata::bed_system_seed::{
-    SeedRefusal, SystemBindingSeed, SystemLoginSeed, SystemSeedOutcome,
+    SeedRefusal, SystemBindingSeed, SystemLoginSeed, SystemSeedOutcome, TenantRootSeed,
 };
 use nv_stx_metadata::records::ingress_group::{FrontendMode, IngressGroup, MemberDesired};
-use nv_stx_types::id::{EndpointId, IngressGroupId, NodeId, PrincipalId, RealmId, RoleBindingId};
+use nv_stx_types::id::{
+    EndpointId, IngressGroupId, NodeId, PrincipalId, RealmId, RoleBindingId, TenantId,
+};
 use support::{Dir, pki_files};
 
 /// One binding write asked for: the seed, and the login's (name, realm) when given.
 type BindingCall = (SystemBindingSeed, Option<(String, RealmId)>);
+/// One tenant write asked for: the seed, and the root login's (name, realm).
+type TenantCall = (TenantRootSeed, (String, RealmId));
 
 /// Records every write it is asked for and answers `answer`; the only "connection".
 struct Recording {
     groups: Mutex<Vec<IngressGroup>>,
     bindings: Mutex<Vec<BindingCall>>,
+    tenants: Mutex<Vec<TenantCall>>,
     answer: SystemSeedOutcome,
 }
 
@@ -41,11 +47,14 @@ impl Recording {
         Self {
             groups: Mutex::new(Vec::new()),
             bindings: Mutex::new(Vec::new()),
+            tenants: Mutex::new(Vec::new()),
             answer,
         }
     }
     fn calls(&self) -> usize {
-        self.groups.lock().unwrap().len() + self.bindings.lock().unwrap().len()
+        self.groups.lock().unwrap().len()
+            + self.bindings.lock().unwrap().len()
+            + self.tenants.lock().unwrap().len()
     }
 }
 
@@ -67,6 +76,18 @@ impl seed::SystemWriter for Recording {
         self.bindings.lock().unwrap().push((
             *s,
             login.map(|l| (l.login().as_str().to_owned(), l.realm())),
+        ));
+        Ok(self.answer)
+    }
+    fn tenant(
+        &self,
+        _a: &seed::Args,
+        s: &TenantRootSeed,
+        login: &SystemLoginSeed,
+    ) -> Result<SystemSeedOutcome, String> {
+        self.tenants.lock().unwrap().push((
+            s.clone(),
+            (login.login().as_str().to_owned(), login.realm()),
         ));
         Ok(self.answer)
     }
@@ -518,4 +539,141 @@ fn s58_j_tool_login_the_password_file_reader() {
     assert!(e.contains("longer than 256"), "{e}");
     let max = i.d.file("max", &[b'a'; 256], 0o600);
     assert_eq!(seed::read_password_file(&max).unwrap().len(), 256);
+}
+
+// ---- tenant (S2.9) -------------------------------------------------------------------------------------------------
+
+fn tn() -> String {
+    TenantId::from_bytes([0x2E; 16]).unwrap().to_text()
+}
+
+/// `tenant --tenant <tn> --name tenant-two --root <pr> --login t2-root --realm <rm> --password-file <file>`, then the
+/// common flags and `extra`.
+fn tenant_args(i: &Inputs, file: &Path, extra: &[&str]) -> Vec<OsString> {
+    let mut v = vec![
+        "tenant".to_string(),
+        "--tenant".into(),
+        tn(),
+        "--name".into(),
+        "tenant-two".into(),
+        "--root".into(),
+        pr(0xD1),
+        "--login".into(),
+        "t2-root".into(),
+        "--realm".into(),
+        realm(),
+        "--password-file".into(),
+        file.display().to_string(),
+    ];
+    v.extend(common(i));
+    v.extend(extra.iter().map(|s| (*s).to_string()));
+    os(v)
+}
+
+/// ALLOW: the tenant subcommand hands the writer the tenant, its canonical name, the root and the root's login in the
+/// realm; the report names the IDs and the login only (never the password, its verifier or the credential ID).
+/// Twice (`Unchanged`): exit 0, `written` false.
+#[test]
+fn s29_tool_tenant_seeds_the_second_tenants_root_login() {
+    let i = inputs("tenant", "dev-t1");
+    let rec = Recording::new(SystemSeedOutcome::Written);
+    let file = password_file(&i, "pw", 0o600);
+    let (code, out, err) = run_with(tenant_args(&i, &file, &[]), &rec);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    no_password_in(&out, &err);
+    let r = report(&out);
+    assert_eq!(r["kind"], "tenant_root");
+    assert_eq!(r["tenant_id"], tn());
+    assert_eq!(r["root"], pr(0xD1));
+    assert_eq!(r["login"], "t2-root");
+    assert_eq!(r["written"], true);
+    let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "kind",
+            "login",
+            "record_revision",
+            "root",
+            "tenant_id",
+            "trust_domain",
+            "written"
+        ],
+        "the report names nothing else"
+    );
+    let (s, login) = rec.tenants.lock().unwrap()[0].clone();
+    assert_eq!(s.tenant.as_bytes(), &[0x2E; 16]);
+    assert_eq!(s.name.as_str(), "tenant-two");
+    assert_eq!(s.root.as_bytes(), &[0xD1; 16]);
+    assert_eq!(
+        login,
+        (
+            "t2-root".to_owned(),
+            RealmId::from_bytes([0x71; 16]).unwrap()
+        )
+    );
+    let again = Recording::new(SystemSeedOutcome::Unchanged);
+    let (code, out, err) = run_with(tenant_args(&i, &file, &[]), &again);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    assert_eq!(report(&out)["written"], false);
+}
+
+/// DENY usage (exit 2): a tenant without `--login` (the three login flags are required), a non-canonical tenant ID,
+/// `--root` on binding, `--tenant` twice. DENY before any connection (exit 1): a tenant name outside SEAM-02's rule
+/// (upper case, never folded), a loose password file. The store's refusals are exit 1 naming the rule: the name held by
+/// another tenant, the login held by another principal.
+#[test]
+fn s29_tool_tenant_usage_and_refusals() {
+    let i = inputs("tenant-deny", "dev-t1");
+    let rec = Recording::new(SystemSeedOutcome::Written);
+    let file = password_file(&i, "pw", 0o600);
+    let good = tenant_args(&i, &file, &[]);
+    let drop_flag = |argv: &[OsString], flag: &str| -> Vec<OsString> {
+        let at = argv.iter().position(|a| a == flag).unwrap();
+        let mut v = argv.to_vec();
+        v.drain(at..at + 2);
+        v
+    };
+    let mut upper_id = good.clone();
+    upper_id[2] = tn().to_uppercase().into();
+    let mut root_on_binding = binding_args(&i, &[]);
+    root_on_binding.extend(["--root".into(), pr(0xD1)].map(OsString::from));
+    let twice = tenant_args(&i, &file, &["--tenant", &tn()]);
+    for (why, argv) in [
+        ("no --login", drop_flag(&good, "--login")),
+        ("no --password-file", drop_flag(&good, "--password-file")),
+        ("a non-canonical tenant", upper_id),
+        ("--root on binding", root_on_binding),
+        ("--tenant twice", twice),
+    ] {
+        let (code, _, err) = run_with(argv, &rec);
+        assert_eq!(code, seed::EXIT_USAGE, "{why}: {err}");
+    }
+    let mut upper_name = good.clone();
+    upper_name[4] = "Tenant-Two".into();
+    let (code, out, err) = run_with(upper_name, &rec);
+    assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+    assert!(out.is_empty());
+    assert!(err.contains("tenant name"), "{err}");
+    let loose = password_file(&i, "pw-g", 0o640);
+    let (code, _, err) = run_with(tenant_args(&i, &loose, &[]), &rec);
+    assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+    assert!(err.contains("mode 0600"), "{err}");
+    assert_eq!(rec.calls(), 0, "the writer was called");
+    for (refusal, says) in [
+        (SeedRefusal::TenantNameTaken, "held by another tenant"),
+        (
+            SeedRefusal::LoginTaken,
+            "held in the realm by another principal",
+        ),
+    ] {
+        let store = Recording::new(SystemSeedOutcome::Refused(refusal));
+        let (code, out, err) = run_with(tenant_args(&i, &file, &[]), &store);
+        assert_eq!(code, seed::EXIT_REFUSED, "{refusal:?}: {err}");
+        assert!(out.is_empty());
+        assert!(err.contains(says), "{refusal:?}: {err}");
+        assert!(err.contains("nothing was written"), "{err}");
+        no_password_in(&out, &err);
+    }
 }
