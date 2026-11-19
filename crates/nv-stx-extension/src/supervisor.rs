@@ -185,7 +185,7 @@ pub struct ObservedObject<'a> {
 
 /// A running worker process with its checked session.
 pub trait LiveWorker: Send {
-    /// The SHA-256 of the bytes the process was executed from.
+    /// The release the process's executed bytes were matched to (a bare development executable: their SHA-256).
     fn digest(&self) -> [u8; 32];
     /// The process id (diagnostics only).
     fn pid(&self) -> i32;
@@ -489,6 +489,32 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             hook,
             Some(input.key),
             charge,
+            deadline,
+            |w, d| w.pre_publish(hook, input, d),
+        )
+    }
+
+    /// As [`Self::pre_publish`], on the worker for `key` launched with the binding's settings `config` (S2.7 3e: the
+    /// same worker, and the same settings, as the binding's `put.admit`; INV-EXT-29).
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
+    pub fn pre_publish_configured(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        // DESIGN (WP-D2-04 task 7, merged with main's pre-publish gate): no charge yet, so a pre-publish call is not
+        // counted until its storage caller passes an `InvocationCharge` (follow-up; module docs, "Plugin-work counters")
+        self.serve(
+            key,
+            config,
+            hook,
+            Some(input.key),
+            None,
             deadline,
             |w, d| w.pre_publish(hook, input, d),
         )

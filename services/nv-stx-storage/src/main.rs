@@ -133,13 +133,17 @@ mod windows;
 // and worker launcher (nv-stx-extension `systemd-units`); wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
 // extension host's worker pool later
 #[cfg_attr(
-    not(feature = "dev-worker"),
+    not(any(feature = "dev-worker", feature = "data-path")),
     allow(
         dead_code,
-        reason = "wired by [dev_worker] slot_uid in dev-worker builds"
+        reason = "wired by the binding resolver (data-path) and [dev_worker] slot_uid (dev-worker)"
     )
 )]
 mod workers;
+// S2.7 3e: the plugin releases installed on this node (`/var/lib/nv-stx/releases/<hex>/`), read by the binding create
+// routes and the binding resolver
+#[cfg(feature = "data-path")]
+mod releases;
 
 use std::process::ExitCode;
 

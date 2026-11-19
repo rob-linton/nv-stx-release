@@ -286,4 +286,65 @@ mod tests {
             .is_empty()
         );
     }
+
+    /// remote-cargo never ships a file whose name or directory its secret rule names (`NEVER_SHIP_ALWAYS_NAMES` and
+    /// `NEVER_SHIP_ALWAYS_DIRS` of `tools/build-train/remote_cargo.py`), tracked or not. A tracked one is then missing
+    /// from the builder's copy, so every release dist built there records `dirty: true` and every package step refuses
+    /// it (`tools/card-kits/r38simd/window.env`, 19 Nov 2026). The rule is read from remote_cargo.py itself, never
+    /// copied here, and checked on names it must catch before the tree's listing is checked against it.
+    #[test]
+    fn no_listed_file_is_one_remote_cargo_never_ships() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let src = std::fs::read_to_string(root.join("tools/build-train/remote_cargo.py")).unwrap();
+        let after = |marker: &str| {
+            let i = src
+                .find(marker)
+                .unwrap_or_else(|| panic!("remote_cargo.py has no `{marker}`"));
+            &src[i + marker.len()..]
+        };
+        // `re.compile(r"..." r"...")`: the raw string pieces up to the call's closing parenthesis, concatenated
+        let call = after("NEVER_SHIP_ALWAYS_NAMES = re.compile(");
+        let call = &call[..call.find(")\n").expect("the rule's re.compile call ends")];
+        let pieces = Regex::new(r#"r"([^"]*)""#).unwrap();
+        let names: String = pieces
+            .captures_iter(call)
+            .map(|c| c[1].to_owned())
+            .collect();
+        let names = Regex::new(&names).expect("the rule compiles as a Rust regex");
+        let set = after("NEVER_SHIP_ALWAYS_DIRS = {");
+        let set = &set[..set.find('}').expect("the directory set closes")];
+        let dirs: Vec<String> = Regex::new(r#""([^"]*)""#)
+            .unwrap()
+            .captures_iter(set)
+            .map(|c| c[1].to_owned())
+            .collect();
+        // the rule as read catches what it must (a misread rule would pass every tree)
+        for name in [
+            "window.env",
+            ".env",
+            ".env.local",
+            "id_ed25519",
+            "x.kdbx",
+            ".netrc",
+        ] {
+            assert!(names.is_match(name), "the rule as read misses {name}");
+        }
+        assert!(!names.is_match("window.vars") && !names.is_match("env.rs"));
+        assert!(dirs.iter().any(|d| d == ".ssh") && dirs.iter().any(|d| d == "NOTTRACKED"));
+        let (listed, _) = crate::identifiers::listing(&root).unwrap();
+        let held: Vec<&str> = listed
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .filter(|p| {
+                let parts: Vec<&str> = p.split('/').collect();
+                parts.iter().any(|d| dirs.iter().any(|x| x == d))
+                    || parts.last().is_some_and(|n| names.is_match(n))
+            })
+            .collect();
+        assert!(
+            held.is_empty(),
+            "listed files remote-cargo never ships (the builder's copy lacks them, so release builds are dirty): \
+             {held:?}"
+        );
+    }
 }
