@@ -19,12 +19,36 @@
 //! or a journal directory readable by group or others (INV-ID-58, 78); a development-domain leaf (INV-ID-17, 78,
 //! `ID_DEVELOPMENT_MODE_FORBIDDEN`). None of them binds (no run file). A product build's refusal of `--dir` is
 //! `tests/serve_refused_without_dev_host_verifier.rs`.
+//!
+//! S5.4 P2 and P3 (SEAM-19 INV-DEP-45, CT-DEP-44, unit half; the XO's P3 ruling on D35.2: the production serve runs on
+//! the `bluefield` profile and on the `generic-host` production profile). The tests above, and the ceremony test,
+//! run in every build with a deployment profile: the default features (`bluefield`), `--features generic` and
+//! `--all-features` (the generic-host production profile's ALLOW, `ct_dep_44_the_generic_host_profile_starts_the_production_serve`
+//! names it); the allow test also refuses the verifier's own card's requests with `ID_SELF_APPROVAL_FORBIDDEN`, ahead
+//! of the production refusal. A build with neither profile (the zero-provider verifier, `--no-default-features`)
+//! does not start the production serve at all: `ct_dep_44_a_build_without_a_profile_refuses_the_production_serve`
+//! (DENY, exit 78, before the member key or the journal exists).
+//!
+//! S5.4 P3 (SEAM-13 INV-ID-40, INV-ID-41): `production_serve_records_the_bootstrap_ceremony_once`. ALLOW: the serve
+//! started with a root-signed bootstrap artefact naming this member, its card and its leaf records the ceremony (run
+//! file `ceremony=recorded`, the root pin and the pinned approval key's SPKI digest), and keeps it after a restart
+//! without the artefact. DENY: the artefact under another root pin, or naming another listener leaf, refuses the
+//! start (78) and records nothing.
+//!
+//! S5.4 P4 (SEAM-13 §3.22, INV-ID-34): `ct_id_29_a_replaced_card_is_quarantined_and_a_returning_one_stays_so` (card
+//! replacement, the old node quarantined across a restart, the new node inheriting nothing).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
     clippy::disallowed_methods
+)]
+// a build with no deployment profile (the zero-provider verifier) runs only the refusal test, which needs part of the
+// harness
+#![cfg_attr(
+    not(any(feature = "generic", feature = "provider-attest-bf3")),
+    allow(dead_code, unused_imports)
 )]
 
 use std::fs;
@@ -164,6 +188,8 @@ struct Pki {
     chain: PathBuf,
     key: PathBuf,
     cluster: ClusterId,
+    /// (S5.4 P3) The leaf, DER.
+    leaf_der: Vec<u8>,
 }
 
 /// A scratch CA and a `verifier` leaf for `host` in `domain` (cluster `[0x0C; 16]`), written as `verifier.pem` and
@@ -190,6 +216,7 @@ fn provision(dir: &Path, host: &NodeId, domain: &str) -> Pki {
         chain,
         key,
         cluster,
+        leaf_der: leaf.cert_der.clone(),
     }
 }
 
@@ -232,6 +259,18 @@ struct Run {
     feed_cluster: [u8; 16],
     mode: String,
     ready: String,
+    /// (S5.4 P3) The whole run file.
+    text: String,
+}
+
+impl Run {
+    /// (S5.4 P3) The value of `key` in the run file, if any.
+    fn value(&self, key: &str) -> Option<String> {
+        self.text
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_owned)
+    }
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -259,6 +298,7 @@ fn read_run_file(path: &Path, server: &mut Server) -> Run {
                 feed_cluster: unhex(&get("feed_cluster_id")).try_into().unwrap(),
                 mode: get("mode"),
                 ready: get("ready"),
+                text: text.clone(),
             };
         }
         if let Some(status) = server.0.try_wait().unwrap() {
@@ -352,13 +392,20 @@ fn bundle_for(card: &Card, challenge_id: [u8; 16]) -> Message {
     Message::SubmitEvidence(wire.into())
 }
 
+#[cfg(any(feature = "generic", feature = "provider-attest-bf3"))]
 #[test]
 fn production_serve_keeps_the_feed_across_a_restart_and_refuses_admission() {
     let (base, _tmp) = scratch("allow");
     let card = Card::new(&base.join("card"), [0x21; 16]);
     let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    // (S5.4 P2) the verifier's own card, associated: its requests are refused as its own, not as the ceremony's
+    let own = Card::new(&base.join("own"), *host.as_bytes());
     let pki = provision(&base, &host, PROD);
-    fs::write(base.join("associations"), card.line(1)).unwrap();
+    fs::write(
+        base.join("associations"),
+        format!("{}{}", card.line(1), own.line(1)),
+    )
+    .unwrap();
     let journal = || Some(("--journal-raft", base.join("verifier.raft")));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -409,6 +456,20 @@ fn production_serve_keeps_the_feed_across_a_restart_and_refuses_admission() {
         });
         let r = call(&mut s, 4, &service).await.unwrap();
         assert_eq!(refusal_code(&r), "ID_ADMISSION_MISSING");
+        // DENY (S5.4 P2, SEAM-19 INV-DEP-45): the verifier's own card is refused as its own card first, ahead of the
+        // production refusal, so the rule stays when the ceremony opens admission
+        let mut h = connect(&run, &pki, &own).await.unwrap();
+        let own_open = Message::OpenChallenge(OpenChallengeRequest {
+            node_id: own.node.as_bytes().to_vec(),
+            purpose: 1,
+            formats_supported: vec![EvidenceFormat::DevelopmentNone.code()],
+        });
+        let r = call(&mut h, 1, &own_open).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_SELF_APPROVAL_FORBIDDEN");
+        let r = call(&mut h, 2, &bundle_for(&own, [0x77; 16]))
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&r), "ID_SELF_APPROVAL_FORBIDDEN");
         // still serving the feed on the same session after the refusals
         snapshot(&mut s, 5, &run).await.generation().unwrap()
     });
@@ -540,6 +601,7 @@ struct Refusal {
     stderr: String,
 }
 
+#[cfg(any(feature = "generic", feature = "provider-attest-bf3"))]
 #[test]
 fn production_serve_refuses_to_start_without_its_safeguards() {
     let (base, _tmp) = scratch("deny");
@@ -664,4 +726,368 @@ fn production_serve_refuses_to_start_without_its_safeguards() {
     let mut server = Server(with_approvals().stderr(Stdio::piped()).spawn().unwrap());
     let run = read_run_file(&run_file, &mut server);
     assert_eq!(run.mode, "production");
+}
+
+/// S5.4 P3 (XO ruling on D35.2), SEAM-19 INV-DEP-45 / CT-DEP-44 (unit half): the `generic-host` production profile (the
+/// `generic` feature) runs the production serve. ALLOW (was P2's exit-78 DENY): the complete production command line
+/// starts, binds and serves in mode `production`, with the member key and the journal created; every admission
+/// guarantee is the one the `bluefield` build has (the own-card refusal first and the ceremony gate:
+/// `production_serve_keeps_the_feed_across_a_restart_and_refuses_admission`, which runs in this build too).
+#[cfg(feature = "generic")]
+#[test]
+fn ct_dep_44_the_generic_host_profile_starts_the_production_serve() {
+    let (base, _tmp) = scratch("generic");
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    let pki = provision(&base, &host, PROD);
+    fs::write(base.join("associations"), card.line(1)).unwrap();
+    let run_file = base.join("serve.run");
+    let raft = base.join("verifier.raft");
+    let mut server = Server(
+        production(
+            &base,
+            &pki,
+            &host,
+            &run_file,
+            Some(("--journal-raft", raft.clone())),
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let run = read_run_file(&run_file, &mut server);
+    assert_eq!(run.mode, "production");
+    assert_eq!(run.trust_domain, PROD);
+    assert_eq!(run.value("ceremony").as_deref(), Some("none"));
+    assert!(raft.exists() && base.join("member.key").exists());
+}
+
+/// S5.4 P3 (review L2), SEAM-19 INV-DEP-45 / CT-DEP-44 (unit half): a build with no deployment profile (the
+/// zero-provider verifier, `--no-default-features`: neither `bluefield` nor `generic-host`) never runs the production
+/// serve; the product has no runtime BlueField signal the verifier could use instead. DENY: the complete production
+/// command line with every safeguard in place exits 78 naming INV-DEP-45, never binds (no run file), and is refused
+/// before the member key or the journal is touched (neither exists afterwards). ALLOW halves: the same command line
+/// serves in a profiled build (the tests above), and every build serves a development trust domain.
+#[cfg(not(any(feature = "generic", feature = "provider-attest-bf3")))]
+#[test]
+fn ct_dep_44_a_build_without_a_profile_refuses_the_production_serve() {
+    let (base, _tmp) = scratch("unprofiled");
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    let pki = provision(&base, &host, PROD);
+    fs::write(base.join("associations"), card.line(1)).unwrap();
+    let run_file = base.join("serve.run");
+    let raft = base.join("verifier.raft");
+    let o = refused(
+        production(
+            &base,
+            &pki,
+            &host,
+            &run_file,
+            Some(("--journal-raft", raft.clone())),
+        ),
+        &run_file,
+    );
+    assert_eq!(o.code, Some(EXIT_CONFIG), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("SEAM-19 INV-DEP-45") && o.stderr.contains("zero-provider"),
+        "{}",
+        o.stderr
+    );
+    assert!(!raft.exists(), "the journal was opened before the refusal");
+    assert!(
+        !base.join("member.key").exists(),
+        "the member key was drawn before the refusal"
+    );
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// S5.4 P3, the bootstrap ceremony through the built binary (module docs). The root and the administrator key are
+/// generated here and never leave the test.
+#[cfg(any(feature = "generic", feature = "provider-attest-bf3"))]
+#[test]
+fn production_serve_records_the_bootstrap_ceremony_once() {
+    use nv_stx_identity::cert::bed_pki::BedRoot;
+    use nv_stx_identity::member_approval::p256_spki_sha256;
+    use nv_stx_identity::trust::cert_spki_sha256;
+    use nv_stx_identity::verifier_bootstrap::{VerifierBootstrap, sign_verifier_bootstrap};
+
+    let (base, _tmp) = scratch("ceremony");
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    let pki = provision(&base, &host, PROD);
+    fs::write(base.join("associations"), card.line(1)).unwrap();
+    let raft = || Some(("--journal-raft", base.join("verifier.raft")));
+    // a first start learns the member (its key file persists) and has no ceremony
+    let run_file = base.join("serve-0.run");
+    let mut server = Server(
+        production(&base, &pki, &host, &run_file, raft())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let run = read_run_file(&run_file, &mut server);
+    assert_eq!(run.value("ceremony").as_deref(), Some("none"));
+    drop(server);
+    // the security administrator's root-signed artefact naming this member, its card and its leaf
+    let root = BedRoot::new().unwrap();
+    let admin = aws_lc_rs::signature::EcdsaKeyPair::generate(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+    )
+    .unwrap();
+    let admin_point: [u8; 65] = aws_lc_rs::signature::KeyPair::public_key(&admin)
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let now_ms = now_s() * 1_000;
+    let artefact = |leaf: [u8; 32]| VerifierBootstrap {
+        trust_domain: PROD.to_owned(),
+        cluster_id: *pki.cluster.as_bytes(),
+        node_id: *host.as_bytes(),
+        member_id: run.member_id,
+        member_key_spki_sha256: p256_spki_sha256(&run.member_public),
+        raft_node: 1,
+        admin_approval_key: admin_point,
+        issued_at_ms: now_ms - 60_000,
+        not_after_ms: now_ms + 3_600_000,
+        listener_leaf_spki_sha256: leaf,
+    };
+    let leaf = cert_spki_sha256(&pki.leaf_der).unwrap();
+    let write = |name: &str, b: &VerifierBootstrap| {
+        let p = base.join(name);
+        let bytes = sign_verifier_bootstrap(b, root.cert_der(), |tbs| root.sign(tbs)).unwrap();
+        fs::write(&p, bytes).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    };
+    let good = write("bootstrap.cose", &artefact(leaf));
+    let other_leaf = write("bootstrap-other-leaf.cose", &artefact([0xB2; 32]));
+    let with = |run_file: &Path, file: &Path, pin: &[u8; 32]| {
+        let mut c = production(&base, &pki, &host, run_file, raft());
+        c.arg("--bootstrap-artefact")
+            .arg(file)
+            .arg("--bootstrap-root-pin")
+            .arg(hex(pin));
+        c
+    };
+    // DENY: another root pin, another listener leaf: the start is refused and nothing is recorded
+    let deny_run = base.join("serve-deny.run");
+    let other_pin = BedRoot::new().unwrap().pin();
+    for (what, file, pin) in [
+        ("another root", &good, &other_pin),
+        ("another leaf", &other_leaf, &root.pin()),
+    ] {
+        let o = refused(with(&deny_run, file, pin), &deny_run);
+        assert_eq!(o.code, Some(EXIT_CONFIG), "{what}: {}", o.stderr);
+        assert!(
+            o.stderr.contains("ID_CERT_CHAIN_INVALID"),
+            "{what}: {}",
+            o.stderr
+        );
+    }
+    let run_file = base.join("serve-after-deny.run");
+    let mut server = Server(
+        production(&base, &pki, &host, &run_file, raft())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let r = read_run_file(&run_file, &mut server);
+    assert_eq!(
+        r.value("ceremony").as_deref(),
+        Some("none"),
+        "nothing recorded"
+    );
+    drop(server);
+    // ALLOW: the artefact records the ceremony
+    let run_file = base.join("serve-1.run");
+    let mut server = Server(
+        with(&run_file, &good, &root.pin())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let run1 = read_run_file(&run_file, &mut server);
+    assert_eq!(run1.member_id, run.member_id, "the same member");
+    assert_eq!(run1.value("ceremony").as_deref(), Some("recorded"));
+    assert_eq!(run1.value("bootstrap_root_pin"), Some(hex(&root.pin())));
+    assert_eq!(
+        run1.value("admin_approval_key_spki_sha256"),
+        Some(hex(&p256_spki_sha256(&admin_point)))
+    );
+    assert_eq!(run1.value("bootstrap_founder"), Some(hex(&run.member_id)));
+    drop(server);
+    // ALLOW: a restart without the artefact keeps the ceremony; the same artefact again changes nothing
+    for (name, cmd) in [
+        (
+            "serve-2.run",
+            production(&base, &pki, &host, &base.join("serve-2.run"), raft()),
+        ),
+        (
+            "serve-3.run",
+            with(&base.join("serve-3.run"), &good, &root.pin()),
+        ),
+    ] {
+        let mut cmd = cmd;
+        let mut server = Server(cmd.stderr(Stdio::piped()).spawn().unwrap());
+        let r = read_run_file(&base.join(name), &mut server);
+        assert_eq!(r.value("ceremony").as_deref(), Some("recorded"), "{name}");
+        assert_eq!(r.value("bootstrap_root_pin"), Some(hex(&root.pin())));
+    }
+}
+
+/// Sends SIGHUP to `server` (the administrator's approval step).
+fn hangup(server: &Server) {
+    let hup = Command::new("kill")
+        .arg("-HUP")
+        .arg(server.0.id().to_string())
+        .status()
+        .unwrap();
+    assert!(hup.success(), "harness: kill -HUP (NO DATA)");
+}
+
+/// `card`'s answer to `OpenChallenge` once its `MK` session is up and answers (within 20 s: an associations reload in
+/// flight), or `None` while its handshake is refused.
+async fn open_answer(run: &Run, pki: &Pki, card: &Card) -> Option<Message> {
+    let mut s = connect(run, pki, card).await.ok()?;
+    let open = Message::OpenChallenge(OpenChallengeRequest {
+        node_id: card.node.as_bytes().to_vec(),
+        purpose: 1,
+        formats_supported: vec![EvidenceFormat::DevelopmentNone.code()],
+    });
+    call(&mut s, 1, &open).await.ok()
+}
+
+/// S5.4 P4 (WP-D4-04 tasks 6 and 7; SEAM-13 §3.22, INV-ID-13, INV-ID-34; CT-ID-29's verifier half on one host: engine
+/// evidence, never multi-card), through the built binary in every build with a deployment profile. ALLOW: the
+/// administrator approves card B (a new `NodeId` with its own `MK`) replacing card A (`replaces=` on B's associations
+/// line, SIGHUP): the member-signed snapshot carries one `Node` entry revoking A whole with reason 2 (node replaced); B's
+/// `MK` session reads the feed and its `OpenChallenge` gets past the quarantine to the production mode's own answer
+/// (`ID_UNSUPPORTED_EVIDENCE_FORMAT`, no production policy yet), so B inherits nothing of A's revocation. DENY: A's
+/// `MK` gets no session once replaced; when A returns (listed again, SIGHUP) its `OpenChallenge` and `SubmitEvidence`
+/// answer `ID_ADMISSION_REVOKED` and its feed read `ID_ROLE_MISMATCH`, and after a restart on the same journal A is
+/// still quarantined while B is not.
+#[cfg(any(feature = "generic", feature = "provider-attest-bf3"))]
+#[test]
+fn ct_id_29_a_replaced_card_is_quarantined_and_a_returning_one_stays_so() {
+    let (base, _tmp) = scratch("replace");
+    let old = Card::new(&base.join("card-a"), [0x21; 16]);
+    let new = Card::new(&base.join("card-b"), [0x22; 16]);
+    let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    let pki = provision(&base, &host, PROD);
+    let assoc = base.join("associations");
+    fs::write(&assoc, old.line(1)).unwrap();
+    let journal = || Some(("--journal-raft", base.join("verifier.raft")));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run_file = base.join("serve-1.run");
+    let mut server = Server(
+        production(&base, &pki, &host, &run_file, journal())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let run = read_run_file(&run_file, &mut server);
+    let quarantined = Subject::Node {
+        node_id: *old.node.as_bytes(),
+        below_key_epoch: None,
+    };
+    rt.block_on(async {
+        // control: before the replacement A is answered by the production mode itself
+        let r = open_answer(&run, &pki, &old).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_UNSUPPORTED_EVIDENCE_FORMAT");
+    });
+
+    // ALLOW: the administrator approves B replacing A
+    let b_line = format!(
+        "{} {} 1 replaces={}\n",
+        new.node.to_text(),
+        new.pin.fingerprint.display(),
+        old.node.to_text()
+    );
+    fs::write(&assoc, &b_line).unwrap();
+    hangup(&server);
+    let view = rt.block_on(async {
+        let start = Instant::now();
+        loop {
+            if let Ok(mut s) = connect(&run, &pki, &new).await {
+                let ask = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+                if let Ok(Message::RevocationFeed(_)) = call(&mut s, 1, &ask).await {
+                    break snapshot(&mut s, 2, &run).await;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the reload never associated the replacement"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    assert_eq!(view.entries().len(), 1, "{:?}", view.entries());
+    assert_eq!(view.entries()[0].subject, quarantined);
+    assert_eq!(view.entries()[0].reason, 2, "reason 2: node replaced");
+    rt.block_on(async {
+        // ALLOW: B is past the quarantine; the production mode answers it as any admitted-to-ask card
+        let r = open_answer(&run, &pki, &new).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_UNSUPPORTED_EVIDENCE_FORMAT");
+        // DENY: A, replaced, has no session that answers
+        assert!(open_answer(&run, &pki, &old).await.is_none(), "A's MK");
+    });
+
+    // DENY: A returns (the operator lists it again; B's approval line is done and a replaced node is never listed beside
+    // its replacement's replaces=): quarantined, with the named reason
+    fs::write(&assoc, format!("{}{}", new.line(1), old.line(1))).unwrap();
+    hangup(&server);
+    let returning = |run: &Run| {
+        rt.block_on(async {
+            let start = Instant::now();
+            loop {
+                if let Some(r) = open_answer(run, &pki, &old).await {
+                    let mut s = connect(run, &pki, &old).await.unwrap();
+                    let submit = call(&mut s, 1, &bundle_for(&old, [0x77; 16]))
+                        .await
+                        .unwrap();
+                    let ask = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+                    let feed = call(&mut s, 2, &ask).await.unwrap();
+                    break (r, submit, feed);
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "the reload never associated the returning card"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let (open, submit, feed) = returning(&run);
+    assert_eq!(refusal_code(&open), "ID_ADMISSION_REVOKED");
+    assert_eq!(refusal_code(&submit), "ID_ADMISSION_REVOKED");
+    assert_eq!(refusal_code(&feed), "ID_ROLE_MISMATCH");
+    drop(server);
+
+    // DENY after a restart on the same journal: A still quarantined; ALLOW: B is not
+    let run_file = base.join("serve-2.run");
+    let mut server = Server(
+        production(&base, &pki, &host, &run_file, journal())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let run2 = read_run_file(&run_file, &mut server);
+    let (open, submit, _) = returning(&run2);
+    assert_eq!(refusal_code(&open), "ID_ADMISSION_REVOKED");
+    assert_eq!(refusal_code(&submit), "ID_ADMISSION_REVOKED");
+    rt.block_on(async {
+        let r = open_answer(&run2, &pki, &new).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_UNSUPPORTED_EVIDENCE_FORMAT");
+        let mut s = connect(&run2, &pki, &new).await.unwrap();
+        let view = snapshot(&mut s, 1, &run2).await;
+        assert_eq!(view.entries().len(), 1, "no second entry at the restart");
+        assert_eq!(view.entries()[0].subject, quarantined);
+    });
 }

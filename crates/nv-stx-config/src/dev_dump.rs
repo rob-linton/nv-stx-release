@@ -63,14 +63,15 @@ pub const CAPTURE_CLASS: &str = "dev-capture";
 /// The label's `contents`.
 pub const CONTENTS: [&str; 2] = ["memory", "stack"];
 
-/// The key-holding units: exactly those shipped with `LimitCORE=0` (`packaging/{console,kms,lb,storage}/systemd/`). A
-/// template (`…@.service`) stands for every instance of it.
-pub const KEY_HOLDING_UNITS: [&str; 6] = [
+/// The key-holding units: exactly those shipped with `LimitCORE=0` (`packaging/{console,kms,lb,storage,verifier}/systemd/`).
+/// A template (`…@.service`) stands for every instance of it.
+pub const KEY_HOLDING_UNITS: [&str; 7] = [
     "nv-stx-console.service",
     "nv-stx-kms.service",
     "nv-stx-lb.service",
     "nvstx-lbworker@.service",
     "nv-stx-storage.service",
+    "nv-stx-verifier.service",
     "nvstx-worker@.service",
 ];
 

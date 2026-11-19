@@ -547,10 +547,13 @@ fn wait_ready(notify: &UnixDatagram, st: &mut Proc) -> Result<(), Option<i32>> {
     panic!("harness: no READY=1 within {WAIT:?} (NO DATA)");
 }
 
-/// One HELLO with `lb`: Ready (a PING answered) or storage's SESSION_ERROR `(status, code)`.
+/// One HELLO with `lb`: Ready (a PING answered), storage's SESSION_ERROR `(status, code)` at HELLO, or a session Ready
+/// and then closed by CT-ID-12 before its PING was answered (`ClosedAfterReady`, the SESSION_ERROR's `(status, code)`).
+/// A DENY needs `Refused`: the refusal at HELLO, never the close after it.
 enum Hello {
     Ready(Initiator),
     Refused(u32, u32),
+    ClosedAfterReady(u32, u32),
 }
 
 fn hello(rpc: &Path, lb: &Lb, bundle_pem: &str, signers: &AdmissionSigners) -> Hello {
@@ -563,8 +566,35 @@ fn hello(rpc: &Path, lb: &Lb, bundle_pem: &str, signers: &AdmissionSigners) -> H
     }
     let acked = i.check_ack(f, lb, bundle_pem, signers);
     i.send_finish(lb, &acked);
-    i.conn.ping(7);
-    Hello::Ready(i)
+    // Since CT-ID-12 (#3224) storage closes a live session within its watch tick once the feed revokes one of its
+    // decisions: a session Ready a moment before the delta lands gets GOAWAY REVOKED then SESSION_ERROR in place of the
+    // PONG. That is the revocation reaching storage mid-handshake: `ClosedAfterReady`, which `hello_until` skips like
+    // `Ready` and every DENY rejects (a DENY proves the refusal at HELLO).
+    i.conn.send(
+        FrameType::Ping,
+        0,
+        0,
+        &proto::Ping { nonce: 7 }.encode_to_vec(),
+    );
+    loop {
+        let f = i.conn.frame(Duration::from_secs(5));
+        match f.header.frame_type() {
+            FrameType::Pong => {
+                let p = proto::Ping::decode(f.body.as_slice()).expect("PONG");
+                assert_eq!(p.nonce, 7);
+                return Hello::Ready(i);
+            }
+            // storage's own liveness PING is answered and skipped
+            FrameType::Ping => i.conn.send(FrameType::Pong, 0, 0, &f.body),
+            // the SESSION_ERROR that follows names the status and code
+            FrameType::GoAway => {}
+            FrameType::SessionError => {
+                let e = proto::SessionError::decode(f.body.as_slice()).expect("SESSION_ERROR body");
+                return Hello::ClosedAfterReady(e.status, e.error.map_or(0, |s| s.code));
+            }
+            t => panic!("expected PONG, got {t:?}"),
+        }
+    }
 }
 
 /// HELLO until storage's answer is not `skip` (a refusal code), within 10 s.
@@ -763,7 +793,9 @@ fn storage_refuses_a_revoked_lb_and_new_sessions_on_a_stale_feed() {
     // since a never-read feed is stale, an alert and never a refusal); the first apply clears the alert from STATUS=
     let existing1 = match hello(&rpc, &lb1, &bundle_pem, &signers) {
         Hello::Ready(i) => i,
-        Hello::Refused(s, c) => panic!("lb1 refused ({s}, {c}):\n{}", tail(&slog)),
+        Hello::Refused(s, c) | Hello::ClosedAfterReady(s, c) => {
+            panic!("lb1 refused ({s}, {c}):\n{}", tail(&slog))
+        }
     };
     wait_status(
         &notify,
@@ -793,7 +825,8 @@ fn storage_refuses_a_revoked_lb_and_new_sessions_on_a_stale_feed() {
         &lb1,
         &bundle_pem,
         &signers,
-        |h| matches!(h, Hello::Ready(_)),
+        // a session closed straight after Ready is the delta landing mid-handshake: HELLO again
+        |h| matches!(h, Hello::Ready(_) | Hello::ClosedAfterReady(..)),
         "revocation of the old lb decision",
     );
     assert!(
@@ -834,8 +867,8 @@ fn storage_refuses_a_revoked_lb_and_new_sessions_on_a_stale_feed() {
     match hello(&rpc, &lb1, &bundle_pem, &signers) {
         Hello::Refused(FAILED, c) if c == revoked => {}
         Hello::Refused(s, c) => panic!("expected ID_ADMISSION_REVOKED while stale, got ({s}, {c})"),
-        Hello::Ready(_) => {
-            panic!("a revocation already applied must stay enforced on a stale feed")
+        Hello::Ready(_) | Hello::ClosedAfterReady(..) => {
+            panic!("a revocation already applied must stay enforced on a stale feed (at HELLO)")
         }
     }
     // PRESERVE: the session that was Ready before still answers.

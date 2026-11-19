@@ -34,12 +34,18 @@ const OUTBOX_SCAN_ALLOWS: &[(u8, FamilyOp)] = &[(0x70, Get), (0x70, Scan), (0x72
 /// moves with the job's state, so put and delete), JobIdempotencyIndex 0x86, and BucketRecord 0x03 and ObjectVersion
 /// 0x11 read only, and PluginBinding 0x80 get and range read only (WP-D1-07 task 3 part 2: the event's bucket's binding
 /// plan). PublicationMarker 0x16 is in no list: no typed get, put or delete (the commit's own marker is
-/// `ScopeGate::marker`'s, tested below).
+/// `ScopeGate::marker`'s, tested below). (S3.7 task 4a; SEAM-03, SEAM-14 and SEAM-18 rulings of 18 November 2026)
+/// OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put, for the one `ext.job.finished` audit event of a job
+/// step that ends its job: the family table admits them, and `ScopeGate::put` and `ScopeGate::marker` narrow them to
+/// that event (`tests_feed_audit.rs`).
 const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x03, Get),
     (0x11, Get),
     (0x70, Get),
     (0x70, Scan),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
     (0x72, Get),
     (0x72, Put),
     (0x80, Get),
@@ -182,6 +188,10 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     }
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
+    }
+    // (S5.8 slice 2) the write scope always carries its grant's facts, as its product constructor builds it
+    if purpose == ScopePurpose::IngressGroupsWrite {
+        return s58_writes::write_scope();
     }
     // (S4.2-C) the System grant's scope, as its product constructor builds it
     if purpose == ScopePurpose::SystemRoleBindingAdmin {
@@ -686,7 +696,10 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         for family in 0..=u8::MAX {
             for op in OPS {
                 let want = domain == DomainClass::Administrative
-                    && matches!(family, 0x2B | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x25)
+                    && matches!(
+                        family,
+                        0x2B | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x25 | 0x2D
+                    )
                     && matches!(op, Get | Put);
                 assert_eq!(
                     family_admitted(ScopePurpose::ClusterBootstrap, domain, family, op),
@@ -697,7 +710,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
             }
         }
     }
-    assert_eq!(admitted, 14);
+    assert_eq!(admitted, 16);
 
     let principal = PrincipalContext {
         principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
@@ -747,16 +760,25 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         g.get::<crate::records::tenant_record::TenantRecord>(&t01),
         "a tenant 0x01 under the latch scope",
     );
-    // (9b-3b) nor the realm row: 0x03 is reachable under a latched-tenant grant only
+    // (9b-3b) the realm row is written under a latched-tenant grant only; (S4.2-D) the latch scope, which the
+    // system-root step runs under, reads it (the root's step requires it Active) and never writes it
     let r03 = crate::authority::ProductRealmKey {
         realm_id: [0xB4; 16],
     }
     .key_bytes()
     .unwrap();
-    scope_violation(
-        g.get::<crate::records::local_account::ProductRealmBody>(&r03),
-        "a 0x03 under the latch scope",
-    );
+    let realm = crate::records::local_account::ProductRealmBody {
+        realm_id: vec![0xB4; 16],
+        state: crate::records::local_account::REALM_ACTIVE,
+    };
+    g.get::<crate::records::local_account::ProductRealmBody>(&r03)
+        .unwrap();
+    for exp in [Some(None), None, Some(Some(1))] {
+        scope_violation(
+            g.put(&r03, &realm, exp),
+            "a 0x03 write under the latch scope",
+        );
+    }
 }
 
 /// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) The tenant-rows bootstrap scope (latched tenant `t`): its
@@ -1550,6 +1572,7 @@ every_purpose! {
     HeldKeyMarker,
     IdentityAdmin,
     IngressGroups,
+    IngressGroupsWrite,
     InstallationAdmin,
     LbAdapter,
     LimitsAdmin,
@@ -2046,6 +2069,10 @@ mod retire_census;
 #[path = "tests_lb_meter.rs"]
 mod lb_meter;
 
+// (S3.7 task 4a) the FeedDelivery scope's one outbox write, the ext.job.finished audit event of a job-ending step
+#[path = "tests_feed_audit.rs"]
+mod feed_audit;
+
 // (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
@@ -2058,6 +2085,10 @@ mod role_binding;
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
 
+// (S5.8 slice 2) the IngressGroupsWrite (46) scope and the product AdminAudit scope of the system's stream
+#[path = "tests_s58_writes.rs"]
+pub(super) mod s58_writes;
+
 // (S4.2-B) a tenant target's LimitsAdmin scope: its role check, its AdminIdempotency 0x0B and its T2 append
 #[path = "tests_limits_tenant.rs"]
 mod limits_tenant;
@@ -2066,6 +2097,11 @@ mod limits_tenant;
 // AdminIdempotency 0x0B and the System T2 append
 #[path = "tests_system_grant.rs"]
 mod system_grant;
+
+// (S4.2-D) the system-root step under the latch scope (no latched tenant): the system root's 0x04, 0x25, 0x05 and the
+// SystemRoot 0x2D under the System header, the realm read only; and what the tenant-rows scope still cannot reach
+#[path = "tests_system_root.rs"]
+mod system_root;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by
