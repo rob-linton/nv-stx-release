@@ -620,7 +620,7 @@ fn coupling_of(before: &BTreeMap<Vec<u8>, Vec<u8>>, after: &BTreeMap<Vec<u8>, Ve
         match (before.get(k), after.get(k)) {
             (b, Some(a)) if b != Some(a) => {
                 let (kh, _) = validate_key(k).unwrap();
-                let v = decode_value(&kh, a, &[]).unwrap();
+                let v = decode_value(&kh, a, crate::authority::KNOWN_CAPS).unwrap();
                 puts.push((
                     k.clone(),
                     v.header.schema_id,
