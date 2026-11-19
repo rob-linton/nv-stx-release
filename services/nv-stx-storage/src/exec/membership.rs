@@ -385,6 +385,10 @@ struct Mirror {
     revision: u64,
     /// `None`: not loaded in this period (every one-sync ack takes two-sync until a pass loads it).
     loaded: Option<Loaded>,
+    /// The start's shrink emptied the mirror ([`PendingList::empty`]) and its CAS has not been seen to commit: a
+    /// `Listed` answer or a read showing the bucket is no proof (the shrink may commit over that same revision and
+    /// erase it), so only a committed add (`Added`, `AllPending`) lists a bucket; any other answer takes two-sync.
+    shrinking: bool,
 }
 
 #[derive(Debug)]
@@ -499,6 +503,15 @@ impl PendingList {
         if m.period != period {
             return None;
         }
+        // SEAM-05 INV-IO-01 (q162 C2 review H1): while the shrink's CAS may still commit over the revision this
+        // evidence was read at, only a committed add (which moves the revision, so that CAS loses) lists the bucket
+        if added.is_none() && m.shrinking {
+            tracing::debug!(
+                "q162 C2: the bucket is listed only in a record the start shrink may still empty; this write takes \
+                 two-sync"
+            );
+            return None;
+        }
         m.revision = m.revision.max(revision);
         let l = m.loaded.as_mut()?;
         let was_all = l.all;
@@ -571,6 +584,7 @@ impl PendingList {
         let mut m = self.lock();
         m.period = m.period.wrapping_add(1);
         m.revision = m.revision.max(revision);
+        m.shrinking = true;
         if let Some(l) = m.loaded.as_mut() {
             l.buckets.clear();
             l.all = false;
@@ -581,7 +595,9 @@ impl PendingList {
         self.shrunk.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The shrink committed (or there was nothing to shrink): a `Listed` answer is proof again.
     fn note_shrunk(&self) {
+        self.lock().shrinking = false;
         self.shrunk
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -1421,7 +1437,8 @@ pub(crate) fn windowless_pass(
 /// the flag kept. Once per process, at a pass that renewed the lease, within this binary's protocol, and only while
 /// `settled` (the start replay done and every one-sync ack published or withdrawn): a failed or partial replay or
 /// reconcile keeps the list. The mirror is emptied in a new flag period before the CAS (an ack listed earlier takes
-/// two-sync), and `settled` is read again after that, so an ack answered before it holds a place this second read sees.
+/// two-sync), and `settled` is read again after that, so an ack answered before it holds a place this second read sees;
+/// one admitted after that read lists its bucket only by a committed add, which makes this CAS lose (`Mirror::shrinking`).
 /// A lost CAS or an unknown outcome writes nothing more: the next pass decides again (an over-listing meanwhile is safe).
 fn shrink_pass(
     lease: &WriterLease,

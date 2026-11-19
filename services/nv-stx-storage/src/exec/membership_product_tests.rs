@@ -1615,6 +1615,20 @@ fn listing_node(
     inst: u8,
     ack: Arc<super::bench_ack::BenchAck>,
 ) -> (Arc<super::bench_ack::BenchAck>, Arc<WriterLease>, Join) {
+    listing_node_hooked(map, me, inst, ack, None)
+}
+
+/// Run right after a `settled` read that answered true (a PUT admitted at that moment).
+type SettledHook = Arc<dyn Fn(&super::bench_ack::BenchAck) + Send + Sync>;
+
+/// [`listing_node`], with `hook` run right after each settled read that answered true.
+fn listing_node_hooked(
+    map: &Arc<Map>,
+    me: NodeId,
+    inst: u8,
+    ack: Arc<super::bench_ack::BenchAck>,
+    hook: Option<SettledHook>,
+) -> (Arc<super::bench_ack::BenchAck>, Arc<WriterLease>, Join) {
     let lease = Arc::new(WriterLease::new(true, me, [inst; 16], 20_000, 5_000).require_join());
     ack.set_lease(Arc::clone(&lease));
     let weak = Arc::downgrade(&ack);
@@ -1622,8 +1636,14 @@ fn listing_node(
         gate: super::membership::PeerGate::unread(),
         flaggable: true,
         settled: Arc::new(move || {
-            weak.upgrade()
-                .is_some_and(|a| a.pending_all() == 0 && !a.replay_pending())
+            let Some(a) = weak.upgrade() else {
+                return false;
+            };
+            let ok = a.pending_all() == 0 && !a.replay_pending();
+            if let Some(h) = hook.as_ref().filter(|_| ok) {
+                h(&a);
+            }
+            ok
         }),
         list: super::membership::PendingList::default(),
     });
@@ -1988,6 +2008,81 @@ fn q162_c2_the_start_shrink_waits_for_the_replay_and_every_place() {
         vec![b.as_bytes().to_vec()],
         "once per start"
     );
+}
+
+/// q162 C2 review H1 (RACE DENY, the SEAM-05 owner's condition 4): X restarts over its entry that lists B, settles, and
+/// its shrink pass reads `settled` a second time (after emptying its mirror); right after that read, before the shrink's
+/// CAS, a PUT into B is admitted. CP-019 answers `Listed` over the same revision the shrink then commits over, so that
+/// answer is no proof: the PUT takes two-sync, and the shrink empties the list. ALLOW: the next PUT into B lists it with
+/// a committed add and is one-sync.
+#[test]
+fn q162_c2_a_put_admitted_inside_the_shrink_window_takes_two_sync() {
+    use super::bench_ack::{Ticket, object_meta_gate};
+    let map = Arc::new(Map::default());
+    map.cas.store(true, Ordering::SeqCst);
+    let x = id(0x51);
+    let b = bucket_of(0x42);
+    let earlier = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 3,
+        protocol: MEMBERSHIP_PROTOCOL,
+        windowless_acks: true,
+        pending_buckets: vec![b.as_bytes().to_vec()],
+        ..declared(0x51)
+    };
+    *map.record.lock().unwrap() = Some((record(vec![earlier]), 4));
+    // armed with 2: the PUT is admitted right after the armed pass's second true settled read (the shrink's, after
+    // `empty`)
+    let armed = Arc::new(AtomicU64::new(0));
+    let got: Arc<Mutex<Vec<Option<Ticket>>>> = Arc::default();
+    let hook: SettledHook = {
+        let (armed, got) = (Arc::clone(&armed), Arc::clone(&got));
+        Arc::new(move |a| {
+            if armed.load(Ordering::SeqCst) > 0 && armed.fetch_sub(1, Ordering::SeqCst) == 1 {
+                got.lock().unwrap().push(a.admit(b, b"race"));
+            }
+        })
+    };
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    let (ack, lease, join) = listing_node_hooked(&map, x, 9, ack, Some(hook));
+    let rows = GenRows::at(5);
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    assert_eq!(
+        own_of(&map, x).pending_buckets.len(),
+        1,
+        "the join carried the list"
+    );
+    ack.mark_replayed();
+    armed.store(2, Ordering::SeqCst);
+    let _ = renew_and_join(&lease, &rows, Some(&join));
+    assert_eq!(
+        armed.load(Ordering::SeqCst),
+        0,
+        "the shrink read settled twice"
+    );
+    let raced = got
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("a PUT admitted inside the shrink window");
+    let own = own_of(&map, x);
+    assert!(
+        own.pending_buckets.is_empty() && !own.pending_all,
+        "the shrink committed over the revision the PUT's Listed answer was read at"
+    );
+    assert!(
+        raced.is_none(),
+        "DENY: a one-sync place in B, which the record no longer lists"
+    );
+    assert_eq!(ack.unlisted_count(), 1, "counted as an unlisted two-sync");
+    assert_eq!(ack.pending_all(), 0, "its place released");
+    // ALLOW: after the shrink, B is listed by a committed add before the next one-sync ack
+    let adds = map.adds.load(Ordering::SeqCst);
+    let t = ack.admit(b, b"k2").expect("listed again, one-sync");
+    assert_eq!(map.adds.load(Ordering::SeqCst), adds + 1);
+    assert_eq!(own_of(&map, x).pending_buckets, vec![b.as_bytes().to_vec()]);
+    assert!(t.listed_still());
+    ack.finish(&t);
 }
 
 /// q162 C2 (h) (C1 review M1): leaving `Listed` swaps the state and keeps the set, so a reader never sees `Listed` with a
