@@ -124,6 +124,24 @@ impl LiveWorker for TestWorker {
             }),
         }
     }
+    // S3.8: a window naming `dataset-id` continues, any other is vetoed (CP-007's inspect-body rule, in brief)
+    fn inspect(
+        &mut self,
+        _hook: HookId,
+        input: nv_stx_extension_api::dispatch::WindowView<'_>,
+        _deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        match self.answer {
+            Answer::Fail(e) => Err(e),
+            Answer::Policy if input.bytes.windows(10).any(|w| w == b"dataset-id") => {
+                Ok(GateOutcome::Continue)
+            }
+            Answer::Policy => Ok(GateOutcome::Deny {
+                reason: BoundedReason::new("a record has no dataset-id"),
+                code: None,
+            }),
+        }
+    }
     fn kill(&mut self) {}
 }
 

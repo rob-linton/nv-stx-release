@@ -31,7 +31,7 @@ use nv_stx_extension::supervisor::{
     BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher, WorkerSupervisor,
 };
 use nv_stx_extension_api::dispatch::{
-    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome, WindowView,
 };
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -304,7 +304,7 @@ impl Resolver {
     }
 }
 
-/// One binding's worker, as the gate a request runs (put.admit, get.admit, object.pre-publish). The worker key and
+/// One binding's worker, as the gate a request runs (put.admit, put.inspect, get.admit, object.pre-publish). The worker key and
 /// settings travel with it, so a call never runs under another binding's key or settings.
 pub(crate) struct BoundWorker {
     supervisor: Arc<WorkerSupervisor<DynLauncher>>,
@@ -361,6 +361,18 @@ impl HookDispatcher for BoundWorker {
     ) -> Result<PrePublishOutcome, ExtError> {
         self.supervisor
             .pre_publish_request(&self.key, &self.config, ctx, hook, input, deadline)
+    }
+
+    // S3.8: put.inspect under this binding's own key and settings, in the request's context
+    fn inspect_window(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.supervisor
+            .inspect_request(&self.key, &self.config, ctx, hook, input, deadline)
     }
 }
 

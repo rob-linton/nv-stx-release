@@ -96,32 +96,50 @@ fn pre_publish_of(
     }))
 }
 
+/// (S2.7 3e, S3.8) The gates a bucket's binding installs on one PutObject on a resolving host: its W5 pre-publish gate
+/// and its W2 put.inspect gate, each the binding's own worker (`None`: that hook's plan is empty).
+#[derive(Default)]
+pub(crate) struct Gates {
+    pub(crate) pre_publish: Option<PrePublishGate>,
+    pub(crate) put_inspect: Option<PrePublishGate>,
+}
+
 /// (S2.7 3e) A PutObject's gates on a resolving host (a product start, [`Resolver`]): one read of the bucket's records
-/// gives the `put.admit` and `object.pre-publish` plans; `put.admit` runs on the bound binding's worker, then `put`
-/// runs with the pre-publish gate its plan installs. Every refusal answers before `put` is called, so no byte is
-/// staged (D36 (c)); an unbound bucket runs no gate.
+/// gives the `put.admit`, `put.inspect` and `object.pre-publish` plans; `put.admit` runs on the bound binding's worker,
+/// then `put` runs with the gates the other two plans install ([`Gates`]; S3.8: put.inspect at W2 on the first window,
+/// under the binding's own key and settings). Every refusal answers before `put` is called, so no byte is staged
+/// (D36 (c)); an unbound bucket runs no gate.
 ///
 /// # Errors
 /// The refusal's status and registered code.
 pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
     resolver: &Resolver,
     md: &M,
-    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<2>>>) -> Plans<2>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<3>>>) -> Plans<3>,
     ctx: &RequestContext,
     t: &px::PutTarget,
-    put: impl FnOnce(Option<PrePublishGate>) -> R,
+    put: impl FnOnce(Gates) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    let [admit, pre] = resolved(
+    let [admit, inspect, pre] = resolved(
         md,
         ctx,
-        [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
+        [
+            binding_gate::PUT_ADMIT,
+            binding_gate::PUT_INSPECT,
+            binding_gate::PRE_PUBLISH,
+        ],
         block_on,
     )?;
     if let Some((w, b)) = worker_of(resolver, admit)? {
         run_bound(&w, Some(w.release()), false, ctx, t, Some(&b))?;
     }
-    let pre = pre_publish_of(resolver, pre)?;
-    Ok(put(pre))
+    // the same shape as pre-publish: the binding's worker, a required gate (a failure refuses, never a pass)
+    let put_inspect = pre_publish_of(resolver, inspect)?;
+    let pre_publish = pre_publish_of(resolver, pre)?;
+    Ok(put(Gates {
+        pre_publish,
+        put_inspect,
+    }))
 }
 
 /// (S2.7 3e) A CompleteMultipartUpload's `object.pre-publish` gate on a resolving host, from the bucket's records.
@@ -140,8 +158,8 @@ pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
 
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
 /// No hook covers a multipart upload yet (no part-ready, and a Complete runs only `object.pre-publish`), so an upload
-/// would carry bytes past `put.admit`: a bucket whose `put.admit` plan runs refuses the create with `EXT_UNSUPPORTED`
-/// (`NotImplemented` 501). The plan's own refusal and a failed records read refuse too (SEAM-16 INV-EXT-18); an unbound
+/// would carry bytes past `put.admit` (or, S3.8, past `put.inspect`): a bucket whose `put.admit` or `put.inspect` plan
+/// runs refuses the create with `EXT_UNSUPPORTED` (`NotImplemented` 501). The plan's own refusal and a failed records read refuse too (SEAM-16 INV-EXT-18); an unbound
 /// bucket, or one bound to other hooks only, runs `create` as before, with no lookup, launch or worker RPC
 /// (INV-EXT-38). Every refusal answers before `create` is called, so no upload is stored.
 ///
@@ -149,15 +167,21 @@ pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
 /// The refusal's status and registered code.
 pub(crate) fn create_upload_resolved<M: MetadataAuthority, R>(
     md: &M,
-    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<2>>>) -> Plans<2>,
     ctx: &RequestContext,
     create: impl FnOnce() -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    let [(plan, _)] = resolved(md, ctx, [binding_gate::PUT_ADMIT], block_on)?;
-    match plan {
-        Plan::NoRecords | Plan::Empty => Ok(create()),
-        Plan::Refuse(c) => Err((RpcStatus::Failed, c)),
-        Plan::Run => Err((RpcStatus::Failed, ext::EXT_UNSUPPORTED)),
+    // S3.8: a put.inspect binding refuses too: an upload's parts would carry bytes it never inspects
+    let [(admit, _), (inspect, _)] = resolved(
+        md,
+        ctx,
+        [binding_gate::PUT_ADMIT, binding_gate::PUT_INSPECT],
+        block_on,
+    )?;
+    match (admit, inspect) {
+        (Plan::Refuse(c), _) | (_, Plan::Refuse(c)) => Err((RpcStatus::Failed, c)),
+        (Plan::Run, _) | (_, Plan::Run) => Err((RpcStatus::Failed, ext::EXT_UNSUPPORTED)),
+        _ => Ok(create()),
     }
 }
 
