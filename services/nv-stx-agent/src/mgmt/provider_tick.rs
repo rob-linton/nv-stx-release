@@ -45,10 +45,10 @@ use nv_stx_extension_api::provider_channel::METHOD_TICK;
 use nv_stx_extension_api::provider_channel::host::{
     ChannelError, DispatchIds, HostMethods, HostSession, NestedAnswer, NestedRequest,
 };
+use nv_stx_kernel::ids::{self, Agent};
 use nv_stx_mgmt_api::dispatch::{
     self, DispatchRequest, METHOD_METADATA_DISPATCH, OPERATION_PROVIDER_TICK, PrincipalContext,
 };
-use nv_stx_kernel::ids::{self, Agent};
 use nv_stx_mgmt_api::provider_records::{
     LentIds, OPERATION_RECORDS_COMMIT, RecordsCommit, TickBody, hex, unhex,
 };
@@ -230,7 +230,10 @@ pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
 }
 
 /// One tick's lent IDs (module docs): `count` fresh draws per row of `lend`; `None` if any draw fails.
-pub(crate) fn draw_lent(lend: &[Lend], draw: &mut dyn FnMut(u16) -> Option<[u8; 16]>) -> Option<Lent> {
+pub(crate) fn draw_lent(
+    lend: &[Lend],
+    draw: &mut dyn FnMut(u16) -> Option<[u8; 16]>,
+) -> Option<Lent> {
     lend.iter()
         .map(|row| {
             let ids = (0..row.count)
@@ -245,7 +248,11 @@ pub(crate) fn draw_lent(lend: &[Lend], draw: &mut dyn FnMut(u16) -> Option<[u8; 
 /// body carrying this tick's `lent` IDs (none: an empty body). The agent has no trusted wall clock (SEAM-06), so the
 /// deadline field is the no-wall-clock sentinel, as on every routed dispatch: the tick is bounded on the agent's
 /// monotonic clock by the `DISPATCH` deadline, and storage clamps any nested deadline to its own cap.
-pub(crate) fn tick_request(id: &RequestId, principal: PrincipalContext, lent: &Lent) -> DispatchRequest {
+pub(crate) fn tick_request(
+    id: &RequestId,
+    principal: PrincipalContext,
+    lent: &Lent,
+) -> DispatchRequest {
     let body = if lent.is_empty() {
         Vec::new()
     } else {
@@ -280,6 +287,7 @@ pub(crate) struct OwnTick {
 
 impl OwnTick {
     /// The fields of `request`, the tick's own, which lent nothing.
+    #[cfg(test)]
     pub(crate) fn of(request: &DispatchRequest) -> Self {
         Self::lending(request, &Lent::new())
     }
@@ -685,11 +693,7 @@ impl TickSchedule {
             return;
         };
         let deadline = deadline_for(self.unit, plan.tick_s);
-        let request = tick_request(
-            &id,
-            tick_principal(self.instance, digest, self.node),
-            &lent,
-        );
+        let request = tick_request(&id, tick_principal(self.instance, digest, self.node), &lent);
         let own = OwnTick::lending(&request, &lent);
         // nv-stx6's (1)e: the tick and its outcome on a span (SEAM-18 fields); no audit row per tick
         let span = tracing::info_span!(

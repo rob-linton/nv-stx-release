@@ -396,11 +396,7 @@ fn p1b3b2_a_tick_point_read_answers_a_present_and_an_absent_key() {
         &UsageRow::new(usage_body()),
         5,
     );
-    let body = keys_body(
-        0x16,
-        ns(),
-        &[suffix(0x16, &absent), suffix(0x16, &present)],
-    );
+    let body = keys_body(0x16, ns(), &[suffix(0x16, &absent), suffix(0x16, &present)]);
     let a = answer(&read(&d, &cp023(), &read_req(&body, ns())));
     assert_eq!(a.rows.len(), 2);
     assert_eq!(

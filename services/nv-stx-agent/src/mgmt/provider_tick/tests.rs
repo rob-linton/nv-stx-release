@@ -833,20 +833,19 @@ fn s420_p1b3b2_the_relay_refuses_a_foreign_or_stale_gap_id_and_passes_a_lent_one
     let (_, previous_lent) = lending_tick();
     let (t, lent) = lending_tick();
     let own = OwnTick::lending(&t, &lent);
-    let ids = || {
-        DispatchIds::new(
-            nv_stx_errors::ReconcileRef::Operation { operation_id: 7 },
-            [0; 32],
-        )
-        .unwrap()
-    };
-    let nested = |body: &[u8]| NestedRequest {
-        family: 0,
-        method: METHOD_METADATA_DISPATCH,
-        body,
-        deadline: Duration::from_secs(4),
-        ids: ids(),
-    };
+    fn nested(body: &[u8]) -> NestedRequest<'_> {
+        NestedRequest {
+            family: 0,
+            method: METHOD_METADATA_DISPATCH,
+            body,
+            deadline: Duration::from_secs(4),
+            ids: DispatchIds::new(
+                nv_stx_errors::ReconcileRef::Operation { operation_id: 7 },
+                [0; 32],
+            )
+            .unwrap(),
+        }
+    }
     let stale = previous_lent[0].1[0];
     assert!(!lent[0].1.contains(&stale));
     let storage = Storage::default();
