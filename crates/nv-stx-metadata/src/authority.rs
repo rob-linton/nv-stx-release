@@ -3558,6 +3558,52 @@ impl Record for crate::records::system_first_grant::SystemFirstGrant {
     }
 }
 
+/// (S4.2-D; the XO's and nv-stx7's SEAM-14 rulings of 18 November 2026, with the SEAM-03 owner's approval) The
+/// administrative SystemRoot family tag: the cluster's one system-home root, written at bootstrap (tag free on main and
+/// every origin branch, 18 November 2026; the §3.4.6 row follows in the daily docs PR).
+pub const FAMILY_SYSTEM_ROOT: u8 = 0x2D;
+
+/// Whether `scope` is the system-scope `ClusterBootstrap` scope with no latched tenant (the latch's own scope, and
+/// S4.2-D's system-root step T1s): the one scope that writes the system root's rows.
+pub(crate) fn system_root_scope(scope: &MetadataScope) -> bool {
+    bootstrap_scope(scope) && scope.tenant.is_none()
+}
+
+/// (S4.2-D) SystemRoot `0x2D` key: system scope, tuple none, so exactly `01 20 00 2D`. Only the system-scope
+/// `ClusterBootstrap` scope with no latched tenant builds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemRootKey;
+
+impl RecordKey for SystemRootKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (S4.2-D) only the system-root step's scope (the latch scope, no tenant) reaches the record;
+        // the tenant-rows scope, a namespace scope and every other purpose never build it
+        if !system_root_scope(scope) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_SYSTEM_ROOT)?.finish()?)
+    }
+}
+
+impl Record for crate::records::system_root::SystemRoot {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_SYSTEM_ROOT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::system_root::SYSTEM_ROOT_SCHEMA_VERSION;
+    type Key = SystemRootKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::system_root::SYSTEM_ROOT_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
 /// (S1.18 verifier step 2) The administrative Principal family tag (§3.4.6 row `0x04`, tuple `principal_id`).
 pub const FAMILY_PRINCIPAL: u8 = 0x04;
 /// (S1.18 verifier step 2) The administrative Session family tag (§3.4.6 row `0x28`, tuple `session_id`).
@@ -3869,7 +3915,10 @@ impl RecordKey for PrincipalKey {
                     && scope.binding_subject() == Some(&self.principal)));
         // SEAM-03 INV-MD-02: (P9 9b-3) the bootstrap scope names a Principal homed in its latched tenant only (the root
         // is homed Tenant(t), nv-stx8, 13 November 2026)
-        let bootstrap_root = self.home.is_some() && bootstrap_tenant(scope) == self.home.as_ref();
+        let bootstrap_root = (self.home.is_some() && bootstrap_tenant(scope) == self.home.as_ref())
+            // SEAM-03 INV-MD-02: (S4.2-D) the system-root step's scope (no latched tenant) names a system-home
+            // Principal only; the tenant-rows scope never names one, nor this scope a tenant's
+            || (self.home.is_none() && system_root_scope(scope));
         // SEAM-03 INV-MD-02: (S4.21, nv-stx5's ruling of 14 November 2026, item 3) a NamespaceAuthzRead scope names
         // exactly its subject's row, under its own tenant or the system home: one exact key, never another principal
         let authz_subject = scope.purpose == ScopePurpose::NamespaceAuthzRead
@@ -4062,8 +4111,12 @@ impl ProductRealmKey {
 impl RecordKey for ProductRealmKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: (S1.18, nv-stx5's ruling Q1) only the tenant-rows bootstrap scope and (Q2) the account
-        // lookup's scope name a realm row here
-        if account_rows_tenant(scope).is_none() && !account_lookup_scope(scope) {
+        // lookup's scope name a realm row here, and (S4.2-D) the system-root step's scope, which the gate lets read it
+        // only (the root's step requires the realm Active, never writes it)
+        if account_rows_tenant(scope).is_none()
+            && !account_lookup_scope(scope)
+            && !system_root_scope(scope)
+        {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         self.key_bytes()
@@ -4133,8 +4186,12 @@ impl LoginNameKey {
 impl RecordKey for LoginNameKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: (S1.18, nv-stx5's ruling Q1: 9b-3 writes 0x05 at System) only the tenant-rows bootstrap
-        // scope and (Q2) the account lookup's scope name a login-name row here
-        if account_rows_tenant(scope).is_none() && !account_lookup_scope(scope) {
+        // scope and (Q2) the account lookup's scope name a login-name row here, and (S4.2-D) the system-root step's
+        // scope (the system root's own login, insert-if-absent)
+        if account_rows_tenant(scope).is_none()
+            && !account_lookup_scope(scope)
+            && !system_root_scope(scope)
+        {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         self.key_bytes()
@@ -4173,7 +4230,9 @@ impl RecordKey for LocalCredentialKey {
         // names a credential row only under its own latched tenant, taken from the scope. (nv-stx5's rulings Q2 and Q3)
         // the account lookup and the session issue name it under the home the System 0x05 entry names; the gate pins
         // each read to one exact key, and CP-019 binds the row to that entry (principal, credential, realm)
-        let bootstrap = account_rows_tenant(scope).is_some_and(|t| self.home.as_ref() == Some(t));
+        let bootstrap = account_rows_tenant(scope).is_some_and(|t| self.home.as_ref() == Some(t))
+            // SEAM-03 INV-MD-02: (S4.2-D) the system-root step's scope names a system-home credential row only
+            || (self.home.is_none() && system_root_scope(scope));
         let issuer = cluster_admin_of(
             scope,
             &[
