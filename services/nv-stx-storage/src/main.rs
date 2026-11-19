@@ -75,6 +75,10 @@ mod meta_host;
 // since S4.21 5a, the product's (`product_meta::meter_ports`)
 #[cfg(feature = "provider-cp-019")]
 mod meter_log;
+// S3.4 T7 follow-up M1: the plugin-work producer of the dev worker's supervisor, from the bed's `[metering]`; S3.4 (A):
+// and of the product binding resolver's supervisors, from the cluster's TelemetryAssignment records
+#[cfg(feature = "data-path")]
+mod plugin_metering;
 // S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
 // shared by the bed's host and the product's
 #[cfg(feature = "provider-cp-019")]
@@ -116,6 +120,9 @@ mod kms;
 // WP-M0-20 task 4c slice 2b: CP-011 seal and open of an encrypted bucket's records (off by default)
 #[cfg(feature = "provider-cp-011")]
 mod cp011;
+// S4.8 task 3: CP-010 compression and decoding of a compressed bucket's records (in default and generic)
+#[cfg(feature = "provider-cp-010")]
+mod cp010;
 // S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS working-key lease
 mod serve;
 #[cfg(feature = "provider-cp-011")]

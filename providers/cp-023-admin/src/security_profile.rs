@@ -16,11 +16,18 @@
 //!    `MGT_FIELD_INVALID`. `kind: "selected"` is `ERR_FEATURE_PLANNED` until (ii-b) persists the full creation-time
 //!    profile in the bucket's `0xC1` row (the owners' M2): CP-019 accepts a selected default, so this refusal is the
 //!    only stop until then (#2231 review L4).
+//!    (S4.8 task 3; owner rulings R1-R2, 19 November 2026) An optional `compression_default` names the namespace's
+//!    compression default for buckets created afterwards: `{"kind": "none"}`, or `{"kind": "selected", "provider":
+//!    {"package", "release", "release_digest"}, "codec": "lz4", "codec_version": 3}` (the SEAM-02 `ProviderRef` and
+//!    codec in text form). Absent, the stored one is kept. A selected provider is compared with the one release the
+//!    host links statically: any other is `EXT_PROVIDER_MISSING`, another codec of it `ERR_UNSUPPORTED`, nothing
+//!    forwarded; CP-019's writer and storage (against its build) check it again.
 //! 5. The inner request carries the same `request_id`, chain, `If-Match`, deadline and fields 4, 9 and 14 (which the
 //!    agent checks byte for byte against the open dispatch), and the default as SEAM-03's own `EncryptionDefaultBody`
 //!    encoding (checked by the codec CP-019 decodes with).
 //!
-//! CP-019's 200 becomes the public view `{"namespace_id", "encryption_default", "revision"}` with the ETag (the
+//! CP-019's 200 becomes the public view `{"namespace_id", "encryption_default", "revision"}` (plus
+//! `compression_default: {"kind"}` when the request named one) with the ETag (the
 //! agent renders it quoted) and CP-019's `audit_ref` unchanged; a 200 without this namespace's T1 audit reference
 //! (the audit row CP-019 writes in the same transaction; INV-MGT-12) is `ERR_OUTCOME_UNKNOWN`, never a success; so is
 //! CP-019's ambiguous commit (`MD_AMBIGUOUS_COMMIT`, whose `commit` reconcile is operator-only), reconciled by the key
@@ -31,10 +38,16 @@
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_metadata::records::namespace_security_profile::{
-    ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
+    COMPRESSION_KIND_NONE, CompressionDefaultBody, DefaultsUpdate, ENCRYPTION_KIND_NONE,
+    EncryptionDefaultBody,
 };
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
+use nv_stx_types::id::{PackageId, ReleaseId};
 use nv_stx_types::principal::{AuthorityScope, PrincipalContext};
+use nv_stx_types::profile::{
+    BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, CodecSelection, Selection,
+};
+use nv_stx_types::{ArtifactDigest, ProviderRef, ReprTag};
 use serde::Deserialize;
 
 /// The inner operation CP-019 serves for CP-023 (its only allowlist row for this origin).
@@ -89,12 +102,92 @@ pub trait MetadataForward {
 #[serde(deny_unknown_fields)]
 struct UpdateBody {
     encryption_default: DefaultBody,
+    /// (S4.8 task 3) Absent: the namespace keeps its compression default (SEAM-17 INV-MGT-20).
+    #[serde(default)]
+    compression_default: Option<CompressionBody>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DefaultBody {
     kind: String,
+}
+
+/// (S4.8 task 3) `{"kind": "none"}`, or `{"kind": "selected", "provider": {...}, "codec": "lz4", "codec_version": 3}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompressionBody {
+    kind: String,
+    #[serde(default)]
+    provider: Option<ProviderBody>,
+    #[serde(default)]
+    codec: Option<String>,
+    #[serde(default)]
+    codec_version: Option<u16>,
+}
+
+/// SEAM-02 `ProviderRef` in its text forms, the members of the 0xC0 `ProviderRef` (`EncryptionDefault.provider`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderBody {
+    package: String,
+    release: String,
+    release_digest: String,
+}
+
+/// The JSON name of each selectable codec family (SEAM-02 §3.11).
+const CODEC_LZ4: &str = "lz4";
+
+/// What the body asks of the namespace's next profile version (`compression` `None`: the body named none, so the
+/// stored one is kept).
+struct Asked {
+    encryption: EncryptionDefaultBody,
+    compression: Option<CompressionDefaultBody>,
+}
+
+/// (S4.8 task 3; owner rulings R1 of nv-stx, SEAM-02, and nv-stx6, SEAM-16, 19 November 2026) The compression default
+/// the body names, as SEAM-03's `CompressionDefaultBody`.
+///
+/// # Errors
+/// - `MGT_FIELD_INVALID` for anything but the two shapes: an unknown kind, a `none` with selection members, a
+///   `selected` missing one, an ID or digest not in its text form, a codec name not in SEAM-02 §3.11, a version the
+///   codec does not define.
+/// - `EXT_PROVIDER_MISSING` for any provider release but the one the host links statically: nothing is forwarded.
+/// - `ERR_UNSUPPORTED` for another codec of that release.
+fn compression_of(c: &CompressionBody) -> Result<CompressionDefaultBody, ErrorCode> {
+    use std::str::FromStr;
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    match (c.kind.as_str(), &c.provider, &c.codec, c.codec_version) {
+        ("none", None, None, None) => Ok(CompressionDefaultBody::of(&Selection::None)),
+        ("selected", Some(p), Some(codec), Some(version)) => {
+            let provider = ProviderRef {
+                package: PackageId::from_str(&p.package).map_err(|_| invalid)?,
+                release: ReleaseId::from_str(&p.release).map_err(|_| invalid)?,
+                release_digest: ArtifactDigest::from_str(&p.release_digest).map_err(|_| invalid)?,
+            };
+            let code = match codec.as_str() {
+                CODEC_LZ4 => nv_stx_types::repr::COMPRESSION_LZ4,
+                _ => return Err(invalid),
+            };
+            // SEAM-02 INV-DM-43: a version the codec does not define is refused, never a guessed form
+            let sel =
+                CodecSelection::new(provider, ReprTag { code, version }).map_err(|_| invalid)?;
+            // [DESIGN] interim (owner ruling R2, 19 November 2026): until the namespace's admission set (0xC0 field 11)
+            // exists, the allowlist is the one release of CP-010 the host links statically, a reference no package can
+            // claim (SEAM-16, nv-stx6's R1); CP-019's writer and storage check it again, storage also against its build
+            if sel.provider() != &BUILTIN_CP010_PROVIDER {
+                tracing::info!(
+                    "cp-023: compression default refused: the provider is not installed"
+                );
+                return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+            }
+            if sel.codec() != BUILTIN_CP010_CODEC {
+                return Err(nv_stx_errors::err::ERR_UNSUPPORTED);
+            }
+            Ok(CompressionDefaultBody::of(&Selection::Selected(sel)))
+        }
+        _ => Err(invalid),
+    }
 }
 
 /// The `[tenant, namespace]` a chain names, or `None` for any other chain.
@@ -108,22 +201,32 @@ pub(crate) fn target_of(chain: &[ScopeRef]) -> Option<ProfileTarget> {
     (tenant != [0; 16] && namespace != [0; 16]).then_some(ProfileTarget { tenant, namespace })
 }
 
-/// The default the body asks for, as SEAM-03's `EncryptionDefaultBody`.
+/// The defaults the body asks for, as SEAM-03's `EncryptionDefaultBody` and (when named) `CompressionDefaultBody`.
 ///
 /// # Errors
-/// `MGT_FIELD_INVALID` for anything but the one shape; `ERR_FEATURE_PLANNED` for a selected default.
-fn default_of(body: &[u8]) -> Result<EncryptionDefaultBody, ErrorCode> {
+/// `MGT_FIELD_INVALID` for anything but the shapes; `ERR_FEATURE_PLANNED` for a selected encryption default;
+/// [`compression_of`]'s refusals.
+fn default_of(body: &[u8]) -> Result<Asked, ErrorCode> {
     let b: UpdateBody =
         serde_json::from_slice(body).map_err(|_| nv_stx_errors::mgt::MGT_FIELD_INVALID)?;
-    match b.encryption_default.kind.as_str() {
-        "none" => Ok(EncryptionDefaultBody {
+    let encryption = match b.encryption_default.kind.as_str() {
+        "none" => EncryptionDefaultBody {
             kind: ENCRYPTION_KIND_NONE,
             ..EncryptionDefaultBody::default()
-        }),
+        },
         // (ii-b) with the owners' M2: never before the bucket's 0xC1 row carries the full creation-time profile
-        "selected" => Err(nv_stx_errors::err::ERR_FEATURE_PLANNED),
-        _ => Err(nv_stx_errors::mgt::MGT_FIELD_INVALID),
-    }
+        "selected" => return Err(nv_stx_errors::err::ERR_FEATURE_PLANNED),
+        _ => return Err(nv_stx_errors::mgt::MGT_FIELD_INVALID),
+    };
+    let compression = b
+        .compression_default
+        .as_ref()
+        .map(compression_of)
+        .transpose()?;
+    Ok(Asked {
+        encryption,
+        compression,
+    })
 }
 
 /// A problem document for `code`, or a bare 500 if the registry cannot render one (logged; never a success).
@@ -173,6 +276,7 @@ fn answer(
     target: &ProfileTarget,
     id: &[u8; 16],
     key_fingerprint: &[u8; 8],
+    compression_kind: Option<&str>,
 ) -> DispatchResponse {
     if r.status != 200 {
         // SEAM-20 INV-ERR-13: an unknown effect names what the caller reconciles by: its own idempotency record (the
@@ -200,11 +304,18 @@ fn answer(
         );
         return unknown(id, key_fingerprint);
     }
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "namespace_id": ns.to_string(),
         "encryption_default": {"kind": "none"},
         "revision": revision.to_string(),
     });
+    // (S4.8 task 3) the compression default this version was written with, when the request named it
+    if let (Some(kind), Some(o)) = (compression_kind, body.as_object_mut()) {
+        o.insert(
+            "compression_default".into(),
+            serde_json::json!({ "kind": kind }),
+        );
+    }
     DispatchResponse {
         status: 200,
         body: body.to_string().into_bytes(),
@@ -283,9 +394,24 @@ pub fn update(
     let Some(if_match) = request.if_match else {
         return refuse(nv_stx_errors::err::ERR_PRECONDITION_REQUIRED, &id);
     };
-    let default = match default_of(&request.body) {
+    let Asked {
+        encryption,
+        compression,
+    } = match default_of(&request.body) {
         Ok(d) => d,
         Err(code) => return refuse(code, &id),
+    };
+    // the kind the answer echoes, when the body named one
+    let compression_kind = compression.as_ref().map(|c| {
+        if c.kind == COMPRESSION_KIND_NONE {
+            "none"
+        } else {
+            "selected"
+        }
+    });
+    let default = DefaultsUpdate {
+        encryption,
+        compression,
     };
     // The SEAM-16 §3.19.5 inner hop (KMS 2e (ii-a2)): fields 4, 9 and 14 are copied from the open dispatch as-is; the
     // agent compares them byte for byte with its own record of that dispatch and closes the session on any
@@ -298,13 +424,14 @@ pub fn update(
         principal: request.principal.clone(),
         if_match: Some(if_match),
         idempotency: request.idempotency.clone(),
-        body: prost::Message::encode_to_vec(&default),
+        // S4.8 task 3: an update naming no compression keeps the encryption default's own encoding, byte for byte
+        body: default.encode(),
         deadline_unix_ms: request.deadline_unix_ms,
         principal_state_generation: request.principal_state_generation,
         ..DispatchRequest::default()
     };
     match forward.forward(&inner) {
-        Forwarded::Answered(r) => answer(r, &target, &id, key_fingerprint),
+        Forwarded::Answered(r) => answer(r, &target, &id, key_fingerprint, compression_kind),
         Forwarded::NotSent => {
             tracing::warn!("cp-023: security-profile update not forwarded; nothing committed");
             refuse(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE, &id)

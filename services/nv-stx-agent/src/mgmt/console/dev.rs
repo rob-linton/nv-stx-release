@@ -12,6 +12,9 @@
 //! only in this build (plugin workers are not listed), as the provider set's statuses hold them at the request, one
 //! entry per hosted instance in instance order.
 //!
+//! `dev.bundles.capture` (S2.13 PR-4, WP-D1-13) is a read (XO ruling OQ2): no operation key, no audit. [`bundle`]
+//! answers the card's typed repro-bundle contribution ([`crate::mgmt::dev_bundles`]), off the channel's task.
+//!
 //! `dev.faults.arm` (WP-D1-11) is a write: check 9 applies, and its handler is [`super::faults::arm`]. So is
 //! `dev.faults.disarm` (S2.13 WP-D1-13), handled by [`super::faults::disarm`].
 //!
@@ -26,11 +29,12 @@ use std::num::NonZeroU64;
 
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelRequest, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP,
-    DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP,
-    DEV_PROCESSES_LIST_OP, DEV_PROFILES_START_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP,
-    DEV_WORKSPACE_RESET_OP, DevCapabilities, DevProcess, DevProcesses, DevStateSnapshot,
-    DevWorkspaceReset, DevWorkspaceResult, MAX_DEV_PROCESSES,
+    BodyDescriptor, ChannelRequest, ChannelResponse, DEV_BUNDLES_CAPTURE_OP,
+    DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP,
+    DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP, DEV_PROFILES_START_OP,
+    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
+    DevProcess, DevProcesses, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
+    MAX_DEV_PROCESSES,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::{ErrorCode, con, err};
@@ -60,15 +64,19 @@ pub(crate) enum Handler {
     /// [`faults::disarm`] (S2.13 WP-D1-13).
     FaultsDisarm,
     /// [`workspace`] (WP-D1-04 task 5): `reseed` for `dev.workspace.reseed`.
-    Workspace { reseed: bool },
+    Workspace {
+        reseed: bool,
+    },
     /// [`dumps`] (S2.11 slice 2): `dev.dumps.capture`, through the helper.
     DumpsCapture,
     /// [`dumps`] (S2.11 slice 2): `dev.dumps.list`.
+    /// [`dumps`] (S2.11 slice 3): `dev.profiles.start`, through the helper.
+    ProfilesStart,
     DumpsList,
     /// [`dumps`] (S2.11 slice 2b): `dev.dumps.fetch`.
     DumpsFetch,
-    /// [`dumps`] (S2.11 slice 3): `dev.profiles.start`, through the helper.
-    ProfilesStart,
+    /// [`bundle`] (S2.13 PR-4): `dev.bundles.capture`, a read.
+    BundleCapture,
 }
 
 /// What an op reads at the request: the binding as the journal holds it now (generations, revision, key epoch,
@@ -143,6 +151,12 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         name: DEV_DUMPS_FETCH_OP,
         read: true,
         handler: Handler::DumpsFetch,
+    },
+    // XO ruling OQ2: a read (no operation_key, no card audit)
+    DevOp {
+        name: DEV_BUNDLES_CAPTURE_OP,
+        read: true,
+        handler: Handler::BundleCapture,
     },
     DevOp {
         name: DEV_PROFILES_START_OP,
@@ -246,10 +260,11 @@ pub(crate) fn answer(
             Ok(r) => r.encode(),
             Err(code) => return refusal(request_id, code),
         },
-        // served by [`dumps`], off the channel's task; never reaches here
+        // served by [`dumps`] and [`bundle`], off the channel's task; never reaches here
         Handler::DumpsCapture
         | Handler::DumpsList
         | Handler::DumpsFetch
+        | Handler::BundleCapture
         | Handler::ProfilesStart => {
             return refusal(request_id, err::ERR_INTERNAL);
         }
@@ -323,6 +338,37 @@ pub(crate) async fn dumps(
         Ok(Ok(body)) => ok(request_id, body),
         Ok(Err(code)) => refusal(request_id, code),
         Err(_) => refusal(request_id, err::ERR_OUTCOME_UNKNOWN),
+    }
+}
+
+/// `dev.bundles.capture` of `req`, which passed the §3.12 checks ([`crate::mgmt::dev_bundles`]): the store's locks are
+/// taken on a blocking thread. A card without a packages store answers `ERR_UNSUPPORTED`; an answer that does not
+/// encode is `ERR_INTERNAL`.
+pub(crate) async fn bundle(
+    req: &ChannelRequest,
+    packages: Option<&std::sync::Arc<crate::mgmt::package::PackageHost>>,
+) -> ChannelResponse {
+    use crate::mgmt::dev_bundles;
+    let request_id = req.request_id;
+    let Some(p) = packages.cloned() else {
+        return refusal(request_id, err::ERR_UNSUPPORTED);
+    };
+    let Some(dev) = req.dev.clone() else {
+        return refusal(request_id, err::ERR_MALFORMED_MESSAGE);
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        dev_bundles::capture(&p, &dev).and_then(|c| {
+            c.encode().map_err(|e| {
+                tracing::error!(f.reason = %e, "dev.bundles.capture: the contribution does not encode");
+                err::ERR_INTERNAL
+            })
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(body)) => ok(request_id, Ok::<_, ()>(body)),
+        Ok(Err(code)) => refusal(request_id, code),
+        Err(_) => refusal(request_id, err::ERR_INTERNAL),
     }
 }
 

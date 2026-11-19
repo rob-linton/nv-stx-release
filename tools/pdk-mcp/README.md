@@ -30,7 +30,7 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `dev_artifacts_record` | `nv-stxctl --output json [--profile <p>] console dev artifacts record <session_id> --artifact-digest <sha256:…> --package <package> --artifact-target <target> --abi <abi> [--source-digest <hex>] [--symbol-digest <hex>] [--build-seq <build_seq>]` | yes: records an artifact the off-card tooling built (a repeated digest answers the first record) |
 | `dev_artifacts_list` | `nv-stxctl --output json [--profile <p>] console dev artifacts list <session_id>` | no |
 | `dev_artifacts_show` | `nv-stxctl --output json [--profile <p>] console dev artifacts show <session_id> <artifact_digest>` | no |
-| `dev_bundles_create` | `nv-stxctl --output json [--profile <p>] console dev bundles create <session_id> --bundle-label <label> [--bundle-card <nd_…>]… [--bundle-artifact <sha256:…>]…` | yes: records a reproduction-bundle request (nothing captures it) |
+| `dev_bundles_create` | `nv-stxctl --output json [--profile <p>] console dev bundles create <session_id> --bundle-label <label> [--bundle-card <nd_…>]… [--bundle-artifact <sha256:…>]…` | yes: records a reproduction-bundle request; in an active session the console also reads each bundle card's facts (`dev.bundles.capture`, nothing on the card changes) and settles it `captured` or `failed` |
 | `dev_bundles_list` | `nv-stxctl --output json [--profile <p>] console dev bundles list <session_id>` | no |
 | `dev_bundles_show` | `nv-stxctl --output json [--profile <p>] console dev bundles show <session_id> <seq>` | no |
 | `dev_core_bootstraps_record` | `nv-stxctl --output json [--profile <p>] console dev core-bootstraps record <session_id> --host-key <host_key_fingerprint> --bootstrap-account <account> --bootstrap-artifact <sha256:…> --verification verified\|not_required_development [--trust-anchor <t>]…` | yes: records what an SSH core bootstrap already did (it bootstraps nothing) |
@@ -166,8 +166,12 @@ bundle, the core bootstrap, the build request and the run request are not idempo
 Every other tool is read-only. No tool can log in, log out, change mode, deliver or reach anything over SSH.
 
 **The records only record.** These tools only RECORD in the console: none builds, captures, bootstraps, runs or
-touches a card. An artifact record states what the off-card tooling already built; a bundle stays `requested`, since
-nothing captures it yet; a core-bootstrap record states what an SSH bootstrap (`nv-stx-plugin core bootstrap`) already
+touches a card. An artifact record states what the off-card tooling already built; a bundle in a session not yet
+started stays `requested`. The one exception is `dev_bundles_create` in an active session: the console then READS each
+bundle card over its channel (`dev.bundles.capture`, a read: nothing on the card changes), builds the
+`nv-stx.repro-bundle.v1` document from typed values only (no token, key or password; at most 48 KiB, no export yet)
+and settles the bundle `captured` with its `document` and `bundle_digest`, or `failed` with the card's code; a
+core-bootstrap record states what an SSH bootstrap (`nv-stx-plugin core bootstrap`) already
 did, and it creates no binding and is not enrollment; a build or run request waits for the off-card runner; a cancel
 only marks the record and stops no process. A session not permitted the operation, or a card it did not pin, is
 `permission_denied` (exit 4); a session that is not the caller's, stopped or expired, or a seq or digest it does not

@@ -92,6 +92,8 @@ const DEV_DUMP_CHUNK_LAST: u64 = 4;
 const DEV_PROFILE_START_LAST: u64 = 3;
 /// The `dev.profiles.start` answer's highest key.
 const DEV_PROFILE_STARTED_LAST: u64 = 5;
+/// The `dev.bundles.capture` answer's highest key.
+const DEV_BUNDLE_CONTRIBUTION_LAST: u64 = 6;
 /// The most entries in each list of a `dev.capabilities.get` answer.
 pub const MAX_DEV_CAPABILITIES: usize = 64;
 
@@ -162,13 +164,17 @@ pub const DEV_DUMPS_CAPTURE_OP: &str = "dev.dumps.capture";
 /// body is [`DevDumps`].
 pub const DEV_DUMPS_LIST_OP: &str = "dev.dumps.list";
 /// SEAM-17 §3.18.4 (S2.11 slice 2b, WP-D1-11): one chunk of a controlled dump's core file, for the binding that
-/// created the dumped installation. A read; its body is [`DevDumpFetch`], its 200 body [`DevDumpChunk`].
-pub const DEV_DUMPS_FETCH_OP: &str = "dev.dumps.fetch";
 /// SEAM-17 §3.18.4 (S2.11 slice 3, WP-D1-11; XO, 18 November 2026): a bounded CPU profile (`perf record`, at most
 /// [`MAX_DEV_PROFILE_SECONDS`]) of one hosted provider process of an installation the binding created, written on the
 /// card by the helper's profile writer; synchronous (`dev.profiles.stop` is not built). A mutation; its body is
 /// [`DevProfileStart`], its 200 body [`DevProfileStarted`]. The profile is listed and fetched as a dump is.
 pub const DEV_PROFILES_START_OP: &str = "dev.profiles.start";
+/// created the dumped installation. A read; its body is [`DevDumpFetch`], its 200 body [`DevDumpChunk`].
+pub const DEV_DUMPS_FETCH_OP: &str = "dev.dumps.fetch";
+/// SEAM-17 §3.18.4 (S2.13 PR-4, WP-D1-13): this card's typed contribution to a development session's repro bundle
+/// (loaded core, platform facts, installed set, the session's armed faults). A read (XO ruling OQ2: no
+/// `operation_key`, no card audit); no body; its 200 body is [`DevBundleContribution`].
+pub const DEV_BUNDLES_CAPTURE_OP: &str = "dev.bundles.capture";
 
 /// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
 /// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
@@ -186,7 +192,8 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
         | DEV_DUMPS_CAPTURE_OP
         | DEV_DUMPS_LIST_OP
         | DEV_DUMPS_FETCH_OP
-        | DEV_PROFILES_START_OP => Some(ActionGroup::Dev),
+        | DEV_PROFILES_START_OP
+        | DEV_BUNDLES_CAPTURE_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -3352,6 +3359,326 @@ impl DevDumpChunk {
                 .get(4)
                 .map(|h| fixed::<32>(h, "key 4 sha256 is not 32 bytes"))
                 .transpose()?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- dev.bundles.capture (S2.13 PR-4, WP-D1-13)
+//
+// The request carries no body (the empty inline body). The 200 body: `{1: development_epoch uint >= 1, ? 2:
+// loaded_core bstr(32), 3: core_generation uint, 4: platform, 5: installed [* installed], 6: faults [* fault]}`, with
+// `platform = {? 1: card_slug, ? 2: part_number, ? 3: psid, ? 4: firmware, ? 5: bsp, ? 6: doca, 7: kernel,
+// ? 8: execution_mode, 9: bom_digest bstr(32)}`, `installed = {1: instance, 2: artifact bstr(32), 3: generation uint,
+// 4: state}` (at most [`MAX_DEV_BUNDLE_INSTALLED`], strictly ascending by instance) and `fault = {1: seq uint
+// 1..=u32::MAX, 2: failpoint, 3: hits uint}` (at most [`MAX_DEV_BUNDLE_FAULTS`], strictly ascending by seq). Every text
+// is [`valid_bundle_text`]. Key 2 is absent while the card does not know its loaded core. The card fields a generic host
+// lacks (slug, part number, PSID, firmware, BSP, execution mode) and DOCA where none is installed are absent, never
+// empty (XO ruling OQ4); an optional key is never `null`. The body is typed only: IDs, digests, counters, bounded ASCII
+// versions and state words, never free-form card text (SEAM-18 CT-TEL-04). Nested maps follow owner ruling R-C1: an
+// unsigned-integer key above the table is ignored, key 0 or a key that is not an unsigned integer is refused.
+
+/// The most `installed` entries of a `dev.bundles.capture` answer.
+pub const MAX_DEV_BUNDLE_INSTALLED: usize = 64;
+/// The most `faults` entries of a `dev.bundles.capture` answer.
+pub const MAX_DEV_BUNDLE_FAULTS: usize = 64;
+/// The longest text of a `dev.bundles.capture` answer, in bytes.
+pub const MAX_DEV_BUNDLE_TEXT: usize = 128;
+
+/// A text of a `dev.bundles.capture` answer: 1-[`MAX_DEV_BUNDLE_TEXT`] bytes of printable ASCII (0x20-0x7e).
+pub fn valid_bundle_text(s: &str) -> bool {
+    (1..=MAX_DEV_BUNDLE_TEXT).contains(&s.len()) && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// Key 4 of a [`DevBundleContribution`]: the card's admitted platform facts and the BOM that admitted them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBundlePlatform {
+    /// Key 1: the BOM's card slug; absent on a generic host.
+    pub card_slug: Option<String>,
+    /// Key 2: absent on a generic host.
+    pub part_number: Option<String>,
+    /// Key 3: absent on a generic host.
+    pub psid: Option<String>,
+    /// Key 4: absent on a generic host.
+    pub firmware: Option<String>,
+    /// Key 5: absent on a generic host.
+    pub bsp: Option<String>,
+    /// Key 6: absent where no DOCA is installed.
+    pub doca: Option<String>,
+    /// Key 7.
+    pub kernel: String,
+    /// Key 8: absent on a generic host.
+    pub execution_mode: Option<String>,
+    /// Key 9: the admitting BOM's `bom_digest`.
+    pub bom_digest: [u8; 32],
+}
+
+impl DevBundlePlatform {
+    fn optional(&self) -> [(u64, &Option<String>); 7] {
+        [
+            (1, &self.card_slug),
+            (2, &self.part_number),
+            (3, &self.psid),
+            (4, &self.firmware),
+            (5, &self.bsp),
+            (6, &self.doca),
+            (8, &self.execution_mode),
+        ]
+    }
+
+    fn texts_valid(&self) -> bool {
+        valid_bundle_text(&self.kernel)
+            && self
+                .optional()
+                .iter()
+                .all(|(_, v)| v.as_deref().is_none_or(valid_bundle_text))
+    }
+
+    fn value(&self) -> DValue {
+        let mut m: Vec<(DValue, DValue)> = self
+            .optional()
+            .iter()
+            .filter_map(|(k, v)| v.as_ref().map(|s| (u(*k), DValue::Text(s.clone()))))
+            .collect();
+        m.push((u(7), DValue::Text(self.kernel.clone())));
+        m.push((u(9), bytes(&self.bom_digest)));
+        DValue::Map(m)
+    }
+
+    fn of(v: &DValue) -> Res<DevBundlePlatform> {
+        let e = nested_map(v, "key 4 platform is not a map")?;
+        let opt = |k: u64, what: &'static str| -> Res<Option<String>> {
+            field(e, k)
+                .map(|t| text(t, what).map(str::to_owned))
+                .transpose()
+        };
+        Ok(DevBundlePlatform {
+            card_slug: opt(1, "platform card_slug is not text")?,
+            part_number: opt(2, "platform part_number is not text")?,
+            psid: opt(3, "platform psid is not text")?,
+            firmware: opt(4, "platform firmware is not text")?,
+            bsp: opt(5, "platform bsp is not text")?,
+            doca: opt(6, "platform doca is not text")?,
+            kernel: text(
+                need(e, 7, "platform has no kernel")?,
+                "platform kernel is not text",
+            )?
+            .to_owned(),
+            execution_mode: opt(8, "platform execution_mode is not text")?,
+            bom_digest: fixed::<32>(
+                need(e, 9, "platform has no bom_digest")?,
+                "platform bom_digest is not 32 bytes",
+            )?,
+        })
+    }
+}
+
+/// One hosted instance of a [`DevBundleContribution`]'s installed set: its deciding installation record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBundleInstalled {
+    /// Key 1: the hosted provider instance.
+    pub instance: String,
+    /// Key 2: the release's digest.
+    pub artifact: ArtifactDigest,
+    /// Key 3: the installation generation.
+    pub generation: u64,
+    /// Key 4: the record's state word (`active`, `failed`, ...).
+    pub state: String,
+}
+
+/// One armed fault of the requesting development session in a [`DevBundleContribution`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBundleFault {
+    /// Key 1: the console's `D/faults` `seq`.
+    pub seq: std::num::NonZeroU32,
+    /// Key 2: the failpoint's name.
+    pub failpoint: String,
+    /// Key 3: hits so far.
+    pub hits: u64,
+}
+
+/// The `dev.bundles.capture` 200 body: this card's typed contribution to a repro bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBundleContribution {
+    /// Key 1: the node's development epoch, the request's.
+    pub development_epoch: NonZeroU64,
+    /// Key 2: the loaded core's measured digest; `None` while it is unknown.
+    pub loaded_core: Option<ArtifactDigest>,
+    /// Key 3: the journal's `core_generation`.
+    pub core_generation: u64,
+    /// Key 4.
+    pub platform: DevBundlePlatform,
+    /// Key 5, strictly ascending by instance.
+    pub installed: Vec<DevBundleInstalled>,
+    /// Key 6, strictly ascending by seq.
+    pub faults: Vec<DevBundleFault>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevBundleContribution {
+    fn check(&self) -> Res<()> {
+        if self.installed.len() > MAX_DEV_BUNDLE_INSTALLED {
+            return Err(BodyError::Rule("key 5 installed has too many entries"));
+        }
+        if self.faults.len() > MAX_DEV_BUNDLE_FAULTS {
+            return Err(BodyError::Rule("key 6 faults has too many entries"));
+        }
+        if !self
+            .installed
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.instance < b.instance))
+        {
+            return Err(BodyError::Rule(
+                "key 5 installed is not strictly ascending by instance",
+            ));
+        }
+        if !self
+            .faults
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.seq < b.seq))
+        {
+            return Err(BodyError::Rule(
+                "key 6 faults is not strictly ascending by seq",
+            ));
+        }
+        let texts_valid = self.platform.texts_valid()
+            && self
+                .installed
+                .iter()
+                .all(|i| valid_bundle_text(&i.instance) && valid_bundle_text(&i.state))
+            && self.faults.iter().all(|f| valid_bundle_text(&f.failpoint));
+        if !texts_valid {
+            return Err(BodyError::Rule(
+                "a text is not 1-128 bytes of printable ASCII",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a list over its bound, out of order or repeated, or a text breaking [`valid_bundle_text`];
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let installed = |i: &DevBundleInstalled| {
+            DValue::Map(vec![
+                (u(1), DValue::Text(i.instance.clone())),
+                (u(2), bytes(i.artifact.as_bytes())),
+                (u(3), u(i.generation)),
+                (u(4), DValue::Text(i.state.clone())),
+            ])
+        };
+        let fault = |f: &DevBundleFault| {
+            DValue::Map(vec![
+                (u(1), u(u64::from(f.seq.get()))),
+                (u(2), DValue::Text(f.failpoint.clone())),
+                (u(3), u(f.hits)),
+            ])
+        };
+        let mut m = vec![(u(1), u(self.development_epoch.get()))];
+        if let Some(d) = &self.loaded_core {
+            m.push((u(2), bytes(d.as_bytes())));
+        }
+        m.extend([
+            (u(3), u(self.core_generation)),
+            (u(4), self.platform.value()),
+            (
+                u(5),
+                DValue::Array(self.installed.iter().map(installed).collect()),
+            ),
+            (u(6), DValue::Array(self.faults.iter().map(fault).collect())),
+        ]);
+        encode_body(m, &self.critical_keys, DEV_BUNDLE_CONTRIBUTION_LAST)
+    }
+
+    /// Decode a `dev.bundles.capture` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `UnknownKey` (key 0 or a key that is not an unsigned integer in a nested
+    /// map), `Rule` (a missing key, a wrong type, an epoch or seq of 0, a seq above `u32::MAX`, a digest that is not 32
+    /// bytes, a list or text breaking the encode rules).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevBundleContribution, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_BUNDLE_CONTRIBUTION_LAST,
+            "the bundle contribution is not a map",
+        )?;
+        let installed = array(
+            b.need(5, "key 5 installed is missing")?,
+            "key 5 installed is not an array",
+        )?
+        .iter()
+        .map(|x| {
+            let e = nested_map(x, "an installed entry is not a map")?;
+            Ok(DevBundleInstalled {
+                instance: text(
+                    need(e, 1, "an installed entry has no instance")?,
+                    "an installed instance is not text",
+                )?
+                .to_owned(),
+                artifact: ArtifactDigest(fixed::<32>(
+                    need(e, 2, "an installed entry has no artifact")?,
+                    "an installed artifact is not 32 bytes",
+                )?),
+                generation: uint(
+                    need(e, 3, "an installed entry has no generation")?,
+                    "an installed generation is not a uint",
+                )?,
+                state: text(
+                    need(e, 4, "an installed entry has no state")?,
+                    "an installed state is not text",
+                )?
+                .to_owned(),
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+        let faults = array(
+            b.need(6, "key 6 faults is missing")?,
+            "key 6 faults is not an array",
+        )?
+        .iter()
+        .map(|x| {
+            const SEQ: &str = "a fault seq is not a uint in 1..=u32::MAX";
+            let e = nested_map(x, "a fault is not a map")?;
+            Ok(DevBundleFault {
+                seq: std::num::NonZeroU32::new(u32_of(need(e, 1, "a fault has no seq")?, SEQ)?)
+                    .ok_or(BodyError::Rule(SEQ))?,
+                failpoint: text(
+                    need(e, 2, "a fault has no failpoint")?,
+                    "a fault failpoint is not text",
+                )?
+                .to_owned(),
+                hits: uint(
+                    need(e, 3, "a fault has no hits")?,
+                    "a fault hits is not a uint",
+                )?,
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+        let r = DevBundleContribution {
+            development_epoch: nonzero(
+                b.need(1, "key 1 development_epoch is missing")?,
+                "key 1 development_epoch is not a uint >= 1",
+            )?,
+            loaded_core: b
+                .get(2)
+                .map(|d| {
+                    fixed::<32>(d, "key 2 loaded_core is not a 32-byte digest").map(ArtifactDigest)
+                })
+                .transpose()?,
+            core_generation: uint(
+                b.need(3, "key 3 core_generation is missing")?,
+                "key 3 core_generation is not a uint",
+            )?,
+            platform: DevBundlePlatform::of(b.need(4, "key 4 platform is missing")?)?,
+            installed,
+            faults,
             critical_keys: b.critical.clone(),
         };
         r.check()?;
