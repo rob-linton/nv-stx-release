@@ -73,6 +73,17 @@ pub const ACTION_SYSTEM_ROLE_BINDINGS_CREATE: &str = "mgmt:system.role_bindings.
 /// decision inside CP-019's write transaction, under the sealed grant the kernel's write mint consumes.
 pub const ACTION_TENANTS_CREATE: &str = "mgmt:tenants.create";
 
+/// (S3.6 slice 1b, EN-D2-07; XO ruling under the pilot of 19 November 2026, option (b), decided as
+/// `mgmt:tenants.create` was) A namespace's creation in a tenant, `POST /v1/tenants/{tenant_id}/namespaces`: `mgmt:` +
+/// SEAM-17's generated `tenants.namespaces.create`. Scope System, system-only (a tenant-home principal, the tenant's
+/// own root and admin included, never holds it, INV-AUZ-17): the evaluator has no Tenant-scope decide today, so no new
+/// evaluator path exists for it. The target tenant comes from the route path only, never a body field or header
+/// (INV-AUZ-15). Held by the built-in `system.super-admin` alone, through an Active System-scope binding; the
+/// system-home root's implicit `system.infrastructure-admin` does NOT hold it.
+// SEAM-14 INV-AUZ-17: system-only, so a tenant-home principal is refused before any binding is read
+// TODO(tenant.admin): the tenant.admin slice adds a Tenant-scope action with a new id; this System action stays super-admin only
+pub const ACTION_TENANTS_NAMESPACES_CREATE: &str = "mgmt:tenants.namespaces.create";
+
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -218,6 +229,17 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S3.6 slice 1b, XO ruling of 19 November 2026, option (b)) the tenant is the route path's; no reason is ruled
+    // TODO(tenant.admin): the tenant.admin slice adds a Tenant-scope action with a new id; this System action stays super-admin only
+    ActionRow {
+        id: ACTION_TENANTS_NAMESPACES_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
 ];
 
 /// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
@@ -241,7 +263,7 @@ pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
 /// `0x0103` (row 3, `system.infrastructure-admin`), `0x010B` (row 11) and `0x010D` (row 13) are (nv-stx7's SEAM-14
 /// ruling C). It holds catalogue actions only, never a wildcard: today `mgmt:tenants.limits.update` and (S4.2-C)
 /// `mgmt:system.role_bindings.create`,
-/// and (S3.6 slice 1a) `mgmt:tenants.create`.
+/// and (S3.6 slice 1a) `mgmt:tenants.create`, and (S3.6 slice 1b) `mgmt:tenants.namespaces.create`.
 pub const ROLE_SYSTEM_SUPER_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
@@ -317,11 +339,12 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "system.super-admin",
         scope_kind: ScopeKind::System,
         system_only: true,
-        // (S3.6 slice 1a) plus the tenant create
+        // (S3.6 slice 1a) plus the tenant create; (S3.6 slice 1b) plus the namespace create in a tenant
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
             ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
             ACTION_TENANTS_CREATE,
+            ACTION_TENANTS_NAMESPACES_CREATE,
         ],
         never_combined_with: &[],
     },

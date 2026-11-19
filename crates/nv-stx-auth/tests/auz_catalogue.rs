@@ -164,14 +164,19 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     id[15] = 0x01;
     assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
     // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant, and (S3.6 slice 1a, nv-stx7's
-    // ruling of 19 November 2026, condition 1) the tenant create: exactly these three
+    // ruling of 19 November 2026, condition 1) the tenant create, and (S3.6 slice 1b, the XO's ruling of 19 November
+    // 2026, option (b)) the namespace create in a tenant: exactly these four
     const GRANT: &str = "mgmt:system.role_bindings.create";
     const TENANTS_CREATE: &str = "mgmt:tenants.create";
+    const NAMESPACES_CREATE: &str = "mgmt:tenants.namespaces.create";
     let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
     assert_eq!(rust.name, "system.super-admin");
     assert_eq!(rust.scope_kind.as_str(), "system");
     assert!(rust.system_only);
-    assert_eq!(rust.actions, [LIMITS, GRANT, TENANTS_CREATE]);
+    assert_eq!(
+        rust.actions,
+        [LIMITS, GRANT, TENANTS_CREATE, NAMESPACES_CREATE]
+    );
     let roles = load("roles-builtin.v1.json");
     let row = roles["roles"]
         .as_array()
@@ -184,7 +189,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     assert_eq!(row["system_only"], true);
     assert_eq!(
         row["actions"],
-        serde_json::json!([LIMITS, GRANT, TENANTS_CREATE])
+        serde_json::json!([LIMITS, GRANT, TENANTS_CREATE, NAMESPACES_CREATE])
     );
     assert!(
         !row["actions"]
@@ -275,6 +280,51 @@ fn s36_the_tenant_create_action_is_the_registry_operation_and_only_super_admin_h
         .expect("the route is in the registry");
     let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
     assert_eq!(catalogue::ACTION_TENANTS_CREATE, want);
+    assert_eq!(row["action"]["fixed"], want.as_str());
+    let rust = catalogue::action(&want).expect("in the Rust catalogue");
+    assert_eq!(rust.scope_kind.as_str(), "system");
+    assert!(rust.system_only && !rust.requires_reason && !rust.data_access);
+    assert!(!rust.separation_of_duties);
+    assert_eq!(rust.min_assurance, 1);
+    let json = load("actions.v1.json");
+    let j = json["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == want.as_str())
+        .expect("in actions.v1.json");
+    assert_eq!(j["scope_kind"], "system");
+    assert_eq!(j["system_only"], true);
+    assert_eq!(j["requires_reason"], false);
+    assert_eq!(j["min_assurance"], 1);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(&want))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+}
+
+/// (S3.6 slice 1b, EN-D2-07; XO ruling under the pilot of 19 November 2026, option (b))
+/// `mgmt:tenants.namespaces.create` is `mgmt:` + the operation name SEAM-17's route registry gives `POST
+/// /v1/tenants/{tenant_id}/namespaces` (read from the registry file), in both catalogue files as System scope,
+/// system-only, no reason, assurance 1. ALLOW: row 1 (`system.super-admin`) holds it. DENY: no other built-in role does,
+/// `system.infrastructure-admin` (the root's implicit role) and every tenant or namespace role included.
+#[test]
+fn s36_the_namespace_create_action_is_the_registry_operation_and_only_super_admin_holds_it() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/openapi/route-registry.v1.json");
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let row = registry["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["method"] == "POST" && r["path_template"] == "/v1/tenants/{tenant_id}/namespaces"
+        })
+        .expect("the route is in the registry");
+    let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
+    assert_eq!(catalogue::ACTION_TENANTS_NAMESPACES_CREATE, want);
     assert_eq!(row["action"]["fixed"], want.as_str());
     let rust = catalogue::action(&want).expect("in the Rust catalogue");
     assert_eq!(rust.scope_kind.as_str(), "system");
