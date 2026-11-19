@@ -2676,6 +2676,14 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "namespaces.buckets.plugin_bindings.create",
         "PluginBindingCreated",
     ),
+    (
+        "namespaces.buckets.plugin_bindings.enable",
+        "PluginBindingChanged",
+    ),
+    (
+        "namespaces.buckets.plugin_bindings.disable",
+        "PluginBindingChanged",
+    ),
     ("namespaces.buckets.version_counts.get", "VersionCounts"),
     (
         "namespaces.security_profile.update",
