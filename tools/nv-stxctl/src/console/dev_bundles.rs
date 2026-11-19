@@ -5,8 +5,11 @@
 //! - `console dev bundles create <ds> --bundle-label <l> [--bundle-card nd_…]… [--bundle-artifact sha256:…]…`:
 //!   `POST /dev/v1/sessions/{ds}/bundles` `{label, cards, artifact_digests}`. `cards` is sent only when a
 //!   `--bundle-card` is given (the console then defaults to every card of the session); `artifact_digests` is always
-//!   sent, empty when no `--bundle-artifact` is given. A 201 prints the new bundle, which stays `requested`: there is
-//!   no capture yet, so the route only records and never reaches a card.
+//!   sent, empty when no `--bundle-artifact` is given. A 201 prints the new bundle. In a session not yet started it
+//!   stays `requested` and no card is asked; in an active session the console asks each bundle card for its
+//!   `dev.bundles.capture` (a read: nothing on the card changes) and the 201 is the `captured` bundle with its
+//!   `nv-stx.repro-bundle.v1` `document` and `bundle_digest`. When a card does not contribute, the bundle is recorded
+//!   `failed` with that `detail_code` and the create answers the code instead (see below).
 //! - `console dev bundles list <ds>`: `GET /dev/v1/sessions/{ds}/bundles`, the session's bundles.
 //! - `console dev bundles show <ds> <seq>`: `GET /dev/v1/sessions/{ds}/bundles/{seq}`.
 //!
@@ -25,7 +28,11 @@
 //! none, is the concealed 404 (5) on every verb, and so is an expired or stopped one, or an artifact digest the
 //! session has not recorded, on `create`, and a `seq` naming no bundle on `show`; a session whose
 //! `permitted_operations` lacks `bundles` refuses `create` with `CON_ACTION_NOT_DELEGATED` (4); a card the session
-//! did not pin is `CON_TARGET_MISMATCH` (4); the session's 64-bundle cap is `ERR_LIMIT_EXCEEDED` (2). A lost answer
+//! did not pin is `CON_TARGET_MISMATCH` (4); the session's 64-bundle cap is `ERR_LIMIT_EXCEEDED` (2). In an active
+//! session a card's refusal is answered with the card's code unchanged (for example `CON_ACTION_NOT_DELEGATED`, 4),
+//! a card with no live channel is `CON_CHANNEL_DISCONNECTED`, an unanswered card `CON_REQUEST_EXPIRED`, a document over
+//! the console's 48 KiB bound `ERR_LIMIT_EXCEEDED` (2), each with the bundle recorded `failed`; `show` then reads it.
+//! A lost answer
 //! to `create` is `outcome_unknown` (12), with a stderr line saying the bundle may have been recorded; a lost `list`
 //! or `show` is a read (13).
 

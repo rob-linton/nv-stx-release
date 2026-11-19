@@ -151,6 +151,9 @@ pub(crate) fn run_released(
                 mode: "sync",
                 outcome: "reused",
                 binding_generation: None,
+                // S3.7 task 1: the reused receipt, and the decision that released the candidate on it
+                receipt: Some("reused"),
+                release: Some(release_name(d.state)),
             },
             true,
         );
@@ -163,12 +166,16 @@ pub(crate) fn run_released(
     }
     let mut out = answer(&*g.gate, ctx, c);
     let mut released = None;
+    // S3.7 (WP-D2-07 task 1): the receipt and release steps this call took, for its `ext.hook` line
+    let (mut minted, mut decision) = (None, None);
     if let Some((book, f)) = &facts {
         let receipt = book.record(f, &out.clone().map_err(|(_, code)| code));
+        minted = receipt.as_ref().map(|_| "minted");
         // WP-D2-03 task 2 (SEAM-16 INV-EXT-18, SEAM-20 INV-ERR-30): an accepted answer publishes only when the kernel
         // releases the candidate on its receipt; a missing or not-clean required receipt refuses, never a pass
         if out.is_ok() {
             let d = book.release(f, receipt.as_ref(), false);
+            decision = Some(release_name(d.state));
             match unreleased(d.state) {
                 Some(refusal) => out = Err(refusal),
                 // S3.3: the release row records the decision that released the candidate
@@ -189,6 +196,8 @@ pub(crate) fn run_released(
             mode: "sync",
             outcome,
             binding_generation: None,
+            receipt: minted,
+            release: decision,
         },
         out.is_ok(),
     );
@@ -287,6 +296,18 @@ pub(crate) fn proposal_gate<'a>(
         policy: ctx.policy_generation().get(),
         inner,
     })
+}
+
+/// The span name of a kernel release decision (S3.7, WP-D2-07 task 1: an `object.pre-publish` line's `release`).
+pub(crate) const fn release_name(state: ReleaseState) -> &'static str {
+    match state {
+        ReleaseState::Released => "released",
+        ReleaseState::Pending => "pending",
+        ReleaseState::Denied => "denied",
+        ReleaseState::Indeterminate => "indeterminate",
+        ReleaseState::Error => "error",
+        ReleaseState::Expired => "expired",
+    }
 }
 
 /// The refusal for a release state other than `Released` (SEAM-16 §3.16.3). A denial or an indeterminate answer keeps
