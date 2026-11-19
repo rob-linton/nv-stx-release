@@ -831,6 +831,9 @@
           "installation": { "type": ["string", "null"] },
           "installed": { "$ref": "#/components/schemas/IntegrationFacet" },
           "integration": { "pattern": "^[a-z0-9-]{3,48}$", "type": "string" },
+          "inventory": {
+            "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/IntegrationInventory" }]
+          },
           "observed_config_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
           "ownership": { "$ref": "#/components/schemas/IntegrationFacet" },
           "qualified": { "$ref": "#/components/schemas/IntegrationFacet" },
@@ -852,7 +855,8 @@
           "blocking",
           "observed_config_generation",
           "supported_operations",
-          "failure_reasons"
+          "failure_reasons",
+          "inventory"
         ],
         "type": "object"
       },
@@ -883,6 +887,47 @@
           "source",
           "observed_boottime_ns",
           "freshness",
+          "age_ms"
+        ],
+        "type": "object"
+      },
+      "IntegrationFirmware": {
+        "additionalProperties": false,
+        "description": "One firmware item of an IntegrationInventory (S4.28 R2): nv-stx-mgmt-api `node::IntegrationFirmware`",
+        "properties": {
+          "name": { "maxLength": 64, "minLength": 1, "type": "string" },
+          "version": { "maxLength": 64, "type": ["string", "null"] }
+        },
+        "required": ["name", "version"],
+        "type": "object"
+      },
+      "IntegrationInventory": {
+        "additionalProperties": false,
+        "description": "The read-only inventory summary of an integrations[] entry (S4.28 R2, SEAM-26 §3.16 inventory.read; nvi-11-bmc): nv-stx-mgmt-api `node::IntegrationInventory`, from the adapter's last report, read without any call to the adapter or the BMC. The system's model and power state, firmware names and versions, the managers' firmware, and its age; never a serial number, UUID or MAC address. S4.28 R2b: each list is capped (the first items in the source's order), truncated says whether a cap dropped any, and firmware_total is the firmware count the source reported",
+        "properties": {
+          "age_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] },
+          "firmware": {
+            "items": { "$ref": "#/components/schemas/IntegrationFirmware" },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "firmware_total": { "maximum": 4294967295, "minimum": 0, "type": "integer" },
+          "manager_firmware": {
+            "items": { "$ref": "#/components/schemas/IntegrationFirmware" },
+            "maxItems": 4,
+            "type": "array"
+          },
+          "power_state": { "maxLength": 64, "type": ["string", "null"] },
+          "system_model": { "maxLength": 64, "type": ["string", "null"] },
+          "truncated": { "type": "boolean" }
+        },
+        "required": [
+          "system_model",
+          "power_state",
+          "firmware",
+          "manager_firmware",
+          "truncated",
+          "firmware_total",
           "age_ms"
         ],
         "type": "object"
@@ -1234,7 +1279,7 @@
             "type": "object"
           },
           "integrations": {
-            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter), from the agent's own state only (reading never calls the adapter or DTS); [] when none is installed, never a fabricated entry",
+            "description": "SEAM-26 §3.12 integrations[] (S4.28 slice 1, R2): one entry per installed NVIDIA integration (nvi-06-dts, the read-only DTS adapter; nvi-11-bmc, the read-only BMC inventory adapter, whose entry carries its inventory summary), from the agent's own state only (reading never calls the adapter, DTS or the BMC); [] when none is installed, never a fabricated entry",
             "items": { "$ref": "#/components/schemas/IntegrationEntry" },
             "type": "array"
           },
@@ -3394,6 +3439,17 @@
           "status": { "enum": ["pass", "fail"], "type": "string" }
         },
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
+        "type": "object"
+      },
+      "SystemRoleBindingCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/role-bindings (S4.2-C, API-B14; SEAM-03 RoleBinding 0x06 at System scope): the system-home principal to grant and the role, which is system.super-admin only; an optional not_after (RFC 3339 UTC, milliseconds) bounds a super administrator's later grant on trusted time, and the system root's first grant never carries one. The binding has System scope and no conditions",
+        "properties": {
+          "not_after": { "format": "date-time", "type": "string" },
+          "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "role": { "enum": ["system.super-admin"], "type": "string" }
+        },
+        "required": ["principal_id", "role"],
         "type": "object"
       },
       "TelemetrySinksDocument": {
@@ -7319,6 +7375,55 @@
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/role-bindings": {
+      "post": {
+        "operationId": "system.role_bindings.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SystemRoleBindingCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RoleBindingView" } }
+            },
+            "description": "The binding as recorded: its ID, state active and revision 1"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Grant a system-home principal the built-in system.super-admin role at System scope (S4.2-C; SEAM-14 §3.9 row 1; SEAM-03 RoleBinding 0x06; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only; a tenant-home principal, a tenant's root included, is 403. Who may call it is decided inside the write's one CP-019 transaction on the System rows it locks: a super administrator (an Active System-scope system.super-admin binding; no self-grant, SEAM-14 may_grant), or the system root once, for the first super administrator, while the single-use first-grant marker is absent (403 after it; the losing one of two concurrent first grants is 409 AUZ_POLICY_CHANGED). The first grant carries no not_after. The principal must be an Active system-home principal other than the caller (404 otherwise). The binding and its T2 administrative audit event (mgt.system.role_binding_created) commit together. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:system.role_bindings.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
       }
     },
     "/v1/system/service-upgrades": {

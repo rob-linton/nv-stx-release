@@ -1045,7 +1045,8 @@ pub(crate) fn run_system(capture: CaptureId) -> u8 {
         root_uid: 0,
     };
     // the writer runs only as the target's account (the helper's runtime drop-in); without it, it would be root
-    let run = if rustix::process::geteuid().is_root() {
+    // SEAM-13 INV-ID-58: the process's uids come only from nv_stx_net::proc_ids::current()
+    let run = if effective_uid_is_root(nv_stx_net::proc_ids::current().ok().map(|ids| ids.euid)) {
         Err(Refusal::refused(
             "the dump writer runs as root: its account drop-in is missing",
         ))
@@ -1060,6 +1061,13 @@ pub(crate) fn run_system(capture: CaptureId) -> u8 {
             if r.transient { EX_SOFTWARE } else { EX_CONFIG }
         }
     }
+}
+
+/// Whether this process's EFFECTIVE uid (`euid`, from `nv_stx_net::proc_ids::current()`) is root. The agent links
+/// rustix with `fs` only (Cargo.toml, SEAM-01 0.60: never libc, process or net), so there is no `geteuid` call here.
+/// Fails closed: an unread uid (`None`) reads as root, and the writer refuses.
+pub(crate) fn effective_uid_is_root(euid: Option<u32>) -> bool {
+    euid.is_none_or(|e| e == 0)
 }
 
 /// `Path` of the dumps directory beneath a test root (tests only).
