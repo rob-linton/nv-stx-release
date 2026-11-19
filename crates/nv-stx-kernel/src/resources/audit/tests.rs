@@ -11,11 +11,12 @@ use nv_stx_journal::frame::{self, AUDIT_RECORD, Decoded, Frame, JOURNAL_HEADER};
 use nv_stx_journal::header::{self, Kind};
 use nv_stx_telemetry::audit::decode;
 use nv_stx_telemetry::audit::kinds::{
-    IO_PUBLICATION_SUPERSEDED, RPC_REQUEST_REJECTED, TEL_AUDIT_RESERVE_TIER_CHANGED,
+    EXT_HOOK_DENIED, IO_PUBLICATION_SUPERSEDED, RPC_REQUEST_REJECTED,
+    TEL_AUDIT_RESERVE_TIER_CHANGED,
 };
 use nv_stx_telemetry::audit::proto::{
-    AuditEvent, ReserveTier, RpcRejectReason, StreamKind, audit_details::Details,
-    audit_outcome::Outcome,
+    AuditEvent, ReserveTier, RpcRejectReason, ScopeKind, StreamKind, actor::Actor,
+    audit_details::Details, audit_outcome::Outcome,
 };
 use nv_stx_telemetry::audit::s1;
 use nv_stx_types::DomainError;
@@ -23,7 +24,7 @@ use nv_stx_types::id::IdEntropy;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 
 use super::spool::{OpenError, Spool, SpoolConfig};
-use super::writer::{QUEUE, Rejection, S1Audit, Superseded};
+use super::writer::{HookDenial, QUEUE, Rejection, S1Audit, Superseded};
 
 const NODE: [u8; 16] = [0x4e; 16];
 /// Small budgets keep the builder's disk free; the tier rule is the same at 256 MiB (`tier_of`).
@@ -101,6 +102,20 @@ impl Bed {
     fn open(&self) -> Result<Spool, OpenError> {
         self.open_with(&[], &|_| true)
     }
+    /// A spool with a 4 MiB budget: room for a full `ext.hook.denied` fold table's records at `normal`.
+    fn open_big(&self) -> Result<Spool, OpenError> {
+        let cfg = SpoolConfig {
+            node: NODE,
+            budget: 4 << 20,
+            skip_names: &[],
+            owner_ok: &|_| true,
+        };
+        Spool::open(
+            Self::open_dir(&self.spool_dir()),
+            &Self::open_dir(&self.root.join("producers")),
+            &cfg,
+        )
+    }
     fn segment(&self, boot: u32) -> PathBuf {
         self.spool_dir().join(s1::segment_name(boot, 1))
     }
@@ -175,6 +190,20 @@ fn superseded(commit: u8) -> Superseded {
         refusal_code: "LK_FENCED",
         action: 0x0103,
         request_id: Some([0x71; 16]),
+    }
+}
+
+const TENANT: [u8; 16] = [0x71; 16];
+const NAMESPACE: [u8; 16] = [0x6e; 16];
+
+fn hook(bucket: [u8; 16], rq: u8) -> HookDenial {
+    HookDenial {
+        tenant: TENANT,
+        namespace: NAMESPACE,
+        bucket,
+        hook: "put.admit",
+        code: "EXT_HOOK_DENIED",
+        request_id: [rq; 16],
     }
 }
 
@@ -491,4 +520,112 @@ fn ct_tel_62_another_nodes_segment_is_corrupt() {
         &cfg,
     );
     assert!(matches!(r, Err(OpenError::Corrupt(_))));
+}
+
+/// S3.7 task 4b DENY (nv-stx3's SEAM-18 ruling, S1 point 5): N refusals of one (namespace, bucket, hook, code) in a
+/// window are one `ext.hook.denied` record, written at the window's end (here the clean stop), naming the first
+/// refusal with `suppressed = N - 1`; nothing is written while the window is open. Read back through the envelope
+/// codec (its kind rules: S1, the namespace's scope, no resource, the code as the reason, storage's system actor).
+#[test]
+fn ext_hook_denied_n_refusals_are_one_record_with_suppressed_n_minus_1_read_back() {
+    let bed = Bed::new("hook-denied");
+    let w = S1Audit::start(Some(bed.open().unwrap()), NODE, Counter(0), wall).unwrap();
+    for rq in 1..=5 {
+        w.hook_denied(hook([0xb1; 16], rq));
+    }
+    assert!(w.flush());
+    assert!(
+        !bed.segment(1).exists() || events(&bed.segment(1)).is_empty(),
+        "the window is open: nothing written yet"
+    );
+    w.stop();
+    let evs = events(&bed.segment(1));
+    assert_eq!(kinds(&evs), [EXT_HOOK_DENIED]);
+    let ev = &evs[0];
+    assert_eq!((ev.request_id.clone(), ev.action), (vec![1; 16], 132));
+    let stream = ev.stream.as_ref().unwrap();
+    assert_eq!(stream.stream_kind, StreamKind::S1 as i32);
+    assert!(stream.partition.is_empty());
+    let scope = stream.scope.as_ref().unwrap();
+    assert_eq!(scope.kind, ScopeKind::Namespace as i32);
+    assert_eq!(
+        (scope.tenant_id.clone(), scope.namespace_id.clone()),
+        (TENANT.to_vec(), NAMESPACE.to_vec())
+    );
+    match ev.outcome.as_ref().unwrap().outcome.as_ref().unwrap() {
+        Outcome::Denied(d) => assert_eq!(d.reason, "EXT_HOOK_DENIED"),
+        o => panic!("{o:?}"),
+    }
+    assert!(matches!(
+        ev.actor.as_ref().unwrap().actor.as_ref(),
+        Some(Actor::System(s)) if s.service == "nv-stx-storage"
+    ));
+    let Some(Details::ExtHookDenied(d)) = ev.details.as_ref().unwrap().details.clone() else {
+        panic!("details")
+    };
+    assert_eq!(
+        (
+            d.hook.as_str(),
+            d.refusal_code.as_str(),
+            d.bucket_id,
+            d.suppressed,
+            d.overflow
+        ),
+        ("put.admit", "EXT_HOOK_DENIED", vec![0xb1; 16], 4, false)
+    );
+}
+
+/// S3.7 task 4b DENY (S1 point 2, bounded table, never silent): past the fold table's 1,024 keys a new key's refusal
+/// is counted into the hook's overflow record, node-scoped with no bucket, so no namespace sees another's count.
+#[test]
+fn ext_hook_denied_a_full_table_writes_a_node_scoped_overflow_record() {
+    let bed = Bed::new("hook-overflow");
+    let w = S1Audit::start(Some(bed.open_big().unwrap()), NODE, Counter(0), wall).unwrap();
+    let keys = nv_stx_telemetry::audit::s1::HOOK_DENIAL_KEYS;
+    for i in 0..=keys {
+        let mut b = [0xb0; 16];
+        b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        w.hook_denied(hook(b, 2));
+    }
+    w.stop();
+    let evs = events(&bed.segment(1));
+    assert_eq!(
+        evs.len(),
+        keys + 1,
+        "1,024 key records and one overflow record"
+    );
+    let over: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e.details.as_ref()?.details.as_ref()? {
+            Details::ExtHookDenied(d) if d.overflow => Some((e, d.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(over.len(), 1);
+    let (ev, d) = &over[0];
+    assert!(d.bucket_id.is_empty());
+    assert_eq!(d.suppressed, 0, "one refusal of one new key");
+    let scope = ev.stream.as_ref().unwrap().scope.as_ref().unwrap();
+    assert_eq!(
+        (scope.kind, scope.node_id.clone()),
+        (ScopeKind::Node as i32, NODE.to_vec())
+    );
+    assert!(scope.namespace_id.is_empty() && scope.tenant_id.is_empty());
+}
+
+/// S3.7 task 4b (S1 point 4): an unavailable spool admits nothing and counts the record it could not write; the
+/// hand-over never blocks or fails, so the producer's refusal is untouched.
+#[test]
+fn ext_hook_denied_on_an_unavailable_spool_is_counted_and_never_written() {
+    let w = S1Audit::start(None, NODE, Counter(0), wall).unwrap();
+    let counters = w.counters_shared();
+    w.hook_denied(hook([0xb1; 16], 1));
+    w.hook_denied(hook([0xb1; 16], 2));
+    w.stop();
+    assert_eq!(
+        counters.not_admitted.load(Ordering::Relaxed),
+        1,
+        "one record, not admitted"
+    );
+    assert_eq!(counters.admitted.load(Ordering::Relaxed), 0);
 }

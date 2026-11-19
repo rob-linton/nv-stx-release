@@ -49,11 +49,13 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 // One name per `pub use`, so that two changes re-exporting a new grant touch different lines.
 pub use nv_stx_types::context::BackupPolicyGrant;
 pub use nv_stx_types::context::BucketBindingGrant;
+pub use nv_stx_types::context::BudgetGrantAdminGrant;
 pub use nv_stx_types::context::ClusterAccountLookupGrant;
 pub use nv_stx_types::context::ClusterSessionIssueGrant;
 pub use nv_stx_types::context::ClusterSessionReadGrant;
 pub use nv_stx_types::context::ClusterSessionRevokeGrant;
 pub use nv_stx_types::context::IngressGroupReadGrant;
+pub use nv_stx_types::context::IngressGroupWriteGrant;
 pub use nv_stx_types::context::LimitsAdminGrant;
 pub use nv_stx_types::context::NamespaceAdminOp;
 pub use nv_stx_types::context::NamespaceAuthzReadGrant;
@@ -63,6 +65,8 @@ pub use nv_stx_types::context::OutboxScanPass;
 pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
 pub use nv_stx_types::context::SystemRoleBindingGrant;
+pub use nv_stx_types::context::SystemWriteAllow;
+pub use nv_stx_types::context::SystemWriteAllowFacts;
 pub use nv_stx_types::context::TenantInstallationGrant;
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -1855,6 +1859,106 @@ pub fn mint_limits_admin_grant(
     ))
 }
 
+/// (S4.19 T3 user grant) The [`LimitsAdminGrant`] of a user target: `namespace` `None` for the TenantUser writer of
+/// `user`'s limits (the T2 audit, the idempotency record and the owner and principal checks under the tenant's
+/// administrative header), `Some` for a namespace's install of `user`'s PrincipalNamespaceGrant (its GrantInstance,
+/// its `0x06` shards and its `limits.changed`). Shaped like [`mint_limits_admin_grant`]: this instance must be an
+/// admitted storage instance now and a named namespace live and `Active` under `tenant`. The user's tenancy is not the
+/// kernel's to check (the live view holds no principal): CP-019 reads the user's Principal `0x04` by its exact key under
+/// `tenant` before any write.
+///
+/// # Errors
+/// As [`mint_limits_admin_grant`].
+// SEAM-02 INV-DM-32: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace of the tenant; nothing else
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_user_limits_admin_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    tenant: TenantId,
+    namespace: Option<NamespaceId>,
+    user: PrincipalId,
+    deadline: Deadline,
+) -> Result<LimitsAdminGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    if let Some(namespace) = namespace {
+        live.namespace(&NamespaceScope { tenant, namespace })
+            .ok_or(DomainError::ScopeMismatch)?;
+    }
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(LimitsAdminGrant::mint_for_user(
+        &SEAL,
+        tenant,
+        namespace,
+        user,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// SEAM-21 §3.8.1 `grant_kind` 0x01, NamespaceGrant (no principal).
+#[cfg(feature = "namespace-profile-mint")]
+const BUDGET_GRANT_KIND_NAMESPACE: u8 = 0x01;
+/// (S4.19 T3 user grant) SEAM-21 §3.8.1 `grant_kind` 0x02, PrincipalNamespaceGrant (one principal).
+#[cfg(feature = "namespace-profile-mint")]
+const BUDGET_GRANT_KIND_PRINCIPAL_NAMESPACE: u8 = 0x02;
+
+/// S4.19, WP-D3-19 task 3 (SEAM-21 §3.8.2 two-step; kernel feature `namespace-profile-mint`, the CP-023-forwarded
+/// metadata dispatch's one mint feature): the [`BudgetGrantAdminGrant`] one forwarded BudgetGrant issue or accept
+/// writes under (`MetadataScope::for_budget_grant_admin`). Shaped like [`mint_limits_admin_grant`]: this instance must
+/// be an admitted storage instance now, the namespace live and `Active` under `tenant`, and `grant_kind` 0x01
+/// (NamespaceGrant) with no `user`, or (S4.19 T3 user grant) 0x02 (PrincipalNamespaceGrant) with its `user`; no other
+/// kind or pairing. The deadline is the dispatch's own, cut to [`NAMESPACE_PROFILE_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not an admitted storage instance, the namespace is unknown, another
+///   tenant's or not `Active`, or `(grant_kind, user)` is not `(0x01, None)` or `(0x02, Some(_))`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace of the tenant; nothing else
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_budget_grant_admin_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    tenant: TenantId,
+    namespace: NamespaceId,
+    grant_kind: u8,
+    user: Option<PrincipalId>,
+    deadline: Deadline,
+) -> Result<BudgetGrantAdminGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    // SEAM-21 INV-ADM-04: (fail closed) NamespaceGrant 0x01 without a principal or (S4.19 T3 user grant)
+    // PrincipalNamespaceGrant 0x02 with one; the 0x03 and 0x04 envelopes are written only as a side of an issue,
+    // never minted for directly
+    let paired = matches!(
+        (grant_kind, user),
+        (BUDGET_GRANT_KIND_NAMESPACE, None) | (BUDGET_GRANT_KIND_PRINCIPAL_NAMESPACE, Some(_))
+    );
+    if !paired {
+        return Err(DomainError::ScopeMismatch);
+    }
+    live.namespace(&NamespaceScope { tenant, namespace })
+        .ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(BudgetGrantAdminGrant::mint(
+        &SEAL,
+        tenant,
+        namespace,
+        grant_kind,
+        user,
+        local.issuer,
+        deadline,
+    ))
+}
+
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026; kernel feature `namespace-profile-mint`, the
 /// CP-023-forwarded metadata dispatch's one mint feature): the [`SystemRoleBindingGrant`] one forwarded
 /// `metadata.system_role_binding.create` dispatch writes its one System-scope binding of `subject` under
@@ -2176,6 +2280,89 @@ pub fn mint_ingress_groups_read_grant(
     Ok(IngressGroupReadGrant::mint(&SEAL, local.issuer, deadline))
 }
 
+/// S5.8 slice 2: the one action an [`IngressGroupWriteGrant`] is minted for (SEAM-14 §3.9, `mgmt:` + SEAM-17's
+/// `system.ingress_groups.update` family's write action, nv-stx7's ruling of 16 November 2026).
+#[cfg(feature = "namespace-profile-mint")]
+pub const INGRESS_GROUPS_WRITE_ACTION: &str = "mgmt:system.ingress_groups.write";
+
+/// S5.8 slice 2, `PUT S/ingress-groups/{ig}` (SEAM-14 owner nv-stx7's write-mint ruling, conditions 1-3; SEAM-03 owner
+/// nv-stx5's rulings (C), (D) and the 0x04 guard; kernel feature `namespace-profile-mint`, as the read grant's): the
+/// [`IngressGroupWriteGrant`] one forwarded `metadata.ingress_group.put` dispatch writes one infrastructure IngressGroup
+/// `0x0B` row under (`MetadataScope::for_ingress_groups_write`). It CONSUMES the System evaluator's sealed `allow`
+/// ([`seal_system_write_allow`]): the allow's action must be [`INGRESS_GROUPS_WRITE_ACTION`], its target the cluster
+/// this storage instance verified (`cluster`, the caller's verified catalog), and the dispatch's `origin` CP-023 under
+/// host method `0x0101`. The grant carries the allow's principal, state generation and binding (with the binding row's
+/// revision), so the write's transaction re-checks exactly what was decided. The deadline is the dispatch's own, cut to
+/// [`NAMESPACE_PROFILE_GRANT_MAX`] (10 s, within condition 3's 30 s).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): `origin` is not CP-023 under `0x0101` (the host, another provider); the allow is for
+///   another action (a read allow) or another cluster; this instance is not an admitted storage instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-14 INV-AUZ-22: only an explicit, typed allow of this exact write grants; SEAM-14 INV-AUZ-34: CP-023, now
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_ingress_groups_write_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    allow: SystemWriteAllow,
+    cluster: ClusterId,
+    deadline: Deadline,
+) -> Result<IngressGroupWriteGrant, DomainError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's (C), nv-stx7's condition 2) kernel-minted for CP-023's forwarded dispatch only
+    let cp_023 = DispatchOriginRef::Provider {
+        code: METADATA_DISPATCH_HOST_METHOD,
+        provider: INGRESS_GROUPS_READ_PROVIDER,
+    };
+    if origin != cp_023 {
+        tracing::warn!(
+            ?origin,
+            "ingress-groups write grant refused: the dispatch is not CP-023's"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-15: (nv-stx7's condition 1) the write action on this cluster's System target, nothing else
+    if allow.action().as_str() != INGRESS_GROUPS_WRITE_ACTION || allow.cluster() != cluster {
+        tracing::warn!(
+            "ingress-groups write grant refused: the allow is for another action or cluster"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than NAMESPACE_PROFILE_GRANT_MAX
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(IngressGroupWriteGrant::mint(
+        &SEAL,
+        allow,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// S5.8 slice 2 (SEAM-14 owner nv-stx7's write-mint ruling, condition 1 and the approved design: "constructible ONLY by
+/// the evaluator (sealed ctor taking kernel MintToken)"; kernel feature `cluster-session-mint`, granted to nv-stx-storage
+/// alone, whose System `internal.auz.evaluate` path is the one caller): seals the System evaluator's `ALLOW` of one write
+/// as the typed [`SystemWriteAllow`] the write mints consume. The evaluator calls it only on its own `Allow` decided on
+/// a binding (never the implicit root's, which names none). A fact of 0 (no generation, no row revision) is refused:
+/// an allow that names no decided state is never sealed.
+///
+/// # Errors
+/// `ScopeMismatch` (concealed): `principal_state_generation` or `binding_revision` is 0.
+// SEAM-14 INV-AUZ-22: only an explicit allow is sealed, never a bool
+#[cfg(feature = "cluster-session-mint")]
+pub fn seal_system_write_allow(
+    facts: SystemWriteAllowFacts,
+) -> Result<SystemWriteAllow, DomainError> {
+    if facts.principal_state_generation == 0 || facts.binding_revision == 0 {
+        return Err(DomainError::ScopeMismatch);
+    }
+    Ok(SystemWriteAllow::mint(&SEAL, facts))
+}
+
 /// S5.8 slice 1, SEAM-14 part I (nv-stx7's ruling of 15 November 2026; SEAM-03 owner nv-stx5's ruling on
 /// `RoleBindingRead` (25), item (a); kernel feature `cluster-session-mint`, granted to nv-stx-storage alone, shared with
 /// [`mint_namespace_authz_read_grant`]): the [`RoleBindingReadGrant`] one `internal.auz.evaluate` dispatch over a
@@ -2206,6 +2393,50 @@ pub fn mint_system_authz_read_grant(
         tracing::warn!(
             ?origin,
             "system authz read grant refused: not the agent's evaluate dispatch"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    Ok(RoleBindingReadGrant::mint(
+        &SEAL,
+        subject,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// S5.8 slice 2 (nv-stx7's approved write-mint design: "storage's op runs the System evaluate itself (storage is the
+/// evaluator) for the dispatch's principal, gets the sealed Allow, and hands it to the mint"): the
+/// [`RoleBindingReadGrant`] that evaluate reads its subject's system-home `0x04` and the System `0x06` rows under, for
+/// CP-023's forwarded `metadata.ingress_group.put` dispatch ONLY (the write arrives from CP-023 under `0x0101`, never
+/// from the agent, so [`mint_system_authz_read_grant`]'s host-only door cannot serve it, and is left unchanged). The
+/// same shape, feature and cap as that grant: one per dispatch, named for the dispatch's own principal (field 4), never
+/// cached; it grants nothing (the decision is made on the rows read, and the write's own transaction re-reads and locks
+/// the two rows the allow names).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): `origin` is not CP-023 under `0x0101` (the host, another provider), or this instance
+///   is not an admitted storage instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-03 INV-MD-02: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: CP-023's forwarded write, through an admitted storage instance, now; nothing else
+#[cfg(all(feature = "cluster-session-mint", feature = "namespace-profile-mint"))]
+pub fn mint_ingress_write_authz_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    subject: nv_stx_types::id::PrincipalId,
+    deadline: Deadline,
+) -> Result<RoleBindingReadGrant, DomainError> {
+    // CP-023's provider id INGRESS_GROUPS_READ_PROVIDER serves both the read and the write dispatch: not a read-only door
+    let cp_023 = DispatchOriginRef::Provider {
+        code: METADATA_DISPATCH_HOST_METHOD,
+        provider: INGRESS_GROUPS_READ_PROVIDER,
+    };
+    if origin != cp_023 {
+        tracing::warn!(
+            ?origin,
+            "ingress-groups write evaluate read grant refused: the dispatch is not CP-023's"
         );
         return Err(DomainError::ScopeMismatch);
     }
@@ -4478,6 +4709,123 @@ mod tests {
             );
         }
 
+        /// S4.19 T3 ALLOW: an admitted storage instance mints a BudgetGrant admin grant for an Active namespace of the
+        /// named tenant and grant kind 0x01 with no user, and (S4.19 T3 user grant) kind 0x02 with its user; the minter
+        /// is this instance, the deadline is capped and Debug redacts the minter. DENY: an unknown namespace, another
+        /// tenant's namespace, kind 0x02 without a user, kind 0x01 with one, kinds 0x00, 0x03, 0x04 and 0xFF with or
+        /// without one (the kernel mint accepts 0x01 | 0x02 only), an lb instance, an unadmitted instance and a spent
+        /// deadline are each refused.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn s419_t3_budget_grant_admin_grant_allow_and_deny() {
+            let l = storage_live();
+            let t = ns(2).tenant;
+            let n = ns(2).namespace;
+            let u = PrincipalId::from_bytes([0x55; 16]).unwrap();
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g = mint_budget_grant_admin_grant(&l, &local(), t, n, 0x01, None, far).unwrap();
+            assert_eq!((g.tenant(), g.namespace(), g.grant_kind()), (t, n, 0x01));
+            assert_eq!(g.user(), None);
+            assert_eq!(g.minted_by(), local().issuer);
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let shown = format!("{g:?}");
+            assert!(shown.contains("grant_kind") && !shown.contains("minted_by"));
+            // ALLOW (S4.19 T3 user grant): 0x02 with its principal
+            let p = mint_budget_grant_admin_grant(&l, &local(), t, n, 0x02, Some(u), far).unwrap();
+            assert_eq!((p.grant_kind(), p.user()), (0x02, Some(u)));
+            let refused = |live: &Live, local: &LocalService, t, n, k, user, d| {
+                mint_budget_grant_admin_grant(live, local, t, n, k, user, d).unwrap_err()
+            };
+            assert_eq!(
+                refused(&l, &local(), t, ns(9).namespace, 0x01, None, deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&l, &local(), t, ns(9).namespace, 0x02, Some(u), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let other = TenantId::from_bytes([7; 16]).unwrap();
+            assert_eq!(
+                refused(&l, &local(), other, n, 0x01, None, deadline()),
+                DomainError::ScopeMismatch
+            );
+            // SEAM-21 INV-ADM-04: the kernel mint accepts (0x01, none) and (0x02, one principal) only
+            for (k, user) in [
+                (0x00, None),
+                (0x00, Some(u)),
+                (0x01, Some(u)),
+                (0x02, None),
+                (0x03, None),
+                (0x03, Some(u)),
+                (0x04, None),
+                (0x04, Some(u)),
+                (0xFF, None),
+            ] {
+                assert_eq!(
+                    refused(&l, &local(), t, n, k, user, deadline()),
+                    DomainError::ScopeMismatch,
+                    "kind {k:#04x} user {user:?}"
+                );
+            }
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                refused(&lb_admitted, &lb(), t, n, 0x01, None, deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&live(), &local(), t, n, 0x01, None, deadline()),
+                DomainError::ScopeMismatch
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                refused(&l, &local(), t, n, 0x01, None, spent),
+                DomainError::StaleGeneration
+            );
+        }
+
+        /// S4.19 T3 user grant ALLOW: an admitted storage instance mints a user-target limits grant with no namespace
+        /// (the TenantUser writer) and with an Active namespace of the tenant (the install), naming the user. DENY: an
+        /// unknown or another tenant's namespace, an lb instance and an unadmitted instance.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn s419_t3_user_limits_admin_grant_allow_and_deny() {
+            let l = storage_live();
+            let t = ns(2).tenant;
+            let n = Some(ns(2).namespace);
+            let u = PrincipalId::from_bytes([0x55; 16]).unwrap();
+            let g = mint_user_limits_admin_grant(&l, &local(), t, None, u, deadline()).unwrap();
+            assert_eq!((g.tenant(), g.namespace(), g.user()), (t, None, Some(u)));
+            let i = mint_user_limits_admin_grant(&l, &local(), t, n, u, deadline()).unwrap();
+            assert_eq!((i.namespace(), i.user()), (n, Some(u)));
+            // a plain grant names no user
+            let plain = mint_limits_admin_grant(&l, &local(), t, n, deadline()).unwrap();
+            assert_eq!(plain.user(), None);
+            let refused = |live: &Live, local: &LocalService, n| {
+                mint_user_limits_admin_grant(live, local, t, n, u, deadline()).unwrap_err()
+            };
+            assert_eq!(
+                refused(&l, &local(), Some(ns(9).namespace)),
+                DomainError::ScopeMismatch
+            );
+            let other = TenantId::from_bytes([7; 16]).unwrap();
+            assert_eq!(
+                mint_user_limits_admin_grant(&l, &local(), other, n, u, deadline()).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                refused(&lb_admitted, &lb(), None),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(refused(&live(), &local(), None), DomainError::ScopeMismatch);
+        }
+
         /// S1.18 step 3 (nv-stx5's conditions 1 and 4). DENY: an lb instance (admitted or not), a storage instance with
         /// no live admission, one at a stale admission, and a spent deadline are each refused; a deadline a minute away
         /// is cut to CLUSTER_SESSION_GRANT_MAX. ALLOW: an admitted storage instance mints a grant whose actor is itself
@@ -4770,6 +5118,168 @@ mod tests {
             assert!(mint_ingress_groups_read_grant(&l, &local(), cp_023, deadline()).is_ok());
         }
 
+        /// S5.8 slice 2 (nv-stx7's write-mint ruling, conditions 1-4; nv-stx5's rulings (C), (D)). ALLOW: CP-023's
+        /// forwarded dispatch with the evaluator's sealed write allow for this cluster mints a grant carrying the allow's
+        /// principal, state generation, binding and row revision, its actor this instance and its deadline capped
+        /// (within 30 s); `MetadataScope::for_ingress_groups_write` takes it. DENY: the host, another provider, a READ
+        /// allow, another action, another cluster's allow, a spent deadline, an lb instance, a stale admission; and the
+        /// seal refuses an allow naming generation 0 or row revision 0.
+        #[cfg(all(feature = "namespace-profile-mint", feature = "cluster-session-mint"))]
+        #[test]
+        fn s58_an_ingress_groups_write_grant_consumes_a_write_allow_for_cp_023_only() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            use nv_stx_types::id::{ClusterId, CommitId, RoleBindingId};
+            let l = storage_live();
+            let here = ClusterId::from_bytes([0xC1; 16]).unwrap();
+            let elsewhere = ClusterId::from_bytes([0xC2; 16]).unwrap();
+            let cp_023 = DispatchOriginRef::Provider {
+                code: 0x0101,
+                provider: "cp-023",
+            };
+            let facts = |action: &str, cluster: ClusterId| SystemWriteAllowFacts {
+                action: action.parse().unwrap(),
+                cluster,
+                principal: PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+                principal_state_generation: 3,
+                binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+                binding_revision: 2,
+            };
+            let allow =
+                |action: &str, cluster| seal_system_write_allow(facts(action, cluster)).unwrap();
+            // independent oracle: the action text as SEAM-14's catalogue spells it
+            assert_eq!(
+                INGRESS_GROUPS_WRITE_ACTION,
+                "mgmt:system.ingress_groups.write"
+            );
+            assert!(NAMESPACE_PROFILE_GRANT_MAX <= Duration::from_secs(30));
+            // ALLOW
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g = mint_ingress_groups_write_grant(
+                &l,
+                &local(),
+                cp_023,
+                allow(INGRESS_GROUPS_WRITE_ACTION, here),
+                here,
+                far,
+            )
+            .unwrap();
+            assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(g.principal().as_bytes(), &[0xA1; 16]);
+            assert_eq!(g.principal_state_generation(), 3);
+            assert_eq!(g.binding().as_bytes(), &[0xB6; 16]);
+            assert_eq!(g.binding_revision(), 2);
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let s = MetadataScope::for_ingress_groups_write(
+                g,
+                CommitId::from_bytes([0xC9; 16]).unwrap(),
+            );
+            assert_eq!(s.purpose(), ScopePurpose::IngressGroupsWrite);
+            let f = s.ingress_write().unwrap();
+            assert_eq!((f.principal_state_generation, f.binding_revision), (3, 2));
+            assert!(MetadataScope::for_admin_audit(&s).is_ok());
+            // DENY: the origin
+            for origin in [
+                DispatchOriginRef::Host,
+                DispatchOriginRef::Provider {
+                    code: 0x0101,
+                    provider: "cp-018",
+                },
+                DispatchOriginRef::Provider {
+                    code: 0x0102,
+                    provider: "cp-023",
+                },
+            ] {
+                assert_eq!(
+                    mint_ingress_groups_write_grant(
+                        &l,
+                        &local(),
+                        origin,
+                        allow(INGRESS_GROUPS_WRITE_ACTION, here),
+                        here,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{origin:?}"
+                );
+            }
+            // DENY: a read allow, another action, another cluster's allow
+            for (action, cluster) in [
+                ("mgmt:system.ingress_groups.read", here),
+                ("mgmt:tenants.limits.update", here),
+                (INGRESS_GROUPS_WRITE_ACTION, elsewhere),
+            ] {
+                assert_eq!(
+                    mint_ingress_groups_write_grant(
+                        &l,
+                        &local(),
+                        cp_023,
+                        allow(action, cluster),
+                        here,
+                        deadline()
+                    )
+                    .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{action} {cluster:?}"
+                );
+            }
+            // DENY: the instance, its admission, the deadline
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, d, want) in [
+                (&lb_admitted, lb(), deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), deadline(), DomainError::StaleGeneration),
+                (&l, local(), spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_ingress_groups_write_grant(
+                        live,
+                        &who,
+                        cp_023,
+                        allow(INGRESS_GROUPS_WRITE_ACTION, here),
+                        here,
+                        d
+                    )
+                    .unwrap_err(),
+                    want
+                );
+            }
+            // DENY: the seal names a decided state or nothing
+            let mut f0 = facts(INGRESS_GROUPS_WRITE_ACTION, here);
+            f0.principal_state_generation = 0;
+            assert_eq!(
+                seal_system_write_allow(f0).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            let mut r0 = facts(INGRESS_GROUPS_WRITE_ACTION, here);
+            r0.binding_revision = 0;
+            assert_eq!(
+                seal_system_write_allow(r0).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            // PRESERVE on the same fixtures
+            assert!(
+                mint_ingress_groups_write_grant(
+                    &l,
+                    &local(),
+                    cp_023,
+                    allow(INGRESS_GROUPS_WRITE_ACTION, here),
+                    here,
+                    deadline()
+                )
+                .is_ok()
+            );
+        }
+
         /// S5.8 slice 1, SEAM-14 part I (nv-stx5's ruling on RoleBindingRead (25), item (a)). ALLOW: the agent's own
         /// evaluate dispatch through an admitted storage instance mints a grant naming the subject, its actor this
         /// instance and its deadline cut to CLUSTER_SESSION_GRANT_MAX, and `MetadataScope::for_role_binding_read`
@@ -4827,6 +5337,71 @@ mod tests {
             ] {
                 assert_eq!(
                     mint_system_authz_read_grant(live, &who, DispatchOriginRef::Host, subject, d)
+                        .unwrap_err(),
+                    want
+                );
+            }
+        }
+
+        /// S5.8 slice 2: the write's evaluate read grant. ALLOW: CP-023's forwarded dispatch under 0x0101 through an
+        /// admitted storage instance mints a RoleBindingRead grant naming the subject, cut to CLUSTER_SESSION_GRANT_MAX.
+        /// DENY: the host (the agent's own evaluate keeps its own door), another provider or method, an lb instance,
+        /// a stale admission and a spent deadline.
+        #[cfg(all(feature = "cluster-session-mint", feature = "namespace-profile-mint"))]
+        #[test]
+        fn s58w_the_write_evaluate_read_grant_is_minted_for_cp_023_only() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            let l = storage_live();
+            let subject = nv_stx_types::id::PrincipalId::from_bytes([0xA3; 16]).unwrap();
+            let cp_023 = DispatchOriginRef::Provider {
+                code: 0x0101,
+                provider: "cp-023",
+            };
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g =
+                mint_ingress_write_authz_read_grant(&l, &local(), cp_023, subject, far).unwrap();
+            assert_eq!((g.subject(), g.minted_by()), (subject, local().issuer));
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + CLUSTER_SESSION_GRANT_MAX)
+            );
+            let s = MetadataScope::for_role_binding_read(g);
+            assert_eq!(s.purpose(), ScopePurpose::RoleBindingRead);
+            assert_eq!(s.binding_subject(), Some(&subject));
+            let others = [
+                DispatchOriginRef::Host,
+                DispatchOriginRef::Provider {
+                    code: 0x0101,
+                    provider: "cp-018",
+                },
+                DispatchOriginRef::Provider {
+                    code: 0x0102,
+                    provider: "cp-023",
+                },
+            ];
+            for origin in others {
+                assert_eq!(
+                    mint_ingress_write_authz_read_grant(&l, &local(), origin, subject, deadline())
+                        .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{origin:?}"
+                );
+            }
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, d, want) in [
+                (&lb_admitted, lb(), deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), deadline(), DomainError::StaleGeneration),
+                (&l, local(), spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_ingress_write_authz_read_grant(live, &who, cp_023, subject, d)
                         .unwrap_err(),
                     want
                 );

@@ -33,13 +33,17 @@ pub mod bed_audit;
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;
 /// S5.8 slice 1 part J: the bed's IngressGroup `0x0B` and System RoleBinding `0x06` seeds, with the system principal's
-/// login rows (`0x05`, `0x25`): only with `bed-config-source`.
+/// login rows (`0x05`, `0x25`), and (S2.9) a second tenant's rows with its root's login: only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_system_seed;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
+/// S4.19 T3: a namespace limits PUT's enforced-first BudgetGrant issue, install and accept (SEAM-21 §3.8.2-§3.8.3).
+pub mod budget_grant;
+/// S4.19 T3: a namespace BudgetGrant's `adm.budget_grant.issued` record on the infrastructure T2 stream.
+pub mod budget_grant_audit;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
@@ -92,6 +96,9 @@ pub mod meter_append;
 pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
 pub mod namespace_profile;
+/// S4.21 5b-2: the record half of C2 `OwnMeterProducer`, an lb's own `LbRelay` producer found in or added to the
+/// TelemetryAssignment `0x11` family (IDs minted by the caller's issuer port).
+pub mod own_producer;
 /// S2.7 task 3 slice 1: a bucket's new PluginBinding `0x80`, under the kernel-minted BindingAdmin grant scope.
 pub mod plugin_binding;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
@@ -127,6 +134,9 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+/// S4.19 T3 user grant: a tenant user's per-namespace grants (SEAM-21 PrincipalNamespaceGrant 0x02 under its
+/// PrincipalEnvelope 0x04), `/v1/tenants/{tenant_id}/users/{user_id}/limits`.
+pub mod user_limits;
 /// S4.15 MV-c: metadata-value sealing of a namespace that selected it (SEAM-03 §3.22; OD-KEY-14 interim construction).
 pub mod value_seal;
 

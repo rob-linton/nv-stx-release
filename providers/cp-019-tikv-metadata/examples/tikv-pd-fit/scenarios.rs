@@ -3414,6 +3414,8 @@ pub(crate) async fn run(
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
+    // (S4.19 T3, S4.19 PR-A) boxed: the scoped QuotaReservationKey and the wider ScopedRange grew this future past
+    // clippy's large_futures bound
     out.push((
         "s21_abandon_race",
         Box::pin(s21_abandon_race(auth, &a, bucket)).await,
@@ -3422,9 +3424,11 @@ pub(crate) async fn run(
         "s22_writer_lock_ahead",
         s22_writer_lock_ahead(auth, raw, &a, bucket).await,
     ));
+    // (S4.19 T3 re-merge) boxed: the fold's grant fields beside main's S5.8 `ingress_write` grew MetadataScope, and this
+    // future with it, past clippy's large_futures bound
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
+        Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
         "s35_distinct_keys_share_one_outbox_head",
@@ -3437,9 +3441,11 @@ pub(crate) async fn run(
     out.push(("s41_head_in_group", s41_head_in_group(auth, raw).await));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
+        // boxed: `MetadataScope`'s S4.19 user-grant `target_user` field, on top of `binding_bucket` and `budget_grant`,
+        // pushed this future past clippy's large_futures bound
         out.push((
             "s17_one_phase_commit",
-            s17_one_phase_commit(auth, &a, bucket, p).await,
+            Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
         ));
         // S19 before S18: S18 leaves the namespace's head and version families in two regions
         out.push((
@@ -3497,9 +3503,11 @@ pub(crate) async fn run(
     // cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
     #[cfg(feature = "test-doubles")]
     if let Some(p) = probe {
+        // boxed: `MetadataScope` grew by S2.7's `binding_bucket` and S4.19's `budget_grant` fields together, which
+        // pushed this future past clippy's large_futures bound
         out.push((
             "s27_async_commit",
-            s27_async_commit(auth, &|| scope(1, 2), bucket, p).await,
+            Box::pin(s27_async_commit(auth, &|| scope(1, 2), bucket, p)).await,
         ));
     }
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)

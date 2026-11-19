@@ -41,6 +41,8 @@ use nv_stx_metadata::records::quota::{
     COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN, MAX_SHARDS, METERED_SHARDS, SCOPE_KIND_BUCKET,
     UsageCounterShard,
 };
+use nv_stx_metadata::records::usage_delta::UsageDelta;
+use nv_stx_metadata::usage_deltas;
 use nv_stx_types::id::{BucketId, CommitId};
 
 use crate::bucket_admin::{BucketAdminTxn, check_scope, integrity, marker, refuse};
@@ -248,6 +250,9 @@ where
 ///   holds, and every one of 1..[`METERED_SHARDS`] is written sealed (present or not), so a metered PUT whose
 ///   snapshot predates this write meets the seal (or the lock) and counts on shard 0 instead. Shards that sum below
 ///   zero (a legacy or corrupt counter) fold to 0 with shard 0's coverage dropped (a warning), never a refusal.
+///   (S4.19 metering-on follow-up) One page (`usage_deltas::FOLD_PAGE`) of the bucket's unfolded UsageDelta `0x64`
+///   rows folds into shard 0 too and is deleted; a metered growth whose snapshot predates this write lands its delta
+///   after it (the C2 window: counted by every reader, folded later by storage).
 /// - otherwise: sealed shards are removed (they hold nothing), so metered writes count on them again. `Disabled`
 ///   also clears shard 0's coverage: nothing counts the bucket any more (SEAM-21 owner nv-stx8's condition (a)).
 ///
@@ -259,11 +264,7 @@ async fn shards_follow_limit<T: BucketAdminTxn>(
     ceiling: Option<LimitValue>,
 ) -> Result<(), MdError> {
     let dimension = DimensionCode::LOGICAL_TOTAL_BYTES.0;
-    let key = |shard: u16| UsageCounterShardKey {
-        bucket,
-        dimension,
-        shard,
-    };
+    let key = |shard: u16| UsageCounterShardKey::bucket(bucket, dimension, shard);
     let rows = txn
         .scan(
             &ScopedRange::<UsageCounterShard>::bucket_shards(&bucket),
@@ -300,11 +301,21 @@ async fn shards_follow_limit<T: BucketAdminTxn>(
     for s in shards {
         read.push((s, txn.get_for_update::<UsageCounterShard>(&key(s)).await?));
     }
-    // at most MAX_SHARDS i64 values: the i128 sum cannot overflow
+    // SEAM-21 INV-ADM-03: (S4.19 metering-on follow-up, C2) one page of the bucket's unfolded UsageDelta 0x64 rows, read
+    // locked after the shards, folds into shard 0 in this same transaction and the rows are deleted, so the limited path
+    // starts from a shard 0 that holds them; any rows past the page (and a PUT's delta landing after this commit) are
+    // still counted by every reader and folded by storage's background fold
+    let (folded, _, _) =
+        usage_deltas::locked_page(txn, &bucket, dimension, None, usage_deltas::FOLD_PAGE).await?;
+    for (k, _) in &folded {
+        txn.delete::<UsageDelta>(k)?;
+    }
+    // at most MAX_SHARDS i64 values and FOLD_PAGE positive i64 deltas: the i128 sum cannot overflow
     let sum: i128 = read
         .iter()
         .filter_map(|(_, v)| v.as_ref().map(|v| i128::from(v.record.committed)))
-        .sum();
+        .sum::<i128>()
+        + folded.iter().map(|(_, d)| i128::from(*d)).sum::<i128>();
     // SEAM-21 INV-ADM-03: (S4.19 PR-A, H1) a sum below zero (a legacy or corrupt counter) folds to 0 with shard 0's
     // coverage dropped, never refused: the limit is still set, and the bucket reads uncounted, never negative
     let negative = sum < 0;
@@ -355,7 +366,7 @@ async fn shards_follow_limit<T: BucketAdminTxn>(
         };
         txn.put_if_revision(&key(*s), &sealed, v.as_ref().map(|v| v.revision))?;
     }
-    if moved > 0 || negative {
+    if moved > 0 || negative || !folded.is_empty() {
         let zero = read
             .iter()
             .find(|(s, _)| *s == 0)

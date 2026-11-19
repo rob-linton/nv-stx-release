@@ -84,6 +84,14 @@ pub mod bucket_limits;
 pub mod limits_config;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
+// S4.19 (WP-D3-19 task 3): BudgetGrant infrastructure 0x0A and GrantInstance 0x62 (pilot schemas 0x1505, 0x1506).
+pub mod budget_grant;
+// S4.19 T3 follow-up (SEAM-21 §3.8.3): the `limits.changed` outbox event data (`limits-changed.v1.proto`).
+pub mod limits_changed;
+// S4.19 T3 user grant: the one SEAM-21 §3.3 `scope_kind` code table every limits and quota key, body and event reads.
+pub mod scope_kind;
+// S4.19 metering-on follow-up: UsageDelta 0x64, one metered growth of an unlimited bucket (pilot schema 0x1507).
+pub mod usage_delta;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
 pub mod identity_mapping;
 // The SEAM-14 §3.14 namespace folder security: FolderSecurity 0x40 and SecurityDescriptor 0x41 (S4.7; pilot
@@ -120,6 +128,8 @@ pub mod cluster_membership;
 pub mod cluster_bootstrap;
 // S4.2-C: the administrative system-scope single-use first-grant marker, SystemFirstGrant 0x2C (pilot schema 0x0345).
 pub mod system_first_grant;
+// S4.2-D: the administrative system-scope system-home root record, SystemRoot 0x2D (pilot schema 0x0347).
+pub mod system_root;
 // S4.7 S1 (WP-D3-07): SEAM-14 §3.9 role bindings, administrative RoleBinding 0x06 and NamespaceRoleBinding 0x43
 // (schemas 0x0E02/0x0E01, the SEAM-03 owner's ruling of 14 November 2026).
 pub mod role_binding;

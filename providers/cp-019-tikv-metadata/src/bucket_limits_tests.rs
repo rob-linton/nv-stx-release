@@ -396,13 +396,9 @@ fn a_stored_document_this_binary_cannot_read_is_refused_never_defaulted() {
 /// writes it (below the fold).
 fn plant_shard(mem: &Mem, b: u8, shard: u16, committed: i64, coverage: u32) {
     let s = scope(A, OWNER, None);
-    let key = UsageCounterShardKey {
-        bucket: bucket(b),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard,
-    }
-    .encode(&s)
-    .unwrap();
+    let key = UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard)
+        .encode(&s)
+        .unwrap();
     let body = UsageCounterShard {
         scope_kind: SCOPE_KIND_BUCKET,
         scope_id: bucket(b).as_bytes().to_vec(),
@@ -436,11 +432,7 @@ fn shard_of(mem: &Mem, b: u8, shard: u16) -> Option<(i64, u32, bool)> {
     let s = scope(A, OWNER, None);
     mem.get::<UsageCounterShard>(
         &s,
-        &UsageCounterShardKey {
-            bucket: bucket(b),
-            dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-            shard,
-        },
+        &UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard),
     )
     .map(|v| (v.record.committed, v.record.coverage, v.record.sealed))
 }
@@ -528,15 +520,59 @@ fn s419a_a_limit_folds_the_shards_into_shard_zero_and_seals_the_rest() {
     assert_eq!(shard_of(&mem, 0x62, 0), Some((47, COVERAGE_UNKNOWN, false)));
 }
 
+/// S4.19 metering-on follow-up (C1/C2): the limits write that makes a bucket limited folds its unfolded UsageDelta rows
+/// into shard 0 with the shards, in the same transaction, and deletes them: the limited path then starts from a shard 0
+/// holding the whole usage (7 + 50 - 10 + 60 + 30 = 137). PRESERVE: an unlimited write leaves the rows where they are
+/// (still counted by every reader); DENY (isolation): another namespace's rows of the same bucket ID stay.
+#[test]
+fn s419_a_limit_folds_the_buckets_deltas_into_shard_zero() {
+    use crate::bucket_admin::tests::{deltas_in, plant_delta};
+    let mem = Mem::default();
+    let reg = DimensionRegistry::production();
+    new_bucket(&mem, A, 0x62, b"metered", 0x40);
+    plant_shard(&mem, 0x62, 0, 7, COVERAGE_SINCE_CREATE);
+    plant_shard(&mem, 0x62, 3, 50, COVERAGE_UNKNOWN);
+    plant_shard(&mem, 0x62, 5, -10, COVERAGE_UNKNOWN);
+    plant_delta(&mem, A, 0x62, 0x71, 60);
+    plant_delta(&mem, A, 0x62, 0x72, 30);
+    plant_delta(&mem, B, 0x62, 0x73, 5);
+    put(
+        &mem,
+        A,
+        0x62,
+        0,
+        &limit(LimitValue::UnlimitedWithinParent),
+        &reg,
+        0x41,
+    )
+    .unwrap();
+    assert_eq!(
+        deltas_in(&mem, A, 0x62),
+        vec![60, 30],
+        "unlimited: the rows stay"
+    );
+    put(&mem, A, 0x62, 1, &limit(LimitValue::Max(1000)), &reg, 0x42).unwrap();
+    assert_eq!(
+        shard_of(&mem, 0x62, 0),
+        Some((137, COVERAGE_SINCE_CREATE, false))
+    );
+    assert_eq!(
+        deltas_in(&mem, A, 0x62),
+        Vec::<i64>::new(),
+        "folded and deleted"
+    );
+    assert_eq!(
+        deltas_in(&mem, B, 0x62),
+        vec![5],
+        "another namespace's row stays"
+    );
+}
+
 /// The §3.5 `schema_version` of the value stored at bucket `b`'s shard `shard` in namespace [`A`].
 fn stored_version(mem: &Mem, b: u8, shard: u16) -> u16 {
-    let key = UsageCounterShardKey {
-        bucket: bucket(b),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard,
-    }
-    .encode(&scope(A, OWNER, None))
-    .unwrap();
+    let key = UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard)
+        .encode(&scope(A, OWNER, None))
+        .unwrap();
     let (kh, _) = validate_key(&key).unwrap();
     let bytes = mem.snapshot().get(&key).cloned().unwrap();
     nv_stx_metadata::value::decode_value(&kh, &bytes, &[])

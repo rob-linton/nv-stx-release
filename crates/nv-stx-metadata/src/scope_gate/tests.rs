@@ -34,12 +34,18 @@ const OUTBOX_SCAN_ALLOWS: &[(u8, FamilyOp)] = &[(0x70, Get), (0x70, Scan), (0x72
 /// moves with the job's state, so put and delete), JobIdempotencyIndex 0x86, and BucketRecord 0x03 and ObjectVersion
 /// 0x11 read only, and PluginBinding 0x80 get and range read only (WP-D1-07 task 3 part 2: the event's bucket's binding
 /// plan). PublicationMarker 0x16 is in no list: no typed get, put or delete (the commit's own marker is
-/// `ScopeGate::marker`'s, tested below).
+/// `ScopeGate::marker`'s, tested below). (S3.7 task 4a; SEAM-03, SEAM-14 and SEAM-18 rulings of 18 November 2026)
+/// OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get and put, for the one `ext.job.finished` audit event of a job
+/// step that ends its job: the family table admits them, and `ScopeGate::put` and `ScopeGate::marker` narrow them to
+/// that event (`tests_feed_audit.rs`).
 const FEED_DELIVERY_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x03, Get),
     (0x11, Get),
     (0x70, Get),
     (0x70, Scan),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
     (0x72, Get),
     (0x72, Put),
     (0x80, Get),
@@ -193,6 +199,10 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             nv_stx_types::id::CommitId::from_bytes([0xC5; 16]).unwrap(),
             deadline(),
         );
+    }
+    // (S5.8 slice 2) the write scope always carries its grant's facts, as its product constructor builds it
+    if purpose == ScopePurpose::IngressGroupsWrite {
+        return s58_writes::write_scope();
     }
     // (S4.2-C) the System grant's scope, as its product constructor builds it
     if purpose == ScopePurpose::SystemRoleBindingAdmin {
@@ -697,7 +707,10 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         for family in 0..=u8::MAX {
             for op in OPS {
                 let want = domain == DomainClass::Administrative
-                    && matches!(family, 0x2B | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x25)
+                    && matches!(
+                        family,
+                        0x2B | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x25 | 0x2D
+                    )
                     && matches!(op, Get | Put);
                 assert_eq!(
                     family_admitted(ScopePurpose::ClusterBootstrap, domain, family, op),
@@ -708,7 +721,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
             }
         }
     }
-    assert_eq!(admitted, 14);
+    assert_eq!(admitted, 16);
 
     let principal = PrincipalContext {
         principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
@@ -758,16 +771,25 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         g.get::<crate::records::tenant_record::TenantRecord>(&t01),
         "a tenant 0x01 under the latch scope",
     );
-    // (9b-3b) nor the realm row: 0x03 is reachable under a latched-tenant grant only
+    // (9b-3b) the realm row is written under a latched-tenant grant only; (S4.2-D) the latch scope, which the
+    // system-root step runs under, reads it (the root's step requires it Active) and never writes it
     let r03 = crate::authority::ProductRealmKey {
         realm_id: [0xB4; 16],
     }
     .key_bytes()
     .unwrap();
-    scope_violation(
-        g.get::<crate::records::local_account::ProductRealmBody>(&r03),
-        "a 0x03 under the latch scope",
-    );
+    let realm = crate::records::local_account::ProductRealmBody {
+        realm_id: vec![0xB4; 16],
+        state: crate::records::local_account::REALM_ACTIVE,
+    };
+    g.get::<crate::records::local_account::ProductRealmBody>(&r03)
+        .unwrap();
+    for exp in [Some(None), None, Some(Some(1))] {
+        scope_violation(
+            g.put(&r03, &realm, exp),
+            "a 0x03 write under the latch scope",
+        );
+    }
 }
 
 /// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) The tenant-rows bootstrap scope (latched tenant `t`): its
@@ -1074,14 +1096,21 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
                             | (0x06, Get | Scan)
                     ),
                     // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
-                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put or delete of either
+                    // 0x61 by get and (S4.19 PR-A) range read; DENY: any put of 0x03, any delete of either
+                    // (S4.19 T3) and the grant install: GrantInstance 0x62 get and put, a 0x61 put (the key pins of
+                    // `tests_budget_grant.rs` keep it to the scope's own 0x03 shards; a bucket shard put stays refused
+                    // below); still no delete of either. (S4.19 T3 orchestration) the `/limits` read's range read of
+                    // 0x62 (`scan_of` keeps it to a namespace target); (S4.19 metering-on follow-up) UsageDelta 0x64
+                    // by range read only
                     DomainClass::Namespace => matches!(
                         (family, op),
                         (0x0B, Get | Put)
                             | (0x70, Put)
                             | (0x71, Get | Put)
                             | (0x03, Get | Scan)
-                            | (0x61, Get | Scan)
+                            | (0x61, Get | Put | Scan)
+                            | (0x62, Get | Put | Scan)
+                            | (0x64, Scan)
                     ),
                     _ => false,
                 };
@@ -1094,7 +1123,9 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    assert_eq!(admitted, 21);
+    // 12 administrative + 14 namespace (S4.19 T3: + 0x61 put, 0x62 get/put/scan; S4.19 metering-on follow-up:
+    // + UsageDelta 0x64 range read)
+    assert_eq!(admitted, 26);
     let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
@@ -1177,11 +1208,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
         use crate::records::quota::UsageCounterShard;
         use nv_stx_types::id::BucketId;
         let bucket = BucketId::from_bytes([0x30; 16]).unwrap();
-        let counter = UsageCounterShardKey {
-            bucket,
-            dimension: 0x0004,
-            shard: 0,
-        };
+        let counter = UsageCounterShardKey::bucket(bucket, 0x0004, 0);
         g.get::<UsageCounterShard>(&counter.encode(&s).unwrap())
             .unwrap();
         g.get::<BucketRecord>(&BucketRecordKey { bucket }.encode(&s).unwrap())
@@ -1315,17 +1342,91 @@ fn s625f_k_the_typed_scan_is_gated_by_its_records_family() {
 /// and read snapshots.
 /// ALLOW: the same scope gets and range-reads UsageCounterShard 0x61 of its own namespace and range-reads
 /// UsageReconciliation 0x63.
+/// S4.19 metering-on follow-up: UsageDelta `0x64` at the gate's typed entries (tenancy DENY + ALLOW).
+/// ALLOW: a namespace target's LimitsAdmin scope range-reads its own namespace's `0x64` rows (`/usage` sums shards and
+/// deltas in one snapshot, C1); the publication's ObjectIo scope inserts one and the reclaimer's GcPlanning scope folds
+/// (range-reads and deletes) them, both unrestricted purposes.
+/// DENY: the usage read's get, insert and delete of a `0x64` row; another namespace's `0x64` key; every access under a
+/// restricted purpose not listed for `0x64` (MeteringReconcile, OutboxScan, NamespaceAuthzRead, NamespaceProfileAdmin);
+/// a scrub's insert or delete.
+#[test]
+fn s419_usage_delta_rows_are_range_read_only_under_the_usage_read() {
+    use crate::authority::UsageDeltaKey;
+    use crate::records::usage_delta::UsageDelta;
+    use nv_stx_types::id::{CommitId, PrincipalId};
+    // (S4.19 metering-on follow-up) a namespace target's LimitsAdmin scope, the `/usage` read
+    let s = MetadataScope::for_test_limits_admin(
+        tenant(),
+        Some(ns(2)),
+        CommitId::from_bytes([0xC2; 16]).unwrap(),
+        deadline(),
+        Some(PrincipalId::from_bytes([0x5A; 16]).unwrap()),
+    );
+    let mut g = ScopeGate::new(&s).unwrap();
+    let key = UsageDeltaKey {
+        bucket: BucketId::from_bytes([0x30; 16]).unwrap(),
+        dimension: 0x0004,
+        commit: CommitId::from_bytes([0x61; 16]).unwrap(),
+    };
+    let own = key.encode(&s).unwrap();
+    let body = UsageDelta {
+        scope_kind: 0x04,
+        scope_id: vec![0x30; 16],
+        dimension: 0x0004,
+        commit_id: vec![0x61; 16],
+        delta: 60,
+    };
+    // ALLOW: the bucket's deltas by range read, beside its shards, in the one usage snapshot (C1)
+    g.scan(0x64).unwrap();
+    g.scan_of::<UsageDelta>().unwrap();
+    // DENY: nothing else of 0x64 under the usage read: no get, no insert, no delete
+    scope_violation(g.get::<UsageDelta>(&own), "a 0x64 get");
+    scope_violation(g.put(&own, &body, Some(None)), "a 0x64 insert");
+    scope_violation(g.delete::<UsageDelta>(&own), "a 0x64 delete");
+    // DENY: another namespace's row, though the family is admitted (the key is refused at its header)
+    let foreign = key.encode(&scope(ScopePurpose::ObjectIo, 3)).unwrap();
+    scope_violation(
+        g.get::<UsageDelta>(&foreign),
+        "another namespace's 0x64 row",
+    );
+    // DENY: a restricted purpose not listed for 0x64 reaches none of it, by range or by key
+    for purpose in [
+        ScopePurpose::MeteringReconcile,
+        ScopePurpose::OutboxScan,
+        ScopePurpose::NamespaceAuthzRead,
+        ScopePurpose::NamespaceProfileAdmin,
+    ] {
+        let sc = scope(purpose, 2);
+        let mut g = ScopeGate::new(&sc).unwrap();
+        let k = key.encode(&sc).unwrap();
+        scope_violation(g.scan(0x64), "a 0x64 range read");
+        scope_violation(g.put(&k, &body, Some(None)), "a 0x64 insert");
+        scope_violation(g.delete::<UsageDelta>(&k), "a 0x64 delete");
+    }
+    // DENY: the scrub reads every family but writes or deletes no delta (the fold is the reclaimer's, never a scrub's)
+    let sc = scope(ScopePurpose::ParityScrub, 2);
+    let mut g = ScopeGate::new(&sc).unwrap();
+    let k = key.encode(&sc).unwrap();
+    scope_violation(g.put(&k, &body, Some(None)), "a scrub's 0x64 insert");
+    scope_violation(g.delete::<UsageDelta>(&k), "a scrub's 0x64 delete");
+    // ALLOW pair: the publication's (ObjectIo) insert-if-absent and the reclaimer's (GcPlanning) fold, both unrestricted
+    for purpose in [ScopePurpose::ObjectIo, ScopePurpose::GcPlanning] {
+        let sc = scope(purpose, 2);
+        let mut g = ScopeGate::new(&sc).unwrap();
+        let k = key.encode(&sc).unwrap();
+        g.put(&k, &body, Some(None)).unwrap();
+        g.scan(0x64).unwrap();
+        g.delete::<UsageDelta>(&k).unwrap();
+    }
+}
+
 #[test]
 fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
     use crate::authority::UsageCounterShardKey;
     use crate::records::quota::UsageCounterShard;
     let s = scope(ScopePurpose::MeteringReconcile, 2);
     let mut g = ScopeGate::new(&s).unwrap();
-    let shard = UsageCounterShardKey {
-        bucket: BucketId::from_bytes([3; 16]).unwrap(),
-        dimension: 1,
-        shard: 0,
-    };
+    let shard = UsageCounterShardKey::bucket(BucketId::from_bytes([3; 16]).unwrap(), 1, 0);
     let own = shard.encode(&s).unwrap();
     // ALLOW
     g.get::<UsageCounterShard>(&own).unwrap();
@@ -1385,6 +1486,7 @@ every_purpose! {
     BackupPolicyAdmin,
     BackupRead,
     BindingAdmin,
+    BudgetGrantAdmin,
     BucketAdmin,
     Catalog,
     ClusterAccountLookup,
@@ -1398,6 +1500,7 @@ every_purpose! {
     GcPlanning,
     IdentityAdmin,
     IngressGroups,
+    IngressGroupsWrite,
     InstallationAdmin,
     LbAdapter,
     LimitsAdmin,
@@ -1899,6 +2002,10 @@ mod lb_meter;
 #[path = "tests_namespace_audit_seal.rs"]
 mod namespace_audit_seal;
 
+// (S3.7 task 4a) the FeedDelivery scope's one outbox write, the ext.job.finished audit event of a job-ending step
+#[path = "tests_feed_audit.rs"]
+mod feed_audit;
+
 // (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
@@ -1911,6 +2018,10 @@ mod role_binding;
 #[path = "tests_s58_reads.rs"]
 mod s58_reads;
 
+// (S5.8 slice 2) the IngressGroupsWrite (46) scope and the product AdminAudit scope of the system's stream
+#[path = "tests_s58_writes.rs"]
+pub(super) mod s58_writes;
+
 // (S4.2-B) a tenant target's LimitsAdmin scope: its role check, its AdminIdempotency 0x0B and its T2 append
 #[path = "tests_limits_tenant.rs"]
 mod limits_tenant;
@@ -1919,6 +2030,11 @@ mod limits_tenant;
 // AdminIdempotency 0x0B and the System T2 append
 #[path = "tests_system_grant.rs"]
 mod system_grant;
+
+// (S4.2-D) the system-root step under the latch scope (no latched tenant): the system root's 0x04, 0x25, 0x05 and the
+// SystemRoot 0x2D under the System header, the realm read only; and what the tenant-rows scope still cannot reach
+#[path = "tests_system_root.rs"]
+mod system_root;
 
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by
@@ -1963,3 +2079,11 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     // harness: every other purpose was tried with both operations
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
 }
+
+// S4.19 T3: the BudgetGrantAdmin gate and the LimitsAdmin install (nv-stx5's C5)
+#[path = "tests_budget_grant.rs"]
+mod budget_grant;
+
+// S4.19 T3 user grant: the kind-0x02 BudgetGrantAdmin pins, the TenantUser writer and the user install
+#[path = "tests_user_grant.rs"]
+mod user_grant;

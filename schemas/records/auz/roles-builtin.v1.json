@@ -37,7 +37,8 @@
       "scope_kind": "system",
       "system_only": true,
       "actions": [
-        "mgmt:system.ingress_groups.read"
+        "mgmt:system.ingress_groups.read",
+        "mgmt:system.ingress_groups.write"
       ],
       "never_combined_with": []
     },
@@ -49,6 +50,16 @@
       "actions": [
         "mgmt:tenants.limits.update",
         "mgmt:system.role_bindings.create"
+      ],
+      "never_combined_with": []
+    },
+    {
+      "id": "00000000000000000000000000000107",
+      "name": "tenant.admin",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "actions": [
+        "mgmt:tenants.users.limits.update"
       ],
       "never_combined_with": []
     }

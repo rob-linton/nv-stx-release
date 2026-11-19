@@ -45,6 +45,7 @@ fn hello(n: u64) -> PeerHelloView {
         epoch: 4,
         member_id: mid(n),
         trust_domain: TrustDomain::production(),
+        admission_result: vec![],
     }
 }
 
@@ -57,7 +58,7 @@ fn ctx(n: u64, ids: &[u64]) -> PeerMemberContext {
             .map(|&i| PeerMemberView {
                 member_id: mid(i),
                 kms_cert_spki_sha256: spki(i),
-                hardening_digest: hardening(i),
+                hardening_digest: Some(hardening(i)),
                 admission_id: admission_id(i),
             })
             .collect(),
@@ -111,20 +112,50 @@ fn roundtrip(m: &ConsensusMsg) -> Vec<u8> {
 #[test]
 fn hello_round_trips_and_malformed_hellos_are_refused() {
     let h = hello(1);
-    let b = encode_hello(&h);
+    let b = encode_hello(&h).unwrap();
     assert_eq!(decode_hello(&b).unwrap(), h);
+    // the layout, byte for byte: authority ‖ epoch ‖ member ‖ td_len ‖ "prod" ‖ adm_len 0
+    let mut want = vec![0x0a; 16];
+    want.extend_from_slice(&4u32.to_be_bytes());
+    want.extend_from_slice(&[0x31; 16]);
+    want.push(4);
+    want.extend_from_slice(b"prod");
+    want.extend_from_slice(&[0, 0]);
+    assert_eq!(b, want);
     let dev = PeerHelloView {
         trust_domain: TrustDomain::new("dev-a1").unwrap(),
+        admission_result: vec![0xd8, 0x12, 0x84],
         ..hello(2)
     };
-    assert_eq!(decode_hello(&encode_hello(&dev)).unwrap(), dev);
-    // short, long, an invalid trust domain, a zero member ID
+    let db = encode_hello(&dev).unwrap();
+    assert_eq!(&db[db.len() - 5..], &[0, 3, 0xd8, 0x12, 0x84]);
+    assert_eq!(decode_hello(&db).unwrap(), dev);
+    // the largest admission_result round-trips; one byte more is refused on both sides
+    let max = PeerHelloView {
+        admission_result: vec![7; HELLO_ADMISSION_RESULT_MAX],
+        ..hello(3)
+    };
+    assert_eq!(decode_hello(&encode_hello(&max).unwrap()).unwrap(), max);
+    let over = PeerHelloView {
+        admission_result: vec![7; HELLO_ADMISSION_RESULT_MAX + 1],
+        ..hello(3)
+    };
+    assert!(encode_hello(&over).is_err());
+    let mut forged = encode_hello(&hello(3)).unwrap();
+    let n = forged.len();
+    forged[n - 2..].copy_from_slice(&4097u16.to_be_bytes());
+    forged.extend_from_slice(&[7; HELLO_ADMISSION_RESULT_MAX + 1]);
+    assert!(decode_hello(&forged).is_err(), "oversize admission_result");
+    // short, long, an admission_result length beyond the body, an invalid trust domain, a zero member ID
     assert!(decode_hello(&b[..b.len() - 1]).is_err());
     let mut long = b.clone();
     long.push(b'x');
     assert!(decode_hello(&long).is_err());
+    let mut adm = db.clone();
+    adm.pop();
+    assert!(decode_hello(&adm).is_err());
     let mut td = b.clone();
-    *td.last_mut().unwrap() = b'Q';
+    td[37] = b'Q';
     assert!(decode_hello(&td).is_err());
     let mut zero = b;
     zero[20..36].fill(0);

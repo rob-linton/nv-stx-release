@@ -67,11 +67,7 @@ fn with_counter(mem: &Mem, b: u8, committed: i64, reserved: u64) {
 /// (S4.19 PR-A) Writes shard `shard` of bucket `b`'s `logical_total_bytes` counter in namespace `ns`.
 fn with_shard(mem: &Mem, ns: u8, b: u8, shard: u16, committed: i64, reserved: u64, coverage: u32) {
     let s = scope(ns, OWNER, None);
-    let key = UsageCounterShardKey {
-        bucket: bucket(b),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard,
-    };
+    let key = UsageCounterShardKey::bucket(bucket(b), DimensionCode::LOGICAL_TOTAL_BYTES.0, shard);
     let shard = UsageCounterShard {
         scope_kind: nv_stx_metadata::records::quota::SCOPE_KIND_BUCKET,
         scope_id: bucket(b).as_bytes().to_vec(),
@@ -139,13 +135,9 @@ fn s419c_uncounted_buckets_make_the_usage_partial_with_a_lower_bound() {
     with_counter(&mem, 0x30, 100, 5);
     // a counter row no CP-019 writer would store
     let s = scope(NS, OWNER, None);
-    let bad = UsageCounterShardKey {
-        bucket: bucket(0x32),
-        dimension: DimensionCode::LOGICAL_TOTAL_BYTES.0,
-        shard: 0,
-    }
-    .encode(&s)
-    .unwrap();
+    let bad = UsageCounterShardKey::bucket(bucket(0x32), DimensionCode::LOGICAL_TOTAL_BYTES.0, 0)
+        .encode(&s)
+        .unwrap();
     mem.insert_value(bad, vec![1, 2, 3]);
     let u = usage_of(&mem, actor()).unwrap();
     assert_eq!(u.buckets, 3);
@@ -244,6 +236,35 @@ fn s419a_usage_sums_every_shard_and_lists_owners_with_coverage() {
         ]
     );
     assert!(u.owners.iter().all(|o| o.owner != p(0x18)));
+}
+
+/// S4.19 metering-on follow-up (T5, C1): a bucket's usage is its shards plus its unfolded UsageDelta rows, read in the
+/// one usage snapshot. ALLOW: a counted bucket whose growth is all deltas (60 + 30) and whose frees landed on a shard
+/// (-40) reports 50, counted and complete; its owner row agrees. DENY (isolation): another namespace's deltas of the
+/// same bucket ID never reach this namespace's sums; DENY (C1): shards and deltas summing below zero are refused for the
+/// bucket (uncounted), never clamped.
+#[test]
+fn s419_t5_usage_sums_the_shards_and_the_deltas_in_one_snapshot() {
+    use crate::bucket_admin::tests::plant_delta;
+    let mem = owned();
+    with_principal(&mem, 0x16);
+    with_bucket_in(&mem, NS, 0x30, b"deltas", 0x16, true);
+    with_shard(&mem, NS, 0x30, 3, -40, 0, COVERAGE_UNKNOWN);
+    plant_delta(&mem, NS, 0x30, 0x61, 60);
+    plant_delta(&mem, NS, 0x30, 0x62, 30);
+    plant_delta(&mem, 3, 0x30, 0x63, 999);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (1, 0));
+    assert_eq!((u.committed, u.reserved), (50, 0));
+    assert!(u.complete());
+    assert_eq!(u.owners.len(), 1);
+    assert_eq!((u.owners[0].committed, u.owners[0].counted), (50, true));
+    // a free past the rows: shards + deltas below zero is corruption, refused for that bucket
+    with_shard(&mem, NS, 0x30, 4, -51, 0, COVERAGE_UNKNOWN);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (1, 1));
+    assert_eq!(u.committed, 0);
+    assert!(!u.complete());
 }
 
 /// S4.19 PR-A (nv-stx8 condition (d)): a bucket whose shards sum below zero is corruption: refused for that bucket

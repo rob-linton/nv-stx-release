@@ -41,8 +41,8 @@ pub const COVERAGE_SINCE_CREATE: u32 = 1;
 /// shard `u16::from_be_bytes(commit_id[0..2]) % 8` (SEAM-21 §3.7.2's shard choice), so concurrent PUTs of one bucket
 /// do not meet on one key. A limited bucket keeps `S = 1` (shard 0).
 pub const METERED_SHARDS: u16 = 8;
-/// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID.
-pub const SCOPE_KIND_BUCKET: u32 = 0x04;
+/// SEAM-21 §3.3 `scope_kind` Bucket: `scope_id` is the bucket ID (the one code table, [`super::scope_kind`]).
+pub const SCOPE_KIND_BUCKET: u32 = super::scope_kind::SCOPE_KIND_BUCKET as u32;
 /// SEAM-21 §3.7.3 `ReservationKind::PutObject`.
 pub const RESERVATION_KIND_PUT_OBJECT: u32 = 1;
 /// SEAM-21 §3.7.3 `state` `Reserved`: committed and released reservations are deleted, so it is the only state.
@@ -160,7 +160,20 @@ pub struct ShardSum {
 pub fn sum_shards<'a>(
     shards: impl IntoIterator<Item = &'a UsageCounterShard>,
 ) -> Result<ShardSum, MdCodecError> {
-    let mut committed: i128 = 0;
+    sum_usage(shards, 0)
+}
+
+/// (S4.19 metering-on follow-up) Sums the shards of one `(scope, dimension)` and `deltas`, the scope's unfolded
+/// UsageDelta `0x64` total read in the same transaction: the scope's usage. One shard, or the shards alone, may be
+/// below zero (a decrement lands on a shard, growth on a delta); the total may not.
+///
+/// # Errors
+/// As [`sum_shards`], for the total.
+pub fn sum_usage<'a>(
+    shards: impl IntoIterator<Item = &'a UsageCounterShard>,
+    deltas: u64,
+) -> Result<ShardSum, MdCodecError> {
+    let mut committed: i128 = i128::from(deltas);
     let mut reserved: u64 = 0;
     for s in shards {
         committed = committed
@@ -213,8 +226,9 @@ pub fn decode_usage_counter_shard(
     Ok(s)
 }
 
-/// A scope kind other than System (0x01) and the invalid 0x00, each with a non-zero 16-byte ID.
-fn scope(kind: u32, scope_id: &[u8]) -> Result<(), MdCodecError> {
+/// A scope kind other than System (0x01) and the invalid 0x00, each with a non-zero 16-byte ID (also the UsageDelta
+/// `0x64` body's rule).
+pub(super) fn check_scope(kind: u32, scope_id: &[u8]) -> Result<(), MdCodecError> {
     if !(0x02..=0x06).contains(&kind) {
         return Err(bad("quota scope_kind is not 0x02..=0x06"));
     }
@@ -252,7 +266,7 @@ impl Body for QuotaReservation {
             return Err(bad("reservation has not 1..=16 entries"));
         }
         for e in &self.entries {
-            scope(e.scope_kind, &e.scope_id)?;
+            check_scope(e.scope_kind, &e.scope_id)?;
             dimension_and_shard(e.dimension, e.shard)?;
             if e.amount == 0 {
                 return Err(bad("reservation entry amount is 0"));
@@ -265,7 +279,7 @@ impl Body for QuotaReservation {
 impl Body for UsageCounterShard {
     const SCHEMA_ID: u16 = USAGE_COUNTER_SHARD_SCHEMA_ID;
     fn check(&self) -> Result<(), MdCodecError> {
-        scope(self.scope_kind, &self.scope_id)?;
+        check_scope(self.scope_kind, &self.scope_id)?;
         dimension_and_shard(self.dimension, self.shard)?;
         // (S4.19 PR-A) a single shard may be negative; the scope's sum may not ([`sum_shards`])
         if self.coverage > COVERAGE_SINCE_CREATE {
@@ -373,6 +387,25 @@ mod tests {
         b.committed = -101;
         assert!(sum_shards([&a, &b]).is_err());
         assert_eq!(sum_shards([]).unwrap(), ShardSum::default());
+    }
+
+    /// (S4.19 metering-on follow-up) ALLOW: shards below zero beside deltas that cover them sum to the usage; DENY: a
+    /// total below zero is refused, never clamped.
+    #[test]
+    fn the_usage_is_the_shards_and_the_deltas_and_never_below_zero() {
+        let mut s = shard();
+        s.committed = -40;
+        s.reserved = 3;
+        assert_eq!(
+            sum_usage([&s], 60).unwrap(),
+            ShardSum {
+                committed: 20,
+                reserved: 3
+            }
+        );
+        assert!(sum_usage([&s], 39).is_err());
+        assert_eq!(sum_usage([&s], 40).unwrap().committed, 0);
+        assert_eq!(sum_usage([], 7).unwrap().committed, 7);
     }
 
     /// (S4.19 PR-A, MED-3) PRESERVE: a body that needs no v2 field is written as v1, and its body bytes are the v1

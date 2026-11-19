@@ -95,7 +95,17 @@ pub(crate) struct Mem {
     /// put and delete and shows it every point read's answer, in `TikvTxn`'s order. Off by default (the family rule
     /// only), so every other test sees the double unchanged.
     gated: bool,
+    /// (S4.19 T3) When set, the next `commit` fails with this code and applies nothing (then clears).
+    fail_commit: Mutex<Option<ErrorCode>>,
+    /// (S4.19 T3 orchestration) When set, runs once as the `n`th transaction (counting every `begin` so far) begins:
+    /// another writer's change landing between two of a caller's transactions.
+    on_begin: Mutex<Option<BeginHook>>,
+    /// (S2.7 binding read) Each transaction's options as `begin` was asked for them, in order.
+    opened: Mutex<Vec<TxnOptions>>,
 }
+
+/// A [`Mem::on_begin`] hook: the `begin` count it fires at, and the change.
+type BeginHook = (usize, Box<dyn FnOnce(&Mem) + Send>);
 
 impl Mem {
     /// (S4.21 task 5) A store whose transactions run the real `ScopeGate`, as `TikvTxn` does.
@@ -105,9 +115,44 @@ impl Mem {
             ..Self::default()
         }
     }
+    /// (S4.19 T3 orchestration) Runs `f` once, just before the `n`th transaction (1-based, counting every `begin` so
+    /// far) begins.
+    pub(crate) fn on_begin(&self, n: usize, f: impl FnOnce(&Mem) + Send + 'static) {
+        *self.on_begin.lock().unwrap() = Some((n, Box::new(f)));
+    }
+    /// (S4.19 T3) The next transaction's `commit` fails with `code` and applies nothing (a store failure at commit);
+    /// later commits succeed again.
+    pub(crate) fn fail_next_commit(&self, code: ErrorCode) {
+        *self.fail_commit.lock().unwrap() = Some(code);
+    }
+    /// (S4.19 T3) Whether a [`Mem::fail_next_commit`] is still armed (`false` once a commit has consumed it).
+    pub(crate) fn fail_commit_armed(&self) -> bool {
+        self.fail_commit.lock().unwrap().is_some()
+    }
+    /// (S4.19 T3) How many stored rows are of `domain` and (record) `family`.
+    pub(crate) fn count_rows(
+        &self,
+        domain: nv_stx_metadata::key::DomainClass,
+        family: u8,
+    ) -> usize {
+        self.rows
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| {
+                nv_stx_metadata::key::read_header(k)
+                    .is_ok_and(|(h, _)| h.domain == domain && h.record_family == family)
+            })
+            .count()
+    }
     /// (S4.7 slice 5) Freezes what unlocked reads see at the rows as they are now, until [`Mem::thaw`].
     pub(crate) fn freeze(&self) {
         *self.frozen.lock().unwrap() = Some(self.snapshot());
+    }
+    /// (S4.19 T3) Freezes what unlocked reads see at `view`, an earlier [`Mem::snapshot`] (a transaction that started
+    /// before a later commit), until [`Mem::thaw`].
+    pub(crate) fn freeze_with(&self, view: BTreeMap<Vec<u8>, Vec<u8>>) {
+        *self.frozen.lock().unwrap() = Some(view);
     }
     /// Unlocked reads see the latest rows again.
     pub(crate) fn thaw(&self) {
@@ -134,6 +179,10 @@ impl Mem {
     }
     pub(crate) fn begins(&self) -> usize {
         self.begins.load(Ordering::SeqCst)
+    }
+    /// Every transaction's options so far, in order.
+    pub(crate) fn opened(&self) -> Vec<TxnOptions> {
+        self.opened.lock().unwrap().clone()
     }
     /// Every point read so far: its key and whether it was locking.
     pub(crate) fn read_log(&self) -> Vec<(Vec<u8>, bool)> {
@@ -219,20 +268,41 @@ pub(crate) struct MemTxn<'a> {
     scope: MetadataScope,
     writes: Vec<Write>,
     /// The real gate of this transaction's scope, on a [`Mem::gated`] store, and (S4.2-B) always for a tenant target's
-    /// LimitsAdmin scope.
+    /// LimitsAdmin scope; (S4.19 T3) and always for a `BudgetGrantAdmin` scope.
     gate: Option<nv_stx_metadata::scope_gate::ScopeGate>,
+    /// (S5.8 slice 2) As `TikvTxn`'s: the joined audit scope and its own real gate, answering for the T2 audit families.
+    audit: Option<(MetadataScope, nv_stx_metadata::scope_gate::ScopeGate)>,
 }
 
 impl MemTxn<'_> {
+    /// (S5.8 slice 2) `TikvTxn::audit_lane`: a T2 audit family once a scope was joined.
+    fn audit_lane<R: Record>(&self) -> bool {
+        self.audit.is_some()
+            && nv_stx_metadata::admin_audit::is_admin_audit_family(R::DOMAIN, R::FAMILY)
+    }
+    fn scope_of<R: Record>(&self) -> &MetadataScope {
+        match &self.audit {
+            Some((s, _)) if self.audit_lane::<R>() => s,
+            _ => &self.scope,
+        }
+    }
+    fn gate_of<R: Record>(&mut self) -> Option<&mut nv_stx_metadata::scope_gate::ScopeGate> {
+        let lane = self.audit_lane::<R>();
+        match &mut self.audit {
+            Some((_, g)) if lane => Some(g),
+            _ => self.gate.as_mut(),
+        }
+    }
+
     fn read<R: Record>(
         &mut self,
         k: &R::Key,
         locked: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
         self.mem.reads.fetch_add(1, Ordering::SeqCst);
-        let key = k.encode(&self.scope)?;
+        let key = k.encode(self.scope_of::<R>())?;
         // TikvTxn's order: the purpose's gate before the store is asked
-        if let Some(g) = &self.gate {
+        if let Some(g) = self.gate_of::<R>() {
             g.get::<R>(&key)?;
         }
         self.mem
@@ -248,7 +318,8 @@ impl MemTxn<'_> {
         let got = bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
             .transpose()?;
-        if let Some(g) = &mut self.gate {
+        // (S4.19 T3) the gate remembers what was read, as `TikvTxn`'s does: a compare-and-set's base
+        if let Some(g) = self.gate_of::<R>() {
             g.read::<R>(&key, got.as_ref());
         }
         Ok(got)
@@ -268,16 +339,16 @@ impl MemTxn<'_> {
             nv_stx_metadata::scope_gate::FamilyOp::Delete
         };
         if !nv_stx_metadata::scope_gate::family_admitted(
-            self.scope.purpose(),
+            self.scope_of::<R>().purpose(),
             R::DOMAIN,
             R::FAMILY,
             op,
         ) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        let key = k.encode(&self.scope)?;
+        let key = k.encode(self.scope_of::<R>())?;
         // (S4.21 task 5) TikvTxn's `queue`: every put and delete passes the real gate on a gated store
-        if let Some(g) = &mut self.gate {
+        if let Some(g) = self.gate_of::<R>() {
             match v {
                 Some(v) => g.put(
                     &key,
@@ -294,7 +365,9 @@ impl MemTxn<'_> {
         // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
         // system rows too, whatever tenant the scope carries; a tenant one's names no namespace (WP-D3-19 task 2, a
         // limits scope's 0x09 document)
-        let system = nv_stx_metadata::scope_gate::system_owned(self.scope.purpose(), R::FAMILY);
+        // (S4.19 T3) and an infrastructure value's owner is all-zero (a BudgetGrantAdmin scope's 0x0A, 0x12, 0x13 rows)
+        let system = nv_stx_metadata::scope_gate::system_owned(self.scope.purpose(), R::FAMILY)
+            || R::DOMAIN == nv_stx_metadata::key::DomainClass::Infrastructure;
         let owner = |id: Option<[u8; 16]>| id.filter(|_| !system).unwrap_or([0; 16]);
         let admin = R::DOMAIN == nv_stx_metadata::key::DomainClass::Administrative;
         let put = match v {
@@ -348,10 +421,18 @@ impl GuardedTxn for MemTxn<'_> {
         R::Key: nv_stx_metadata::authority::ScanKey,
     {
         use nv_stx_metadata::authority::ScanKey as _;
-        if let Some(g) = &self.gate {
-            g.scan_of::<R>()?;
-        }
         let b = r.bounds(&self.scope)?;
+        if let Some(g) = &self.gate {
+            // (S2.7 binding read) a BindingAdmin scan asks the gate with its bounds, as `TikvTxn::scan` does
+            // (`scan_range`; the bound-less `scan_of` refuses every BindingAdmin scan); every other purpose as before
+            if self.scope.purpose() == ScopePurpose::BindingAdmin {
+                g.scan_range::<R>(&b)?;
+            } else {
+                g.scan_of::<R>()?;
+            }
+            // (S4.19 T3) the built range and the limit through the gate's pins, as `TikvTxn::scan`
+            g.scan_bounded::<R>(&b, limit)?;
+        }
         let rows = self.mem.visible();
         rows.range(b.start..b.end)
             .take(usize::try_from(limit).unwrap())
@@ -381,15 +462,17 @@ impl GuardedTxn for MemTxn<'_> {
         )>,
         MdError,
     > {
-        let r = nv_stx_metadata::admin_audit::admin_audit_batch_range(&self.scope, partition)?;
-        if let Some(g) = &self.gate {
-            g.scan_range::<nv_stx_metadata::records::admin_audit::AdminAuditBatch>(&r)?;
+        use nv_stx_metadata::records::admin_audit::AdminAuditBatch;
+        let scope = self.scope_of::<AdminAuditBatch>().clone();
+        let r = nv_stx_metadata::admin_audit::admin_audit_batch_range(&scope, partition)?;
+        if let Some(g) = self.gate_of::<AdminAuditBatch>() {
+            g.scan_range::<AdminAuditBatch>(&r)?;
         }
         let rows = self.mem.visible();
         let Some((k, v)) = rows.range(r.start..r.end).next_back() else {
             return Ok(None);
         };
-        let key = nv_stx_metadata::admin_audit::AdminAuditBatchKey::decode_under(&self.scope, k)?;
+        let key = nv_stx_metadata::admin_audit::AdminAuditBatchKey::decode_under(&scope, k)?;
         let body = crate::authority::decode_record::<
             nv_stx_metadata::records::admin_audit::AdminAuditBatch,
         >(k, v)?
@@ -414,6 +497,16 @@ impl GuardedTxn for MemTxn<'_> {
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
         self.queue::<R>(k, None, Expect::Any)
     }
+    // (S5.8 slice 2) `TikvTxn::join_admin_audit`: the one rule, once, with the audit scope's own real gate
+    fn join_admin_audit(&mut self, audit: &MetadataScope) -> Result<(), MdError> {
+        if self.audit.is_some() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        MetadataScope::check_admin_audit_join(&self.scope, audit)?;
+        let gate = nv_stx_metadata::scope_gate::ScopeGate::new(audit)?;
+        self.audit = Some((audit.clone(), gate));
+        Ok(())
+    }
     async fn guard(&mut self, _g: nv_stx_metadata::authority::Guard) -> Result<(), MdError> {
         self.mem.guards.fetch_add(1, Ordering::SeqCst);
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
@@ -433,6 +526,10 @@ impl GuardedTxn for MemTxn<'_> {
         }
         if let Some(m) = &marker {
             self.queue(m.key(), Some(m.body()), Expect::Absent)?;
+        }
+        // (S4.19 T3) an injected store failure at commit: nothing is applied
+        if let Some(code) = self.mem.fail_commit.lock().unwrap().take() {
+            return Err(NvStxError::builder(code).build());
         }
         check_bucket_context_coupling(self.writes.iter().map(|w| {
             CoupledWrite {
@@ -549,13 +646,29 @@ impl MetadataAuthority for Mem {
 
     async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<MemTxn<'_>, MdError> {
         opts.check()?;
-        self.begins.fetch_add(1, Ordering::SeqCst);
+        let n = self.begins.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        self.opened.lock().unwrap().push(opts);
+        // (S4.19 T3 orchestration) the hook is taken out before it runs, so it may use the double freely
+        let hook = {
+            let mut h = self.on_begin.lock().unwrap();
+            if h.as_ref().is_some_and(|(at, _)| *at == n) {
+                h.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, f)) = hook {
+            f(self);
+        }
         // (S4.2-B) a tenant target's LimitsAdmin transaction asks the real gate before every read and write, as
-        // `TikvTxn` does, even on an ungated store, and (S4.2-C) so does the System grant's; other scopes are gated
-        // only on a `Mem::gated` store
+        // `TikvTxn` does, even on an ungated store; (S4.19 T3) so does every BudgetGrantAdmin transaction and (S4.2-C)
+        // the System grant's; other scopes are gated only on a `Mem::gated` store
+        // (S5.8 slice 2) and so does an IngressGroupsWrite transaction
         let gate = if self.gated
             || nv_stx_metadata::admin_audit::is_tenant_limits_admin(scope)
+            || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::BudgetGrantAdmin
             || nv_stx_metadata::admin_audit::is_system_role_binding_admin(scope)
+            || scope.purpose() == nv_stx_metadata::authority::ScopePurpose::IngressGroupsWrite
         {
             Some(nv_stx_metadata::scope_gate::ScopeGate::new(scope)?)
         } else {
@@ -566,6 +679,7 @@ impl MetadataAuthority for Mem {
             scope: scope.clone(),
             writes: Vec::new(),
             gate,
+            audit: None,
         })
     }
 
@@ -812,6 +926,142 @@ fn concurrent_creates_of_one_name_commit_once() {
             }
         )
         .is_none()
+    );
+}
+
+/// (S4.19 metering-on follow-up) Stores bucket `b`'s UsageDelta `0x64` row of commit `[c; 16]` in namespace `ns`
+/// (tenant 1), holding `delta`, as a metered growth writes it; read back through CP-019's own decoder.
+pub(crate) fn plant_delta(mem: &Mem, ns: u8, b: u8, c: u8, delta: i64) {
+    use nv_stx_metadata::authority::UsageDeltaKey;
+    use nv_stx_metadata::records::usage_delta::UsageDelta;
+    let s = scope(ns, OWNER, None);
+    let key = UsageDeltaKey {
+        bucket: bucket(b),
+        dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        commit: commit(c),
+    }
+    .encode(&s)
+    .unwrap();
+    let body = UsageDelta {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket(b).as_bytes().to_vec(),
+        dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+        commit_id: commit(c).as_bytes().to_vec(),
+        delta,
+    };
+    let mut bytes = Vec::new();
+    body.encode_body(&mut bytes).unwrap();
+    let header = ValueHeader {
+        domain: UsageDelta::DOMAIN,
+        family: UsageDelta::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <UsageDelta as Record>::SCHEMA_ID,
+        schema_version: UsageDelta::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [ns; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    let value = encode_value(&kh, &header, &bytes).unwrap();
+    crate::authority::decode_record::<UsageDelta>(&key, &value).unwrap();
+    mem.insert_value(key, value);
+}
+
+/// (S4.19 metering-on follow-up) The `delta` of every UsageDelta `0x64` row of bucket `b` in namespace `ns`, in key
+/// order.
+pub(crate) fn deltas_in(mem: &Mem, ns: u8, b: u8) -> Vec<i64> {
+    use nv_stx_metadata::authority::ScopedRange;
+    use nv_stx_metadata::records::usage_delta::UsageDelta;
+    let r = ScopedRange::<UsageDelta>::bucket_deltas(&bucket(b))
+        .bounds(&scope(ns, OWNER, None))
+        .unwrap();
+    mem.snapshot()
+        .range(r.start..r.end)
+        .map(|(k, v)| {
+            crate::authority::decode_record::<UsageDelta>(k, v)
+                .unwrap()
+                .record
+                .delta
+        })
+        .collect()
+}
+
+/// S4.19 metering-on follow-up (T5): DeleteBucket of an emptied, counted bucket folds its unfolded UsageDelta rows into
+/// shard 0 and deletes them in the delete's own commit: no delta row is left behind and the bucket's usage (shards +
+/// deltas) is unchanged, exactly 0 (60 + 40 counted, then freed on shard 3). DENY (isolation): another namespace's
+/// delta rows of the same bucket ID are untouched.
+#[test]
+fn s419_t5_delete_bucket_folds_and_removes_its_delta_rows() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    let mut r = create(&c, 0x30, b"metered", 0x50);
+    r.metered = true;
+    block_on(create_bucket(&mem, &r)).unwrap();
+    plant_delta(&mem, A, 0x30, 0x61, 60);
+    plant_delta(&mem, A, 0x30, 0x62, 40);
+    plant_delta(&mem, B, 0x30, 0x63, 7);
+    // the two objects were deleted (metered): their frees landed on shard 3
+    let shard = |s: u16| {
+        UsageCounterShardKey::bucket(
+            bucket(0x30),
+            nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+            s,
+        )
+    };
+    {
+        let body = UsageCounterShard {
+            scope_kind: SCOPE_KIND_BUCKET,
+            scope_id: bucket(0x30).as_bytes().to_vec(),
+            dimension: u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0),
+            shard: 3,
+            committed: -100,
+            ..UsageCounterShard::default()
+        };
+        let key = shard(3).encode(&d).unwrap();
+        let mut bytes = Vec::new();
+        body.encode_body(&mut bytes).unwrap();
+        let header = ValueHeader {
+            domain: UsageCounterShard::DOMAIN,
+            family: UsageCounterShard::FAMILY,
+            protection: ValueProtection::None,
+            schema_id: <UsageCounterShard as Record>::SCHEMA_ID,
+            schema_version: 2,
+            flags: 0,
+            owner_tenant: [1; 16],
+            owner_namespace: [A; 16],
+            record_revision: 1,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        };
+        let (kh, _) = validate_key(&key).unwrap();
+        mem.insert_value(key, encode_value(&kh, &header, &bytes).unwrap());
+    }
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60))).unwrap();
+    assert_eq!(
+        deltas_in(&mem, A, 0x30),
+        Vec::<i64>::new(),
+        "no delta row left"
+    );
+    let zero = mem.get::<UsageCounterShard>(&d, &shard(0)).unwrap().record;
+    assert_eq!(
+        (zero.committed, zero.coverage),
+        (100, COVERAGE_SINCE_CREATE),
+        "shard 0 carries the folded rows"
+    );
+    let three = mem.get::<UsageCounterShard>(&d, &shard(3)).unwrap().record;
+    assert_eq!(
+        zero.committed + three.committed,
+        0,
+        "the usage is unchanged"
+    );
+    assert_eq!(
+        deltas_in(&mem, B, 0x30),
+        vec![7],
+        "another namespace's row untouched"
     );
 }
 
@@ -2318,3 +2568,8 @@ mod backup_policy;
 #[cfg(test)]
 #[path = "folder_admin_tests.rs"]
 mod folder_admin;
+
+// S4.19 T3: the double under a BudgetGrantAdmin scope, through the real gate (the issuance orchestration reuses it)
+#[cfg(test)]
+#[path = "budget_grant_mem_tests.rs"]
+mod budget_grant_mem;

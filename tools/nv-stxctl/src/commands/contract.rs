@@ -349,6 +349,20 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "tenants.users.limits.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 user grant)",
+    ),
+    allow(
+        Registry,
+        "tenants.users.limits.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S4.19 T3 user grant)",
+    ),
+    allow(
+        Registry,
         "system.ingress_groups.get",
         ApiCallOnly,
         Some("slice 11"),
@@ -358,6 +372,14 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     allow(
         Registry,
         "system.ingress_groups.frontend_config",
+        ApiCallOnly,
+        Some("slice 11"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         slice 11",
+    ),
+    allow(
+        Registry,
+        "system.ingress_groups.update",
         ApiCallOnly,
         Some("slice 11"),
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
@@ -394,6 +416,30 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding create, #2394, \
          landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.enable",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding enable, \
+         #2685, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.disable",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding disable, \
+         #2685, landed after slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.plugin_bindings.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7's binding read, \
+         ADMIN §5 L167, landed after #2685)",
     ),
     allow(
         Registry,

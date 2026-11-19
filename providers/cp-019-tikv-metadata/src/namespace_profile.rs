@@ -35,8 +35,14 @@
 //! - **Fail closed.** The new body passes the record's own checks (`Body::check`, and the encryption default's
 //!   decode) before anything is written; a stored row that does not decode, is stamped for another namespace or names
 //!   another version or key than its own fails the read, never reads as absent.
+//! - **Compression default** (S4.8 task 3; owner rulings R1-R3 of nv-stx, SEAM-02/SEAM-03, and nv-stx6, SEAM-16, 19
+//!   November 2026). An update that names one writes it explicitly (NamespaceDefaults field 2); one that names none
+//!   keeps the stored profile's (SEAM-17 INV-MGT-20). A named selection is admitted only if it is the one release the
+//!   host links statically ([`admit_compression`]: `EXT_PROVIDER_MISSING` for any other provider, `ERR_UNSUPPORTED`
+//!   for another codec of it), and a version selecting both compression and encryption is refused `ERR_UNSUPPORTED`;
+//!   both before anything is written.
 
-use nv_stx_errors::{ErrorCode, NvStxError, auz, err, md};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, err, ext, md};
 use nv_stx_metadata::authority::{
     GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority, MetadataScope,
     NamespaceSecurityProfileKey, OutboxEventDraft, OutboxPosition, PrincipalKey, ScopePurpose,
@@ -45,12 +51,49 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::namespace_security_profile::{
-    EncryptionDefaultBody, NamespaceSecurityProfile,
+    DefaultsUpdate, NamespaceSecurityProfile,
 };
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::error::DomainError;
 use nv_stx_types::id::PrincipalId;
-use nv_stx_types::profile::{MetadataValueProtection, TrustClass};
+use nv_stx_types::profile::{
+    BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, CodecSelection, EncryptionDefault,
+    MetadataValueProtection, Selection, TrustClass,
+};
+
+/// (S4.8 task 3) Whether a namespace may name `selection` as its compression default: `none` always; a selected codec
+/// only if it is the release of CP-010 the host links statically, writing the codec it writes.
+///
+/// [DESIGN] interim (owner ruling R2, 19 November 2026): the namespace's admission set (0xC0 field 11, `providers`) is
+/// not written yet, so the admission check against it is deferred; until it exists the allowlist is this one built-in
+/// reference, which no package can claim (SEAM-16, nv-stx6's R1: reserved to the host's static table).
+/// Storage also refuses it in a build that does not link CP-010 (`scc_metadata`), and its write path checks the
+/// bucket's selection against the same constants again before compressing a record.
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for any other provider release; `ERR_UNSUPPORTED` for the built-in release with another
+/// codec.
+pub fn admit_compression(selection: &Selection<CodecSelection>) -> Result<(), MdError> {
+    let Selection::Selected(c) = selection else {
+        return Ok(());
+    };
+    // SEAM-02 INV-DM-16: a selected provider that is not installed is refused, never written as if it were
+    if c.provider() != &BUILTIN_CP010_PROVIDER {
+        tracing::info!(
+            "namespace profile write refused: the compression provider is not installed"
+        );
+        return Err(NvStxError::builder(ext::EXT_PROVIDER_MISSING).build());
+    }
+    if c.codec() != BUILTIN_CP010_CODEC {
+        tracing::info!(
+            codec = c.codec().code,
+            version = c.codec().version,
+            "namespace profile write refused: the built-in compression provider does not write this codec"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(())
+}
 
 use crate::bucket_admin::BucketAdminTxn;
 
@@ -174,9 +217,9 @@ impl<F: FnOnce(u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
 {
 }
 
-/// Appends `encryption` as the namespace's next profile version when the highest stored one is `if_match`, with its T1
-/// audit row and `idem`'s idempotency record, or answers the stored outcome of an earlier commit under the same key and
-/// digest (module docs).
+/// Appends `defaults` (an encryption default, or an encryption and a compression default) as the namespace's next
+/// profile version when the highest stored one is `if_match`, with its T1 audit row and `idem`'s idempotency record, or
+/// answers the stored outcome of an earlier commit under the same key and digest (module docs).
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: the scope is not a self-marked `NamespaceProfileAdmin` scope whose actor is `idem.actor`,
@@ -185,7 +228,9 @@ impl<F: FnOnce(u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
 /// - `AUZ_DENIED`: the owner check failed (module docs); nothing is written.
 /// - `ERR_IDEMPOTENCY_KEY_REUSED`: the key fingerprint's record holds another binding digest; nothing is written.
 /// - `ERR_REVISION_CONFLICT`: the highest stored version is not `if_match`; nothing is written.
-/// - `MD_VALUE_MALFORMED`: `encryption` fails the record's checks, or a stored row fails its read; nothing is written.
+/// - `MD_VALUE_MALFORMED`: `defaults` fails the record's checks, or a stored row fails its read; nothing is written.
+/// - (S4.8 task 3, [`admit_compression`]) `EXT_PROVIDER_MISSING` / `ERR_UNSUPPORTED` for a compression selection the
+///   host does not link; `ERR_UNSUPPORTED` for a version selecting compression and encryption; nothing is written.
 /// - (S4.15 MV-b, [`next_protection`]) `DM_IMMUTABLE` for a `protection` selection that changes the stored one;
 ///   `DM_PROFILE_UNSUPPORTED` for sealing under the confidential class; nothing is written.
 /// - the audit closure's refusal; `emit`'s (`MD_KEY_MALFORMED` for a partition outside the scope's); nothing written.
@@ -198,7 +243,7 @@ pub async fn update_namespace_profile<A, F>(
     authority: &A,
     scope: &MetadataScope,
     if_match: u64,
-    encryption: EncryptionDefaultBody,
+    defaults: impl Into<DefaultsUpdate>,
     protection: ProtectionRequest,
     idem: &ProfileIdempotency,
     audit: F,
@@ -226,7 +271,7 @@ where
         .await?;
     let next = NextProfile {
         if_match,
-        encryption,
+        defaults: defaults.into(),
         protection,
     };
     match stage(&mut txn, scope, next, idem, audit).await {
@@ -256,7 +301,7 @@ fn denied() -> MdError {
 /// Whether a read failed on the record itself (it does not decode, is stamped for another owner, needs a capability or
 /// schema this reader lacks, or sits under a key it does not name), as opposed to the store: such a fault is answered
 /// as the owner check's denial, never as a code that tells it apart (nv-stx7's ruling C).
-fn record_fault(e: &MdError) -> bool {
+pub(crate) fn record_fault(e: &MdError) -> bool {
     const FAULTS: [ErrorCode; 5] = [
         md::MD_VALUE_MALFORMED,
         md::MD_OWNERSHIP_MISMATCH,
@@ -512,8 +557,51 @@ fn held_binding(
 /// What the caller asks the next version to be.
 struct NextProfile {
     if_match: u64,
-    encryption: EncryptionDefaultBody,
+    defaults: DefaultsUpdate,
     protection: ProtectionRequest,
+}
+
+/// (S4.8 task 3) The next version's body: `defaults`' encryption, its compression or (`None`) the stored profile's, and
+/// `protection`. A named compression selection must pass [`admit_compression`]; a body selecting both compression and
+/// encryption is refused; the body passes the record's own rules. All before anything is written.
+///
+/// # Errors
+/// [`admit_compression`]'s; `ERR_UNSUPPORTED` for compression with encryption; `MD_VALUE_MALFORMED` for a body the
+/// record's rules refuse.
+pub fn next_profile(
+    stored: Option<&NamespaceSecurityProfile>,
+    version: u64,
+    defaults: DefaultsUpdate,
+    protection: MetadataValueProtection,
+) -> Result<NamespaceSecurityProfile, MdError> {
+    let DefaultsUpdate {
+        encryption,
+        compression,
+    } = defaults;
+    if let Some(c) = &compression {
+        admit_compression(&c.selection().map_err(MdError::from)?)?;
+    }
+    // SEAM-17 INV-MGT-20: a PATCH keeps what it omits; a profile written before the field keeps it absent (none)
+    let compression = compression.or_else(|| {
+        stored
+            .and_then(|p| p.defaults.as_ref())
+            .and_then(|d| d.compression.clone())
+    });
+    let row = NamespaceSecurityProfile::new(version, Some(encryption), protection)
+        .with_compression(compression);
+    // fail closed before any write: the defaults must decode as the record's reader will (nv-stx5 condition 7)
+    let (encryption, _) = row.encryption_default().map_err(MdError::from)?;
+    let compression = row.compression_default().map_err(MdError::from)?;
+    // SEAM-05 INV-IO-09: no write path compresses an encrypted bucket's records yet, so no default selects both
+    if matches!(compression, Selection::Selected(_))
+        && !matches!(encryption, EncryptionDefault::None)
+    {
+        tracing::info!(
+            "namespace profile write refused: compression and encryption are selected together"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(row)
 }
 
 async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
@@ -525,7 +613,7 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
 ) -> Result<ProfileUpdated, MdError> {
     let NextProfile {
         if_match,
-        encryption,
+        defaults,
         protection,
     } = req;
     // SEAM-14 INV-AUZ-62: the owner check runs first, in this transaction (module docs)
@@ -568,9 +656,8 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
         .ok_or_else(|| malformed("the namespace profile version is exhausted"))?;
     // SEAM-02 INV-DM-12: (S4.15 MV-b) the protection is written explicitly and never changes (next_protection)
     let protection = next_protection(stored.as_ref(), protection)?;
-    let row = NamespaceSecurityProfile::new(next, Some(encryption), protection);
-    // fail closed before any write: the default must decode as the record's reader will (nv-stx5 condition 7)
-    row.encryption_default().map_err(MdError::from)?;
+    // fail closed before any write: the admission, the combination and the record's own rules (next_profile)
+    let row = next_profile(stored.as_ref(), next, defaults, protection)?;
     // SEAM-03 INV-MD-12: insert-if-absent; a profile version is appended, never overwritten (§3.6 L688)
     txn.put_if_revision(
         &NamespaceSecurityProfileKey {
