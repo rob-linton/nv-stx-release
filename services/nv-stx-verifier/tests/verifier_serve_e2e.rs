@@ -1140,7 +1140,25 @@ fn l2a_a_renewal_of_the_same_key_supersedes_nothing_and_a_new_key_does() {
 /// did not fall.
 #[test]
 fn s54_the_journalled_feed_survives_a_verifier_restart() {
-    let base = std::env::temp_dir().join(format!("nvstx-verifier-s54-{}", std::process::id()));
+    journalled_feed_survives_a_restart("--journal", "verifier.journal");
+}
+
+/// S5.4 slice 2 (WP-D4-04 task 0, OD-ID-03 (a)): the same restart with `serve --journal-raft DIR`, the replicated
+/// journal as a one-member group (initialized on the first start, restored on the second). DENY: the superseded
+/// decision stays revoked across the restart. ALLOW: the newer decision verifies and the generation did not fall.
+#[test]
+fn s54_the_raft_journalled_feed_survives_a_verifier_restart() {
+    journalled_feed_survives_a_restart("--journal-raft", "verifier.raft");
+}
+
+/// The restart case of the two journals: `flag` names the journal, `name` its file or directory under the case's
+/// scratch directory (absent before the first start; the server creates it).
+fn journalled_feed_survives_a_restart(flag: &str, name: &str) {
+    let base = std::env::temp_dir().join(format!(
+        "nvstx-verifier-s54-{}-{}",
+        flag.trim_start_matches('-'),
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let _tmp = Tmp(base.clone());
@@ -1175,8 +1193,8 @@ fn s54_the_journalled_feed_survives_a_verifier_restart() {
                 .arg(run_file)
                 .arg("--member-key")
                 .arg(base.join("member.key"))
-                .arg("--journal")
-                .arg(base.join("verifier.journal"))
+                .arg(flag)
+                .arg(base.join(name))
                 .stdin(Stdio::null())
                 .spawn()
                 .unwrap(),

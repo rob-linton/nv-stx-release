@@ -1,8 +1,8 @@
 //! The verifier journal (SEAM-13 §3.2 `src/journal/`, OD-ID-03 (a); S5.4 slice 1, WP-D4-04 task 0): this member's
 //! revocation-feed entries on disk, so a restart serves every entry it published before.
 //!
-//! Slice 1 is one member (OD-ID-03 allows one in development); replication and quorum among members are a later slice
-//! over the same record stream. The journal is independent of TiKV/PD and of nv-stx-kms (§3.21 "Verifier state and
+//! Slice 1 is one member (OD-ID-03 allows one in development). Slice 2's [`raft`] replicates the same record stream
+//! among members through openraft over redb ([`FeedJournal`] is the feed's choice of the two). The journal is independent of TiKV/PD and of nv-stx-kms (§3.21 "Verifier state and
 //! HA").
 //!
 //! **Records.** The file is a sequence of frames, each `"NVJ1"` ‖ `len` (u32 big-endian) ‖ the first 16 bytes of
@@ -50,8 +50,12 @@ pub(crate) enum JournalError {
     Damaged(String),
     /// An earlier append failed; nothing more is written until a restart.
     Poisoned,
-    /// The entry does not encode as one feed payload.
+    /// The entry does not encode as one feed payload, or (S5.4 slice 2) the replicated journal's state machine
+    /// refused its record.
     Entry(String),
+    /// (S5.4 slice 2) The replicated journal did not commit the entry (no quorum within the append timeout, not the
+    /// leader, or the engine stopped) or did not start; nothing was acknowledged.
+    Unavailable(String),
 }
 
 impl core::fmt::Display for JournalError {
@@ -62,7 +66,80 @@ impl core::fmt::Display for JournalError {
             JournalError::Damaged(e) => write!(f, "journal damaged: {e}"),
             JournalError::Poisoned => f.write_str("journal: an earlier append failed"),
             JournalError::Entry(e) => write!(f, "journal: entry: {e}"),
+            JournalError::Unavailable(e) => write!(f, "journal: not committed: {e}"),
         }
+    }
+}
+
+/// The record of `e`: the §3.16 feed payload of a snapshot carrying exactly that entry, at its
+/// `effective_generation` (module docs, "Records"; the replicated journal's records are the same bytes).
+pub(crate) fn encode_record(
+    trust_domain: &str,
+    cluster_id: [u8; 16],
+    e: &RevocationEntry,
+) -> Result<Vec<u8>, JournalError> {
+    encode_unsigned(&RevocationFeed {
+        cluster_id,
+        trust_domain: trust_domain.to_owned(),
+        generation: e.effective_generation,
+        base_generation: 0,
+        issued_at_ms: e.effective_from_ms,
+        entries: vec![e.clone()],
+        trust_bundle_generation: 0,
+        heartbeat: false,
+    })
+    .map_err(|err| JournalError::Entry(format!("{err:?}")))
+}
+
+/// The entry of `payload` when it is a record of `trust_domain` and `cluster_id` carrying exactly one entry; otherwise
+/// why not (no entry content).
+pub(crate) fn decode_record(
+    payload: &[u8],
+    trust_domain: &str,
+    cluster_id: [u8; 16],
+) -> Result<RevocationEntry, String> {
+    if payload.len() > FEED_CAP {
+        return Err("over the feed's size cap".into());
+    }
+    let f: RevocationFeed = decode_unsigned(payload).map_err(|e| format!("{e:?}"))?;
+    if f.trust_domain != trust_domain || f.cluster_id != cluster_id {
+        return Err("another trust domain's or cluster's".into());
+    }
+    let [e] = <[RevocationEntry; 1]>::try_from(f.entries)
+        .map_err(|_| "not exactly one entry".to_owned())?;
+    Ok(e)
+}
+
+/// (S5.4) Where the feed makes an entry durable before publishing it: slice 1's file journal (`serve --journal`) or
+/// slice 2's replicated journal (`serve --journal-raft`). Same contract: `Ok` only once the entry is durable (synced,
+/// or committed by a majority and applied), and an error acknowledges nothing.
+#[derive(Debug)]
+pub(crate) enum FeedJournal {
+    /// Slice 1, one file.
+    File(Journal),
+    /// Slice 2, openraft over redb.
+    Replicated(raft::ReplicatedJournal),
+}
+
+impl FeedJournal {
+    /// Makes `e` durable (the variant's contract).
+    pub(crate) fn append(&mut self, e: &RevocationEntry) -> Result<(), JournalError> {
+        match self {
+            FeedJournal::File(j) => j.append(e),
+            FeedJournal::Replicated(j) => j.append(e),
+        }
+    }
+}
+
+impl From<Journal> for FeedJournal {
+    fn from(j: Journal) -> Self {
+        FeedJournal::File(j)
+    }
+}
+
+impl From<raft::ReplicatedJournal> for FeedJournal {
+    fn from(j: raft::ReplicatedJournal) -> Self {
+        FeedJournal::Replicated(j)
     }
 }
 
@@ -143,16 +220,8 @@ fn parse(bytes: &[u8], trust_domain: &str, cluster_id: [u8; 16]) -> Result<Parse
             )));
         };
         let len = payload.len();
-        let f: RevocationFeed = decode_unsigned(payload)
-            .map_err(|e| JournalError::Damaged(format!("record at {at}: {e:?}")))?;
-        if f.trust_domain != trust_domain || f.cluster_id != cluster_id {
-            return Err(JournalError::Damaged(format!(
-                "record at {at} is another trust domain's or cluster's"
-            )));
-        }
-        let [e] = <[RevocationEntry; 1]>::try_from(f.entries).map_err(|_| {
-            JournalError::Damaged(format!("record at {at} is not exactly one entry"))
-        })?;
+        let e = decode_record(payload, trust_domain, cluster_id)
+            .map_err(|e| JournalError::Damaged(format!("record at {at}: {e}")))?;
         entries.push(e);
         at += HEADER_LEN + len;
     }
@@ -254,17 +323,7 @@ impl Journal {
         if self.poisoned {
             return Err(JournalError::Poisoned);
         }
-        let payload = encode_unsigned(&RevocationFeed {
-            cluster_id: self.cluster_id,
-            trust_domain: self.trust_domain.clone(),
-            generation: e.effective_generation,
-            base_generation: 0,
-            issued_at_ms: e.effective_from_ms,
-            entries: vec![e.clone()],
-            trust_bundle_generation: 0,
-            heartbeat: false,
-        })
-        .map_err(|err| JournalError::Entry(format!("{err:?}")))?;
+        let payload = encode_record(&self.trust_domain, self.cluster_id, e)?;
         let bytes = frame(&payload)?;
         if let Err(err) = self
             .file
@@ -283,5 +342,6 @@ impl Journal {
     }
 }
 
+pub(crate) mod raft;
 #[cfg(test)]
 mod tests;
