@@ -5974,14 +5974,14 @@ async fn s412_b1_aborting_a_coded_upload_leaves_no_parity_record_and_no_descript
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     // as the exec Abort arm does after its commit (serve.rs)
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 1).await;
     assert_eq!(
         flipped,
         Some(6),
         "the committed part's 4 data and 2 parity rows retire"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(
         &after,
@@ -6113,14 +6113,14 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
     .expect("the DELETE commits");
     // the DELETE hands the upload gate its removed completion (`CompletionRemoved`: the version owns no record), and
     // the product passes stamp the upload `completed_ts`
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 2).await;
     assert_eq!(
         flipped,
         Some(11),
         "both parts' records retire: the coded part's 4 data and 2 parity, and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(&after, &coded.records, "the deleted object's coded part");
     on_exactly(
@@ -9118,6 +9118,77 @@ async fn s412b_b_an_unwrap_refused_as_unavailable_is_unverifiable_never_scrub_ba
     assert_eq!((run.scrub_bad, queue.len()), (1, 1), "PRESERVE: {run:?}");
 }
 
+/// Arm main red, 19 November 2026 (XO MAJOR, the adversary panel's hypothesis): a HEALTHY sealed data member whose
+/// read fails for the process, not the record (CP-014's `pf.read.open_emfile`: its segment's open hits the fd limit, as
+/// on the arm builder under a soft NOFILE of 1024), is unverifiable this pass, never `scrub_bad`: nothing is offered
+/// and no open is spent on it. Since the second MAJOR (CP-014 answers an open's EMFILE `PF_BACKPRESSURE`, never the
+/// device-class `PF_IO`): no drive latches and the node's writes are never stopped, the next pass reads member 2 and
+/// finds nothing, and a GET of member 2's bytes at the fd limit fails retryably (S3 503 SlowDown), rebuilding nothing.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_member_read_failing_at_the_fd_limit_is_unverifiable_never_scrub_bad() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, req, enc) = sealed_stripe("sb-emfile", 0xD9).await;
+    let seg = decode_locator(&stripe_member(&md, 2).placements[0].locator)
+        .unwrap()
+        .segment_id;
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Open);
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    failpoints::arm(seg, Failpoint::ReadOpenEmfile, 1);
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    let left = failpoints::remaining(seg, Failpoint::ReadOpenEmfile);
+    failpoints::disarm(seg);
+    assert_eq!(left, 0, "the scrub's read of member 2 hit the fd limit");
+    assert_eq!(
+        (
+            run.scrub_bad,
+            run.scrub_unverifiable,
+            queue.len(),
+            opener.calls()
+        ),
+        (0, 1, 0, 0),
+        "(scrub_bad, unverifiable, queued, opens): an fd limit is no integrity finding; writes stopped: {}; {run:?}",
+        bed.set.writes_stopped()
+    );
+    assert!(!bed.set.writes_stopped(), "an fd limit fails no drive");
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(
+        (
+            run.scrub_bad,
+            run.scrub_unverifiable,
+            queue.len(),
+            opener.calls()
+        ),
+        (0, 0, 0, 0),
+        "the fds freed, the next pass reads member 2 and finds nothing: {run:?}"
+    );
+
+    // a GET of member 2's bytes at the fd limit: retryable, never rebuilt or offered; once the fds free it reads exact
+    let get = engine(&bed, rows_copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    failpoints::arm(seg, Failpoint::ReadOpenEmfile, 1);
+    let (_, e) = read(
+        &get,
+        &req,
+        Some((2 * RS + 100, 2 * RS + 200)),
+        scopes_without(&bed.pools, &[]),
+    )
+    .await;
+    let left = failpoints::remaining(seg, Failpoint::ReadOpenEmfile);
+    failpoints::disarm(seg);
+    assert_eq!(left, 0, "the GET's read of member 2 hit the fd limit");
+    let e = e.expect("refused").into_error();
+    assert_eq!(e.code(), nv_stx_errors::pf::PF_BACKPRESSURE, "{e:?}");
+    let s3 = nv_stx_errors::map::s3::to_s3(&e, nv_stx_errors::map::s3::S3Resource::Object);
+    assert_eq!((s3.code, s3.http), ("SlowDown", 503));
+    assert!(!bed.set.writes_stopped());
+    reads_exact(&get, &req, &body(), &bed.pools, &[]).await;
+}
+
 /// S4.12b part (b), nv-stx7's R2 (and condition 6): sealed data members 1 and 2 are corrupt and the KMS answers the
 /// first unwrap RATE_LIMITED or UNAVAILABLE (busy). The pass stops that namespace's opens at once: one call, member 2 not
 /// tried, both unverifiable, nothing queued, no retry. The next full pass, still within the 60 s hold, opens nothing.
@@ -10259,14 +10330,14 @@ async fn s412b_b2_aborting_an_upload_with_multi_stripe_and_page_crossing_parts_l
     kept(&before, &live, "harness: the live 4+2 object");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 0x23).await;
     assert_eq!(
         flipped,
         Some(12),
         "the upload gate retires part 1's 8 data and 4 parity rows (part 2's 30 retired through its kind-7 handoff)"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(&after, &committed, false, "the aborted 2-stripe part");
     b2_each_stripe(&after, &crossing, false, "the aborted page-crossing part");
@@ -10341,7 +10412,7 @@ async fn s412b_b2_replacing_a_page_crossing_part_reclaims_every_stripes_parity_a
     b2_each_stripe(&before, &new, true, "harness: the replacement");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 4).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 4)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(&after, &old, false, "the replaced 5-stripe part");
     b2_each_stripe(&after, &new, true, "the replacement");
@@ -10484,14 +10555,14 @@ async fn s412b_b2_a_mixed_object_of_one_stripe_multi_stripe_and_copied_parts_rea
         )
     })
     .expect("the DELETE commits");
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 0x25).await;
     assert_eq!(
         flipped,
         Some(23),
         "every part's records retire: 4 + 2, 8 + 4 and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(
         &after,
