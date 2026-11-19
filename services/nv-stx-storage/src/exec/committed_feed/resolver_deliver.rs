@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use nv_stx_extension::broker::job::JobLease;
 use nv_stx_extension::supervisor::ObservedObject;
-use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::HookId;
 
 use super::{

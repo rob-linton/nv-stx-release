@@ -343,6 +343,7 @@ fn s27_3e_a_binding_never_runs_another_bindings_release() {
     .launcher(
         of(0xA).0,
         ReleaseTree::at(&root, me()).plugin(&ra).unwrap().exe,
+        &[],
     )
     .unwrap();
     assert!(
