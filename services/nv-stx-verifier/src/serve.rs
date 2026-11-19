@@ -51,11 +51,15 @@
 //! * **Card replacement and quarantine** (S5.4 P4, SEAM-13 §3.22, INV-ID-13, INV-ID-34; both modes). An associations
 //!   line may end in `replaces=<old node_id>`: the administrator's approval that this card (a new `NodeId` with its own
 //!   `MK`) replaces the old node, which must be associated (or already quarantined) and is then no longer listed. The
-//!   reload (or the start) journals a `Node` entry with no key-epoch bound and reason 2 (node replaced) before it
-//!   accepts the new association, so every decision of the old node is revoked and the node is quarantined. A
-//!   quarantined node that returns (listed again) gets `ID_ADMISSION_REVOKED` on every admission request, before the
-//!   mode's own checks, and no feed read; no key epoch lifts it, only a new `NodeId`. The new card inherits nothing: its
-//!   device lineage, decisions and association are its own.
+//!   reload (or the start) appends a `Node` entry with no key-epoch bound and reason 2 (node replaced) before it
+//!   accepts the new association, so every decision of the old node is revoked and the node is quarantined. With a
+//!   journal (`--journal-raft` or `--journal`, which the production mode requires) the entry, and so the quarantine,
+//!   survives a restart; a development serve without a journal keeps it in memory and loses it at a restart, like
+//!   every revocation. A quarantined node that returns (listed again) gets `ID_ADMISSION_REVOKED` on every admission
+//!   request, before the mode's own checks, and its `MK` session loses the feed read; its unexpired `agent` and service
+//!   leaves can still read the feed (revocations only, nothing it could be admitted with). No key epoch lifts the
+//!   quarantine, only a new `NodeId`. The new card inherits nothing: its device lineage, decisions and association are
+//!   its own.
 //! * **Time.** The feed's `issued_at_ms` and generations come from the host clock; SEAM-06 trusted time is owed (no
 //!   challenge or decision, which would need it, is issued in this mode).
 //!
@@ -881,22 +885,30 @@ fn apply_associations(
     Ok(Reloaded { rotated, replaced })
 }
 
-/// (S5.4 P4, SEAM-13 INV-ID-47) The platform changes the verifier has recorded, per node: after a planned update, a
-/// platform lifecycle operation (a boot), a firmware change or a card replacement, the node's earlier device admission
-/// does not carry over, and a service is admitted only on a device decision issued on evidence collected after the
-/// change. The signal is the purpose of the node's own `OpenChallenge` (the agent sends `Boot` on every start, which a
-/// reboot or a core update is); recording draws a generation from the feed's clock, the clock every decision
-/// generation is drawn from, so "issued before the change" is a generation comparison. Held in memory, one entry per
-/// associated node that declared a change (the development mode's admission state, as its `admitted` map).
+/// (S5.4 P4, SEAM-13 INV-ID-47) The device-decision floor of each node: only a device decision at or above it admits a
+/// new service. Two events raise it, each at a generation from the feed's clock (the clock every decision generation
+/// is drawn from, so "older" is a generation comparison), under the feed lock:
+/// * **every device decision this member issues** for the node, whatever the challenge's purpose: only the node's
+///   latest device decision admits services, so a decision issued on evidence collected after an update supersedes
+///   every earlier one even when the agent called the challenge a `Refresh`;
+/// * **a challenge declaring a platform change** ([`DeviceFloors::is_change`]: the agent sends `Boot` on every start,
+///   which a reboot or a core update is): from the challenge on, the earlier decisions admit nothing, before the new
+///   decision exists.
+///
+/// After a planned update, a lifecycle operation, a recovery or a restore the earlier admission therefore does not
+/// carry over once the node presents evidence or declares the change. An update after which the agent opens no
+/// challenge at all is not detectable here (owed: production evidence measurements, and the agent's `PostUpdate`
+/// trigger). Held in memory, one entry per associated node that was challenged or admitted (the development mode's
+/// admission state, as its `admitted` map); a verifier restart forgets it.
 #[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
 #[derive(Debug, Default)]
-pub(crate) struct PlatformChanges {
-    /// Per node, the generation drawn when its latest platform change was recorded.
+pub(crate) struct DeviceFloors {
+    /// Per node, the generation below which a device decision admits no new service.
     at: HashMap<[u8; 16], u64>,
 }
 
 #[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
-impl PlatformChanges {
+impl DeviceFloors {
     /// Whether a challenge of `purpose` declares a platform change (SEAM-13 §3.11: evidence is required at boot,
     /// firmware changes and replacement; INV-ID-47: after a planned update). Enrollment (no earlier admission), a
     /// periodic refresh and the cluster bootstrap declare none.
@@ -910,18 +922,19 @@ impl PlatformChanges {
         )
     }
 
-    /// Records a platform change of `node` at `generation`; a later record never lowers it.
-    pub(crate) fn record(&mut self, node: [u8; 16], generation: u64) {
+    /// Raises `node`'s floor to `generation` (a newer device decision's, or a declared change's); it never falls.
+    pub(crate) fn raise(&mut self, node: [u8; 16], generation: u64) {
         let g = self.at.entry(node).or_insert(generation);
         *g = (*g).max(generation);
     }
 
     /// Whether a device decision of `node` at `device_generation` still admits a service: `ID_ADMISSION_EXPIRED` when
-    /// it was issued before the node's latest recorded platform change (re-admission on current evidence is due).
+    /// it is below the node's floor (a newer device decision, or a declared platform change, superseded it).
     pub(crate) fn check(&self, node: &[u8; 16], device_generation: u64) -> Result<(), IdCode> {
         match self.at.get(node) {
-            // SEAM-13 INV-ID-47: an admission issued before a platform change does not carry over past it
-            Some(&changed) if device_generation < changed => Err(IdCode::AdmissionExpired),
+            // SEAM-13 INV-ID-47: only the node's latest device admission admits services; an older one, or one from
+            // before a declared platform change, does not carry over
+            Some(&floor) if device_generation < floor => Err(IdCode::AdmissionExpired),
             _ => Ok(()),
         }
     }
@@ -2634,36 +2647,46 @@ mod tests {
         );
     }
 
-    /// S5.4 P4 (WP-D4-04 task 7; SEAM-13 INV-ID-47, verifier unit half): a device admission does not carry over a
-    /// platform change. ALLOW: before any change every device decision admits a service; a decision drawn after the
-    /// change does; another node's change touches nothing; enrollment, refresh and bootstrap challenges declare no
-    /// change. DENY: after a change (boot, firmware change, replacement, post-update) a decision drawn before it is
-    /// `ID_ADMISSION_EXPIRED`, and an older record never lowers the change. The generations come from the feed's clock,
-    /// so the order holds within one millisecond. The service path that reads it is the development mode's (e2e
-    /// `inv_id_47_a_platform_change_needs_a_fresh_device_admission`).
+    /// S5.4 P4 (WP-D4-04 task 7; SEAM-13 INV-ID-47, verifier unit half): a device admission does not carry over a newer
+    /// one or a declared platform change. ALLOW: the node's first decision D1 admits a service; its newest decision
+    /// admits one; another node's floor touches nothing; enrollment, refresh and bootstrap challenges declare no change.
+    /// DENY: once a newer decision D2 is issued, whatever its challenge's purpose (a `Refresh` included), D1 is
+    /// `ID_ADMISSION_EXPIRED`; after a declared change (boot, firmware change, replacement, post-update) the newest
+    /// decision from before it is too, until the next decision; a lower raise never lowers the floor. The generations
+    /// come from the feed's clock, so the order holds within one millisecond. The service path that reads it is the
+    /// development mode's (e2e `inv_id_47_a_platform_change_needs_a_fresh_device_admission`).
     #[test]
     fn s54_p4_a_platform_change_needs_a_fresh_device_admission() {
         use ChallengePurpose as P;
         for p in [P::Boot, P::FirmwareChange, P::Replacement, P::PostUpdate] {
-            assert!(PlatformChanges::is_change(p), "{p:?}");
+            assert!(DeviceFloors::is_change(p), "{p:?}");
         }
         for p in [P::Enrollment, P::Refresh, P::Bootstrap] {
-            assert!(!PlatformChanges::is_change(p), "{p:?}");
+            assert!(!DeviceFloors::is_change(p), "{p:?}");
         }
         let (node, other) = ([0x21; 16], [0x22; 16]);
         let mut feed = FeedLog::new(TD, [0xC1; 16], 1_000);
-        let mut c = PlatformChanges::default();
-        let before = feed.draw(2_000);
-        assert_eq!(c.check(&node, before), Ok(()), "ALLOW: no change yet");
+        let mut c = DeviceFloors::default();
+        // the verifier raises the floor at every device decision it issues
+        let d1 = feed.draw(2_000);
+        c.raise(node, d1);
+        assert_eq!(c.check(&node, d1), Ok(()), "ALLOW: the latest decision");
+        // DENY: a newer decision (a Refresh challenge's, say) supersedes D1
+        let d2 = feed.draw(2_000);
+        c.raise(node, d2);
+        assert_eq!(c.check(&node, d1), Err(IdCode::AdmissionExpired));
+        assert_eq!(c.check(&node, d2), Ok(()), "ALLOW: D2");
+        // DENY: a declared change supersedes D2 before the next decision exists
         let changed = feed.draw(2_000);
-        c.record(node, changed);
-        let after = feed.draw(2_000);
-        assert_eq!(c.check(&node, before), Err(IdCode::AdmissionExpired));
-        assert_eq!(c.check(&node, after), Ok(()), "ALLOW: fresh admission");
-        assert_eq!(c.check(&other, before), Ok(()), "PRESERVE: another node");
-        c.record(node, before);
+        c.raise(node, changed);
+        assert_eq!(c.check(&node, d2), Err(IdCode::AdmissionExpired));
+        let d3 = feed.draw(2_000);
+        c.raise(node, d3);
+        assert_eq!(c.check(&node, d3), Ok(()), "ALLOW: fresh admission");
+        assert_eq!(c.check(&other, d1), Ok(()), "PRESERVE: another node");
+        c.raise(node, d1);
         assert_eq!(
-            c.check(&node, before),
+            c.check(&node, d2),
             Err(IdCode::AdmissionExpired),
             "never lowered"
         );
