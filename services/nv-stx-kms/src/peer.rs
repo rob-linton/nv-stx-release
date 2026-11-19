@@ -39,15 +39,20 @@
 //!   no frame, the session closes.
 //! - **Receiver** (sealed, `--peer-unseal-from`): after `READY=1` it dials the giver (bounded backoff on dial and
 //!   handshake failures only), admits it before sending `UNSEAL_REQUEST` (a giver that is not an admitted member gets
-//!   no request), decodes the transfer straight into locked slots (`receive_transfer`), opens its own store with it
+//!   no request), reads the transfer body straight into a locked, non-dumpable slot (`read_transfer`; an
+//!   `UNSEAL_TRANSFER` never lands in a `Vec`, and rustls's own plaintext buffer is outside this code's control),
+//!   decodes it from there into locked slots (`receive_transfer`), opens its own store with it
 //!   (`open_store_from_peer`), and makes the same switch to unsealed as the officer ceremony
 //!   ([`crate::ceremony::unseal_from_peer`]). Any refusal leaves it sealed; the officer ceremony stays possible.
 //! - **Membership** (the `MemberRecord` codec is S5.7 slice 5): a development members file, compiled only with the
 //!   feature `dev-admission-signers` as the admission-signers loader is, and only for a `dev-*` trust domain; a product
 //!   build refuses a start that names it (78) and so takes no part in peer unseal.
 //!
-//! **Development stand-ins** (owed, as on `kms.local`): no `AdmissionFloor` or revocation feed reaches this path (a
-//! verified decision reads as `Clear`), the clock is the wall clock + 1 s upper edge. Every run of this is unit or
+//! **Development stand-ins** (owed: S5.7 slice 5 / feed wiring): no `AdmissionFloor` or revocation feed reaches this
+//! path. Each placeholder passes only when this KMS's own trust domain is `dev-*` (the floor reads `Clear`, nothing is
+//! revoked) and refuses every peer in any other (the floor reads `FeedStale`, refused `AdmissionFeedStale`; the feed
+//! check refuses the decision `Revoked`); a start with the listener or the receiver in a `dev-*` domain logs one `warn`
+//! for each. The clock is the wall clock + 1 s upper edge. Every run of this is unit or
 //! engine-harness evidence, several processes on one host are never quorum or HA evidence (SEAM-22 INV-KMS-25).
 
 use std::fmt;
@@ -60,6 +65,7 @@ use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_identity::cert;
+use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::{
     TlsProfile, kms_client_config_pinned_uri, kms_server_config, verify_negotiated,
@@ -72,8 +78,8 @@ use nv_stx_kms_core::consensus::peer_net::{
     HELLO_ADMISSION_RESULT_MAX, decode_hello, encode_hello,
 };
 use nv_stx_kms_core::seal::peer_unseal::{
-    NONCE_LEN, PeerUnsealPolicy, UNSEAL_REQUEST_LEN, UNSEAL_TRANSFER_MAX, UnsealRequest,
-    answer_request, receive_transfer,
+    NONCE_LEN, PeerUnsealPolicy, TransferBody, UNSEAL_REQUEST_LEN, UNSEAL_TRANSFER_MAX,
+    UnsealRequest, answer_request, receive_transfer,
 };
 use nv_stx_kms_core::state::records::TrustDomain;
 use nv_stx_kms_proto::lease_types::Separation;
@@ -479,6 +485,20 @@ pub(crate) fn load(
         _ => None,
     };
     drop(key);
+    if (listen.is_some() || receiver.is_some())
+        && admission.trust_domain().is_some_and(is_dev_trust_domain)
+    {
+        // the two placeholders a dev-* domain runs on (outside dev-* each refuses every peer: placeholder_floor,
+        // client_admission::verify_peer)
+        tracing::warn!(
+            "kms.peer: the AdmissionFloor read is a development placeholder (Clear in a dev-* trust domain only); \
+             replaced by S5.7 slice 5 / feed wiring"
+        );
+        tracing::warn!(
+            "kms.peer: the revocation-feed check is a development placeholder (passes in a dev-* trust domain only); \
+             replaced by S5.7 slice 5 / feed wiring"
+        );
+    }
     Ok(Some(PeerState {
         member_id: member,
         own_decision,
@@ -680,22 +700,86 @@ enum Inbound {
     Closed,
 }
 
-/// Reads one frame: the header (refused before any body byte is read), the session gate, then at most `max` body bytes
-/// into a zeroizing buffer. Every refusal closes the session.
+/// What [`read_transfer`] got: the `UNSEAL_TRANSFER` body only ever as a locked [`TransferBody`], never a `Vec`.
+enum InboundTransfer {
+    Transfer(TransferBody),
+    /// Another frame the gate accepted (its body is not read; the session is closed).
+    Other(PeerFrameType),
+    /// The far end closed between frames.
+    Closed,
+}
+
+/// Reads one non-secret frame: the header (refused before any body byte is read), the session gate, then at most
+/// `max` body bytes into a zeroizing buffer. An `UNSEAL_TRANSFER` is refused here before its body is read: it is read
+/// only by [`read_transfer`], into locked memory. Every refusal closes the session.
 fn read_frame(r: &mut impl Read, s: &mut PeerSession, max: usize) -> Result<Inbound, String> {
+    let Some(h) = read_header(r, s, max)? else {
+        return Ok(Inbound::Closed);
+    };
+    if h.frame_type == PeerFrameType::UnsealTransfer {
+        s.close();
+        return Err("an UNSEAL_TRANSFER is read only into locked memory".to_owned());
+    }
+    let len = usize::try_from(h.body_len).unwrap_or(usize::MAX);
+    let mut body = Zeroizing::new(vec![0u8; len]);
+    if let Err(e) = r.read_exact(&mut body) {
+        s.close();
+        return Err(format!("read body: {e}"));
+    }
+    Ok(Inbound::Frame(h.frame_type, body))
+}
+
+/// Reads the answer to this session's `UNSEAL_REQUEST`: the header and gate as [`read_frame`], then an
+/// `UNSEAL_TRANSFER` body straight into locked memory ([`read_transfer_body`]). Every refusal closes the session.
+fn read_transfer(r: &mut impl Read, s: &mut PeerSession) -> Result<InboundTransfer, String> {
+    let Some(h) = read_header(r, s, UNSEAL_TRANSFER_MAX)? else {
+        return Ok(InboundTransfer::Closed);
+    };
+    if h.frame_type != PeerFrameType::UnsealTransfer {
+        s.close();
+        return Ok(InboundTransfer::Other(h.frame_type));
+    }
+    let len = usize::try_from(h.body_len).unwrap_or(usize::MAX);
+    read_transfer_body(r, len)
+        .map(InboundTransfer::Transfer)
+        .inspect_err(|_| s.close())
+}
+
+/// Reads `len` body bytes (the header's, already bounded by [`UNSEAL_TRANSFER_MAX`]) straight into a locked,
+/// non-dumpable kms-core slot: no byte of ARR or a SEK is ever in a pageable buffer of this process's own. rustls's
+/// own plaintext buffer inside the TLS stream (the decrypted record until this read copies it out) is outside this
+/// code's control.
+fn read_transfer_body(r: &mut impl Read, len: usize) -> Result<TransferBody, String> {
+    // SEAM-22 INV-KMS-31: received ARR and SEKs go only into locked, non-dumpable memory
+    let mut body = TransferBody::locked(len).map_err(|e| e.to_string())?;
+    match body.fill(|b| r.read_exact(b)) {
+        Some(Ok(())) => Ok(body),
+        Some(Err(e)) => Err(format!("read UNSEAL_TRANSFER body: {e}")),
+        None => Err("the transfer slot is unavailable".to_owned()),
+    }
+}
+
+/// Reads one frame header: refused before any body byte is read when it does not decode, its body is over `max`, or
+/// the session gate has no place for it now. `None`: the far end closed between frames. Every refusal closes the
+/// session.
+fn read_header(
+    r: &mut impl Read,
+    s: &mut PeerSession,
+    max: usize,
+) -> Result<Option<PeerFrameHeader>, String> {
     let mut head = [0u8; PEER_HEADER_LEN];
     let (first, rest) = head.split_at_mut(1);
     loop {
         match r.read(first) {
             Ok(0) => {
                 s.close();
-                return Ok(Inbound::Closed);
+                return Ok(None);
             }
             Ok(_) => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 s.close();
-                return Ok(Inbound::Closed);
+                return Ok(None);
             }
             Err(e) => {
                 s.close();
@@ -724,12 +808,7 @@ fn read_frame(r: &mut impl Read, s: &mut PeerSession, max: usize) -> Result<Inbo
     }
     // SEAM-22 INV-KMS-09: the gate first; a frame with no place now is refused before its body is read
     s.receive(h.frame_type).map_err(|e| e.to_string())?;
-    let mut body = Zeroizing::new(vec![0u8; len]);
-    if let Err(e) = r.read_exact(&mut body) {
-        s.close();
-        return Err(format!("read body: {e}"));
-    }
-    Ok(Inbound::Frame(h.frame_type, body))
+    Ok(Some(h))
 }
 
 fn header(t: PeerFrameType, len: usize) -> Result<[u8; PEER_HEADER_LEN], String> {
@@ -766,6 +845,18 @@ fn spki_of(certs: Option<&[CertificateDer<'_>]>) -> Option<[u8; 32]> {
         .and_then(|leaf| leaf_spki_sha256(leaf.as_ref()))
 }
 
+/// The `AdmissionFloor` read of a verified peer decision (SEAM-22 §3.13 check 2), a placeholder until the floor reaches
+/// this path (S5.7 slice 5 / feed wiring): `Clear` only when this KMS's own trust domain is `dev-*`; in any other, or
+/// with none, `FeedStale` ("the floor cannot be read as clear"), which kms-core refuses `AdmissionFeedStale`.
+pub(crate) fn placeholder_floor(own_trust_domain: Option<&str>) -> AdmissionFloorRead {
+    // SEAM-22 INV-KMS-09: a key-release path never fails open on a floor it cannot read
+    if own_trust_domain.is_some_and(is_dev_trust_domain) {
+        AdmissionFloorRead::Clear
+    } else {
+        AdmissionFloorRead::FeedStale
+    }
+}
+
 /// The SEAM-22 §3.13 check-2 decision for `hello`'s `admission_result`, verified against this KMS's admission inputs
 /// and bound to `peer_spki` (module docs). `None` when absent or refused (logged).
 fn peer_decision(
@@ -790,8 +881,7 @@ fn peer_decision(
             current: true,
             admission_id: v.admission_id,
             subject_spki_sha256: v.subject_spki_sha256,
-            // no AdmissionFloor or revocation feed reaches this path yet (module docs; owed, as on kms.local)
-            floor: AdmissionFloorRead::Clear,
+            floor: placeholder_floor(admission.trust_domain()),
         }),
         Err(r) => {
             tracing::warn!(member = %hello.member_id, refusal = ?r, "kms.peer: the peer's admission decision is refused");
@@ -946,7 +1036,8 @@ pub(crate) fn serve_peer(svc: &Service, p: &PeerState, sock: TcpStream) -> Resul
     s.send(PeerFrameType::UnsealTransfer)
         .map_err(|e| e.to_string())?;
     let h = header(PeerFrameType::UnsealTransfer, body.len())?;
-    // SEAM-22 INV-KMS-31: the body leaves its locked slot only into the TLS record layer
+    // SEAM-22 INV-KMS-31: the body leaves its locked slot only into the TLS record layer, written from the slot with no
+    // intermediate buffer of this code's own (rustls's own plaintext and record buffers are outside its control)
     let sent = tls.write_all(&h).and_then(|()| {
         body.expose(|b| tls.write_all(b))
             .unwrap_or_else(|| Err(io::Error::other("the transfer slot is unavailable")))
@@ -1100,19 +1191,20 @@ fn receive_once(
         &req.encode(),
     )
     .map_err(NotReceived::Refused)?;
-    let mut body =
-        match read_frame(&mut tls, &mut s, UNSEAL_TRANSFER_MAX).map_err(NotReceived::Refused)? {
-            Inbound::Frame(PeerFrameType::UnsealTransfer, body) => body,
-            Inbound::Frame(t, _) => return Err(refused(&mut tls, format!("the giver sent {t:?}"))),
-            Inbound::Closed => {
-                return Err(NotReceived::Refused(
-                    "the giver closed the session with no UNSEAL_TRANSFER".to_owned(),
-                ));
-            }
-        };
-    // SEAM-22 INV-KMS-31: decoded straight into locked slots; the received bytes are wiped whatever the outcome
-    let got = receive_transfer(&mut body, &nonce).map_err(|e| NotReceived::Refused(e.to_string()));
-    drop(body);
+    let body = match read_transfer(&mut tls, &mut s).map_err(NotReceived::Refused)? {
+        InboundTransfer::Transfer(body) => body,
+        InboundTransfer::Other(t) => {
+            return Err(refused(&mut tls, format!("the giver sent {t:?}")));
+        }
+        InboundTransfer::Closed => {
+            return Err(NotReceived::Refused(
+                "the giver closed the session with no UNSEAL_TRANSFER".to_owned(),
+            ));
+        }
+    };
+    // SEAM-22 INV-KMS-31: read into a locked slot and decoded from it straight into locked slots; the body's slot is
+    // wiped whatever the outcome
+    let got = receive_transfer(body, &nonce).map_err(|e| NotReceived::Refused(e.to_string()));
     close_client(&mut tls);
     got
 }
@@ -1169,3 +1261,7 @@ pub(crate) fn unseal_from_giver(svc: &Arc<Service>) {
     }
     tracing::warn!(giver = %r.addr, attempts = DIAL_ATTEMPTS, "peer unseal: gave up dialling; still sealed");
 }
+
+#[cfg(test)]
+#[path = "peer_tests.rs"]
+mod tests;

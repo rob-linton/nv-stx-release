@@ -303,7 +303,9 @@ pub(crate) struct PeerVerified {
 /// exactly one signer key, this KMS's trust domain and cluster, kind 2, a development decision only in a `dev-*`
 /// domain, expiry on `now_ms`), with the audience [`PEER_AUDIENCE`] and key 33 bound to `peer_spki_sha256`, the SPKI of
 /// the peer leaf of *this* TLS session (SEAM-13 INV-ID-08, SEAM-22 INV-KMS-39). The role is reported, never assumed:
-/// SEAM-22 §3.13 check 2 refuses a decision for another role than `kms`. Nothing is cached.
+/// SEAM-22 §3.13 check 2 refuses a decision for another role than `kms`. Nothing is cached. The revocation-feed check
+/// is a placeholder that passes only in a `dev-*` trust domain: in any other every decision is refused
+/// `Decision(Revoked)` until the feed reaches this path (S5.7 slice 5 / feed wiring).
 ///
 /// # Errors
 /// [`Refused`], naming why.
@@ -324,8 +326,12 @@ pub(crate) fn verify_peer(
             public_key,
         })
         .collect();
-    // no revocation feed reaches the peer path yet either (module docs): nothing is revoked here
-    let never = |_: &[u8; 16], _: u64| false;
+    // SEAM-22 INV-KMS-09: no revocation feed reaches the peer path yet (owed: S5.7 slice 5 / feed wiring, the feed of
+    // seams 06 and 13 on the session path). The placeholder passes only when this KMS's own trust domain is dev-*; in
+    // any other it reads every decision as revoked, so a key-release path never fails open. (kms.local's `verify` keeps
+    // the same placeholder as on main, unchanged here.)
+    let dev_domain = is_dev_trust_domain(&inputs.trust_domain);
+    let no_feed = move |_: &[u8; 16], _: u64| !dev_domain;
     let ctx = VerifyContext {
         trust_domain: &inputs.trust_domain,
         cluster_id: inputs.cluster_id,
@@ -334,7 +340,7 @@ pub(crate) fn verify_peer(
         now_ms,
         member_keys: &keys,
         require_production: inputs.require_production,
-        is_revoked: &never,
+        is_revoked: &no_feed,
         // SEAM-22 INV-KMS-39: bound to the leaf this TLS session proved, never a bearer decision
         presented_spki_sha256: Some(peer_spki_sha256),
     };

@@ -58,7 +58,7 @@ use nv_stx_kms_core::consensus::peer::{
 };
 use nv_stx_kms_core::consensus::peer_net::{decode_hello, encode_hello};
 use nv_stx_kms_core::seal::manifest::UnsealManifest;
-use nv_stx_kms_core::seal::peer_unseal::{UnsealRequest, receive_transfer};
+use nv_stx_kms_core::seal::peer_unseal::{TransferBody, UnsealRequest, receive_transfer};
 use nv_stx_kms_core::state::records::TrustDomain;
 use nv_stx_kms_proto::lease_types::KeySelector;
 use nv_stx_kms_proto::messages::NODE_MODE_DEVELOPMENT;
@@ -420,23 +420,29 @@ impl Bed {
 
     /// Starts A: unsealed (its share on descriptor 3), `kms.peer` on 127.0.0.1, `--peer-unseal` as given.
     fn start_a(&self, peer_unseal: bool) -> Member {
-        let port = free_port();
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let (args, socket) = self.a_args(listen, peer_unseal);
+        let m = spawn(self.dir(), "a", &args, Some(&self.share), socket);
+        Member {
+            peer_addr: Some(listen),
+            ..m
+        }
+    }
+
+    /// A's arguments with `kms.peer` on `listen` (interface `lo`).
+    fn a_args(&self, listen: SocketAddr, peer_unseal: bool) -> (Vec<OsString>, PathBuf) {
         let members = self.members_ab("a");
         let (mut args, socket) =
             self.base_args("a", &self.state_a, &self.a, &self.decision_a.0, &members);
         for (k, v) in [
-            ("--peer-listen", format!("127.0.0.1:{port}")),
+            ("--peer-listen", listen.to_string()),
             ("--peer-interface", "lo".to_owned()),
             ("--peer-unseal", peer_unseal.to_string()),
         ] {
             args.push(k.into());
             args.push(v.into());
         }
-        let m = spawn(self.dir(), "a", &args, Some(&self.share), socket);
-        Member {
-            peer_addr: Some(SocketAddr::from(([127, 0, 0, 1], port))),
-            ..m
-        }
+        (args, socket)
     }
 
     /// Starts a sealed member B (state = a copy of A's genesis) dialling `giver` for U1 peer unseal, with membership
@@ -738,9 +744,14 @@ fn dev_peer(b: &Bed, giver: SocketAddr, id: &PeerId, hello: &PeerHelloView) -> S
     let _ = send_frame(&mut tls, PeerFrameType::UnsealRequest, &req.encode());
     match recv_frame(&mut tls) {
         None => Saw::AckThenNothing,
-        Some((PeerFrameType::UnsealTransfer, mut body)) => {
-            // SEAM-22 INV-KMS-10: kms-core's own decode: ARR, the SEKs and this request's nonce echoed
-            receive_transfer(&mut body, &nonce).expect("a well-formed transfer for this request");
+        Some((PeerFrameType::UnsealTransfer, body)) => {
+            // SEAM-22 INV-KMS-10: kms-core's own decode: ARR, the SEKs and this request's nonce echoed (this
+            // harness peer's own copy of the body is test memory; the product receiver reads into a locked slot)
+            let mut locked = TransferBody::locked(body.len()).expect("HARNESS: a locked body");
+            locked
+                .fill(|d| d.copy_from_slice(&body))
+                .expect("HARNESS: the locked body takes the received bytes");
+            receive_transfer(locked, &nonce).expect("a well-formed transfer for this request");
             Saw::Transfer
         }
         Some((t, _)) => panic!("unexpected {t:?} from the giver"),
@@ -1053,4 +1064,152 @@ fn ct_net_28_kms_peer_accepts_only_the_hybrid_profile() {
         recv_frame(&mut tls).is_none(),
         "no answer without ALPN nvkms-peer/1"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the bind: SEAM-12 INV-NET-01 (CT-NET-01) on the loopback; CT-NET-29's Fabric/ClientRdma half stays multi-card
+
+/// A port free on 127.0.0.2 and on 127.0.0.1 at the time of the call (bound and released on both).
+fn free_port_on_both() -> u16 {
+    for _ in 0..64 {
+        let port = TcpListener::bind("127.0.0.2:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("HARNESS: no port free on both loopback addresses");
+}
+
+/// The TCP sockets in state LISTEN on `port` in this network namespace, read from the kernel's own tables
+/// (`/proc/net/tcp`, `/proc/net/tcp6`): each one's local address and socket inode.
+fn listening_on(port: u16) -> Vec<(SocketAddr, u64)> {
+    let mut out = Vec::new();
+    for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+        let Ok(table) = fs::read_to_string(file) else {
+            continue;
+        };
+        for line in table.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (Some(local), Some(state), Some(inode)) = (f.get(1), f.get(3), f.get(9)) else {
+                continue;
+            };
+            let (addr, p) = local.split_once(':').unwrap();
+            // 0A: TCP_LISTEN
+            if *state != "0A" || u16::from_str_radix(p, 16).unwrap() != port {
+                continue;
+            }
+            // the address words are printed as the host reads the network-order bytes
+            let ip = if v6 {
+                let mut b = [0u8; 16];
+                for (i, chunk) in b.chunks_mut(4).enumerate() {
+                    let w = u32::from_str_radix(addr.get(i * 8..i * 8 + 8).unwrap(), 16).unwrap();
+                    chunk.copy_from_slice(&w.to_ne_bytes());
+                }
+                std::net::IpAddr::from(b)
+            } else {
+                std::net::IpAddr::from(u32::from_str_radix(addr, 16).unwrap().to_ne_bytes())
+            };
+            out.push((SocketAddr::new(ip, port), inode.parse().unwrap()));
+        }
+    }
+    out
+}
+
+/// The socket inodes process `pid` holds open.
+fn socket_inodes(pid: u32) -> Vec<u64> {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
+        .filter_map(|l| {
+            l.to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+/// SEAM-12 INV-NET-01, through the real `serve`: A configured with `kms.peer` on 127.0.0.2 holds exactly one
+/// listening socket on that port, its own, whose local address in the kernel's table is exactly 127.0.0.2 (never
+/// 0.0.0.0 or ::). ALLOW: 127.0.0.2 serves `kms.peer` (the hybrid handshake and a hello answered). DENY: a connect to
+/// 127.0.0.1 on the same port is refused.
+#[test]
+fn kms_peer_listens_only_on_the_configured_plane_address() {
+    let b = Bed::new("peer-bind");
+    let port = free_port_on_both();
+    let listen = SocketAddr::from(([127, 0, 0, 2], port));
+    let (args, socket) = b.a_args(listen, true);
+    let a = spawn(b.dir(), "a", &args, Some(&b.share), socket);
+    let on_port = listening_on(port);
+    assert_eq!(
+        on_port.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+        vec![listen],
+        "the one listener on {port} is at exactly the configured address: {on_port:?}"
+    );
+    assert!(
+        socket_inodes(a._serve.0.id()).contains(&on_port[0].1),
+        "the listener is A's own socket"
+    );
+    // ALLOW: the configured address serves kms.peer
+    let mut tls = dial(listen, b.peer_client(&b.b)).expect("127.0.0.2 serves kms.peer");
+    send_frame(
+        &mut tls,
+        PeerFrameType::PeerHello,
+        &encode_hello(&valid_hello(&b)).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        recv_frame(&mut tls),
+        Some((PeerFrameType::PeerHelloAck, _))
+    ));
+    // DENY: nothing listens on the same port at 127.0.0.1
+    assert_eq!(
+        TcpStream::connect(("127.0.0.1", port))
+            .map(|_| ())
+            .map_err(|e| e.kind()),
+        Err(io::ErrorKind::ConnectionRefused),
+        "127.0.0.1:{port} must be refused"
+    );
+}
+
+/// DENY, SEAM-12 INV-NET-01: a wildcard `--peer-listen` (IPv4 0.0.0.0 or IPv6 ::) is refused at start, exit 78, with
+/// one stderr line naming the bind plan's refusal; no listener is left on the port.
+#[test]
+fn a_wildcard_kms_peer_listen_address_is_refused_at_start() {
+    for (tag, wild) in [("peer-bind-wild4", "0.0.0.0"), ("peer-bind-wild6", "[::]")] {
+        // a bed each: A's members file is written once per bed
+        let b = Bed::new(tag);
+        let port = free_port();
+        let listen: SocketAddr = format!("{wild}:{port}").parse().unwrap();
+        let (args, _) = b.a_args(listen, true);
+        // SEAM-22 INV-KMS-13: the share reaches serve only on an inherited descriptor
+        let o = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"share=$1; shift; exec "$0" "$@" 3<"$share""#)
+            .arg(env!("CARGO_BIN_EXE_nv-stx-kms"))
+            .arg(&b.share)
+            .args(["serve", "--share-fd", "3"])
+            .args(&args)
+            .env_remove("NOTIFY_SOCKET")
+            .env(
+                INSTANCE_TOKEN_ENV,
+                InstanceToken::generate().unwrap().env_value(),
+            )
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(78), "{wild}: {err}");
+        assert!(
+            err.starts_with("nv-stx-kms serve: config: refused to start: ")
+                && err.contains("WildcardForbidden"),
+            "{wild}: {err}"
+        );
+        assert!(listening_on(port).is_empty(), "{wild}: nothing listens");
+    }
 }
