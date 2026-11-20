@@ -1373,6 +1373,55 @@ fn cli_calls_resolve_to_their_operations() {
                 bucket_id: bucket_id_text(),
             }),
         ),
+        // S4.19 task 1: the inventory verbs, one GET each
+        (
+            "tenant show",
+            get(Command::Inventory(Inventory::TenantShow {
+                tenant: tenant_text(),
+            })),
+        ),
+        (
+            "tenant list",
+            get(Command::Inventory(Inventory::TenantList)),
+        ),
+        (
+            "namespace show",
+            get(Command::Inventory(Inventory::NamespaceShow {
+                namespace: namespace_text(),
+            })),
+        ),
+        (
+            "namespace list",
+            get(Command::Inventory(Inventory::NamespaceList {
+                tenant: tenant_text(),
+            })),
+        ),
+        (
+            "bucket show",
+            get(Command::Inventory(Inventory::BucketShow {
+                namespace: namespace_text(),
+                bucket_id: bucket_id_text(),
+            })),
+        ),
+        (
+            "bucket list",
+            get(Command::Inventory(Inventory::BucketList {
+                namespace: namespace_text(),
+            })),
+        ),
+        (
+            "user show",
+            get(Command::Inventory(Inventory::UserShow {
+                tenant: tenant_text(),
+                user: PR.to_owned(),
+            })),
+        ),
+        (
+            "user list",
+            get(Command::Inventory(Inventory::UserList {
+                tenant: tenant_text(),
+            })),
+        ),
         // S4.21: the snapshot's GET; the watch builds its own head, the same one racks::watch sends
         (
             "racks snapshot",
@@ -6432,6 +6481,122 @@ fn the_bucket_versions_verb_parses_sends_its_target_and_renders_its_table() {
     );
     assert_ne!(code, 0);
     assert!(!String::from_utf8(out).unwrap().contains("VERSIONS"));
+}
+
+/// The S4.19 task 1 inventory verbs (`tenant`, `namespace`, `bucket` and `user` show and list). ALLOW: each parses to
+/// its [`Inventory`] at `--authority cluster` with exactly its registry row's path parameters, and `user show` sends
+/// one `GET /v1/tenants/{tenant_id}/users/{user_id}` and prints the body. DENY: each is refused at node authority
+/// before any connection; a missing ID, an ID of the wrong kind, an option the verb's path does not take (`--tenant`
+/// on the namespace and bucket rows, whose tenant is the caller's) and `--user` on another verb are usage errors.
+#[test]
+fn the_inventory_verbs_parse_to_their_path_parameters() {
+    fn no_env(_: &str) -> Option<std::ffi::OsString> {
+        None
+    }
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
+    let cases: [(&[&str], Inventory); 8] = [
+        (
+            &["tenant", "show", "--tenant", tn],
+            Inventory::TenantShow {
+                tenant: tn.to_owned(),
+            },
+        ),
+        (&["tenant", "list"], Inventory::TenantList),
+        (
+            &["namespace", "show", "--namespace", ns],
+            Inventory::NamespaceShow {
+                namespace: ns.to_owned(),
+            },
+        ),
+        (
+            &["namespace", "list", "--tenant", tn],
+            Inventory::NamespaceList {
+                tenant: tn.to_owned(),
+            },
+        ),
+        (
+            &["bucket", "show", "--namespace", ns, "--bucket-id", bk],
+            Inventory::BucketShow {
+                namespace: ns.to_owned(),
+                bucket_id: bk.to_owned(),
+            },
+        ),
+        (
+            &["bucket", "list", "--namespace", ns],
+            Inventory::BucketList {
+                namespace: ns.to_owned(),
+            },
+        ),
+        (
+            &["user", "show", "--tenant", tn, "--user", PR],
+            Inventory::UserShow {
+                tenant: tn.to_owned(),
+                user: PR.to_owned(),
+            },
+        ),
+        (
+            &["user", "list", "--tenant", tn],
+            Inventory::UserList {
+                tenant: tn.to_owned(),
+            },
+        ),
+    ];
+    for (words, want) in &cases {
+        assert_eq!(
+            parse(words),
+            Ok(Command::Inventory(want.clone())),
+            "{words:?}"
+        );
+        let mut cluster = g.to_vec();
+        cluster.extend(["--authority", "cluster"]);
+        cluster.extend_from_slice(words);
+        assert!(
+            matches!(
+                crate::profile::parse(&cluster, &no_env),
+                Ok(crate::profile::Invocation::Remote(_))
+            ),
+            "{words:?}"
+        );
+        let mut node = g.to_vec();
+        node.extend_from_slice(words);
+        let e = crate::profile::parse(&node, &no_env).err().unwrap();
+        assert!(e.contains("is a cluster-authority route"), "{words:?}: {e}");
+    }
+    for bad in [
+        &["tenant", "show"][..],
+        &["tenant", "show", "--tenant", ns],
+        &["tenant", "list", "--tenant", tn],
+        &["namespace", "show", "--namespace", ns, "--tenant", tn],
+        &["namespace", "list", "--namespace", ns],
+        &["bucket", "show", "--namespace", ns],
+        &["bucket", "show", "--namespace", ns, "--bucket-id", "photos"],
+        &["bucket", "list", "--namespace", ns, "--tenant", tn],
+        &["user", "show", "--tenant", tn],
+        &["user", "show", "--tenant", tn, "--user", tn],
+        &["user", "list", "--tenant", tn, "--user", PR],
+        &["health", "show", "--user", PR],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let body = format!(r#"{{"tenant_id":"{tn}","principal_id":"{PR}"}}"#);
+    let (code, out, lines) = run_seq(
+        Command::Inventory(Inventory::UserShow {
+            tenant: tn.to_owned(),
+            user: PR.to_owned(),
+        }),
+        Output::Table,
+        vec![(200, body.clone())],
+        "user-show",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!("GET /v1/tenants/{tn}/users/{PR} HTTP/1.1")]
+    );
+    assert!(String::from_utf8(out).unwrap().contains(&body));
 }
 
 /// `index list` (S4.2 g, ADMIN `GET B/metadata-indexes`). ALLOW: the verb parses, sends

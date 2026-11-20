@@ -109,6 +109,36 @@ fn s42b_a_tenant_target_reaches_its_role_check_idempotency_and_t2_rows() {
         "the range starts at the System 0x06 header"
     );
     assert!(range.end.as_slice() <= crate::key::strinc(&system_06).unwrap().as_slice());
+    // (merge with S4.19 T1 slice 5) the store's range read asks `scan_range`: the codec's bounds pass, a range past
+    // the System 0x06 prefix, one before it and an empty one do not
+    g.scan_range::<RoleBinding>(&range).unwrap();
+    let mut past = crate::key::strinc(&system_06).unwrap();
+    past.push(0);
+    for (bad, what) in [
+        (
+            KeyRange {
+                start: system_06.clone(),
+                end: past,
+            },
+            "an end past the System 0x06 prefix",
+        ),
+        (
+            KeyRange {
+                start: system_06[..system_06.len() - 1].to_vec(),
+                end: crate::key::strinc(&system_06).unwrap(),
+            },
+            "a start before the System 0x06 prefix",
+        ),
+        (
+            KeyRange {
+                start: system_06.clone(),
+                end: system_06.clone(),
+            },
+            "an empty range",
+        ),
+    ] {
+        scope_violation(g.scan_range::<RoleBinding>(&bad), what);
+    }
 
     let sys_home = PrincipalKey {
         home: None,
@@ -325,6 +355,14 @@ fn s42b_a_namespace_target_reaches_none_of_the_tenant_targets_rows() {
         "the System 0x06 range under a namespace target",
     );
     scope_violation(g.scan_of::<RoleBinding>(), "a 0x06 range read");
+    let system_06 = admin_key(AdminScope::System, 0x06, |_| {});
+    scope_violation(
+        g.scan_range::<RoleBinding>(&KeyRange {
+            start: system_06.clone(),
+            end: crate::key::strinc(&system_06).unwrap(),
+        }),
+        "a bounded System 0x06 range read",
+    );
     let sys_06 = admin_key(AdminScope::System, 0x06, |k| {
         k.id(binding().as_bytes()).unwrap();
     });

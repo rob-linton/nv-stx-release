@@ -63,10 +63,12 @@ pub use nv_stx_types::context::OutboxScanGrant;
 pub use nv_stx_types::context::OutboxScanPass;
 pub use nv_stx_types::context::RetireCensusGrant;
 pub use nv_stx_types::context::RoleBindingReadGrant;
+pub use nv_stx_types::context::SystemInventoryReadGrant;
 pub use nv_stx_types::context::SystemRoleBindingGrant;
 pub use nv_stx_types::context::SystemWriteAllow;
 pub use nv_stx_types::context::SystemWriteAllowFacts;
 pub use nv_stx_types::context::TenantInstallationGrant;
+pub use nv_stx_types::context::TenantInventoryReadGrant;
 pub use nv_stx_types::context::TenantUserCreateGrant;
 pub use nv_stx_types::context::TenantUserTarget;
 pub use nv_stx_types::context::TimePolicyWriteGrant;
@@ -1746,6 +1748,75 @@ pub fn mint_limits_admin_grant(
         &SEAL,
         tenant,
         namespace,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// S4.19 T1 slice 3 (SEAM-03 owner nv-stx5's yes of 18 November 2026, purpose 42, C5; kernel feature
+/// `namespace-profile-mint`, the CP-023-forwarded metadata dispatch's one mint feature, enabled only by nv-stx-storage's
+/// CP-019 build, as [`mint_limits_admin_grant`]): the read-only [`TenantInventoryReadGrant`] one forwarded
+/// `metadata.tenant_users.get` / `.list` dispatch reads its tenant's TenantRecord `0x01` and tenant-homed Principal
+/// `0x04` rows under (`MetadataScope::for_tenant_inventory_read`). Its caller, storage's supervisor endpoint, mints only
+/// after the peer is the agent, the origin is the cp-023 provider under host method 0x0101, and the operation is on
+/// CP-019's allowlist. The tenant has no record the live view holds (as the tenant limits read's), so only this
+/// instance's admission is checked here; who may read is CP-019's owner check. The deadline is the dispatch's own, cut
+/// to [`NAMESPACE_PROFILE_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not an admitted storage instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C5) the grant mint is the kernel's alone
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_tenant_inventory_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    tenant: TenantId,
+    deadline: Deadline,
+) -> Result<TenantInventoryReadGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(TenantInventoryReadGrant::mint(
+        &SEAL,
+        tenant,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// (S4.19 T1 slice 5; SEAM-03 owner nv-stx5, purpose 44; kernel feature `namespace-profile-mint`, the CP-023-forwarded
+/// metadata dispatch's one mint feature, enabled only by nv-stx-storage's CP-019 build, as
+/// [`mint_tenant_inventory_read_grant`]): the read-only [`SystemInventoryReadGrant`] one forwarded
+/// `metadata.system_tenants.get` / `.list` dispatch reads the system's TenantNameIndex `0x02` and the TenantRecord `0x01`
+/// rows under (`MetadataScope::for_system_inventory_read`). Its caller, storage's supervisor endpoint, mints only after
+/// the peer is the agent, the origin is the cp-023 provider under host method 0x0101, and the operation is on CP-019's
+/// allowlist; who may read was the agent's decision (storage's System evaluate, before it dispatched). Only this
+/// instance's admission is checked here. The deadline is the dispatch's own, cut to [`NAMESPACE_PROFILE_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not an admitted storage instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the grant mint is the kernel's alone
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_system_inventory_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    deadline: Deadline,
+) -> Result<SystemInventoryReadGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(SystemInventoryReadGrant::mint(
+        &SEAL,
         local.issuer,
         deadline,
     ))
@@ -4405,6 +4476,124 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
             assert_eq!(
                 refused(&l, &local(), t, None, spent),
+                DomainError::StaleGeneration
+            );
+        }
+
+        /// S4.19 T1 slice 5 (SEAM-03 owner nv-stx5, purpose 44). ALLOW: an admitted storage instance mints a system
+        /// inventory read grant, minted by itself, its deadline capped at NAMESPACE_PROFILE_GRANT_MAX;
+        /// `MetadataScope::for_system_inventory_read` takes it as an Administrative scope of no tenant and no namespace,
+        /// purpose 44, naming no actor and self-marked by nothing (it writes nothing). DENY: an lb instance (admitted or
+        /// not), a storage instance with no live admission, a stale admission and a spent deadline are each refused.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn s419_t1e_a_system_inventory_read_grant_is_minted_only_by_an_admitted_storage_instance() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            use nv_stx_metadata::key::DomainClass;
+            let l = storage_live();
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g = mint_system_inventory_read_grant(&l, &local(), far).unwrap();
+            assert_eq!(g.minted_by(), local().issuer);
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let s = MetadataScope::for_system_inventory_read(g);
+            assert_eq!(s.purpose(), ScopePurpose::SystemInventoryRead);
+            assert_eq!(ScopePurpose::SystemInventoryRead as u8, 44);
+            assert_eq!(s.domain(), DomainClass::Administrative);
+            assert_eq!((s.tenant_id(), s.namespace_id()), (None, None));
+            assert_eq!(s.profile_actor(), None);
+            assert!(s.self_marked_commit().is_none());
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_system_inventory_read_grant(&l, &local(), near).unwrap();
+            assert_eq!(g.deadline(), near);
+            let shown = format!("{g:?}");
+            assert!(shown.contains("SystemInventoryReadGrant") && !shown.contains("minted_by"));
+            // DENY
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                mint_system_inventory_read_grant(&lb_admitted, &lb(), deadline()).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                mint_system_inventory_read_grant(&live(), &local(), deadline()).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                mint_system_inventory_read_grant(&stale, &local(), deadline()).unwrap_err(),
+                DomainError::StaleGeneration
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                mint_system_inventory_read_grant(&l, &local(), spent).unwrap_err(),
+                DomainError::StaleGeneration
+            );
+        }
+
+        /// S4.19 T1 slice 3 (SEAM-03 owner nv-stx5's yes, purpose 42, C5). ALLOW: an admitted storage instance mints a
+        /// tenant inventory read grant for the named tenant, minted by itself, its deadline capped at
+        /// NAMESPACE_PROFILE_GRANT_MAX; `MetadataScope::for_tenant_inventory_read` takes it as an Administrative scope of
+        /// that tenant, no namespace, purpose 42, naming the actor and self-marked by nothing (it writes nothing). DENY:
+        /// an lb instance (admitted or not), a storage instance with no live admission, a stale admission and a spent
+        /// deadline are each refused.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn s419_t1c_a_tenant_inventory_read_grant_is_minted_only_by_an_admitted_storage_instance() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            use nv_stx_metadata::key::DomainClass;
+            let l = storage_live();
+            let t = ns(2).tenant;
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g = mint_tenant_inventory_read_grant(&l, &local(), t, far).unwrap();
+            assert_eq!(g.tenant(), t);
+            assert_eq!(g.minted_by(), local().issuer);
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+            let s = MetadataScope::for_tenant_inventory_read(g, actor);
+            assert_eq!(s.purpose(), ScopePurpose::TenantInventoryRead);
+            assert_eq!(ScopePurpose::TenantInventoryRead as u8, 42);
+            assert_eq!(s.domain(), DomainClass::Administrative);
+            assert_eq!((s.tenant_id(), s.namespace_id()), (Some(t), None));
+            assert_eq!(s.profile_actor(), Some(&actor));
+            assert!(s.self_marked_commit().is_none());
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_tenant_inventory_read_grant(&l, &local(), t, near).unwrap();
+            assert_eq!(g.deadline(), near);
+            let shown = format!("{g:?}");
+            assert!(shown.contains("tenant") && !shown.contains("minted_by"));
+            // DENY
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                mint_tenant_inventory_read_grant(&lb_admitted, &lb(), t, deadline()).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                mint_tenant_inventory_read_grant(&live(), &local(), t, deadline()).unwrap_err(),
+                DomainError::ScopeMismatch
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                mint_tenant_inventory_read_grant(&stale, &local(), t, deadline()).unwrap_err(),
+                DomainError::StaleGeneration
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                mint_tenant_inventory_read_grant(&l, &local(), t, spent).unwrap_err(),
                 DomainError::StaleGeneration
             );
         }

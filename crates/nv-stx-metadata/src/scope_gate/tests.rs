@@ -190,6 +190,20 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroups {
         return MetadataScope::for_test_ingress_groups(deadline());
     }
+    // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
+    // builds it
+    if purpose == ScopePurpose::TenantInventoryRead {
+        return MetadataScope::for_test_tenant_inventory_read(
+            Some(tenant()),
+            deadline(),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+        );
+    }
+    // (S4.19 T1 slice 5, purpose 44) the system inventory read is the System's Administrative scope, no tenant, as its
+    // product constructor builds it
+    if purpose == ScopePurpose::SystemInventoryRead {
+        return MetadataScope::for_test_system_inventory_read(None, deadline());
+    }
     // (S5.8 slice 2) the write scope always carries its grant's facts, as its product constructor builds it
     if purpose == ScopePurpose::IngressGroupsWrite {
         return s58_writes::write_scope();
@@ -1603,7 +1617,9 @@ every_purpose! {
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
+    SystemInventoryRead,
     SystemRoleBindingAdmin,
+    TenantInventoryRead,
     TimePolicyWrite,
 }
 
@@ -2080,6 +2096,18 @@ mod installation_admin;
 // (S4.3 PR-C C1) the RetireCensus scope (purpose 37) and its read snapshots
 #[path = "tests_retire_census.rs"]
 mod retire_census;
+
+// (S4.19 T1 slice 3, purpose 42, C1-C3) the TenantInventoryRead scope
+#[path = "tests_inventory.rs"]
+mod inventory;
+
+// (S4.19 T1 slice 5, purpose 44) the SystemInventoryRead scope
+#[path = "tests_system_inventory.rs"]
+mod system_inventory;
+
+// (S4.19 T1 slice 2, C5 (a)) the LimitsAdmin family-generic range-read arm
+#[path = "tests_limits_scan.rs"]
+mod limits_scan;
 
 // (S4.20 slice 1) the LbAdapter meter-append scope (purpose 2)
 #[path = "tests_lb_meter.rs"]
