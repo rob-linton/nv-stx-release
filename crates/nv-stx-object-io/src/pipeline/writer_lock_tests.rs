@@ -1588,7 +1588,10 @@ fn a_one_sync_complete_plan_refuses_a_key_locked_since_create_before_its_answer(
     assert_eq!(b.record.state, WriterLockState::Released);
     let before = written_rows(&md);
     assert_eq!(
-        plan(&md, &ctx, &[(1, E1), (2, E2)]).map(|_| ()).unwrap_err().code(),
+        plan(&md, &ctx, &[(1, E1), (2, E2)])
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
         lk::LK_FENCED,
         "DENY: a key locked since Create is fenced before the one-sync answer"
     );
