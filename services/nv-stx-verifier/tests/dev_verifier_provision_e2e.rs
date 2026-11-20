@@ -1,15 +1,24 @@
 //! Card row 47 harness (SEAM-13 CT-ID-12, lab tooling): `nv-stx-identity`'s `dev-verifier-provision` example end to
 //! end against a real development `nv-stx-verifier serve` on 127.0.0.1, the flow the row's kit runs on the card:
-//! `root` → `card` (the card and the verifier's own node) → `serve` → `admit storage` → `admit lb` → `signers` →
-//! `admit lb --new-key`.
+//! `root` → `card` (the card, the verifier's own node and a bystander X) → `serve` → `admit storage` → `admit lb` →
+//! `signers` → `feed` → X's `MK` rotation (SIGHUP) → `feed --expect-node X` → `admit lb --new-key` →
+//! `feed --expect-node <card>`.
 //!
 //! - ALLOW: every line is one JSON object; each admission's files load as a peer loads them (the leaf chains to the
 //!   `--trust-out` bundle, the decision verifies under the `signers` file's member and is bound to the leaf, the key is
 //!   the leaf's, 0600); the storage identity reads the verifier's feed through the real `FeedClient` (a `storage` leaf
 //!   is a feed reader of a development verifier), and before the re-admission the feed revokes neither decision.
+//! - The feed oracle (`feed`, the card's `MK` reading the feed through the same `FeedClient`, the publication record the
+//!   row's kit keeps because the verifier writes no log line): before the rotation it reads the feed with no entry for
+//!   X; after X's key epoch goes 1 → 2 in `--associations` and a SIGHUP, `--expect-node X` sees X's `Node` entry below
+//!   key epoch 2 (exit 0), the same entry the storage reader applied, and both roles' decisions still verify (the
+//!   bystander's entry revokes neither). After `admit lb --new-key`, `--expect-node <card>` sees the `Service` entry for
+//!   (card, lb) below the new generation, the same entry the storage reader applied, no earlier than `t_send_ns`.
 //! - DENY: the re-admission of the lb with a new key (`admit --new-key`) makes the verifier publish a `Service` entry
 //!   for (card, lb) below the new generation; the running `FeedClient` applies it and its view refuses the old lb decision
-//!   with `ID_ADMISSION_REVOKED`.
+//!   with `ID_ADMISSION_REVOKED`. `feed` is no false oracle: an expectation the feed never meets (the verifier's own
+//!   node) ends at the timeout with exit 3 and `"seen": false` after a completed read, and a card the verifier does not
+//!   associate reads nothing (exit 3, `"restart_read": false`).
 //! - PRESERVE: the new lb decision and the storage decision still verify through the same view.
 //! - The tool's own interlock: a second `admit lb` without `--new-key` is refused (it would revoke the live lb), as is
 //!   `--new-key` before any lb admission; neither leaves a file behind.
@@ -62,6 +71,10 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 /// The card (its lb and storage) and the verifier's own node: two associated cards, as on fsp01-bf3.
 const CARD: [u8; 16] = [0x21; 16];
 const HOST: [u8; 16] = [0x11; 16];
+/// The bystander whose `MK` rotation is the ALLOW publication (associated, never admitted), and a card the verifier does
+/// not associate.
+const BYSTANDER: [u8; 16] = [0x31; 16];
+const STRANGER: [u8; 16] = [0x41; 16];
 /// The storage key's name in its key store (the feed client signs its TLS handshake through it).
 const STORAGE_KEY: &str = "storage-service";
 
@@ -230,6 +243,82 @@ impl Tool {
         assert!(o.stdout.is_empty(), "{}", o.stdout);
         o.stderr
     }
+
+    /// `feed`: its exit code and its one JSON line (on stdout at exit 0 and at exit 3), the shape the row's kit records.
+    fn feed(&self, args: &[&str]) -> (Option<i32>, Value) {
+        let o = self.run(args);
+        assert!(
+            matches!(o.code, Some(0 | 3)),
+            "feed {args:?}: exit {:?}: {}",
+            o.code,
+            o.stderr
+        );
+        let lines: Vec<&str> = o.stdout.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "feed {args:?}: one line, got {:?}",
+            o.stdout
+        );
+        let v: Value = serde_json::from_str(lines[0]).unwrap();
+        for k in [
+            "card",
+            "verifier_node",
+            "member_id",
+            "restart_read",
+            "feed_generation",
+            "last_applied_seq",
+            "entries",
+            "expect_node",
+            "seen",
+            "matched",
+            "t_start_ns",
+            "t_seen_ns",
+            "timeout_ms",
+        ] {
+            assert!(v.get(k).is_some(), "feed line has no {k}: {v}");
+        }
+        assert_eq!(
+            v["seen"] == true,
+            o.code == Some(0),
+            "exit 0 exactly when seen: {v}"
+        );
+        assert_eq!(v["t_seen_ns"].is_u64(), v["seen"] == true, "{v}");
+        for e in v["entries"].as_array().unwrap() {
+            for k in [
+                "id",
+                "kind",
+                "node",
+                "node_hex",
+                "role",
+                "role_name",
+                "qualifier",
+                "below_key_epoch",
+                "below_generation",
+                "admission_id",
+                "serial",
+                "reason",
+                "effective_generation",
+                "effective_from_ms",
+                "issued_by",
+            ] {
+                assert!(e.get(k).is_some(), "feed entry has no {k}: {e}");
+            }
+        }
+        (o.code, v)
+    }
+}
+
+/// The applied entries of a `feed` line whose ID is in its `matched` list.
+fn matched_entries(v: &Value) -> Vec<Value> {
+    let ids = v["matched"].as_array().unwrap();
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| ids.contains(&e["id"]))
+        .cloned()
+        .collect()
 }
 
 fn s(p: &Path) -> &str {
@@ -418,8 +507,13 @@ fn row47_provisioning_admits_both_roles_and_a_new_lb_key_revokes_the_old_lb_thro
     let r = tool.line(&["root", s(&root_dir)]);
     let td = r["trust_domain"].as_str().unwrap().to_owned();
     assert!(td.starts_with("dev-") && td.len() == 20, "{td}");
+    let bystander = NodeId::from_bytes(BYSTANDER).unwrap();
+    let stranger = NodeId::from_bytes(STRANGER).unwrap();
     let c = tool.line(&["card", s(&dir.join("card")), &card.to_text()]);
     let h = tool.line(&["card", s(&dir.join("host")), &host.to_text()]);
+    let x = tool.line(&["card", s(&dir.join("bystander")), &bystander.to_text()]);
+    // made like the others, never associated with the verifier
+    tool.line(&["card", s(&dir.join("stranger")), &stranger.to_text()]);
     assert_eq!(c["cluster_hex"], hex(&CARD));
     assert_eq!(c["node"], card.to_text());
     // a second root or card over an existing directory is refused
@@ -428,15 +522,16 @@ fn row47_provisioning_admits_both_roles_and_a_new_lb_key_revokes_the_old_lb_thro
 
     // the verifier, on loopback, with both cards associated from the tool's lines
     let assoc = dir.join("associations");
-    fs::write(
-        &assoc,
+    let assoc_text = |x_line: &str| {
         format!(
-            "# node fingerprint key_epoch\n{}\n{}\n",
+            "# node fingerprint key_epoch\n{}\n{}\n{x_line}\n",
             c["association"].as_str().unwrap(),
             h["association"].as_str().unwrap()
-        ),
-    )
-    .unwrap();
+        )
+    };
+    let x_assoc = x["association"].as_str().unwrap().to_owned();
+    assert!(x_assoc.ends_with(" 1"), "{x_assoc}");
+    fs::write(&assoc, assoc_text(&x_assoc)).unwrap();
     let run_file = dir.join("verifier.run");
     let vlog = dir.join("verifier.log");
     let mut verifier = Proc(
@@ -597,6 +692,108 @@ fn row47_provisioning_admits_both_roles_and_a_new_lb_key_revokes_the_old_lb_thro
     assert_eq!(through_feed(&lb1_id), Ok(()));
     assert_eq!(through_feed(&st_id), Ok(()));
 
+    // the feed oracle, read as the card's MK (`feed`)
+    let feed_args = |card_dir: &str, extra: &[&str]| -> Vec<String> {
+        let mut a: Vec<String> = [
+            "feed",
+            "--run-file",
+            s(&run_file),
+            "--root",
+            s(&root_dir),
+            "--card",
+            s(&dir.join(card_dir)),
+        ]
+        .iter()
+        .map(|x| (*x).to_owned())
+        .collect();
+        a.extend(extra.iter().map(|x| (*x).to_owned()));
+        a
+    };
+    let (code, before) = tool.feed(&args(&feed_args("card", &[])));
+    assert_eq!(code, Some(0), "{before}");
+    assert_eq!(before["restart_read"], true);
+    assert_eq!(before["card"], card.to_text());
+    assert_eq!(before["verifier_node"], host.to_text());
+    assert_eq!(before["member_id"], hex(&run.member_id));
+    assert!(
+        before["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["node"] != bystander.to_text()),
+        "an entry for X before its rotation: {before}"
+    );
+    // no false oracle: an expectation the feed never meets times out after a completed read (exit 3, seen false)
+    let (code, never_seen) = tool.feed(&args(&feed_args(
+        "card",
+        &["--expect-node", &host.to_text(), "--timeout-ms", "1500"],
+    )));
+    assert_eq!(code, Some(3), "{never_seen}");
+    assert_eq!(
+        (&never_seen["restart_read"], &never_seen["seen"]),
+        (&Value::Bool(true), &Value::Bool(false))
+    );
+    assert!(never_seen["t_seen_ns"].is_null() && never_seen["matched"] == serde_json::json!([]));
+    // DENY: a card the verifier does not associate reads nothing (its MK handshake is refused)
+    let (code, stranger_read) = tool.feed(&args(&feed_args("stranger", &["--timeout-ms", "1500"])));
+    assert_eq!(code, Some(3), "{stranger_read}");
+    assert_eq!(stranger_read["restart_read"], false, "{stranger_read}");
+    assert!(
+        stranger_read["feed_generation"].is_null()
+            && stranger_read["entries"] == serde_json::json!([])
+    );
+
+    // ALLOW: X's MK key epoch 1 -> 2 (same fingerprint) and a SIGHUP, the row's A step; the verifier appends a Node entry
+    let x_rotated = format!("{} 2", x_assoc.strip_suffix(" 1").unwrap());
+    fs::write(&assoc, assoc_text(&x_rotated)).unwrap();
+    let hup = Command::new("kill")
+        .args(["-HUP", &verifier.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(hup.success(), "harness: kill -HUP (NO DATA)");
+    let (code, allow) = tool.feed(&args(&feed_args(
+        "card",
+        &[
+            "--expect-node",
+            &bystander.to_text(),
+            "--timeout-ms",
+            "10000",
+        ],
+    )));
+    assert_eq!(
+        code,
+        Some(0),
+        "X's entry never appeared: {allow}\n{}",
+        tail(&vlog)
+    );
+    assert_eq!(allow["expect_node"], bystander.to_text());
+    let xs = matched_entries(&allow);
+    assert_eq!(xs.len(), 1, "{allow}");
+    assert_eq!(xs[0]["kind"], "node");
+    assert_eq!(xs[0]["node"], bystander.to_text());
+    assert_eq!(xs[0]["node_hex"], hex(&BYSTANDER));
+    assert_eq!(xs[0]["below_key_epoch"], 2);
+    assert_eq!(xs[0]["issued_by"], hex(&run.member_id));
+    let t_seen = allow["t_seen_ns"].as_u64().unwrap();
+    assert!(t_seen >= allow["t_start_ns"].as_u64().unwrap(), "{allow}");
+    // the same entry the storage reader applied (its own session, its own key)
+    let x_id = until(
+        Duration::from_secs(10),
+        "X's entry at the storage reader",
+        || {
+            feed.with_view(|v| {
+            v.entries()
+                .iter()
+                .find(|e| matches!(&e.subject, Subject::Node { node_id, .. } if *node_id == BYSTANDER))
+                .map(|e| hex(&e.id))
+        })
+        },
+    );
+    assert_eq!(xs[0]["id"], x_id);
+    // PRESERVE: the bystander's entry revokes neither of the card's decisions
+    assert_eq!(through_feed(&lb1_id), Ok(()));
+    assert_eq!(through_feed(&st_id), Ok(()));
+
     // DENY: the lb re-admitted with a new key (the row's D step)
     let lb2 = tool.line(&args(&admit("lb", "lb2", true)));
     assert_eq!(lb2["supersedes"], lb1["admission_id"]);
@@ -640,6 +837,40 @@ fn row47_provisioning_admits_both_roles_and_a_new_lb_key_revokes_the_old_lb_thro
         }
         other => panic!("no Service entry for the card's lb: {other:?}"),
     }
+    // the feed oracle sees the same supersede entry, read as the card's MK, no earlier than the request was sent
+    let (code, deny) = tool.feed(&args(&feed_args(
+        "card",
+        &["--expect-node", &card.to_text(), "--timeout-ms", "10000"],
+    )));
+    assert_eq!(code, Some(0), "the lb entry never appeared: {deny}");
+    let ns = matched_entries(&deny);
+    assert_eq!(ns.len(), 1, "{deny}");
+    assert_eq!(ns[0]["kind"], "service");
+    assert_eq!(ns[0]["node"], card.to_text());
+    assert_eq!(ns[0]["role"], u64::from(ServiceRole::Lb.code()));
+    assert_eq!(ns[0]["role_name"], "lb");
+    assert!(ns[0]["qualifier"].is_null());
+    let below = ns[0]["below_generation"].as_u64().unwrap();
+    assert!(below > g1 && below <= g2, "{below}");
+    let lb_entry_id = feed.with_view(|v| {
+        v.entries()
+            .iter()
+            .find(|e| matches!(&e.subject, Subject::Service { node_id, .. } if *node_id == CARD))
+            .map(|e| hex(&e.id))
+    });
+    assert_eq!(Some(ns[0]["id"].as_str().unwrap().to_owned()), lb_entry_id);
+    assert!(
+        deny["t_seen_ns"].as_u64().unwrap() >= lb2["t_send_ns"].as_u64().unwrap(),
+        "{deny} {lb2}"
+    );
+    // X's entry is still there: the feed only grows
+    assert!(
+        deny["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == x_id)
+    );
     // PRESERVE: the new lb decision and storage's still verify through the same view
     assert_eq!(through_feed(&lb2_id), Ok(()));
     assert_eq!(through_feed(&st_id), Ok(()));
