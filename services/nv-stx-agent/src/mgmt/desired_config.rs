@@ -95,6 +95,19 @@ fn fold_frames<'a>(
     Ok(last)
 }
 
+/// The applied generation `frames` hold, folded as the store's start-up fold does: the one `GET /v1/system/config`
+/// serves ([`NO_DESIRED_GENERATION`](nv_stx_mgmt_api::config::NO_DESIRED_GENERATION), 0, while none is applied). The
+/// core-upgrade plan's node-side config generation (`upgrade::sources`, row 26r3 attempt 5).
+///
+/// # Errors
+/// A static reason when the `0x8081` history is damaged.
+pub(crate) fn applied_generation(frames: &[Frame]) -> Result<u64, &'static str> {
+    Ok(fold_frames(frames.iter())?
+        .map_or(nv_stx_mgmt_api::config::NO_DESIRED_GENERATION.get(), |a| {
+            a.generation
+        }))
+}
+
 /// The wire view of a checked document.
 pub(crate) fn document_view(d: &DesiredDocument) -> DesiredDocumentView {
     DesiredDocumentView {
