@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "65543, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 458784, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
+        tags = "65543, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 458783, 458784, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -702,6 +702,9 @@ pub mod audit_details {
         /// 0x0007001D `mgt.system.ingress_group_updated` (SEAM-17; S5.8 slice 2).
         #[prost(message, tag = "458781")]
         MgtSystemIngressGroupUpdated(super::MgtSystemIngressGroupUpdated),
+        /// 0x0007001F `mgt.devmode.test_clock_frontier_discarded` (SEAM-17; test-clock slice (a)).
+        #[prost(message, tag = "458783")]
+        MgtDevmodeTestClockFrontierDiscarded(super::MgtDevmodeTestClockFrontierDiscarded),
         /// 0x00070020 `mgt.tenant.created` (SEAM-17; S3.6 slice 1a).
         #[prost(message, tag = "458784")]
         MgtTenantCreated(super::MgtTenantCreated),
@@ -1184,6 +1187,19 @@ pub struct MgtSystemRoleBindingCreated {
     /// The binding's expiry, Unix ns on trusted time; 0: none.
     #[prost(uint64, tag = "5")]
     pub not_after_ns: u64,
+}
+
+/// `MgtDevmodeTestClockFrontierDiscarded` (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4): a
+/// production re-entry discarded the stored test-clock TimeFrontier, committed by CP-019 in the discard's own transaction
+/// (T2). The generation and the node only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtDevmodeTestClockFrontierDiscarded {
+    /// The discarded frontier's generation, at least 1.
+    #[prost(uint64, tag = "1")]
+    pub generation: u64,
+    /// 16 B: the node whose storage discarded it, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node: Vec<u8>,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
