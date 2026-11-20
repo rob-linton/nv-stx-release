@@ -156,6 +156,9 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
             ("Unit".to_owned(), "Requires".to_owned()),
             ("Service".to_owned(), "UMask".to_owned()),
             ("Service".to_owned(), "MemorySwapMax".to_owned()),
+            // S0.9 task 4: the UCX process-global pins, equal to vendor-pins.toml process_env
+            // (tests/ucx_process_env_units.rs pins the values)
+            ("Service".to_owned(), "Environment".to_owned()),
         ])
         .collect();
     for (s, k, v) in &unit {
