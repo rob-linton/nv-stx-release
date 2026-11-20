@@ -2184,6 +2184,85 @@ fn q162_c2_the_start_shrink_waits_for_the_replay_and_every_place() {
     );
 }
 
+/// q163 review M1 (XO 20 Nov 2026, DENY): X restarts over its entry that lists B; its start replay gives up on the
+/// earlier process's answered PUT into B and keeps it unpublished for a later start (`GivenUp`), then finishes. The
+/// start shrink must keep B listed while that kept ack exists (its only copy is on X). X then lists bucket C for a new
+/// one-sync PUT and goes silent; Y releases the listing X after T (q163) and must still refuse B, the kept ack's bucket.
+/// With `settled` blind to `GivenUp` the shrink empties the list, the release leaves only C listed, and Y serves B at
+/// its prior version.
+#[test]
+fn q163_m1_a_kept_given_up_ack_keeps_its_bucket_listed_through_the_shrink_and_the_release() {
+    use super::bench_ack::{BenchAck, cross_node_barrier, object_meta_gate};
+    let (x, y) = (id(0x51), id(0x52));
+    let (b, c) = (bucket_of(0x42), bucket_of(0x43));
+    let map = Arc::new(Map::default());
+    let earlier = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 3,
+        protocol: MEMBERSHIP_PROTOCOL,
+        windowless_acks: true,
+        pending_buckets: vec![b.as_bytes().to_vec()],
+        ..declared(0x51)
+    };
+    *map.record.lock().unwrap() = Some((record(vec![earlier, declared(0x52)]), 4));
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    // the start replay gave up on the earlier process's answered PUT into B: kept for a later start
+    let given = Arc::new(super::bench_replay::GivenUp::default());
+    given.note(
+        b,
+        &nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap(),
+        nv_stx_types::id::CommitId::from_bytes([0xC9; 16]).unwrap(),
+        nv_stx_types::id::InternalGenerationId::from_bytes([0x07; 16]).unwrap(),
+        None,
+    );
+    ack.set_given_up(Arc::clone(&given));
+    let (xa, xl, xj) = listing_node(&map, x, 9, ack);
+    let xr = GenRows::at(5);
+    map.now_ms.store(0, Ordering::SeqCst);
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    xa.mark_replayed();
+    let _ = renew_and_join(&xl, &xr, Some(&xj));
+    assert_eq!(
+        own_of(&map, x).pending_buckets,
+        vec![b.as_bytes().to_vec()],
+        "DENY: the shrink emptied the list under a kept GivenUp ack"
+    );
+    let _held = xa.admit(c, b"k2").expect("X lists C and answers one-sync");
+    assert!(
+        own_of(&map, x)
+            .pending_buckets
+            .contains(&c.as_bytes().to_vec())
+    );
+    // X stops: its lease row is never renewed again; Y joins and releases the listing X after T
+    stale_row(&map, x);
+    let (ya, yl, yj) = listing_node(&map, y, 8, Arc::new(BenchAck::default()));
+    let yj = Join {
+        release_after: Duration::from_millis(super::membership::RELEASE_AFTER_MIN_MS),
+        ..yj
+    };
+    let yr = GenRows::at(1);
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    map.now_ms.store(
+        super::membership::RELEASE_AFTER_MIN_MS + 1,
+        Ordering::SeqCst,
+    );
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    assert_eq!(yl.releases().0, 1, "harness: Y released the listing X");
+    let _ = renew_and_join(&yl, &yr, Some(&yj));
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    assert!(
+        !cross_node_barrier(&ya, &scope, b),
+        "DENY after the release: Y serves B, where X keeps an unpublished ack"
+    );
+    assert!(
+        !cross_node_barrier(&ya, &scope, c),
+        "DENY after the release: C stays listed"
+    );
+}
+
 /// q162 C2 review H1 (RACE DENY, the SEAM-05 owner's condition 4): X restarts over its entry that lists B, settles, and
 /// its shrink pass reads `settled` a second time (after emptying its mirror); right after that read, before the shrink's
 /// CAS, a PUT into B is admitted. CP-019 answers `Listed` over the same revision the shrink then commits over, so that
