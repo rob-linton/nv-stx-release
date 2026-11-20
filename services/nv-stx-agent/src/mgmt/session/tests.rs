@@ -1162,9 +1162,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/membership/members/{node_id}/drain",
         "POST /v1/system/role-bindings",
         "POST /v1/tenants/{tenant_id}/plugin-installations",
-        "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         // S3.6 slice 2: the tenant user's create (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users",
+        "PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity",
         // S5.8 slice 2: the ingress group's write
         "PUT /v1/system/ingress-groups/{ingress_group_id}",
         "PUT /v1/system/membership/members/{node_id}",
