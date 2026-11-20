@@ -2984,6 +2984,65 @@
           "etag": { "type": "string" }
         }
       },
+      "TimePolicyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The cluster's trusted-time policy (SEAM-06 §3.15.2, the TimePolicy 0x0F record): its sources and the evaluator's bounds by their SEAM-06 names, kinds and hardening as lowercase names. generation is the TimePolicyGeneration as a decimal string; the ETag is \"r<generation>\"",
+        "required": ["generation", "sources", "min_agreeing_sources", "max_uncertainty_ms", "drift_bound_ppm", "sample_interval_ms", "evidence_max_age_ms", "max_forward_step_ms", "rollback_tolerance_ms", "max_peer_disagreement_ms", "block_view_max_age_ms", "hardening"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "sources": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9._-]{1,64}$" },
+                  "kind": { "type": "string", "enum": ["nts", "development_test_clock"] },
+                  "endpoint_ref": { "type": "string", "maxLength": 255 },
+                  "trust_anchor_ref": { "type": "string", "maxLength": 255 }
+                }
+              } },
+          "min_agreeing_sources": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "max_uncertainty_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
+          "drift_bound_ppm": { "type": "integer", "minimum": 1, "maximum": 1000 },
+          "sample_interval_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000 },
+          "evidence_max_age_ms": { "type": "integer", "minimum": 1000, "maximum": 86400000 },
+          "max_forward_step_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "rollback_tolerance_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+          "max_peer_disagreement_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "block_view_max_age_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "hardening": { "type": "string", "enum": ["baseline", "strict"] }
+        }
+      },
+      "TimePolicyPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/time-policy (SEAM-06 §3.15.5): the whole policy as GET emits it without the server-owned generation. Decoded strictly: every field is required (nothing is reset to a default silently), and an unknown or duplicate key, a wrong type or a value outside its SEAM-06 §3.15.2 bound is 422 MGT_FIELD_INVALID. The product bar (the XO's ruling of 10 November 2026) is checked by storage: every source nts, min_agreeing_sources at least 2, at least two independent operators (the last two DNS labels of each endpoint_ref host; an IP literal names none), and no operator holding min_agreeing_sources sources or more",
+        "required": ["sources", "min_agreeing_sources", "max_uncertainty_ms", "drift_bound_ppm", "sample_interval_ms", "evidence_max_age_ms", "max_forward_step_ms", "rollback_tolerance_ms", "max_peer_disagreement_ms", "block_view_max_age_ms", "hardening"],
+        "properties": {
+          "sources": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "kind", "endpoint_ref", "trust_anchor_ref"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9._-]{1,64}$" },
+                  "kind": { "type": "string", "enum": ["nts", "development_test_clock"] },
+                  "endpoint_ref": { "type": "string", "maxLength": 255 },
+                  "trust_anchor_ref": { "type": "string", "maxLength": 255 }
+                }
+              } },
+          "min_agreeing_sources": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "max_uncertainty_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
+          "drift_bound_ppm": { "type": "integer", "minimum": 1, "maximum": 1000 },
+          "sample_interval_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000 },
+          "evidence_max_age_ms": { "type": "integer", "minimum": 1000, "maximum": 86400000 },
+          "max_forward_step_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "rollback_tolerance_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+          "max_peer_disagreement_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "block_view_max_age_ms": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "hardening": { "type": "string", "enum": ["baseline", "strict"] }
+        }
+      },
       "IngressGroupNet": {
         "type": "object",
         "additionalProperties": false,

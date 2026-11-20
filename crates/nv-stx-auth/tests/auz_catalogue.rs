@@ -165,20 +165,30 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     id[15] = 0x01;
     assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
     // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant; (S5.8 slice 3, nv-stx7 SEAM-14
-    // ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) and the ingress-group read and (XO ruling 19 Nov,
-    // standing rule (a)) write; (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) and the tenant user's create:
-    // exactly these five
+    // ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) the ingress-group read and (XO ruling 19 Nov,
+    // standing rule (a)) write; (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) the tenant user's create; (SEAM-06
+    // §3.15.5, nv-stx7's ruling of 20 November 2026) and the time policy's read and change, exactly these seven
     const GRANT: &str = "mgmt:system.role_bindings.create";
     const USERS: &str = "mgmt:tenants.users.create";
     const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
     const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
+    const TP_READ: &str = "mgmt:system.time_policy.read";
+    const TP_UPDATE: &str = "mgmt:system.time_policy.update";
     let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
     assert_eq!(rust.name, "system.super-admin");
     assert_eq!(rust.scope_kind.as_str(), "system");
     assert!(rust.system_only);
     assert_eq!(
         rust.actions,
-        [LIMITS, GRANT, USERS, INGRESS_READ, INGRESS_WRITE]
+        [
+            LIMITS,
+            GRANT,
+            USERS,
+            INGRESS_READ,
+            INGRESS_WRITE,
+            TP_READ,
+            TP_UPDATE
+        ]
     );
     let roles = load("roles-builtin.v1.json");
     let row = roles["roles"]
@@ -192,7 +202,15 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     assert_eq!(row["system_only"], true);
     assert_eq!(
         row["actions"],
-        serde_json::json!([LIMITS, GRANT, USERS, INGRESS_READ, INGRESS_WRITE])
+        serde_json::json!([
+            LIMITS,
+            GRANT,
+            USERS,
+            INGRESS_READ,
+            INGRESS_WRITE,
+            TP_READ,
+            TP_UPDATE
+        ])
     );
     // every system.infrastructure-admin action is super-admin's too, so may_grant rule 6 lets a super administrator
     // grant that role (in both files)

@@ -3478,7 +3478,7 @@ pub(crate) async fn run(
     ));
     out.push((
         "s26_first_lock_meets_a_newer_write",
-        s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
+        Box::pin(s26_first_lock_meets_a_newer_write(auth, &a, bucket)).await,
     ));
     out.push((
         "s35_distinct_keys_share_one_outbox_head",
@@ -3589,7 +3589,7 @@ pub(crate) async fn run(
     #[cfg(feature = "bed-config-source")]
     out.push((
         "s32_bed_replay_reads",
-        s32_bed_replay_reads(auth, raw, bucket, &g1).await,
+        Box::pin(s32_bed_replay_reads(auth, raw, bucket, &g1)).await,
     ));
     // S42 (S6.23 J1): a joiner's window listing against DeleteBucket, the listing committed inside its transaction
     #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
@@ -4809,7 +4809,8 @@ async fn s45_member_methods_product(
         );
     }
     let before = infra_next_seq(raw).await?;
-    let result = async {
+    // boxed (clippy large_futures): 16408 bytes after the scope gained the TimePolicyWrite slot (SEAM-06 §3.15.5)
+    let result = Box::pin(async {
         let fa = TikvAuthority::new(raw.clone());
         fa.install_member_fence(fnode, 0);
         let instance = run_bytes(0x47)?;
@@ -5005,7 +5006,7 @@ async fn s45_member_methods_product(
             Some(m) if m.outcome == MarkerOutcome::Abandoned as i32 => Ok(()),
             m => Err(format!("the withdraw's marker: {m:?}")),
         }
-    }
+    })
     .await;
     raw_write(raw, rkey, None).await?;
     raw_write(raw, lkey, None).await?;

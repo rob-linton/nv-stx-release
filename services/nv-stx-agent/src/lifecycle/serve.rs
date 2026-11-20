@@ -1307,6 +1307,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             crate::devmode::test_clock::SccFrontiers::new(std::sync::Arc::clone(&storage_scc)
                 as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
         ));
+        // test clock (c): a development session's test-clock script, and its clear at production re-entry, through
+        // storage
+        dev.set_test_clock_scripts(std::sync::Arc::new(
+            crate::devmode::test_clock::SccScripts::new(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
+        ));
         // test clock (a2): with no storage role and no storage launch record, the requirement needs no storage call
         dev.set_storage_role(storage_role);
     }
