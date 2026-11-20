@@ -621,12 +621,28 @@ impl UploadClient<'_> {
         idempotency_key: Option<&str>,
         body_len: Option<usize>,
     ) -> Result<String, RequestError> {
-        let key = idempotency_key.map(idempotency).transpose()?;
         let tag = generation.map(|g| format!("\"{g}\""));
+        self.route_head_tagged(method, path, tag.as_deref(), idempotency_key, body_len)
+    }
+
+    /// [`Self::route_head`] with the `If-Match` value given whole, quotes included (S2.19 slice 9: an installation's
+    /// revision ETag `"r<n>"`, [`crate::meta::Revision::etag`]).
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn route_head_tagged(
+        &self,
+        method: crate::route::Method,
+        path: &str,
+        if_match: Option<&str>,
+        idempotency_key: Option<&str>,
+        body_len: Option<usize>,
+    ) -> Result<String, RequestError> {
+        let key = idempotency_key.map(idempotency).transpose()?;
         let len = body_len.map(|n| n.to_string());
         let mut headers = Vec::with_capacity(4);
-        if let Some(t) = &tag {
-            headers.push(("If-Match", t.as_str()));
+        if let Some(t) = if_match {
+            headers.push(("If-Match", t));
         }
         if let Some(k) = key {
             headers.push(("Idempotency-Key", k));

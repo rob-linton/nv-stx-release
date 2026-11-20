@@ -1080,6 +1080,21 @@ fn tenant_target(
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("checkpoint_id", c.to_text())))
         }
+        // (q143 PR 3) the bucket-integrity rows keep the chain [tenant, namespace] and ride `{bucket_id}` as field 6 (their
+        // handler reads the bucket from field 6, not from a bucket scope): a text that is no BucketId is the concealed
+        // not-found here, and a bucket of another namespace is CP-019's (concealed in its read). Placed before the
+        // generic bucket route below, which it shares its path parameters with, and told apart by the row's template
+        [("namespace_id", ns), ("bucket_id", b)]
+            if input
+                .row
+                .path_template
+                .ends_with("/buckets/{bucket_id}/integrity") =>
+        {
+            let chain = namespace_chain(ns)?;
+            let b = nv_stx_types::id::BucketId::parse_text(b)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("bucket_id", b.to_text())))
+        }
         [("namespace_id", ns), ("bucket_id", bk)] => (bucket_chain(ns, bk)?, None),
         // (S2.7 task 3 slice 3) a plugin binding's route: the chain [tenant, namespace, bucket], and the binding as
         // path parameter plugin_binding_id in its canonical text, looked up only under that bucket (CP-019); a

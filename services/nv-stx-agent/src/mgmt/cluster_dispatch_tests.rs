@@ -2252,6 +2252,93 @@ fn s419b_an_audited_get_is_relayed_as_a_read_and_an_audited_mutation_needs_its_k
     assert_eq!(*h.calls.lock().unwrap(), 1);
 }
 
+/// q143 PR 3: the bucket-integrity rows. ALLOW: a PUT dispatch carries the namespace chain, `bucket_id` as field 6 (its
+/// canonical text), the If-Match revision and field 9; the GET carries the same target and neither. DENY, nothing
+/// built: a PUT without If-Match (428) or without a key, and a `bucket_id` that is no BucketId (the concealed
+/// not-found, as a policy of another namespace).
+#[test]
+fn q143_the_bucket_integrity_rows_carry_the_bucket_as_field_6() {
+    let b = nv_stx_types::id::BucketId::from_bytes([0x30; 16])
+        .unwrap()
+        .to_text();
+    let path: &'static str = Box::leak(
+        format!("/v1/namespaces/ns_01h00000000000000000000035/buckets/{b}/integrity")
+            .into_boxed_str(),
+    );
+    let (put_row, p) = nv_stx_mgmt_api::route::resolve("PUT", path).unwrap();
+    assert_eq!(put_row.operation.0, "namespaces.buckets.integrity.update");
+    assert_eq!(put_row.audit_code, Some(125));
+    let body = br#"{"require_whole_sha256":true}"#;
+    let put = |if_match, key| RouteInput {
+        row: put_row,
+        path,
+        params: &p,
+        if_match,
+        idempotency_key: key,
+        body,
+        query: None,
+    };
+    let o = outer_request(
+        &session(),
+        &put(Ok(Some("\"r4\"")), Ok(Some(KEY))),
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(o.operation, "namespaces.buckets.integrity.update");
+    assert_eq!(o.target_chain.len(), 2);
+    assert_eq!(o.path_param("bucket_id"), Some(b.as_str()));
+    assert_eq!(o.path_params.len(), 1);
+    assert_eq!(o.if_match, Some(4));
+    assert!(o.idempotency.is_some());
+    assert_eq!(o.principal_state_generation, PSG);
+    assert!(dispatch::check_request(&o).is_ok());
+    assert_eq!(
+        outer_request(&session(), &put(Ok(None), Ok(Some(KEY))), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+    assert_eq!(
+        outer_request(&session(), &put(Ok(Some("\"r4\"")), Ok(None)), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    let (get_row, gp) = nv_stx_mgmt_api::route::resolve("GET", path).unwrap();
+    assert_eq!(get_row.operation.0, "namespaces.buckets.integrity.get");
+    let g = outer_request(
+        &session(),
+        &RouteInput {
+            row: get_row,
+            path,
+            params: &gp,
+            if_match: Ok(Some("\"r4\"")),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"",
+            query: None,
+        },
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert_eq!((g.if_match, g.idempotency.as_ref()), (None, None));
+    assert_eq!(g.path_param("bucket_id"), Some(b.as_str()));
+    // a bucket_id text that names no BucketId: concealed, nothing built
+    let bad: &'static str =
+        "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_NOPE/integrity";
+    let (r, bp) = nv_stx_mgmt_api::route::resolve("PUT", bad).unwrap();
+    let i = RouteInput {
+        row: r,
+        path: bad,
+        params: &bp,
+        if_match: Ok(Some("\"r4\"")),
+        idempotency_key: Ok(Some(KEY)),
+        body,
+        query: None,
+    };
+    assert_eq!(
+        outer_request(&session(), &i, &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+}
+
 /// S6.23 M9-2: the system membership routes.
 const MEMBERSHIP: &str = "/v1/system/membership";
 
