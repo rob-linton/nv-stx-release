@@ -6,18 +6,25 @@
 //! binding's console delegate. It is [`super::upgrade`]'s plan, start and read without the drain, the restart and the
 //! reconnect: a native-dependency upgrade is `InstallRelease` only, its end `installed`, never activated.
 //!
+//! OQ-D0-17 (DEV-0 plan §10; WP-D1-02 follow-up, S2.2 anchor): a `data-service` takes the same path, the card's other
+//! served kind (storage admission, #2816). Its end is `activated`, the card's own record once the release is installed
+//! and the role's `RoleActivation` names it (SEAM-19 INV-DEP-21), and only that record makes the card `active`. Any
+//! other kind (`third-party-runtime`, `kms-service`, `management-service`, `profile`) is refused at create, because
+//! the card does not serve it there.
+//!
 //! 1. **Revalidate** (INV-CON-24) before the plan and before the start ([`refusal`]): the job's frozen fields (its action,
-//!    its one card, its `native-dependency` kind and digest), then the creator still holds `console:jobs.run`, the card
+//!    its one card, its served kind and digest), then the creator still holds `console:jobs.run`, the card
 //!    is registered and not revoked, and its binding still delegates `core_upgrade` ([`target_refusal_groups`]). A
 //!    refusal is `failed` with its code, and nothing is sent.
 //! 2. **Plan**: `POST S/service-upgrades` with exactly the card's strict `ServiceUpgradePlanRequest`,
-//!    `{"artifact_kind": "native-dependency", "staged_artifact_digest": <the job's digest>}`, under the derived
+//!    `{"artifact_kind": <the job's kind>, "staged_artifact_digest": <the job's digest>}`, under the derived
 //!    `Idempotency-Key` `service-upgrade-create`. The card's `201` `ServiceUpgradeView` is checked
 //!    ([`ServiceUpgradeView::check`], the target digest) and its `upgrade_id` (`op_…`) recorded, with the codes of any
 //!    `warnings` the answer carries (INV-CON-50: copied, never acknowledged).
 //! 3. **Start**: `POST S/service-upgrades/{upgrade_id}/start`, bodiless, under the key `service-upgrade-start`. The
 //!    `202` is never success on its own: the card is `installing` until its record says otherwise.
-//! 4. **Read**: `GET S/service-upgrades/{upgrade_id}` once a pass: `installed` → `active` (the card's own record, the
+//! 4. **Read**: `GET S/service-upgrades/{upgrade_id}` once a pass: `installed` (native-dependency) or `activated`
+//!    (data-service) → `active` (the card's own record, the
 //!    one way to `active`); `failed` → `failed` with the card's `detail_code` (a registered name, else
 //!    `ERR_UNKNOWN_CODE`); `installing` keeps the card `installing`; `planned` after a start was sent (the start never
 //!    reached the card) replays the start under its same key.
@@ -49,8 +56,18 @@ use super::{
 
 /// The job action (SEAM-23 §3.18.1 `JobAction`, snake case).
 pub(crate) const ACTION: &str = "service_upgrade";
-/// The one artifact kind a `service_upgrade` job takes (the card serves `S/service-upgrades` for it only).
-pub(crate) const KIND: ArtifactKind = ArtifactKind::NativeDependency;
+/// The artifact kinds a `service_upgrade` job takes: the ones the card serves on `S/service-upgrades` (SEAM-17 §3.12,
+/// the agent's `kind_refusal`). A `native-dependency` ends `installed`, a `data-service` `activated` (SEAM-19
+/// INV-DEP-21). OQ-D0-17 (DEV-0 plan §10), closed for `data-service`: a console job applies it, not only stages it.
+pub(crate) const KINDS: [ArtifactKind; 2] =
+    [ArtifactKind::NativeDependency, ArtifactKind::DataService];
+
+/// The job's frozen kind when it is one of [`KINDS`], else `None` (not this rollout's job).
+fn kind_of(s: &Snapshot) -> Option<ArtifactKind> {
+    KINDS
+        .into_iter()
+        .find(|k| k.as_str() == s.job.artifact_kind)
+}
 /// How often a connected card whose service-upgrade outcome is unknown is read again.
 pub(crate) const UNCERTAIN_RECHECK_MS: u64 = 30_000;
 
@@ -119,7 +136,7 @@ fn target(s: &Snapshot) -> Option<ArtifactDigest> {
 fn refusal(c: &Console, s: &Snapshot, node: &str) -> Option<ErrorCode> {
     let job = &s.job;
     // SEAM-23 INV-CON-24: the frozen action, kind, digest and card are the job's; anything else is not this job
-    if job.action != ACTION || job.artifact_kind != KIND.as_str() {
+    if job.action != ACTION || kind_of(s).is_none() {
         return Some(con::CON_ARTIFACT_UNVERIFIED);
     }
     if job.targets != [node] {
@@ -326,12 +343,13 @@ fn answer_view(
     r: &ChannelResponse,
     id: Option<&str>,
     target: ArtifactDigest,
+    kind: Option<ArtifactKind>,
 ) -> Option<(ServiceUpgradeView, Vec<String>)> {
     let v: ServiceUpgradeView = serde_json::from_slice(body(r)).ok()?;
-    // the view's `check` admits a data-service view too (SEAM-17; storage admission, the XO's q134); this rollout
-    // plans only its own kind, so a view of another kind is not this job's answer
+    // the view's `check` admits both served kinds, each with its own end (`installed` only for a native-dependency,
+    // `activated` only for a data-service); a view of a kind other than the job's frozen one is not this job's answer
     (v.check().is_ok()
-        && v.request.artifact_kind == KIND
+        && Some(v.request.artifact_kind) == kind
         && id.is_none_or(|id| v.upgrade_id.to_text() == id)
         && v.request.staged_artifact_digest == target)
         .then(|| {
@@ -349,7 +367,7 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
     }
     let target = target(s)?;
     let request = ServiceUpgradePlanRequest {
-        artifact_kind: KIND,
+        artifact_kind: kind_of(s)?,
         staged_artifact_digest: target,
     };
     let create = op(
@@ -365,7 +383,7 @@ async fn plan(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) -> Opt
             return None;
         }
     };
-    let Some((v, warnings)) = answer_view(&r, None, target) else {
+    let Some((v, warnings)) = answer_view(&r, None, target, kind_of(s)) else {
         uncertain(
             c,
             s,
@@ -418,7 +436,7 @@ async fn start(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, id: &
         other => return settle(c, s, node, true, other),
     };
     // a 2xx start whose answer breaks SEAM-17's rules may still have started the card: recorded sent, outcome unknown
-    let Some((v, warnings)) = answer_view(&r, Some(id), target) else {
+    let Some((v, warnings)) = answer_view(&r, Some(id), target, kind_of(s)) else {
         return uncertain(
             c,
             s,
@@ -484,7 +502,7 @@ async fn read(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, id: &s
             );
         }
     };
-    let Some((v, _)) = answer_view(&r, Some(id), target) else {
+    let Some((v, _)) = answer_view(&r, Some(id), target, kind_of(s)) else {
         return uncertain(c, s, node, None, "the card's view breaks SEAM-17's rules");
     };
     if !apply(c, s, node, &v) {
@@ -528,14 +546,24 @@ fn apply(c: &Console, s: &Snapshot, node: &str, v: &ServiceUpgradeView) -> bool 
             );
         }
         ServiceUpgradeState::Activated => {
-            // a native-dependency is never activated: `answer_view` admits only this job's kind, and SEAM-17's
-            // `check` refuses `activated` for it, so a card that reports it anyway is not trusted
-            uncertain(
+            // SEAM-23 INV-CON-22: a data-service is active only from the card's own `activated` record (its release
+            // installed and the role's `RoleActivation` naming it). `answer_view` admits only the job's frozen kind, and
+            // the view's `check` (SEAM-17) refuses `activated` for any kind but `data-service`: never a native-dependency
+            tracing::info!(
+                f.deployment_job_id = %job.id,
+                f.node_id = %node,
+                f.upgrade_id = %id,
+                "console: the card activated the data service; the service upgrade is done"
+            );
+            transition(
                 c,
-                s,
+                &job.id,
                 node,
-                None,
-                "the card reports a native-dependency activated",
+                RolloutState::Active,
+                Move {
+                    disconnected: Some(None),
+                    ..Move::default()
+                },
             );
         }
         ServiceUpgradeState::Failed => {

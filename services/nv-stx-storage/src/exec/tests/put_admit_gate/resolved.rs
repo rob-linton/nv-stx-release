@@ -87,6 +87,8 @@ fn binding(n: u8, bucket: u8, release: [u8; 32], hooks: &[u32], required: bool) 
             .collect(),
         order: u32::from(n),
         settings: Some(br#"{"mode":"enforce"}"#.to_vec()),
+        output: None,
+        created_by: None,
     }
 }
 

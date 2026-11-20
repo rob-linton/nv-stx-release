@@ -41,6 +41,9 @@
 //! `serve` exists only with the feature `dev-host-verifier` (operator ruling q74 (c)), so this file is compiled only
 //! there: `cargo test -p nv-stx-verifier --features dev-host-verifier`, or ci's `--all-features` feature-package step.
 //! The default build's refusal is `tests/serve_refused_without_dev_host_verifier.rs`.
+//!
+//! S5.4 P4 (SEAM-13 INV-ID-47): `inv_id_47_a_platform_change_needs_a_fresh_device_admission`: only the node's latest
+//! device decision admits a service, and none from before a declared platform change.
 #![cfg(feature = "dev-host-verifier")]
 #![allow(
     clippy::unwrap_used,
@@ -426,7 +429,8 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
         // ALLOW (same server, after the refusals): another card is still admitted
         let again = call(&mut s, 7, &open(card.node_bytes())).await.unwrap();
         assert!(matches!(again, Message::Challenge(_)), "{again:?}");
-        let Message::Decision(_) = call(&mut s, 8, &bundle(&card, &again)).await.unwrap() else {
+        // (S5.4 P4, INV-ID-47) the card's latest device decision: only it admits a service below
+        let Message::Decision(d) = call(&mut s, 8, &bundle(&card, &again)).await.unwrap() else {
             panic!("expected the other card's decision");
         };
 
@@ -1348,5 +1352,159 @@ fn journalled_feed_survives_a_restart(flag: &str, name: &str) {
         assert_eq!(verify_in(&first).unwrap_err(), DecisionError::Revoked);
         // ALLOW: the decision that superseded it still verifies
         verify_in(&second).expect("the newer decision verifies after the restart");
+    });
+}
+
+/// S5.4 P4 (WP-D4-04 task 7; SEAM-13 INV-ID-47, the verifier half), on the real binary: only the node's latest device
+/// decision admits a service, and a declared platform change supersedes it before the next one exists. ALLOW: the
+/// card's agent is admitted for `storage` on device decision D1; a `Refresh` challenge alone declares no change, so D1
+/// still admits a new key. DENY: once fresh evidence for that `Refresh` challenge gives D2 (the purpose the agent chose
+/// does not matter), D1 admits no service (`ID_ADMISSION_EXPIRED`), a retry of the first request included; ALLOW: D2
+/// does. DENY: once the card's `MK` opens a `PostUpdate` challenge (a planned update), D2 admits nothing; ALLOW: the
+/// decision D3 on evidence for that challenge admits. The same for `Boot` (the agent's first challenge after every
+/// start): D3 is then refused and D4 admitted.
+#[test]
+fn inv_id_47_a_platform_change_needs_a_fresh_device_admission() {
+    let base = std::env::temp_dir().join(format!("nvstx-verifier-p4-47-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let _tmp = Tmp(base.clone());
+    let root = DevRoot::create(&base.join("dev-root"), IssueTime(now_s())).unwrap();
+    let card = Card::new(&base.join("card"), [0x21; 16]);
+    let host = Card::new(&base.join("host"), [0x11; 16]);
+    let assoc = base.join("associations");
+    fs::write(
+        &assoc,
+        format!(
+            "{} {} 1\n",
+            card.node.to_text(),
+            card.pin.fingerprint.display()
+        ),
+    )
+    .unwrap();
+    let run_file = base.join("serve.run");
+    let mut server = spawn_serve(&base, &host, &assoc, &run_file, "host");
+    let run = read_run_file(&run_file, &mut server);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let open_for = |purpose: u64| {
+            Message::OpenChallenge(OpenChallengeRequest {
+                node_id: card.node_bytes().to_vec(),
+                purpose,
+                formats_supported: vec![EvidenceFormat::DevelopmentNone.code()],
+            })
+        };
+        let mut s = connect(&run, &root, &card).await.unwrap();
+        let mut id = 0u64;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        // a device decision for a challenge of `purpose`
+        let decision = |m: Message| match m {
+            Message::Decision(d) => d.decision,
+            other => panic!("expected a device decision, got {other:?}"),
+        };
+        let challenge = call(&mut s, next(), &open_for(1)).await.unwrap();
+        let d1 = decision(
+            call(&mut s, next(), &bundle(&card, &challenge))
+                .await
+                .unwrap(),
+        );
+        let members = [MemberKey {
+            member_id: run.member_id,
+            public_key: &run.member_public,
+        }];
+        let device_ctx = VerifyContext {
+            trust_domain: &run.trust_domain,
+            cluster_id: *dev_cluster(&card.node).unwrap().as_bytes(),
+            audience: "svc-issuer",
+            expected_kind: DecisionKind::Device,
+            now_ms: now_s() * 1000,
+            member_keys: &members,
+            require_production: false,
+            is_revoked: &never_revoked,
+            presented_spki_sha256: None,
+        };
+        let device_id = verify_decision(&d1, &device_ctx)
+            .unwrap()
+            .decision
+            .common
+            .admission_id;
+        let mut a = connect_as(&run, &root, agent_leaf(&root, &card.node))
+            .await
+            .unwrap();
+        let st = ServiceRole::Storage;
+        let ask = |key: &ServiceKey, device: &[u8]| {
+            Message::ServiceAdmission(ServiceAdmissionRequest {
+                service_key: key.point(),
+                pop: key.pop(&run.trust_domain, &card.node, st, &device_id, 1),
+                role: u64::from(st.code()),
+                qualifier: String::new(),
+                device_decision: device.to_vec(),
+                config_generation: 1,
+            })
+        };
+        let admitted = |m: &Message| matches!(m, Message::ServiceDecision(_));
+        let k1 = ServiceKey::new();
+        // ALLOW: D1 admits the service
+        let r = call(&mut a, 1, &ask(&k1, &d1)).await.unwrap();
+        assert!(admitted(&r), "D1: {r:?}");
+        // ALLOW: a periodic refresh declares no platform change
+        let refresh = call(&mut s, next(), &open_for(3)).await.unwrap();
+        assert!(matches!(refresh, Message::Challenge(_)), "{refresh:?}");
+        let r = call(&mut a, 2, &ask(&ServiceKey::new(), &d1))
+            .await
+            .unwrap();
+        assert!(admitted(&r), "D1 after a refresh challenge: {r:?}");
+        // DENY: fresh evidence for the Refresh challenge gives D2, which supersedes D1 whatever the purpose; a retry of
+        // the first request included
+        let d2 = decision(
+            call(&mut s, next(), &bundle(&card, &refresh))
+                .await
+                .unwrap(),
+        );
+        let r = call(&mut a, 3, &ask(&ServiceKey::new(), &d1))
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&r), "ID_ADMISSION_EXPIRED", "D1 after D2");
+        let r = call(&mut a, 4, &ask(&k1, &d1)).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_ADMISSION_EXPIRED", "the retry");
+        // ALLOW: D2 admits
+        let r = call(&mut a, 5, &ask(&ServiceKey::new(), &d2))
+            .await
+            .unwrap();
+        assert!(admitted(&r), "D2: {r:?}");
+        // DENY: a planned update (PostUpdate) is declared: D2 admits nothing before the next decision exists
+        let update = call(&mut s, next(), &open_for(6)).await.unwrap();
+        assert!(matches!(update, Message::Challenge(_)), "{update:?}");
+        let r = call(&mut a, 6, &ask(&ServiceKey::new(), &d2))
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal_code(&r),
+            "ID_ADMISSION_EXPIRED",
+            "D2 after an update"
+        );
+        // ALLOW: fresh evidence for that challenge, D3, admits
+        let d3 = decision(call(&mut s, next(), &bundle(&card, &update)).await.unwrap());
+        let r = call(&mut a, 7, &ask(&ServiceKey::new(), &d3))
+            .await
+            .unwrap();
+        assert!(admitted(&r), "D3: {r:?}");
+        // DENY then ALLOW: a boot (the agent's first challenge after a start)
+        let boot = call(&mut s, next(), &open_for(2)).await.unwrap();
+        let r = call(&mut a, 8, &ask(&ServiceKey::new(), &d3))
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&r), "ID_ADMISSION_EXPIRED", "D3 after a boot");
+        let d4 = decision(call(&mut s, next(), &bundle(&card, &boot)).await.unwrap());
+        let r = call(&mut a, 9, &ask(&ServiceKey::new(), &d4))
+            .await
+            .unwrap();
+        assert!(admitted(&r), "D4: {r:?}");
     });
 }
