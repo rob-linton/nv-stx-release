@@ -57,13 +57,39 @@ impl LimitsScope {
     }
 }
 
+/// SEAM-21 §3.8.3 `apply_state` of a `/limits` view: whether the enforced record (the namespace's accepted grant)
+/// carries the configured document's terms into admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ApplyState {
+    /// The enforced record is in force for admission.
+    Applied,
+    /// Configured, not yet enforced. (S4.19 T3) Every view in this release: the grant and its namespace shards are
+    /// written enforced-first, but nothing charges namespace shards yet, so nothing is reported `applied`.
+    Pending,
+    /// The apply failed; reported, never silently reverted [ARCH] (PCFG §4 L95).
+    Failed,
+}
+
+impl ApplyState {
+    /// The JSON form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[cfg(feature = "json")]
 mod json {
     use std::collections::BTreeMap;
 
     use serde::Serialize;
 
-    use super::LimitsScope;
+    use super::{ApplyState, LimitsScope};
     use crate::bucket::etag;
     use crate::dims::{DimensionCode, DimensionRegistry, scope_rows};
     use crate::limits::LimitTerms;
@@ -81,7 +107,7 @@ mod json {
     struct View<'a> {
         scope: &'a str,
         configured_generation: String,
-        enforced_generation: &'a str,
+        enforced_generation: String,
         apply_state: &'a str,
         etag: String,
         dimensions: Vec<ViewEntry<'a>>,
@@ -92,9 +118,9 @@ mod json {
     /// entry per settable dimension of `scope` in code order, with its unit, whether `registry` enforces it, and its
     /// configured terms (`source` the scope's name) or the registry default (`"default"`).
     ///
-    /// SEAM-21 OD-ADM-10 (owner ruling, 13 November 2026): nothing is enforced from a tenant or namespace document until
-    /// task 3's envelope and grant exist, so `enforced_generation` is always `"0"` and `apply_state` always
-    /// `"pending"`, never `"applied"`.
+    /// SEAM-21 §3.8.3 (S4.19 T3): `enforced_generation` is the namespace's accepted grant's `grant_generation` as its
+    /// GrantInstance holds it (`"0"` when there is none, and always for a tenant, whose envelope this view does not
+    /// read), and `apply_state` is the caller's [`ApplyState`].
     ///
     /// # Errors
     /// `serde_json`'s, which these types never raise.
@@ -103,6 +129,8 @@ mod json {
         registry: &DimensionRegistry,
         generation: u64,
         configured: &BTreeMap<DimensionCode, LimitTerms>,
+        enforced_generation: Option<u64>,
+        apply_state: ApplyState,
     ) -> Result<Vec<u8>, serde_json::Error> {
         let dimensions = scope_rows(scope.scopes())
             .map(|r| {
@@ -121,8 +149,8 @@ mod json {
         serde_json::to_vec(&View {
             scope: scope.name(),
             configured_generation: generation.to_string(),
-            enforced_generation: "0",
-            apply_state: "pending",
+            enforced_generation: enforced_generation.unwrap_or(0).to_string(),
+            apply_state: apply_state.as_str(),
             etag: etag(generation),
             dimensions,
         })

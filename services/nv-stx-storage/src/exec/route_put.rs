@@ -908,6 +908,8 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) put_inspect: Option<super::pre_publish::PrePublishGate>,
     /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its commit; `None` runs none.
     pub(crate) part_ready: Option<super::pre_publish::PrePublishGate>,
+    /// S3.3 G6: a whole PUT's required earlier gates (`put.admit`, `put.inspect`) whose receipts its release needs.
+    pub(crate) prior: Vec<super::receipts::PriorGate>,
     /// S3.7 task 4b: where a whole PUT's `object.pre-publish` refusal goes as `ext.hook.denied` (the S1 writer); `None`
     /// hands none over. The refusal is the same either way.
     pub(crate) hook_audit: Option<std::sync::Arc<dyn super::hook_denied::DenialSink>>,
@@ -1150,6 +1152,7 @@ where
     put.set_pre_publish(a.pre_publish);
     put.set_put_inspect(a.put_inspect);
     put.set_part_ready(a.part_ready);
+    put.set_prior_gates(a.prior);
     put.set_hook_audit(a.hook_audit);
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)

@@ -600,3 +600,24 @@ fn s39_5b_the_requested_consumer_holds_the_trim_only_while_its_feed_runs() {
     assert_eq!(trim(&mem, &r, NOW), 1);
     assert_eq!(r.trim_held(), 0);
 }
+
+/// (S4.19 T3 follow-up, nv-stx8's condition 3) A namespace's `limits.changed` events are trimmed like any class no
+/// consumer holds (the trim is per partition and class-blind; the production pass walks every partition, 0 included):
+/// acked by the mandatory consumers and older than the window, they go; the metering consumer (no cursor row) never
+/// holds them; so the install's events cannot grow the outbox without bound.
+#[test]
+fn limits_changed_events_are_trimmed_and_never_held_by_the_metering_consumer() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=2 {
+        event_of(&mem, o, OLD, EventClass::LimitsChanged);
+    }
+    event_of(&mem, 3, NOW, EventClass::LimitsChanged);
+    cursor(&mem, SEALER, 3);
+    cursor(&mem, RECLAIM_CONSUMER, 3);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    // the event inside the window stays until it ages out
+    assert_eq!(retained(&mem), vec![3]);
+}

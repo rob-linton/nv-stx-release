@@ -558,3 +558,39 @@ fn s211_dev_profile_validates_and_parses_and_refuses_like_the_parser() {
         assert!(!parsed, "{name}: the parser accepted it");
     }
 }
+
+fn withdraw_fixture() -> Value {
+    with_action(
+        json!({"verb": "withdraw_release", "artifact": format!("sha256:{}", "ab".repeat(32))}),
+    )
+}
+
+/// `withdraw_release` in the schema: the parser's members, validates and parses, refuses what the parser refuses.
+#[test]
+fn s16_withdraw_release_schema_validates_and_refuses_like_the_parser() {
+    let s = schema();
+    let mut keys: Vec<String> = s["$defs"]["withdraw_release"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["artifact", "verb"]);
+    assert_eq!(both(&withdraw_fixture()), (Ok(()), true));
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut v = withdraw_fixture();
+    v["action"]["path"] = json!("/var/lib/nv-stx/releases-withdrawn");
+    cases.push(("path", v));
+    let mut v = withdraw_fixture();
+    v["action"]["artifact"] = json!(format!("sha256:{}", "AB".repeat(32)));
+    cases.push(("uppercase digest", v));
+    let mut v = withdraw_fixture();
+    v["action"].as_object_mut().unwrap().remove("artifact");
+    cases.push(("missing artifact", v));
+    for (name, v) in cases {
+        let (schema_ok, parsed) = both(&v);
+        assert!(schema_ok.is_err(), "{name}: the schema accepted it");
+        assert!(!parsed, "{name}: the parser accepted it");
+    }
+}

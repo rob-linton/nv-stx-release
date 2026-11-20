@@ -50,6 +50,10 @@ pub const OP_NAMESPACE_UPDATE: &str = "namespaces.limits.update";
 pub const OP_NAMESPACE_USAGE_GET: &str = "namespaces.usage.get";
 /// `GET /v1/tenants/{tenant_id}/usage` (S4.19 slice (c)): the sum of the tenant's namespaces'.
 pub const OP_TENANT_USAGE_GET: &str = "tenants.usage.get";
+/// (S4.19 T3 user grant) `GET /v1/tenants/{tenant_id}/users/{user_id}/limits`: the user's per-namespace grants.
+pub const OP_TENANT_USER_GET: &str = "tenants.users.limits.get";
+/// (S4.19 T3 user grant) `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits`: the user's grants in 1 to 64 namespaces.
+pub const OP_TENANT_USER_UPDATE: &str = "tenants.users.limits.update";
 
 /// The inner operations CP-019 serves for these routes (storage's allowlist rows for CP-023).
 const INNER_TENANT_GET: &str = "metadata.tenant_limits.get";
@@ -59,6 +63,9 @@ const INNER_NAMESPACE_UPDATE: &str = "metadata.namespace_limits.update";
 const INNER_TENANT_UPDATE: &str = "metadata.tenant_limits.update";
 const INNER_NAMESPACE_USAGE_GET: &str = "metadata.namespace_usage.get";
 const INNER_TENANT_USAGE_GET: &str = "metadata.tenant_usage.get";
+/// (S4.19 T3 user grant) storage's `scc_metadata::limits::user::OP_USER_LIMITS_{GET,UPDATE}`.
+const INNER_USER_GET: &str = "metadata.user_limits.get";
+const INNER_USER_UPDATE: &str = "metadata.user_limits.update";
 
 /// Whether `operation` is one of this module's routes.
 #[must_use]
@@ -71,6 +78,8 @@ pub fn serves(operation: &str) -> bool {
             | OP_NAMESPACE_UPDATE
             | OP_NAMESPACE_USAGE_GET
             | OP_TENANT_USAGE_GET
+            | OP_TENANT_USER_GET
+            | OP_TENANT_USER_UPDATE
     )
 }
 
@@ -148,12 +157,14 @@ pub(crate) fn caller_in(
 }
 
 /// The inner request: the dispatch's own request ID, chain, principal (field 4), idempotency binding (9), deadline and
-/// principal state generation (14) as the agent sent them (it compares 4, 9 and 14 byte for byte), no field 3.
+/// principal state generation (14) as the agent sent them (it compares 4, 9 and 14 byte for byte), no field 3; (S4.19 T3
+/// user grant) and the route's path parameters (field 6, the `user_id` of the user routes; empty for the others).
 fn inner(request: &DispatchRequest, operation: &str, if_match: Option<u64>) -> DispatchRequest {
     DispatchRequest {
         request_id: request.request_id.clone(),
         operation: operation.to_owned(),
         target_chain: request.target_chain.clone(),
+        path_params: request.path_params.clone(),
         principal: request.principal.clone(),
         if_match,
         idempotency: request.idempotency.clone(),
@@ -385,6 +396,90 @@ fn tenant_update(
     }
 }
 
+/// (S4.19 T3 user grant) `GET /v1/tenants/{tenant_id}/users/{user_id}/limits`: the home-tenant pre-check, then CP-019's
+/// view passed through (no ETag: each namespace's grant carries its own generation; its route revision is that + 1).
+/// CP-019 decides the caller (the tenant's root, or the user itself) and conceals an unknown or inactive user.
+fn user_get(
+    request: &DispatchRequest,
+    id: &[u8; 16],
+    forward: &dyn MetadataForward,
+) -> DispatchResponse {
+    let Some((tenant, None)) = target_of(&request.target_chain, false) else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    };
+    if let Err(code) = caller_in(request, &tenant) {
+        return refuse(code, id);
+    }
+    match forward.forward(&inner(request, INNER_USER_GET, None)) {
+        Forwarded::Answered(r) => r,
+        // a read wrote nothing whatever became of it: retry
+        Forwarded::NotSent | Forwarded::Unknown => refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id),
+    }
+}
+
+/// (S4.19 T3 user grant) `PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits`: as the tenant change
+/// ([`tenant_update`]), but for a principal of the target's own tenant (CP-019 then decides: the tenant's Active root
+/// only on this base, never the user itself) and with the T2 audit check: CP-019's 200 must carry this tenant's T2 head
+/// `AuditRef`, otherwise the answer is `ERR_OUTCOME_UNKNOWN`. One `If-Match` covers the whole body: the
+/// generation + 1 every changing entry's grant is at (`"r1"` for no grant yet).
+fn user_update(
+    request: &DispatchRequest,
+    id: &[u8; 16],
+    forward: &dyn MetadataForward,
+) -> DispatchResponse {
+    let Some((tenant, None)) = target_of(&request.target_chain, false) else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    };
+    // SEAM-14 INV-AUZ-34: who comes first, before the request's other fields are judged
+    if let Err(code) = caller_in(request, &tenant) {
+        tracing::info!(code = %code, "cp-023: user limits update refused by the pre-check");
+        return refuse(code, id);
+    }
+    let Some(fp) = request
+        .idempotency
+        .as_ref()
+        .and_then(dispatch::IdempotencyBinding::fingerprint)
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    };
+    if request.principal_state_generation == 0 {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    }
+    let Some(revision) = request.if_match else {
+        return refuse(err::ERR_PRECONDITION_REQUIRED, id);
+    };
+    // the route's revision is the generation + 1; "r0" names no state, so it can never match
+    let Some(generation) = revision.checked_sub(1) else {
+        return refuse(err::ERR_REVISION_CONFLICT, id);
+    };
+    match forward.forward(&inner(request, INNER_USER_UPDATE, Some(generation))) {
+        Forwarded::Answered(r) if r.status == 200 => {
+            // SEAM-17 INV-MGT-12: the request's T2 audit event, in this tenant's stream, committed with its record
+            if let Err(why) = dispatch::check_tenant_route_audit(&r, &tenant) {
+                tracing::error!(
+                    ?why,
+                    "cp-023: CP-019's user limits 200 has no T2 audit reference"
+                );
+                return unknown(id, &fp);
+            }
+            revised(r).unwrap_or_else(|| {
+                tracing::error!(
+                    "cp-023: CP-019's user limits 200 has no generation or no JSON body"
+                );
+                unknown(id, &fp)
+            })
+        }
+        // SEAM-20 INV-ERR-13: an unknown effect names the caller's own idempotency record, never CP-019's commit
+        Forwarded::Answered(r) if outcome_unknown(&r) => unknown(id, &fp),
+        Forwarded::Answered(r) => r,
+        Forwarded::NotSent => refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id),
+        Forwarded::Unknown => {
+            tracing::warn!("cp-023: user limits update forwarded with no answer");
+            unknown(id, &fp)
+        }
+    }
+}
+
 /// Handles one `/limits` route (module docs); `request.operation` is one [`serves`] names.
 pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
     let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
@@ -404,6 +499,9 @@ pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispat
         OP_TENANT_USAGE_GET => usage(request, &id, false, forward),
         // (S4.2-B) a super administrator's change, with its T2 audit event in the same commit (SEAM-17 INV-MGT-12)
         OP_TENANT_UPDATE => tenant_update(request, &id, forward),
+        // (S4.19 T3 user grant) a tenant user's per-namespace grants, read and changed (T2 audit, code 126)
+        OP_TENANT_USER_GET => user_get(request, &id, forward),
+        OP_TENANT_USER_UPDATE => user_update(request, &id, forward),
         _ => refuse(err::ERR_UNSUPPORTED, &id),
     }
 }

@@ -28,6 +28,10 @@
 //!   a release that dies on every first call is not relaunched for every request. A worker that has answered is
 //!   replaced at once when it fails, and the backoff starts again from [`RESTART_BACKOFF_MIN`] only once a worker has
 //!   answered.
+//! - **A retired release is never served again** ([`WorkerSupervisor::retire_release`]; the SEAM-19 ruling of
+//!   20 November 2026 on withdrawn plugin releases). The host retires a release when a dispatch finds it withdrawn:
+//!   the call in flight finishes with its own answer, then its worker is ended; every later call on that release is
+//!   refused `EXT_PROVIDER_UNAVAILABLE`, and no worker of it is launched again on this supervisor.
 //!
 //! One lock serialises dispatch to the worker: a worker serves one invocation at a time in this slice (the warm pool
 //! of §3.21 is later).
@@ -51,6 +55,7 @@
 //! and the caller's [`InvocationCharge`], with what the broker observed of it ([`LiveWorker::usage`]). A call with no
 //! charge, or on a key with no namespace or binding (a fixed development key), is not counted.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -314,6 +319,12 @@ pub struct WorkerSupervisor<L> {
     faults: Vec<FaultArm>,
     /// (WP-D2-04 task 7) The broker's plugin-work counters; `None`: nothing is counted (module docs).
     meters: Option<Arc<PluginMeters>>,
+    /// The release digests retired here ([`Self::retire_release`]): no call on a key of one starts, and a worker
+    /// serving one is ended once its call in flight returns. Its own lock, never held across a call, so retiring
+    /// never waits for a worker.
+    retired: Mutex<Vec<[u8; 32]>>,
+    /// Whether [`Self::retired`] holds any digest: the call path reads this flag alone until a release is retired.
+    any_retired: AtomicBool,
 }
 
 /// Whether `e` leaves the worker unusable: everything but a typed answer from the hook's author, the launcher's own
@@ -345,7 +356,44 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             #[cfg(feature = "dev-failpoints")]
             faults: Vec::new(),
             meters: None,
+            retired: Mutex::new(Vec::new()),
+            any_retired: AtomicBool::new(false),
         }
+    }
+
+    /// Retires release `digest` on this supervisor (the SEAM-19 ruling of 20 November 2026, nv-stx3, (ii): a withdrawn
+    /// release stops node-wide within one request). From now on:
+    /// - a call on a key of that release is refused `EXT_PROVIDER_UNAVAILABLE` before it reaches a worker, and no
+    ///   worker of it is launched again: a warm worker is never reused;
+    /// - a call already in flight on its worker finishes and returns its own answer; then the worker is ended (killed)
+    ///   before the supervisor's lock is released, and it is never asked again;
+    /// - an idle worker of it is ended now.
+    ///
+    /// Never blocks on a worker: it marks the release under its own lock, then ends the worker only when the dispatch
+    /// lock is free (no call in flight); a call in flight ends it itself, as it returns. Returns whether a worker was
+    /// ended here.
+    pub fn retire_release(&self, digest: &[u8; 32]) -> bool {
+        if let Ok(mut r) = self.retired.lock()
+            && !r.contains(digest)
+        {
+            r.push(*digest);
+        }
+        self.any_retired.store(true, Ordering::Release);
+        // idle: end it now; busy: the call in flight ends it as it returns (`serve`)
+        match self.state.try_lock() {
+            Ok(mut s) if s.key.is_some_and(|(k, _)| k.digest == *digest) && s.worker.is_some() => {
+                s.end_worker();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether release `digest` is retired here ([`Self::retire_release`]); a poisoned lock reads as retired (fail
+    /// closed).
+    fn is_retired(&self, digest: &[u8; 32]) -> bool {
+        self.any_retired.load(Ordering::Acquire)
+            && self.retired.lock().map_or(true, |r| r.contains(digest))
     }
 
     /// How many request contexts are live (S3.8; diagnostics and tests).
@@ -698,6 +746,14 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
             .state
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?;
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (ii)): a retired release is never served again, by a warm
+        // worker or a new one; its worker, if one is still up, is ended here
+        if self.is_retired(&key.digest) {
+            if s.key.is_some_and(|(k, _)| k.digest == key.digest) {
+                s.end_worker();
+            }
+            return Err(ExtError::ProviderUnavailable);
+        }
         // SEAM-16 INV-EXT-29: a worker serves one (binding, generation, release) and the settings it was launched
         // with; another key or other settings end it
         let want = (*key, config.digest());
@@ -778,6 +834,11 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 s.served = true;
                 s.backoff = RESTART_BACKOFF_MIN;
             }
+        }
+        // Rule (SEAM-19 ruling of 20 Nov 2026, nv-stx3, (ii)): retired while this call was in flight: the call keeps its
+        // answer, and the worker ends before the lock is released, so no later call reaches it
+        if self.is_retired(&key.digest) {
+            s.end_worker();
         }
         out
     }

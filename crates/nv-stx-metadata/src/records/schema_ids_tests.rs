@@ -31,6 +31,8 @@ const BODIES: &[(&str, u16)] = bodies![
     backup_policy::BackupPolicy,
     binding_state::BindingStateValue,
     bucket_limits::BucketLimitsDocument,
+    budget_grant::BudgetGrant,
+    budget_grant::GrantInstance,
     cluster_bootstrap::ClusterBootstrap,
     system_first_grant::SystemFirstGrant,
     system_root::SystemRoot,

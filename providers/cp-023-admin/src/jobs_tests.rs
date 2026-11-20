@@ -67,6 +67,7 @@ fn request(body: &str) -> DispatchRequest {
         if_match: None,
         development_epoch: 0,
         principal_state_generation: 7,
+        kms_admin: None,
         query: Vec::new(),
     }
 }

@@ -372,6 +372,7 @@ pub fn seed_bucket(m: &mut MemPolicyStore, s: &NamespaceScope, name: &str, id: u
             context: bucket_ctx(id).to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     );
     let k = PolicyStripeKey {

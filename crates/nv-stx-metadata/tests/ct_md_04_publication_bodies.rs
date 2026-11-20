@@ -955,6 +955,15 @@ fn schema_ids_match_the_generated_registry() {
             1u16,
             "TelemetryAssignment".to_string(),
         ),
+        // OQ-D0-17 (B) slices 2-4 docs: the infrastructure MetaRollLease body (meta-roll-lease.v1.proto), registered
+        // once §3.4.5/§3.6.11 carry its row, from its code constant
+        (
+            "infrastructure".to_string(),
+            0x25,
+            nv_stx_metadata::records::meta_roll_lease::META_ROLL_LEASE_SCHEMA_ID,
+            1u16,
+            "MetaRollLease".to_string(),
+        ),
         // S4.7 S1: the administrative RoleBinding body (role-binding.v1.proto), from its code constant
         (
             "administrative".to_string(),

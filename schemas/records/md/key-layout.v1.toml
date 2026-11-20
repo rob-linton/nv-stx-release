@@ -116,6 +116,7 @@ family = [
   { domain = "infrastructure", tag = 0x1E, name = "PowerDomain", tuple = ["power_domain_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x1F, name = "Dependency", tuple = ["dependency_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "infrastructure", tag = 0x20, name = "Instance", tuple = ["instance_id:id128"], shape = "plain", optional = false, schemas = [] },
+  { domain = "infrastructure", tag = 0x25, name = "MetaRollLease", tuple = [], shape = "plain", optional = false, schemas = [{ id = 0x034E, version = 1, file = "meta-roll-lease.v1.proto", message = "MetaRollLease" }] },
   { domain = "administrative", tag = 0x01, name = "TenantRecord", tuple = [], shape = "plain", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x02, name = "TenantNameIndex", tuple = ["name:esc"], shape = "plain", optional = false, schemas = [] },
   { domain = "administrative", tag = 0x03, name = "ProductRealm", tuple = ["realm_id:id128"], shape = "plain", optional = false, schemas = [] },
@@ -169,5 +170,4 @@ family = [
   { domain = "administrative", tag = 0x1A, name = "GapRecord", tuple = ["namespace_id:id128", "gap_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x1904, version = 1, file = "schemas/records/bil/gap-record.v1.proto", message = "GapRecord" }] },
   { domain = "administrative", tag = 0x1B, name = "UsageCorrection", tuple = ["namespace_id:id128", "interval_start_ms:u64", "correction_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x1907, version = 1, file = "schemas/records/bil/usage-correction.v1.proto", message = "UsageCorrection" }] },
   { domain = "administrative", tag = 0x2D, name = "SystemRoot", tuple = [], shape = "plain", optional = false, schemas = [] },
-  { domain = "infrastructure", tag = 0x25, name = "MetaRollLease", tuple = [], shape = "plain", optional = false, schemas = [] },
 ]
