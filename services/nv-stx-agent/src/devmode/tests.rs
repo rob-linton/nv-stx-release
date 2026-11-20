@@ -1180,8 +1180,44 @@ impl test_clock::FrontierSource for FakeFrontiers {
     }
 }
 
-/// A card disabled after one development cycle (`ProductionIneligible` at epoch 3), with `facts` set and a frontier
-/// source answering that the test clock was never used (no frontier).
+/// Test clock (c): storage's test-clock script operation as the re-entry reaches it: `answers` decides whether the clear
+/// is answered (storage held no script); the clears are counted. A set or get is never sent by the re-entry.
+struct FakeScripts {
+    answers: bool,
+    clears: AtomicU32,
+}
+
+impl FakeScripts {
+    fn new(answers: bool) -> Arc<Self> {
+        Arc::new(Self {
+            answers,
+            clears: AtomicU32::new(0),
+        })
+    }
+    fn clears(&self) -> u32 {
+        self.clears.load(Ordering::SeqCst)
+    }
+}
+
+impl test_clock::ScriptSink for FakeScripts {
+    fn set(
+        &self,
+        _: std::num::NonZeroU64,
+        _: &test_clock::ScriptSpec,
+    ) -> Result<test_clock::ScriptSpec, nv_stx_errors::ErrorCode> {
+        panic!("the re-entry never sets a script")
+    }
+    fn get(&self) -> Result<Option<test_clock::ScriptSpec>, nv_stx_errors::ErrorCode> {
+        panic!("the re-entry never reads a script")
+    }
+    fn clear(&self) -> Option<bool> {
+        self.clears.fetch_add(1, Ordering::SeqCst);
+        self.answers.then_some(false)
+    }
+}
+
+/// A card disabled after one development cycle (`ProductionIneligible` at epoch 3), with `facts` set, a frontier
+/// source answering that the test clock was never used (no frontier) and a script operation that answers the clear.
 fn disabled_card(tag: &str, facts: FakeFacts) -> (TmpDir, DevCard) {
     let d = tmp(tag);
     let c = dev_card(&d.0, true);
@@ -1190,6 +1226,7 @@ fn disabled_card(tag: &str, facts: FakeFacts) -> (TmpDir, DevCard) {
     c.dev.set_requalification_facts(Arc::new(facts));
     c.dev
         .set_test_clock_frontiers(FakeFrontiers::new(FrontierInspect::Absent, true));
+    c.dev.set_test_clock_scripts(FakeScripts::new(true));
     (d, c)
 }
 
@@ -1460,6 +1497,7 @@ fn an_interrupted_requalification_stays_ineligible_and_a_retry_after_restart_rea
     c.dev.set_requalification_facts(facts());
     c.dev
         .set_test_clock_frontiers(FakeFrontiers::new(FrontierInspect::Absent, true));
+    c.dev.set_test_clock_scripts(FakeScripts::new(true));
     assert_eq!(
         c.dev.requalify(ROOT, "re-entry"),
         Ok(state(NodeMode::Production, 3))
@@ -1480,9 +1518,30 @@ fn an_interrupted_requalification_stays_ineligible_and_a_retry_after_restart_rea
 /// A disabled card with every other requirement met (restored, MK-rotated, a fresh production admission at the rotated
 /// key epoch), and `frontiers` as storage's test-clock frontier.
 fn ready_card(tag: &str, frontiers: Arc<FakeFrontiers>) -> (TmpDir, DevCard) {
+    ready_card_with(tag, frontiers, |_| {})
+}
+
+/// [`ready_card`], with `during` run inside the development epoch (after the enable, before the disable), and a script
+/// operation that answers the clear.
+fn ready_card_with(
+    tag: &str,
+    frontiers: Arc<FakeFrontiers>,
+    during: impl FnOnce(&DevCard),
+) -> (TmpDir, DevCard) {
+    ready_card_scripts(tag, frontiers, FakeScripts::new(true), during)
+}
+
+/// [`ready_card_with`], with `scripts` as storage's test-clock script operation (test clock (c)).
+fn ready_card_scripts(
+    tag: &str,
+    frontiers: Arc<FakeFrontiers>,
+    scripts: Arc<FakeScripts>,
+    during: impl FnOnce(&DevCard),
+) -> (TmpDir, DevCard) {
     let d = tmp(tag);
     let c = dev_card(&d.0, true);
     c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    during(&c);
     c.dev.disable(ROOT, "done").unwrap();
     c.dev.set_requalification_facts(Arc::new(FakeFacts {
         packages: RESTORED,
@@ -1493,6 +1552,7 @@ fn ready_card(tag: &str, frontiers: Arc<FakeFrontiers>) -> (TmpDir, DevCard) {
         2
     );
     c.dev.set_test_clock_frontiers(frontiers);
+    c.dev.set_test_clock_scripts(scripts);
     (d, c)
 }
 
@@ -1617,4 +1677,193 @@ fn tclk_a_storage_down_or_no_source_is_pending_and_refused() {
         c.dev.requalify(ROOT, "re-entry"),
         refused_with(&["test_clock_frontiers_discarded"])
     );
+}
+
+// ---- Test-clock slice (c): production re-entry clears storage's test-clock script (nv-stx3's ruling (ii), REQUIRED)
+
+/// ALLOW: the re-entry clears storage's script once, after the frontier discard, and completes.
+#[test]
+fn tclk_c_the_reentry_clears_the_test_clock_script_and_completes() {
+    let f = FakeFrontiers::new(FrontierInspect::Absent, true);
+    let scripts = FakeScripts::new(true);
+    let (_d, c) = ready_card_scripts("tclk-c-clear", f, Arc::clone(&scripts), |_| {});
+    assert_eq!(scripts.clears(), 0, "the view never clears");
+    assert_eq!(reentry(&c.dev.view().unwrap()), first_four_met_and("met"));
+    assert_eq!(scripts.clears(), 0, "the view never clears");
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        Ok(state(NodeMode::Production, 3))
+    );
+    assert_eq!(scripts.clears(), 1);
+}
+
+/// DENY (fail closed, (a)'s rules): storage not answering the script clear, or no script operation at all, leaves the
+/// test-clock state pending: the re-entry is refused naming `test_clock_frontiers_discarded`, nothing is written and
+/// the node stays `ProductionIneligible`.
+#[test]
+fn tclk_c_no_answer_to_the_script_clear_refuses_the_reentry() {
+    let f = FakeFrontiers::new(FrontierInspect::Absent, true);
+    let scripts = FakeScripts::new(false);
+    let (_d, c) = ready_card_scripts("tclk-c-noclear", f, Arc::clone(&scripts), |_| {});
+    let modes = c.mode_frames();
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        refused_with(&["test_clock_frontiers_discarded"])
+    );
+    assert_eq!(scripts.clears(), 1);
+    assert_eq!(c.mode_frames(), modes, "no 0x8050 record written");
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    // no script operation wired at all: the same refusal
+    let d = tmp("tclk-c-nosink");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    c.dev.set_requalification_facts(Arc::new(FakeFacts {
+        packages: RESTORED,
+        decision: Some(decision(2)),
+    }));
+    assert_eq!(
+        c.dev.rotate_mk(ROOT, "dev exit").unwrap().key_epoch.get(),
+        2
+    );
+    c.dev
+        .set_test_clock_frontiers(FakeFrontiers::new(FrontierInspect::Absent, true));
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        refused_with(&["test_clock_frontiers_discarded"])
+    );
+}
+
+// ---- Test-clock slice (a2): the agent-only card (nv-stx3's SEAM-17/19 ruling on (a)'s M1): met with no storage call
+// only with no storage role AND no storage launch record in the host journal; anything else asks storage
+
+/// A storage `RoleActivation` (`0x0084`) record, as the storage launcher journals one before it launches storage.
+fn journal_storage_activation(c: &DevCard, state: nv_stx_config::role_activation::ActivationState) {
+    let record = nv_stx_config::role_activation::RoleActivation {
+        role: nv_stx_types::topology::ServiceRole::Storage,
+        artifact: nv_stx_types::artifact::ArtifactDigest::from_cbe([7; 32]),
+        generation: NonZeroU64::MIN,
+        state,
+    };
+    crate::mgmt::role_launch::append(&mut *c.journal.lock().unwrap(), &record).unwrap();
+}
+
+/// ALLOW (a2): an agent-only card (no storage role) whose host journal records no storage launch in this epoch (nor
+/// ever) meets `test_clock_frontiers_discarded` with no storage call: storage is not there (the source is down) and is
+/// never asked, by the view or the re-entry, and the re-entry reaches `Production`.
+#[test]
+fn tclk_a2_an_agent_only_card_without_a_storage_launch_meets_the_requirement_and_reenters() {
+    let f = FakeFrontiers::down();
+    let (_d, c) = ready_card("tclk-a2-agent-only", Arc::clone(&f));
+    c.dev.set_storage_role(false);
+    assert_eq!(reentry(&c.dev.view().unwrap()), first_four_met_and("met"));
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        Ok(state(NodeMode::Production, 3))
+    );
+    assert!(f.calls().is_empty(), "no storage call: {:?}", f.calls());
+    let v = c.dev.view().unwrap();
+    assert!(v.production_eligible);
+    assert_eq!(reentry(&v), first_four_met_and("met"));
+}
+
+/// DENY (a2; (a)'s behaviour kept): with the storage role present, or the role never set (read as present), and storage
+/// unreachable, the requirement is pending and the re-entry is refused naming it; storage was asked.
+#[test]
+fn tclk_a2_a_storage_role_with_storage_unreachable_is_pending_and_refused() {
+    for role in [Some(true), None] {
+        let f = FakeFrontiers::down();
+        let (_d, c) = ready_card(&format!("tclk-a2-role-{role:?}"), Arc::clone(&f));
+        if let Some(r) = role {
+            c.dev.set_storage_role(r);
+        }
+        assert_eq!(
+            reentry(&c.dev.view().unwrap()),
+            first_four_met_and("pending"),
+            "{role:?}"
+        );
+        let modes = c.mode_frames();
+        assert_eq!(
+            c.dev.requalify(ROOT, "re-entry"),
+            refused_with(&["test_clock_frontiers_discarded"]),
+            "{role:?}"
+        );
+        assert_eq!(f.calls(), ["inspect", "inspect"], "{role:?}: storage asked");
+        assert_eq!(c.mode_frames(), modes, "no 0x8050 record written");
+    }
+}
+
+/// DENY (a2): storage was launched in this development epoch (its `RoleActivation` record journalled inside the
+/// epoch) and the storage role was removed afterwards (node configuration is local and editable): the record keeps the
+/// requirement on the storage path, so with storage unreachable it is pending and the re-entry is refused.
+#[test]
+fn tclk_a2_a_storage_role_removed_after_a_launch_this_epoch_is_pending_and_refused() {
+    use nv_stx_config::role_activation::ActivationState;
+    for (i, st) in [ActivationState::Active, ActivationState::Activating]
+        .into_iter()
+        .enumerate()
+    {
+        let f = FakeFrontiers::down();
+        let (_d, c) = ready_card_with(&format!("tclk-a2-removed-{i}"), Arc::clone(&f), |c| {
+            journal_storage_activation(c, st);
+        });
+        c.dev.set_storage_role(false);
+        assert_eq!(
+            reentry(&c.dev.view().unwrap()),
+            first_four_met_and("pending"),
+            "{st:?}"
+        );
+        assert_eq!(
+            c.dev.requalify(ROOT, "re-entry"),
+            refused_with(&["test_clock_frontiers_discarded"]),
+            "{st:?}"
+        );
+        assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+        assert_eq!(f.calls(), ["inspect", "inspect"], "{st:?}: storage asked");
+    }
+}
+
+/// DENY (a2): a storage launch record that cannot be read (an undecodable `0x0084` payload) proves nothing: with no
+/// storage role and storage unreachable, the requirement is pending and the re-entry is refused.
+#[test]
+fn tclk_a2_an_unreadable_launch_record_is_pending_and_refused() {
+    use nv_stx_config::role_activation::{PAYLOAD_VERSION, RECORD_TYPE};
+    let f = FakeFrontiers::down();
+    let (_d, c) = ready_card_with("tclk-a2-unreadable", Arc::clone(&f), |c| {
+        c.journal
+            .lock()
+            .unwrap()
+            .append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, vec![0xff])])
+            .unwrap();
+    });
+    c.dev.set_storage_role(false);
+    assert_eq!(
+        reentry(&c.dev.view().unwrap()),
+        first_four_met_and("pending")
+    );
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        refused_with(&["test_clock_frontiers_discarded"])
+    );
+    assert_eq!(f.calls(), ["inspect", "inspect"], "storage asked");
+}
+
+/// DENY (a2, pilot review HIGH): a bed build always counts as the storage role, so `test_clock_frontiers_discarded`
+/// never takes the agent-only shortcut there. Bed storage is started outside the helper (no RoleActivation record), and
+/// the bed is the only build whose CP-019 accepts a test-clock frontier. A product build derives the role from the
+/// storage launcher only. Pinned in `lifecycle/serve.rs` with comments and whitespace removed: the derivation runs in
+/// the process start, which a unit test cannot drive.
+#[test]
+fn tclk_a2_a_bed_build_always_counts_as_the_storage_role() {
+    let src: String = include_str!("../lifecycle/serve.rs")
+        .lines()
+        .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let pin = "#[cfg(feature=\"bed-probe-root\")]letbed_storage=true;\
+               #[cfg(not(feature=\"bed-probe-root\"))]letbed_storage=false;\
+               letstorage_role=storage_launcher.is_some()||bed_storage;";
+    assert_eq!(src.matches(pin).count(), 1, "the storage-role derivation");
 }

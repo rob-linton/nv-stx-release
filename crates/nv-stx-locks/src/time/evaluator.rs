@@ -15,7 +15,7 @@
 use nv_stx_types::id::NodeId;
 
 use super::qualify::{Qualifier, SourceSample, TimePolicyParams};
-use super::{TimeState, TimeUnavailable, UnixMillis};
+use super::{TimeQuality, TimeState, TimeUnavailable, UnixMillis};
 use crate::time::QualifiedNow;
 
 /// The §3.15.2 `sources[].kind` registry (closed, OD-LK-08 closed 0.4).
@@ -210,6 +210,18 @@ impl Evaluator {
             .any(|s| s.kind == SourceKind::DevelopmentTestClock)
     }
 
+    /// The quality of every `QualifiedNow` this evaluator returns: `TestClock` while the development test clock is an
+    /// admitted source, else `Qualified`.
+    // SEAM-06 OD-LK-08: a reading qualified with the test clock admitted is never a production `Qualified` (§3.15.6)
+    #[must_use]
+    pub fn quality(&self) -> TimeQuality {
+        if self.test_clock() {
+            TimeQuality::TestClock
+        } else {
+            TimeQuality::Qualified
+        }
+    }
+
     /// The `STATUS=` and log form: `time=<state> test_clock=<bool>`, plus `time_policy=none` with no policy and each
     /// refused source as `refused=<id>:<reason>`.
     #[must_use]
@@ -371,5 +383,135 @@ mod tests {
             r.now_at(5_000_000_000).unwrap_err().state,
             TimeState::Unqualified
         );
+    }
+
+    // The development test clock through the qualifying evaluator: the script's readings meet the real qualification
+    // rules.
+
+    use crate::time::BlockReason;
+    use crate::time::test_clock::{Script, Step};
+
+    const S: u64 = 1_000_000_000;
+    /// 2026-11-20T00:00:00Z in Unix ms.
+    const T0_MS: i64 = 1_795_132_800_000;
+
+    fn dev_clock(development: bool) -> Evaluator {
+        let node = NodeId::from_bytes([3; 16]).unwrap();
+        Evaluator::qualifying(
+            &[src("tc", SourceKind::DevelopmentTestClock)],
+            params(1),
+            development,
+            node,
+            None,
+        )
+    }
+
+    /// Feeds `script`'s reading at each boottime (s) to `e` and evaluates there; the last result.
+    fn run(
+        e: &mut Evaluator,
+        script: &Script,
+        boot_s: &[u64],
+    ) -> Result<QualifiedNow, TimeUnavailable> {
+        let mut last = Err(TimeUnavailable {
+            state: TimeState::Unqualified,
+        });
+        for &b in boot_s {
+            e.observe("tc", script.sample_at(b * S).unwrap());
+            last = e.now_at(b * S);
+        }
+        last
+    }
+
+    /// ALLOW (SEAM-06 OD-LK-08): in an active development epoch a steady script qualifies, its interval holds the
+    /// scripted time, its quality is `TestClock`, and a frontier write is offered.
+    #[test]
+    fn allow_a_steady_test_clock_script_qualifies_as_test_clock() {
+        let mut e = dev_clock(true);
+        let script = Script::new(T0_MS, 5, vec![]).unwrap();
+        for b in [10, 20, 40] {
+            let now = run(&mut e, &script, &[b]).unwrap();
+            let mid = T0_MS + i64::try_from(b * 1_000).unwrap();
+            assert_eq!(
+                (now.lower().as_millis(), now.upper().as_millis()),
+                (mid - 5, mid + 5)
+            );
+        }
+        assert!(e.test_clock());
+        assert_eq!(e.quality(), TimeQuality::TestClock);
+        assert!(e.qualifier_mut().unwrap().frontier_due(40 * S).is_some());
+    }
+
+    /// DENY: a scripted forward jump past `max_forward_step_ms` (60 s) blocks with `ForwardJump`, and the block is
+    /// sticky; a jump inside the bound is followed.
+    #[test]
+    fn deny_a_scripted_forward_jump_blocks() {
+        let mut e = dev_clock(true);
+        let jump = Step {
+            at_boottime_ns: 15 * S,
+            delta_ms: 120_000,
+        };
+        let script = Script::new(T0_MS, 5, vec![jump]).unwrap();
+        run(&mut e, &script, &[10]).unwrap();
+        assert_eq!(
+            run(&mut e, &script, &[20]).unwrap_err().state,
+            TimeState::Blocked(BlockReason::ForwardJump)
+        );
+        assert_eq!(
+            run(&mut e, &script, &[30]).unwrap_err().state,
+            TimeState::Blocked(BlockReason::ForwardJump),
+            "sticky"
+        );
+        // ALLOW: a 30 s step is inside the 60 s bound
+        let mut ok = dev_clock(true);
+        let small = Step {
+            at_boottime_ns: 15 * S,
+            delta_ms: 30_000,
+        };
+        let script = Script::new(T0_MS, 5, vec![small]).unwrap();
+        let now = run(&mut ok, &script, &[10, 20]).unwrap();
+        assert_eq!(now.lower().as_millis(), T0_MS + 20_000 + 30_000 - 5);
+    }
+
+    /// DENY: a scripted rollback past `rollback_tolerance_ms` (2 s) blocks with `Rollback`; one inside it does not.
+    #[test]
+    fn deny_a_scripted_rollback_blocks() {
+        let mut e = dev_clock(true);
+        let back = Step {
+            at_boottime_ns: 15 * S,
+            delta_ms: -10_000,
+        };
+        let script = Script::new(T0_MS, 5, vec![back]).unwrap();
+        run(&mut e, &script, &[10]).unwrap();
+        assert_eq!(
+            run(&mut e, &script, &[20]).unwrap_err().state,
+            TimeState::Blocked(BlockReason::Rollback)
+        );
+        // ALLOW: 1 s back is inside the 2 s tolerance
+        let mut ok = dev_clock(true);
+        let jitter = Step {
+            at_boottime_ns: 15 * S,
+            delta_ms: -1_000,
+        };
+        let script = Script::new(T0_MS, 5, vec![jitter]).unwrap();
+        run(&mut ok, &script, &[10, 20]).unwrap();
+    }
+
+    /// DENY (SEAM-06 OD-LK-08): outside an active development epoch the same steady script is refused at `observe`,
+    /// the source is named as refused, time stays `Unqualified`, and the quality is never `TestClock`.
+    #[test]
+    fn deny_a_test_clock_script_outside_development_never_qualifies() {
+        let mut e = dev_clock(false);
+        let script = Script::new(T0_MS, 5, vec![]).unwrap();
+        assert!(!e.observe("tc", script.sample_at(10 * S).unwrap()));
+        assert_eq!(e.now_at(10 * S).unwrap_err().state, TimeState::Unqualified);
+        assert_eq!(
+            e.refused(),
+            [(
+                src("tc", SourceKind::DevelopmentTestClock),
+                SourceRefusal::TestClockOutsideDevelopment
+            )]
+        );
+        assert!(!e.test_clock());
+        assert_ne!(e.quality(), TimeQuality::TestClock);
     }
 }

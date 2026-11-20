@@ -29,6 +29,9 @@
 //!   readiness that does not complete `DEP_NOT_READY`, a refused activation or restart `DEP_HELPER_REFUSED`, a boundary
 //!   that could not be journalled `ERR_INTERNAL`; each still removes the scheduler, and nothing is rolled back. An
 //!   unknown activation leaves the operation `awaiting_reconciliation` for the next start.
+//! - **Reconcile.** When that removal itself fails (a broker or PD error), or a resumed roll is refused before it runs,
+//!   the `failed` upgrade would leave the store evicted for good; [`reconcile_left_scheduler`], every
+//!   [`RECONCILE_EVERY`] from the agent's start, removes it with no operator step.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -127,6 +130,105 @@ pub(super) fn phase_of(p: &PackageHost, job: &Job, role: ServiceRole) -> Result<
 }
 
 /// The ports of one roll in the agent (module docs).
+/// One member-roll call through the broker, as `holder` (a roll's operation ID); fails closed on any broker error.
+fn roll_call(
+    client: &dyn BrokerClient,
+    member: &RollMember,
+    holder: [u8; 16],
+    action: RollAction,
+) -> Result<broker::RollState, String> {
+    let req = broker::encode_meta_roll_request(&MetaRollRequest {
+        trace: None,
+        action,
+        member: member.clone(),
+        holder,
+    })
+    .map_err(|e| format!("the roll call does not encode: {}", e.why))?;
+    let bytes = client.call_within(&req, CALL_TIMEOUT).map_err(|_| {
+        "the CP-019 broker (storage.broker.local) did not answer the roll call".to_owned()
+    })?;
+    match broker::decode_roll_answer(&bytes) {
+        Ok(BrokerAnswer::Roll(s)) => Ok(s),
+        Ok(BrokerAnswer::Refused(code)) => {
+            Err(format!("the CP-019 broker refused the roll call ({code})"))
+        }
+        Ok(_) | Err(_) => Err("the CP-019 broker's roll answer did not decode".into()),
+    }
+}
+
+/// How often the agent looks for a store a failed roll left under PD's evict-leader scheduler.
+pub(crate) const RECONCILE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The reconcile of a scheduler a failed roll left (#3375 review M1; Rob's q134: no operator step). A roll's abort
+/// runs the resume, but when that resume's broker call fails, or a resumed roll is refused before it runs (no broker,
+/// no member), the upgrade ends `failed` (terminal, never resumed at a start) with this node's store still under PD's
+/// evict-leader scheduler, which also refuses every other roll in the cluster (`other_rolls`). While no roll of this
+/// agent runs and no third-party-runtime upgrade is unsettled, and the newest TiKV roll ended `failed`, the store is
+/// read through the broker and, when PD still lists it, resumed as that roll (so its lease is released too).
+///
+/// `known_clear` is the failed roll a previous look found clear (no broker call for it again). Answers the failed roll
+/// whose store is now clear, or `None` (nothing to do, a roll runs, or the broker or PD failed: the next look retries).
+pub(crate) fn reconcile_left_scheduler(
+    p: &PackageHost,
+    known_clear: Option<nv_stx_types::id::OperationId>,
+) -> Option<nv_stx_types::id::OperationId> {
+    let _roll = match p.roll_guard.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let failed = super::service_upgrades::failed_tikv_roll(p)?;
+    if known_clear == Some(failed) {
+        return known_clear;
+    }
+    let id = failed.to_text();
+    let resumed = (|| {
+        let client = p.broker().ok_or("no CP-019 broker client is attached")?;
+        let addrs =
+            roll_safety::local_addrs().map_err(|e| format!("this node's addresses: {e}"))?;
+        let h = roll_safety::read_health(client.as_ref())?;
+        let member = roll_safety::local_member(&h, MetaRollTarget::Tikv, |ip| {
+            roll_safety::is_local(ip, &addrs)
+        })?;
+        let holder = *failed.as_bytes();
+        if !roll_call(client.as_ref(), &member, holder, RollAction::Read)?.evicting {
+            return Ok::<bool, String>(false);
+        }
+        if roll_call(client.as_ref(), &member, holder, RollAction::Resume)?.evicting {
+            return Err("PD still lists the store after the resume".into());
+        }
+        tracing::warn!(f.upgrade_id = %id, member = ?member,
+            "service upgrade: a failed metadata member roll had left this node's store under PD's evict-leader \
+             scheduler; the reconcile removed it and released the roll's lease");
+        Ok(true)
+    })();
+    match resumed {
+        Ok(_) => Some(failed),
+        Err(why) => {
+            tracing::warn!(f.upgrade_id = %id, reason = %why,
+                "service upgrade: a failed roll's store could not be reconciled now; the next look retries");
+            None
+        }
+    }
+}
+
+/// At agent start: the reconcile thread, one look every [`RECONCILE_EVERY`] for the agent's life.
+pub(crate) fn spawn_reconcile(p: &Arc<PackageHost>) {
+    let p = Arc::clone(p);
+    let spawned = std::thread::Builder::new()
+        .name("meta-roll-reconcile".into())
+        .spawn(move || {
+            let mut clear = None;
+            loop {
+                std::thread::sleep(RECONCILE_EVERY);
+                clear = reconcile_left_scheduler(&p, clear).or(clear);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "service upgrade: the metadata roll reconcile thread did not start");
+    }
+}
+
 pub(super) struct AgentRoll<'a> {
     p: &'a PackageHost,
     job: &'a Job,
@@ -170,23 +272,12 @@ impl RollPorts for AgentRoll<'_> {
         };
         // the roll's lease holder is its operation: the same across the agent's restarts, so a resumed roll renews
         // its own lease
-        let req = broker::encode_meta_roll_request(&MetaRollRequest {
-            trace: None,
+        let state = roll_call(
+            self.client.as_ref(),
+            &self.member,
+            *self.job.upgrade_id.as_bytes(),
             action,
-            member: self.member.clone(),
-            holder: *self.job.upgrade_id.as_bytes(),
-        })
-        .map_err(|e| format!("the roll call does not encode: {}", e.why))?;
-        let bytes = self.client.call_within(&req, CALL_TIMEOUT).map_err(|_| {
-            "the CP-019 broker (storage.broker.local) did not answer the roll call".to_owned()
-        })?;
-        let state = match broker::decode_roll_answer(&bytes) {
-            Ok(BrokerAnswer::Roll(s)) => s,
-            Ok(BrokerAnswer::Refused(code)) => {
-                return Err(format!("the CP-019 broker refused the roll call ({code})"));
-            }
-            Ok(_) | Err(_) => return Err("the CP-019 broker's roll answer did not decode".into()),
-        };
+        )?;
         tracing::info!(f.upgrade_id = %self.log_id(), call = ?call, member = ?self.member,
             evicting = state.evicting, leaders = state.leader_count, pd_leader = %state.pd_leader,
             started = %state.store_started, lease_held = state.lease_held, other_rolls = state.other_rolls,
@@ -293,6 +384,11 @@ impl RollPorts for AgentRoll<'_> {
 
 /// What `job` (a started or resumed `third-party-runtime` upgrade) came to (module docs).
 pub(super) fn run_job(p: &PackageHost, job: &Job) -> Step {
+    // the reconcile never acts while a roll runs (it would resume a store this roll drains)
+    let _roll = p
+        .roll_guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = job.upgrade_id.to_text();
     let Some((role, target)) = job.role.and_then(|r| target_of(r).map(|t| (r, t))) else {
         tracing::warn!(f.upgrade_id = %id, "service upgrade: the release names no single metadata member");
