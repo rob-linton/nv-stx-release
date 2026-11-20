@@ -33,7 +33,7 @@ pub mod bed_audit;
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;
 /// S5.8 slice 1 part J: the bed's IngressGroup `0x0B` and System RoleBinding `0x06` seeds, with the system principal's
-/// login rows (`0x05`, `0x25`): only with `bed-config-source`.
+/// login rows (`0x05`, `0x25`), and (S2.9) a second tenant's rows with its root's login: only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_system_seed;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
@@ -86,6 +86,8 @@ pub mod infra_assign;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
+/// OQ-D0-17 (B) slice 1: the broker's meta-health read, PD's view of the metadata cluster over CP-019's own link.
+pub mod meta_health;
 /// S4.20 slice 1: the LB adapter's one write, `AppendMeterCheckpoint`, under its sealed `LbAdapter` scope.
 pub mod meter_append;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.

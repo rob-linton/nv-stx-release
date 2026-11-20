@@ -5,7 +5,8 @@
 //! 1. the request: `target_chain` is exactly `[tenant, namespace, bucket]`, the agent filled fields 4, 9 and 14
 //!    (`ERR_MALFORMED_MESSAGE` otherwise); an `If-Match` is `ERR_REVISION_CONFLICT` (a create has no revision); the
 //!    body is the route's JSON (`PluginBindingCreate`, unknown members refused), every subscription passes R22's rules
-//!    and names each hook once (`MGT_FIELD_INVALID`, 422);
+//!    and names each hook once, and (S3.5 (b)) an `output.destination_grant` is 32 lower-case hex digits, not all
+//!    zero (`MGT_FIELD_INVALID`, 422);
 //! 2. a staged release on this node (`[dev_gate] release_digest`, else (S2.7 3e) the installed tree of the body's
 //!    release, `releases/<hex>/`, whose subscriptions must all be hooks the binding resolver runs): none is
 //!    `EXT_PROVIDER_MISSING` (503), a refused tree `EXT_PROVIDER_UNAVAILABLE`, so no binding is ever created that this
@@ -16,7 +17,7 @@
 //! 3. this process's audit boot epoch, then the dispatch's deadline on the kernel clock and the live namespace view for
 //!    the kernel's `BucketBindingGrant` (unknown namespace or another tenant's: `ERR_CONCEALED_NOT_FOUND`);
 //! 4. `nv_stx_cp_019_tikv_metadata::plugin_binding::create_binding` under `MetadataScope::for_binding_admin`: the owner
-//!    check, the replay, the pin and the one transaction with the binding, its events, its T1 audit row
+//!    check, the replay, the pin, (S3.5 (b)) the output grant and the one transaction with the binding, its events, its T1 audit row
 //!    (`ext.binding.created`, action 107) and its idempotency record.
 //!
 //! A commit or a replay answers 201 `{"binding_id","generation":"1","effective_state"}` with ETag 1 and the T1 row's
@@ -53,7 +54,7 @@ use nv_stx_metadata::records::plugin_binding::{
     EffectiveState, HookMode, PluginBinding, Subscription,
 };
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind};
-use nv_stx_types::id::{BindingId, BucketId, InstallationId};
+use nv_stx_types::id::{BindingId, BucketId, DestinationGrantId, InstallationId};
 
 /// The operation CP-023 names through `metadata.dispatch` for the route.
 pub(crate) const OP_BINDING_CREATE: &str = "metadata.plugin_bindings.create";
@@ -65,12 +66,14 @@ const BINDING_OPERATION: &str = "namespaces.buckets.plugin_bindings.create";
 const BINDING_ACTION: u32 = 107;
 
 /// (S2.7 3e) The hooks the binding resolver runs on a product start, by code: `put.admit` (0x0001),
-/// `object.pre-publish` (0x0006) and `get.admit` (0x0009). With no `[dev_gate]` release staged, a binding that
+/// `object.pre-publish` (0x0006) and `get.admit` (0x0009); (S4.23 task 5 slice 1c) and `object.committed` (0x0008),
+/// delivered by the committed feed to the binding's own worker. With no `[dev_gate]` release staged, a binding that
 /// subscribes to any other hook is refused before anything is read.
-pub(crate) const RESOLVED_HOOKS: [u32; 3] = [
+pub(crate) const RESOLVED_HOOKS: [u32; 4] = [
     crate::exec::binding_gate::PUT_ADMIT,
     crate::exec::binding_gate::PRE_PUBLISH,
     crate::exec::binding_gate::GET_ADMIT,
+    crate::exec::binding_gate::OBJECT_COMMITTED,
 ];
 
 /// (S3.3) The 201 body (`PluginBindingCreated`): the binding's ID, its generation as a JSON decimal string, and its
@@ -115,6 +118,18 @@ struct CreateBody {
     /// (slice 2) the binding's `bucket_binding` settings, checked against the staged release's descriptor.
     #[serde(default)]
     settings: Option<serde_json::Value>,
+    /// (S3.5 (b)) the binding's derived output: its DestinationGrant, checked by CP-019 in the create transaction.
+    #[serde(default)]
+    output: Option<OutputBody>,
+}
+
+/// (S3.5 (b)) SEAM-16 §3.8 `output`: only `destination_grant` is built (`prefix` is unbuilt and refused as an unknown
+/// member).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputBody {
+    /// 32 lower-case hex digits, not all zero (the `[dev_worker] output_grant` form).
+    destination_grant: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -141,6 +156,20 @@ pub(super) struct CreateInput {
     /// (slice 2) The sent settings, not yet checked: [`super::descriptor::binding_settings`] checks them once the
     /// staged release is known.
     pub(super) settings: Option<serde_json::Value>,
+    /// (S3.5 (b)) The output grant as sent, not yet read: CP-019 reads and checks it in the create transaction.
+    pub(super) output: Option<DestinationGrantId>,
+}
+
+/// (S3.5 (b)) A DestinationGrant ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
+fn grant_hex(hex: &str) -> Option<DestinationGrantId> {
+    if hex.len() != 32 || !hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    DestinationGrantId::from_bytes(out).ok()
 }
 
 /// The `[tenant, namespace, bucket]` a request's `target_chain` names, or `None` for any other chain.
@@ -223,6 +252,10 @@ pub(super) fn create_input(request: &DispatchRequest) -> Result<CreateInput, Err
         .map_err(|_| invalid)?;
     let release_digest = sha256_text(&body.release_digest).ok_or(invalid)?;
     let subscriptions = subscriptions_of(body.subscriptions).ok_or(invalid)?;
+    let output = match body.output {
+        Some(o) => Some(grant_hex(&o.destination_grant).ok_or(invalid)?),
+        None => None,
+    };
     Ok(CreateInput {
         scope,
         bucket,
@@ -231,6 +264,7 @@ pub(super) fn create_input(request: &DispatchRequest) -> Result<CreateInput, Err
         release_digest,
         subscriptions,
         settings: body.settings,
+        output,
     })
 }
 
@@ -484,13 +518,78 @@ fn refusal_answer(
     refuse(e.code(), id)
 }
 
+/// A binding create once admitted: the kernel's grant, the namespace's live policy generation, and the settings that
+/// the staged descriptor and (S2.8) its declared validate callback accepted.
+pub(super) struct CreateAdmitted {
+    pub(super) grant: nv_stx_kernel::authority::BucketBindingGrant,
+    pub(super) policy_generation: u64,
+    pub(super) schema_digest: [u8; 32],
+    pub(super) settings: Option<Vec<u8>>,
+}
+
+/// (S2.8, review H1) A binding create's grant, then its settings, in that order. The live namespace and the kernel's
+/// bucket-binding grant come first, so a caller with no grant on the namespace (unknown, another tenant's or not
+/// Active; or this instance not admitted) is refused before the release's validate callback is ever asked. Only then
+/// are the settings (taken from `input`) checked against `descriptor` (SEAM-17 §3.16.6 step 7) and the declared
+/// callback run (step 8), under the grant's `[tenant, namespace, bucket]` and the live policy generation (§3.16.7).
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` (no live, Active namespace for the scope, or a scope mismatch at the grant),
+/// `ERR_DEPENDENCY_UNAVAILABLE` (any other grant refusal), then [`super::descriptor::binding_settings`]'s.
+pub(super) fn grant_then_settings(
+    live: &super::ProfileLive,
+    local: &nv_stx_kernel::authority::LocalService,
+    input: &mut CreateInput,
+    deadline: nv_stx_errors::Deadline,
+    descriptor: Option<&super::descriptor::StagedDescriptor>,
+    runner: Option<&dyn super::descriptor::SettingsCallback>,
+    release: [u8; 32],
+) -> Result<CreateAdmitted, ErrorCode> {
+    let Some(policy_generation) = live.namespace.as_ref().map(|n| n.policy_generation.get()) else {
+        // an unknown namespace, another tenant's or not Active (the kernel would refuse the grant the same way)
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    };
+    // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
+    let grant = match nv_stx_kernel::authority::mint_bucket_binding_grant(
+        live,
+        local,
+        input.scope,
+        input.bucket,
+        deadline,
+    ) {
+        Ok(g) => g,
+        Err(nv_stx_types::DomainError::ScopeMismatch) => return Err(err::ERR_CONCEALED_NOT_FOUND),
+        Err(e) => {
+            tracing::warn!(refusal = ?e, "SCC binding create: grant refused");
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        }
+    };
+    let (schema_digest, settings) = super::descriptor::binding_settings(
+        descriptor,
+        input.settings.take(),
+        &super::descriptor::CallbackSite {
+            runner,
+            release,
+            scope: input.scope,
+            bucket: *input.bucket.as_bytes(),
+            policy_generation,
+        },
+    )?;
+    Ok(CreateAdmitted {
+        grant,
+        policy_generation,
+        schema_digest,
+        settings,
+    })
+}
+
 impl super::ProductHandler {
     pub(super) fn create_binding(
         &self,
         id: &[u8; 16],
         request: &DispatchRequest,
     ) -> DispatchResponse {
-        let input = match create_input(request) {
+        let mut input = match create_input(request) {
             Ok(i) => i,
             Err(code) => return refuse(code, id),
         };
@@ -513,18 +612,32 @@ impl super::ProductHandler {
                 }
             }
         };
-        // (slice 2) SEAM-17 §3.16.6 step 7: the settings against the staged release's descriptor, before any read
-        let (schema_digest, settings) =
-            match super::descriptor::binding_settings(descriptor.as_deref(), input.settings) {
-                Ok(s) => s,
+        let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
+            return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
+        };
+        let deadline =
+            match super::deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read()) {
+                Ok(d) => d,
                 Err(code) => return refuse(code, id),
             };
-        let Admitted {
-            boot_epoch,
-            deadline,
-            policy_generation,
+        let live = match self.live(input.scope) {
+            Ok(l) => l,
+            Err(code) => return refuse(code, id),
+        };
+        let CreateAdmitted {
             grant,
-        } = match self.admit(input.scope, input.bucket, request.deadline_unix_ms) {
+            policy_generation,
+            schema_digest,
+            settings,
+        } = match grant_then_settings(
+            &live,
+            &self.local,
+            &mut input,
+            deadline,
+            descriptor.as_deref(),
+            self.callback.as_deref(),
+            staged,
+        ) {
             Ok(a) => a,
             Err(code) => return refuse(code, id),
         };
@@ -575,6 +688,7 @@ impl super::ProductHandler {
             subscriptions: input.subscriptions,
             settings,
             schema_digest,
+            output: input.output,
         };
         let idem = nv_stx_cp_019_tikv_metadata::plugin_binding::CreateIdempotency {
             actor: input.caller.principal,

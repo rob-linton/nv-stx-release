@@ -479,6 +479,8 @@ pub struct LbAdapter<E, S, P, G, O, K, R, H> {
     /// (S4.20 slice 1) The meter ports `AppendMeterCheckpoint` is served with; `None`, the default and every product
     /// build, answers it `ERR_FEATURE_DISABLED`.
     meter: Option<MeterPorts>,
+    /// (OQ-D0-17 (B) slice 1) The broker's meta-health read; `None`, the default, answers it `ERR_FEATURE_DISABLED`.
+    meta_health: Option<std::sync::Arc<dyn crate::meta_health::MetaHealthSource>>,
 }
 
 /// The host's admitted, healthy instance of an authorization provider, if any (`resolve_evaluator`'s `admitted`).
@@ -782,7 +784,19 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
             authz_providers: None,
             search_scan_budget: nv_stx_metadata::list::SEARCH_SCAN_BUDGET,
             meter: None,
+            meta_health: None,
         }
+    }
+
+    /// The same adapter answering the broker's meta-health read through `source` (OQ-D0-17 (B) slice 1; storage passes
+    /// [`crate::authority::TikvAuthority::meta_health_reader`], CP-019's own PD link).
+    #[must_use]
+    pub fn with_meta_health(
+        mut self,
+        source: std::sync::Arc<dyn crate::meta_health::MetaHealthSource>,
+    ) -> Self {
+        self.meta_health = Some(source);
+        self
     }
 
     /// The same adapter with the host's admitted authorization providers, which the broker's search resolves a

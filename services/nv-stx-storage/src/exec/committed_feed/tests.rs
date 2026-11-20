@@ -18,6 +18,8 @@ use nv_stx_types::name::ObjectKey;
 
 use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on, bucket, ctx, scope};
+use crate::exec::jobs::test_audit_node;
+use nv_stx_telemetry::audit::proto::{ExtJobFinished, audit_details::Details};
 
 const P: u16 = 9;
 
@@ -659,6 +661,8 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
                 deadline_ms: 0,
             }],
             order: 1,
+            output: None,
+            created_by: None,
             settings: None,
         };
         let mut body = Vec::new();
@@ -825,6 +829,8 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
                 deadline_ms: 0,
             }],
             order: 1,
+            output: None,
+            created_by: None,
             settings: Some(settings.to_vec()),
         };
         let mut body = Vec::new();
@@ -996,6 +1002,8 @@ fn s423_a_recorded_job_whose_binding_was_removed_is_cancelled_not_held() {
             deadline_ms: 0,
         }],
         order: 1,
+        output: None,
+        created_by: None,
         settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
     };
     let mut body = Vec::new();
@@ -1108,7 +1116,33 @@ mod jobs {
             names.contains(&"Job"),
             "the scenario wrote its job: {names:?}"
         );
+        // (S3.7 task 4a) the one outbox write a job step makes: an ext.job.finished audit event in partition 0, decoded
+        // by the SEAM-18 codec; (ruling R45) or the ext.job.replayed event of the revive's replay; any other event the
+        // feed wrote is refused below
+        let audited: Vec<Vec<u8>> = mem
+            .outbox
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, e)| {
+                e.r#type == event_type(nv_stx_metadata::outbox::EventClass::AuditRequired)
+            })
+            .map(|(_, e)| {
+                use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, EXT_JOB_REPLAYED};
+                assert_eq!(e.partition, 0, "an audit event outside partition 0");
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                assert!(
+                    [EXT_JOB_FINISHED, EXT_JOB_REPLAYED].contains(&d.event().kind_code),
+                    "the feed's only audit kinds: {}",
+                    d.kind()
+                );
+                e.id.clone()
+            })
+            .collect();
         for (k, name) in rows.keys().zip(&names) {
+            if *name == "OutboxEvent" && audited.iter().any(|id| k.ends_with(id)) {
+                continue;
+            }
             assert!(
                 ALLOWED.contains(name),
                 "the feed wrote a {name} row: {k:02x?}"
@@ -1153,6 +1187,103 @@ mod jobs {
             None,
             "a succeeded job is forgotten"
         );
+        only_feed_records(&mem);
+    }
+
+    /// Each `ext.job.finished` audit event in the double's outbox: its partition, its order, its details and its bytes.
+    fn job_audits(mem: &Mem) -> Vec<(u16, u64, ExtJobFinished, Vec<u8>)> {
+        mem.outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (_, e))| e.r#type == event_type(EventClass::AuditRequired))
+            .map(|(&(p, o), (_, e))| {
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                let Some(Details::ExtJobFinished(x)) =
+                    d.event().details.as_ref().and_then(|x| x.details.clone())
+                else {
+                    panic!("an audit event other than ext.job.finished: {}", d.kind());
+                };
+                (p, o, x, e.data.clone())
+            })
+            .collect()
+    }
+
+    /// S3.7 task 4a, ALLOW (SEAM-18 conditions 1 and 3; SEAM-14 condition 5): a delivered event's job ends with exactly
+    /// one `ext.job.finished` event in partition 0 (the job's ID, `succeeded`, fence and attempt, its event's commit;
+    /// the system actor `storage` and this storage node as its source, the bucket its target; no byte of the object
+    /// key). DENY (hook loop): a later pass over partition 0, where that event sits, consumes it with no job enqueued
+    /// and no provider called, and writes no second audit event.
+    #[test]
+    fn s37_4a_a_finished_job_writes_one_audit_event_that_never_triggers_a_hook() {
+        use nv_stx_telemetry::audit::proto::{ExtJobOutcome, actor::Actor, audit_source::Source};
+        static NOW: AtomicU64 = AtomicU64::new(10_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        const KEY: &[u8] = b"s37-4a/private/object-key-0001";
+        let (mem, c) = (Mem::default(), ctx());
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::ObjectCommitted,
+            committed(KEY, 0x21, 5).encode().unwrap(),
+        );
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        let jobs = enqueued(&f);
+        assert_eq!(jobs.len(), 1);
+        let audits = job_audits(&mem);
+        assert_eq!(audits.len(), 1, "one event per job end");
+        let (p, order, x, data) = &audits[0];
+        assert_eq!(*p, 0, "the namespace-level partition");
+        assert_eq!(x.job_id, jobs[0].as_bytes().to_vec());
+        assert_eq!(x.outcome, ExtJobOutcome::Succeeded as i32);
+        assert_eq!(
+            (x.outcome_code.as_str(), x.lease_fence, x.attempts),
+            ("", 1, 1)
+        );
+        assert_eq!(x.hook, "object.committed");
+        assert_eq!(x.input_commit_id, vec![0x21; 16]);
+        let ev = nv_stx_telemetry::audit::decode(data).unwrap();
+        let ev = ev.event();
+        assert!(matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(Actor::System(s)) if s.service == "storage"
+        ));
+        assert!(matches!(
+            ev.source.as_ref().and_then(|s| s.source.as_ref()),
+            Some(Source::Live(l)) if l.node_id == c.issuer().node.as_bytes().to_vec()
+        ));
+        let target = ev.target.as_ref().unwrap();
+        assert_eq!(
+            (target.resource_kind.as_str(), target.resource_id.clone()),
+            ("bucket", bucket().as_bytes().to_vec())
+        );
+        assert!(
+            !data.windows(KEY.len()).any(|w| w == KEY),
+            "CT-TEL-12: no object key byte in the audit event"
+        );
+        // the hook loop: partition 0, where the audit event sits, is drained like any other
+        f.committed(&c, bucket(), 0);
+        let _ = block_on(f.run_once(&mem));
+        assert_eq!(enqueued(&f).len(), 1, "an audit event enqueues no job");
+        assert_eq!(keys(&s), vec![KEY.to_vec()], "and calls no provider");
+        assert_eq!(job_audits(&mem).len(), 1, "and writes no second event");
+        let acked0 = mem
+            .get::<OutboxConsumer>(
+                &scope(&c),
+                &OutboxConsumerKey {
+                    consumer_id: CONSUMER.into(),
+                    partition: 0,
+                },
+            )
+            .map_or(0, |r| r.acked_order);
+        assert!(acked0 >= *order, "the feed consumed partition 0 past it");
         only_feed_records(&mem);
     }
 
@@ -1268,7 +1399,7 @@ mod jobs {
         let j = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), j)).unwrap();
         block_on(jobs.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Done)).unwrap();
+        block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Done, test_audit_node())).unwrap();
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), j);
         f.committed(&c, bucket(), P);
         let run = block_on(f.run_once(&mem));
@@ -1523,7 +1654,8 @@ mod jobs {
             *s.during.lock().unwrap() = Some(Box::new(move || {
                 if let Some(j) = f.pending_job(ns_of(&c), P, 1) {
                     let other = Jobs::with_holder(B, now);
-                    block_on(other.cancel(&*mem, &scope(&c), bucket(), j)).unwrap();
+                    block_on(other.cancel(&*mem, &scope(&c), bucket(), j, test_audit_node()))
+                        .unwrap();
                 }
             }));
         }
@@ -1574,8 +1706,15 @@ mod jobs {
         let jid = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), jid)).unwrap();
         block_on(jobs.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        let st = block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED")))
-            .unwrap();
+        let st = block_on(jobs.finish(
+            &mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         assert_eq!(st, JobState::DeadLetter);
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), jid);
         f.committed(&c, bucket(), P);
@@ -1649,8 +1788,15 @@ mod jobs {
         let refused = block_on(jobs.enqueue(&*mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&*mem, &sc, bucket(), refused)).unwrap();
         block_on(jobs.heartbeat(&*mem, &sc, bucket(), &l)).unwrap();
-        block_on(jobs.finish(&*mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED")))
-            .unwrap();
+        block_on(jobs.finish(
+            &*mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), refused);
         {
             let (mem, c) = (mem.clone(), c.clone());
@@ -1738,7 +1884,15 @@ mod jobs {
         let jid = block_on(dead.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(dead.claim(&mem, &sc, bucket(), jid)).unwrap();
         block_on(dead.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        block_on(dead.finish(&mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED"))).unwrap();
+        block_on(dead.finish(
+            &mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         let (b, sb) = feed();
         let b = b.with_jobs(Jobs::with_holder(B, now));
         b.committed(&c, bucket(), P);
@@ -1830,6 +1984,52 @@ mod jobs {
             (Some(JobState::Succeeded), 1, 1)
         );
         assert_eq!(acked(&mem, &c), 2);
+        // (SEAM-18 ruling R45) k1's audit trail in partition 0's order: finished(0) as a dead-letter, replayed(1) by
+        // the revive (the system actor, the fence kept, the last outcome's code name), finished(1) as succeeded
+        let trail: Vec<(u32, u32, i32, String)> = mem
+            .outbox
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, e)| e.r#type == event_type(EventClass::AuditRequired))
+            .filter_map(|(_, e)| {
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                match d.event().details.as_ref().and_then(|x| x.details.clone()) {
+                    Some(Details::ExtJobFinished(x)) if x.job_id == j.job_id => {
+                        Some((d.event().kind_code, x.replays, x.outcome, x.outcome_code))
+                    }
+                    Some(Details::ExtJobReplayed(x)) if x.job_id == j.job_id => {
+                        assert_eq!(x.lease_fence, 5, "the dead-letter's fence, kept");
+                        Some((d.event().kind_code, x.replays, 0, x.last_outcome_code))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        {
+            use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, EXT_JOB_REPLAYED};
+            use nv_stx_telemetry::audit::proto::ExtJobOutcome;
+            let unavailable = trail[0].3.clone();
+            assert!(!unavailable.is_empty(), "the dead-letter's code name");
+            assert_eq!(
+                trail,
+                [
+                    (
+                        EXT_JOB_FINISHED,
+                        0,
+                        ExtJobOutcome::DeadLetter as i32,
+                        unavailable.clone()
+                    ),
+                    (EXT_JOB_REPLAYED, 1, 0, unavailable),
+                    (
+                        EXT_JOB_FINISHED,
+                        1,
+                        ExtJobOutcome::Succeeded as i32,
+                        String::new()
+                    ),
+                ]
+            );
+        }
         only_feed_records(&mem);
     }
     /// Slice 5 (XO, slice 5 review M1): a provider that answers EXT_BINDING_REVOKED refuses the delivery for good.
@@ -2360,6 +2560,425 @@ mod derived_output {
         assert_eq!(keys(&s), vec![b".nvstx-derived/y.txt".to_vec()]);
         assert_eq!(acked(&mem, &c), 2);
     }
+
+    // ---- S3.5 part (c): a product build's derived output, its grant pointer from the job's PluginBinding ------------
+
+    use nv_stx_encoded_store::receipt::DurabilityReceipt;
+    use nv_stx_encoded_store::store::{
+        EncodedRecord, EncodedStore, PfError, ReadRequest, StoreOps, StoreScope, WriteBatch,
+    };
+    use nv_stx_metadata::authority::NamespaceKey as _;
+    use nv_stx_metadata::records::destination_grant::{ACTION_DERIVED_CREATE, GrantState};
+    use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
+    use nv_stx_object_io::pipeline::publication::{PublishRequest, RetentionJudgement, publish};
+    use nv_stx_types::id::{AllocationId, DestinationGrantId, ScopedCapabilityId, StagingLeaseId};
+
+    /// The release the binding pins, the port serves and every grant here names.
+    const RELEASE: [u8; 32] = [0xD1; 32];
+    /// The grant the bucket's binding names in its field 17 `output`.
+    const BOUND_GRANT: [u8; 16] = [0xB6; 16];
+    /// The sink's own pointer (a bed's `[dev_gate] output_grant`), with a live row: it must never stand in for a binding.
+    const HOST_GRANT: [u8; 16] = [0xB7; 16];
+    /// The generation the product sink publishes the output at.
+    const OUTPUT_GENERATION: [u8; 16] = [0x6E; 16];
+
+    /// A store that writes and reads nothing: a derived output is published inline, so no record is ever written.
+    struct NoRecords;
+
+    impl EncodedStore for NoRecords {
+        async fn write_records(
+            &self,
+            _: &StoreScope,
+            _: WriteBatch<'_>,
+        ) -> Result<Vec<DurabilityReceipt>, PfError> {
+            Err(NvStxError::builder(err::ERR_UNSUPPORTED).build())
+        }
+
+        async fn read_record<'b>(
+            &self,
+            _: &StoreScope,
+            _: ReadRequest,
+            _: &'b mut [u8],
+        ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+            Err(NvStxError::builder(err::ERR_UNSUPPORTED).build())
+        }
+    }
+
+    /// The product sink's half over the feed's own store: `derived::precheck` chooses the DestinationGrant pointer
+    /// exactly as `DerivedSink::publish` does (`host` being the sink's own pointer, `None` in a product start), then the
+    /// output is ingested inline and published by the real SEAM-05 publication under the sink's own `StorageJob`: the
+    /// job fence and the grant row read with `get_for_update` in the publication's transaction, under the output's
+    /// namespace scope. (The job context, quota and folder steps before it are `DerivedSink`'s, unchanged by S3.5 (c).)
+    struct ProductSink {
+        mem: Arc<Mem>,
+        host: Option<DestinationGrantId>,
+        /// The pointer each proposal was published under (`None`: refused before any work).
+        chosen: Mutex<Vec<Option<DestinationGrantId>>>,
+        /// (S4.23 t5 slice 2) The extension each proposal was published as (`derived::job_extension`, as
+        /// `DerivedSink::publish` decides it), or its refusal.
+        exts: Mutex<Vec<Result<crate::exec::derived::ExtensionRef, PublishFailure>>>,
+    }
+
+    /// The sink's own extension: a bed's (its release, its real uid, no binding).
+    fn host_ext() -> crate::exec::derived::ExtensionRef {
+        crate::exec::derived::ExtensionRef {
+            release_digest: RELEASE,
+            provider_uid: 1000,
+            binding: [0u8; 16],
+        }
+    }
+
+    impl ProductSink {
+        fn publish(
+            &self,
+            ctx: &RequestContext,
+            p: &DerivedOutputProposal,
+        ) -> Result<PublishedVersion, PublishFailure> {
+            let limits = EngineLimits::DEFAULT;
+            let grant = crate::exec::derived::precheck(self.host, &limits, p);
+            self.chosen.lock().unwrap().push(grant.ok());
+            let grant = grant?;
+            // S4.23 t5 slice 2: the job's own extension, whose release the grant row must cover
+            let ext = crate::exec::derived::job_extension(&host_ext(), p);
+            self.exts.lock().unwrap().push(ext);
+            let ext = ext?;
+            let put = PutRequest {
+                bucket: p.bucket,
+                key: ObjectKey::from_wire_bytes(&p.output.key).unwrap(),
+                len: p.output.body.len() as u64,
+                conditional: PutCondition::IfNoneMatchAny,
+                generation: InternalGenerationId::from_bytes(OUTPUT_GENERATION).unwrap(),
+                metadata: PutMetadata {
+                    content_type: p.output.content_type.clone(),
+                    user_metadata: Vec::new(),
+                    tags: Vec::new(),
+                },
+                expected_head: None,
+            };
+            let s = ctx.scope();
+            let store_scope = StoreScope {
+                capability: ScopedCapabilityId::from_bytes(p.job.job).unwrap(),
+                tenant: s.tenant,
+                namespace: s.namespace,
+                allocation: AllocationId::from_bytes([0x21; 16]).unwrap(),
+                allocation_generation: 1,
+                ops: StoreOps::WRITE,
+                writer_epoch: Some(1),
+            };
+            let ready = block_on(crate::exec::route_put::ingest_derived(
+                ctx,
+                &NoRecords,
+                store_scope,
+                &put,
+                &limits,
+                StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+                &p.output.body,
+                &mut OsEntropy::new(),
+            ))
+            .unwrap();
+            let verdict = ready.kernel_verdict(CommitId::from_bytes([0x61; 16]).unwrap());
+            let job = crate::exec::derived::StorageJob::new(
+                nv_stx_types::id::JobId::from_bytes(p.job.job).unwrap(),
+                p.job.fence,
+                p.bucket,
+                grant,
+                ext.release_digest,
+                || 5_000,
+                None,
+            );
+            let req = PublishRequest {
+                retention: RetentionJudgement::InTransaction(None),
+                inline: ready.inline(),
+                etag: ready.inline_etag().unwrap(),
+                committed_at_ns: 1,
+                staged_event_id: None,
+                committed_event_id: Some(OutboxEventId::from_bytes([0x25; 16]).unwrap()),
+                job: Some(&job),
+                ..crate::exec::serve::drive_tests::publish_request_default(ctx, &put, &verdict)
+            };
+            match block_on(publish(&*self.mem, &req)) {
+                Ok(_) => Ok(PublishedVersion {
+                    generation: OUTPUT_GENERATION,
+                    length: put.len,
+                    etag: String::new(),
+                    replayed: false,
+                }),
+                Err(e) => Err(PublishFailure::Refused(e.code())),
+            }
+        }
+    }
+
+    impl PublicationSink for ProductSink {
+        fn publish_derived<'a>(
+            &'a self,
+            ctx: &'a RequestContext,
+            p: &'a DerivedOutputProposal,
+        ) -> nv_stx_extension_api::publication::PublishFuture<'a> {
+            let answer = self.publish(ctx, p);
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// Stores the bucket's binding-set head and its one binding: an active `object.committed` observer pinned to
+    /// [`RELEASE`], with field 17 `output` naming `output` (`None`: no output).
+    fn bind(mem: &Mem, c: &RequestContext, output: Option<[u8; 16]>) {
+        use nv_stx_metadata::authority::{PluginBindingKey, Record, RecordKey};
+        use nv_stx_metadata::records::plugin_binding::{
+            BindingOutput, BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding,
+            Subscription,
+        };
+        let s = scope(c);
+        let mut head = Vec::new();
+        BindingSetHead {
+            binding_set_generation: 1,
+        }
+        .encode_body(&mut head)
+        .unwrap();
+        let b = PluginBinding {
+            binding_id: vec![1; 16],
+            generation: 1,
+            bucket_id: bucket().as_bytes().to_vec(),
+            installation_id: vec![0x55; 16],
+            installation_generation: 1,
+            release_digest: RELEASE.to_vec(),
+            schema_digest: vec![0xCD; 32],
+            desired_state: DesiredState::Enabled as i32,
+            disable_mode: 0,
+            effective_state: EffectiveState::Active as i32,
+            reason: 0,
+            subscriptions: vec![Subscription {
+                hook: 8,
+                mode: HookMode::Async as i32,
+                required: false,
+                deadline_ms: 0,
+            }],
+            order: 1,
+            output: output.map(|g| BindingOutput::of(DestinationGrantId::from_bytes(g).unwrap())),
+            settings: None,
+            created_by: None,
+        };
+        let mut body = Vec::new();
+        b.encode_body(&mut body).unwrap();
+        let k = PluginBindingKey::binding(
+            bucket(),
+            nv_stx_types::id::BindingId::from_bytes([1; 16]).unwrap(),
+            1,
+        )
+        .unwrap();
+        let mut rows = mem.rows.lock().unwrap();
+        rows.insert(
+            PluginBindingKey::head(bucket()).encode(&s).unwrap(),
+            (1, head),
+        );
+        rows.insert(k.encode(&s).unwrap(), (1, body));
+    }
+
+    /// Stores an active grant `grant` on `bucket` for [`RELEASE`] with `nvstx:derived.create`, under namespace `ns`, as
+    /// CP-019's grant writer would.
+    fn grant_row(mem: &Mem, ns: &NamespaceScope, grant: [u8; 16], bucket: BucketId) {
+        use nv_stx_metadata::authority::Record as _;
+        let g = DestinationGrant {
+            grant_id: grant.to_vec(),
+            bucket: bucket.as_bytes().to_vec(),
+            release_digest: RELEASE.to_vec(),
+            binding_id: Vec::new(),
+            binding_generation: 0,
+            actions: vec![ACTION_DERIVED_CREATE.into()],
+            granted_by: vec![0x08; 16],
+            created_ms: 1_000,
+            expires_at_ms: 0,
+            generation: 1,
+            state: u32::from(GrantState::Active.code()),
+            revoked_ms: 0,
+        };
+        let mut body = Vec::new();
+        g.encode_body(&mut body).unwrap();
+        let k = DestinationGrantKey {
+            grant: DestinationGrantId::from_bytes(grant).unwrap(),
+        }
+        .encode_in(ns)
+        .unwrap();
+        mem.rows.lock().unwrap().insert(k, (1, body));
+    }
+
+    /// One `object.committed` job of `k1` whose observer answers one output, through the product sink (its own pointer
+    /// `host`) over `mem`: the job's run counts, its row, and the pointer the sink published under.
+    fn run_product(
+        mem: &Arc<Mem>,
+        c: &RequestContext,
+        host: Option<[u8; 16]>,
+    ) -> ((usize, usize), Job, Vec<Option<DestinationGrantId>>) {
+        run_product_exts(mem, c, host).0
+    }
+
+    /// [`run_product`], with the extension each proposal was published as.
+    #[allow(clippy::type_complexity)]
+    fn run_product_exts(
+        mem: &Arc<Mem>,
+        c: &RequestContext,
+        host: Option<[u8; 16]>,
+    ) -> (
+        ((usize, usize), Job, Vec<Option<DestinationGrantId>>),
+        Vec<Result<crate::exec::derived::ExtensionRef, PublishFailure>>,
+    ) {
+        one_event(mem);
+        let sink = Arc::new(ProductSink {
+            mem: mem.clone(),
+            host: host.map(|g| DestinationGrantId::from_bytes(g).unwrap()),
+            chosen: Mutex::default(),
+            exts: Mutex::default(),
+        });
+        let port = Arc::new(Script {
+            package: Some(RELEASE),
+            ..Script::default()
+        });
+        port.outputs.lock().unwrap().push_back(output());
+        let f = CommittedFeed::new(
+            Box::new(Port(port.clone())),
+            Arc::default(),
+            crate::stamp::tests::ANY,
+        )
+        .with_jobs(Jobs::with_holder([0xA1; 16], now))
+        .with_sink(sink.clone());
+        f.committed(c, bucket(), P);
+        let run = block_on(f.run_once(&**mem));
+        assert_eq!(keys(&port), vec![b"k1".to_vec()], "the bound observer ran");
+        let ids = f.jobs.as_ref().unwrap().enqueued.lock().unwrap().clone();
+        assert_eq!(ids.len(), 1);
+        let j = mem
+            .get::<Job>(&scope(c), &JobKey { job: ids[0] })
+            .expect("the job row");
+        let chosen = sink.chosen.lock().unwrap().clone();
+        let exts = sink.exts.lock().unwrap().clone();
+        (((run.delivered, run.recorded), j, chosen), exts)
+    }
+
+    /// S3.5 part (c) (SEAM-16 §3.8 `output`, §3.15; SEAM-14 §3.16 INV-AUZ-36), in a `data-path` build without
+    /// `bed-config-source` (the product's `default` and `generic`): a derived output of a job under a PluginBinding is
+    /// published under that binding's field 17 `output.destination_grant`, read by the feed with the event, and the
+    /// publication's own grant-row read is the authority.
+    /// ALLOW: the binding names grant B, whose row covers the source bucket and release in the job's namespace: the
+    /// output is published under B (never the host's pointer H, though H's row is live too), and the job succeeds with
+    /// the output's generation recorded.
+    /// DENY (each `EXT_CAPABILITY_DENIED`, the job dead-lettered, nothing published): the binding names no output (the
+    /// host's live H never stands in; refused before any work); it names B but B's row is for another bucket; it names
+    /// B but B's row is another tenant's namespace's (the namespace-scoped read conceals it).
+    /// PRESERVE: a job under no binding record still publishes under the host's own pointer (the bed's path).
+    #[test]
+    fn s35c_a_bound_output_publishes_under_its_bindings_grant_and_never_another() {
+        let other_bucket = BucketId::from_bytes([0x44; 16]).unwrap();
+        let other_tenant = NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([9; 16]).unwrap(),
+            namespace: ctx().scope().namespace,
+        };
+        let bound = DestinationGrantId::from_bytes(BOUND_GRANT).unwrap();
+        let host = DestinationGrantId::from_bytes(HOST_GRANT).unwrap();
+
+        // ALLOW: the binding's grant, with the host's live pointer beside it
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        bind(&mem, &c, Some(BOUND_GRANT));
+        grant_row(&mem, c.scope(), BOUND_GRANT, bucket());
+        grant_row(&mem, c.scope(), HOST_GRANT, bucket());
+        let ((delivered, recorded), j, chosen) = run_product(&mem, &c, Some(HOST_GRANT));
+        assert_eq!((delivered, recorded), (1, 0), "published");
+        assert_eq!(chosen, vec![Some(bound)], "under the binding's grant only");
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!(j.output_generation, OUTPUT_GENERATION.to_vec());
+
+        // DENY: each case refused for good, nothing published
+        let cases = [
+            ("the binding names no output", None, None, None),
+            (
+                "the binding's grant is for another bucket",
+                Some(BOUND_GRANT),
+                Some((*c.scope(), other_bucket)),
+                Some(bound),
+            ),
+            (
+                "the binding's grant is another tenant's namespace's",
+                Some(BOUND_GRANT),
+                Some((other_tenant, bucket())),
+                Some(bound),
+            ),
+        ];
+        for (what, output, row, want) in cases {
+            let (mem, c) = (Arc::new(Mem::default()), ctx());
+            bind(&mem, &c, output);
+            if let Some((ns, b)) = row {
+                grant_row(&mem, &ns, BOUND_GRANT, b);
+            }
+            grant_row(&mem, c.scope(), HOST_GRANT, bucket());
+            let ((delivered, recorded), j, chosen) = run_product(&mem, &c, Some(HOST_GRANT));
+            assert_eq!((delivered, recorded), (0, 1), "{what}: refused for good");
+            assert_eq!(chosen, vec![want], "{what}: the pointer");
+            assert_eq!(j.job_state(), Some(JobState::DeadLetter), "{what}");
+            assert_eq!(j.outcome, "EXT_CAPABILITY_DENIED", "{what}");
+            assert!(j.output_generation.is_empty(), "{what}: nothing published");
+        }
+
+        // PRESERVE: no binding record: the host's own pointer (a product sink has none, so it would be refused)
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        grant_row(&mem, c.scope(), HOST_GRANT, bucket());
+        let ((delivered, _), j, chosen) = run_product(&mem, &c, Some(HOST_GRANT));
+        assert_eq!(delivered, 1);
+        assert_eq!(chosen, vec![Some(host)]);
+        assert_eq!(j.output_generation, OUTPUT_GENERATION.to_vec());
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        let ((_, recorded), j, chosen) = run_product(&mem, &c, None);
+        assert_eq!(
+            (recorded, chosen),
+            (1, vec![None]),
+            "a product sink names none"
+        );
+        assert_eq!(j.outcome, "EXT_CAPABILITY_DENIED");
+    }
+
+    /// S4.23 t5 slice 2 (nv-stx6's SEAM-16 ruling and nv-stx7's SEAM-14 ruling of 19 November 2026), through the real
+    /// feed and publication: a job under a PluginBinding publishes as that binding's extension, which the host's feed read
+    /// from the job's own record, never the sink's.
+    /// ALLOW: the bound output is published as (its binding, the release it pins, uid 0), and that job principal is the
+    /// job's namespace's: the same extension in another namespace or tenant is another principal, and never the bed's.
+    /// PRESERVE: a job under no binding record publishes as the sink's own extension (the bed is unchanged).
+    #[test]
+    fn s423s2_a_bound_output_is_published_as_its_bindings_extension() {
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        bind(&mem, &c, Some(BOUND_GRANT));
+        grant_row(&mem, c.scope(), BOUND_GRANT, bucket());
+        let (((delivered, _), j, _), exts) = run_product_exts(&mem, &c, None);
+        assert_eq!(delivered, 1, "published");
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        let bound = crate::exec::derived::ExtensionRef {
+            release_digest: RELEASE,
+            provider_uid: 0,
+            binding: [1; 16],
+        };
+        assert_eq!(exts, vec![Ok(bound)], "as the binding's own extension");
+        let mine = crate::exec::derived::job_principal(c.scope(), &bound).unwrap();
+        let mut other_ns = *c.scope();
+        other_ns.namespace = nv_stx_types::id::NamespaceId::from_bytes([0x4B; 16]).unwrap();
+        let mut other_tenant = *c.scope();
+        other_tenant.tenant = nv_stx_types::id::TenantId::from_bytes([9; 16]).unwrap();
+        assert_ne!(
+            crate::exec::derived::job_principal(&other_ns, &bound),
+            Some(mine)
+        );
+        assert_ne!(
+            crate::exec::derived::job_principal(&other_tenant, &bound),
+            Some(mine)
+        );
+        assert_ne!(
+            crate::exec::derived::job_principal(c.scope(), &host_ext()),
+            Some(mine),
+            "never the bed's principal"
+        );
+
+        // PRESERVE: no binding record: the sink's own extension
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        grant_row(&mem, c.scope(), HOST_GRANT, bucket());
+        let (((delivered, _), _, _), exts) = run_product_exts(&mem, &c, Some(HOST_GRANT));
+        assert_eq!(delivered, 1);
+        assert_eq!(exts, vec![Ok(host_ext())]);
+    }
 }
 
 /// S3.4 (WP-D2-04 slice 1): a port that delivers each event as a job, so its worker heartbeats and checkpoints through
@@ -2582,7 +3201,8 @@ mod job_lease {
                 let jid = f.pending_job(ns_of(&c), P, 1).expect("the running job");
                 let mut r = vec![lease.heartbeat()];
                 let other = Jobs::with_holder(B, now);
-                block_on(other.cancel(&*mem, &scope(&c), bucket(), jid)).unwrap();
+                block_on(other.cancel(&*mem, &scope(&c), bucket(), jid, test_audit_node()))
+                    .unwrap();
                 let cancelled = job(&mem, &c, jid);
                 r.push(lease.heartbeat());
                 r.push(lease.checkpoint(b"late"));
@@ -2866,7 +3486,11 @@ mod s32_output_port {
     fn terms(inline_max: u64) -> OutputPort {
         OutputPort {
             now_ms,
-            ..OutputPort::new(DestinationGrantId::from_bytes(GRANT).unwrap(), inline_max)
+            ..OutputPort::new(
+                DestinationGrantId::from_bytes(GRANT).unwrap(),
+                inline_max,
+                now_ms,
+            )
         }
     }
 
@@ -2938,6 +3562,52 @@ mod s32_output_port {
             (Delivery::Delivered, ACK)
         );
         assert!(w.saw.lock().unwrap().is_empty());
+    }
+
+    /// S4.23 t5 slice 2 (nv-stx6's SEAM-16 condition 1): the job's binding record, as the feed read it, must pin the
+    /// release of the worker delivering it. DENY: a binding pinned to another release than the worker's: `begin_output`
+    /// and every staging are `EXT_CAPABILITY_DENIED`, no grant record is read and nothing is answered, so nothing can be
+    /// published. ALLOW: a binding pinning the worker's own release opens and answers its output under its own grant.
+    #[test]
+    fn s423s2_a_binding_pinned_to_another_release_than_its_worker_stages_nothing() {
+        let under = |release: [u8; 32]| {
+            let mut ev = event(5);
+            ev.binding = Some(Arc::new(crate::exec::binding_gate::Bound {
+                binding: [1; 16],
+                generation: 1,
+                release,
+                settings: None,
+                output: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                set_generation: 0,
+                namespace: Some([0x41; 16]),
+            }));
+            ev
+        };
+        // DENY
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        let (d, o, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&under([0xE2; 32]), &feed);
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        assert!(out.is_none(), "nothing answered");
+        assert_eq!(
+            *w.saw.lock().unwrap(),
+            vec![(
+                Some(GRANT),
+                Err(ExtError::CapabilityDenied),
+                vec![
+                    Err(ExtError::CapabilityDenied),
+                    Err(ExtError::CapabilityDenied)
+                ]
+            )]
+        );
+        assert_eq!(feed.reads(), 0, "no grant record is read");
+        // ALLOW
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        let (d, o, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&under(DEV), &feed);
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        assert!(out == Some(output()), "the staged output is answered");
+        assert_eq!(feed.reads(), 2);
     }
 
     /// DENY (SEAM-16 owner's ruling Q1, INV-EXT-14): the grant is live at begin and then revoked, reissued at another

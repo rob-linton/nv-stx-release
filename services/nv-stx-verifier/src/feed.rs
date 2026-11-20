@@ -180,6 +180,15 @@ impl FeedLog {
         })
     }
 
+    /// (S5.4 P4) Whether `node` is quarantined: an entry in force revokes the node whole (a `Node` entry with no
+    /// `below_key_epoch`: a replaced card's, SEAM-13 §3.22 step 1). No key epoch escapes it, so only a new `NodeId`
+    /// (the card re-activated and associated as a new node) is admitted again.
+    pub(crate) fn quarantines(&self, node: &[u8; 16]) -> bool {
+        self.current.iter().any(|e| {
+            matches!(&e.subject, Subject::Node { node_id, below_key_epoch: None } if node_id == node)
+        })
+    }
+
     /// The feed's generation.
     #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {

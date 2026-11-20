@@ -30,10 +30,11 @@ use std::num::NonZeroU64;
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelRequest, ChannelResponse, DEV_BUNDLES_CAPTURE_OP,
-    DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP,
-    DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP,
-    DEV_WORKSPACE_RESET_OP, DevCapabilities, DevProcess, DevProcesses, DevStateSnapshot,
-    DevWorkspaceReset, DevWorkspaceResult, MAX_DEV_PROCESSES,
+    DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP, DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP,
+    DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP, DEV_PROCESSES_LIST_OP, DEV_PROFILES_START_OP,
+    DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
+    DevProcess, DevProcesses, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
+    MAX_DEV_PROCESSES,
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::{ErrorCode, con, err};
@@ -63,11 +64,17 @@ pub(crate) enum Handler {
     /// [`faults::disarm`] (S2.13 WP-D1-13).
     FaultsDisarm,
     /// [`workspace`] (WP-D1-04 task 5): `reseed` for `dev.workspace.reseed`.
-    Workspace { reseed: bool },
+    Workspace {
+        reseed: bool,
+    },
     /// [`dumps`] (S2.11 slice 2): `dev.dumps.capture`, through the helper.
     DumpsCapture,
     /// [`dumps`] (S2.11 slice 2): `dev.dumps.list`.
+    /// [`dumps`] (S2.11 slice 3): `dev.profiles.start`, through the helper.
+    ProfilesStart,
     DumpsList,
+    /// [`dumps`] (S2.11 slice 2b): `dev.dumps.fetch`.
+    DumpsFetch,
     /// [`bundle`] (S2.13 PR-4): `dev.bundles.capture`, a read.
     BundleCapture,
 }
@@ -140,11 +147,21 @@ pub(crate) const DEV_OPS: &[DevOp] = &[
         read: true,
         handler: Handler::DumpsList,
     },
+    DevOp {
+        name: DEV_DUMPS_FETCH_OP,
+        read: true,
+        handler: Handler::DumpsFetch,
+    },
     // XO ruling OQ2: a read (no operation_key, no card audit)
     DevOp {
         name: DEV_BUNDLES_CAPTURE_OP,
         read: true,
         handler: Handler::BundleCapture,
+    },
+    DevOp {
+        name: DEV_PROFILES_START_OP,
+        read: false,
+        handler: Handler::ProfilesStart,
     },
 ];
 
@@ -244,7 +261,11 @@ pub(crate) fn answer(
             Err(code) => return refusal(request_id, code),
         },
         // served by [`dumps`] and [`bundle`], off the channel's task; never reaches here
-        Handler::DumpsCapture | Handler::DumpsList | Handler::BundleCapture => {
+        Handler::DumpsCapture
+        | Handler::DumpsList
+        | Handler::DumpsFetch
+        | Handler::BundleCapture
+        | Handler::ProfilesStart => {
             return refusal(request_id, err::ERR_INTERNAL);
         }
     };
@@ -267,7 +288,7 @@ fn ok<E>(request_id: nv_stx_types::id::RequestId, body: Result<Vec<u8>, E>) -> C
     }
 }
 
-/// `dev.dumps.capture` and `dev.dumps.list` of `req`, which passed the §3.12 checks ([`crate::mgmt::dev_dumps`]): the
+/// `dev.dumps.capture`, `dev.dumps.list`, `dev.dumps.fetch` and `dev.profiles.start` of `req`, which passed the §3.12 checks ([`crate::mgmt::dev_dumps`]): the
 /// binding's console delegate is the owner; the helper wait and the directory read run on a blocking thread. A card
 /// without a packages store answers `ERR_UNSUPPORTED`.
 pub(crate) async fn dumps(
@@ -287,22 +308,29 @@ pub(crate) async fn dumps(
     let Some(dev) = req.dev.clone() else {
         return refusal(request_id, err::ERR_MALFORMED_MESSAGE);
     };
-    let capture = op.handler == Handler::DumpsCapture;
+    let handler = op.handler;
     let body = match &req.body {
         BodyDescriptor::Inline(b) => b.clone(),
-        _ if capture => return refusal(request_id, err::ERR_MALFORMED_MESSAGE),
+        _ if handler != Handler::DumpsList => {
+            return refusal(request_id, err::ERR_MALFORMED_MESSAGE);
+        }
         _ => Vec::new(),
     };
     let done = tokio::task::spawn_blocking(move || {
-        if capture {
-            dev_dumps::capture(&p, owner, &dev, &body, dev_dumps::CAPTURE_WAIT).map(|c| c.encode())
-        } else {
-            dev_dumps::list(
-                &p,
-                owner,
-                std::path::Path::new(nv_stx_config::dev_dump::DEV_DUMPS_DIR),
-            )
-            .map(|l| l.encode())
+        let dir = std::path::Path::new(nv_stx_config::dev_dump::DEV_DUMPS_DIR);
+        match handler {
+            Handler::DumpsCapture => {
+                dev_dumps::capture(&p, owner, &dev, &body, dev_dumps::CAPTURE_WAIT)
+                    .map(|c| c.encode().map_err(|_| ()))
+            }
+            Handler::ProfilesStart => {
+                dev_dumps::profile(&p, owner, &dev, &body, dev_dumps::CAPTURE_WAIT)
+                    .map(|c| c.encode().map_err(|_| ()))
+            }
+            Handler::DumpsFetch => {
+                dev_dumps::fetch(&p, owner, &body, dir).map(|c| c.encode().map_err(|_| ()))
+            }
+            _ => dev_dumps::list(&p, owner, dir).map(|l| l.encode().map_err(|_| ())),
         }
     })
     .await;

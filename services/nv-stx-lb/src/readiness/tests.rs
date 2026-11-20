@@ -1,0 +1,808 @@
+//! `lb.readiness` (S5.8 slice 4): the authn ALLOW and DENY halves over real TLS 1.3 handshakes against the listener's
+//! own accept loop, the frontend verifier's rule one input at a time, the empty node, the drain, another pool and a
+//! bad request, and the 200 body against `schemas/config/net-readiness.v1.schema.json`.
+//!
+//! The PKI: a signed trust bundle (the product tests' `World`: its root and admission member) whose `svc`, `kms` and
+//! `frontend` planes each hold one CA made here, so a leaf can differ from the ALLOW leaf by one input (its plane, its
+//! EKU, its role, its domain, its validity).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::sync::Arc;
+
+use nv_stx_identity::evidence::IdCode;
+use nv_stx_identity::trust::{Capability, Plane, VerifiedTrustBundle, verify_trust_bundle};
+use nv_stx_net::haproxy::Token;
+use nv_stx_net::readiness::{ReadinessState, ReasonCode, route};
+use nv_stx_types::ServiceRole;
+use nv_stx_types::id::{ClusterId, NodeId};
+use rcgen::string::Ia5String;
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use serde_json::Value;
+use tokio::io::AsyncReadExt as _;
+
+use super::verify::{FrontendProbeVerifier, judge};
+use super::*;
+use crate::admission::product_tests::{NOW_MS, World};
+
+const CLUSTER: [u8; 16] = [0x5C; 16];
+const POOL: &str = "p_5be0c1";
+
+/// A CA made here (self-signed: a plane anchor needs no chain to the root).
+struct Ca {
+    key: KeyPair,
+    params: CertificateParams,
+    der: Vec<u8>,
+}
+
+fn ca(cn: &str) -> Ca {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, cn);
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let der = params.self_signed(&key).unwrap().der().to_vec();
+    Ca { key, params, der }
+}
+
+/// What a leaf differs by.
+struct LeafSpec<'a> {
+    domain: &'a str,
+    role: &'a str,
+    ekus: Vec<ExtendedKeyUsagePurpose>,
+    not_after: Option<(i32, u8, u8)>,
+}
+
+fn frontend<'a>() -> LeafSpec<'a> {
+    LeafSpec {
+        domain: "prod",
+        role: "frontend/q/ig_test",
+        ekus: vec![ExtendedKeyUsagePurpose::ClientAuth],
+        not_after: None,
+    }
+}
+
+/// A P-256 leaf from `ca`, its SAN URI 1 `nvstx://<domain>/<cluster>/node/<node>/role/<role>`.
+fn leaf(ca: &Ca, s: &LeafSpec<'_>) -> (Vec<u8>, PrivateKeyDer<'static>) {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let cluster = ClusterId::from_bytes(CLUSTER).unwrap().to_text();
+    let node = NodeId::from_bytes([0x7F; 16]).unwrap().to_text();
+    let uri = format!("nvstx://{}/{cluster}/node/{node}/role/{}", s.domain, s.role);
+    let mut p = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "probe");
+    p.distinguished_name = dn;
+    p.is_ca = IsCa::ExplicitNoCa;
+    p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    p.extended_key_usages = s.ekus.clone();
+    p.subject_alt_names = vec![SanType::URI(Ia5String::try_from(uri).unwrap())];
+    if let Some((y, m, d)) = s.not_after {
+        p.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        p.not_after = rcgen::date_time_ymd(y, m, d);
+    }
+    let issuer = Issuer::from_params(&ca.params, &ca.key);
+    let der = p.signed_by(&key, &issuer).unwrap().der().to_vec();
+    let pk = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    (der, pk)
+}
+
+/// The world: the bundle with one CA per plane.
+struct Pki {
+    _world: World,
+    bundle: VerifiedTrustBundle,
+    svc: Ca,
+    kms: Ca,
+    frontend: Ca,
+}
+
+fn pki(tag: &str) -> Pki {
+    let world = World::new(tag);
+    let (svc, kms, frontend) = (ca("svc CA"), ca("kms CA"), ca("frontend CA"));
+    let mut content = world.content();
+    content.planes = vec![
+        (Plane::Svc, vec![svc.der.clone()]),
+        (Plane::Kms, vec![kms.der.clone()]),
+        (Plane::Frontend, vec![frontend.der.clone()]),
+    ];
+    let bytes = world.root.sign_bundle(&content).unwrap();
+    let bundle = verify_trust_bundle(&bytes, &world.root.pin().unwrap()).unwrap();
+    Pki {
+        _world: world,
+        bundle,
+        svc,
+        kms,
+        frontend,
+    }
+}
+
+fn now() -> UnixTime {
+    UnixTime::since_unix_epoch(core::time::Duration::from_millis(NOW_MS))
+}
+
+fn at_now() -> Option<(u64, UnixTime)> {
+    Some((NOW_MS, now()))
+}
+
+fn frontend_anchors(p: &Pki) -> Vec<CertificateDer<'static>> {
+    p.bundle
+        .plane_anchor_certs(Plane::Frontend)
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect()
+}
+
+fn signing_key(k: &PrivateKeyDer<'static>) -> Arc<dyn rustls::sign::SigningKey> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .key_provider
+        .load_private_key(k.clone_key())
+        .unwrap()
+}
+
+/// The lb's server leaf (an svc leaf, serverAuth) for the acceptor.
+fn server_leaf(p: &Pki) -> Arc<CertifiedKey> {
+    let (der, key) = leaf(
+        &p.svc,
+        &LeafSpec {
+            domain: "prod",
+            role: "lb",
+            ekus: vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+            not_after: None,
+        },
+    );
+    Arc::new(CertifiedKey::new(
+        vec![CertificateDer::from(der)],
+        signing_key(&key),
+    ))
+}
+
+/// Signals with a decision that never expires (the server leaf is not used in process).
+fn live() -> Arc<Signals> {
+    let signals = Arc::new(Signals::default());
+    let key = signing_key(&leaf(&ca("x"), &frontend()).1);
+    signals.adopt(u64::MAX, Arc::new(CertifiedKey::new(Vec::new(), key)));
+    signals
+}
+
+fn inputs(signals: Arc<Signals>, endpoints: usize) -> LbInputs {
+    LbInputs {
+        s3: true,
+        endpoints,
+        service_generation: InstanceGeneration::new(42).unwrap(),
+        clock: at_now,
+        signals,
+    }
+}
+
+fn evaluator() -> Evaluator {
+    Evaluator::new(
+        Token::new("m_a1").unwrap(),
+        Token::new(POOL).unwrap(),
+        ConfigGeneration::new(17).unwrap(),
+        InstanceGeneration::new(1).unwrap(),
+    )
+}
+
+/// A listener on loopback with a risen cache, serving until the test ends; its address.
+async fn listening(p: &Pki) -> SocketAddr {
+    let signals = Arc::new(Signals::default());
+    signals.adopt(u64::MAX, server_leaf(p));
+    let verifier = FrontendProbeVerifier::new(&p.bundle, "prod").unwrap();
+    let acceptor = acceptor(Arc::clone(&signals), Arc::new(verifier)).unwrap();
+    let inputs = inputs(signals, 1);
+    let mut ev = evaluator();
+    for _ in 0..nv_stx_net::readiness::RISE_AFTER {
+        ev.evaluate(&inputs, NOW_MS);
+    }
+    let (tx, rx) = cache(&mut ev, &inputs);
+    assert_eq!(tx.borrow().state, ReadinessState::Ready);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _keep = tx;
+        run(listener, acceptor, Limits::probe(), rx).await
+    });
+    addr
+}
+
+/// Accepts any server certificate: these tests judge the lb's client verifier, not the probe's.
+#[derive(Debug)]
+struct AnyServer;
+
+impl rustls::client::danger::ServerCertVerifier for AnyServer {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            m,
+            c,
+            d,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A probe with `client` (a chain and key, or none) and ALPN `http/1.1`: the bytes the lb answered, or the error.
+async fn probe(
+    addr: SocketAddr,
+    client: Option<(Vec<u8>, PrivateKeyDer<'static>)>,
+    request: &str,
+) -> std::io::Result<Vec<u8>> {
+    let b = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AnyServer));
+    let mut cfg = match client {
+        Some((der, key)) => b
+            .with_client_auth_cert(vec![CertificateDer::from(der)], key)
+            .unwrap(),
+        None => b.with_no_client_auth(),
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("lb").unwrap(), tcp)
+        .await?;
+    tls.write_all(request.as_bytes()).await?;
+    let mut out = Vec::new();
+    tls.read_to_end(&mut out).await?;
+    Ok(out)
+}
+
+const GET: &str = "GET /readiness/v1/pools/p_5be0c1 HTTP/1.1\r\nHost: readiness\r\n\r\n";
+
+/// A DENY: the lb answered nothing (the handshake failed on the client's certificate).
+fn refused(r: &std::io::Result<Vec<u8>>) -> bool {
+    match r {
+        Err(_) => true,
+        Ok(b) => b.is_empty(),
+    }
+}
+
+/// The status and JSON body of a response.
+fn parse(resp: &[u8]) -> (u16, Value) {
+    let text = std::str::from_utf8(resp).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|s| s.get(..3))
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, serde_json::from_str(body).unwrap())
+}
+
+// ---- the schema, by a small structural validator over its own keywords ----
+
+fn schema() -> Value {
+    let p = format!(
+        "{}/../../schemas/config/net-readiness.v1.schema.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// `^[a-z][a-z0-9_-]{0,31}$` and `^[1-9][0-9]{0,19}$`, the schema's two patterns, by hand.
+fn pattern_ok(pattern: &str, s: &str) -> bool {
+    let b = s.as_bytes();
+    match pattern {
+        "^[a-z][a-z0-9_-]{0,31}$" => {
+            (1..=32).contains(&b.len())
+                && b[0].is_ascii_lowercase()
+                && b.iter().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-'
+                })
+        }
+        "^[1-9][0-9]{0,19}$" => {
+            (1..=20).contains(&b.len()) && b[0] != b'0' && b.iter().all(u8::is_ascii_digit)
+        }
+        other => panic!("extend the validator for {other}"),
+    }
+}
+
+fn validate(root: &Value, s: &Value, v: &Value, path: &str) -> Result<(), String> {
+    let s = match s.get("$ref").and_then(Value::as_str) {
+        Some(r) => &root["$defs"][r.strip_prefix("#/$defs/").unwrap()],
+        None => s,
+    };
+    if let Some(c) = s.get("const")
+        && c != v
+    {
+        return Err(format!("{path}: const"));
+    }
+    if let Some(e) = s.get("enum").and_then(Value::as_array)
+        && !e.contains(v)
+    {
+        return Err(format!("{path}: enum"));
+    }
+    match s.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let o = v.as_object().ok_or(format!("{path}: not an object"))?;
+            for r in s["required"].as_array().unwrap() {
+                if !o.contains_key(r.as_str().unwrap()) {
+                    return Err(format!("{path}: missing {r}"));
+                }
+            }
+            let props = s["properties"].as_object().unwrap();
+            for (k, x) in o {
+                let sub = props.get(k).ok_or(format!("{path}: unknown {k}"))?;
+                validate(root, sub, x, &format!("{path}.{k}"))?;
+            }
+        }
+        Some("string") => {
+            let t = v.as_str().ok_or(format!("{path}: not a string"))?;
+            let len = u64::try_from(t.len()).unwrap();
+            if s.get("minLength")
+                .and_then(Value::as_u64)
+                .is_some_and(|m| len < m)
+                || s.get("maxLength")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|m| len > m)
+            {
+                return Err(format!("{path}: length"));
+            }
+            if let Some(p) = s.get("pattern").and_then(Value::as_str)
+                && !pattern_ok(p, t)
+            {
+                return Err(format!("{path}: pattern"));
+            }
+        }
+        Some("integer") => {
+            let n = v
+                .as_u64()
+                .ok_or(format!("{path}: not a non-negative integer"))?;
+            if s.get("minimum")
+                .and_then(Value::as_u64)
+                .is_some_and(|m| n < m)
+                || s.get("maximum")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|m| n > m)
+            {
+                return Err(format!("{path}: range"));
+            }
+        }
+        None => {}
+        Some(other) => panic!("extend the validator for type {other}"),
+    }
+    Ok(())
+}
+
+fn schema_valid(v: &Value) -> Result<(), String> {
+    let root = schema();
+    validate(&root, &root, v, "$")
+}
+
+/// The validator is not vacuous: the committed fixture passes, and one changed member of it fails.
+#[test]
+fn the_schema_validator_reads_the_schema() {
+    let fixture: Value = serde_json::from_str(
+        &std::fs::read_to_string(format!(
+            "{}/../../schemas/config/fixtures/net-readiness/ready.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    schema_valid(&fixture).unwrap();
+    for (k, bad) in [
+        ("state", Value::from("up")),
+        ("service_generation", Value::from(42)),
+        ("config_generation", Value::from("017")),
+        ("pool", Value::from("P_UPPER")),
+        ("weight_pct", Value::from(0)),
+        ("reason", Value::from("fine")),
+        ("v", Value::from(2)),
+    ] {
+        let mut f = fixture.clone();
+        f[k] = bad;
+        assert!(schema_valid(&f).is_err(), "{k}");
+    }
+    let mut extra = fixture.clone();
+    extra["tenant"] = Value::from("t");
+    assert!(schema_valid(&extra).is_err());
+}
+
+// ---- ALLOW and DENY over the listener ----
+
+/// ALLOW (SEAM-13 INV-ID-48): a frontend-plane `frontend/q/...` certificate gets 200 and a schema-valid body.
+#[tokio::test]
+async fn allow_a_frontend_plane_frontend_cert_gets_200() {
+    let p = pki("rdy-allow");
+    let addr = listening(&p).await;
+    let resp = probe(addr, Some(leaf(&p.frontend, &frontend())), GET)
+        .await
+        .unwrap();
+    let (status, body) = parse(&resp);
+    assert_eq!(status, 200);
+    assert_eq!(body["state"], "ready");
+    assert_eq!(body["reason"], "ok");
+    assert_eq!(body["pool"], POOL);
+    schema_valid(&body).unwrap();
+    assert!(
+        resp.len() < 1024,
+        "the body is bounded (≤ 512) and the head small"
+    );
+}
+
+/// DENY: no client certificate is refused at the handshake (`tls.service` makes one mandatory).
+#[tokio::test]
+async fn deny_no_client_cert() {
+    let p = pki("rdy-nocert");
+    let addr = listening(&p).await;
+    assert!(refused(&probe(addr, None, GET).await));
+}
+
+/// DENY: a `frontend` leaf chained to the `svc` plane, and one chained to the `kms` plane, are refused.
+#[tokio::test]
+async fn deny_another_planes_chain() {
+    let p = pki("rdy-planes");
+    let addr = listening(&p).await;
+    assert!(refused(
+        &probe(addr, Some(leaf(&p.svc, &frontend())), GET).await
+    ));
+    assert!(refused(
+        &probe(addr, Some(leaf(&p.kms, &frontend())), GET).await
+    ));
+    // the same request with the frontend-plane leaf is answered: the plane alone made the difference
+    assert!(!refused(
+        &probe(addr, Some(leaf(&p.frontend, &frontend())), GET).await
+    ));
+}
+
+/// DENY: a frontend-plane leaf without the clientAuth EKU (serverAuth only).
+#[tokio::test]
+async fn deny_a_frontend_plane_chain_without_client_auth() {
+    let p = pki("rdy-eku");
+    let addr = listening(&p).await;
+    let spec = LeafSpec {
+        ekus: vec![ExtendedKeyUsagePurpose::ServerAuth],
+        ..frontend()
+    };
+    assert!(refused(
+        &probe(addr, Some(leaf(&p.frontend, &spec)), GET).await
+    ));
+}
+
+/// DENY: a frontend-plane leaf whose svc role is not `frontend`.
+#[tokio::test]
+async fn deny_a_frontend_plane_cert_of_another_role() {
+    let p = pki("rdy-role");
+    let addr = listening(&p).await;
+    let spec = LeafSpec {
+        role: "lb",
+        ..frontend()
+    };
+    assert!(refused(
+        &probe(addr, Some(leaf(&p.frontend, &spec)), GET).await
+    ));
+}
+
+/// nv-stx7's ruling (3): a frontend-plane certificate is refused on the service-plane mTLS path. nv-stx-lb has no
+/// service-plane listener of its own, so the path is nv-stx-identity's `service_peer_server_config` (the `storage.rpc`
+/// acceptor's configuration) under the bundle's `svc` plane: the ALLOW leaf of `lb.readiness` is refused there.
+#[tokio::test]
+async fn a_frontend_plane_cert_is_refused_on_the_service_plane_path() {
+    use nv_stx_identity::service_peer::{
+        DEFAULT_MAX_STALENESS_MS, NVRPC_ALPN, ServicePeerPolicy, ServicePeerVerifier,
+        service_peer_server_config,
+    };
+    let p = pki("rdy-svcpath");
+    let cluster = ClusterId::from_bytes(CLUSTER).unwrap();
+    let members = p.bundle.member_keys(Capability::AdmissionSign);
+    let svc_anchors: Vec<CertificateDer<'static>> = p
+        .bundle
+        .plane_anchor_certs(Plane::Svc)
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    let policy = ServicePeerPolicy::new(
+        "prod",
+        cluster,
+        cluster,
+        svc_anchors,
+        &members,
+        vec![
+            (ServiceRole::Lb, None),
+            (ServiceRole::Frontend, Some("ig_test".to_owned())),
+        ],
+        DEFAULT_MAX_STALENESS_MS,
+    )
+    .unwrap();
+    let cfg = service_peer_server_config(
+        server_leaf(&p),
+        Arc::new(ServicePeerVerifier::new(Arc::new(policy))),
+        NVRPC_ALPN,
+    )
+    .unwrap();
+    let mut server = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+    let (der, key) = leaf(&p.frontend, &frontend());
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AnyServer))
+    .with_client_auth_cert(vec![CertificateDer::from(der)], key)
+    .unwrap();
+    client_cfg.alpn_protocols = vec![b"nvrpc/1".to_vec()];
+    let mut client = rustls::ClientConnection::new(
+        Arc::new(client_cfg),
+        ServerName::try_from("storage").unwrap(),
+    )
+    .unwrap();
+    // drive the handshake in memory until one side fails or both finish
+    let mut refused_by_server = None;
+    for _ in 0..10 {
+        let mut buf = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut buf).unwrap();
+        }
+        let mut rd = &buf[..];
+        while !rd.is_empty() {
+            server.read_tls(&mut rd).unwrap();
+        }
+        if let Err(e) = server.process_new_packets() {
+            refused_by_server = Some(e);
+            break;
+        }
+        let mut buf = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut buf).unwrap();
+        }
+        let mut rd = &buf[..];
+        while !rd.is_empty() {
+            client.read_tls(&mut rd).unwrap();
+        }
+        let _ = client.process_new_packets();
+    }
+    assert!(
+        matches!(
+            refused_by_server,
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ),
+        "{refused_by_server:?}"
+    );
+}
+
+// ---- the rule, one input at a time ----
+
+#[test]
+fn judge_takes_the_frontend_plane_frontend_leaf_only() {
+    let p = pki("rdy-judge");
+    let anchors = frontend_anchors(&p);
+    let chain = |ca: &Ca, s: &LeafSpec<'_>| vec![CertificateDer::from(leaf(ca, s).0)];
+    assert_eq!(
+        judge(&chain(&p.frontend, &frontend()), &anchors, false, now()),
+        Ok(())
+    );
+    assert_eq!(
+        judge(&chain(&p.svc, &frontend()), &anchors, false, now()),
+        Err(IdCode::CertChainInvalid)
+    );
+    assert_eq!(
+        judge(&chain(&p.kms, &frontend()), &anchors, false, now()),
+        Err(IdCode::CertChainInvalid)
+    );
+    let no_client_auth = LeafSpec {
+        ekus: vec![ExtendedKeyUsagePurpose::ServerAuth],
+        ..frontend()
+    };
+    assert_eq!(
+        judge(&chain(&p.frontend, &no_client_auth), &anchors, false, now()),
+        Err(IdCode::CertChainInvalid)
+    );
+    let storage = LeafSpec {
+        role: "storage",
+        ..frontend()
+    };
+    assert_eq!(
+        judge(&chain(&p.frontend, &storage), &anchors, false, now()),
+        Err(IdCode::RoleMismatch)
+    );
+    // an unqualified frontend leaf is a frontend leaf: the qualifier is not matched until the reconciler slice
+    let unqualified = LeafSpec {
+        role: "frontend",
+        ..frontend()
+    };
+    assert_eq!(
+        judge(&chain(&p.frontend, &unqualified), &anchors, false, now()),
+        Ok(())
+    );
+}
+
+/// SEAM-13 INV-ID-17: a `dev-*` leaf only at a development lb; a production leaf is not refused for its domain.
+#[test]
+fn judge_takes_a_dev_leaf_only_at_a_dev_lb() {
+    let p = pki("rdy-dev");
+    let anchors = frontend_anchors(&p);
+    let dev = LeafSpec {
+        domain: "dev-bed1",
+        ..frontend()
+    };
+    let chain = vec![CertificateDer::from(leaf(&p.frontend, &dev).0)];
+    assert_eq!(
+        judge(&chain, &anchors, false, now()),
+        Err(IdCode::TrustDomainMismatch)
+    );
+    assert_eq!(judge(&chain, &anchors, true, now()), Ok(()));
+}
+
+/// A leaf outside its validity is refused (an expired one as expired).
+#[test]
+fn judge_needs_a_valid_time_window() {
+    let p = pki("rdy-time");
+    let anchors = frontend_anchors(&p);
+    let expired = LeafSpec {
+        not_after: Some((2021, 1, 1)),
+        ..frontend()
+    };
+    let chain = vec![CertificateDer::from(leaf(&p.frontend, &expired).0)];
+    assert_eq!(
+        judge(&chain, &anchors, false, now()),
+        Err(IdCode::CertExpired)
+    );
+}
+
+/// A bundle without a frontend plane builds no verifier (so no lb.readiness is bound).
+#[test]
+fn no_frontend_plane_no_verifier() {
+    let world = World::new("rdy-noplane");
+    let bytes = world.root.sign_bundle(&world.content()).unwrap();
+    let bundle = verify_trust_bundle(&bytes, &world.root.pin().unwrap()).unwrap();
+    assert_eq!(
+        FrontendProbeVerifier::new(&bundle, "prod").err(),
+        Some(IdCode::CertChainInvalid)
+    );
+}
+
+// ---- the answers, in process ----
+
+fn evaluated(inputs: &LbInputs, times: usize) -> ReadinessReport {
+    let mut ev = evaluator();
+    let mut last = None;
+    for t in 0..times {
+        last = Some(ev.evaluate(inputs, NOW_MS + u64::try_from(t).unwrap()));
+    }
+    last.unwrap()
+}
+
+/// INV-NET-11 (the CT-NET-09 shape, in process): an empty node answers 503 `not_assigned`, a node without S3
+/// `s3_provider_absent`, however long it runs.
+#[test]
+fn an_empty_node_is_503_not_assigned() {
+    let signals = live();
+    let r = evaluated(&inputs(Arc::clone(&signals), 0), 10);
+    let (status, bytes) = answer(route("GET /readiness/v1/pools/p_5be0c1 HTTP/1.1"), &r);
+    let (s, body) = parse(&bytes);
+    assert_eq!((status, s), (503, 503));
+    assert_eq!(body["state"], "not_ready");
+    assert_eq!(body["reason"], "not_assigned");
+    schema_valid(&body).unwrap();
+    let mut no_s3 = inputs(signals, 3);
+    no_s3.s3 = false;
+    assert_eq!(evaluated(&no_s3, 10).reason, ReasonCode::S3ProviderAbsent);
+}
+
+/// SEAM-12 INV-NET-12: a stop answers 404 `draining` (its own evaluation, at once).
+#[test]
+fn a_drain_is_404() {
+    let signals = live();
+    let i = inputs(Arc::clone(&signals), 1);
+    let mut ev = evaluator();
+    for t in 0..3 {
+        assert_eq!(
+            ev.evaluate(&i, t).http_status(),
+            if t < 2 { 503 } else { 200 }
+        );
+    }
+    signals.drain();
+    let r = ev.evaluate(&i, 4);
+    let (status, bytes) = answer(route("GET /readiness/v1/pools/p_5be0c1 HTTP/1.1"), &r);
+    assert_eq!(status, 404);
+    let (_, body) = parse(&bytes);
+    assert_eq!(
+        (body["state"].as_str(), body["reason"].as_str()),
+        (Some("draining"), Some("draining"))
+    );
+    schema_valid(&body).unwrap();
+}
+
+/// A storage session down is transient: one degraded evaluation keeps 200, the second is 503 `metadata_unreachable`;
+/// the service decision past its `not_after` is 503 `admission_expired` at once; no trusted time `clock_untrusted`.
+#[test]
+fn degraded_falls_on_the_second_evaluation_and_authority_at_once() {
+    let signals = live();
+    let i = inputs(Arc::clone(&signals), 1);
+    let mut ev = evaluator();
+    for t in 0..3 {
+        ev.evaluate(&i, t);
+    }
+    signals.set_degraded(true);
+    assert_eq!(ev.evaluate(&i, 3).http_status(), 200);
+    let r = ev.evaluate(&i, 4);
+    assert_eq!(
+        (r.http_status(), r.reason),
+        (503, ReasonCode::MetadataUnreachable)
+    );
+    signals.set_degraded(false);
+    let mut ev = evaluator();
+    for t in 0..3 {
+        ev.evaluate(&i, t);
+    }
+    signals.adopt(NOW_MS, signals.current().unwrap());
+    let r = ev.evaluate(&i, 5);
+    assert_eq!(
+        (r.http_status(), r.reason),
+        (503, ReasonCode::AdmissionExpired)
+    );
+    let mut untrusted = inputs(signals, 1);
+    untrusted.clock = || None;
+    assert_eq!(evaluated(&untrusted, 5).reason, ReasonCode::ClockUntrusted);
+}
+
+/// Another pool is 503 `not_assigned`; any other request is 400, never 404.
+#[test]
+fn another_pool_is_503_and_a_bad_request_400() {
+    let signals = live();
+    let r = evaluated(&inputs(signals, 1), 3);
+    assert_eq!(r.state, ReadinessState::Ready);
+    let (status, bytes) = answer(route("GET /readiness/v1/pools/p_other HTTP/1.1"), &r);
+    let (_, body) = parse(&bytes);
+    assert_eq!(
+        (status, body["pool"].as_str(), body["reason"].as_str()),
+        (503, Some("p_other"), Some("not_assigned"))
+    );
+    for bad in [
+        "GET /v1/health HTTP/1.1",
+        "POST /readiness/v1/pools/p_5be0c1 HTTP/1.1",
+        "GET /readiness/v1/pools/p_5be0c1?x HTTP/1.1",
+    ] {
+        let (status, bytes) = answer(route(bad), &r);
+        assert_eq!(status, 400, "{bad}");
+        assert!(bytes.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+    }
+}

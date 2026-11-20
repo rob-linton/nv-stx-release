@@ -31,8 +31,8 @@ use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, CreateDestinationGrantRequest, DeleteBucketRequest, OWNER_ONLY_POLICY,
     PutBucketPolicyRequest, PutBucketVersioningRequest, RevokeDestinationGrantRequest,
-    create_bucket, create_destination_grant, delete_bucket_fenced, put_bucket_policy,
-    put_bucket_versioning, revoke_destination_grant,
+    create_bucket, create_destination_grant, delete_bucket_fenced, delete_bucket_member_fenced,
+    put_bucket_policy, put_bucket_versioning, revoke_destination_grant,
 };
 use nv_stx_cp_019_tikv_metadata::bucket_limits::{
     PutBucketLimitsRequest, ReadBucketLimitsRequest, put_bucket_limits, read_bucket_limits,
@@ -128,6 +128,15 @@ mod lineage_e2e_tests;
 /// 6 November 2026). A GET now sends the plan's `window_size` where the stream can carry it ([`get_window`]); this is
 /// the window when the plan names none, and the test doubles' [`StreamIo::max_window`].
 pub(crate) const WINDOW_BYTES: usize = 61_440;
+
+/// q150 P3-3 (the SEAM-03 owner's ruling): a product node's membership release list, from the same one catalog read
+/// `window` (`ExecSource::product_window`) its window rows are written from: the catalog's namespaces, so a release
+/// reads and settles a released peer's rows in each of them. A single-holder or no catalog (`None`): none, as before.
+pub(in crate::exec) fn product_release_list(
+    window: Option<&(Vec<NodeId>, Vec<NamespaceScope>)>,
+) -> &[NamespaceScope] {
+    window.map_or(&[], |(_, namespaces)| namespaces.as_slice())
+}
 
 /// A GET's window: the plan's `window_size` (the lb's receive bound, `validate_event`), capped by what one frame of
 /// this stream can carry. Never 0.
@@ -371,6 +380,35 @@ struct PoolData {
     id: DriveId,
     allocations: Vec<Allocation>,
     placement: Option<placement::PoolPlacement>,
+}
+
+/// S4.4 task 5b: the reclaimer's view of the data path's pools for a rebalance, from the capacity thread's readings.
+struct PoolsRebalance(std::sync::Weak<OnceLock<DataPath>>);
+
+impl super::reclaim::Rebalance for PoolsRebalance {
+    fn pool_of(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+        let data = self.0.upgrade()?;
+        placement::pool_of(&data.get()?.pools, allocation)
+    }
+
+    fn past_high_water(&self, allocation: [u8; 16], shed: u64) -> bool {
+        let Some(data) = self.0.upgrade() else {
+            return false;
+        };
+        data.get().is_some_and(|d| {
+            placement::rebalance_source(&d.pools, allocation, shed, Instant::now())
+        })
+    }
+
+    fn destination(
+        &self,
+        allocation: [u8; 16],
+        ns: ([u8; 16], [u8; 16]),
+        need: u64,
+    ) -> Option<([u8; 16], [u8; 16])> {
+        let data = self.0.upgrade()?;
+        placement::rebalance_destination(&data.get()?.pools, allocation, ns, need, Instant::now())
+    }
 }
 
 /// The data path once the pools are open.
@@ -696,6 +734,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     idle: Option<Arc<super::idle_trim::Activity>>,
     /// S4.4 slice 2 (`[scrub] bytes_per_s`): the scrub's byte rate; 0 (the default) starts no scrub thread.
     scrub_bytes_per_s: u64,
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`): the bytes one reclaimer pass may move off pools past high-water; 0
+    /// is no rebalance.
+    rebalance_bytes_per_pass: u64,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
@@ -834,6 +875,27 @@ impl<S: ExecSource> ExecHost<S> {
             return Ok(now);
         }
         product_retention_now()
+    }
+
+    /// Whether this host serves a bed source (its window and its fences are the bed's), never a product start.
+    fn bed_source(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        {
+            self.source.window_source().is_some()
+        }
+        #[cfg(not(feature = "bed-config-source"))]
+        {
+            false
+        }
+    }
+
+    /// S6.29-P4c (P4b review M3): whether this is a product start on a multi-holder catalog
+    /// (`node_window::product_multi_holder` over the catalog's `holders[]` and this process's writer lease), whether or
+    /// not it kept a window. `false` for a bed source. No metadata call.
+    fn catalog_multi_holder(&self) -> bool {
+        let catalog = self.source.product_holder_count();
+        let lease = self.bench.as_ref().and_then(|b| b.lease());
+        super::node_window::product_multi_holder(catalog, lease.as_deref())
     }
 }
 
@@ -1060,6 +1122,7 @@ impl<S: ExecSource> ExecHost<S> {
             put_zero_copy: false,
             idle: None,
             scrub_bytes_per_s: 0,
+            rebalance_bytes_per_pass: super::reclaim::REBALANCE_BYTES_PER_PASS,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1230,7 +1293,6 @@ impl<S: ExecSource> ExecHost<S> {
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
     /// background thread delivers the events through `deliver` (its own provider session, never the gate's) at least
     /// once, after their PUTs were answered (SEAM-16 INV-EXT-24, INV-EXT-34).
-    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
@@ -1262,18 +1324,38 @@ impl<S: ExecSource> ExecHost<S> {
     /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
     /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
     /// after [`Self::with_config_limits`].
-    #[cfg(feature = "dev-worker")]
+    #[cfg_attr(
+        not(feature = "dev-worker"),
+        allow(
+            dead_code,
+            reason = "S4.23 t5 slice 2: the output port of the product job port (ResolverDeliver) and the bed worker port; a build with neither has none"
+        )
+    )]
     pub(crate) fn inline_max(&self) -> u64 {
         self.limits.inline_max
     }
 
-    /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
-    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
-    /// bucket's decision reads; (SEAM-14 §3.16) `authz` the authorization providers the invoking principal's product
-    /// decision may resolve (`None`: none admitted). Build it after [`Self::with_config_limits`] and
-    /// [`Self::with_content_type_index`].
-    #[cfg(feature = "dev-gate")]
+    /// (S4.23 t5 slice 2) The grant check's clock of this host: its stamp clock's ([`super::derived::grant_clock`]),
+    /// the one its derived sink reads, so a job's output port and the sink check a grant on the same clock.
+    pub(crate) fn grant_clock(&self) -> fn() -> u64 {
+        super::derived::grant_clock(self.stamp)
+    }
+
+    /// (WP-D2-05 slice 1; S3.5 part (c): every `data-path` build) The derived-output sink over this host's metadata,
+    /// pool, keys, limits, audit sealer, index feed and reclaimer, for the extension `ext`. A job under a PluginBinding
+    /// publishes under that binding's `output.destination_grant`; `grant` is the host's own pointer for a job under no
+    /// binding record (the bed's `[dev_gate]`/`[dev_worker] output_grant`; `None`, a product host's: such an output is
+    /// refused; WP-D2-05 slice D). (S4.7) `time` is the qualified time a folder bucket's decision reads; (SEAM-14
+    /// §3.16) `authz` the authorization providers the invoking principal's product decision may resolve (`None`: none
+    /// admitted). The grant check reads the host's stamp clock (`derived::grant_clock`). Build it after
+    /// [`Self::with_config_limits`] and [`Self::with_content_type_index`].
+    #[cfg_attr(
+        not(feature = "dev-gate"),
+        allow(
+            dead_code,
+            reason = "S3.5 part (c): a product start builds no sink until a product worker port delivers jobs (S4.23 task 5)"
+        )
+    )]
     pub(crate) fn derived_sink(
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
@@ -1281,13 +1363,10 @@ impl<S: ExecSource> ExecHost<S> {
         lineage: Option<super::derived::LineageBinding>,
         time: super::derived::FolderClock,
         authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
-    ) -> Arc<super::derived::DerivedSink>
-    where
-        S: ExecSource<StandIns = SharedBedSource>,
-    {
+    ) -> Arc<super::derived::DerivedSink<S::StandIns>> {
         if grant.is_none() {
             tracing::warn!(
-                "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+                "exec: no host destination grant is named ([dev_gate] output_grant): a derived output of a job under no binding record is refused; a bound job's grant is its binding's output.destination_grant"
             );
         }
         if lineage.is_some() {
@@ -1306,7 +1385,7 @@ impl<S: ExecSource> ExecHost<S> {
             index: self.index.clone(),
             reclaim: self.reclaim.clone(),
             grant,
-            now_ms: super::derived::bed_now_ms,
+            now_ms: super::derived::grant_clock(self.stamp),
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
@@ -1535,15 +1614,23 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// S6.23 M9-1: a declared product node's writer lease and join (required: no one-sync ack until held and joined),
     /// rejoining over a release only when the replay left nothing unpublished, as [`Self::start_window`] decides it. No
-    /// namespaces and no window: a release by this node settles no window rows.
-    fn start_product_lease(&self, bench: &Arc<super::bench_ack::BenchAck>) {
+    /// namespaces and no window: a release by this node settles no window rows. S6.29-P4a: the buckets the replay left
+    /// unpublished stay noted for [`Self::start_product_window`], which runs after this. q150 P3-3: `release` is the
+    /// release list ([`product_release_list`] of the start's one catalog read, the window's own list): a release by
+    /// this node reads and settles a peer's window rows there; the start list stays empty (the seed as before).
+    fn start_product_lease(
+        &self,
+        bench: &Arc<super::bench_ack::BenchAck>,
+        release: &[NamespaceScope],
+    ) {
         let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
-        let left = self.left_unpublished.take();
+        let left = self.left_unpublished.noted();
         let fenced = self.left_unpublished.fenced();
         self.start_lease(
             bench,
             node.ok(),
             &[],
+            release,
             (left.is_empty() && !fenced).then(|| self.left_unpublished.counts()),
             true,
         );
@@ -1572,6 +1659,7 @@ impl<S: ExecSource> ExecHost<S> {
         self.start_lease(
             bench,
             node.as_ref().ok().copied(),
+            &namespaces,
             &namespaces,
             (left.is_empty() && !fenced).then(|| self.left_unpublished.counts()),
             true,
@@ -1606,19 +1694,21 @@ impl<S: ExecSource> ExecHost<S> {
     /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, renewed by its own thread over the bed
     /// metadata. S6.23 M1: required on every bed node, a lone one too (no `holders > 1` exemption). S6.23 M2: held for
     /// an ack only once the same thread has CASed this node's own ClusterMembership entry to Joining
-    /// (`super::membership`, seeded from the bed source's `holders[]`; the record is `created_on_empty` when
-    /// `namespaces`, the bed source's, is empty). S6.23 M6a: the release observer reads and settles window rows in
-    /// `namespaces`; `rejoin`: the start replay left nothing unpublished, so a row its release fenced is re-acquired
-    /// (S6.23 XO design B: with the FINAL record, carrying these counts).
+    /// (`super::membership`, seeded from the bed source's `holders[]`; the record is `created_on_empty` when `start`,
+    /// the bed source's namespaces, is empty). S6.23 M6a: the release observer reads and settles window rows in
+    /// `release` (q150 P3-3: a bed passes its `start` list again; a product start its catalog's, see
+    /// [`Self::start_product_lease`]); `rejoin`: the start replay left nothing unpublished, so a row its release fenced
+    /// is re-acquired (S6.23 XO design B: with the FINAL record, carrying these counts).
     /// With no node identity, an instance ID that cannot be minted or a thread that cannot start, the lease stays
     /// installed and never held: every one-sync write of this process takes two-sync (fail closed), with one ERROR line.
-    /// S6.23 M9-1: a product start ([`Self::product_membership`]) passes no namespaces, seeds nothing (it joins only the
-    /// entry the record holds for it) and keeps no holders.
+    /// S6.23 M9-1: a product start ([`Self::product_membership`]) passes no `start` namespaces, seeds nothing (it joins
+    /// only the entry the record holds for it) and keeps no holders.
     fn start_lease(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
         node: Option<nv_stx_types::id::NodeId>,
-        namespaces: &[NamespaceScope],
+        start: &[NamespaceScope],
+        release: &[NamespaceScope],
         rejoin: Option<super::bench_replay::FinalCounts>,
         required: bool,
     ) {
@@ -1671,12 +1761,14 @@ impl<S: ExecSource> ExecHost<S> {
             port: Arc::new(MdMembership {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
-                namespaces: namespaces.to_vec(),
+                // q150 P3-3: the release list (activity and release read the same one), never the seed's
+                namespaces: release.to_vec(),
                 product: self.product_membership,
                 floor: std::sync::OnceLock::new(),
             }),
             holders,
-            empty: namespaces.is_empty(),
+            // q150 P3-3: the seed semantics from the start list only (a product start's is empty, as before)
+            empty: start.is_empty(),
             // SKEW-STALE-READ (nv-stx5's P3 slice 1): a product node seeds the record or adds itself too
             create: true,
             release_after: std::time::Duration::from_millis(self.release_after_ms),
@@ -1691,6 +1783,90 @@ impl<S: ExecSource> ExecHost<S> {
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
                 "S6.23 C1: the writer lease has no renewal thread; this process's one-sync PUTs take two-sync"
+            );
+        }
+    }
+
+    /// S6.29-P4a: a product start's NodeWindow rows, on a multi-holder catalog only (`holders`: the catalog's
+    /// `holders[]` nodes; `namespaces`: the catalog's), after [`Self::start_product_lease`] (when membership is on) and
+    /// before the META reads open. As a bed's start: the buckets the replay left unpublished are held, the rows are set
+    /// on `bench` and rewritten by their own thread, and a clean stop leaves; unlike it, the rows are written only once
+    /// the lease's join committed (`node_window::spawn_ticks_after_join`), and a cross-node read is served only while the
+    /// namespace's rows cover the holders (`node_window::HolderFloor`). As a bed's, its rows advertise CP-017's
+    /// cross-node barrier (S6.29-P4c: every start installs it before the reclaimer spawns, so q79 C10 reads the same
+    /// bit). The window serves no one-sync (`bench_ack::product_cluster_one_sync_ready`); q150 P3-2: its writes follow
+    /// the ClusterMembership record (one-sync only as the sole ack-capable member, `membership::windowless_pass`, so
+    /// two-sync whenever the record holds another). With one holder nothing is started and no NodeWindow call is made.
+    fn start_product_window(
+        &self,
+        bench: &Arc<super::bench_ack::BenchAck>,
+        holders: Vec<nv_stx_types::id::NodeId>,
+        namespaces: Vec<NamespaceScope>,
+    ) {
+        use super::node_window::{
+            HolderFloor, MdWindow, NodeWindows, PendingPlaces, product_holders,
+            spawn_ticks_after_join, starts_product_window,
+        };
+        let lease = bench.lease();
+        let count = product_holders(holders.len(), lease.as_deref());
+        if !starts_product_window(count) {
+            return;
+        }
+        // S6.29-P4d: once multi-node product one-sync is on, this multi-holder node's cross-node read barrier
+        // needs its window: set before any return below that leaves none, so a windowless node refuses (fail closed).
+        // S6.29-P4e: this is the one place that decides it, from `count` (membership when declared, else the catalog);
+        // the prestart's reader-only BenchAck is unconditional on product (SKEW-STALE-READ, XO ruling 19 Nov), so a
+        // one-holder catalog in a larger membership arrives here
+        let required = super::bench_ack::product_read_gate(
+            super::bench_ack::product_cluster_one_sync_ready(),
+            starts_product_window(count),
+        );
+        if required {
+            bench.require_window();
+        }
+        let Ok(node) = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+        else {
+            tracing::error!(
+                read_barrier_refuses = required,
+                "S6.29-P4a: no node identity for the window rows; this multi-holder product node keeps no window"
+            );
+            return;
+        };
+        let port = Arc::new(MdWindow {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+        });
+        let windows = Arc::new(NodeWindows::new(node, port));
+        // S6.23 M4: while this node is Joining, its cross-node barrier waits on the membership's UNKNOWN members
+        if let Some(l) = &lease {
+            windows.gate_on(Arc::clone(l));
+        }
+        // XO on #2996 review M1 (q134 rolling upgrade): the holders floor guards answered, unpublished cross-node writes
+        // of window-keeping members, and there are none while the predicate is false (q150 P3-2: only a sole
+        // ack-capable member answers one-sync, behind the membership read gate); a mixed (pre-P4a or one-sync-off) holder
+        // must not turn every read into a 503, so the floor is required only once multi-node one-sync is on
+        if super::bench_ack::product_cluster_one_sync_ready() {
+            windows.require_holders(HolderFloor {
+                catalog: holders,
+                lease: lease.clone(),
+            });
+        }
+        // S6.23 restart replay: before any rewrite, the buckets the replay left unpublished stay held
+        windows.hold_replayed(self.left_unpublished.take());
+        windows.ready();
+        bench.set_window(Arc::clone(&windows));
+        let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
+        super::node_window::leave_on_stop(&windows, &pending);
+        tracing::info!(
+            holders = count,
+            namespaces = namespaces.len(),
+            membership = lease.is_some(),
+            "S6.29-P4a: this multi-holder product node keeps its window rows; its reads wait on the other nodes' rows \
+             and its writes follow the cluster membership (one-sync only as the sole ack-capable member)"
+        );
+        if spawn_ticks_after_join(windows, pending, namespaces, lease).is_err() {
+            tracing::error!(
+                "S6.29-P4a: this node's window rows have no rewrite thread; their buckets keep waiting on other nodes"
             );
         }
     }
@@ -2296,6 +2472,13 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S4.4 task 5b (`[rebalance] bytes_per_pass`): the bytes one reclaimer pass may move off pools past high-water to
+    /// pools below it (default [`super::reclaim::REBALANCE_BYTES_PER_PASS`]); 0 is no rebalance.
+    pub(crate) fn with_rebalance(mut self, bytes_per_pass: u64) -> Self {
+        self.rebalance_bytes_per_pass = bytes_per_pass;
+        self
+    }
+
     /// S4.12 slice 1 (`ec_layout`): one-stripe PUTs are erasure coded over the node's pools with the injected coder,
     /// and the GET engine rebuilds a lost record with it. `None` changes nothing.
     pub(crate) fn with_ec(mut self, ec: Option<crate::ec::EcSetup>) -> Self {
@@ -2484,12 +2667,23 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             {
                 self.start_window(b, namespaces);
             }
-            // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served; never a
-            // window (q150 P3-2: it answers one-sync only as the membership record's sole ack-capable member)
+            // q150 P3-3: ONE catalog read for the process's life: the lease's release list and the window's list are
+            // the same namespaces (the catalog is loaded once at start and never refreshed)
+            let product_window = self.source.product_window();
+            // S6.23 M9-1: a declared product node takes the writer lease and joins, before any PUT is served (q150
+            // P3-2: it answers one-sync only as the membership record's sole ack-capable member)
             if self.product_membership
                 && let Some(b) = self.bench.as_ref()
             {
-                self.start_product_lease(b);
+                self.start_product_lease(b, product_release_list(product_window.as_ref()));
+            }
+            // S6.29-P4a: then, when the membership-aware holder count is more than one (or not known yet), its window
+            // (rows written once the join committed); a single-holder product start keeps none. q150 P3-2: such a node
+            // has another ack-capable member, so membership keeps its writes two-sync (`membership::windowless_pass`)
+            if let Some(b) = self.bench.as_ref()
+                && let Some((holders, namespaces)) = product_window
+            {
+                self.start_product_window(b, holders, namespaces);
             }
             // S6.23 (XO design B, reconcile on return): the second pass. Its first pass held answered PUTs the membership
             // fence refused; once the lease thread's rejoin committed (the node unfenced at its new lease generation,
@@ -2541,9 +2735,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             stripe = ?self.stripe,
             "exec: data path ready (pilot)"
         );
-        // q79 C8d (nv-stx's ruling, condition 3): every bed start installs the cross-node barrier of CP-017's upload-level
-        // retires, whatever its holder count now (a node may join later); a product start runs no multi-node one-sync
-        #[cfg(feature = "bed-config-source")]
+        // q79 C8d (nv-stx's ruling, condition 3): every start, a bed's and (S6.29-P4c) a product's, installs the cross-node
+        // barrier of CP-017's upload-level retires before the reclaimer spawns, whatever its holder count now (a node may
+        // join later). Fail closed: unreadable rows wait, and with no node identity every listing row counts. A lone node
+        // pays one row read per upload-level retire and passes
         {
             let own =
                 nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes()).ok();
@@ -2557,6 +2752,11 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             drives.clone(),
             per_pool.clone(),
             self.rt.clone(),
+        );
+        // S6.29-P4c: whether the reclaimer runs under CP-017's cross-node barrier, visible at runtime
+        tracing::info!(
+            cross_node_barrier = self.reclaim.live().has_remote(),
+            "exec: reclaimer started"
         );
         // S4.4 slice 2: the scrub, only when `[scrub] bytes_per_s` is above 0 (off by default: no disk reader is added)
         if self.scrub_bytes_per_s > 0 {
@@ -2652,6 +2852,11 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             .is_some_and(|d| d.pools.iter().any(|p| p.placement.is_some()))
         {
             placement::spawn_capacity_refresh(Arc::downgrade(&self.data));
+            // S4.4 task 5b: the reclaimer rebalances from the same readings, `[rebalance] bytes_per_pass` per pass
+            let _ = self.reclaim.set_rebalance(
+                Arc::new(PoolsRebalance(Arc::downgrade(&self.data))),
+                self.rebalance_bytes_per_pass,
+            );
         }
     }
 
@@ -3803,6 +4008,12 @@ fn send_lost(io: &dyn StreamIo) -> proto::ResponseEnvelope {
     }
 }
 
+/// The GET arm's holder sites on its read stream (`GetSession::mark_holder`, diagnostics only: the engine's stream
+/// holders in the `serve.get_backpressure` WARN). The acquire site is the engine's `get.open_session`.
+const HOLDER_ACCEPTED: &str = "serve.get_accepted";
+const HOLDER_AWAIT_GRANT: &str = "serve.get_await_grant";
+const HOLDER_STREAM_END: &str = "serve.get_stream_end";
+
 /// Where a GET stood when it failed, for its diagnostic line.
 #[derive(Clone, Copy)]
 struct GetSpot {
@@ -3814,7 +4025,8 @@ struct GetSpot {
     /// The next window's sequence number and the bytes sent before it.
     seq: u32,
     sent: u64,
-    /// Windows the GET had in flight in the read path.
+    /// Windows this GET had in flight in the read path: the refused request's own, so always 0 at `open`, never the
+    /// engine's (the `serve.get_backpressure` WARN's `streams_*` fields are engine-wide).
     in_flight: usize,
 }
 
@@ -3862,33 +4074,94 @@ fn get_failed(
         static GATE: super::WarnGate = super::WarnGate::new();
         if let Some((total, suppressed)) = GATE.tick() {
             let (pool, free_streams) = engine.backpressure_view();
+            // s629p: what holds the GET streams, one pass over the read path's slots, only on a logged refusal
+            let holders = engine.stream_holders();
             let relay_occ = io.relay_slots().map(|p| p.stats());
-            tracing::warn!(
-                site = "serve.get_backpressure",
-                err.code = "ERR_RESERVE_EXHAUSTED",
-                status = RpcStatus::Failed.name(),
-                op = "GET",
-                req = %super::req_text(req),
-                phase = spot.phase,
-                relay = spot.relay,
-                slot_mode = spot.slot_mode,
-                window_seq = spot.seq,
-                sent_bytes = spot.sent,
-                in_flight = spot.in_flight,
-                relay_slots_in_use = ?relay_occ.map(|s| s.in_use),
-                relay_slots_limit = ?relay_occ.map(|s| s.slots),
+            warn_get_backpressure(&GetRefusal {
+                req,
+                spot,
+                relay_occ,
+                pool,
                 free_streams,
-                lease_slots = pool.slots,
-                lease_in_use = pool.in_use,
-                lease_refusals = pool.refusals,
-                lease_quarantined = pool.quarantined,
-                refused_total = total,
+                holders: &holders,
+                total,
                 suppressed,
-                "exec: GET refused, the GET engine had no room (Backpressure: ERR_RESERVE_EXHAUSTED)"
-            );
+            });
         }
     }
     failure(RpcStatus::Failed, &e.into_error())
+}
+
+/// What one logged GET `Backpressure` refusal saw ([`warn_get_backpressure`]).
+struct GetRefusal<'a> {
+    req: [u8; 16],
+    spot: GetSpot,
+    relay_occ: Option<nv_stx_kernel::resources::buffers::PoolStats>,
+    pool: nv_stx_kernel::resources::buffers::PoolStats,
+    free_streams: usize,
+    holders: &'a nv_stx_object_io::pipeline::read::StreamHolders,
+    total: u64,
+    suppressed: u64,
+}
+
+/// The `serve.get_backpressure` WARN. `in_flight` is the refused request's own windows (always 0 at `open`); the
+/// `streams_*` fields are engine-wide: the read path's stream slots per state (`serving` = `open_idle` + `reading`),
+/// the windows in flight over all of them, the last acquire and release sites with their ages, the oldest held slot
+/// and the held slots per `state@site`. Static site names and counts only: no key, credential or object name.
+///
+/// SEAM-18 §3.4's log encoder keeps at most 32 fields of a record (`nv_stx_telemetry::log::MAX_FIELDS`, `target`
+/// included) and marks the rest `trunc`: this line has exactly 32, so the site-and-age values are packed as text
+/// (`site@<n>ms`; the oldest as `state@site held_ms=<n> site_age_ms=<n>`) and the slot count is the startup INFO's
+/// `get_streams`. A field is added here only in exchange for one taken out.
+fn warn_get_backpressure(r: &GetRefusal<'_>) {
+    let (h, spot) = (r.holders, r.spot);
+    let site_age =
+        |s: nv_stx_object_io::pipeline::read::SiteAge| format!("{}@{}ms", s.site, s.age_ms);
+    let last_acquire = h.last_acquire.map(site_age);
+    let last_release = h.last_release.map(site_age);
+    let oldest = h.oldest.map(|o| {
+        format!(
+            "{}@{} held_ms={} site_age_ms={}",
+            o.state.name(),
+            o.site,
+            o.held_ms,
+            o.site_age_ms
+        )
+    });
+    tracing::warn!(
+        site = "serve.get_backpressure",
+        err.code = "ERR_RESERVE_EXHAUSTED",
+        status = RpcStatus::Failed.name(),
+        op = "GET",
+        req = %super::req_text(r.req),
+        phase = spot.phase,
+        relay = spot.relay,
+        slot_mode = spot.slot_mode,
+        window_seq = spot.seq,
+        sent_bytes = spot.sent,
+        in_flight = spot.in_flight,
+        relay_slots_in_use = ?r.relay_occ.map(|s| s.in_use),
+        relay_slots_limit = ?r.relay_occ.map(|s| s.slots),
+        free_streams = r.free_streams,
+        lease_slots = r.pool.slots,
+        lease_in_use = r.pool.in_use,
+        lease_refusals = r.pool.refusals,
+        lease_quarantined = r.pool.quarantined,
+        streams_serving = h.serving(),
+        streams_open_idle = h.open_idle,
+        streams_reading = h.reading,
+        streams_ended_held = h.ended_held,
+        streams_draining = h.draining,
+        streams_inflight_windows = h.inflight_windows,
+        streams_acquired_total = h.acquired_total,
+        last_acquire = last_acquire.as_deref(),
+        last_release = last_release.as_deref(),
+        oldest_held = oldest.as_deref(),
+        held_by_site = %h.by_site_text(),
+        refused_total = r.total,
+        suppressed = r.suppressed,
+        "exec: GET refused, the GET engine had no room (Backpressure: ERR_RESERVE_EXHAUSTED)"
+    );
 }
 
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
@@ -4337,6 +4610,8 @@ impl<S: ExecSource> SessionExec<S> {
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
+        // s629p (diagnostics only): the stream's holder is past Accepted, streaming
+        get.mark_holder(HOLDER_ACCEPTED);
         let mut seq: u32 = 0;
         let mut offset = meta.range.start();
         let mut sent: u64 = 0;
@@ -4385,6 +4660,8 @@ impl<S: ExecSource> SessionExec<S> {
                 }
                 // nothing can be read until the lb grants another slot: wait for its grant
                 if get.starved() {
+                    // s629p (diagnostics only): the stream's holder waits for the lb's next slot grant
+                    get.mark_holder(HOLDER_AWAIT_GRANT);
                     let waited = std::time::Instant::now();
                     let ev = match io.recv_event() {
                         Ok(ev) => ev,
@@ -4530,6 +4807,8 @@ impl<S: ExecSource> SessionExec<S> {
                 lease.release();
             }
         }
+        // s629p (diagnostics only): the stream's holder sends StreamEnd
+        get.mark_holder(HOLDER_STREAM_END);
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
         }))) {
@@ -4662,6 +4941,12 @@ impl<S: ExecSource> SessionExec<S> {
             pre_publish: resolved.or_else(|| self.host.pre_publish.clone()),
             put_inspect: self.host.put_inspect.clone(),
             part_ready: self.host.part_ready.clone(),
+            // S3.7 task 4b: the W5 pre-publish refusal also goes to the S1 writer as ext.hook.denied
+            hook_audit: self
+                .host
+                .s1
+                .clone()
+                .map(|s| s as Arc<dyn super::hook_denied::DenialSink>),
             put_zero_copy: self.host.put_zero_copy,
         };
         match route_put(args, io) {
@@ -5245,22 +5530,18 @@ impl<S: ExecSource> SessionExec<S> {
             window: None,
         };
         // S6.25 slices 1 and 2b, S6.23 M3: the local fence, the cross-node barrier and the transaction's window check, in
-        // one place, over every node with a NodeWindow row in the namespace, read fresh (never the bed's holders[]); a
-        // product source keeps no window and so drains no other node
-        #[cfg(feature = "bed-config-source")]
-        let bed = super::writer_lock::BedWindows {
+        // one place, over every node with a NodeWindow row in the namespace, read fresh (never the bed's holders[]).
+        // S6.29-P4b: a multi-holder product node drains the others the same way, its transaction also point-reading
+        // ClusterMembership 0x22 (`membership`); P4c (review M3): decided by the catalog, never by its own window, so a
+        // windowless multi-holder node fences too; a lone product node reads nothing
+        let rows = super::writer_lock::MetaWindows {
             meta: self.host.meta.authority(),
             ns: *admitted.ctx.scope(),
         };
-        #[cfg(feature = "bed-config-source")]
+        let bed = self.host.bed_source();
+        let product = super::bench_ack::product_fences(self.host.catalog_multi_holder(), bed);
         let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> =
-            if self.host.source.window_source().is_some() {
-                Some(&bed)
-            } else {
-                None
-            };
-        #[cfg(not(feature = "bed-config-source"))]
-        let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> = None;
+            if bed || product { Some(&rows) } else { None };
         // this node is its service identity's node (as `start_window`'s), never its window: review HIGH-1
         let own =
             nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
@@ -5269,6 +5550,7 @@ impl<S: ExecSource> SessionExec<S> {
             &self.host.rt,
             self.host.bench.as_ref(),
             windows,
+            product,
             own,
             admitted.ctx.deadline(),
             req,
@@ -5431,30 +5713,61 @@ impl<S: ExecSource> SessionExec<S> {
             bucket,
             commit_id,
         };
+        let bed = self.host.bed_source();
+        // S6.29-P4b: a multi-holder product node fences the other nodes in the delete's own transaction: the bucket
+        // record locked, ClusterMembership 0x22 point-read locked, every NodeWindow row read fresh; another live node's
+        // listing refuses it retryably (503). P4c (review M3): decided by the catalog, never by its own window. A lone
+        // product node takes the plain delete below: no NodeWindow or 0x22 read
+        let product = super::bench_ack::product_fences(self.host.catalog_multi_holder(), bed);
         // q90 Q3 (review M2): the delete's own transaction locks the other nodes' window rows and refuses while one
         // lists the bucket, so no PUT another node answers after the barrier above lands in a bucket this deletes
-        // (a bed's only: no window, nothing fenced, in a product start)
+        // (a bed's: no window, nothing fenced, in a lone product start)
         #[cfg(feature = "bed-config-source")]
-        let others =
-            self.host.bench.as_deref().and_then(|ack| {
-                super::bench_ack::fence_nodes(ack, self.host.source.holder_nodes())
-            });
+        let others = if bed {
+            self.host
+                .bench
+                .as_deref()
+                .and_then(|ack| super::bench_ack::fence_nodes(ack, self.host.source.holder_nodes()))
+        } else {
+            None
+        };
         #[cfg(not(feature = "bed-config-source"))]
         let others: Option<Vec<nv_stx_types::id::NodeId>> = None;
         // S6.23 J1b: with a bench (a bed start), every NodeWindow row but this node's own is scanned in the same
         // transaction, so a joiner the bed's holders do not name is fenced too; this node is its service identity
-        #[cfg(feature = "bed-config-source")]
-        let own = self.host.bench.as_ref().and_then(|_| {
-            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok()
-        });
-        #[cfg(not(feature = "bed-config-source"))]
-        let own: Option<nv_stx_types::id::NodeId> = None;
-        match self.host.rt.block_on(delete_bucket_fenced(
-            self.host.meta.authority(),
-            &req,
-            others.as_deref().unwrap_or(&[]),
-            own,
-        )) {
+        let node =
+            || nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
+        let own = if bed {
+            self.host.bench.as_ref().and_then(|_| node())
+        } else {
+            None
+        };
+        let deleted = if product {
+            // SEAM-05 INV-IO-01: a node that cannot name itself cannot tell its own row from the others'; it never
+            // deletes over their unseen pendings (fail closed, retryable)
+            let Some(own) = node() else {
+                tracing::error!(
+                    "exec: DeleteBucket on a multi-holder product node with no node identity; refused as unavailable"
+                );
+                return code(
+                    RpcStatus::AuthorityUnavailable,
+                    md::MD_AUTHORITY_UNAVAILABLE,
+                );
+            };
+            self.host.rt.block_on(delete_bucket_member_fenced(
+                self.host.meta.authority(),
+                &req,
+                own,
+            ))
+        } else {
+            self.host.rt.block_on(delete_bucket_fenced(
+                self.host.meta.authority(),
+                &req,
+                others.as_deref().unwrap_or(&[]),
+                own,
+            ))
+        };
+        match deleted {
             Ok(_) => {
                 tracing::info!("exec: DeleteBucket committed");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
@@ -6749,7 +7062,14 @@ impl<S: ExecSource> SessionExec<S> {
         ) {
             (true, Some(r)) => {
                 let rt = &self.host.rt;
-                match super::put_admit::complete_pre_publish_resolved(
+                // S3.7: a refusal also goes to the S1 writer as ext.hook.denied, never changing it
+                let audit = self
+                    .host
+                    .s1
+                    .as_deref()
+                    .map(|s| s as &dyn super::hook_denied::DenialSink);
+                match super::put_admit::complete_pre_publish_resolved_audited(
+                    audit,
                     r,
                     self.host.meta.authority(),
                     |f| rt.block_on(f),
@@ -7208,8 +7528,13 @@ impl<S: ExecSource> SessionExec<S> {
         // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE), S6.23 M3: a Complete answers one-sync only on a start
         // that keeps a window, under CP-017's cross-node barrier (C8d), installed here AND advertised by the fresh window
         // row of every ack-capable member of the membership record (XO must-fix (1): a peer on an older build, or one
-        // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written
-        let window = self.host.source.window_source().is_some();
+        // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written.
+        // S6.29-P4c: a product start's window counts only once product multi-node one-sync is on
+        let window = super::complete_sync::complete_window(
+            self.host.source.window_source().is_some(),
+            ack.window_kept(),
+            super::bench_ack::product_cluster_one_sync_ready(),
+        );
         if !super::complete_sync::one_sync_membership(
             window,
             self.host.reclaim.live().has_remote()
@@ -7452,8 +7777,9 @@ pub(crate) fn fenced_lock_txn<T>(
     deadline: nv_stx_errors::Deadline,
     txn: impl FnOnce() -> Result<T, NvStxError>,
 ) -> Result<Result<T, NvStxError>, NvStxError> {
-    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished
-    let fence = super::bench_ack::fence_key_writer(bench, bucket, key.as_bytes(), deadline)?;
+    // SEAM-06 INV-LK-04: no lock record changes while an answered PUT of the key is still unpublished, except one a
+    // writer lock refused and S6.24 slice 3 retries (its lock's heartbeat and release never wait on that retry)
+    let fence = super::bench_ack::fence_lock_op(bench, bucket, key.as_bytes(), deadline)?;
     let done = txn();
     drop(fence);
     Ok(done)
@@ -7502,7 +7828,12 @@ fn gated_complete<S: ExecSource>(
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
 ) -> Result<CompleteOutcome, NvStxError> {
-    complete_gated_with(g, req, |req, gate| {
+    // S3.7 task 4b: the gate's refusal also goes to the S1 writer as ext.hook.denied, never changing it
+    let audit = host
+        .s1
+        .as_deref()
+        .map(|s| s as &dyn super::hook_denied::DenialSink);
+    complete_gated_audited(audit, g, req, |req, gate| {
         host.rt
             .block_on(complete_upload_gated(host.meta.authority(), req, gate))
     })
@@ -7525,6 +7856,17 @@ type CompleteGate<'g> = dyn Fn(
 /// version transaction on that transaction's own reads of the BucketRecord and policy stripe 0 (WP-D2-03 task 4, Q3
 /// (c); SEAM-16 INV-EXT-26, SEAM-05 INV-IO-05): an answer whose pipeline or policy generation moved publishes nothing.
 pub(super) fn complete_gated_with<R>(
+    g: &super::pre_publish::PrePublishGate,
+    req: &CompleteRequest<'_>,
+    complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
+) -> Result<R, NvStxError> {
+    complete_gated_audited(None, g, req, complete)
+}
+
+/// [`complete_gated_with`], whose answer gate also hands its refusal to `audit` as `ext.hook.denied` (S3.7 task 4b;
+/// [`super::hook_denied`]); the refusal the gate returns is unchanged.
+pub(super) fn complete_gated_audited<R>(
+    audit: Option<&dyn super::hook_denied::DenialSink>,
     g: &super::pre_publish::PrePublishGate,
     req: &CompleteRequest<'_>,
     complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
@@ -7554,7 +7896,10 @@ pub(super) fn complete_gated_with<R>(
             // decision as a PUT's (a missing or not-clean receipt publishes nothing)
             Some((req.generation, c.parts_digest)),
         )
-        .map_err(|(_, code)| NvStxError::builder(code).build())
+        .map_err(|(_, code)| {
+            super::hook_denied::record(audit, req.ctx, super::hook_denied::PRE_PUBLISH, code);
+            NvStxError::builder(code).build()
+        })
     };
     complete(req, &gate)
 }
@@ -8015,8 +8360,14 @@ impl<S: ExecSource> SessionExec<S> {
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
                 let rt = self.host.rt.clone();
+                // S3.7 task 4b: a refusal also goes to the S1 writer as ext.hook.denied, never changing it
+                let s1 = self.host.s1.clone();
+                let audit = s1
+                    .as_deref()
+                    .map(|s| s as &dyn super::hook_denied::DenialSink);
                 let answer = match (gate, self.host.resolver.clone()) {
-                    (Some(gate), _) => super::put_admit::then_put(
+                    (Some(gate), _) => super::put_admit::then_put_audited(
+                        audit,
                         &*gate,
                         package,
                         optional,
@@ -8026,7 +8377,8 @@ impl<S: ExecSource> SessionExec<S> {
                         t,
                         || self.put(admitted, scope, early, io, None),
                     ),
-                    (None, Some(r)) => super::put_admit::then_put_resolved(
+                    (None, Some(r)) => super::put_admit::then_put_resolved_audited(
+                        audit,
                         &r,
                         meta.authority(),
                         |f| rt.block_on(f),
@@ -8831,6 +9183,138 @@ mod tests {
             send_lost(&lost),
             code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST)
         );
+    }
+
+    /// s629p-lb-reserve-exhausted-503: the `serve.get_backpressure` WARN is one whole `nvstx.log.v1` line that names
+    /// what holds the GET streams (engine-wide per-state counts, the GETs serving, the windows in flight, the last
+    /// acquire and release sites with their ages, the oldest holder, the held slots per `state@site`), beside the
+    /// refused request's own `in_flight` (0 at `open`). No field is written `[redacted]`. The snapshot is the one
+    /// nv-stx-object-io's `s629p_aborted_gets_hold_their_streams_draining_until_their_reads_end` takes at its refusal.
+    #[test]
+    fn the_get_backpressure_warn_names_the_stream_holders() {
+        use nv_stx_kernel::resources::buffers::PoolStats;
+        use nv_stx_object_io::pipeline::get::GET_OPEN_SITE;
+        use nv_stx_object_io::pipeline::read::{
+            HeldStream, SiteAge, StreamHolders, StreamState, sites,
+        };
+        use std::sync::Mutex;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl crate::log::LineSink for Buf {
+            fn write_line(&self, line: &[u8]) {
+                if let Ok(mut b) = self.0.lock() {
+                    b.extend_from_slice(line);
+                }
+            }
+        }
+        // harness (the lb's R-FLAKE-1): a second dispatcher registered, so the scoped one is asked about each callsite
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+        });
+        std::sync::LazyLock::force(&SECOND);
+        let holders = StreamHolders {
+            streams: 2,
+            draining: 2,
+            inflight_windows: 4,
+            acquired_total: 2,
+            last_acquire: Some(SiteAge {
+                site: GET_OPEN_SITE,
+                age_ms: 61,
+            }),
+            oldest: Some(HeldStream {
+                state: StreamState::Draining,
+                site: sites::STREAM_DROP,
+                held_ms: 112,
+                site_age_ms: 3,
+            }),
+            by_site: vec![(StreamState::Draining, sites::STREAM_DROP, 2)],
+            ..StreamHolders::default()
+        };
+        let stats = |slots, in_use| PoolStats {
+            slots,
+            in_use,
+            grants: 0,
+            refusals: 0,
+            stale_refused: 0,
+            quarantined: 0,
+        };
+        let refusal = GetRefusal {
+            req: [0x44; 16],
+            spot: GetSpot {
+                phase: "open",
+                relay: true,
+                slot_mode: false,
+                seq: 0,
+                sent: 0,
+                in_flight: 0,
+            },
+            relay_occ: Some(stats(4, 0)),
+            pool: stats(288, 0),
+            free_streams: 0,
+            holders: &holders,
+            total: 1,
+            suppressed: 0,
+        };
+        // a later refusal, after a slot was freed: every field present
+        let released = StreamHolders {
+            released_total: 1,
+            last_release: Some(SiteAge {
+                site: sites::DRAIN_EMIT,
+                age_ms: 5,
+            }),
+            ..holders.clone()
+        };
+        let later = GetRefusal {
+            holders: &released,
+            total: 2,
+            ..refusal
+        };
+        let buf = Buf::default();
+        let sub = crate::log::subscriber(buf.clone(), tracing_subscriber::EnvFilter::new("info"));
+        tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            warn_get_backpressure(&refusal);
+            warn_get_backpressure(&later);
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let r: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r["sev"], "WARN", "{text}");
+        let f = &r["f"];
+        assert_eq!(f["site"], "serve.get_backpressure", "{text}");
+        assert_eq!(f["in_flight"], 0, "{text}");
+        assert_eq!(f["free_streams"], 0, "{text}");
+        for (name, want) in [
+            ("streams_serving", 0),
+            ("streams_open_idle", 0),
+            ("streams_reading", 0),
+            ("streams_ended_held", 0),
+            ("streams_draining", 2),
+            ("streams_inflight_windows", 4),
+            ("streams_acquired_total", 2),
+            ("refused_total", 1),
+            ("suppressed", 0),
+        ] {
+            assert_eq!(f[name], want, "{name}: {text}");
+        }
+        assert_eq!(f["last_acquire"], "get.open_session@61ms", "{text}");
+        assert_eq!(
+            f["oldest_held"], "draining@read.stream_drop held_ms=112 site_age_ms=3",
+            "{text}"
+        );
+        assert_eq!(f["held_by_site"], "draining@read.stream_drop=2", "{text}");
+        // nothing released yet: the release field is absent, never a made-up value
+        assert!(f.get("last_release").is_none(), "{text}");
+        // the second line carries every field (32, the encoder's most): none dropped, nothing truncated
+        let r: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        let f = r["f"].as_object().unwrap();
+        assert_eq!(f.len(), nv_stx_telemetry::log::MAX_FIELDS, "{text}");
+        assert_eq!(f["last_release"], "read.drain_emit@5ms", "{text}");
+        assert_eq!(f["refused_total"], 2, "{text}");
+        assert_eq!(f["suppressed"], 0, "{text}");
+        assert!(!text.contains("\"trunc\""), "{text}");
+        assert!(!text.contains("[redacted]"), "{text}");
     }
 
     /// (operator q44 R-E) A stream over a relay pool: the lb's grants are queued, the posts recorded.

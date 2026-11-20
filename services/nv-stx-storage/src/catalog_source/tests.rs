@@ -380,7 +380,8 @@ fn q150_p3_2_a_multi_holder_catalog_is_no_process_fallback_and_no_catalog_still_
 /// contract changed from "two rows send the process to two-sync"): two rows are no process fallback either, with or
 /// without a lease; whether such a node answers one-sync is its ClusterMembership record's decision (the sole
 /// ack-capable member only: `membership_product_tests`' `q150_p3_2_*` DENY tests). In every case the process keeps no
-/// cross-node window (`BenchAck::window_kept` is `false`: the window is compiled out of product builds).
+/// cross-node window here (`BenchAck::window_kept` is `false`: this harness runs no exec start; S6.29-P4a's start keeps
+/// one when the membership-aware holder count is more than one, `exec::node_window_product_tests`).
 #[cfg(all(feature = "data-path", not(feature = "bed-config-source")))]
 #[test]
 fn s623_m9_1_product_window_stays_shut_and_multi_holder_catalogs_are_no_process_fallback() {
