@@ -16,6 +16,8 @@ fn member(node: [u8; 16], state: MemberState, generation: u64) -> Member {
         instance_generation: if declared { 0 } else { generation },
         protocol: u32::from(!declared),
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
         fenced_at_generation: if state == MemberState::Fenced {
             generation
         } else {

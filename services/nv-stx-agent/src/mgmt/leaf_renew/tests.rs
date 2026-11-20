@@ -127,6 +127,45 @@ fn a_clock_113_days_behind_at_start_recovers_at_the_next_tick_without_a_restart(
     assert_eq!(r.tick((now + 30) * MS, t0 + TICK * 2), None);
 }
 
+/// R40 (the same 18 November start, with readiness's clock watch): the node had seen the real time, so the agent
+/// started 113 days behind reads `suspect_behind` from its first observation; a tick on the wrong clock keeps it; when
+/// chrony steps the clock the renewer re-mints the leaf and feeds the step to the watch, which then reads
+/// `no_evidence` with the step (wall move beyond the monotonic move, about +113 days) and the new leaf's notAfter.
+#[test]
+fn the_renewer_feeds_the_clock_watch_through_the_113_day_step() {
+    use crate::mgmt::clock_watch::{ClockWatch, HIGH_WATER_FILE, SyncState};
+    let d = tmp("watch");
+    let real = real_now();
+    let wrong = real - CARD_BEHIND_S;
+    let id = node_at(&d, wrong);
+    // the mark a card that ran until the power cut leaves (the file's own v1 form, written independently here)
+    std::fs::write(
+        d.0.join(HIGH_WATER_FILE),
+        format!("nvstx-clock-high-water v1 {}\n", real * MS),
+    )
+    .unwrap();
+    let r = Renewer::new(&id, sans());
+    let w = ClockWatch::open(&d.0, wrong * MS, r.not_after_s());
+    assert_eq!(w.snapshot().state, SyncState::SuspectBehind);
+    let mut r = r.with_clock(Arc::clone(&w));
+    let t0 = Instant::now();
+    assert_eq!(r.tick((wrong + 30) * MS, t0), None);
+    assert_eq!(w.snapshot().state, SyncState::SuspectBehind);
+    assert_eq!(w.snapshot().last_step, None);
+
+    let now = real_now();
+    assert_eq!(r.tick(now * MS, t0 + TICK), Some(Why::PastRenewal));
+    let s = w.snapshot();
+    assert_eq!(s.state, SyncState::NoEvidence);
+    let wall_move = i64::try_from((now - wrong - 30) * MS).unwrap();
+    let mono_move = i64::try_from(TICK.as_millis()).unwrap();
+    assert_eq!(s.last_step, Some((now * MS, wall_move - mono_move)));
+    assert!(wall_move - mono_move > i64::try_from(112 * 86_400 * MS).unwrap());
+    assert_eq!(s.leaf_not_after_s, window(now).1);
+    assert_eq!(w.readiness().unwrap().sync_state, "no_evidence");
+    handshake(&id.leaf, file_pin(&id)).unwrap();
+}
+
 /// PRESERVE: on a steady clock the leaf is never re-minted before RN-7's renewal point (one simulated day of ticks).
 #[test]
 fn a_steady_clock_never_remints() {

@@ -28,6 +28,7 @@ fn namespace() -> EvaluateRequest {
         action: RACKS.parse().unwrap(),
         tenant: TenantId::from_bytes([0x71; 16]).unwrap(),
         namespace: NamespaceId::from_bytes([0x72; 16]).unwrap(),
+        kms_op: None,
     }
 }
 

@@ -654,7 +654,7 @@ nvstx_status_t engine_fence(Context &ctx, Engine &eng, uint32_t mode, nvstx_fenc
   uint32_t synthesized = 0;
   uint64_t quarantined = 0;
   // Task 2b-ii (plan E5): STOP, or a fail-stopped engine: a task still in the device after the drain has no proof of
-  // completion (fence_proof is qualify-in-M0): FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED, memory stays pinned. If
+  // completion (fence_proof unproven): FENCE_UNPROVEN, SYNTHESIZED, never QUIESCED, memory stays pinned. If
   // the device later reports it, drain_device_locked no longer finds it and ignores the report; its references are
   // never released. SEAM-10 INV-FFI-09: nor is the Task itself (`fenced`), so no later task can take its address and
   // with it the late report. Reserved first: a bad_alloc here changes nothing.

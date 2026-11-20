@@ -112,6 +112,12 @@
 //!   ([`fetch_dump`], S2.11 slice 2b): one chunk of a capture's core file, relayed under the same checks as the card
 //!   reads to the card's `dev.dumps.fetch`; the chunk at offset 0 carries the core's SHA-256 from the card's
 //!   `tel.capture.created` record. A read, not audited; the console stores none of it.
+//! - `GET` and `PUT /dev/v1/sessions/{ds}/cards/{node_id}/test-clock` (SEAM-06 test-clock slice (c); [`card_read`],
+//!   [`set_test_clock`]): the card's development test-clock script, read through `dev.test_clock.get` (none is the
+//!   card's concealed 404) and set through `dev.test_clock.set` (a mutation with a fresh operation key) under the same
+//!   checks as the card reads. The body is `{offset_ms, uncertainty_ms, steps: [{at_ms, jump_ms}]}`, the 64-bit members
+//!   decimal strings; a body out of that form is `MGT_FIELD_INVALID` with nothing sent, and the card refuses a script
+//!   out of bounds with the same code before its storage is asked. The console stores no record of a script.
 //! - Epoch fencing ([`fence`], SEAM-23 §3.20.1): on every accepted HELLO, every `active` session pinning that card at
 //!   another epoch, or whose card's HELLO is out of `Development`, becomes `invalidated`, with one
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
@@ -161,10 +167,11 @@ use serde::{Deserialize, Serialize};
 use nv_stx_console_proto::envelope::{
     self as wire, DEV_BUNDLES_CAPTURE_OP, DEV_CAPABILITIES_GET_OP, DEV_DUMPS_CAPTURE_OP,
     DEV_DUMPS_FETCH_OP, DEV_DUMPS_LIST_OP, DEV_FAULTS_ARM_OP, DEV_FAULTS_DISARM_OP,
-    DEV_PROCESSES_LIST_OP, DEV_PROFILES_START_OP, DEV_STATE_SNAPSHOT_OP, DEV_WORKSPACE_RESEED_OP,
-    DEV_WORKSPACE_RESET_OP, DevCapabilities, DevDumpCapture, DevDumpCaptured, DevDumpChunk,
-    DevDumpFetch, DevDumps, DevFaultArmed, DevFaultDisarm, DevFaultDisarmed, DevProcesses,
-    DevProfileStart, DevProfileStarted, DevStateSnapshot, DevWorkspaceReset, DevWorkspaceResult,
+    DEV_PROCESSES_LIST_OP, DEV_PROFILES_START_OP, DEV_STATE_SNAPSHOT_OP, DEV_TEST_CLOCK_GET_OP,
+    DEV_TEST_CLOCK_SET_OP, DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevCapabilities,
+    DevDumpCapture, DevDumpCaptured, DevDumpChunk, DevDumpFetch, DevDumps, DevFaultArmed,
+    DevFaultDisarm, DevFaultDisarmed, DevProcesses, DevProfileStart, DevProfileStarted,
+    DevStateSnapshot, DevTestClock, DevTestClockStep, DevWorkspaceReset, DevWorkspaceResult,
     FaultDisarmState, MAX_DEV_DUMP_CHUNK,
 };
 use nv_stx_console_proto::hello::ModeCode;
@@ -1491,6 +1498,9 @@ pub(crate) enum CardRead {
     Processes,
     /// `GET D/cards/{node_id}/dumps`: `dev.dumps.list` (the same path's `POST` is [`capture_dump`]).
     Dumps,
+    /// `GET D/cards/{node_id}/test-clock`: `dev.test_clock.get` (SEAM-06 test-clock slice (c); the same path's `PUT` is
+    /// [`set_test_clock`]).
+    TestClock,
 }
 
 impl CardRead {
@@ -1500,11 +1510,13 @@ impl CardRead {
             CardRead::State => DEV_STATE_SNAPSHOT_OP,
             CardRead::Processes => DEV_PROCESSES_LIST_OP,
             CardRead::Dumps => DEV_DUMPS_LIST_OP,
+            CardRead::TestClock => DEV_TEST_CLOCK_GET_OP,
         }
     }
 }
 
-/// `…/{ds}/cards/{node_id}/capabilities`, `…/state`, `…/processes` or `…/dumps`: `(ds, node_id, read)`.
+/// `…/{ds}/cards/{node_id}/capabilities`, `…/state`, `…/processes`, `…/dumps` or `…/test-clock`: `(ds, node_id,
+/// read)`.
 pub(crate) fn card_read_path(target: &str) -> Option<(&str, &str, CardRead)> {
     let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
     let (rest, what) = if let Some(r) = rest.strip_suffix(CAPABILITIES_SUFFIX) {
@@ -1513,6 +1525,8 @@ pub(crate) fn card_read_path(target: &str) -> Option<(&str, &str, CardRead)> {
         (r, CardRead::Processes)
     } else if let Some(r) = rest.strip_suffix(DUMPS_SUFFIX) {
         (r, CardRead::Dumps)
+    } else if let Some(r) = rest.strip_suffix(TEST_CLOCK_SUFFIX) {
+        (r, CardRead::TestClock)
     } else {
         (rest.strip_suffix(STATE_SUFFIX)?, CardRead::State)
     };
@@ -1567,6 +1581,11 @@ const STATE_SUFFIX: &str = "/state";
 const PROCESSES_SUFFIX: &str = "/processes";
 /// The suffix of `GET` and `POST D/cards/{node_id}/dumps`.
 const DUMPS_SUFFIX: &str = "/dumps";
+/// The suffix of `GET` and `PUT D/cards/{node_id}/test-clock` (SEAM-06 test-clock slice (c)).
+const TEST_CLOCK_SUFFIX: &str = "/test-clock";
+/// The TTL of a `dev.test_clock.set` (keys 12 and 14.7): the card asks its storage once over the SCC, well inside the
+/// console's 10 s HTTP deadline.
+const DEV_TEST_CLOCK_TTL_MS: u64 = 5_000;
 /// The suffix of `POST D/cards/{node_id}/profiles`.
 const PROFILES_SUFFIX: &str = "/profiles";
 
@@ -1705,6 +1724,86 @@ struct DumpCapturedView {
     truncated_bytes: String,
 }
 
+/// The JSON of a development test-clock script (SEAM-06 test-clock slice (c)): the body of `PUT D/cards/{node_id}/
+/// test-clock` and of both answers. The 64-bit members are decimal strings (SEAM-17 §3.4; `offset_ms` and `jump_ms`
+/// signed, `-` first, no `+` and no leading zero), `uncertainty_ms` a JSON integer (u32). `at_ms` counts from the
+/// moment the card's storage installs the script.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestClockView {
+    offset_ms: String,
+    uncertainty_ms: u32,
+    steps: Vec<TestClockStepView>,
+}
+
+/// One step of a [`TestClockView`].
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestClockStepView {
+    at_ms: String,
+    jump_ms: String,
+}
+
+/// A canonical u64 decimal string (`"0"`, `"42"`; never `"01"`, `"+1"`, `""` or an overflow).
+fn u64_text(s: &str) -> Option<u64> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// A canonical i64 decimal string (`"0"`, `"-5"`; never `"-0"`, `"+5"`, `"05"` or an overflow).
+fn i64_text(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+impl TestClockView {
+    /// The wire body of this view; `None` for a member out of its form (the console checks the form only: the bounds
+    /// are the card's).
+    fn wire(&self) -> Option<DevTestClock> {
+        Some(DevTestClock {
+            offset_ms: i64_text(&self.offset_ms)?,
+            uncertainty_ms: self.uncertainty_ms,
+            steps: self
+                .steps
+                .iter()
+                .map(|s| {
+                    Some(DevTestClockStep {
+                        at_ms: u64_text(&s.at_ms)?,
+                        jump_ms: i64_text(&s.jump_ms)?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+            critical_keys: Vec::new(),
+        })
+    }
+
+    /// The view of a card's answer.
+    fn of(x: &DevTestClock) -> Self {
+        Self {
+            offset_ms: x.offset_ms.to_string(),
+            uncertainty_ms: x.uncertainty_ms,
+            steps: x
+                .steps
+                .iter()
+                .map(|s| TestClockStepView {
+                    at_ms: s.at_ms.to_string(),
+                    jump_ms: s.jump_ms.to_string(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The SEAM-19 §3.21 `NodeMode` name of a HELLO mode code (the same codes; `nv_stx_config::devmode::NodeMode`'s
 /// snake_case wire names).
 fn mode_name(m: ModeCode) -> &'static str {
@@ -1788,6 +1887,7 @@ fn card_view(what: CardRead, b: &[u8]) -> Option<Answer> {
                 },
             )
         }
+        CardRead::TestClock => json(200, &TestClockView::of(&DevTestClock::decode(b).ok()?)),
     })
 }
 
@@ -2204,6 +2304,108 @@ pub(crate) async fn fetch_dump(
             sha256: x.sha256.map(|h| hex(&h)),
         },
     )
+}
+
+/// `PUT /dev/v1/sessions/{ds}/cards/{node_id}/test-clock` (SEAM-06 test-clock slice (c); nv-stx3's ruling (i), 20
+/// November 2026): relays one development test-clock script to the card's `dev.test_clock.set`; the card decides (its
+/// §3.12 checks, its mode at the session's pinned epoch, the script's bounds through the one constructor) and its
+/// storage holds the script for that development epoch only.
+///
+/// 1. The checks of [`card_read`], in its order: the caller owns the live `active` session that pinned the card (else
+///    the concealed 404, as every dev route answers).
+/// 2. The body is a [`TestClockView`] and nothing else, each 64-bit member in its decimal-string form (else
+///    `MGT_FIELD_INVALID`, nothing sent). The bounds are not checked here: the card refuses a script out of them with
+///    `MGT_FIELD_INVALID` before its storage is asked.
+/// 3. `dev.test_clock.set` over the card's live session at the pinned epoch, with a fresh operation key
+///    `con-dev-tclk-{ds}-{32 hex}` and [`DEV_TEST_CLOCK_TTL_MS`].
+/// 4. The card's 200 is answered 200 with the script its storage holds; its refusal is answered with its code
+///    unchanged (a card out of `Development` is `CON_MODE_EPOCH_STALE`, its storage out of the epoch
+///    `MGT_DEV_MODE_REQUIRED`); no live channel is `CON_CHANNEL_DISCONNECTED`, a lost answer `CON_REQUEST_EXPIRED`.
+///
+/// The console stores no record of a script; the session's `permitted_operations` do not apply, the `dev.session`
+/// action gate does.
+pub(crate) async fn set_test_clock(
+    ds: &str,
+    node: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Console,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    };
+    let by = session.principal_id.to_text();
+    let now = now_ms();
+    let pinned = console.store.read(|e| {
+        e.session(ds)
+            .filter(|x| live(x, now) && x.created_by == by && x.state == DevSessionState::Active)
+            .and_then(|x| pinned_epoch(x, node))
+    });
+    let epoch = match pinned {
+        Ok(Some(p)) => p,
+        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    // the body's 64-bit numbers are read from their decimal text, never through a JSON number
+    let Some(script) = parse::<TestClockView>(body).and_then(|v| v.wire()) else {
+        return Answer::Problem(mgt::MGT_FIELD_INVALID, None);
+    };
+    let Ok(wire_body) = script.encode() else {
+        return Answer::Problem(mgt::MGT_FIELD_INVALID, None);
+    };
+    let mut token = [0u8; 16];
+    if IdEntropy::fill(&mut entropy(), &mut token).is_err() {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    }
+    let call = super::channel::DevCall {
+        op: DEV_TEST_CLOCK_SET_OP,
+        principal: session.principal_id,
+        dev_session_id: id,
+        development_epoch: epoch,
+        ttl_ms: DEV_TEST_CLOCK_TTL_MS,
+        body: Some(wire_body),
+        operation_key: Some(format!("con-dev-tclk-{ds}-{}", hex(&token))),
+    };
+    let rx = match console.channels.send_dev(node, call) {
+        Ok(rx) => rx,
+        Err(code) => return Answer::Problem(code, None),
+    };
+    // the session answers CON_REQUEST_EXPIRED at the TTL; the margin covers its timer, never a second wait
+    let wait = std::time::Duration::from_millis(DEV_TEST_CLOCK_TTL_MS + 1_000);
+    let answer = match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(a)) => a,
+        // the session ended before the card answered
+        Ok(Err(_)) => Err(con::CON_CHANNEL_DISCONNECTED),
+        Err(_) => Err(con::CON_REQUEST_EXPIRED),
+    };
+    let b = match answer {
+        Ok(b) => b,
+        Err(code) => {
+            tracing::info!(
+                f.dev_session_id = %ds,
+                f.node_id = %node,
+                f.code = code.get(),
+                "console: development test-clock script not set, the card's answer relayed"
+            );
+            return Answer::Problem(code, None);
+        }
+    };
+    let Ok(x) = DevTestClock::decode(&b) else {
+        tracing::warn!(f.node_id = %node, f.op = DEV_TEST_CLOCK_SET_OP, "console: the card's answer does not decode");
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    tracing::info!(
+        f.dev_session_id = %ds,
+        f.node_id = %node,
+        f.development_epoch = epoch.get(),
+        f.steps = x.steps.len(),
+        f.principal_id = %session.principal_id.to_text(),
+        "console: development test-clock script set by the card"
+    );
+    json(200, &TestClockView::of(&x))
 }
 
 /// SEAM-23 §3.20.1 epoch fencing on an accepted HELLO of `node` at (`mode`, `epoch`): every `active` session pinning

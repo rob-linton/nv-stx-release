@@ -198,7 +198,8 @@ allowed-literals = [
                    "nv-stx-kms-proto",                  # module admin only: SCC KmsAdmin relay (SEAM-22 OD-KMS-01)
                    "nv-stx-metadata", "nv-stx-platform", "nv-stx-config", "nv-stx-telemetry",
                    "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors",
-                   "nv-stx-journal"]                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
+                   "nv-stx-journal",                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
+                   "nv-stx-locks"]                      # SEAM-06 test-clock slice (c), code first: Script::new's bounds only
 "nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-journal",                    # 0.48: the core updater's step-journal writer (INV-WS-61)
                    "nv-stx-net",                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)

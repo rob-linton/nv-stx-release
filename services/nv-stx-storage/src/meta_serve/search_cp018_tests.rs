@@ -314,6 +314,7 @@ pub(crate) fn store() -> MemPolicyStore {
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     );
     put(
