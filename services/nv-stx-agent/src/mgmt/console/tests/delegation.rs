@@ -643,12 +643,13 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
             r.operation_key = Some(format!("con-dev-write-{i:032x}"));
         }
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        // dev.dumps.list and dev.bundles.capture are answered off the channel's task by `dev::dumps` and `dev::bundle`
-        // (their tests: mgmt::dev_dumps's and mgmt::dev_bundles's)
+        // dev.dumps.list, dev.dumps.fetch and dev.bundles.capture are answered off the channel's task by `dev::dumps` and
+        // `dev::bundle` (their tests: mgmt::dev_dumps's and mgmt::dev_bundles's)
         if op.read
             && !matches!(
                 op.handler,
                 crate::mgmt::console::dev::Handler::DumpsList
+                    | crate::mgmt::console::dev::Handler::DumpsFetch
                     | crate::mgmt::console::dev::Handler::BundleCapture
             )
         {
