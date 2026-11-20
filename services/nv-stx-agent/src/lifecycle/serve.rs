@@ -1203,6 +1203,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             Err(e) => return terminal(Some(&notifier), exit::CONFIG, None, &e),
         }
     }
+    // test clock (a2): this node's storage role for the fifth re-entry requirement: the storage launcher (the storage
+    // account installed). A bed build ALWAYS counts as the role (pilot review HIGH): its storage is started by the bed
+    // launcher outside the helper, so no RoleActivation record ever proves "no launch", and the token-file argument is
+    // as editable as node.toml; the bed, the only build whose CP-019 accepts a test-clock frontier, always asks storage
+    #[cfg(feature = "bed-probe-root")]
+    let bed_storage = true;
+    #[cfg(not(feature = "bed-probe-root"))]
+    let bed_storage = false;
+    let storage_role = storage_launcher.is_some() || bed_storage;
     if kms_launcher.is_some() || storage_launcher.is_some() || lb_launcher.is_some() {
         let storage_packages = packages.clone();
         let lb_packages = packages.clone();
@@ -1298,6 +1307,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             crate::devmode::test_clock::SccFrontiers::new(std::sync::Arc::clone(&storage_scc)
                 as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
         ));
+        // test clock (a2): with no storage role and no storage launch record, the requirement needs no storage call
+        dev.set_storage_role(storage_role);
     }
     // WP-D3-17 L2a: the hosted roles' service decisions, requested with that device decision under the agent's `agent`
     // identity (Development only) and served over agent.svcadmit.local; never fails the start (crate::attest::service)
