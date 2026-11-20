@@ -417,6 +417,277 @@ fn a_missing_token_file_exits_unauthenticated_and_a_refused_one_stays_usage() {
 }
 
 const PU: &str = "pu_00000000000000000000000001";
+const IN: &str = "in_00000000000000000000000001";
+
+/// S2.19 slice 9: the request head `run` sends for `words` (one of the four keyed verbs), under `key`.
+fn slice9(client: &UploadClient<'_>, key: &str, words: &str) -> String {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let w: Vec<&str> = words.split(' ').collect();
+    let c = parse_argv(&[&g[..], &w[..]].concat()).unwrap().command;
+    let (method, path, if_match, body, _) = installation_request(&c).unwrap();
+    client
+        .route_head_tagged(
+            method,
+            &path,
+            if_match.as_deref(),
+            Some(key),
+            body.as_ref().map(Vec::len),
+        )
+        .unwrap()
+}
+
+/// S2.19 slice 9, ALLOW: the staged delete and the installation verbs parse to their commands (drain by default, the
+/// caller's key or none), and each builds exactly its request: method, path (the query's teardown word), If-Match,
+/// body and a replay line that never repeats the revoke's reason. DENY, nothing built: an ID that is not `in_…` (or a
+/// path-shaped one), a digest that is not `sha256:<64 hex>`, a desired state outside enabled|disabled, a teardown or
+/// mode outside drain|cancel, set-state without --desired or --if-match or with a non-decimal revision, revoke
+/// without --reason, and each verb's option on another verb.
+#[test]
+fn s219_slice9_the_installation_verbs_parse_and_build_their_requests() {
+    use nv_stx_mgmt_api::route::Method;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let key = "ik_0123456789ABCDEFGHJKMNPQRS";
+    let digest = format!("sha256:{}", "0a".repeat(32));
+    assert_eq!(
+        parse(&["plugins", "installations", "show", IN]),
+        Ok(Command::InstallationShow(IN.to_owned()))
+    );
+    assert_eq!(
+        get_target(&Command::InstallationShow(IN.to_owned())).as_deref(),
+        Some("/v1/system/plugin-installations/in_00000000000000000000000001")
+    );
+    let staged = parse(&["plugins", "staged", "delete", &digest]).unwrap();
+    assert_eq!(
+        staged,
+        Command::StagedDelete {
+            artifact: digest.clone(),
+            key: None
+        }
+    );
+    let set = parse(&[
+        "plugins",
+        "installations",
+        "set-state",
+        IN,
+        "--desired",
+        "disabled",
+        "--if-match",
+        "2",
+        "--idempotency-key",
+        key,
+    ])
+    .unwrap();
+    assert_eq!(
+        set,
+        Command::InstallationSetState {
+            installation: IN.to_owned(),
+            desired: "disabled",
+            if_match: 2,
+            key: Some(key.to_owned()),
+        }
+    );
+    let remove = parse(&["plugins", "installations", "remove", IN]).unwrap();
+    assert_eq!(
+        remove,
+        Command::InstallationRemove {
+            installation: IN.to_owned(),
+            teardown: "drain",
+            key: None,
+        }
+    );
+    let revoke = parse(&[
+        "plugins",
+        "installations",
+        "revoke",
+        IN,
+        "--reason",
+        "compromised key",
+        "--mode",
+        "cancel",
+    ])
+    .unwrap();
+    assert_eq!(
+        revoke,
+        Command::InstallationRevoke {
+            installation: IN.to_owned(),
+            reason: "compromised key".to_owned(),
+            mode: "cancel",
+            key: None,
+        }
+    );
+    let base = "/v1/system/plugin-installations/in_00000000000000000000000001";
+    let (m, p, im, b, r) = installation_request(&staged).unwrap();
+    assert_eq!(
+        (m, p.as_str(), im, b),
+        (
+            Method::Delete,
+            format!("/v1/system/plugin-packages/staged/{digest}").as_str(),
+            None,
+            None
+        )
+    );
+    assert_eq!(r, format!("plugins staged delete {digest}"));
+    let (m, p, im, b, _) = installation_request(&set).unwrap();
+    assert_eq!(
+        (m, p.as_str(), im.as_deref()),
+        (Method::Patch, base, Some("\"r2\""))
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&b.unwrap()).unwrap(),
+        serde_json::json!({"desired_state": "disabled"})
+    );
+    let (m, p, im, b, _) = installation_request(&remove).unwrap();
+    assert_eq!(
+        (m, p, im, b),
+        (Method::Delete, format!("{base}?teardown=drain"), None, None)
+    );
+    let (m, p, im, b, r) = installation_request(&revoke).unwrap();
+    assert_eq!((m, p, im), (Method::Post, format!("{base}/revoke"), None));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&b.unwrap()).unwrap(),
+        serde_json::json!({"reason": "compromised key", "mode": "cancel"})
+    );
+    assert!(!r.contains("compromised"), "{r}");
+    assert!(installation_request(&Command::InstallationShow(IN.to_owned())).is_none());
+    // the head carries If-Match "2" and the key; the PATCH's body length
+    let client = UploadClient {
+        host_header: "h:1",
+        bearer: None,
+        user_agent: "t",
+    };
+    let head = slice9(
+        &client,
+        key,
+        &format!("plugins installations set-state {IN} --desired enabled --if-match 2"),
+    );
+    assert!(
+        head.starts_with(&format!("PATCH {base} HTTP/1.1\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("If-Match: \"r2\"\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("Idempotency-Key: {key}\r\n")),
+        "{head}"
+    );
+    // DENY: nothing parses
+    for bad in [
+        &["plugins", "installations", "show", "in_nope"][..],
+        &[
+            "plugins",
+            "installations",
+            "show",
+            "in_00000000000000000000000001/revoke",
+        ],
+        &["plugins", "installations", "show", PU],
+        &["plugins", "staged", "delete", "sha256:0a"],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--if-match",
+            "2",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "removed",
+            "--if-match",
+            "2",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+            "--if-match",
+            "r2",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+            "--if-match",
+            "0",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "set-state",
+            IN,
+            "--desired",
+            "enabled",
+            "--if-match",
+            "02",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "remove",
+            IN,
+            "--teardown",
+            "now",
+        ],
+        &["plugins", "installations", "revoke", IN],
+        &[
+            "plugins",
+            "installations",
+            "revoke",
+            IN,
+            "--reason",
+            "x",
+            "--mode",
+            "drop",
+        ],
+        &["plugins", "installations", "remove", IN, "--reason", "x"],
+        &[
+            "plugins",
+            "installations",
+            "revoke",
+            IN,
+            "--reason",
+            "x",
+            "--teardown",
+            "drain",
+        ],
+        &[
+            "plugins",
+            "installations",
+            "show",
+            IN,
+            "--desired",
+            "enabled",
+        ],
+        &["plugins", "installations", "remove", IN, "--if-match", "2"],
+        &[
+            "plugins",
+            "installations",
+            "show",
+            IN,
+            "--idempotency-key",
+            key,
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
 
 /// The `plugins` grammar (SEAM-17 §3.24.1): upload with and without `--resume`, uploads show and delete. DENY: a
 /// missing file or ID, an ID that is not `pu_…`, `--resume` outside upload, an unknown verb.
@@ -818,6 +1089,39 @@ fn cli_calls_resolve_to_their_operations() {
             get(Command::StagedShow(format!("sha256:{}", "0a".repeat(32)))),
         ),
         ("plugins install", client.install_head(key, 2).unwrap()),
+        // S2.19 slice 9: each verb's request as run builds it
+        (
+            "plugins staged delete",
+            slice9(
+                &client,
+                key,
+                &format!("plugins staged delete sha256:{}", "0a".repeat(32)),
+            ),
+        ),
+        (
+            "plugins installations show",
+            get(Command::InstallationShow(IN.to_owned())),
+        ),
+        (
+            "plugins installations set-state",
+            slice9(
+                &client,
+                key,
+                &format!("plugins installations set-state {IN} --desired disabled --if-match 2"),
+            ),
+        ),
+        (
+            "plugins installations remove",
+            slice9(&client, key, &format!("plugins installations remove {IN}")),
+        ),
+        (
+            "plugins installations revoke",
+            slice9(
+                &client,
+                key,
+                &format!("plugins installations revoke {IN} --reason maintenance"),
+            ),
+        ),
         (
             "service-upgrades plan",
             client.service_upgrade_plan_head(key, 2).unwrap(),
