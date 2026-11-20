@@ -2026,6 +2026,10 @@ mod system_root;
 #[path = "tests_tenant_user.rs"]
 mod tenant_user;
 
+// (S3.6 slice 3) the add-credential PrincipalAdmin arm: one locked mirror get, inserts of 0x08 + 0x45, no 0x08 scan
+#[path = "tests_tenant_user_credential.rs"]
+mod tenant_user_credential;
+
 /// S4.12b part (b), nv-stx7's condition 1 and test (e): the ParityScrub purpose and the two scrub operations are paired
 /// both ways at `ScopeGate::new`. ALLOW: ParityScrub with OP_PARITY_SCRUB or OP_SCRUB_OPEN opens (and still reads by
 /// range). DENY: ParityScrub with no operation or any other operation; OP_PARITY_SCRUB or OP_SCRUB_OPEN under every

@@ -2794,6 +2794,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("tenants.usage.get", "UsageView"),
     ("tenants.users.create", "TenantUserCreated"),
+    (
+        "tenants.users.s3_credentials.create",
+        "TenantUserS3CredentialCreated",
+    ),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

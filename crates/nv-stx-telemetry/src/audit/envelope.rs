@@ -307,6 +307,7 @@ const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
         (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
+        (kinds::AUZ_S3_CREDENTIAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -431,6 +432,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 fn member_number(d: &Details) -> u32 {
     match d {
         Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
+        Details::AuzS3CredentialCreated(_) => kinds::AUZ_S3_CREDENTIAL_CREATED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
@@ -1475,6 +1477,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::AuzPrincipalCreated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
+        }
+        Details::AuzS3CredentialCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 3) the user and its added credential by their 16-byte IDs
             ensure(id16(&m.principal_id), "details.principal_id")?;
             ensure(id16(&m.credential_id), "details.credential_id")?;
             // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret

@@ -288,6 +288,7 @@ message AuditDetails {
     // from schemas/telemetry/auz-audit-details.v1.proto when SEAM-14 publishes it (owed). Until then such an event
     // carries no details, or a member it cannot decode, which is kept as raw bytes.
     AuzPrincipalCreated auz_principal_created = 65543;               // 0x00010007, SEAM-14 (S3.6 slice 2)
+    AuzS3CredentialCreated auz_s3_credential_created = 65544;        // 0x00010008, SEAM-14 (S3.6 slice 3)
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
@@ -496,6 +497,16 @@ message AuzPrincipalCreated {
   MgtCommon common = 1;                         // required
   bytes principal_id = 2;                       // 16 B: the new principal, never all zero
   bytes credential_id = 3;                      // 16 B: its first credential, never all zero
+  string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
+}
+
+// auz.s3_credential.created (S3.6 slice 3; the SEAM-14 owner's ruling Q5 of 20 November 2026): one more S3 credential of
+// an existing tenant user, added by CP-019 in the add's own transaction (T1, the namespace the credential is for). The
+// IDs and the access key ID only: never the secret, its hash or the sealed blob.
+message AuzS3CredentialCreated {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 B: the user, never all zero
+  bytes credential_id = 3;                      // 16 B: the added credential, never all zero
   string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
 }
 

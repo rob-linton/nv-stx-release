@@ -2486,6 +2486,27 @@
           "secret_status": { "type": "string", "enum": ["already_delivered"] }
         }
       },
+      "TenantUserS3CredentialCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials (S3.6 slice 3, API-B03; SEAM-14 owner ruling Q1 of 20 November 2026): the namespace of the path's tenant the new S3 key is for; the path's user must be an Active member of it. No other field (400 otherwise)",
+        "required": ["namespace_id"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "TenantUserS3CredentialCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The added S3 credential of a tenant user (S3.6 slice 3, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same credential with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "required": ["credential_id", "access_key_id", "secret"],
+        "properties": {
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "access_key_id": { "type": "string", "pattern": "^NX[A-Z2-7]{18}$" },
+          "secret": { "type": ["string", "null"], "minLength": 40, "maxLength": 40 },
+          "secret_status": { "type": "string", "enum": ["already_delivered"] }
+        }
+      },
       "SystemRoleBindingCreate": {
         "type": "object",
         "additionalProperties": false,
