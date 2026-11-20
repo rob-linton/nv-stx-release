@@ -3890,7 +3890,7 @@ const REPRO_BUNDLE_SCHEMA: &str =
 /// sorted by their names' UTF-16 code units, no whitespace, strings in serde_json's escaping (RFC 8785 §3.2.2.2's:
 /// the short escapes, `\u00xx` lowercase for the other controls, nothing else escaped), and only integers below 2^53
 /// (whose ECMAScript form is their decimal text). Any other number fails the test.
-fn jcs_oracle(v: &serde_json::Value, out: &mut String) {
+pub(super) fn jcs_oracle(v: &serde_json::Value, out: &mut String) {
     use serde_json::Value;
     match v {
         Value::Object(m) => {
@@ -4173,10 +4173,23 @@ fn dev_bundles_create_captures_the_cards_contribution_into_a_jcs_digested_docume
             (Some(text.as_str()), Some(want.as_str()))
         );
 
-        // the shape, against the schema file
-        assert_eq!(member_names(doc), schema_required("/required"));
+        // the shape, against the schema file: its required members plus S2.13's optional content and labels
+        let plus = |mut set: std::collections::BTreeSet<String>, extra: &[&str]| {
+            set.extend(extra.iter().map(|x| (*x).to_owned()));
+            set
+        };
+        assert_eq!(
+            member_names(doc),
+            plus(
+                schema_required("/required"),
+                &["seeds", "signature_bypass", "dev_limitations", "restore"]
+            )
+        );
         let c0 = &doc["cards"][0];
-        assert_eq!(member_names(c0), schema_required("/$defs/card/required"));
+        assert_eq!(
+            member_names(c0),
+            plus(schema_required("/$defs/card/required"), &["labels"])
+        );
         assert_eq!(
             member_names(&c0["platform"]),
             schema_required("/$defs/card/properties/platform/required")
@@ -4216,6 +4229,7 @@ fn dev_bundles_create_captures_the_cards_contribution_into_a_jcs_digested_docume
             c0,
             &serde_json::json!({
                 "node_id": node,
+                "labels": {},
                 "loaded_core": format!("sha256:{}", "c0".repeat(32)),
                 "core_generation": "7",
                 "platform": {
@@ -4303,6 +4317,212 @@ fn dev_bundles_create_captures_the_cards_contribution_into_a_jcs_digested_docume
                 "the journal holds a secret"
             );
         }
+        s.still_up().await;
+    });
+}
+
+/// S2.13 EX-D1-10, EX-D1-14 and EX-D1-15, in an active session over one card:
+/// - the captured document carries the card's console device labels, the armed probability fault's trigger seed, the
+///   create's `workload` (order and seed, the seed a decimal string) and `fixtures` as given, `signature_bypass`
+///   (`not_required_development`/`unverified`), `dev_limitations` (the SEAM-01 §3.20 words, `single-card` for one card)
+///   and `restore: "unsupported_feature"`; `grants`, `traces` stay `[]` and the card's `storage` `null`; every new
+///   member stays inside its schema bound;
+/// - `POST …/bundles/1/export` answers 200 with exactly the stored JCS bytes: their SHA-256 is the bundle's
+///   `bundle_digest`, the JCS computed here independently from the create's document is the same text, and the export
+///   writes nothing (the journal is byte-identical before and after).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_bundles_capture_carries_the_ex_d1_10_content_and_exports_the_digested_jcs_bytes() {
+    use crate::store::{DevFault, Rec};
+    use nv_stx_console_proto::envelope::DEV_BUNDLES_CAPTURE_OP;
+    rt().block_on(async {
+        let d = scratch("chan-dev-bundle-content");
+        let b = bed_at(&d, None).await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x59, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        // the card's console device labels, as a registry PATCH leaves them
+        b.console
+            .store()
+            .transact(|e| {
+                let mut dev = e.device(&node).unwrap().clone();
+                dev.labels = [("rack", "r1"), ("site", "fsp01")]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+                Ok::<_, ()>((vec![Rec::Device(dev)], ()))
+            })
+            .unwrap();
+        let ds = bundle_session(&b, &card.node, &["bundles"]).await;
+        // D/faults seq 1 with a seeded trigger, armed (the card reports seq 1 armed in its contribution)
+        let fault: DevFault = serde_json::from_value(serde_json::json!({
+            "session": ds,
+            "seq": 1,
+            "failpoint": "mgt.journal.after_persist_before_reply",
+            "target": {"node_id": node, "service": "nv-stx-agent"},
+            "action": "crash",
+            "trigger": {"probability": {"p": "0.25", "seed": "18446744073709551615"}},
+            "lifetime": {"max_hits": 1, "expires_ms": 60000},
+            "cleanup": "auto",
+            "state": "armed",
+            "requested_by": "pr_x",
+            "created_unix_ms": 1,
+        }))
+        .unwrap();
+        b.console
+            .store()
+            .transact(|_| Ok::<_, ()>((vec![Rec::Fault(fault)], ())))
+            .unwrap();
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 4),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+
+        let fixture = format!("sha256:{}", "f1".repeat(32));
+        let create = serde_json::json!({
+            "label": "repro-2",
+            "workload": {"order": ["ct-io/put-crash-w4", "ct-io/reconcile"], "seed": "9007199254740993"},
+            "fixtures": [{"name": "objects-1k", "digest": fixture}],
+        })
+        .to_string();
+        let p = {
+            let (http, addr, req) = (
+                b.http.clone(),
+                b.addr,
+                admin_req(
+                    "POST",
+                    &format!("/dev/v1/sessions/{ds}/bundles"),
+                    &b.token,
+                    &create,
+                ),
+            );
+            tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+        };
+        let (stream, req) = s.dev_request_of(DEV_BUNDLES_CAPTURE_OP).await;
+        s.respond(
+            stream,
+            &inline_ok(&req, bundle_contribution(4).encode().unwrap()),
+        );
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["state"], "captured", "{body}");
+        let doc = &v["document"];
+
+        // the content
+        assert_eq!(
+            doc["cards"][0]["labels"],
+            serde_json::json!({"rack": "r1", "site": "fsp01"})
+        );
+        assert_eq!(doc["cards"][0]["storage"], serde_json::Value::Null);
+        assert_eq!(
+            doc["seeds"],
+            serde_json::json!([{"node_id": node, "fault_seq": 1, "seed": "18446744073709551615"}])
+        );
+        assert_eq!(
+            doc["workload"],
+            serde_json::json!({"order": ["ct-io/put-crash-w4", "ct-io/reconcile"], "seed": "9007199254740993"})
+        );
+        assert_eq!(
+            doc["fixtures"],
+            serde_json::json!([{"name": "objects-1k", "digest": fixture}])
+        );
+        assert_eq!(
+            doc["signature_bypass"],
+            serde_json::json!({"signature_status": "not_required_development", "provenance_status": "unverified"})
+        );
+        assert_eq!(
+            doc["dev_limitations"],
+            serde_json::json!(["development-mode", "unsigned-development", "crash-consistency-only", "single-card"])
+        );
+        assert_eq!(doc["restore"], "unsupported_feature");
+        assert_eq!(
+            doc["development_epochs"],
+            serde_json::json!([{"node_id": node, "development_epoch": "4"}])
+        );
+        for empty in ["grants", "traces"] {
+            assert_eq!(doc[empty], serde_json::json!([]), "{empty}");
+        }
+        // each new member inside its schema bound, read from the schema file
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../schemas/records/mgmt/repro-bundle.v1.schema.json"
+        ))
+        .unwrap();
+        let words: Vec<&str> = schema["properties"]["dev_limitations"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        assert!(
+            doc["dev_limitations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| words.contains(&w.as_str().unwrap()))
+        );
+        assert_eq!(
+            schema["properties"]["restore"]["enum"],
+            serde_json::json!(["unsupported_feature"])
+        );
+        let bound = |v: &serde_json::Value| usize::try_from(v.as_u64().unwrap()).unwrap();
+        assert!(
+            doc["workload"]["order"].as_array().unwrap().len()
+                <= bound(&schema["properties"]["workload"]["oneOf"][0]["properties"]["order"]["maxItems"])
+        );
+        assert!(
+            doc["fixtures"].as_array().unwrap().len()
+                <= bound(&schema["properties"]["fixtures"]["maxItems"])
+        );
+
+        // the export: the stored JCS bytes, digest = bundle_digest, nothing written
+        let journal = || std::fs::read(d.join(crate::store::JOURNAL_FILE)).unwrap();
+        let before = journal();
+        let (st, exported) = ask(
+            &b.http,
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles/1/export"),
+                &b.token,
+                "",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{exported}");
+        let digest = format!(
+            "sha256:{}",
+            crate::api::rollout::hex(
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, exported.as_bytes()).as_ref()
+            )
+        );
+        assert_eq!(v["bundle_digest"], digest.as_str());
+        let mut text = String::new();
+        jcs_oracle(doc, &mut text);
+        assert_eq!(exported, text);
+        assert_eq!(journal(), before, "the export wrote nothing");
+        // an empty JSON object is the same request
+        let (st, again) = ask(
+            &b.http,
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles/1/export"),
+                &b.token,
+                "{}",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, again), (200, exported));
         s.still_up().await;
     });
 }

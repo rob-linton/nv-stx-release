@@ -320,12 +320,13 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert!(op["responses"][st.to_string()].is_object(), "{what}: {st} undocumented: {out}");
             }
         }
-        // 12 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
+        // 11 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
         // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
         // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6
         // the third card read, D/cards/{node_id}/processes, since S2.11, and the two D/cards/{node_id}/dumps operations
-        // (list and capture) since S2.11 slice 2
-        assert_eq!((served, held), (39, 12));
+        // (list and capture) since S2.11 slice 2, and D/bundles/{seq}/export since S2.13 EX-D1-15 (here a requested
+        // bundle's export: ERR_FAILED_PREREQUISITE)
+        assert_eq!((served, held), (40, 11));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);

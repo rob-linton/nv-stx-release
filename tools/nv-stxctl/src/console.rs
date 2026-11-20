@@ -97,7 +97,7 @@
 //!   `/dev/v1/sessions/{ds}/os-actions` records.
 //! - `console dev artifacts record|list|show <ds> …` (WP-D1-04, [`dev_artifacts`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/artifacts` records.
-//! - `console dev bundles create|list|show <ds> …` (WP-D1-04, [`dev_bundles`]): the PDK console's
+//! - `console dev bundles create|list|show|export <ds> …` (WP-D1-04, S2.13; [`dev_bundles`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.

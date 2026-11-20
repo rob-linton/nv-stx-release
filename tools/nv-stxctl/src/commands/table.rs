@@ -2009,6 +2009,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "One reproduction bundle.",
     ),
     console(
+        "console.dev.bundles.export",
+        &["console", "dev", "bundles", "export"],
+        &[D("dev.sessions.bundles.export")],
+        &[DS, SEQ],
+        "A captured bundle's document, after the console's canary scan.",
+    ),
+    console(
         "console.dev.core-bootstraps.record",
         &["console", "dev", "core-bootstraps", "record"],
         &[D("dev.sessions.core_bootstraps.create")],

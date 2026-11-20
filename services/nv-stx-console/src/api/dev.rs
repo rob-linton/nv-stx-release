@@ -34,7 +34,11 @@
 //!   an `active` session the create then captures it ([`create_bundle`], S2.13 PR-4): each bundle card's
 //!   `dev.bundles.capture` at its pinned epoch, the `nv-stx.repro-bundle.v1` document built from typed values only,
 //!   its RFC 8785 JCS digest, and the record settled `captured` or `failed`. In a `created` session it stays
-//!   `requested` and no card is asked. Restore and export are later slices.
+//!   `requested` and no card is asked. The document also carries the cards' console device labels, the armed faults'
+//!   trigger seeds, the caller's optional `workload` and `fixtures`, and the EX-D1-14 labels (`signature_bypass`,
+//!   `dev_limitations`, `restore: "unsupported_feature"`). Restore is not built (its route stays planned).
+//! - `POST /dev/v1/sessions/{ds}/bundles/{seq}/export` ([`export_bundle`], S2.13 EX-D1-15): a captured bundle's
+//!   document, its exact JCS bytes, answered to the caller only after the CT-TEL-04 canary scan; nothing is uploaded.
 //! - `POST /dev/v1/sessions/{ds}/core-bootstraps`, `GET …/core-bootstraps`, `GET …/core-bootstraps/{seq}` (console
 //!   session): the `nv-stx-plugin core bootstrap` records of SEAM-23 §3.20 ("Bootstrap record"): the target's SSH host
 //!   key fingerprint, the account, the installed core package (one of the session's recorded artifacts), how it was
@@ -137,6 +141,7 @@ use std::sync::{Arc, LazyLock};
 use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err, mgt};
+use nv_stx_mgmt_api::installation::secret_shaped;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{
     BucketId, DeploymentJobId, DevSessionId, IdEntropy, InstallationId, NamespaceId, NodeId,
@@ -3304,6 +3309,109 @@ struct BundleRequest {
     cards: Option<Vec<String>>,
     #[serde(default)]
     artifact_digests: Vec<String>,
+    /// The caller's (or its runner's) workload order and seed (S2.13 EX-D1-10); absent or `null` leaves the document's
+    /// `workload` `null`. Optional, so a create body without it is accepted as before.
+    #[serde(default)]
+    workload: Option<BundleWorkloadRequest>,
+    /// The fixtures the caller's workload used, each a bounded name and a digest; absent or `null` leaves the
+    /// document's `fixtures` empty.
+    #[serde(default)]
+    fixtures: Option<Vec<BundleFixtureRequest>>,
+}
+
+/// A create's `workload`: the scenario paths in the order they ran (1-[`MAX_BUNDLE_WORKLOAD`], each [`valid_scenario`])
+/// and the seed in its one wire form ([`seed_of`]). IDs and a decimal seed only: no free text reaches the document.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleWorkloadRequest {
+    order: Vec<String>,
+    /// Read raw, so that any other form is the field problem `workload.seed`.
+    seed: serde_json::Value,
+}
+
+/// One of a create's `fixtures`: a name (the label rule, [`valid_action`]) and the fixture's canonical
+/// `sha256:` digest ([`canonical_artifact_digest`]).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleFixtureRequest {
+    name: String,
+    digest: String,
+}
+
+/// A create's workload steps and fixtures, at most each.
+const MAX_BUNDLE_WORKLOAD: usize = 64;
+const MAX_BUNDLE_FIXTURES: usize = 64;
+
+/// The caller-supplied part of a bundle's document, checked: `(order, seed)` and `(name, digest)` pairs.
+#[derive(Clone, Debug, Default)]
+struct BundleInputs {
+    workload: Option<(Vec<String>, u64)>,
+    fixtures: Vec<(String, String)>,
+}
+
+/// Checks a create's optional `workload` and `fixtures` (S2.13 EX-D1-10): bounded ASCII IDs, canonical digests and a
+/// decimal seed only, and none shaped like a secret (the export gate's rule, [`secret_shaped`]), so no free-form or
+/// secret value can reach the document. The first member refused, as a field problem (`MGT_FIELD_INVALID`).
+fn bundle_inputs(req: &BundleRequest) -> Result<BundleInputs, Answer> {
+    let bad = |field: &str, pointer: String, constraint: &str| {
+        Err(super::field_invalid(field, pointer, constraint))
+    };
+    let workload = match &req.workload {
+        None => None,
+        Some(w) => {
+            if w.order.is_empty() || w.order.len() > MAX_BUNDLE_WORKLOAD {
+                return bad(
+                    "workload.order",
+                    "/workload/order".to_owned(),
+                    "1-64 scenario paths",
+                );
+            }
+            for (i, s) in w.order.iter().enumerate() {
+                if !valid_scenario(s) || secret_shaped(s) {
+                    return bad(
+                        "workload.order",
+                        format!("/workload/order/{i}"),
+                        "a scenario path <code>/<scenario>: 1-128 bytes of [a-z0-9._/-], never shaped like a secret",
+                    );
+                }
+            }
+            let Some(seed) = seed_of(&w.seed) else {
+                return bad(
+                    "workload.seed",
+                    "/workload/seed".to_owned(),
+                    "a decimal string: 0, or digits without a leading zero, no sign, at most 18446744073709551615",
+                );
+            };
+            Some((w.order.clone(), seed))
+        }
+    };
+    let fixtures = req.fixtures.as_deref().unwrap_or_default();
+    if fixtures.len() > MAX_BUNDLE_FIXTURES {
+        return bad("fixtures", "/fixtures".to_owned(), "at most 64 fixtures");
+    }
+    let mut out: Vec<(String, String)> = Vec::with_capacity(fixtures.len());
+    for (i, f) in fixtures.iter().enumerate() {
+        if !valid_action(&f.name) || secret_shaped(&f.name) || out.iter().any(|(n, _)| *n == f.name)
+        {
+            return bad(
+                "fixtures.name",
+                format!("/fixtures/{i}/name"),
+                "1-64 bytes of [a-z0-9._-], distinct, never shaped like a secret",
+            );
+        }
+        if !canonical_artifact_digest(&f.digest) {
+            return bad(
+                "fixtures.digest",
+                format!("/fixtures/{i}/digest"),
+                "sha256: and 64 lowercase hex digits",
+            );
+        }
+        out.push((f.name.clone(), f.digest.clone()));
+    }
+    Ok(BundleInputs {
+        workload,
+        fixtures: out,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -3360,19 +3468,58 @@ fn bundle_detail(x: &DevBundle) -> BundleView {
 /// The TTL of a `dev.bundles.capture` (keys 12 and 14.7): a read, so the read TTL, well inside the console's 10 s HTTP
 /// deadline (`super::REQUEST_DEADLINE`) with the relay's 1 s margin.
 const DEV_BUNDLE_TTL_MS: u64 = 5_000;
-/// The largest captured document, its JCS text in bytes (XO ruling OQ5: inline only, no export): the record carrying
-/// it must fit the journal's 64 KiB frame.
+/// The largest captured document, its JCS text in bytes (XO ruling OQ5: inline only; the export answers these bytes):
+/// the record carrying it must fit the journal's 64 KiB frame.
 const MAX_BUNDLE_DOCUMENT: usize = 48 * 1024;
 /// The document's `schema` member.
 const REPRO_BUNDLE_SCHEMA: &str = "nv-stx.repro-bundle.v1";
 
 /// What an `active` session's bundle create reads for its capture in the create's own transaction: each bundle card
 /// with the epoch the session's start pinned (in the bundle's card order), the bundle's artifact records and the
-/// session's fault records.
+/// session's fault records; each bundle card's console device labels (the registry's selection labels, by node), and
+/// the create's checked workload and fixtures.
 struct BundleCapture {
     pins: Vec<(String, NonZeroU64)>,
     artifacts: Vec<DevArtifact>,
     faults: Vec<DevFault>,
+    labels: Vec<(String, std::collections::BTreeMap<String, String>)>,
+    inputs: BundleInputs,
+}
+
+/// The document's `dev_limitations` (EX-D1-14), in the registered vocabulary of SEAM-01 §3.20
+/// (`schemas/evidence/run-record.v1.schema.json`): every capture is a development-mode one of unsigned development
+/// artifacts with no real quiescing, and a bundle of one card is a single-card capture.
+fn bundle_limitations(cards: usize) -> Vec<&'static str> {
+    let mut out = vec![
+        "development-mode",
+        "unsigned-development",
+        "crash-consistency-only",
+    ];
+    if cards == 1 {
+        out.push("single-card");
+    }
+    out
+}
+
+/// Whether a captured document holds a string (a value, or a member name) shaped like a secret (SEAM-18 CT-TEL-04, the
+/// export gate of EX-D1-15): nv-stx-mgmt-api's [`secret_shaped`] rule (an `nvx1` token prefix, PEM armour, or 43 or
+/// more bytes of base64 alphabet only), the rule a revoke reason and nv-stxctl's argument guard already apply. The one
+/// exemption is the bare SHA-256 hex the document's `source_digest` and `symbol_digest` carry by schema: exactly 64
+/// lowercase hex digits under exactly those member names.
+fn secret_in_document(v: &serde_json::Value, member: Option<&str>) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => {
+            let hex_digest =
+                matches!(member, Some("source_digest" | "symbol_digest")) && valid_digest(s);
+            !hex_digest && secret_shaped(s)
+        }
+        Value::Array(xs) => xs.iter().any(|x| secret_in_document(x, None)),
+        Value::Object(m) => m
+            .iter()
+            .any(|(k, x)| secret_shaped(k) || secret_in_document(x, Some(k))),
+        _ => false,
+    }
 }
 
 /// Every JSON number in `v` as its decimal string (the document's u64 rule: a JCS number is a double and would round
@@ -3395,8 +3542,20 @@ fn decimal_strings(v: serde_json::Value) -> serde_json::Value {
 /// typed values only: IDs, digests, counters as decimal strings, the cards' bounded ASCII facts and state words, and
 /// the console's own artifact and fault records (never a fault's selector, which names a key prefix). No principal,
 /// token, key or password and no free-form card text can reach it (SEAM-18 CT-TEL-04). `got` is each card's
-/// contribution in `cap.pins` order. Empty by construction: `fixtures`, `grants` (q78 retired grants), `traces`;
-/// `workload`, `outcome` and each card's `storage` are `null` (no runner record or storage attachment yet).
+/// contribution in `cap.pins` order.
+///
+/// S2.13 EX-D1-10 and EX-D1-14 content:
+/// - each card's `labels`: its console device labels (the registry's bounded selection labels; `{}` when none);
+/// - `seeds`: the trigger seed of each fault a card reports armed whose console definition is a `probability` trigger;
+/// - `workload` (`{order, seed}`) and `fixtures` (`[{name, digest}]`): the create's checked caller values, else `null`
+///   and `[]`;
+/// - `signature_bypass` (every development artifact is `not_required_development` and `unverified`),
+///   `dev_limitations` ([`bundle_limitations`]) and `restore: "unsupported_feature"` (restore is not built).
+///
+/// Still empty or `null`, with the reason: `grants` (q78 retired grants); `traces` (the console keeps no `D/traces`
+/// record: the trace query is a planned route); each card's `storage` (neither the console's registry nor the card's
+/// `dev.bundles.capture` contribution carries the storage attachment or its qualification label, OQ4); `outcome` (no
+/// run outcome is linked to a bundle).
 fn bundle_document(
     rec: &DevBundle,
     cap: &BundleCapture,
@@ -3407,8 +3566,15 @@ fn bundle_document(
         .iter()
         .map(|(node, x)| {
             let p = &x.platform;
+            let labels = cap
+                .labels
+                .iter()
+                .find(|(n, _)| n == node)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_default();
             json!({
                 "node_id": node,
+                "labels": labels,
                 "loaded_core": x.loaded_core.as_ref().map(ToString::to_string),
                 "core_generation": x.core_generation.to_string(),
                 "platform": {
@@ -3486,6 +3652,35 @@ fn bundle_document(
         .iter()
         .map(|(node, e)| json!({"node_id": node, "development_epoch": e.get().to_string()}))
         .collect();
+    // the seed of each armed fault with a seeded trigger: the card reports it armed, the console's record holds it
+    let seeds: Vec<Value> = got
+        .iter()
+        .flat_map(|(node, x)| {
+            x.faults.iter().filter_map(move |f| {
+                cap.faults
+                    .iter()
+                    .find(|d| d.seq == f.seq.get())
+                    .and_then(|d| match &d.trigger {
+                        FaultTrigger::Probability(p) => Some(json!({
+                            "node_id": node,
+                            "fault_seq": f.seq.get(),
+                            "seed": p.seed,
+                        })),
+                        _ => None,
+                    })
+            })
+        })
+        .collect();
+    let workload = cap.inputs.workload.as_ref().map_or(
+        Value::Null,
+        |(order, seed)| json!({"order": order, "seed": seed.to_string()}),
+    );
+    let fixtures: Vec<Value> = cap
+        .inputs
+        .fixtures
+        .iter()
+        .map(|(name, digest)| json!({"name": name, "digest": digest}))
+        .collect();
     json!({
         "schema": REPRO_BUNDLE_SCHEMA,
         "bundle_id": rec.seq,
@@ -3493,8 +3688,15 @@ fn bundle_document(
         "cards": cards,
         "artifacts": artifacts,
         "config_generations": config_generations,
-        "fixtures": [],
-        "workload": Value::Null,
+        "fixtures": fixtures,
+        "workload": workload,
+        "seeds": seeds,
+        "signature_bypass": {
+            "signature_status": "not_required_development",
+            "provenance_status": "unverified",
+        },
+        "dev_limitations": bundle_limitations(rec.cards.len()),
+        "restore": "unsupported_feature",
         "faults": faults,
         "development_epochs": development_epochs,
         "grants": [],
@@ -3571,7 +3773,8 @@ fn settle_bundle(
 /// `POST /dev/v1/sessions/{ds}/bundles` (SEAM-17 §3.18.5-§3.18.6; S2.13 PR-4 slice 1).
 ///
 /// 1. The body: a label, optional distinct cards (1..=16) and distinct canonical artifact digests (else
-///    `ERR_MALFORMED_MESSAGE`).
+///    `ERR_MALFORMED_MESSAGE`), and the optional `workload` and `fixtures` the document carries (S2.13 EX-D1-10;
+///    [`bundle_inputs`], else 422 `MGT_FIELD_INVALID` naming the member), all before anything is read or written.
 /// 2. One batch, refused with nothing written: a live session (else the concealed 404), its `bundles` operation (else
 ///    `CON_ACTION_NOT_DELEGATED`), cards the session pinned (else `CON_TARGET_MISMATCH`; in an `active` session every
 ///    bundle card must carry its start's pin), recorded artifacts (else the concealed 404), room under
@@ -3635,6 +3838,10 @@ pub(crate) async fn create_bundle(
     {
         return malformed();
     }
+    let inputs = match bundle_inputs(&req) {
+        Ok(x) => x,
+        Err(refused) => return refused,
+    };
     let (c, ds, by, now) = (
         Arc::clone(console),
         ds.to_owned(),
@@ -3686,6 +3893,14 @@ pub(crate) async fn create_bundle(
                         .filter(|f| f.session == ds)
                         .cloned()
                         .collect(),
+                    labels: cards
+                        .iter()
+                        .map(|n| {
+                            let labels = e.device(n).map(|d| d.labels.clone()).unwrap_or_default();
+                            (n.clone(), labels)
+                        })
+                        .collect(),
+                    inputs: inputs.clone(),
                 })
             } else {
                 None
@@ -3847,6 +4062,98 @@ pub(crate) fn bundles(ds: &str, one: Option<u32>, console: &Console) -> Answer {
         Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
+}
+
+/// The `D/bundles/{seq}/export` suffix.
+const EXPORT_SUFFIX: &str = "/export";
+
+/// Parses a `D/bundles/{seq}/export` target: `(ds, seq)`.
+pub(crate) fn bundle_export_path(target: &str) -> Option<(&str, u32)> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let (ds, rest) = rest.split_once("/bundles/")?;
+    if ds.is_empty() || ds.contains('/') {
+        return None;
+    }
+    rest.strip_suffix(EXPORT_SUFFIX)
+        .and_then(seq)
+        .map(|n| (ds, n))
+}
+
+/// `POST /dev/v1/sessions/{ds}/bundles/{seq}/export` (S2.13 WP-D1-13 task 4, EX-D1-15; SEAM-17 §3.18.5 `D/bundles`
+/// export): the captured `nv-stx.repro-bundle.v1` document, exactly its stored RFC 8785 JCS bytes, so the SHA-256 of
+/// the 200's body is the bundle's `bundle_digest`. It only answers the caller: nothing is uploaded, sent or written
+/// anywhere, and no record changes (EX-D1-15 "no automatic upload").
+///
+/// The body is empty or an object with no members (else `ERR_MALFORMED_MESSAGE`). The router has already admitted the
+/// session's creator (anyone else, or an unknown session, is the concealed 404). Then:
+/// - no such bundle: the concealed 404;
+/// - a bundle that is not `captured` (`requested` in a created session, or `failed`): `ERR_FAILED_PREREQUISITE`, the
+///   code a fault removal answers while its arm is still in flight ([`remove_fault`]): the capture is the missing
+///   prerequisite;
+/// - a stored document whose digest is not its `bundle_digest`: `ERR_INTERNAL` (fail closed);
+/// - the CT-TEL-04 canary scan ([`secret_in_document`]) finds a secret-shaped string: 422 `MGT_FIELD_INVALID` naming
+///   `document` (SEAM-17's field-validation code; the problem names no value), with nothing exported.
+pub(crate) fn export_bundle(ds: &str, n: u32, body: &[u8], console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    if !body.is_empty() && parse::<NoFields>(body).is_none() {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let read = console.store.read(|e| {
+        e.bundles
+            .iter()
+            .find(|b| b.session == ds && b.seq == n)
+            .cloned()
+    });
+    let rec = match read {
+        Ok(Some(r)) => r,
+        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let (BundleState::Captured, Some(text), Some(want)) = (
+        rec.state,
+        rec.document.as_deref(),
+        rec.bundle_digest.as_deref(),
+    ) else {
+        return Answer::Problem(err::ERR_FAILED_PREREQUISITE, None);
+    };
+    let got = format!("sha256:{}", hex(digest(&SHA256, text.as_bytes()).as_ref()));
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) else {
+        tracing::error!(f.dev_session_id = %ds, f.seq = n, "console: a captured bundle's document does not parse");
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    if got != want {
+        tracing::error!(
+            f.dev_session_id = %ds,
+            f.seq = n,
+            f.bundle_digest = want,
+            "console: a captured bundle's document does not match its digest; not exported"
+        );
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    }
+    if secret_in_document(&doc, None) {
+        // the value is never logged or answered: only that the gate refused
+        tracing::warn!(
+            f.dev_session_id = %ds,
+            f.seq = n,
+            f.bundle_digest = want,
+            "console: the bundle export's canary scan found a secret-shaped string; nothing exported"
+        );
+        return super::field_invalid(
+            "document",
+            "/document".to_owned(),
+            "no string shaped like a secret (an nvx1 token, PEM armour, or 43 or more bytes of base64 alphabet only)",
+        );
+    }
+    tracing::info!(
+        f.dev_session_id = %ds,
+        f.seq = n,
+        f.bundle_digest = want,
+        f.size = text.len(),
+        "console: development bundle exported to the caller"
+    );
+    Answer::Json(200, text.as_bytes().to_vec())
 }
 
 /// Parses a `D/core-bootstraps` target: `(ds, None)` for the collection, `(ds, Some(seq))` for one record.
