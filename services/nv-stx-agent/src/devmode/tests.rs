@@ -607,6 +607,59 @@ fn a_failed_write_is_never_development() {
     assert!(!p.path().exists(), "withdrawn, not left naming production");
 }
 
+/// S2.4 (EX-D1-02), the change notice the console channel watches. DENY: a failed enable batch publishes nothing
+/// (the receiver sees no change and still reads `Production` at 1), nor does a refused transition. ALLOW (after a
+/// restart, as the unknown outcome latched the floors): a durable enable publishes `Development` at the new epoch 2; a
+/// disable's two durable batches coalesce into one change, read as `ProductionIneligible` at 3; an interrupted disable
+/// publishes the durable `Disabling` at 5 and nothing more.
+#[test]
+fn only_a_durable_transition_publishes_the_mode_change() {
+    let d = tmp("watch");
+    let c = dev_card(&d.0, true);
+    let mut rx = c.dev.subscribe();
+    assert_eq!(*rx.borrow_and_update(), state(NodeMode::Production, 1));
+
+    // DENY: the batch fails (an unknown outcome); nothing is published
+    c.journal.lock().unwrap().fail_next = true;
+    assert!(c.dev.enable(ROOT, &request(Some("area"))).is_err());
+    assert!(
+        !rx.has_changed().unwrap(),
+        "a failed persist publishes nothing"
+    );
+    assert_eq!(*rx.borrow(), state(NodeMode::Production, 1));
+    // a transition the state does not leave from writes no transition either
+    assert!(c.dev.disable(ROOT, "done").is_err());
+    assert!(!rx.has_changed().unwrap(), "a refusal publishes nothing");
+    // the floors latched on the unknown outcome: a restart reads the journal again
+    drop((rx, c));
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::Production, 1));
+    let mut rx = c.dev.subscribe();
+
+    // ALLOW: the durable enable
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(*rx.borrow_and_update(), state(NodeMode::Development, 2));
+
+    // a disable's two batches, one change for a reader that was not looking in between
+    c.dev.disable(ROOT, "done").unwrap();
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(
+        *rx.borrow_and_update(),
+        state(NodeMode::ProductionIneligible, 3)
+    );
+    assert!(!rx.has_changed().unwrap());
+
+    // an interrupted disable: only its durable first batch is published
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    assert_eq!(*rx.borrow_and_update(), state(NodeMode::Development, 4));
+    c.journal.lock().unwrap().local_only_ok = Some(1);
+    assert!(c.dev.disable(ROOT, "done").is_err());
+    assert_eq!(c.dev.state(), state(NodeMode::Disabling, 5));
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(*rx.borrow_and_update(), state(NodeMode::Disabling, 5));
+}
+
 /// The policy each state gives the package verifier: `Development { epoch }` only in `Development`.
 #[test]
 fn only_development_admits_unsigned_code() {

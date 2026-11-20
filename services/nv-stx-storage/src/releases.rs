@@ -14,7 +14,10 @@
 //! - it must be a `plugin` release; the worker is the entrypoint `extension.hosting.entry` names, a `bin/` file
 //!   listed `0555`, launched only when its bytes hash to its `files[]` entry (checked again on the descriptor that is
 //!   sent, `PinnedExecutable`); the configuration descriptor is `config.descriptor_path`, read here and held to its
-//!   `files[]` entry, with `config.schema_sha256` as the schema digest an installation pins.
+//!   `files[]` entry, with `config.schema_sha256` as the schema digest an installation pins;
+//! - (S3.8) the capabilities the package requests are `extension.capabilities[].name`; a member that is not an array
+//!   of objects with a string `name` refuses the release (never read as "none requested"). A request grants nothing
+//!   by itself: the resolver intersects it with the operator's `[plugins] capabilities` (SEAM-16 INV-EXT-14).
 //!
 //! A missing tree or manifest is `EXT_PROVIDER_MISSING` (the selected release is not on this node); a present tree
 //! whose bytes or layout fail any rule is `EXT_PROVIDER_UNAVAILABLE`, with the reason in one `warn` line. Neither is
@@ -53,9 +56,9 @@ pub(crate) struct PluginRelease {
     pub(crate) descriptor: Vec<u8>,
     /// The manifest's `config.schema_sha256`.
     pub(crate) schema_digest: [u8; 32],
-    /// (S4.23 task 5) The capabilities the manifest declares (`extension.capabilities[].name`, admitted against the
-    /// installing authority's ceiling at install, SEAM-16 V11): what the worker's host grant may hold at most, before
-    /// the unit's own set narrows it (`HostGrant::of`). Absent: none.
+    /// (S3.8) The capability names the manifest requests (`extension.capabilities[].name`), in its order.
+    /// (S4.23 task 5) They are admitted against the installing authority's ceiling at install (SEAM-16 V11): what
+    /// the worker's host grant may hold at most, before the unit's own set narrows it (`HostGrant::of`). Absent: none.
     pub(crate) capabilities: Vec<String>,
 }
 
