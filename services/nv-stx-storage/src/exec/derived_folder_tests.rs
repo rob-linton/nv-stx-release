@@ -377,6 +377,7 @@ fn admit_at(
 fn record_at(generation: u64, folders_ever: bool) -> BucketRecord {
     BucketRecord {
         folders_ever,
+        require_whole_sha256: false,
         bucket_policy_generation: generation,
         ..bucket_record(BucketState::Active)
     }

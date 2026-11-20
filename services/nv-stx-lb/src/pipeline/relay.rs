@@ -1707,9 +1707,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // Rule (SEAM-08 §3.14 rule 14, bit 18): one decision feeds both the validator's digest and the
                 // dispatch's alg. CRC-32C only on a session that negotiated bit 18 and for evidence the worker will
                 // accept (unsigned payload, no SHA-256 checksum); every other PUT keeps the SHA-256 the client's
-                // signature binds
-                let crc32c = exec.permit_crc32c()
-                    && nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence);
+                // signature binds. (q143 PR 3) A bucket that requires the whole SHA-256 always gets SHA-256
+                let crc32c = super::whole_sha::put_permit_digest(
+                    exec.permit_crc32c(),
+                    nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence),
+                    r.decided.bucket_requires_whole_sha256,
+                ) == nv_stx_rpc::exec::DIGEST_CRC32C;
                 let validator = if crc32c {
                     parts.digest_alg = nv_stx_rpc::exec::DIGEST_CRC32C;
                     self.adapter
@@ -1750,6 +1753,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             .decided
             .evaluated_selection
             .filter(|_| normalized.op == S3OperationId::PutObject);
+        // q143 PR 3 (nv-stx5's condition 5): a bucket that requires the whole SHA-256 never gets a CRC-32C permit; a PUT
+        // that would leave with one is refused here, before anything is sent
+        super::whole_sha::whole_sha256_held(
+            r.decided.bucket_requires_whole_sha256,
+            parts.digest_alg,
+        )
+        .map_err(code)?;
         let begun = exec
             .begin_put(
                 &eh,
