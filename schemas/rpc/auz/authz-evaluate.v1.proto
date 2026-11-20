@@ -102,4 +102,7 @@ message AuthzEvaluateEcho {
   bytes system_cluster_id = 7;             // the [System] target's cluster echoed; empty on a namespace answer
   uint64 snapshot_ts = 8;                  // a System ALLOW's snapshot TSO (>= 1); 0 otherwise
   bytes facts_digest = 9;                  // a System ALLOW's facts digest (32 B, CP-019 facts_digest); empty otherwise
+  bytes granting_binding_id = 10;          // (S4.19 T1 slice 5) a System ALLOW's granting RoleBindingId (16 B, non-zero)
+                                           // when a binding granted it; empty for the system root's implicit grant,
+                                           // on every other outcome and on a namespace answer
 }

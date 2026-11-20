@@ -40,6 +40,10 @@ pub mod bed_system_seed;
 pub mod bucket_admin;
 /// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
 pub mod bucket_limits;
+/// S4.19 T3: a namespace limits PUT's enforced-first BudgetGrant issue, install and accept (SEAM-21 §3.8.2-§3.8.3).
+pub mod budget_grant;
+/// S4.19 T3: a namespace BudgetGrant's `adm.budget_grant.issued` record on the infrastructure T2 stream.
+pub mod budget_grant_audit;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
@@ -104,6 +108,9 @@ pub mod meta_roll_lease;
 pub mod meter_append;
 /// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
 pub mod namespace_authz;
+/// S4.19 task 1 slice 2: a namespace's own BucketRecord `0x03` rows, get and list, read for its tenant's Active root
+/// under the kernel-minted LimitsAdmin grant scope of a namespace target, in one transaction that writes nothing.
+pub mod namespace_buckets;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
 pub mod namespace_profile;
 /// S4.21 5b-2: the record half of C2 `OwnMeterProducer`, an lb's own `LbRelay` producer found in or added to the
@@ -127,12 +134,30 @@ pub mod scope_limits;
 pub mod scope_usage;
 /// S5.8 slice 1 (SEAM-14 part I): a `[System]` evaluate's subject `0x04` and System `0x06` rows, one snapshot, read-only.
 pub mod system_authz;
+/// S4.19 T1 slice 6: a tenant's namespaces and one namespace for a system-role caller storage already authorized, from
+/// the verified catalog stand-in (OD-MD-36) after one exact TenantRecord `0x01` get under the read-only
+/// SystemInventoryRead grant scope (purpose 44), in one transaction that writes nothing.
+pub mod system_namespaces;
 /// S4.2-C: one System-scope `system.super-admin` binding, by a super administrator or the system root's single-use first
 /// grant, with its T2 audit event.
 pub mod system_role_binding;
+/// S4.19 T1 slice 5: every tenant's TenantRecord `0x01`, get and list in TenantNameIndex `0x02` order, for a system-role
+/// caller storage already authorized, under the kernel-minted read-only SystemInventoryRead grant scope (purpose 44), in
+/// one transaction that writes nothing.
+pub mod system_tenants;
 /// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
 /// InstallationAdmin grant scope.
 pub mod tenant_installation;
+/// S4.19 T1 slice 4: a tenant's namespaces, get and list, from the verified catalog stand-in (OD-MD-36) after the
+/// owner check, read for its Active root under the kernel-minted LimitsAdmin grant scope, in one transaction that writes
+/// nothing.
+pub mod tenant_namespaces;
+/// S4.19 T1 slice 3: one tenant's tenant-homed Principal `0x04` rows, get and list, read for its Active root under the
+/// kernel-minted read-only TenantInventoryRead grant scope (purpose 42), in one transaction that writes nothing.
+pub mod tenant_users;
+/// S4.19 task 1: one tenant's TenantRecord `0x01`, read for its Active root under the kernel-minted LimitsAdmin grant
+/// scope of a tenant target, in one transaction that writes nothing.
+pub mod tenants;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;
@@ -144,6 +169,9 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+/// S4.19 T3 user grant: a tenant user's per-namespace grants (SEAM-21 PrincipalNamespaceGrant 0x02 under its
+/// PrincipalEnvelope 0x04), `/v1/tenants/{tenant_id}/users/{user_id}/limits`.
+pub mod user_limits;
 /// S4.15 MV-c: metadata-value sealing of a namespace that selected it (SEAM-03 §3.22; OD-KEY-14 interim construction).
 pub mod value_seal;
 

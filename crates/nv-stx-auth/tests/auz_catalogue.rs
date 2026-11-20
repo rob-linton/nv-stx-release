@@ -237,11 +237,17 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     id[14] = 0x01;
     id[15] = 0x01;
     assert_eq!(catalogue::ROLE_SYSTEM_SUPER_ADMIN, id);
-    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant; (S5.8 slice 3, nv-stx7 SEAM-14
-    // ruling 19 Nov: super-admin ⊇ infra-admin for §3.9-row areas) the ingress-group read and (XO ruling 19 Nov,
-    // standing rule (a)) write; (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) the tenant user's create; (SEAM-06
-    // §3.15.5, nv-stx7's ruling of 20 November 2026) and the time policy's read and change, exactly these seven
+    // (S4.2-C, nv-stx7's ruling item 1) row 1 also holds the System super-admin grant; (S4.19 T1 slice 5, SEAM-14
+    // §3.22, nv-stx7's yes of 18 November 2026) and the two tenant reads of `catalogue::SYSTEM_TENANT_READ_ACTIONS`;
+    // (S4.19 T1 slice 6, condition 5) plus the two namespace reads; (S3.6 slice 2, nv-stx7's ruling of 20 November
+    // 2026) and the tenant user's create; (S5.8 slice 3, nv-stx7 SEAM-14 ruling 19 Nov: super-admin ⊇ infra-admin for
+    // §3.9-row areas) and the ingress-group read and (XO ruling 19 Nov, standing rule (a)) write; (SEAM-06 §3.15.5,
+    // nv-stx7's ruling of 20 November 2026) and the time policy's read and change: exactly these eleven
     const GRANT: &str = "mgmt:system.role_bindings.create";
+    const GET: &str = "mgmt:tenants.get";
+    const LIST: &str = "mgmt:tenants.list";
+    const NS_LIST: &str = "mgmt:tenants.namespaces.list";
+    const NS_GET: &str = "mgmt:namespaces.get";
     const USERS: &str = "mgmt:tenants.users.create";
     const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
     const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
@@ -256,6 +262,10 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
         [
             LIMITS,
             GRANT,
+            GET,
+            LIST,
+            NS_LIST,
+            NS_GET,
             USERS,
             INGRESS_READ,
             INGRESS_WRITE,
@@ -278,6 +288,10 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
         serde_json::json!([
             LIMITS,
             GRANT,
+            GET,
+            LIST,
+            NS_LIST,
+            NS_GET,
             USERS,
             INGRESS_READ,
             INGRESS_WRITE,
@@ -319,6 +333,111 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
         .map(|r| r.name)
         .collect();
     assert_eq!(holders, ["system.super-admin"]);
+}
+
+/// (S4.19 T3 user grant; nv-stx7's SEAM-14 owner ruling of 18 November 2026) `mgmt:tenants.users.limits.update`: its
+/// row as ruled in both files (scope Tenant, not system-only, no data access); held by the built-in `tenant.admin` (row 7,
+/// `0x0107`) ALONE: `namespace.admin`, `namespace.key-admin` and the system roles never hold it (DENY). Custom roles only
+/// narrow: a delegable `tenant.admin` binding at the tenant lets its holder grant a custom role holding exactly the
+/// action (ALLOW) but never one that adds an action `tenant.admin` lacks (DENY, `ActionsNotCovered`), and a
+/// `namespace.admin` holder can grant no role holding it.
+#[test]
+fn s419_t3_only_tenant_admin_holds_the_user_limits_action_and_custom_roles_only_narrow() {
+    use nv_stx_auth::rbac::{
+        Escalation, PolicySnapshot, ResourceScope, Role, RoleBinding, RoleBindingSpec, Subject,
+        may_grant,
+    };
+    use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+    use nv_stx_types::principal::PrincipalHome;
+
+    const USERS_LIMITS: &str = "mgmt:tenants.users.limits.update";
+    assert_eq!(catalogue::ACTION_TENANT_USERS_LIMITS_UPDATE, USERS_LIMITS);
+    let mut id = [0u8; 16];
+    id[14] = 0x01;
+    id[15] = 0x07;
+    assert_eq!(catalogue::ROLE_TENANT_ADMIN, id);
+    let rust = catalogue::builtin_role(&RoleId::from_bytes(id).unwrap()).unwrap();
+    assert_eq!(
+        (rust.name, rust.scope_kind.as_str(), rust.system_only),
+        ("tenant.admin", "tenant", false)
+    );
+    assert_eq!(rust.actions, [USERS_LIMITS]);
+    let roles = load("roles-builtin.v1.json");
+    let row = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "tenant.admin")
+        .unwrap();
+    assert_eq!(row["id"], "00000000000000000000000000000107");
+    assert_eq!(row["actions"], serde_json::json!([USERS_LIMITS]));
+    let action = catalogue::action(USERS_LIMITS).unwrap();
+    assert_eq!(action.scope_kind.as_str(), "tenant");
+    assert!(!action.system_only && !action.requires_reason && !action.data_access);
+    // exactly one holder
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(USERS_LIMITS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["tenant.admin"]);
+    let ns_admin =
+        catalogue::builtin_role(&RoleId::from_bytes(catalogue::ROLE_NAMESPACE_ADMIN).unwrap())
+            .unwrap();
+    assert!(
+        !ns_admin.allows(USERS_LIMITS),
+        "namespace.admin must not hold it"
+    );
+
+    // custom roles only narrow (§3.9 delegation rule 6)
+    let t = TenantId::from_bytes([1; 16]).unwrap();
+    let n = NamespaceId::from_bytes([2; 16]).unwrap();
+    let granter = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+    let subject = PrincipalId::from_bytes([0x77; 16]).unwrap();
+    let role_of = |actions: &[&str]| Role {
+        actions: actions.iter().map(|a| a.parse().unwrap()).collect(),
+    };
+    let tenant_admin = RoleId::from_bytes(catalogue::ROLE_TENANT_ADMIN).unwrap();
+    let namespace_admin = RoleId::from_bytes(catalogue::ROLE_NAMESPACE_ADMIN).unwrap();
+    let narrow = RoleId::from_bytes([0xC1; 16]).unwrap();
+    let wider = RoleId::from_bytes([0xC2; 16]).unwrap();
+    let snap = |held: RoleId, at: ResourceScope| {
+        let mut s = PolicySnapshot::default();
+        s.roles.insert(tenant_admin, role_of(rust.actions));
+        s.roles.insert(namespace_admin, role_of(ns_admin.actions));
+        s.roles.insert(narrow, role_of(&[USERS_LIMITS]));
+        s.roles.insert(
+            wider,
+            role_of(&[USERS_LIMITS, catalogue::ACTION_TENANT_LIMITS_UPDATE]),
+        );
+        s.principal_homes.insert(granter, PrincipalHome::Tenant(t));
+        s.principal_homes.insert(subject, PrincipalHome::Tenant(t));
+        s.namespace_tenant.insert(n, t);
+        s.bindings.push(RoleBinding {
+            subject: Subject::Principal(granter),
+            role: held,
+            scope: at,
+            conditions: Vec::new(),
+            delegable: true,
+            active: true,
+        });
+        s
+    };
+    let spec = |role| RoleBindingSpec {
+        subject: Subject::Principal(subject),
+        role,
+        scope: ResourceScope::Tenant(t),
+        conditions: Vec::new(),
+        delegable: false,
+    };
+    let held = snap(tenant_admin, ResourceScope::Tenant(t));
+    assert_eq!(may_grant(granter, &spec(narrow), &held), Ok(()));
+    assert_eq!(
+        may_grant(granter, &spec(wider), &held),
+        Err(Escalation::ActionsNotCovered)
+    );
+    let ns_held = snap(namespace_admin, ResourceScope::Namespace(t, n));
+    assert!(may_grant(granter, &spec(narrow), &ns_held).is_err());
 }
 
 /// (S4.2-C, nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) `mgmt:system.role_bindings.create` is `mgmt:` +
@@ -515,4 +634,494 @@ fn the_namespace_metrics_row_is_the_racks_reads_twin_and_only_namespace_admin_ho
         .map(|r| r["name"].as_str().unwrap())
         .collect();
     assert_eq!(json_holders, ["namespace.admin"]);
+}
+
+/// S3.6 task 1 (SEAM-14 owner nv-stx7's condition 2). ALLOW: the two tenant installation reads, spelled here from their
+/// SEAM-17 operation names, are Tenant-scope, non-system-only rows of both catalogues and the tenant root holds each
+/// implicitly. DENY: the set is closed and matched exactly (the create's action, the system root's read, an unknown
+/// action, a prefix and a case variant are not held), and no built-in role, in Rust or JSON, holds either.
+#[test]
+fn s36_the_tenant_root_holds_exactly_the_installation_reads_and_no_role_does() {
+    let reads = [
+        format!("mgmt:{}", "tenants.plugin_installations.get"),
+        format!("mgmt:{}", "tenants.plugin_installations.list"),
+    ];
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    for id in &reads {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .expect("the read is in actions.v1.json");
+        assert_eq!(row["scope_kind"], "tenant", "{id}");
+        assert_eq!(row["system_only"], false, "{id}");
+        let rust = catalogue::action(id).expect("the read is in the Rust catalogue");
+        assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
+        assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
+        assert!(catalogue::tenant_root_holds(id), "{id}");
+        assert!(
+            catalogue::BUILTIN_ROLES.iter().all(|r| !r.allows(id)),
+            "{id} is held by no role"
+        );
+        assert!(
+            roles["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a != id.as_str())),
+            "{id} is held by no JSON role"
+        );
+    }
+    // (S4.19 task 1) the set is these two, the tenant reads, (slice 2) the namespace bucket reads, (slice 3) the
+    // tenant user reads and (slice 4) the namespace reads, exactly (pinned by name in the S4.19 tests below)
+    assert_eq!(catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.len(), 10);
+    for not in [
+        "mgmt:tenants.plugin_installations.create",
+        "mgmt:system.ingress_groups.read",
+        "mgmt:namespaces.security_profile.update",
+        "mgmt:tenants.plugin_installations",
+        "mgmt:tenants.plugin_installations.get.x",
+        "mgmt:Tenants.plugin_installations.get",
+        "",
+    ] {
+        assert!(!catalogue::tenant_root_holds(not), "{not}");
+    }
+}
+
+/// S4.19 task 1 (SEAM-14 owner nv-stx7's conditions 2 and 5). ALLOW: the two tenant reads, spelled here from their
+/// SEAM-17 operation names, are Tenant-scope, non-system-only rows of both catalogues, and the tenant root holds each
+/// implicitly; its closed set is exactly the S3.6 reads and these. DENY: neighbours (`tenants.limits.get`, a prefix, a
+/// case variant, a create) are not held; and no system principal holds them without a binding, the system root
+/// included. (S4.19 T1 slice 5, SEAM-14 §3.22, nv-stx7's yes of 18 November 2026: a deliberate change of this test's
+/// role half, not a weakening) exactly two built-in roles, in Rust and in JSON, hold each: `system.super-admin` and
+/// `system.read-only`; no other role does.
+#[test]
+fn s419_t1_the_tenant_root_holds_exactly_the_tenant_reads_and_only_two_system_roles_do() {
+    use nv_stx_auth::rbac::{Permission, system_permission};
+    use nv_stx_types::id::PrincipalId;
+    use nv_stx_types::principal::PrincipalHome;
+    let reads = [
+        format!("mgmt:{}", "tenants.get"),
+        format!("mgmt:{}", "tenants.list"),
+    ];
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    for id in &reads {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .expect("the read is in actions.v1.json");
+        assert_eq!(row["scope_kind"], "tenant", "{id}");
+        assert_eq!(row["system_only"], false, "{id}");
+        let rust = catalogue::action(id).expect("the read is in the Rust catalogue");
+        assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
+        assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
+        assert!(catalogue::tenant_root_holds(id), "{id}");
+        let mut holders: Vec<&str> = catalogue::BUILTIN_ROLES
+            .iter()
+            .filter(|r| r.allows(id))
+            .map(|r| r.name)
+            .collect();
+        holders.sort_unstable();
+        assert_eq!(
+            holders,
+            ["system.read-only", "system.super-admin"],
+            "{id}: exactly the two system roles"
+        );
+        let mut json_holders: Vec<&str> = roles["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == id.as_str())
+            })
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        json_holders.sort_unstable();
+        assert_eq!(json_holders, holders, "{id}: the JSON roles agree");
+        let action: ActionId = id.parse().unwrap();
+        let root = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+        for system_root in [true, false] {
+            assert!(
+                matches!(
+                    system_permission(root, PrincipalHome::System, system_root, &action, &[], 0),
+                    Permission::Deny(_)
+                ),
+                "{id}: no system principal holds it (root {system_root})"
+            );
+        }
+    }
+    let mut set: Vec<&str> = catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.to_vec();
+    set.sort_unstable();
+    // (S4.19 task 1 slice 2) plus the namespace bucket reads, (slice 3) the tenant user reads and (slice 4) the
+    // namespace reads
+    assert_eq!(
+        set,
+        [
+            "mgmt:namespaces.buckets.get",
+            "mgmt:namespaces.buckets.list",
+            "mgmt:namespaces.get",
+            "mgmt:tenants.get",
+            "mgmt:tenants.list",
+            "mgmt:tenants.namespaces.list",
+            "mgmt:tenants.plugin_installations.get",
+            "mgmt:tenants.plugin_installations.list",
+            "mgmt:tenants.users.get",
+            "mgmt:tenants.users.list",
+        ]
+    );
+    for not in [
+        "mgmt:tenants.limits.get",
+        "mgmt:tenants.create",
+        "mgmt:tenants",
+        "mgmt:tenants.get.x",
+        "mgmt:Tenants.get",
+        "mgmt:tenants.LIST",
+    ] {
+        assert!(!catalogue::tenant_root_holds(not), "{not}");
+    }
+}
+
+/// S4.19 task 1 slice 2 (SEAM-14 owner nv-stx7's conditions 2 and 5, one level down). ALLOW: the two namespace bucket
+/// reads, spelled here from their SEAM-17 operation names, are Tenant-scope, non-system-only, non-data-access rows of
+/// both catalogues, and the tenant root holds each implicitly; its closed set is exactly six reads (S3.6's two, the
+/// tenant reads and these). DENY: no built-in role, in Rust or JSON, holds either; neighbours (the namespace usage
+/// read, a bucket create, a prefix, a case variant) are not held; and no system principal holds them today, the system
+/// root included, so a system caller's evaluate is the system deny.
+#[test]
+fn s419_t1b_the_tenant_root_holds_exactly_six_reads_and_no_role_or_system_caller_holds_the_bucket_reads()
+ {
+    use nv_stx_auth::rbac::{Permission, system_permission};
+    use nv_stx_types::id::PrincipalId;
+    use nv_stx_types::principal::PrincipalHome;
+    let reads = [
+        format!("mgmt:{}", "namespaces.buckets.get"),
+        format!("mgmt:{}", "namespaces.buckets.list"),
+    ];
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    for id in &reads {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .expect("the read is in actions.v1.json");
+        assert_eq!(row["scope_kind"], "tenant", "{id}");
+        assert_eq!(row["system_only"], false, "{id}");
+        assert_eq!(row["data_access"], false, "{id}");
+        let rust = catalogue::action(id).expect("the read is in the Rust catalogue");
+        assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
+        assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
+        assert!(catalogue::tenant_root_holds(id), "{id}");
+        assert!(
+            catalogue::BUILTIN_ROLES.iter().all(|r| !r.allows(id)),
+            "{id} is held by no role"
+        );
+        assert!(
+            roles["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a != id.as_str())),
+            "{id} is held by no JSON role"
+        );
+        let action: ActionId = id.parse().unwrap();
+        let root = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+        for system_root in [true, false] {
+            assert!(
+                matches!(
+                    system_permission(root, PrincipalHome::System, system_root, &action, &[], 0),
+                    Permission::Deny(_)
+                ),
+                "{id}: no system principal holds it (root {system_root})"
+            );
+        }
+    }
+    // (S4.19 task 1 slice 3) eight since the tenant user reads, and (slice 4) ten since the namespace reads (pinned by
+    // name in the slice 3 and 4 tests below)
+    assert_eq!(catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.len(), 10);
+    for held in [
+        "mgmt:tenants.plugin_installations.get",
+        "mgmt:tenants.plugin_installations.list",
+        "mgmt:tenants.get",
+        "mgmt:tenants.list",
+        "mgmt:namespaces.buckets.get",
+        "mgmt:namespaces.buckets.list",
+    ] {
+        assert!(catalogue::tenant_root_holds(held), "{held}");
+    }
+    for not in [
+        "mgmt:namespaces.usage.get",
+        "mgmt:namespaces.buckets.create",
+        "mgmt:namespaces.buckets",
+        "mgmt:namespaces.buckets.get.x",
+        "mgmt:Namespaces.buckets.get",
+        "mgmt:namespaces.buckets.LIST",
+    ] {
+        assert!(!catalogue::tenant_root_holds(not), "{not}");
+    }
+}
+
+/// S4.19 task 1 slice 3 (SEAM-14 owner nv-stx7's yes of 18 November 2026). ALLOW: the two tenant user reads, spelled here
+/// from their SEAM-17 operation names, are Tenant-scope, non-system-only, non-data-access rows of both catalogues, and
+/// the tenant root holds each implicitly; its closed set is exactly the eight reads, named here. DENY: no built-in role,
+/// in Rust or JSON, holds either; neighbours (a user create, the credentials and sessions sub-resources, a prefix, a
+/// case variant) are not held; and no system principal holds them today, the system root included.
+#[test]
+fn s419_t1c_the_tenant_root_holds_exactly_eight_reads_and_no_role_or_system_caller_holds_the_user_reads()
+ {
+    use nv_stx_auth::rbac::{Permission, system_permission};
+    use nv_stx_types::id::PrincipalId;
+    use nv_stx_types::principal::PrincipalHome;
+    let reads = [
+        format!("mgmt:{}", "tenants.users.get"),
+        format!("mgmt:{}", "tenants.users.list"),
+    ];
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    for id in &reads {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .expect("the read is in actions.v1.json");
+        assert_eq!(row["scope_kind"], "tenant", "{id}");
+        assert_eq!(row["system_only"], false, "{id}");
+        assert_eq!(row["data_access"], false, "{id}");
+        let rust = catalogue::action(id).expect("the read is in the Rust catalogue");
+        assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
+        assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
+        assert!(catalogue::tenant_root_holds(id), "{id}");
+        assert!(
+            catalogue::BUILTIN_ROLES.iter().all(|r| !r.allows(id)),
+            "{id} is held by no role"
+        );
+        assert!(
+            roles["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|a| a != id.as_str())),
+            "{id} is held by no JSON role"
+        );
+        let action: ActionId = id.parse().unwrap();
+        let root = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+        for system_root in [true, false] {
+            assert!(
+                matches!(
+                    system_permission(root, PrincipalHome::System, system_root, &action, &[], 0),
+                    Permission::Deny(_)
+                ),
+                "{id}: no system principal holds it (root {system_root})"
+            );
+        }
+    }
+    let mut set: Vec<&str> = catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.to_vec();
+    set.sort_unstable();
+    // (S4.19 task 1 slice 4) ten since the namespace reads
+    assert_eq!(
+        set,
+        [
+            "mgmt:namespaces.buckets.get",
+            "mgmt:namespaces.buckets.list",
+            "mgmt:namespaces.get",
+            "mgmt:tenants.get",
+            "mgmt:tenants.list",
+            "mgmt:tenants.namespaces.list",
+            "mgmt:tenants.plugin_installations.get",
+            "mgmt:tenants.plugin_installations.list",
+            "mgmt:tenants.users.get",
+            "mgmt:tenants.users.list",
+        ]
+    );
+    for not in [
+        "mgmt:tenants.users.create",
+        "mgmt:tenants.users.credentials.list",
+        "mgmt:tenants.users.sessions.list",
+        "mgmt:tenants.users",
+        "mgmt:tenants.users.get.x",
+        "mgmt:Tenants.users.get",
+        "mgmt:tenants.users.LIST",
+    ] {
+        assert!(!catalogue::tenant_root_holds(not), "{not}");
+    }
+}
+
+/// S4.19 task 1 slice 4 (SEAM-14 owner nv-stx7's yes of 18 November 2026, conditions 3, 5 and 6). ALLOW: the two
+/// namespace reads, spelled here from their SEAM-17 operation names, are Tenant-scope, non-system-only, non-data-access
+/// rows of both catalogues, and the tenant root holds each implicitly; its closed set is exactly ten reads, named here.
+/// DENY: (S4.19 T1 slice 6, condition 5) no built-in role but `system.super-admin` and `system.read-only`, in Rust or
+/// JSON, holds either; neighbours (a namespace create, its config, limits and usage,
+/// a prefix, a case variant) are not held; no system principal holds them without a binding, the system root included; and
+/// (condition 3) a non-root of the tenant holding a binding to EVERY built-in role, at the tenant and at the
+/// namespace, is still refused either action by `effective_permission` (custom roles only narrow the built-in sets, so
+/// no role can name them).
+#[test]
+fn s419_t1d_the_tenant_root_holds_exactly_ten_reads_and_no_role_binding_or_system_caller_holds_the_namespace_reads()
+ {
+    use nv_stx_auth::rbac::{
+        AuthzTarget, Denied, HeldBinding, Permission, PrincipalView, ResourceScope,
+        effective_permission, system_permission,
+    };
+    use nv_stx_types::id::{NamespaceId, PrincipalId, RoleBindingId, TenantId};
+    use nv_stx_types::principal::PrincipalHome;
+    let reads = [
+        format!("mgmt:{}", "tenants.namespaces.list"),
+        format!("mgmt:{}", "namespaces.get"),
+    ];
+    let actions = load("actions.v1.json");
+    let roles = load("roles-builtin.v1.json");
+    let tenant = TenantId::from_bytes([0x61; 16]).unwrap();
+    let namespace = NamespaceId::from_bytes([0x81; 16]).unwrap();
+    let member = PrincipalId::from_bytes([0x50; 16]).unwrap();
+    // one binding per built-in role, at the tenant and at the namespace, every one the member's own and Active
+    let bindings: Vec<HeldBinding> = catalogue::BUILTIN_ROLES
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| {
+            [
+                ResourceScope::Tenant(tenant),
+                ResourceScope::Namespace(tenant, namespace),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(move |(j, scope)| HeldBinding {
+                binding: RoleBindingId::from_bytes([u8::try_from(i * 2 + j + 1).unwrap(); 16])
+                    .unwrap(),
+                principal: member,
+                role: RoleId::from_bytes(r.id).unwrap(),
+                scope,
+                conditions: Vec::new(),
+                active: true,
+                not_after_ns: None,
+            })
+        })
+        .collect();
+    assert_eq!(bindings.len(), catalogue::BUILTIN_ROLES.len() * 2);
+    for id in &reads {
+        let row = actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.as_str())
+            .expect("the read is in actions.v1.json");
+        assert_eq!(row["scope_kind"], "tenant", "{id}");
+        assert_eq!(row["system_only"], false, "{id}");
+        assert_eq!(row["data_access"], false, "{id}");
+        let rust = catalogue::action(id).expect("the read is in the Rust catalogue");
+        assert_eq!(rust.scope_kind, catalogue::ScopeKind::Tenant);
+        assert!(!rust.system_only && !rust.data_access && !rust.requires_reason);
+        assert!(catalogue::tenant_root_holds(id), "{id}");
+        // (S4.19 T1 slice 6, SEAM-14 §3.22, nv-stx7's yes of 18 November 2026, condition 5: a deliberate change of this
+        // test's role half, not a weakening) exactly the two System roles hold each, in Rust and in JSON; no other role
+        let mut holders: Vec<&str> = catalogue::BUILTIN_ROLES
+            .iter()
+            .filter(|r| r.allows(id))
+            .map(|r| r.name)
+            .collect();
+        holders.sort_unstable();
+        assert_eq!(
+            holders,
+            ["system.read-only", "system.super-admin"],
+            "{id}: exactly the two system roles"
+        );
+        let mut json_holders: Vec<&str> = roles["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == id.as_str())
+            })
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        json_holders.sort_unstable();
+        assert_eq!(json_holders, holders, "{id}: the JSON roles agree");
+        let action: ActionId = id.parse().unwrap();
+        let root = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+        for system_root in [true, false] {
+            assert!(
+                matches!(
+                    system_permission(root, PrincipalHome::System, system_root, &action, &[], 0),
+                    Permission::Deny(_)
+                ),
+                "{id}: no system principal holds it (root {system_root})"
+            );
+        }
+        // condition 3: every role, bound at the tenant and the namespace, still grants a non-root nothing here
+        let view = PrincipalView {
+            id: member,
+            home: PrincipalHome::Tenant(tenant),
+            active: true,
+            assurance: 3,
+            active_tenant_root_of: None,
+        };
+        let target = AuthzTarget {
+            action,
+            tenant,
+            namespace,
+            reason_given: true,
+        };
+        assert_eq!(
+            effective_permission(&view, &target, &bindings, 1),
+            Permission::Deny(Denied::NotPermitted),
+            "{id}: a binding to any role grants a non-root nothing"
+        );
+    }
+    let mut set: Vec<&str> = catalogue::TENANT_ROOT_IMPLICIT_ACTIONS.to_vec();
+    set.sort_unstable();
+    assert_eq!(
+        set,
+        [
+            "mgmt:namespaces.buckets.get",
+            "mgmt:namespaces.buckets.list",
+            "mgmt:namespaces.get",
+            "mgmt:tenants.get",
+            "mgmt:tenants.list",
+            "mgmt:tenants.namespaces.list",
+            "mgmt:tenants.plugin_installations.get",
+            "mgmt:tenants.plugin_installations.list",
+            "mgmt:tenants.users.get",
+            "mgmt:tenants.users.list",
+        ]
+    );
+    for not in [
+        "mgmt:tenants.namespaces.create",
+        "mgmt:namespaces.create",
+        "mgmt:namespaces.config.get",
+        "mgmt:namespaces.limits.get",
+        "mgmt:namespaces.usage.get",
+        "mgmt:tenants.namespaces",
+        "mgmt:namespaces",
+        "mgmt:namespaces.get.x",
+        "mgmt:Namespaces.get",
+        "mgmt:tenants.namespaces.LIST",
+    ] {
+        assert!(!catalogue::tenant_root_holds(not), "{not}");
+    }
 }

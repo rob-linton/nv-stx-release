@@ -703,11 +703,11 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
     // byte: shard 0 records that (coverage SINCE_CREATE), expected absent, in the create's own transaction
     if req.metered {
         txn.put_if_revision(
-            &UsageCounterShardKey {
-                bucket: req.bucket,
-                dimension: nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
-                shard: 0,
-            },
+            &UsageCounterShardKey::bucket(
+                req.bucket,
+                nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+                0,
+            ),
             &coverage_row(req.bucket),
             None,
         )?;

@@ -142,6 +142,19 @@ pub(crate) struct Appender {
     namespaces: Mutex<BTreeSet<NamespaceId>>,
     /// A cut kicks a flush (always, outside the tests that drive [`LbMetering::flush`] themselves).
     auto: bool,
+    /// (S4.21 5b-2b) The run of consecutive `BIL_EVIDENCE_REJECTED` answers ([`LbMetering::refused_long`]).
+    refusals: Mutex<Refusals>,
+}
+
+/// (S4.21 5b-2b) A run of consecutive `BIL_EVIDENCE_REJECTED` answers to this producer's appends; any accepted append
+/// (`Committed` or `Duplicate`) ends it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Refusals {
+    /// How many in a row.
+    count: u32,
+    /// When the first and the latest of them came.
+    first: Option<tokio::time::Instant>,
+    last: Option<tokio::time::Instant>,
 }
 
 impl core::fmt::Debug for Appender {
@@ -226,6 +239,7 @@ impl LbMetering {
             flush: tokio::sync::Mutex::new(()),
             kicked: Arc::new(AtomicBool::new(false)),
             namespaces: Mutex::new(BTreeSet::new()),
+            refusals: Mutex::new(Refusals::default()),
         };
         let attached = self.appender.set(a).is_ok();
         if attached {
@@ -242,6 +256,28 @@ impl LbMetering {
     /// Whether an appender is attached (`metering.append` on).
     pub(crate) fn appends(&self) -> bool {
         self.appender.get().is_some()
+    }
+
+    /// (S4.21 5b-2b, the 5b-2a review's MED) Whether this producer's appends have been refused `BIL_EVIDENCE_REJECTED`
+    /// for longer than CP-019's record-cache window: at least `count` in a row, the first and the latest at least
+    /// `span` apart, and no accepted append since ([`super::own::Timing`]). Without an appender, never.
+    #[cfg_attr(
+        feature = "bed-file-identity",
+        allow(
+            dead_code,
+            reason = "a bed build installs its configured producer; only its tests ask"
+        )
+    )]
+    pub(crate) fn refused_long(&self, count: u32, span: Duration) -> bool {
+        self.appender.get().is_some_and(|a| {
+            let r = *lock(&a.refusals);
+            match (r.first, r.last) {
+                (Some(first), Some(last)) => {
+                    r.count >= count && last.saturating_duration_since(first) >= span
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Sends every unacknowledged checkpoint, namespace by namespace, oldest first (module documentation). Without an
@@ -270,6 +306,7 @@ impl LbMetering {
                     Ok(r) => {
                         // SEAM-25 INV-BIL-31: acknowledged only after the CP-019 commit returned
                         self.set.acknowledge(ns, c.seq);
+                        *lock(&a.refusals) = Refusals::default();
                         let (answer, order) = match r {
                             AppendMeterCheckpointResult::Committed { commit_order } => {
                                 out.committed = out.committed.saturating_add(1);
@@ -295,6 +332,13 @@ impl LbMetering {
                         // SEAM-25 INV-BIL-30: refused as evidence, it never succeeds on resend: discarded, and loud
                         self.set.discard_unappended(ns, c.seq);
                         out.rejected = out.rejected.saturating_add(1);
+                        {
+                            let now = tokio::time::Instant::now();
+                            let mut r = lock(&a.refusals);
+                            r.count = r.count.saturating_add(1);
+                            r.first.get_or_insert(now);
+                            r.last = Some(now);
+                        }
                         tracing::error!(
                             scope = "namespace",
                             ns = %ns,

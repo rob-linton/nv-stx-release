@@ -638,6 +638,71 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A bucket's version counts.",
     ),
+    // S4.19 task 1 (WP-D3-19): the read-only inventories, cluster authority only
+    cluster(
+        "tenant.show",
+        &["tenant", "show"],
+        &[R("tenants.get")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "One tenant.",
+    ),
+    cluster(
+        "tenant.list",
+        &["tenant", "list"],
+        &[R("tenants.list")],
+        &[CLUSTER],
+        "The tenants the caller may read.",
+    ),
+    cluster(
+        "namespace.show",
+        &["namespace", "show"],
+        &[R("namespaces.get")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "One namespace of the caller's tenant.",
+    ),
+    cluster(
+        "namespace.list",
+        &["namespace", "list"],
+        &[R("tenants.namespaces.list")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's namespaces.",
+    ),
+    cluster(
+        "bucket.show",
+        &["bucket", "show"],
+        &[R("namespaces.buckets.get")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::req("--bucket-id", "bucket_id"),
+        ],
+        "One bucket of a namespace of the caller's tenant.",
+    ),
+    cluster(
+        "bucket.list",
+        &["bucket", "list"],
+        &[R("namespaces.buckets.list")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's buckets.",
+    ),
+    cluster(
+        "user.show",
+        &["user", "show"],
+        &[R("tenants.users.get")],
+        &[
+            CLUSTER,
+            Arg::req("--tenant", "tenant_id"),
+            Arg::req("--user", "principal_id"),
+        ],
+        "One user of a tenant.",
+    ),
+    cluster(
+        "user.list",
+        &["user", "list"],
+        &[R("tenants.users.list")],
+        &[CLUSTER, Arg::req("--tenant", "tenant_id")],
+        "A tenant's users.",
+    ),
     node(
         "trust.show",
         &["trust", "show"],
@@ -827,6 +892,37 @@ pub(crate) const COMMANDS: &[Command] = &[
         ),
     ]),
     node(
+        "service-upgrades.list",
+        &["service-upgrades", "list"],
+        &[R("system.service_upgrades.list")],
+        &[],
+        "Lists the node's service upgrades (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
+        "service-upgrades.show",
+        &["service-upgrades", "show"],
+        &[R("system.service_upgrades.get")],
+        &[Arg::pos("upgrade_id")],
+        "One service upgrade's view: its state and, once failed, its failure.",
+    ),
+    node(
+        "service-upgrades.cancel",
+        &["service-upgrades", "cancel"],
+        &[R("system.service_upgrades.cancel")],
+        &[Arg::pos("upgrade_id"), KEY],
+        "Cancels a service upgrade (a reserved row, stage D1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
+        "upgrades.list",
+        &["upgrades", "list"],
+        &[R("system.upgrades.list")],
+        &[],
+        "Lists the node's core upgrades (a reserved row, stage M1: the node answers 501).",
+    )
+    .exits(&[(9, "the reserved row: 501 ERR_FEATURE_PLANNED")]),
+    node(
         "upgrades.plan",
         &["upgrades", "plan"],
         &[R("system.upgrades.create")],
@@ -851,9 +947,38 @@ pub(crate) const COMMANDS: &[Command] = &[
         "upgrades.show",
         &["upgrades", "show"],
         &[R("system.upgrades.get")],
-        &[Arg::pos("upgrade_id")],
-        "One core upgrade.",
-    ),
+        &[
+            Arg::pos("upgrade_id"),
+            Arg::switch("--wait"),
+            Arg::opt("--wait-timeout-s", "wait_timeout_seconds").cond(),
+        ],
+        "One core upgrade; --wait reads it every 2 s until completed, cancelled, reverted or failed (a limit reached \
+         first exits 17).",
+    )
+    .ex(&[
+        &["upgrades", "show", "op_00000000000000000000000001"],
+        &[
+            "upgrades",
+            "show",
+            "op_00000000000000000000000001",
+            "--wait",
+            "--wait-timeout-s",
+            "600",
+        ],
+    ])
+    .exits(&[
+        (0, "the view; with --wait, completed"),
+        (2, "--wait-timeout-s above 3600 s or below 1 s, or without --wait"),
+        (
+            13,
+            "--wait: cancelled or reverted_uncommitted (nothing of the upgrade is in effect), or no view read by the \
+             limit",
+        ),
+        (
+            17,
+            "--wait: still in progress at the limit; the upgrade continues on the node and result is the last view",
+        ),
+    ]),
     node(
         "console.bindings.show",
         &["console", "bindings", "show"],
@@ -2913,8 +3038,23 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "tenants.plugin_installations.create",
         "TenantInstallationCreated",
     ),
+    ("tenants.plugin_installations.get", "TenantInstallationView"),
+    (
+        "tenants.plugin_installations.list",
+        "TenantInstallationList",
+    ),
     ("tenants.usage.get", "UsageView"),
+    ("tenants.get", "TenantView"),
+    ("tenants.list", "TenantList"),
+    ("namespaces.buckets.get", "BucketView"),
+    ("namespaces.buckets.list", "BucketList"),
+    ("tenants.users.get", "UserView"),
+    ("tenants.users.list", "UserList"),
+    ("tenants.namespaces.list", "NamespaceList"),
+    ("namespaces.get", "NamespaceView"),
     ("tenants.users.create", "TenantUserCreated"),
+    ("tenants.users.limits.get", "UserLimitsView"),
+    ("tenants.users.limits.update", "UserLimitsWritten"),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

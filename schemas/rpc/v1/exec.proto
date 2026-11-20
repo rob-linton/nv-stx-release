@@ -288,6 +288,12 @@ message PartTarget {
   uint32 checksum_alg = 7;                    // ChecksumAlg the part's checksum names (the lb verified it over the
                                               // decoded bytes): 0 none, 1 CRC32, 2 CRC32C, 3 SHA256, 4 CRC64NVME; others
                                               // are refused. Storage refuses one other than the upload's
+  // S5.12 step 2b (SEAM-08 co-owner ruling, nv-stx8, 20 November 2026; append-only, no feature bit): as
+  // PutTarget.lock_token, same meaning and handling. Additive: an older storage drops it and runs the step token-less,
+  // which a held lock refuses (SEAM-06 §3.9), and its capability io's lock_token_fp with no token is LK_TOKEN_INVALID.
+  bytes lock_token = 8;                       // the holder's SEAM-06 §3.8 writer-lock token, exactly 210 bytes, or
+                                              // empty for none (secret class: Debug shows the length); the
+                                              // capability's io IoCapabilityFields (0x0501) names its lock_token_fp
 }
 
 message CompleteTarget {
@@ -314,6 +320,10 @@ message CompleteTarget {
   // IfNoneMatchAny in Complete's W6 transaction; a conditional Complete never takes an early, pre-W6 answer). Sent true
   // only on a session that negotiated feature bit 26 exec.put-if-none-match.
   bool if_none_match_any = 9;
+  // S5.12 step 2b: as PartTarget.lock_token (PutTarget.lock_token's meaning and handling; no feature bit).
+  bytes lock_token = 10;                      // the holder's SEAM-06 §3.8 writer-lock token, exactly 210 bytes, or
+                                              // empty for none (secret class: Debug shows the length); the
+                                              // capability's io IoCapabilityFields (0x0501) names its lock_token_fp
 }
 
 // §3.3 continuation chunk of a CompleteTarget part list (StreamEvent member 8), lb to worker.
@@ -342,6 +352,11 @@ message UploadTarget {
   uint32 checksum_alg = 6;                    // CREATE only: the ChecksumAlg x-amz-checksum-algorithm requested (codes as
                                               // PartTarget.checksum_alg), recorded on the upload; 0 none. Non-zero on
                                               // ABORT, or outside 0..=4, is refused
+  // S5.12 step 2b: CREATE only, as PartTarget.lock_token (PutTarget.lock_token's meaning and handling; no feature bit).
+  // Set on ABORT it is refused (PROTOCOL_VIOLATION).
+  bytes lock_token = 7;                       // the holder's SEAM-06 §3.8 writer-lock token, exactly 210 bytes, or
+                                              // empty for none (secret class: Debug shows the length); the
+                                              // capability's io IoCapabilityFields (0x0501) names its lock_token_fp
 }
 
 message DeleteTarget {

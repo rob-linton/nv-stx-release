@@ -492,17 +492,24 @@ impl core::fmt::Debug for HeldWriter {
 }
 
 impl HeldWriter {
+    /// The holding as the lock record stores it, what `WriterLock::held_refusal` compares (S5.12 step 2b: a multipart
+    /// step's double use, and the held `WriterFencePin` its Create pins).
+    #[must_use]
+    pub fn holder(&self) -> nv_stx_metadata::records::writer_lock::LockHolder {
+        nv_stx_metadata::records::writer_lock::LockHolder {
+            fencing_counter: self.fence.fencing_counter.get(),
+            session: *self.fence.session.as_bytes(),
+            owner: *self.owner.as_bytes(),
+            namespace_epoch: self.fence.namespace_epoch.get(),
+        }
+    }
+
     /// The guard that checks this holding inside the publication transaction.
-    fn guard(&self, bucket: nv_stx_types::id::BucketId, key: ObjectKey) -> Guard {
+    pub(crate) fn guard(&self, bucket: nv_stx_types::id::BucketId, key: ObjectKey) -> Guard {
         Guard::WriterLockHeld {
             bucket,
             key,
-            holder: nv_stx_metadata::records::writer_lock::LockHolder {
-                fencing_counter: self.fence.fencing_counter.get(),
-                session: *self.fence.session.as_bytes(),
-                owner: *self.owner.as_bytes(),
-                namespace_epoch: self.fence.namespace_epoch.get(),
-            },
+            holder: self.holder(),
         }
     }
 }
@@ -2123,15 +2130,32 @@ pub(crate) async fn fenced_bucket<T: GuardedTxn>(
     bucket: nv_stx_types::id::BucketId,
     key: &ObjectKey,
 ) -> Result<Option<Versioned<BucketRecord>>, NvStxError> {
+    fenced_bucket_as(txn, epoch, bucket, key, None).await
+}
+
+/// [`fenced_bucket`], declaring the lock holder's `Guard::WriterLockHeld` in place of `Guard::NoWriterLock` when
+/// `writer` names the holding (S5.12 step 2b: the holder's own CompleteMultipartUpload, as a held PUT declares it).
+pub(crate) async fn fenced_bucket_as<T: GuardedTxn>(
+    txn: &mut T,
+    epoch: NamespaceEpoch,
+    bucket: nv_stx_types::id::BucketId,
+    key: &ObjectKey,
+    writer: Option<&HeldWriter>,
+) -> Result<Option<Versioned<BucketRecord>>, NvStxError> {
     // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
     let record = txn
         .get_fenced::<BucketRecord>(&BucketRecordKey { bucket }, epoch)
         .await?;
-    txn.guard(Guard::NoWriterLock {
-        bucket,
-        key: key.clone(),
-    })
-    .await?;
+    // SEAM-06 INV-LK-05: the holder's own publication is checked against its exact holding, every other one against no
+    // lock, inside the transaction
+    let guard = match writer {
+        Some(w) => w.guard(bucket, key.clone()),
+        None => Guard::NoWriterLock {
+            bucket,
+            key: key.clone(),
+        },
+    };
+    txn.guard(guard).await?;
     Ok(record)
 }
 

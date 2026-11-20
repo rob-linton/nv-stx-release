@@ -105,6 +105,8 @@ pub(crate) mod realm_confirm;
 pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
+// S4.19 T1 slice 5: the J1 records of a system-role caller's tenant reads (auz.system_read.allowed / .denied)
+pub(crate) mod system_read_audit;
 pub(crate) mod trust_record;
 pub(crate) mod unit_requests;
 // WP-D0-10 task 2: the J1 audit records of the core-upgrade plan and start (dep.upgrade.planned, dep.upgrade.started)
