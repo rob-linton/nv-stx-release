@@ -250,7 +250,7 @@ fn s3_8_a_bound_put_inspect_runs_on_its_bindings_worker_with_its_settings() {
         BUCKET,
         &[binding(1, BUCKET, release, &[INSPECT], true)],
     );
-    let g = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(false), |g| g).unwrap();
+    let g = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, 1, &target(false), |g| g).unwrap();
     assert!(g.pre_publish.is_none(), "no pre-publish subscription");
     let inspect = g
         .put_inspect
@@ -283,7 +283,8 @@ fn s3_8_a_bound_put_inspect_runs_on_its_bindings_worker_with_its_settings() {
         if !bindings.is_empty() {
             seed(&mem, &ctx, BUCKET, bindings);
         }
-        let g = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(true), |g| g).unwrap();
+        let g =
+            then_put_resolved(&r, &mem, |f| block_on(f), &ctx, 1, &target(true), |g| g).unwrap();
         assert!(g.put_inspect.is_none());
     }
     let _ = std::fs::remove_dir_all(&root);
