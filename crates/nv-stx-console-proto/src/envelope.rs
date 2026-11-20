@@ -84,6 +84,10 @@ const DEV_DUMP_CAPTURE_LAST: u64 = 1;
 const DEV_DUMP_CAPTURED_LAST: u64 = 4;
 /// The `dev.dumps.list` answer's highest key.
 const DEV_DUMPS_LAST: u64 = 2;
+/// The `dev.dumps.fetch` request body's highest key.
+const DEV_DUMP_FETCH_LAST: u64 = 3;
+/// The `dev.dumps.fetch` answer's highest key.
+const DEV_DUMP_CHUNK_LAST: u64 = 4;
 /// The `dev.bundles.capture` answer's highest key.
 const DEV_BUNDLE_CONTRIBUTION_LAST: u64 = 6;
 /// The most entries in each list of a `dev.capabilities.get` answer.
@@ -155,6 +159,9 @@ pub const DEV_DUMPS_CAPTURE_OP: &str = "dev.dumps.capture";
 /// SEAM-17 §3.18.4 (S2.11 slice 2, WP-D1-11): the card's controlled dumps, from their capture labels. A read; its 200
 /// body is [`DevDumps`].
 pub const DEV_DUMPS_LIST_OP: &str = "dev.dumps.list";
+/// SEAM-17 §3.18.4 (S2.11 slice 2b, WP-D1-11): one chunk of a controlled dump's core file, for the binding that
+/// created the dumped installation. A read; its body is [`DevDumpFetch`], its 200 body [`DevDumpChunk`].
+pub const DEV_DUMPS_FETCH_OP: &str = "dev.dumps.fetch";
 /// SEAM-17 §3.18.4 (S2.13 PR-4, WP-D1-13): this card's typed contribution to a development session's repro bundle
 /// (loaded core, platform facts, installed set, the session's armed faults). A read (XO ruling OQ2: no
 /// `operation_key`, no card audit); no body; its 200 body is [`DevBundleContribution`].
@@ -175,6 +182,7 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
         | DEV_WORKSPACE_RESEED_OP
         | DEV_DUMPS_CAPTURE_OP
         | DEV_DUMPS_LIST_OP
+        | DEV_DUMPS_FETCH_OP
         | DEV_BUNDLES_CAPTURE_OP => Some(ActionGroup::Dev),
         _ => None,
     }
@@ -3151,6 +3159,164 @@ impl DevDumps {
                 b.need(2, "key 2 omitted is missing")?,
                 "key 2 omitted is not a uint",
             )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- dev.dumps.fetch (S2.11 slice 2b, WP-D1-11)
+//
+// The request: `{1: capture_id bstr(16), 2: offset uint, 3: length uint}`, `length` 1..=[`MAX_DEV_DUMP_CHUNK`]. Its
+// 200 body: `{1: offset uint, 2: data bstr, 3: total uint, ?4: sha256 bstr(32)}`: `data` the core file's bytes from
+// `offset` (at most `length`, fewer only at the end, none at or past it), `total` the file's size when read, and
+// `sha256` only in the answer at offset 0: the core's SHA-256 as the card's `tel.capture.created` record holds it, which
+// the client checks the whole file against.
+
+/// The most bytes one `dev.dumps.fetch` answer carries: inside [`MAX_INLINE_BODY`] with its keys.
+pub const MAX_DEV_DUMP_CHUNK: u64 = 60 * 1024;
+
+/// The `dev.dumps.fetch` request body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevDumpFetch {
+    /// Key 1.
+    pub capture_id: CaptureId,
+    /// Key 2: the first byte.
+    pub offset: u64,
+    /// Key 3: 1..=[`MAX_DEV_DUMP_CHUNK`].
+    pub length: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevDumpFetch {
+    fn check(&self) -> Res<()> {
+        if self.length == 0 || self.length > MAX_DEV_DUMP_CHUNK {
+            return Err(BodyError::Rule("key 3 length is not 1..=61440"));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a length outside 1..=[`MAX_DEV_DUMP_CHUNK`]; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        encode_body(
+            vec![
+                (u(1), bytes(self.capture_id.as_bytes())),
+                (u(2), u(self.offset)),
+                (u(3), u(self.length)),
+            ],
+            &self.critical_keys,
+            DEV_DUMP_FETCH_LAST,
+        )
+    }
+
+    /// Decode a `dev.dumps.fetch` body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, a capture ID of the wrong size, a length
+    /// outside 1..=[`MAX_DEV_DUMP_CHUNK`]).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevDumpFetch, BodyError> {
+        const CP: &str = "key 1 capture_id is not a 16-byte capture ID";
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_DUMP_FETCH_LAST, "the dump fetch body is not a map")?;
+        let r = DevDumpFetch {
+            capture_id: CaptureId::from_bytes(id16(b.need(1, "key 1 capture_id is missing")?, CP)?)
+                .map_err(|_| BodyError::Rule(CP))?,
+            offset: uint(
+                b.need(2, "key 2 offset is missing")?,
+                "key 2 offset is not a uint",
+            )?,
+            length: uint(
+                b.need(3, "key 3 length is missing")?,
+                "key 3 length is not a uint",
+            )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+/// The `dev.dumps.fetch` 200 body: one chunk of the core file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevDumpChunk {
+    /// Key 1: the request's offset.
+    pub offset: u64,
+    /// Key 2: at most [`MAX_DEV_DUMP_CHUNK`] bytes.
+    pub data: Vec<u8>,
+    /// Key 3: the core file's size when read.
+    pub total: u64,
+    /// Key 4: at offset 0 only, the core's SHA-256 the card's `tel.capture.created` record holds.
+    pub sha256: Option<[u8; 32]>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevDumpChunk {
+    fn check(&self) -> Res<()> {
+        if u64::try_from(self.data.len()).map_or(true, |n| n > MAX_DEV_DUMP_CHUNK) {
+            return Err(BodyError::Rule("key 2 data is longer than 61440 bytes"));
+        }
+        if self.sha256.is_some() != (self.offset == 0) {
+            return Err(BodyError::Rule(
+                "key 4 sha256 is present exactly at offset 0",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for too much data or a `sha256` present other than at offset 0; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let mut m = vec![
+            (u(1), u(self.offset)),
+            (u(2), bytes(&self.data)),
+            (u(3), u(self.total)),
+        ];
+        if let Some(h) = &self.sha256 {
+            m.push((u(4), bytes(h)));
+        }
+        encode_body(m, &self.critical_keys, DEV_DUMP_CHUNK_LAST)
+    }
+
+    /// Decode a `dev.dumps.fetch` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, too much data, a digest of the wrong
+    /// size, or a `sha256` present other than at offset 0).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevDumpChunk, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_DUMP_CHUNK_LAST,
+            "the dump chunk answer is not a map",
+        )?;
+        let data = match b.need(2, "key 2 data is missing")? {
+            DValue::Bytes(d) => d.clone(),
+            _ => return Err(BodyError::Rule("key 2 data is not a byte string")),
+        };
+        let r = DevDumpChunk {
+            offset: uint(
+                b.need(1, "key 1 offset is missing")?,
+                "key 1 offset is not a uint",
+            )?,
+            data,
+            total: uint(
+                b.need(3, "key 3 total is missing")?,
+                "key 3 total is not a uint",
+            )?,
+            sha256: b
+                .get(4)
+                .map(|h| fixed::<32>(h, "key 4 sha256 is not 32 bytes"))
+                .transpose()?,
             critical_keys: b.critical.clone(),
         };
         r.check()?;
