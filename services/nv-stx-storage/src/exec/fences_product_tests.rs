@@ -124,6 +124,8 @@ fn membership(nodes: &[u8]) -> ClusterMembership {
                 protocol: 1,
                 fenced_at_generation: 0,
                 windowless_acks: false,
+                pending_buckets: Vec::new(),
+                pending_all: false,
             })
             .collect(),
     }
@@ -237,6 +239,8 @@ fn p4b_the_skipped_set_is_the_set_activate_lets_pass() {
             protocol: 1,
             fenced_at_generation: 0,
             windowless_acks: false,
+            pending_buckets: Vec::new(),
+            pending_all: false,
         };
         let rec = ClusterMembership {
             cluster_epoch: 1,

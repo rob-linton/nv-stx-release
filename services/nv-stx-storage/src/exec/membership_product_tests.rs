@@ -113,6 +113,26 @@ impl MembershipPort for Map {
             audit_seq: 1,
         })
     }
+
+    // q162 C1: CP-019's `add_pending_bucket` rule over the in-memory record
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: nv_stx_types::id::BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        let mut rec = self.record.lock().unwrap();
+        let (out, new) = nv_stx_cp_019_tikv_metadata::authority::pending_bucket_step(
+            rec.as_ref().map(|(r, rev)| (r, *rev)),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        )?;
+        if let Some(new) = new {
+            *rec = Some((new, expected + 1));
+        }
+        Ok(out)
+    }
 }
 
 fn declared(n: u8) -> Member {
@@ -122,6 +142,8 @@ fn declared(n: u8) -> Member {
         instance_generation: 0,
         protocol: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
         fenced_at_generation: 0,
     }
 }
@@ -1526,4 +1548,137 @@ fn q150_p3_2_a_lapsed_lease_is_two_sync_and_a_fenced_row_is_two_sync_for_good() 
             "a fenced lease answered one-sync again"
         );
     }
+}
+
+/// q162 C1, the per-bucket read gate (product build), from the record through `windowless_pass` to the three barriers
+/// (`meta_barrier` for a ResolveRead, `read_barrier` for a holder-hinted GET, `cross_node_barrier`):
+/// - (a) DENY: another flagged member that lists bucket B: this node refuses B.
+/// - (b) ALLOW: it serves bucket C, which no member lists.
+/// - (c) DENY (today's behaviour kept): a flagged member with an empty list, with `pending_all`, or below protocol 3
+///   blocks every bucket.
+/// - (d) DENY: a Fenced member's kept list keeps B refused (C served); a Fenced `pending_all` blocks every bucket.
+/// - ALLOW: no other listing member, or only this node's own list: Clear.
+#[test]
+fn skew_q162_c1_the_peer_gate_refuses_only_the_buckets_other_members_list() {
+    use super::bench_ack::{cross_node_barrier, read_barrier};
+    use super::membership::{GateState, peer_buckets_of, peer_gate_of, windowless_pass};
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    use nv_stx_rpc::proto::exec as px;
+    use nv_stx_types::id::BucketId;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    let map = Arc::new(Map::default());
+    let (x, y) = (id(0x51), id(0x52));
+    let (ack, lease, join) = product_node(&map, x, 8, true);
+    let gate = &join.windowless.as_ref().unwrap().gate;
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    };
+    let (b, c) = (
+        BucketId::from_bytes([0x42; 16]).unwrap(),
+        BucketId::from_bytes([0x43; 16]).unwrap(),
+    );
+    let get = px::target_identity::Kind::Read(px::ReadTarget {
+        key: b"k".to_vec(),
+        ..Default::default()
+    });
+    let served = |bucket: BucketId| {
+        [
+            rt.block_on(ack.meta_barrier(
+                m::RESOLVE_READ,
+                &resolve_read(bucket, b"k"),
+                Duration::from_millis(50),
+            )),
+            read_barrier(&ack, Some(&get), Some(bucket), &scope),
+            cross_node_barrier(&ack, &scope, bucket),
+        ]
+    };
+    let mine = Member {
+        state: MemberState::Active as i32,
+        instance_generation: 8,
+        protocol: MEMBERSHIP_PROTOCOL,
+        ..declared(0x51)
+    };
+    let peer = |buckets: &[BucketId], protocol: u32, all: bool| Member {
+        state: MemberState::Active as i32,
+        instance_generation: 4,
+        protocol,
+        windowless_acks: true,
+        pending_buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
+        pending_all: all,
+        ..declared(0x52)
+    };
+    let rec = |members: Vec<Member>| ClusterMembership {
+        protocol_floor: 3,
+        ..record(members)
+    };
+    let apply = |r: &ClusterMembership| windowless_pass(&lease, &join, &(r.clone(), 9), true);
+    // (a) and (b)
+    let listing = rec(vec![mine.clone(), peer(&[b], 3, false)]);
+    assert_eq!(peer_gate_of(&listing, x), (GateState::Listed, vec![y]));
+    assert_eq!(
+        peer_buckets_of(&listing, x),
+        std::collections::BTreeSet::from([*b.as_bytes()])
+    );
+    apply(&listing);
+    assert_eq!(gate.state(), GateState::Listed);
+    assert_eq!(served(b), [false; 3], "(a) a listed bucket was served");
+    assert_eq!(served(c), [true; 3], "(b) an unlisted bucket was refused");
+    // (c) Blocked-all, as before q162 C
+    for (what, p) in [
+        ("an empty list", peer(&[], 3, false)),
+        ("pending_all", peer(&[], 3, true)),
+        ("protocol 2", peer(&[b], 2, false)),
+    ] {
+        let r = rec(vec![mine.clone(), p]);
+        assert_eq!(peer_gate_of(&r, x), (GateState::Blocked, vec![y]), "{what}");
+        apply(&r);
+        assert_eq!(
+            served(c),
+            [false; 3],
+            "(c) {what}: an unlisted bucket served"
+        );
+        assert_eq!(served(b), [false; 3], "(c) {what}");
+        apply(&listing);
+        assert_eq!(served(c), [true; 3]);
+    }
+    // (d) a released member keeps its list
+    let fenced = released_record(&listing, y.as_bytes(), 4).unwrap();
+    assert_eq!(
+        fenced.member(y.as_bytes()).unwrap().member_state(),
+        MemberState::Fenced
+    );
+    apply(&fenced);
+    assert_eq!(gate.state(), GateState::Listed);
+    assert_eq!(
+        served(b),
+        [false; 3],
+        "(d) a Fenced member's kept bucket served"
+    );
+    assert_eq!(served(c), [true; 3]);
+    let fenced_all = released_record(
+        &rec(vec![mine.clone(), peer(&[], 3, true)]),
+        y.as_bytes(),
+        4,
+    )
+    .unwrap();
+    apply(&fenced_all);
+    assert_eq!(gate.state(), GateState::Blocked);
+    assert_eq!(served(c), [false; 3], "(d) a Fenced pending_all");
+    // ALLOW: no other listing member; this node's own list never refuses its own reads
+    apply(&rec(vec![mine.clone()]));
+    assert_eq!(gate.state(), GateState::Clear);
+    assert_eq!(served(b), [true; 3]);
+    let own_list = Member {
+        windowless_acks: true,
+        pending_buckets: vec![b.as_bytes().to_vec()],
+        ..mine.clone()
+    };
+    apply(&rec(vec![own_list]));
+    assert_eq!(gate.state(), GateState::Clear);
+    assert_eq!(served(b), [true; 3]);
 }
