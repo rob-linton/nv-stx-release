@@ -403,10 +403,14 @@ fn multipart_upload_round_trip() {
     };
     let bytes = encode_body(&full).unwrap();
     assert_eq!(decode_body::<MultipartUpload>(&bytes).unwrap(), full);
-    // S5.12 step 2a: an upload pinning either writer-fence form round-trips
+    // S5.12 steps 2a and 2b: an upload pinning any writer-fence form round-trips
     for pin in [
         WriterFencePin::Absent,
         WriterFencePin::Released { fencing_counter: 7 },
+        WriterFencePin::Held {
+            fencing_counter: 7,
+            session: [0x5E; 16],
+        },
     ] {
         let pinned = MultipartUpload {
             writer_fence: pin.to_bytes(),
@@ -517,14 +521,18 @@ fn multipart_decode_rejects_bad_ids_and_codes() {
             policy_generation: 0,
             ..upload()
         },
-        // S5.12 step 2a: `[0x01]` is now the Absent pin; an unknown or reserved form, or a form of another length,
-        // is refused
+        // S5.12 steps 2a and 2b: `[0x01]` is now the Absent pin; an unknown form, a form of another length (the held
+        // tag alone) or a held form at counter 0 is refused
         MultipartUpload {
             writer_fence: vec![0x09],
             ..upload()
         },
         MultipartUpload {
             writer_fence: vec![0x03],
+            ..upload()
+        },
+        MultipartUpload {
+            writer_fence: [vec![0x03], vec![0; 8], vec![0x5E; 16]].concat(),
             ..upload()
         },
         MultipartUpload {
