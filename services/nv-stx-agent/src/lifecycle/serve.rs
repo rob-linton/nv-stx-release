@@ -781,6 +781,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         p.set_broker(std::sync::Arc::new(mgmt::search::UnixBrokerClient::under(
             &runtime_dir,
         )));
+        // OQ-D0-17 (B) slice 3: a metadata member roll left unsettled resumes once its broker client is attached; it
+        // waits, bounded, for the broker to answer (storage may still be starting)
+        mgmt::package::service_upgrades::resume_meta_rolls(p);
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
         // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
