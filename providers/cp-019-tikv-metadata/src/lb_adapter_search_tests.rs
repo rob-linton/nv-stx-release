@@ -514,6 +514,7 @@ fn page(f: &Fx<'_>, body: &[u8]) -> SearchPage {
         BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
         BrokerAnswer::Counts(_) => panic!("version counts answered a search"),
         BrokerAnswer::Health(_) => panic!("a meta-health view answered a search"),
+        BrokerAnswer::Roll(_) => panic!("a roll state answered a search"),
     }
 }
 
@@ -524,6 +525,9 @@ fn refused(f: &Fx<'_>, body: &[u8]) -> (Vec<u8>, nv_stx_errors::ErrorCode) {
         (_, BrokerAnswer::Indexes(l)) => panic!("answered {} indexes", l.indexes.len()),
         (_, BrokerAnswer::Counts(c)) => panic!("answered {} versions", c.versions),
         (_, BrokerAnswer::Health(h)) => panic!("answered {} PD members", h.members.len()),
+        (_, BrokerAnswer::Roll(r)) => {
+            panic!("answered the roll state of PD leader {}", r.pd_leader)
+        }
     }
 }
 

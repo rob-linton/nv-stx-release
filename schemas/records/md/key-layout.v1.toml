@@ -72,7 +72,7 @@ family = [
   { domain = "namespace", tag = 0x82, name = "Job", tuple = ["job_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x031E, version = 1, file = "job.v1.proto", message = "Job" }] },
   { domain = "namespace", tag = 0x83, name = "JobQueueIndex", tuple = ["state:u8", "due_ns:u64", "job_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x031F, version = 1, file = "job.v1.proto", message = "JobQueueEntry" }] },
   { domain = "namespace", tag = 0x84, name = "Schedule", tuple = ["schedule_id:id128"], shape = "plain", optional = false, schemas = [] },
-  { domain = "namespace", tag = 0x85, name = "BindingState", tuple = ["binding_id:id128", "binding_key:esc"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0x85, name = "BindingState", tuple = ["binding_id:id128", "binding_key:esc"], shape = "plain", optional = false, schemas = [{ id = 0x034B, version = 1, file = "binding-state.v1.proto", message = "BindingStateValue" }] },
   { domain = "namespace", tag = 0x86, name = "JobIdempotencyIndex", tuple = ["idem_key:digest"], shape = "plain", optional = false, schemas = [{ id = 0x0323, version = 1, file = "job.v1.proto", message = "JobIdempotencyEntry" }] },
   { domain = "namespace", tag = 0x90, name = "AuditBatch", tuple = ["stream_kind:u8", "partition:u16", "batch_seq:u64"], shape = "plain", optional = false, schemas = [{ id = 0x1201, version = 1, file = "schemas/telemetry/audit-batch.v1.proto", message = "AuditBatch" }] },
   { domain = "namespace", tag = 0x91, name = "AuditStreamHead", tuple = ["stream_kind:u8", "partition:u16"], shape = "plain", optional = false, schemas = [] },
@@ -168,4 +168,5 @@ family = [
   { domain = "administrative", tag = 0x18, name = "LevelCarry", tuple = ["namespace_id:id128", "bucket_id:id128", "principal_id:id128", "meter_ordinal:u16"], shape = "level-carry", optional = false, schemas = [{ id = 0x1906, version = 1, file = "schemas/records/bil/level-carry.v1.proto", message = "LevelCarry" }] },
   { domain = "administrative", tag = 0x1A, name = "GapRecord", tuple = ["namespace_id:id128", "gap_id:id128"], shape = "plain", optional = false, schemas = [{ id = 0x1904, version = 1, file = "schemas/records/bil/gap-record.v1.proto", message = "GapRecord" }] },
   { domain = "administrative", tag = 0x2D, name = "SystemRoot", tuple = [], shape = "plain", optional = false, schemas = [] },
+  { domain = "infrastructure", tag = 0x25, name = "MetaRollLease", tuple = [], shape = "plain", optional = false, schemas = [] },
 ]

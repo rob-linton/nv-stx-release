@@ -158,4 +158,5 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Administrative, 0x18, "LevelCarry", LevelCarry, false, [("namespace_id", Id), ("bucket_id", Id), ("principal_id", Id), ("meter_ordinal", U16)]),
     f!(Domain::Administrative, 0x1A, "GapRecord", Plain, false, [("namespace_id", Id), ("gap_id", Id)]),
     f!(Domain::Administrative, 0x2D, "SystemRoot", Plain, false, []),
+    f!(Domain::Infrastructure, 0x25, "MetaRollLease", Plain, false, []),
 ];

@@ -3,7 +3,9 @@
 //!
 //! After `drain-queue`'s shared steps and the persisted-epoch check (`DEP_MODE_EPOCH_STALE`, as for `install_release`):
 //! 1. the unit must be the `.service` of a row of the compiled provider-unit table
-//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS`, the units `UnitControl` controls; any other unit is refused;
+//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS`, the units `UnitControl` controls, or (OQ-D0-17 (B) slice 3,
+//!    review L4) a metadata member's role unit (`META_ROLE_UNITS`: `nv-stx-tikv.service`, `nv-stx-pd.service`), whose
+//!    start and restart `UnitControl` refuses until this drop-in is rendered; any other unit is refused;
 //! 2. the values must pass [`PresetDropIn::check`] (the parser already ran it; the authority re-checks), and an
 //!    `allowed_cpus` list must lie within the node's online CPUs (`/sys/devices/system/cpu/online`, read beneath the
 //!    root; unreadable is refused, never a pass);
@@ -17,7 +19,7 @@
 use nv_stx_config::bootstrap::{INTERIM_PROVIDER_UNITS, InterimProviderUnit};
 use nv_stx_config::helper::UnitName;
 use nv_stx_config::placement::parse_cpu_list;
-use nv_stx_config::preset::{PRESET_DROPIN, PresetDropIn};
+use nv_stx_config::preset::{META_ROLE_UNITS, PRESET_DROPIN, PresetDropIn};
 
 use crate::fsview::{self, Kind};
 use crate::queue::{Refusal, errno};
@@ -29,15 +31,18 @@ const ONLINE_CPUS_REL: &str = "sys/devices/system/cpu/online";
 /// The most bytes read from it.
 const MAX_ONLINE_BYTES: u64 = 4096;
 
-/// The compiled row whose service `unit` is, or the refusal naming it.
-fn row_of(unit: &UnitName) -> Result<&'static InterimProviderUnit, Refusal> {
-    // SEAM-19 INV-DEP-34: only a unit of the compiled provider-unit table, never a unit the request invents
+/// The compiled service `unit` names: a provider-unit row's service, or (OQ-D0-17 (B) slice 3, review L4) a metadata
+/// member's role unit ([`META_ROLE_UNITS`]); else the refusal naming it.
+fn row_of(unit: &UnitName) -> Result<&'static str, Refusal> {
+    // SEAM-19 INV-DEP-34: only a unit of a compiled table, never a unit the request invents
     INTERIM_PROVIDER_UNITS
         .iter()
-        .find(|r| r.service == unit.as_str())
+        .map(|r: &'static InterimProviderUnit| r.service)
+        .chain(META_ROLE_UNITS.iter().copied())
+        .find(|s| *s == unit.as_str())
         .ok_or_else(|| {
             Refusal::refused(format!(
-                "unit {} is not the service of a compiled provider-unit row, so it is not a unit the helper writes a preset drop-in for",
+                "unit {} is not the service of a compiled provider-unit row or a metadata member's unit, so it is not a unit the helper writes a preset drop-in for",
                 unit.as_str()
             ))
         })
@@ -80,10 +85,10 @@ pub(crate) fn install_unit(
             )));
         }
     }
-    write_dropin_named(h, row.service, PRESET_DROPIN, &dropin.render())?;
+    write_dropin_named(h, row, PRESET_DROPIN, &dropin.render())?;
     ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
     Ok(format!(
         "{}.d/{PRESET_DROPIN} written for preset {}; systemd reloaded",
-        row.service, dropin.preset
+        row, dropin.preset
     ))
 }

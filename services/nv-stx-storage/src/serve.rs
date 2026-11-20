@@ -1209,7 +1209,14 @@ pub(crate) async fn product_prestart(
                     // S3.8: under the operator's grant (`[plugins] capabilities`)
                     cfg.plugin_capabilities.clone(),
                 )
-                .with_meters(plugin_meters.clone());
+                .with_meters(plugin_meters.clone())
+                // S85: a state.private worker's binding state, on the one authority, from a helper thread
+                .with_state_source(Some(Arc::new(
+                    crate::exec::binding_state_store::BindingStates::new(
+                        Arc::clone(&authority.0),
+                        tokio::runtime::Handle::current(),
+                    ),
+                )));
                 // S3.3 (WP-D2-03 task 1): bound pre-publish gates mint their receipts on this node
                 let resolver =
                     match nv_stx_types::id::NodeId::from_bytes(*service.issuer.node.as_bytes()) {
