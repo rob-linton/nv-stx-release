@@ -93,3 +93,75 @@ fn a_failed_read_or_no_source_is_a_refusal() {
         BrokerAnswer::Refused(err::ERR_FEATURE_DISABLED)
     );
 }
+
+/// A roll source double (OQ-D0-17 (B) slice 3): records each request it executes.
+struct Roller(std::sync::Mutex<Vec<nv_stx_metadata::broker::MetaRollRequest>>);
+
+impl MetaHealthSource for Roller {
+    fn read_by(&self, _: std::time::Instant) -> Result<MetaHealth, NvStxError> {
+        Ok(view())
+    }
+
+    fn roll_by(
+        &self,
+        req: &nv_stx_metadata::broker::MetaRollRequest,
+        _: std::time::Instant,
+    ) -> Result<nv_stx_metadata::broker::RollState, NvStxError> {
+        self.0.lock().unwrap().push(req.clone());
+        Ok(nv_stx_metadata::broker::RollState {
+            evicting: true,
+            leader_count: 0,
+            pd_leader: "pd-1".into(),
+            store_started: "t1".into(),
+            lease_held: false,
+            other_rolls: 0,
+        })
+    }
+}
+
+/// OQ-D0-17 (B) slice 3. ALLOW: the agent's roll call reaches the source and answers its state. DENY: any other peer
+/// is refused before the source acts (nothing drained), and with no source, or a source that does not roll (the
+/// trait's default), the call is refused, never a state.
+#[test]
+fn only_the_agent_rolls_a_member_and_no_source_refuses() {
+    use nv_stx_metadata::broker::{
+        MetaRollRequest, RollAction, RollMember, decode_roll_answer, encode_meta_roll_request,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let req = MetaRollRequest {
+        trace: None,
+        action: RollAction::Drain,
+        member: RollMember::Store(4),
+        holder: [0x0A; 16],
+    };
+    let body = encode_meta_roll_request(&req).unwrap();
+    let call =
+        |f: &Fx<'_>, role| decode_roll_answer(&rt.block_on(f.serve_broker(role, &body))).unwrap();
+    let fx = fixture();
+    let r = std::sync::Arc::new(Roller(std::sync::Mutex::new(Vec::new())));
+    let f = adapter(&fx).with_meta_health(r.clone());
+    for role in [ServiceRole::Lb, ServiceRole::Storage] {
+        assert_eq!(
+            call(&f, role),
+            BrokerAnswer::Refused(auz::AUZ_SERVICE_NOT_ASSIGNED)
+        );
+    }
+    assert!(r.0.lock().unwrap().is_empty(), "nothing drained");
+    assert!(matches!(call(&f, ServiceRole::Agent), BrokerAnswer::Roll(s) if s.evicting));
+    assert_eq!(*r.0.lock().unwrap(), vec![req.clone()]);
+    assert_eq!(
+        call(&adapter(&fx), ServiceRole::Agent),
+        BrokerAnswer::Refused(err::ERR_FEATURE_DISABLED)
+    );
+    let reader_only = adapter(&fx).with_meta_health(std::sync::Arc::new(Double {
+        reads: AtomicUsize::new(0),
+        answer: Ok(view()),
+    }));
+    assert_eq!(
+        call(&reader_only, ServiceRole::Agent),
+        BrokerAnswer::Refused(err::ERR_FEATURE_DISABLED)
+    );
+}
