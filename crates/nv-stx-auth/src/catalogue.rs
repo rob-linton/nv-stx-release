@@ -59,6 +59,15 @@ pub const ACTION_SYSTEM_INGRESS_GROUPS_WRITE: &str = "mgmt:system.ingress_groups
 /// set does not hold it (S4.2-D).
 pub const ACTION_TENANT_LIMITS_UPDATE: &str = "mgmt:tenants.limits.update";
 
+/// (S3.6 slice 2, EN-D2-07; nv-stx7's SEAM-14 owner ruling of 20 November 2026) A tenant user's create with its first
+/// S3 key, `POST /v1/tenants/{tenant_id}/users`: `mgmt:` + SEAM-17's generated `tenants.users.create` (the route
+/// registry's row; `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only, as
+/// [`ACTION_TENANT_LIMITS_UPDATE`]: tenant administrator grant deferred (SEAM-14 line 3043); super administrator targets
+/// it today. Held by the built-in `system.super-admin` alone, through an Active System-scope binding; a tenant-home
+/// principal (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_USERS_CREATE: &str = "mgmt:tenants.users.create";
+
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
 /// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
@@ -196,6 +205,16 @@ pub static ACTIONS: &[ActionRow] = &[
     // (S4.2-B) the request names its target tenant (ADMIN §2 L85: no reason required where none is ruled)
     ActionRow {
         id: ACTION_TENANT_LIMITS_UPDATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S3.6 slice 2, nv-stx7's ruling of 20 November 2026) the limits update's fields: the request names its tenant
+    ActionRow {
+        id: ACTION_TENANTS_USERS_CREATE,
         scope_kind: ScopeKind::System,
         system_only: true,
         requires_reason: false,
@@ -347,6 +366,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         actions: &[
             ACTION_TENANT_LIMITS_UPDATE,
             ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
+            // (S3.6 slice 2) the tenant user's create; a tenant administrator's grant is deferred (SEAM-14 line 3043)
+            ACTION_TENANTS_USERS_CREATE,
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,

@@ -50,6 +50,7 @@ const BODIES: &[(&str, u16)] = bodies![
     destination_grant::DestinationGrant,
     folder_security::FolderSecurity,
     folder_security::SecurityDescriptorBody,
+    held_key_marker::HeldKeyMarker,
     idempotency::IdempotencyRecord,
     identity_mapping::IdentityMapping,
     identity_mapping::SidLookup,
@@ -207,4 +208,6 @@ fn every_schema_id_is_unique() {
     // infrastructure DeleteMarkFloor 0x24 body
     assert_eq!(by_id.get(&0x0348), Some(&vec!["UnstampedDeleteMark"]));
     assert_eq!(by_id.get(&0x0349), Some(&vec!["DeleteMarkFloor"]));
+    // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, H2 ruled (A)): 0x034A is the namespace HeldKeyMarker 0x1D body
+    assert_eq!(by_id.get(&0x034A), Some(&vec!["HeldKeyMarker"]));
 }

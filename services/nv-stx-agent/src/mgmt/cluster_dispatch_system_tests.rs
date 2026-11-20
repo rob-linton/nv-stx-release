@@ -1966,3 +1966,177 @@ fn s58w_h_deny_a_body_naming_another_principal_never_moves_the_caller() {
     assert_eq!(q.principal, ours, "the relayed write carries the session's");
     assert_ne!(q.principal, other);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S3.6 slice 2: the tenant user create, a tenant row a system principal acts on. Each DENY sends nothing to CP-023; those
+// refused before authorization ask storage nothing either.
+
+const USERS_BODY: &[u8] =
+    br#"{"namespace_id":"ns_01h00000000000000000000035","initial_s3_credential":true}"#;
+
+fn users_path(tenant: &str) -> String {
+    format!("/v1/tenants/{tenant}/users")
+}
+
+/// One `POST T/users` on `path` with `key` for `session` against storage answering `script`.
+fn users_run(
+    session: &VerifiedClusterSession,
+    path: &str,
+    key: Option<&str>,
+    script: Vec<SystemAnswer>,
+) -> (Result<Routed, Refused>, Arc<TenantCp023>, Arc<Storage>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: USERS_BODY,
+        query: None,
+    };
+    let h = Arc::new(TenantCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's name is CP-023's and the registry's; the row is a system principal's tenant row (key required, cluster
+/// authority only), neither a System row nor the System grant.
+#[test]
+fn s36u_the_tenant_users_row_is_cp023s_and_the_registrys() {
+    assert_eq!(
+        super::OP_TENANT_USERS_CREATE,
+        nv_stx_cp_023_admin::tenant_users::OPERATION
+    );
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let path = users_path(&t);
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
+    assert_eq!(params.len(), 1);
+    assert!(super::is_system_tenant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_grant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+}
+
+/// SEAM-14 INV-AUZ-22 ALLOW: a super administrator (storage's System ALLOW for `mgmt:tenants.users.create`, the row's
+/// own action, never the limits row's) creates on the path's tenant: the chain `[Tenant(path)]`, no If-Match, field 4
+/// the system-home principal, field 9 bound to the SYSTEM actor scope, field 14 the session's generation, the body as
+/// sent.
+#[test]
+fn s36u_allow_a_super_administrator_creates_on_the_paths_tenant() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let path = users_path(&t);
+    let (r, h, s) = users_run(&system_session(), &path, Some(KEY), vec![allow()]);
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    let seen = h.seen.lock().unwrap();
+    let [o] = seen.as_slice() else {
+        panic!("{}", seen.len())
+    };
+    assert_eq!(o.operation, super::OP_TENANT_USERS_CREATE);
+    assert_eq!(o.target_chain.len(), 1);
+    assert_eq!(
+        (o.target_chain[0].kind, o.target_chain[0].id.as_slice()),
+        (ScopeKind::Tenant as i32, TENANT.as_slice())
+    );
+    assert_eq!((o.if_match, o.body.as_slice()), (None, USERS_BODY));
+    let p = o.principal.as_ref().unwrap().to_domain().unwrap();
+    assert_eq!(p.home, PrincipalHome::System);
+    assert_eq!(o.principal_state_generation, PSG);
+    let digest = |scope| {
+        let input = nv_stx_errors::idempotency::BindingTuple {
+            authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+            authority_id: CLUSTER,
+            actor_scope: scope,
+            actor: PRINCIPAL,
+            operation_id: super::OP_TENANT_USERS_CREATE,
+            target: &path,
+            if_match: None,
+            schema_digest: None,
+            body_digest: crate::mgmt::idempotency::body_digest(USERS_BODY),
+        }
+        .digest_input()
+        .unwrap();
+        nv_stx_package::sha256(&input).to_vec()
+    };
+    let b = o.idempotency.as_ref().unwrap();
+    assert_eq!(
+        b.binding_digest,
+        digest(nv_stx_errors::idempotency::ActorScope::System)
+    );
+    assert_ne!(
+        b.binding_digest,
+        digest(nv_stx_errors::idempotency::ActorScope::Tenant(TENANT))
+    );
+    assert!(dispatch::check_request(o).is_ok());
+    let asked = s.asked.lock().unwrap();
+    let [(_, rq)] = asked.as_slice() else {
+        panic!("{}", asked.len())
+    };
+    assert_eq!(rq.action.as_str(), "mgmt:tenants.users.create");
+    assert_ne!(rq.action.as_str(), ACTION_TENANT_LIMITS_UPDATE);
+    assert_eq!(rq.cluster, ClusterId::from_bytes(CLUSTER).unwrap());
+    assert_eq!(rq.principal, PrincipalId::from_bytes(PRINCIPAL).unwrap());
+}
+
+/// SEAM-14 INV-AUZ-17 / INV-AUZ-22 DENY, nothing dispatched to CP-023: a tenant-home principal (this tenant's, its root
+/// included, or another's) before storage is asked; a system principal storage CONCEALs (an infrastructure
+/// administrator, a namespace administrator, the system root without a binding: no grant of the action), the same 403;
+/// one whose evaluate is unavailable, its 503; no key and an unparseable tenant before storage is asked. PRESERVE: the
+/// super administrator's create on the same fixture is dispatched (above).
+#[test]
+fn s36u_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_create() {
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let path = users_path(&t);
+    for home in [TENANT, [0x62; 16]] {
+        let mut tenant = system_session();
+        tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(home).unwrap());
+        let (r, h, s) = users_run(&tenant, &path, Some(KEY), vec![allow()]);
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+        assert_eq!(s.asks(), 0, "storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    let (r, h, s) = users_run(
+        &system_session(),
+        &path,
+        Some(KEY),
+        vec![SystemAnswer::Concealed],
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(s.asks(), 1);
+    assert!(h.seen.lock().unwrap().is_empty());
+    let (r, h, _) = users_run(
+        &system_session(),
+        &path,
+        Some(KEY),
+        vec![SystemAnswer::Unavailable(Unavailable::Dependency)],
+    );
+    assert_eq!(
+        r.unwrap_err(),
+        Refused::Code(auz::AUZ_DEPENDENCY_UNAVAILABLE)
+    );
+    assert!(h.seen.lock().unwrap().is_empty());
+    for (p, key, want) in [
+        (
+            path.as_str(),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            "/v1/tenants/tn_not-a-tenant/users",
+            Some(KEY),
+            Refused::Code(auz::AUZ_DENIED),
+        ),
+    ] {
+        let (r, h, s) = users_run(&system_session(), p, key, vec![allow()]);
+        assert_eq!(r.unwrap_err(), want, "{p} {key:?}");
+        assert_eq!(s.asks(), 0, "{p}: storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}

@@ -25,6 +25,8 @@ pub mod tenant_installation;
 /// S3.6 slice 1b: `POST /v1/tenants/{tenant_id}/namespaces`, one new namespace in the path's tenant (CP-019 decides and
 /// writes it).
 pub mod tenant_namespaces;
+/// S3.6 slice 2: `POST /v1/tenants/{tenant_id}/users`, a tenant user and its first S3 key (storage and CP-019 write it).
+pub mod tenant_users;
 /// S3.6 slice 1a: `POST /v1/tenants`, one new tenant and its root (CP-019 decides and writes it).
 pub mod tenants;
 

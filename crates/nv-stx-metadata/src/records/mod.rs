@@ -101,6 +101,9 @@ pub mod time_state;
 pub mod backup;
 // NodeWindow 0x1B: one node's pending one-sync buckets and settled mark (q90 Q1; pilot schema 0x0327).
 pub mod node_window;
+// HeldKeyMarker 0x1D: one key a returning storage node still holds unpublished, so no reader answers it not found
+// (S6.23 MAJOR-B, H2 ruled (A); pilot schema 0x034A).
+pub mod held_key_marker;
 // MemberLease infrastructure 0x21: one storage node's writer lease and membership heartbeat (S6.23 slice C1; pilot
 // schema 0x033A; CP-019 bed-only access).
 pub mod member_lease;

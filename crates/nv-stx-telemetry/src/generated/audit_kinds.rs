@@ -16,6 +16,9 @@ pub const AUZ_CREDENTIAL_SEAL_INTEGRITY_FAILED: u32 = 0x0001_0003;
 /// `auz.peer.namespace_mismatch` (owner SEAM-14).
 pub const AUZ_PEER_NAMESPACE_MISMATCH: u32 = 0x0001_0004;
 
+/// `auz.principal.created` (owner SEAM-14).
+pub const AUZ_PRINCIPAL_CREATED: u32 = 0x0001_0007;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -186,6 +189,9 @@ pub const EXT_BINDING_DISABLED: u32 = 0x0008_000F;
 
 /// `ext.installation.installed` (owner SEAM-16).
 pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
+
+/// `ext.binding.config_updated` (owner SEAM-16).
+pub const EXT_BINDING_CONFIG_UPDATED: u32 = 0x0008_0012;
 
 /// `ext.job.finished` (owner SEAM-16).
 pub const EXT_JOB_FINISHED: u32 = 0x0008_0014;
@@ -388,6 +394,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Infrastructure],
         requirement: Requirement::A1,
         details_schema: "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_PRINCIPAL_CREATED,
+        name: "auz.principal.created",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#AuzPrincipalCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },
@@ -901,6 +916,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtInstallationChange",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_BINDING_CONFIG_UPDATED,
+        name: "ext.binding.config_updated",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingConfigUpdated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },
