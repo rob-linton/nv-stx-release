@@ -1568,6 +1568,29 @@
         "properties": {
           "agent_build": { "type": "string" },
           "content_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "debug_qualification": {
+            "description": "S2.11 (WP-D1-11 task 1): the kernel settings that bound development profiling and dumps, read once at agent startup, read-only, from fixed /proc and /sys files only (lockdown /sys/kernel/security/lockdown, the selected mode; ptrace_scope and perf_event_paranoid, decimal integers; core_pattern, at most 128 printable ASCII bytes; memlock, the agent's Max locked memory soft/hard from /proc/self/limits). Each is null when its file is absent, unreadable or not of its form. Not part of the report, so not under content_digest; null from an agent that predates it",
+            "properties": {
+              "core_pattern": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[ -~]+$",
+                "type": ["string", "null"]
+              },
+              "lockdown": {
+                "enum": ["none", "integrity", "confidentiality", null],
+                "type": ["string", "null"]
+              },
+              "memlock": {
+                "pattern": "^(unlimited|0|[1-9][0-9]{0,19})/(unlimited|0|[1-9][0-9]{0,19})$",
+                "type": ["string", "null"]
+              },
+              "perf_event_paranoid": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": ["string", "null"] },
+              "ptrace_scope": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": ["string", "null"] }
+            },
+            "required": ["lockdown", "ptrace_scope", "core_pattern", "perf_event_paranoid", "memlock"],
+            "type": ["object", "null"]
+          },
           "dpu": {
             "properties": {
               "claim": { "$ref": "#/components/schemas/InventoryClaim" },
@@ -1633,6 +1656,7 @@
           "dpu",
           "host_class",
           "nics",
+          "debug_qualification",
           "content_digest"
         ],
         "type": "object"
