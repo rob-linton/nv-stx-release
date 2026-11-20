@@ -144,6 +144,12 @@
 //! or home, every write, delete, marker and unchecked operation, every other family and every namespace, staging or
 //! infrastructure key is refused. Which bindings are `Active` is the reader's question, not the gate's.
 //!
+//! (S6.23 MAJOR-B, H2 ruled (A); nv-stx5's yes of 18 November 2026, item 2) [`ScopePurpose::HeldKeyMarker`], a
+//! returning node's marker write before its rejoin, admits ONLY puts of its own namespace's HeldKeyMarker `0x1D` rows:
+//! every get, range read, delete, marker, other family, other domain and unchecked operation is refused. Its commit is
+//! self-marked. CP-019's writer checks each marker's node and instance and lets that write set alone through the
+//! membership fence.
+//!
 //! (S1.18 cluster session issuer; nv-stx5's SEAM-03 rulings Q2 and Q3 of 13 November 2026) Two more purposes, each
 //! exact ([`exact_account_key`]): [`ScopePurpose::ClusterAccountLookup`] admits point gets of ProductRealm `0x03` and
 //! PrincipalByLoginName `0x05` (system scope) and Principal `0x04` and LocalCredential `0x25` (any administrative
@@ -214,6 +220,7 @@ use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
 use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
 use crate::authority::FAMILY_DESTINATION;
 use crate::authority::FAMILY_DESTINATION_GRANT;
+use crate::authority::FAMILY_HELD_KEY_MARKER;
 use crate::authority::FAMILY_IDEMPOTENCY;
 use crate::authority::FAMILY_JOB;
 use crate::authority::FAMILY_JOB_IDEMPOTENCY_INDEX;
@@ -326,6 +333,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionRead
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::FeedDelivery
+            | ScopePurpose::HeldKeyMarker
             | ScopePurpose::IngressGroups
             | ScopePurpose::IngressGroupsWrite
             | ScopePurpose::InstallationAdmin
@@ -630,6 +638,9 @@ pub fn family_admitted(
         ),
         // SEAM-03 INV-MD-02: S6.25 (F) ruling 2 (SEAM-14), the scan's reads, the job rows, the own cursor, and the
         // event's bucket and version read-only
+        // SEAM-03 INV-MD-02: (S6.23 MAJOR-B, nv-stx5's yes of 18 November 2026, item 2) a returning node's marker
+        // write: ONLY puts of its own namespace's HeldKeyMarker 0x1D rows; no read, range read, delete or other family
+        ScopePurpose::HeldKeyMarker => family == FAMILY_HELD_KEY_MARKER && op == Put,
         ScopePurpose::FeedDelivery => matches!(
             (family, op),
             (FAMILY_OUTBOX_EVENT, Get | Scan)
@@ -2261,7 +2272,9 @@ impl ScopeGate {
             | ScopePurpose::RoleBindingRead
             | ScopePurpose::IngressGroups
             // (S5.8 slice 2) the write's commit is self-marked (the dispatch's CommitId)
-            | ScopePurpose::IngressGroupsWrite => Err(violation()),
+            | ScopePurpose::IngressGroupsWrite
+            // (S6.23 MAJOR-B) the marker write is self-marked: an upsert, re-run after a crash
+            | ScopePurpose::HeldKeyMarker => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
