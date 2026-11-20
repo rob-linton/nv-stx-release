@@ -145,6 +145,52 @@ fn ct_dep_33_unknown_keys_are_refused_with_their_path() {
     );
 }
 
+/// OQ-D0-17 (B) slice 1, SEAM-13 INV-ID-25: the agent's `node.toml` carries no meta-plane (PD/TiKV) credential; only
+/// the CP-019 broker in storage, TiKV and PD hold `meta` identities, and the agent reads PD's view from that broker.
+/// DENY: a `[meta_plane]` table (with any key) and a credential key placed at the top level or in `[management]` are
+/// refused as unknown, with their path. A second, independent check: no table or key the parser declares names a
+/// meta-plane table or a key or certificate file. PRESERVE: the minimal file still parses.
+#[test]
+fn ct_dep_33_node_toml_carries_no_meta_plane_credential() {
+    for line in [
+        "client_key_file = \"/etc/nv-stx/meta/client.key\"",
+        "client_cert_file = \"/etc/nv-stx/meta/client.pem\"",
+        "pd_endpoints = [\"10.0.0.1:2379\"]",
+        "ca_file = \"/etc/nv-stx/meta/ca.pem\"",
+    ] {
+        assert_eq!(unknown(&with("meta_plane", line)), "meta_plane", "{line}");
+    }
+    assert_eq!(
+        unknown(&format!("{MINIMAL}[meta_plane]\n")),
+        "meta_plane",
+        "an empty [meta_plane] table"
+    );
+    assert_eq!(
+        unknown(&with(
+            "",
+            "client_key_file = \"/etc/nv-stx/meta/client.key\""
+        )),
+        "client_key_file"
+    );
+    assert_eq!(
+        unknown(&with(
+            "management",
+            "client_key_file = \"/etc/nv-stx/meta/client.key\""
+        )),
+        "management.client_key_file"
+    );
+    for (table, keys) in DECLARED_KEYS.iter().chain(IDENTITY_KEYS) {
+        assert!(!table.contains("meta"), "a declared table {table:?}");
+        for k in *keys {
+            assert!(
+                !k.contains("meta") && !k.ends_with("_file") && !k.contains("key"),
+                "a declared key {table}.{k}"
+            );
+        }
+    }
+    assert!(NodeBootstrap::parse(MINIMAL).is_ok());
+}
+
 /// S1.18 slice 1 (interim `[providers]`, nv-stx-59's ruling Q2). ALLOW: `hosted = ["cp-023"]`, and an absent table,
 /// absent key or empty list hosting nothing. DENY: an instance outside the closed list, a repeated one, a non-string
 /// entry, a non-array value and an unknown key in `[providers]`, each refused at load with its path.

@@ -9,6 +9,7 @@
 //! [`proc_ids`] is SEAM-13's one process-uid reader (§3.5 item 1, INV-ID-58), hosted here for layering.
 //! [`endpoint`] is the §3.8.2-§3.8.4 endpoint lifecycle: aliases, states, generation bumps, tombstones, publication.
 //! [`haproxy`] is the §3.10.2 frontend renderer and the §3.10.3 lint.
+//! [`readiness`] is the §3.11.1 pool readiness model: states, reasons, the body and the evaluation rules.
 #![forbid(unsafe_code)]
 // Pure modules that judge configuration must not panic on it (SEAM-01 §3.11).
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
@@ -23,6 +24,8 @@ pub mod haproxy;
 pub mod ingress;
 pub mod plane;
 pub mod proc_ids;
+// S5.8 slice 4 (WP-D4-08 task 2): the §3.11.1 pool readiness model, pure; nv-stx-lb serves it on lb.readiness
+pub mod readiness;
 pub mod registry;
 pub mod tls;
 
