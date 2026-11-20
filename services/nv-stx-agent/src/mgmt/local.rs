@@ -230,6 +230,9 @@ pub(crate) struct ClaimHost {
     /// The racks routes of a verified cluster session (S4.21): CP-020's management session and storage's SCC; `None`
     /// until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE` after their authorization.
     pub(crate) racks_dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
+    /// The cluster key routes (S4.14): CP-023's management session and storage's SCC; `None` until attached, and those
+    /// routes answer 503 `EXT_PROVIDER_UNAVAILABLE`.
+    pub(crate) keys_dispatch: Option<Arc<super::keys_dispatch::KeysDispatch>>,
     /// S4.13 slice 1: storage's held accelerator capability answer behind `GET /v1/system/nodes/{node_id}/accelerators`
     /// (the storage SCC); `None` until attached, and that route answers 503.
     pub(crate) accelerators: Option<Arc<dyn super::accelerators::StorageCapability>>,
@@ -248,6 +251,9 @@ pub(crate) struct ClaimHost {
     /// The agent's log directory ([`crate::log_sink`]) behind `GET /v1/system/logs`; `None` until attached, and the
     /// route answers 503, never an empty list.
     pub(crate) log_dir: Option<std::path::PathBuf>,
+    /// The agent's clock observations behind readiness `management.clock` (R40); `None` until attached, and the member
+    /// is omitted.
+    pub(crate) clock: Option<Arc<super::clock_watch::ClockWatch>>,
     /// The open `GET /v1/events` streams and their clocks (SEAM-17 owner rulings G1-R7, G1-R8).
     pub(crate) event_streams: super::events::EventStreams,
     /// The monotonic origin of the session clock.
@@ -407,12 +413,14 @@ impl ClaimHost {
                 cluster_verifier: None,
                 cluster_dispatch: None,
                 racks_dispatch: None,
+                keys_dispatch: None,
                 accelerators: None,
                 storage_scc: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
                 log_dir: None,
+                clock: None,
                 event_streams: super::events::EventStreams::new(
                     super::events::StreamTiming::PRODUCTION,
                 ),
@@ -560,6 +568,12 @@ impl ClaimHost {
     /// The host serving the agent's log directory at `GET /v1/system/logs` (SEAM-17 owner ruling G1-R3).
     pub(crate) fn with_log_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.log_dir = dir;
+        self
+    }
+
+    /// The host reporting `clock`'s observations as readiness `management.clock` (R40).
+    pub(crate) fn with_clock(mut self, clock: Option<Arc<super::clock_watch::ClockWatch>>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -732,6 +746,15 @@ impl ClaimHost {
         dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
     ) -> Self {
         self.racks_dispatch = dispatch;
+        self
+    }
+
+    /// The dispatch of `agent.mgmt.cluster`'s key routes (S4.14).
+    pub(crate) fn with_keys_dispatch(
+        mut self,
+        dispatch: Option<Arc<super::keys_dispatch::KeysDispatch>>,
+    ) -> Self {
+        self.keys_dispatch = dispatch;
         self
     }
 

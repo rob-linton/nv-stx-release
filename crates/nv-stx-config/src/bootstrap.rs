@@ -66,6 +66,8 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
             "identity",
             // S4.28 R2b: the card's BMC as the read-only BMC inventory adapter dials it
             "bmc",
+            // S5.8 slice 9: the frontend host's ingress-group binding (interim (D3))
+            "frontend",
         ],
     ),
     // `power-domain` is the MVP §11 example key kept verbatim, the one exception to snake_case (SEAM-19 §3.10)
@@ -84,7 +86,88 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
     ("providers", &["hosted"]),
     // S4.28 R2b (interim, like `[providers]`): the nvi-11-bmc adapter's BMC address and certificate pin
     ("bmc", &["base_url", "tls_pin"]),
+    // S5.8 slice 9, interim (D3), replaced by the assignment record (SEAM-11/12): this node's frontend binding
+    ("frontend", &["ingress_group", "frontend", "poll_s"]),
 ];
+
+/// `[frontend] poll_s`'s default (S5.8 slice 9).
+pub const DEFAULT_FRONTEND_POLL_S: u32 = 5;
+/// `[frontend] poll_s`'s largest value.
+pub const MAX_FRONTEND_POLL_S: u32 = 3600;
+
+/// CP-023's service drop-in variable carrying `[frontend] ingress_group` (S5.8 slice 9, SEAM-14 owner ruling, nv-stx7,
+/// 20 Nov 2026 (S5.8 slice 9, option b)): the binding the closed internal frontend-config op renders, written by the
+/// helper from the root-owned node.toml, never from a request ([`frontend_environment`]).
+pub const CP023_ENV_FRONTEND_INGRESS_GROUP: &str = "NVSTX_CP023_FRONTEND_INGRESS_GROUP";
+/// CP-023's service drop-in variable carrying `[frontend] frontend` (as [`CP023_ENV_FRONTEND_INGRESS_GROUP`]).
+pub const CP023_ENV_FRONTEND_ID: &str = "NVSTX_CP023_FRONTEND_ID";
+
+/// `[frontend]` (S5.8 slice 9, interim (D3), replaced by the assignment record (SEAM-11/12)): the ingress group and
+/// frontend this node serves as an agent-managed HAProxy frontend (SEAM-12 §3.10.4 `Managed`) and the poll period. The
+/// agent runs no HAProxy binary (XO ruling R1, 20 November 2026): the frontend unit's `ExecReload` checks the candidate. An absent table binds nothing: the agent runs no frontend reconciler and CP-023's closed internal
+/// frontend-config op answers nothing (fail closed, no default and no first-frontend fallback). Every set value is
+/// checked at load; a bad one refuses the file (exit 78).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frontend {
+    /// `ingress_group`: the canonical `ig_` text of a SEAM-02 `IngressGroupId` ([`check_frontend_ingress_group`]).
+    pub ingress_group: String,
+    /// `frontend`: the SEAM-12 frontend token ([`check_frontend_token`]).
+    pub frontend: String,
+    /// `poll_s`: seconds between passes, 1..=[`MAX_FRONTEND_POLL_S`] ([`DEFAULT_FRONTEND_POLL_S`] when absent).
+    pub poll_s: u32,
+}
+
+/// `[frontend] frontend`: SEAM-12's `Token` rule (`nv_stx_net::haproxy::Token`): 1-32 bytes of `[a-z0-9_-]` starting
+/// with a letter. The agent and CP-023 parse it again as a `Token`.
+///
+/// # Errors
+/// The rule; the value is never echoed.
+pub fn check_frontend_token(s: &str) -> Result<(), &'static str> {
+    let ok = (1..=32).contains(&s.len())
+        && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        Err("must be 1-32 bytes of [a-z0-9_-] starting with a letter")
+    }
+}
+
+/// `[frontend] ingress_group`: the canonical text of an `IngressGroupId` (`ig_` and its digits), round-tripping to
+/// exactly the text given.
+///
+/// # Errors
+/// The rule; the value is never echoed.
+pub fn check_frontend_ingress_group(s: &str) -> Result<(), &'static str> {
+    nv_stx_types::id::IngressGroupId::parse_text(s)
+        .ok()
+        .filter(|g| g.to_text() == s)
+        .map(|_| ())
+        .ok_or("must be the canonical text of an ingress group ID (ig_...)")
+}
+
+/// The `Environment=` lines of CP-023's service drop-in that carry this node's `[frontend]` binding (S5.8 slice 9):
+/// [`CP023_ENV_FRONTEND_INGRESS_GROUP`] and [`CP023_ENV_FRONTEND_ID`], each value checked again here, whatever parsed
+/// it. Empty for any other instance, for an absent table, and when a value fails its rule (nothing half-written: CP-023
+/// then holds no binding and its internal op refuses, fail closed). Every byte a valid value can hold is in
+/// `[a-z0-9_-]` (the `ig_` text is lowercase base32), so neither can break a systemd `Environment=` line.
+#[must_use]
+pub fn frontend_environment(instance: &str, frontend: Option<&Frontend>) -> String {
+    let Some(f) = frontend.filter(|_| instance == "cp-023") else {
+        return String::new();
+    };
+    // SEAM-14 INV-AUZ-15: the binding is the root-owned node.toml's, re-checked before it reaches the unit
+    if check_frontend_ingress_group(&f.ingress_group).is_err()
+        || check_frontend_token(&f.frontend).is_err()
+    {
+        return String::new();
+    }
+    format!(
+        "Environment={CP023_ENV_FRONTEND_INGRESS_GROUP}={}\nEnvironment={CP023_ENV_FRONTEND_ID}={}\n",
+        f.ingress_group, f.frontend
+    )
+}
 
 /// The provider instances `[providers] hosted` may name: a closed list (interim, S1.18 slice 1; replaced by the
 /// system installation record). `cp-023` is hosted by the agent itself; for `cp-020` (WP-D3-21 slice 3) "hosted"
@@ -713,6 +796,8 @@ pub struct NodeBootstrap {
     pub identity: Identity,
     /// `[bmc]` (S4.28 R2b): the BMC the read-only BMC inventory adapter dials.
     pub bmc: Bmc,
+    /// `[frontend]` (S5.8 slice 9, interim (D3)): this node's frontend binding; `None` binds nothing.
+    pub frontend: Option<Frontend>,
 }
 
 /// `[bmc]` (S4.28 R2b, interim like `[providers]`): the card's BMC as the `nvi-11-bmc` adapter dials it. The helper
@@ -1045,6 +1130,35 @@ impl NodeBootstrap {
             }
         };
 
+        // S5.8 slice 9 (interim (D3)): both binding keys required, each checked by its rule (SEAM-19 INV-DEP-41)
+        let frontend = match table(&root, "", "frontend")? {
+            None => None,
+            Some(t) => {
+                let checked = |key: &str,
+                               rule: fn(&str) -> Result<(), &'static str>|
+                 -> Result<String, BootstrapError> {
+                    let (v, path) = string(req(t, "frontend", key)?)?;
+                    rule(v).map_err(|reason| invalid(&path, reason))?;
+                    Ok(v.to_owned())
+                };
+                let poll_s = match opt(t, "frontend", "poll_s")? {
+                    None => DEFAULT_FRONTEND_POLL_S,
+                    Some((Value::Integer(n), path)) => u32::try_from(*n)
+                        .ok()
+                        .filter(|n| (1..=MAX_FRONTEND_POLL_S).contains(n))
+                        .ok_or_else(|| invalid(&path, "must be an integer from 1 to 3600"))?,
+                    Some((_, path)) => {
+                        return Err(invalid(&path, "must be an integer from 1 to 3600"));
+                    }
+                };
+                Some(Frontend {
+                    ingress_group: checked("ingress_group", check_frontend_ingress_group)?,
+                    frontend: checked("frontend", check_frontend_token)?,
+                    poll_s,
+                })
+            }
+        };
+
         Ok(Self {
             instance_id,
             topology,
@@ -1055,6 +1169,7 @@ impl NodeBootstrap {
             providers,
             identity,
             bmc,
+            frontend,
         })
     }
 
@@ -1135,6 +1250,11 @@ impl NodeBootstrap {
         }
         if let Some(v) = &self.bmc.tls_pin {
             put("bmc.tls_pin", s(v));
+        }
+        if let Some(f) = &self.frontend {
+            put("frontend.ingress_group", s(&f.ingress_group));
+            put("frontend.frontend", s(&f.frontend));
+            put("frontend.poll_s", ConfigValue::Integer(i64::from(f.poll_s)));
         }
         out
     }

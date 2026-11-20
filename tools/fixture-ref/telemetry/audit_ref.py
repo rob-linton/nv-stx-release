@@ -709,6 +709,16 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_devmode_test_clock_frontier_discarded":
+        # test-clock slice (a), nv-stx3's condition 4: the discarded frontier's generation and the node only
+        need(m.get("generation", 0) >= 1, "details.generation")
+        need(id16(m.get("node", b"")), "details.node")
+    elif name == "mgt_devmode_test_clock_script_set":
+        # test-clock slice (c), owner ruling "(C)": only what storage confirmed, the node, the development epoch, the
+        # held script's step count (the script's bound, 16) and offset
+        need(id16(m.get("node", b"")), "details.node")
+        need(m.get("epoch", 0) >= 1, "details.epoch")
+        need(m.get("step_count", 0) <= 16, "details.step_count")
     elif name == "mgt_system_role_binding_created":
         # S4.2-C: the granted principal and the role by their 16-byte IDs; the root's first grant carries no expiry
         common_ok(m.get("common"))
@@ -1001,6 +1011,10 @@ def validate_member(name, m):
         r = m.get("reason", "").encode()
         need(1 <= len(r) <= 1024 and all(0x20 <= c <= 0x7e for c in r), "details.reason")
         need(m.get("expected_fencing_counter", 0) >= 1, "details.expected_fencing_counter")
+    elif name == "lk_time_policy_updated":  # SEAM-06 §3.15.5 (nv-stx3's ruling): generations and counts only
+        need(m.get("new_generation", 0) == m.get("old_generation", 0) + 1, "details.new_generation")
+        need(1 <= m.get("source_count", 0) <= 16, "details.source_count")
+        need(2 <= m.get("operator_count", 0) <= m.get("source_count", 0), "details.operator_count")
     elif name == "con_source_changed":
         need(id16(m.get("source_id", b"")), "details.source_id")
         need(m.get("change", 0) in (1, 2, 3), "details.change")
@@ -1242,10 +1256,22 @@ K_KMS_UNSEAL_SHARE_SUBMITTED, SYSTEM_KMS_UNSEAL_SHARES_CREATE = 0x00040002, 116
 K_TENANT_LIMITS_UPDATED, TENANT_LIMITS_UPDATE = 0x00070018, 100
 # S4.2-C: POST /v1/system/role-bindings's T2 record, action 119 (SEAM-17 MGT audit_code); the built-in system.super-admin
 K_SYSTEM_ROLE_BINDING_CREATED, SYSTEM_ROLE_BINDINGS_CREATE = 0x00070019, 119
+# test-clock slice (a): a production re-entry's discard of the test-clock TimeFrontier, CP-019's T2 record in the
+# discard's transaction, action 105 local.development.requalify (the re-entry it is part of)
+K_TEST_CLOCK_FRONTIER_DISCARDED = 0x0007001F
+# test-clock slice (c): the card agent's J1 record of an accepted dev.test_clock.set, after storage's answer and before
+# the route's; action 143 dev.sessions.cards.test_clock.set (SEAM-17 MGT audit_code, the console's PUT D/cards/{nd}/test-clock)
+K_TEST_CLOCK_SCRIPT_SET, DEV_SESSIONS_CARDS_TEST_CLOCK_SET = 0x00070022, 143
+# SEAM-06 §3.15.5: PATCH /v1/system/time-policy's T2 record, CP-019's in the policy's own CAS transaction (the
+# infrastructure stream), action 144 system.time_policy.update (nv-stx3's ruling, 20 November 2026)
+K_TIME_POLICY_UPDATED, SYSTEM_TIME_POLICY_UPDATE = 0x00030007, 144
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
+# S5.8 slice 9 (XO ruling R2; nv-stx3's SEAM-18 ledger, 20 November 2026): the frontend host agent's J1 record of a
+# reconcile change after a CP-023 internal read; no route, so action 1 = unrouted; no details
+K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
 # S3.6 slice 2: POST /v1/tenants/{tenant_id}/users's T1 record, action 146 (SEAM-17 MGT audit_code)
 K_AUZ_PRINCIPAL_CREATED, TENANTS_USERS_CREATE = 0x00010007, 146
 NEW_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000027")
@@ -2210,6 +2236,41 @@ def goldens():
             "common": common("system.role_bindings.create", origin=2), "principal_id": REQ2,
             "role_id": ROLE_SUPER_ADMIN, "first_grant": first, "not_after_ns": not_after}}
         g[name] = ev
+    # test-clock slice (a): CP-019 discards the test-clock TimeFrontier at generation 7 for a production re-entry, its
+    # T2 record appended in the discard's transaction (the infrastructure stream, partition 0); actor the system
+    # nv-stx-agent (the local agent's re-entry asked over its SCC), target the node, action 105, no request
+    ev = base(140, K_TEST_CLOCK_FRONTIER_DISCARDED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "nv-stx-agent"}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": NODE},
+              action=LOCAL_DEVELOPMENT_REQUALIFY, request_id=b"",
+              details={"mgt_devmode_test_clock_frontier_discarded": {"generation": 7, "node": NODE}})
+    g["kind-mgt-devmode-test-clock-frontier-discarded"] = ev
+    # test-clock slice (c): the card agent records a development session's test-clock script its storage accepted for
+    # development epoch 3 (2 steps, offset -5 ms, as storage answered), on its J1 node stream through the audit-only
+    # door; actor the session's principal with the session (request key 14), target the node, action 143, the nvcc/1
+    # request as field 12, RuntimeObserved, mode Development at the epoch
+    ev = base(143, K_TEST_CLOCK_SCRIPT_SET)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "session_id": DEV_SESSION}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node", "resource_id": NODE},
+              action=DEV_SESSIONS_CARDS_TEST_CLOCK_SET, request_id=REQ, claim_class=3,
+              mode={"development": {"epoch": 3, "signature_policy": 2}},
+              details={"mgt_devmode_test_clock_script_set": {"node": NODE, "epoch": 3, "step_count": 2,
+                                                             "offset_ms": -5}})
+    g["kind-mgt-devmode-test-clock-script-set"] = ev
+    # SEAM-06 §3.15.5: CP-019 replaces TimePolicy generation 3 with 4 for a super administrator's PATCH
+    # /v1/system/time-policy, its T2 record appended in the policy's CAS transaction (the infrastructure stream,
+    # partition 0); actor the dispatch's principal, target the system, action 144, the generations and the counts only
+    ev = base(144, K_TIME_POLICY_UPDATED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "time_policy"},
+              action=SYSTEM_TIME_POLICY_UPDATE,
+              details={"lk_time_policy_updated": {"old_generation": 3, "new_generation": 4, "source_count": 3,
+                                                  "operator_count": 2}})
+    g["kind-lk-time-policy-updated"] = ev
     # S5.8 slice 2: CP-019 replaces ingress group record revision 1 with 2 for an infrastructure administrator's PUT
     # /v1/system/ingress-groups/{ingress_group_id}, its T2 record appended in the write's transaction (the system's
     # stream, partition 0); actor the dispatch's principal, target the group, action 136, the revisions in field 16 and
@@ -2225,6 +2286,22 @@ def goldens():
         "common": common("system.ingress_groups.update", origin=2), "ingress_group_id": INGRESS_GROUP,
         "prior_revision": 1, "new_revision": 2, "created": False}}
     g["kind-mgt-system-ingress-group-updated"] = ev
+    # S5.8 slice 9: the frontend host's agent applied ingress revision 2 of its bound group (prior applied revision 1),
+    # then refused a later rendering; actor the system `agent` (no principal), target the group, J1, RuntimeObserved,
+    # no details, no request ID
+    for n, name, outcome, revisions in (
+            (120, "kind-mgt-frontend-config-internal-read", {"succeeded": {}},
+             {"old_revision": 1, "new_revision": 2}),
+            (121, "mgt-frontend-config-internal-read-refused",
+             {"failed": {"error_code": "NET_FRONTEND_RENDER_INVALID"}}, None)):
+        ev = base(n, K_FRONTEND_CONFIG_INTERNAL_READ)
+        ev.update(source={"live": {"node_id": NODE, "service": "agent"}},
+                  actor={"system": {"service": "agent"}}, action=UNROUTED, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "ingress_group", "resource_id": INGRESS_GROUP},
+                  outcome=outcome)
+        if revisions:
+            ev["revisions"] = revisions
+        g[name] = ev
     # S3.6 slice 2: CP-019 creates a tenant user and its first S3 credential for a super administrator's POST
     # /v1/tenants/{tenant_id}/users, its T1 record the create transaction's own audit.required event in the namespace
     # the user joins (outbox partition 0); actor the dispatch's principal, target the namespace, action 146
@@ -2710,6 +2787,20 @@ def refusals(g):
            "Invalid(details.role_id)", lambda e: e["details"][srb].update(role_id=b""))
     mutate("refuse-system-role-binding-first-grant-expiry", "kind-mgt-system-role-binding-created-first",
            "Invalid(details.not_after_ns)", lambda e: e["details"][srb].update(not_after_ns=1))
+    # test-clock slice (a): a discard record naming generation 0 or no node
+    tcf = "mgt_devmode_test_clock_frontier_discarded"
+    mutate("refuse-test-clock-frontier-discarded-generation-zero", "kind-mgt-devmode-test-clock-frontier-discarded",
+           "Invalid(details.generation)", lambda e: e["details"][tcf].update(generation=0))
+    mutate("refuse-test-clock-frontier-discarded-no-node", "kind-mgt-devmode-test-clock-frontier-discarded",
+           "Invalid(details.node)", lambda e: e["details"][tcf].update(node=bytes(16)))
+    # test-clock slice (c): a script-set record naming no node, epoch 0, or more steps than a script holds
+    tcs = "mgt_devmode_test_clock_script_set"
+    mutate("refuse-test-clock-script-set-no-node", "kind-mgt-devmode-test-clock-script-set",
+           "Invalid(details.node)", lambda e: e["details"][tcs].update(node=bytes(16)))
+    mutate("refuse-test-clock-script-set-epoch-zero", "kind-mgt-devmode-test-clock-script-set",
+           "Invalid(details.epoch)", lambda e: e["details"][tcs].update(epoch=0))
+    mutate("refuse-test-clock-script-set-17-steps", "kind-mgt-devmode-test-clock-script-set",
+           "Invalid(details.step_count)", lambda e: e["details"][tcs].update(step_count=17))
     # S3.6 slice 2: a tenant-user record naming no principal, a short credential, or an access key ID off its shape
     # (lowercase, or a 40-character secret-text-sized value)
     apc = "auz_principal_created"
@@ -2972,6 +3063,15 @@ def refusals(g):
                lambda e, reason=reason: e["details"]["lk_writer_lock_broken"].update(reason=reason))
     mutate("refuse-lk-broken-counter-zero", "kind-lk-writer-lock-broken", "Invalid(details.expected_fencing_counter)",
            lambda e: e["details"]["lk_writer_lock_broken"].update(expected_fencing_counter=0))
+    # SEAM-06 §3.15.5: a time-policy record skipping a generation, naming no or 17 sources, or one operator
+    tpu = "lk_time_policy_updated"
+    mutate("refuse-lk-time-policy-generation-skip", "kind-lk-time-policy-updated", "Invalid(details.new_generation)",
+           lambda e: e["details"][tpu].update(new_generation=5))
+    for n, count in (("zero", 0), ("seventeen", 17)):
+        mutate(f"refuse-lk-time-policy-sources-{n}", "kind-lk-time-policy-updated", "Invalid(details.source_count)",
+               lambda e, count=count: e["details"][tpu].update(source_count=count))
+    mutate("refuse-lk-time-policy-one-operator", "kind-lk-time-policy-updated", "Invalid(details.operator_count)",
+           lambda e: e["details"][tpu].update(operator_count=1))
     for n, change in (("zero", 0), ("four", 4)):
         mutate(f"refuse-source-change-{n}", "kind-con-source-changed", "Invalid(details.change)",
                lambda e, change=change: e["details"]["con_source_changed"].update(change=change))

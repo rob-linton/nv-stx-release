@@ -1,6 +1,7 @@
 //! `lb.readiness` (S5.8 slice 4): the authn ALLOW and DENY halves over real TLS 1.3 handshakes against the listener's
 //! own accept loop, the frontend verifier's rule one input at a time, the empty node, the drain, another pool and a
-//! bad request, and the 200 body against `schemas/config/net-readiness.v1.schema.json`.
+//! bad request, and the 200 body against `schemas/config/net-readiness.v1.schema.json`. Slice 7: the source allowlist's
+//! ALLOW and DENY over the same listener, the mapped-address match and the refusal fold.
 //!
 //! The PKI: a signed trust bundle (the product tests' `World`: its root and admission member) whose `svc`, `kms` and
 //! `frontend` planes each hold one CA made here, so a leaf can differ from the ALLOW leaf by one input (its plane, its
@@ -205,8 +206,17 @@ fn evaluator() -> Evaluator {
     )
 }
 
-/// A listener on loopback with a risen cache, serving until the test ends; its address.
+/// A listener on loopback with a risen cache, taking TCP from loopback, serving until the test ends; its address.
 async fn listening(p: &Pki) -> SocketAddr {
+    listening_from(p, &["127.0.0.1"]).await
+}
+
+/// [`listening`] with `allowed` as `[readiness] allowed_sources`.
+async fn listening_from(p: &Pki, allowed: &[&str]) -> SocketAddr {
+    let allowed: Vec<IpNet> = allowed
+        .iter()
+        .map(|s| crate::config::source_net(s).unwrap())
+        .collect();
     let signals = Arc::new(Signals::default());
     signals.adopt(u64::MAX, server_leaf(p));
     let verifier = FrontendProbeVerifier::new(&p.bundle, "prod", ig()).unwrap();
@@ -222,7 +232,7 @@ async fn listening(p: &Pki) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _keep = tx;
-        run(listener, acceptor, Limits::probe(), rx).await
+        run(listener, acceptor, Limits::probe(), allowed, rx).await
     });
     addr
 }
@@ -560,6 +570,111 @@ async fn deny_a_frontend_cert_without_a_qualifier() {
     assert!(refused(
         &probe(addr, Some(leaf(&p.frontend, &spec)), GET).await
     ));
+}
+
+// ---- slice 7: the source allowlist ----
+
+/// ALLOW (SEAM-12 §3.3 row 0x0012 "plus source allowlist"): a loopback probe with `allowed_sources = ["127.0.0.1"]`
+/// completes mTLS and gets 200, as does one under a prefix that covers it.
+#[tokio::test]
+async fn allow_an_approved_source_completes_mtls_and_gets_200() {
+    let p = pki("rdy-src-allow");
+    for allowed in [&["127.0.0.1"][..], &["192.0.2.10", "127.0.0.0/8"][..]] {
+        let addr = listening_from(&p, allowed).await;
+        let resp = probe(addr, Some(leaf(&p.frontend, &frontend())), GET)
+            .await
+            .unwrap();
+        assert_eq!(parse(&resp).0, 200, "{allowed:?}");
+    }
+}
+
+/// DENY: the same client with `allowed_sources = ["192.0.2.10"]` is closed before any TLS byte. A raw TCP client that
+/// sends a ClientHello-sized write reads nothing back (EOF or reset, never a ServerHello), and the ALLOW leaf's mTLS
+/// probe fails.
+#[tokio::test]
+async fn deny_an_unlisted_source_is_closed_before_tls() {
+    let p = pki("rdy-src-deny");
+    let addr = listening_from(&p, &["192.0.2.10"]).await;
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // a TLS record header (handshake, TLS 1.0 legacy version) and some body: whatever the lb does, it answers nothing
+    let _ = tcp
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0, 0, 0])
+        .await;
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut got))
+        .await
+        .expect("the lb closes the connection at once, not after the handshake deadline");
+    assert!(
+        got.is_empty(),
+        "no TLS byte before the close: {got:02x?} ({read:?})"
+    );
+    assert!(refused(
+        &probe(addr, Some(leaf(&p.frontend, &frontend())), GET).await
+    ));
+}
+
+/// Matching: an IPv4-mapped IPv6 peer matches its IPv4 form; another address, the other family and a prefix's edge
+/// do not.
+#[test]
+fn a_mapped_peer_matches_its_ipv4_source() {
+    let nets: Vec<IpNet> = ["127.0.0.1", "10.9.0.0/24", "2001:db8::/32"]
+        .iter()
+        .map(|s| crate::config::source_net(s).unwrap())
+        .collect();
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    assert!(sources::allows(&nets, ip("::ffff:127.0.0.1")));
+    assert!(sources::allows(&nets, ip("127.0.0.1")));
+    assert!(sources::allows(&nets, ip("::ffff:10.9.0.255")));
+    assert!(sources::allows(&nets, ip("2001:db8:1::7")));
+    assert!(!sources::allows(&nets, ip("127.0.0.2")));
+    assert!(!sources::allows(&nets, ip("10.9.1.0")));
+    assert!(!sources::allows(&nets, ip("::1")));
+    assert!(!sources::allows(&nets, ip("2001:db9::1")));
+    assert!(!sources::allows(&[], ip("127.0.0.1")));
+}
+
+/// The refusal fold: one record per source key per window carrying the folded count, an IPv6 /64 as one key, and,
+/// with the table full, the overflow key; every refusal is counted in `refused_total`.
+#[test]
+fn refusals_are_logged_once_per_source_per_minute() {
+    use sources::{FOLD_KEYS, RefusalFold, WINDOW};
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let t0 = std::time::Instant::now();
+    let mut f = RefusalFold::default();
+    let first = f.refused(ip("192.0.2.1"), t0).unwrap();
+    assert_eq!(
+        (first.overflow, first.suppressed, first.refused_total),
+        (false, 0, 1)
+    );
+    for i in 0..5 {
+        assert_eq!(
+            f.refused(ip("192.0.2.1"), t0 + Duration::from_secs(i)),
+            None
+        );
+    }
+    // the mapped form is the same key
+    assert_eq!(f.refused(ip("::ffff:192.0.2.1"), t0), None);
+    let next = f.refused(ip("192.0.2.1"), t0 + WINDOW).unwrap();
+    assert_eq!((next.suppressed, next.refused_total), (6, 8));
+    // one IPv6 /64 is one key
+    assert!(f.refused(ip("2001:db8::1"), t0).is_some());
+    assert_eq!(f.refused(ip("2001:db8::2"), t0), None);
+    // fill the table: a new key then folds into the overflow key, once per window
+    let mut f = RefusalFold::default();
+    for i in 0..FOLD_KEYS {
+        let a = u32::try_from(i).unwrap();
+        assert!(
+            f.refused(std::net::IpAddr::from((0x0a00_0000 + a).to_be_bytes()), t0)
+                .is_some()
+        );
+    }
+    let o = f.refused(ip("198.51.100.1"), t0).unwrap();
+    assert!(o.overflow);
+    assert_eq!(f.refused(ip("198.51.100.2"), t0), None);
+    // after the window the stale keys are pruned and a new source gets its own record again
+    let fresh = f.refused(ip("198.51.100.3"), t0 + WINDOW).unwrap();
+    assert!(!fresh.overflow);
+    assert_eq!(fresh.refused_total, u64::try_from(FOLD_KEYS).unwrap() + 3);
 }
 
 /// nv-stx7's ruling (3): a frontend-plane certificate is refused on the service-plane mTLS path. nv-stx-lb has no

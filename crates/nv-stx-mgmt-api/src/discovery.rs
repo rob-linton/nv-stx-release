@@ -314,19 +314,99 @@ pub struct Capabilities {
     pub features: Vec<FeatureStatus>,
 }
 
+/// The exact v1 members of [`Readiness`], in wire order. A response view: a reader tolerates members it does not know
+/// (SEAM-17 §3 "response types tolerate unknown members on read"; new optional response fields are additive within v1;
+/// SEAM-17 owner ruling R40, 18 November 2026), so the view and its parts do not deny unknown fields; these lists pin
+/// what v1 emits.
+pub const READINESS_MEMBERS: [&str; 8] = [
+    "authority_scope",
+    "node_id",
+    "as_of",
+    "management",
+    "data",
+    "roles",
+    "installed_count",
+    "development",
+];
+/// The exact members of [`ManagementReadiness`] (`management`), in wire order; `clock` is omitted when absent.
+pub const MANAGEMENT_MEMBERS: [&str; 3] = ["ready", "listeners", "clock"];
+/// The exact members of [`ClockReadiness`] (`management.clock`), in wire order; `wall_high_water` and
+/// `last_discontinuity` are omitted when absent.
+pub const CLOCK_MEMBERS: [&str; 6] = [
+    "source",
+    "sync_state",
+    "observed_at",
+    "wall_high_water",
+    "last_discontinuity",
+    "mgmt_leaf_not_after",
+];
+/// The exact members of a [`ClockDiscontinuity`] (`management.clock.last_discontinuity`), in wire order.
+pub const DISCONTINUITY_MEMBERS: [&str; 2] = ["at", "delta_ms"];
+
+/// `management.clock.source` for what the agent itself observed: its own wall and monotonic clocks and the wall-clock
+/// mark it persisted, never NTP (SEAM-01: no kernel-clock edge in the agent). A SEAM-26 clock-quality source may
+/// replace it later.
+pub const CLOCK_SOURCE_AGENT_OBSERVED: &str = "agent_observed";
+/// `sync_state`: the wall clock reads more than the slack below the highest wall time this node has persisted, as it
+/// did after the 18 November 2026 power cycle.
+pub const SYNC_SUSPECT_BEHIND: &str = "suspect_behind";
+/// `sync_state`: nothing the agent observes says the clock is wrong. Not "synced": the agent cannot see NTP.
+pub const SYNC_NO_EVIDENCE: &str = "no_evidence";
+/// `sync_state`: no persisted mark to compare with (absent or unreadable).
+pub const SYNC_UNKNOWN: &str = "unknown";
+
+/// `management.clock` (SEAM-17 owner ruling R40, 18 November 2026): what the agent observes about its own wall clock,
+/// which the `agent.mgmt` leaf is minted from. Advisory: it never changes `ready`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockReadiness {
+    /// Where the observation comes from: [`CLOCK_SOURCE_AGENT_OBSERVED`].
+    pub source: String,
+    /// An open set: [`SYNC_SUSPECT_BEHIND`], [`SYNC_NO_EVIDENCE`] or [`SYNC_UNKNOWN`] in v1; a reader treats any other
+    /// word as unknown.
+    pub sync_state: String,
+    /// When the agent last observed its clock (the wall time it read then).
+    pub observed_at: Rfc3339Millis,
+    /// The highest wall time this node has observed and persisted; absent while there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_high_water: Option<Rfc3339Millis>,
+    /// The last wall-clock step the agent saw since it started; absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_discontinuity: Option<ClockDiscontinuity>,
+    /// When the `agent.mgmt` leaf served now expires.
+    pub mgmt_leaf_not_after: Rfc3339Millis,
+}
+
+/// `management.clock.last_discontinuity`: a wall-clock step between two observations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockDiscontinuity {
+    /// The wall time read just after the step.
+    pub at: Rfc3339Millis,
+    /// How far the wall clock moved beyond the monotonic clock, in ms: positive forward, negative backward. Within
+    /// ±(2^53 − 1), so a JSON number stays exact.
+    pub delta_ms: i64,
+}
+/// The exact members of [`DataReadiness`] (`data`), in wire order; `advisories` is omitted when empty.
+pub const DATA_MEMBERS: [&str; 4] = ["ready", "state", "reasons", "advisories"];
+/// The exact members of a [`RoleReadiness`] (`roles[]`), in wire order.
+pub const ROLE_MEMBERS: [&str; 3] = ["role", "assigned", "ready"];
+/// The exact members of [`DevelopmentSummary`] (`development`), in wire order.
+pub const DEVELOPMENT_MEMBERS: [&str; 2] = ["mode", "development_epoch"];
+
 /// `management` of [`Readiness`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ManagementReadiness {
     /// The management host is ready (it answered).
     pub ready: bool,
     /// The management listeners this host serves.
     pub listeners: Vec<String>,
+    /// (R40) What the agent observes about its wall clock; advisory, never a reason for `ready`. Additive and
+    /// optional: omitted when the host has no observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<ClockReadiness>,
 }
 
 /// `data` of [`Readiness`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DataReadiness {
     /// Data service readiness.
     pub ready: bool,
@@ -352,7 +432,6 @@ impl DataReadiness {
 
 /// One role of [`Readiness`] (MVP §3 L236: readiness is kept per role).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RoleReadiness {
     /// `lb`, `storage` or `kms`.
     pub role: String,
@@ -364,7 +443,6 @@ pub struct RoleReadiness {
 
 /// `development` of [`Readiness`]: the read-only mode projection (§3.18.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DevelopmentSummary {
     /// The SEAM-19 §3.21 mode text, e.g. `production`.
     pub mode: String,
@@ -379,7 +457,6 @@ pub struct DevelopmentSummary {
 /// ([`crate::recovery::ResumeReadiness`]), where an unreadable count is JSON `null` (SEAM-17 owner ruling,
 /// 13 November 2026). The member is required on decode for every `C`, so `null` is never confused with an omission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Readiness<C = u32> {
     /// The authority that answered.
     pub authority_scope: AuthorityScopeWire,
@@ -458,6 +535,7 @@ impl Readiness {
             management: ManagementReadiness {
                 ready: true,
                 listeners,
+                clock: None,
             },
             data: DataReadiness {
                 ready: false,
@@ -1243,6 +1321,141 @@ mod tests {
         assert!(serde_json::from_value::<Readiness>(v).is_err());
         // the u32 form is unchanged
         assert_eq!(serde_json::to_value(&r).unwrap()["installed_count"], 0);
+    }
+
+    /// A readiness body with every optional member present (an advisory in `data`).
+    fn full_readiness() -> Readiness {
+        let mut r = Readiness::empty_host(
+            "nd_x".to_owned(),
+            Rfc3339Millis::from_unix_millis(0).unwrap(),
+            vec!["agent.mgmt".to_owned()],
+            DevelopmentSummary {
+                mode: "production".to_owned(),
+                development_epoch: "1".to_owned(),
+            },
+        );
+        r.data
+            .advise(nv_stx_config::readiness::AdvisoryCode::RevocationFeedStale);
+        let t = |ms| Rfc3339Millis::from_unix_millis(ms).unwrap();
+        r.management.clock = Some(ClockReadiness {
+            source: CLOCK_SOURCE_AGENT_OBSERVED.to_owned(),
+            sync_state: SYNC_SUSPECT_BEHIND.to_owned(),
+            observed_at: t(1_000),
+            wall_high_water: Some(t(2_000)),
+            last_discontinuity: Some(ClockDiscontinuity {
+                at: t(1_000),
+                delta_ms: -9_763_200_000,
+            }),
+            mgmt_leaf_not_after: t(3_000),
+        });
+        r
+    }
+
+    /// R40: `management.clock` is additive and advisory. PRESERVE: a host with no observation omits it, and a body
+    /// without it decodes as `None`. ALLOW: a clock that reads behind (`suspect_behind`) leaves `management.ready`
+    /// true; its signed `delta_ms` round-trips, and an unknown `sync_state` word still decodes (an open set).
+    #[test]
+    fn the_clock_member_is_optional_and_advisory() {
+        let mut quiet = full_readiness();
+        quiet.management.clock = None;
+        let q = serde_json::to_value(&quiet).unwrap();
+        assert!(q["management"].get("clock").is_none(), "{q}");
+        assert_eq!(serde_json::from_value::<Readiness>(q).unwrap(), quiet);
+
+        let r = full_readiness();
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["management"]["ready"], true);
+        assert_eq!(v["management"]["clock"]["sync_state"], "suspect_behind");
+        assert_eq!(v["management"]["clock"]["source"], "agent_observed");
+        assert_eq!(
+            v["management"]["clock"]["last_discontinuity"]["delta_ms"],
+            -9_763_200_000_i64
+        );
+        assert_eq!(serde_json::from_value::<Readiness>(v.clone()).unwrap(), r);
+        let mut later = v;
+        later["management"]["clock"]["sync_state"] = serde_json::json!("synced");
+        let d = serde_json::from_value::<Readiness>(later).unwrap();
+        assert_eq!(d.management.clock.unwrap().sync_state, "synced");
+    }
+
+    /// SEAM-17 owner ruling R40 (18 November 2026): readiness is a response view, so a reader tolerates members it does
+    /// not know. ALLOW: an extra member at every level (the body, `management`, `data`, `roles[]`, `development`)
+    /// still decodes, to the same value, for the `u32` form and the resume form. PRESERVE: a required member is still
+    /// required, and a closed value set (`advisories`) stays closed.
+    #[test]
+    fn readiness_tolerates_unknown_members_at_every_level() {
+        use crate::recovery::ResumeReadiness;
+        let r = full_readiness();
+        let base = serde_json::to_value(&r).unwrap();
+        for at in [
+            None,
+            Some("management"),
+            Some("clock"),
+            Some("data"),
+            Some("development"),
+            Some("roles"),
+        ] {
+            let mut v = base.clone();
+            let obj = match at {
+                None => &mut v,
+                Some("roles") => &mut v["roles"][0],
+                Some("clock") => &mut v["management"]["clock"],
+                Some(k) => &mut v[k],
+            };
+            obj.as_object_mut()
+                .unwrap()
+                .insert("added_later".to_owned(), serde_json::json!({"x": 1}));
+            assert_ne!(v, base);
+            assert_eq!(
+                serde_json::from_value::<Readiness>(v.clone()).unwrap(),
+                r,
+                "{at:?}"
+            );
+            assert!(
+                serde_json::from_value::<ResumeReadiness>(v).is_ok(),
+                "{at:?}"
+            );
+        }
+        // PRESERVE: tolerance is for unknown members only
+        let mut missing = base.clone();
+        missing["management"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ready");
+        assert!(serde_json::from_value::<Readiness>(missing).is_err());
+        let mut closed = base;
+        closed["data"]["advisories"] = serde_json::json!(["revocation_feed_gone"]);
+        assert!(serde_json::from_value::<Readiness>(closed).is_err());
+    }
+
+    /// R40: the members the server emits are pinned exactly at every level, and the body's in wire order.
+    #[test]
+    fn the_readiness_members_are_pinned_and_exact() {
+        fn keys(v: &Value) -> BTreeSet<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        }
+        fn set(want: &[&str]) -> BTreeSet<String> {
+            want.iter().map(|w| (*w).to_owned()).collect()
+        }
+        let r = full_readiness();
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(keys(&v), set(&READINESS_MEMBERS));
+        assert_eq!(keys(&v["management"]), set(&MANAGEMENT_MEMBERS));
+        assert_eq!(keys(&v["data"]), set(&DATA_MEMBERS));
+        assert_eq!(keys(&v["roles"][0]), set(&ROLE_MEMBERS));
+        assert_eq!(keys(&v["development"]), set(&DEVELOPMENT_MEMBERS));
+        assert_eq!(keys(&v["management"]["clock"]), set(&CLOCK_MEMBERS));
+        assert_eq!(
+            keys(&v["management"]["clock"]["last_discontinuity"]),
+            set(&DISCONTINUITY_MEMBERS)
+        );
+        // wire order: the body's members are unique names in its serialised form
+        let s = serde_json::to_string(&r).unwrap();
+        let pos = |k: &str| s.find(&format!("\"{k}\":")).unwrap();
+        assert!(
+            READINESS_MEMBERS.windows(2).all(|w| pos(w[0]) < pos(w[1])),
+            "{s}"
+        );
     }
 
     /// S6-R10: the empty host passes (the agent service passes; the unassigned roles and the unassociated cluster are
