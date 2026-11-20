@@ -483,8 +483,11 @@ fn tikv_authority_on_pinned_tikv_pd() {
         t.pd_get(path)
             .ok_or_else(|| format!("PD GET {path}: no 200 answer"))
     };
+    // one PD member here: every member's answer is its answer
+    let pd_get_all = |path: &str| pd_get(path).map(|b| vec![b]);
     let server = scenarios::ServerProbe {
         pd_get: &pd_get,
+        pd_get_all: &pd_get_all,
         pd_post: &pd_post,
     };
     let results =
@@ -654,6 +657,7 @@ fn meta_health_on_pinned_tikv_pd() {
         max_replicas: view.max_replicas,
         down_peer_regions: view.down_peer_regions,
         miss_peer_regions: view.miss_peer_regions,
+        other_rolls: 0,
     };
     let pd = meta_roll_verdict(MetaRollTarget::Pd, &judged);
     let kv = meta_roll_verdict(MetaRollTarget::Tikv, &judged);

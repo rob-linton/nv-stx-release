@@ -156,4 +156,5 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Administrative, 0x16, "IntervalUsage", IntervalUsage, false, [("interval_start_ms", U64), ("meter_ordinal", U16), ("namespace_id", Id), ("bucket_id", Id), ("principal_kind", U8), ("principal_id", Id)]),
     f!(Domain::Administrative, 0x1A, "GapRecord", Plain, false, [("namespace_id", Id), ("gap_id", Id)]),
     f!(Domain::Administrative, 0x2D, "SystemRoot", Plain, false, []),
+    f!(Domain::Infrastructure, 0x25, "MetaRollLease", Plain, false, []),
 ];
