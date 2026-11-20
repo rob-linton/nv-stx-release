@@ -182,8 +182,10 @@ fn s118_login_name_key_round_trips_and_keeps_order() {
 }
 
 /// ALLOW: the tenant-rows bootstrap scope builds each key, exactly its key bytes, and the credential key under its
-/// own latched tenant. DENY: the bootstrap scope with no latched tenant, the cluster session read scope and a
-/// namespace profile scope build none, and the credential key is refused under another tenant or the System home.
+/// own latched tenant. (S4.2-D) The bootstrap scope with no latched tenant (the system-root step's) builds the realm
+/// and login keys and the credential key at the System home only. DENY: the cluster session read scope and a
+/// namespace profile scope build none; the credential key is refused under another tenant or the System home for the
+/// tenant-rows scope, and under any tenant for the system-root step's scope.
 #[test]
 fn s118_only_the_tenant_rows_scope_builds_a_local_account_key() {
     let rows = tenant_rows(tenant());
@@ -194,8 +196,26 @@ fn s118_only_the_tenant_rows_scope_builds_a_local_account_key() {
     assert_eq!(login.encode(&rows).unwrap(), ROOT_KEY);
     assert_eq!(cred.encode(&rows).unwrap(), cred.key_bytes().unwrap());
 
+    // (S4.2-D) the system-root step: the realm, the login and the System-home credential, never a tenant's
+    let root_step = bootstrap();
+    assert_eq!(
+        realm.encode(&root_step).unwrap(),
+        realm.key_bytes().unwrap()
+    );
+    assert_eq!(login.encode(&root_step).unwrap(), ROOT_KEY);
+    let system_cred = credential_key(None);
+    assert_eq!(
+        system_cred.encode(&root_step).unwrap(),
+        system_cred.key_bytes().unwrap()
+    );
+    for t in [tenant(), TenantId::from_bytes([0x62; 16]).unwrap()] {
+        assert_eq!(
+            code(&credential_key(Some(t)).encode(&root_step).unwrap_err()),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+
     let others = [
-        bootstrap(),
         MetadataScope::for_test_cluster_session_read(deadline()),
         MetadataScope::for_test_namespace_profile(
             tenant(),

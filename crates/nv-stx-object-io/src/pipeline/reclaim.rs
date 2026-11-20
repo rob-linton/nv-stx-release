@@ -2861,22 +2861,43 @@ pub async fn apply_compaction<M: MetadataAuthority, S: EncodedStore>(
         );
         return Ok(0);
     }
+    let n = switch_copies(md, scope, *relocate.allocation.as_bytes(), c, &copies, mint).await?;
+    if n > 0 {
+        tracing::info!(
+            records = c.live.len(),
+            dead = c.dead,
+            origin = ORIGIN,
+            "io.reclaim: a mostly-dead segment's live records were relocated and their rows switched"
+        );
+    }
+    Ok(n)
+}
+
+/// S4.3 slice 2, shared by S4.4 task 5b: switches every row of `c.live` from its source copy in `allocation` to its
+/// durable `copies` (one per live record, in order, each receipt issued after its copy's `fdatasync`) in ONE
+/// transaction: each row is locked and rechecked to still name exactly the planned source locator (`Protected`, one
+/// placement, no stripe, same domain), else nothing is switched (0). The source copies stay where they are: the sweep
+/// reclaims them once seen moved for the grace.
+async fn switch_copies<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    allocation: [u8; 16],
+    c: &CompactSegment,
+    copies: &[nv_stx_encoded_store::store::RelocatedRecord],
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<usize, NvStxError> {
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let mut marker_bucket = None;
-    for (live, copy) in c.live.iter().zip(&copies) {
+    for (live, copy) in c.live.iter().zip(copies) {
         let switched = async {
             // SEAM-05 INV-IO-33: each row is locked and rechecked in the transaction that switches it
             let Some((key, row)) = owned_entry_keyed(&mut txn, live.record_id, true).await? else {
                 return Ok::<_, NvStxError>(false);
             };
-            let Some(still) = relocatable(
-                &row.record,
-                live.record_id,
-                *relocate.allocation.as_bytes(),
-                c.segment,
-            ) else {
+            let Some(still) = relocatable(&row.record, live.record_id, allocation, c.segment)
+            else {
                 return Ok(false);
             };
             if still.locator != live.locator || still.security_domain != live.security_domain {
@@ -2943,13 +2964,224 @@ pub async fn apply_compaction<M: MetadataAuthority, S: EncodedStore>(
     };
     // D37 K1: a compaction publishes no object (its rows span objects); its marker stays at `0x16 commit_id`
     commit_placed(txn, MarkerPut::standalone, marker).await?;
-    tracing::info!(
-        records = c.live.len(),
-        dead = c.dead,
-        origin = ORIGIN,
-        "io.reclaim: a mostly-dead segment's live records were relocated and their rows switched"
-    );
     Ok(c.live.len())
+}
+
+/// S4.4 task 5b (WP-D3-04 task 5, rebalance; SEAM-04 §3.18): the first clean segment of `read`'s allocation, not
+/// `held`, whose every record is a relocatable live row ([`relocatable`]: `Protected`, one placement there, no stripe),
+/// within [`COMPACT_MAX_LIVE`] and [`COMPACT_MAX_BYTES`]: what [`apply_migration`] moves to another pool whole. `None`
+/// when there is none within [`COMPACT_READS_PER_PASS`] rows, or while a reclaim floor exists (SEAM-24 INV-BAK-05, as
+/// for compaction). Reads only (one transaction, rolled back).
+///
+/// # Errors
+/// The store's scan errors; metadata store errors.
+pub async fn plan_migration<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    held: impl Fn(&[u8; 16]) -> bool,
+) -> Result<Option<CompactSegment>, NvStxError> {
+    refuse_scrub(scope)?;
+    if reclaim_floor(scope).is_some() {
+        return Ok(None);
+    }
+    let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
+    let allocation = *read.allocation.as_bytes();
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let mut budget = COMPACT_READS_PER_PASS;
+    let mut found = None;
+    'segments: for seg in &segments {
+        if !seg.clean
+            || seg.records.is_empty()
+            || seg.records.len() > COMPACT_MAX_LIVE
+            || held(&seg.segment.segment_id)
+        {
+            continue;
+        }
+        let (mut live, mut bytes) = (Vec::with_capacity(seg.records.len()), 0u64);
+        for r in &seg.records {
+            if budget == 0 {
+                break 'segments;
+            }
+            budget -= 1;
+            let row = match owned_entry(&mut txn, r.record_id, false).await {
+                Ok(row) => row,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
+            // a record that is dead, moved, row-less, striped or shared keeps the segment where it is
+            let Some(rr) =
+                row.and_then(|row| relocatable(&row.record, r.record_id, allocation, seg.segment))
+            else {
+                continue 'segments;
+            };
+            let Some(b) = bytes
+                .checked_add(u64::from(rr.locator.span_len))
+                .filter(|&b| b <= COMPACT_MAX_BYTES)
+            else {
+                continue 'segments;
+            };
+            bytes = b;
+            live.push(rr);
+        }
+        found = Some(CompactSegment {
+            segment: seg.segment,
+            live,
+            dead: 0,
+            live_bytes: bytes,
+        });
+        break;
+    }
+    let _ = txn.rollback().await;
+    Ok(found)
+}
+
+/// S4.4 task 5b (WP-D3-04 task 5, rebalance; SEAM-04 §3.18, INV-PF-19): moves the live records of `c` (from
+/// [`plan_migration`]) out of `read`'s allocation into `write`'s, the same namespace's allocation on another pool. Every
+/// source is read and verified under `read` before the first write; the copies are written under `write` (its
+/// compaction lane) with the same record ID, kind, domain, representation, logical length, staging lease and
+/// non-physical TLVs (the record AAD names no physical field, SEAM-04 §3.11, so the ciphertext opens there), and each
+/// receipt follows its copy's `fdatasync` (INV-PF-11). Only then are the rows switched, rechecked under lock
+/// ([`switch_copies`]). The source copies are never touched here: the sweep reclaims them once seen moved for the grace,
+/// so there is no moment with no durable copy. A refused read or write, or a row that changed, switches nothing (0);
+/// copies already written are then moved from their own allocation's view and reclaimed the same way.
+///
+/// # Errors
+/// Metadata store errors; a commit identity `mint` refuses; `ERR_INTERNAL` for a plan outside the bounds or a `write`
+/// scope on the source allocation.
+pub async fn apply_migration<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    write: &StoreScope,
+    c: &CompactSegment,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<usize, NvStxError> {
+    use nv_stx_encoded_store::store::{
+        ReadRequest, RecordWrite, RelocatedRecord, Representation, WriteBatch, WriteIo,
+    };
+    use nv_stx_format::segment::LaneClass;
+    refuse_scrub(scope)?;
+    if c.live.is_empty() || c.live.len() > COMPACT_MAX_LIVE || read.allocation == write.allocation {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // SEAM-24 INV-BAK-05: an unfinished checkpoint may read the old locator, so nothing moves while a floor exists
+    if reclaim_floor(scope).is_some() {
+        return Ok(0);
+    }
+    // SEAM-04 INV-PF-09: (§3.18) every source span read and verified before the first write
+    let mut sources = Vec::with_capacity(c.live.len());
+    for live in &c.live {
+        let Ok(len) = usize::try_from(live.locator.span_len) else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        let mut buf = vec![0u8; len];
+        let req = ReadRequest {
+            record_id: live.record_id,
+            security_domain: live.security_domain,
+            locator: live.locator,
+            range: None,
+        };
+        let (header, verified) = match store.read_record(read, req, &mut buf).await {
+            Ok(rec) => (rec.header, rec.verified.len),
+            Err(e) => {
+                tracing::info!(
+                    code = %e.code(),
+                    origin = ORIGIN,
+                    "io.reclaim: a migration's source did not read; nothing is moved"
+                );
+                return Ok(0);
+            }
+        };
+        let (Ok(verified), Ok(lease)) = (
+            usize::try_from(verified),
+            StagingLeaseId::from_bytes(header.staging_lease_id),
+        ) else {
+            return Ok(0);
+        };
+        if header.record_id != *live.record_id.as_bytes() || verified > buf.len() {
+            tracing::warn!(
+                origin = ORIGIN,
+                "io.reclaim: a migration's source read another record; nothing is moved"
+            );
+            return Ok(0);
+        }
+        buf.truncate(verified);
+        sources.push((header, lease, buf));
+    }
+    let writes: Vec<RecordWrite<'_>> = c
+        .live
+        .iter()
+        .zip(&sources)
+        .map(|(live, (h, lease, payload))| RecordWrite {
+            record_id: live.record_id,
+            kind: h.kind,
+            security_domain: live.security_domain,
+            representation: Representation::of(h),
+            logical_length: h.logical_length,
+            payload,
+            tlvs: &h.tlvs,
+            staging_lease: *lease,
+        })
+        .collect();
+    let batch = WriteBatch {
+        lane: LaneClass::CompactionOutput,
+        media: MediaClass::Nvme,
+        records: &writes,
+        stream: None,
+        // an internal writer: the pool's own setting (S6.29 WriteIo)
+        io: WriteIo::Pool,
+    };
+    let receipts = match store.write_records(write, batch).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::info!(
+                code = %e.code(),
+                origin = ORIGIN,
+                "io.reclaim: the destination pool did not take a migration; nothing is moved"
+            );
+            return Ok(0);
+        }
+    };
+    // one receipt per record, in order, each naming its record in the destination allocation; anything else switches
+    // nothing
+    if receipts.len() != c.live.len()
+        || receipts.iter().zip(&c.live).any(|(r, live)| {
+            r.record_id != live.record_id || r.locator.allocation_id != *write.allocation.as_bytes()
+        })
+    {
+        tracing::warn!(
+            origin = ORIGIN,
+            "io.reclaim: a migration's receipts do not match its plan; no row is switched"
+        );
+        return Ok(0);
+    }
+    let copies: Vec<RelocatedRecord> = c
+        .live
+        .iter()
+        .zip(receipts)
+        .map(|(live, copy)| RelocatedRecord {
+            record_id: live.record_id,
+            from: live.locator,
+            copy,
+        })
+        .collect();
+    let n = switch_copies(md, scope, *read.allocation.as_bytes(), c, &copies, mint).await?;
+    if n > 0 {
+        tracing::info!(
+            records = n,
+            bytes = c.live_bytes,
+            origin = ORIGIN,
+            "io.reclaim: a segment's live records were migrated to another pool and their rows switched (S4.4 rebalance)"
+        );
+    }
+    Ok(n)
 }
 
 /// (PR-2) The chunks a chunked PUT staged under `lease`, as its [`Handoff::StagedChunks`] names them.

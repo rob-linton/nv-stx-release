@@ -714,6 +714,33 @@ impl MemberControl {
         }
     }
 
+    /// (S5.4 P4) Checks that this member serves on its own card: when the journal's ceremony names `member_id` as the
+    /// first member, its card (`founder_node_id`, root-signed) must be `node_id`, the card this serve runs on. The
+    /// registry binds a member to its key and raft node, which a copy of the journal directory and the member-key file
+    /// both carry; the ceremony binds the first member to its card too, so that copy on another card is refused
+    /// (CT-ID-29, "a copied journal inherits no trust"). A member admitted by approval names no card (owed).
+    ///
+    /// # Errors
+    /// [`MemberError::Refused`] with [`Refusal::CeremonyForAnotherMember`] (`ID_DEVICE_ASSOCIATION_MISMATCH`).
+    pub(crate) fn check_card(
+        &self,
+        member_id: [u8; 16],
+        node_id: [u8; 16],
+    ) -> Result<(), MemberError> {
+        match self.sm.registry().ceremony {
+            // SEAM-13 INV-ID-13: a member's journal copied to another card inherits no trust
+            Some(c) if c.founder == member_id && c.founder_node_id != node_id => {
+                tracing::warn!(
+                    raft.node = self.node,
+                    code = Refusal::CeremonyForAnotherMember.code().as_str(),
+                    "verifier raft journal refused: the ceremony binds this member to another card"
+                );
+                Err(MemberError::Refused(Refusal::CeremonyForAnotherMember))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// (S5.4 P3) Records the bootstrap ceremony on `artefact` (verified by the caller under its root pin and inside its
     /// window), which must name this member: `member_id`, its member key's SPKI digest `key` and this raft node. Into a
     /// journal with no member record it founds the registry; into one this member founded alone it certifies it. The
