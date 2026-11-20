@@ -2189,7 +2189,9 @@ impl ScopeGate {
         // (S4.20 P1b-3a) as a provider's read, whose bounds `scan_range` checks against its namespace's lead
         if matches!(
             self.purpose,
-            ScopePurpose::BindingAdmin | ScopePurpose::BindingState | ScopePurpose::ProviderOwnedRead
+            ScopePurpose::BindingAdmin
+                | ScopePurpose::BindingState
+                | ScopePurpose::ProviderOwnedRead
         ) {
             return Err(violation());
         }
