@@ -876,7 +876,7 @@ fn run(c: &Case) -> Result<(), String> {
                     }),
                     ..policy_answer(Some(bucket_context(false)))
                 },
-                // q143 PR 3: field 16, the answered bucket requires the whole SHA-256
+                // q143 PR 3: field 17, the answered bucket requires the whole SHA-256
                 "policy-state-answer-whole-sha256" => PolicyStateAnswer {
                     bucket_policy: Some(BucketPolicyState {
                         generation: NonZeroU64::new(12).unwrap(),
@@ -2146,10 +2146,11 @@ fn ct_md_65_s47_evaluated_delete_marker_is_refused_without_field_13() {
     );
 }
 
-/// q143 PR 3 (nv-stx's condition (b), nv-stx5's condition 2), answer field 16 `bucket_requires_whole_sha256`:
+/// q143 PR 3 (nv-stx's condition (b), nv-stx5's condition 2), answer field 17 `bucket_requires_whole_sha256` (16 is
+/// S3.3 task 6's `binding_set_generation`):
 /// - PRESERVE: an answer without the flag encodes byte-identical to today's (the golden `policy-state-answer`, laid
-///   before the field existed), and the flagged golden is exactly those bytes plus `80 01 01`;
-/// - DENY: an encoded false is refused for field 16's own reason (with the field taken out, the same bytes decode);
+///   before the field existed), and the flagged golden is exactly those bytes plus `88 01 01`;
+/// - DENY: an encoded false is refused for field 17's own reason (with the field taken out, the same bytes decode);
 ///   true with no answered bucket is refused; the writer refuses what the reader refuses.
 #[test]
 fn q143_bucket_requires_whole_sha256_absent_is_todays_answer_and_false_is_refused() {
@@ -2169,7 +2170,7 @@ fn q143_bucket_requires_whole_sha256_absent_is_todays_answer_and_false_is_refuse
     assert_eq!(encode_policy_state_answer(&off, &rp).unwrap(), today.bytes);
     assert_eq!(
         flagged.bytes,
-        [today.bytes.as_slice(), &[0x80, 0x01, 0x01]].concat()
+        [today.bytes.as_slice(), &[0x88, 0x01, 0x01]].concat()
     );
     assert!(
         !decode_policy_state_answer(&today.bytes, &rp)

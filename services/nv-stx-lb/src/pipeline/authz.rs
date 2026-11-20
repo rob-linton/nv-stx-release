@@ -1156,7 +1156,7 @@ pub(crate) struct Decided {
     /// S4.6 slice 2: the bucket's stored versioning state, from the same read (SEAM-03 `PolicyStateAnswer` field 7).
     /// Only GetBucketVersioning renders it.
     pub(crate) bucket_versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
-    /// q143 PR 3: the bucket requires the whole SHA-256 (SEAM-03 `PolicyStateAnswer` field 16, from the same read): a
+    /// q143 PR 3: the bucket requires the whole SHA-256 (SEAM-03 `PolicyStateAnswer` field 17, from the same read): a
     /// PutObject into it gets a SHA-256 permit, never CRC-32C ([`super::whole_sha`]).
     pub(crate) bucket_requires_whole_sha256: bool,
     /// S4.6 Object Lock slice 2: the request asked for the GOVERNANCE bypass AND the second decision
