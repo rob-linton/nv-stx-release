@@ -1662,6 +1662,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             disabled: false,
         },
         lb_s3_per_source: None,
+        readiness: None,
         runtime_dir: PathBuf::from("/run/nvstx-bed"),
         placement: None,
         storage_rpc_rel: crate::config::storage_socket(crate::config::STORAGE_RPC)

@@ -986,6 +986,10 @@ def nvstx_wrapper(argv):
     m = modes()
     rec = os.path.join(run, f"wrapper-{rid}.json")
     pids = {}
+    # as nvstx-guarded.sh (`rm -f "$MARKER" "$PIDS"`): a previous run's nvstx.pids never survives into this start
+    pids_file = os.path.join(run, "nvstx.pids")
+    if os.path.exists(pids_file):
+        os.remove(pids_file)
 
     def record(end, code):
         write(rec, json.dumps({"schema": "nv-stx.d37.nvstx-guarded.v1", "run_id": rid, "end": end, "exit": code,
@@ -1000,17 +1004,18 @@ def nvstx_wrapper(argv):
         kids[role] = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3600)", role, run],
                                       start_new_session=True)
         pids[role] = kids[role].pid
-    write(os.path.join(bed, "launch", "nvstx", "lb.pid"), f"{pids['lb']}\n")
-    write(os.path.join(bed, "launch", "nvstx", "storage.pid"), f"{pids['storage']}\n")
-    # what the real launcher and storage leave for the driver's keep (plan 1(b)): a stderr and a spool log line
-    write(os.path.join(bed, "launch", "nvstx", "lb.stderr"), f"stub lb stderr {rid}\n")
-    write(os.path.join(a["--pool"], "a", "nv-stx-spool", "storage", "log.v1.jsonl"), f'{{"run":"{rid}"}}\n')
+    # the real order: bed-meta (PD/TiKV pid files, seed, creds) before the launcher's lb/storage pid files, which the
+    # launcher's `health` reads; nvstx.pids last of all (below), after the wrapper's own health
     write(os.path.join(bed, "pd.pid"), f"{pids['pd']}\n")
     write(os.path.join(bed, "tikv.pid"), f"{pids['tikv']}\n")
     write(os.path.join(bed, "seed.json"), json.dumps({"credential": {"access_key_id": NVSTX_KEY_ID}}))
     write(os.path.join(bed, "creds"), f"access_key_id={NVSTX_KEY_ID}\nsecret_access_key="
           f"{NVSTX_SECRET_VALUES['s3-test-secret-1']}\n", 0o600)
-    write(os.path.join(run, "nvstx.pids"), "".join(f"{r}={p}\n" for r, p in pids.items()))
+    write(os.path.join(bed, "launch", "nvstx", "lb.pid"), f"{pids['lb']}\n")
+    write(os.path.join(bed, "launch", "nvstx", "storage.pid"), f"{pids['storage']}\n")
+    # what the real launcher and storage leave for the driver's keep (plan 1(b)): a stderr and a spool log line
+    write(os.path.join(bed, "launch", "nvstx", "lb.stderr"), f"stub lb stderr {rid}\n")
+    write(os.path.join(a["--pool"], "a", "nv-stx-spool", "storage", "log.v1.jsonl"), f'{{"run":"{rid}"}}\n')
     # R4: the card's /proc/<pid>/io of the lb, storage and TiKV (PD's is left unreadable: no file)
     write(os.path.join(shared(), "proc-io-pids.json"), json.dumps(pids))
     for role in ("lb", "storage", "tikv"):
@@ -1028,6 +1033,7 @@ def nvstx_wrapper(argv):
     lp = os.path.join(shared(), "card-listen.txt")
     with open(lp, "a") as f:
         f.write("".join(r + "\n" for r in rows))
+    write(pids_file, "".join(f"{r}={p}\n" for r, p in pids.items()))
 
     def clean():
         for k in kids.values():

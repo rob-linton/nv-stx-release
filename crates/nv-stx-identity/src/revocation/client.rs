@@ -479,6 +479,10 @@ fn connect(voter: &FeedVoter) -> Result<Tls, &'static str> {
         .map_err(|_| "socket")?;
     tcp.set_write_timeout(Some(CONNECT_TIMEOUT))
         .map_err(|_| "socket")?;
+    // every request is one small write after the handshake: with Nagle on, the first one on each new session waited
+    // ~41 ms on loopback (x86 and arm64, measured on the feed client and the agent's VerifierSession, 19 Nov 2026);
+    // the client's own TCP_NODELAY alone removes it, the server's does not
+    tcp.set_nodelay(true).map_err(|_| "socket")?;
     let name = ServerName::try_from(SERVER_NAME).map_err(|_| "server name")?;
     let conn = ClientConnection::new(Arc::clone(&voter.tls), name).map_err(|_| "tls")?;
     Ok(StreamOwned::new(conn, tcp))
@@ -617,4 +621,35 @@ fn apply(cfg: &FeedClientConfig, view: &Shared, m: &Message) -> Result<u64, &'st
         })?;
     view.health.applied(g);
     Ok(g)
+}
+
+#[cfg(test)]
+mod nodelay_tests {
+    use super::*;
+
+    /// The one dial every verifier client takes (the feed's restart read and session, the agent's `VerifierSession`)
+    /// leaves its socket with TCP_NODELAY set, so a refactor cannot silently bring back the ~41 ms first-request stall.
+    #[test]
+    fn connect_sets_tcp_nodelay_on_the_verifier_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let voter = FeedVoter {
+            member_id: [0x11; 16],
+            node: NodeId::from_bytes([0x22; 16]).unwrap(),
+            addr: listener.local_addr().unwrap(),
+            public_key: Vec::new(),
+            tls: Arc::new(tls),
+        };
+        let s = connect(&voter).unwrap();
+        assert!(
+            s.sock.nodelay().unwrap(),
+            "the verifier client's socket has TCP_NODELAY"
+        );
+    }
 }

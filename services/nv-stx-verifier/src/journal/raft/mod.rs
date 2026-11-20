@@ -43,13 +43,18 @@
 //! `MemberRemoved` for the old member and drops it from the membership. A removed member's votes and appends are
 //! refused by [`store::RedbStateMachine::peer_allowed`], which every peer transport calls. A one-member development
 //! group has no peer transport: the admission record commits and the voter step stays **pending**, logged.
-//! **Single-member gate** (XO ruling on #3143): only the leader verifies an approval (the record carries its digest),
-//! so until the v2 `MemberAdmitted` record of S5.4 P3 (the COSE bytes, checked at apply under an admin key pinned in
-//! the journal) an admission is refused, before anything is proposed, whenever the group has a peer transport or the
-//! registry another member ([`members::Refusal::MultiMemberNeedsVerifiedRecord`], `ID_POLICY_UNAUTHORIZED`). Only a
-//! `#[cfg(test)]` switch lifts it, for the engine tests of the multi-member flow below. Several
-//! members in one process over the tests' in-memory network are engine evidence only; multi-card admission and the
-//! ceremony across cards are release-gate evidence (D24), never this module's.
+//!
+//! **Bootstrap ceremony and v2 admissions** (S5.4 P3, XO ruling on #3143, M1). [`MemberControl::record_ceremony`]
+//! commits the ceremony record: the security administrator's root-signed bootstrap artefact
+//! ([`nv_stx_identity::verifier_bootstrap`]) naming this member, which founds (or certifies) the registry on it and
+//! pins the administrator's member-approval key in the journal. After it every admission is a v2 record carrying the
+//! approval's COSE bytes, and every member verifies them under the pinned key when the record applies
+//! ([`members`], "Rules at apply"): no member takes an admission on the leader's word, and a member's
+//! `--admin-approval-key` is only the leader's pre-check. Before it, an admission is refused whenever the group has a
+//! peer transport or the registry another member ([`members::Refusal::NoCeremony`], `ID_POLICY_UNAUTHORIZED`); the
+//! pre-ceremony one-member case (development) still writes P1's v1 record, which applies only where it could be
+//! written. Several members in one process over the tests' in-memory network are engine evidence only; multi-card
+//! admission and the ceremony across cards are release-gate evidence (D24), never this module's.
 //!
 //! Nothing here logs an entry: only counts and log indices.
 
@@ -68,8 +73,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nv_stx_identity::member_approval::VerifiedMemberApproval;
+use nv_stx_identity::member_approval::{VerifiedMemberApproval, verify_member_approval_record};
 use nv_stx_identity::revocation::RevocationEntry;
+use nv_stx_identity::verifier_bootstrap::VerifiedVerifierBootstrap;
 use openraft::error::{InstallSnapshotError, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -455,8 +461,6 @@ impl ReplicatedJournal {
             peers: self.peers,
             timeout: self.timeout,
             catch_up: CATCH_UP_TIMEOUT,
-            #[cfg(test)]
-            multi_member_gate_lifted: false,
         })
     }
 
@@ -603,6 +607,15 @@ pub(crate) enum Admitted {
     AlreadyApplied,
 }
 
+/// (S5.4 P3) What [`MemberControl::record_ceremony`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CeremonyRecorded {
+    /// The ceremony record committed now.
+    New,
+    /// The journal already holds this artefact's ceremony record: nothing to do.
+    Already,
+}
+
 /// (S5.4 P1) The member operations of one journal member (module docs, "Members"). Cloning shares the engine.
 #[derive(Clone)]
 pub(crate) struct MemberControl {
@@ -613,9 +626,6 @@ pub(crate) struct MemberControl {
     peers: bool,
     timeout: Duration,
     catch_up: Duration,
-    /// Test only ([`MemberControl::with_multi_member_gate_lifted`]); absent from every other build.
-    #[cfg(test)]
-    multi_member_gate_lifted: bool,
 }
 
 impl fmt::Debug for MemberControl {
@@ -636,6 +646,11 @@ impl MemberControl {
     #[cfg(test)]
     pub(crate) fn registry(&self) -> members::Registry {
         self.sm.registry()
+    }
+
+    /// (S5.4 P3) The bootstrap ceremony as applied on this member, once recorded.
+    pub(crate) fn ceremony(&self) -> Option<members::Ceremony> {
+        self.sm.registry().ceremony
     }
 
     fn voters(&self) -> Result<BTreeSet<u64>, JournalError> {
@@ -699,45 +714,78 @@ impl MemberControl {
         }
     }
 
-    /// Test only: this handle with the single-member gate lifted, so the engine tests exercise the multi-member flow.
-    /// No non-test build has this function or the field it sets (no flag, variable or feature can lift the gate).
-    #[cfg(test)]
-    pub(crate) fn with_multi_member_gate_lifted(mut self) -> Self {
-        self.multi_member_gate_lifted = true;
-        self
+    /// (S5.4 P4) Checks that this member serves on its own card: when the journal's ceremony names `member_id` as the
+    /// first member, its card (`founder_node_id`, root-signed) must be `node_id`, the card this serve runs on. The
+    /// registry binds a member to its key and raft node, which a copy of the journal directory and the member-key file
+    /// both carry; the ceremony binds the first member to its card too, so that copy on another card is refused
+    /// (CT-ID-29, "a copied journal inherits no trust"). A member admitted by approval names no card (owed).
+    ///
+    /// # Errors
+    /// [`MemberError::Refused`] with [`Refusal::CeremonyForAnotherMember`] (`ID_DEVICE_ASSOCIATION_MISMATCH`).
+    pub(crate) fn check_card(
+        &self,
+        member_id: [u8; 16],
+        node_id: [u8; 16],
+    ) -> Result<(), MemberError> {
+        match self.sm.registry().ceremony {
+            // SEAM-13 INV-ID-13: a member's journal copied to another card inherits no trust
+            Some(c) if c.founder == member_id && c.founder_node_id != node_id => {
+                tracing::warn!(
+                    raft.node = self.node,
+                    code = Refusal::CeremonyForAnotherMember.code().as_str(),
+                    "verifier raft journal refused: the ceremony binds this member to another card"
+                );
+                Err(MemberError::Refused(Refusal::CeremonyForAnotherMember))
+            }
+            _ => Ok(()),
+        }
     }
 
-    /// The single-member gate (XO ruling on #3143, M1). Until the v2 `MemberAdmitted` record (S5.4 P3) carries the
-    /// approval's COSE bytes and every member checks them at apply under an admin key pinned in the journal, only the
-    /// leader verifies an approval; so an admission is refused, before anything is proposed, whenever another member
-    /// could have to trust that leader's word: the group has a peer transport, or the registry holds a member other
-    /// than this one. Founding and the one-member admission (commit, voter step pending) pass.
-    fn single_member_gate(&self, reg: &members::Registry) -> Result<(), MemberError> {
-        #[cfg(test)]
-        if self.multi_member_gate_lifted {
-            return Ok(());
+    /// (S5.4 P3) Records the bootstrap ceremony on `artefact` (verified by the caller under its root pin and inside its
+    /// window), which must name this member: `member_id`, its member key's SPKI digest `key` and this raft node. Into a
+    /// journal with no member record it founds the registry; into one this member founded alone it certifies it. The
+    /// same artefact again is [`CeremonyRecorded::Already`].
+    ///
+    /// # Errors
+    /// [`MemberError::Refused`]: the artefact names another member ([`Refusal::CeremonyForAnotherMember`]), or the
+    /// journal holds another ceremony or more than this member ([`Refusal::NotFounding`]); [`MemberError::Journal`]
+    /// when the record did not commit.
+    pub(crate) fn record_ceremony(
+        &self,
+        member_id: [u8; 16],
+        key: [u8; 32],
+        artefact: &VerifiedVerifierBootstrap,
+    ) -> Result<CeremonyRecorded, MemberError> {
+        let b = artefact.bootstrap();
+        // SEAM-13 INV-ID-41: the artefact is this member's own root-signed admission, never another member's
+        if b.member_id != member_id || b.member_key_spki_sha256 != key || b.raft_node != self.node {
+            return Err(MemberError::Refused(Refusal::CeremonyForAnotherMember));
         }
-        let others = reg.current.values().any(|m| m.raft_node != self.node);
-        // SEAM-13 INV-ID-40: no multi-member admission rests on the leader's verification alone (fail closed until P3)
-        if self.peers || others {
-            tracing::warn!(
-                raft.node = self.node,
-                peers = self.peers,
-                other_members = others,
-                code = Refusal::MultiMemberNeedsVerifiedRecord.code().as_str(),
-                "verifier member admission refused: a group with more than this member needs the v2 MemberAdmitted \
-                 record, checked at apply on every member (owed: S5.4 P3)"
-            );
-            return Err(MemberError::Refused(
-                Refusal::MultiMemberNeedsVerifiedRecord,
-            ));
+        if let Some(c) = self.sm.registry().ceremony {
+            return if c.artefact_digest == artefact.payload_digest()
+                && c.root_pin == artefact.root_pin()
+            {
+                Ok(CeremonyRecorded::Already)
+            } else {
+                Err(MemberError::Refused(Refusal::NotFounding))
+            };
         }
-        Ok(())
+        self.propose(MemberRecord::Ceremony {
+            root_pin: artefact.root_pin(),
+            artefact: artefact.cose_bytes().to_vec(),
+        })?;
+        tracing::info!(
+            raft.node = self.node,
+            not_after_ms = b.not_after_ms,
+            "verifier raft journal: the bootstrap ceremony record committed; the member-approval key is pinned"
+        );
+        Ok(CeremonyRecorded::New)
     }
 
-    /// Admits the candidate of `approval` (module docs, "Members"): the journal-state rules, then `MemberAdmitted`,
-    /// then (with a peer transport) learner, catch-up within the bound and voter, then the replaced member's removal.
-    /// An approval already applied resumes the steps its candidate has not reached.
+    /// Admits the candidate of `approval` (module docs, "Members"): the journal-state rules, then the admission record
+    /// (v2 after the ceremony; P1's v1 only in the pre-ceremony one-member case), then (with a peer transport) learner,
+    /// catch-up within the bound and voter, then the replaced member's removal. An approval already applied resumes the
+    /// steps its candidate has not reached.
     ///
     /// # Errors
     /// [`MemberError::Refused`] with the rule; [`MemberError::Journal`] when a step did not commit (the steps before it
@@ -755,7 +803,55 @@ impl MemberControl {
                 Admitted::AlreadyApplied
             });
         }
-        self.single_member_gate(&reg)?;
+        let record = match reg.ceremony {
+            None => {
+                let others = reg.current.values().any(|m| m.raft_node != self.node);
+                // SEAM-13 INV-ID-40: before the ceremony no key is pinned, so no member could check an approval: with
+                // a peer or another member, nothing rests on this leader's verification alone
+                if self.peers || others {
+                    tracing::warn!(
+                        raft.node = self.node,
+                        peers = self.peers,
+                        other_members = others,
+                        code = Refusal::NoCeremony.code().as_str(),
+                        "verifier member admission refused: a group with more than this member admits only after the \
+                         bootstrap ceremony record pinned the member-approval key"
+                    );
+                    return Err(MemberError::Refused(Refusal::NoCeremony));
+                }
+                MemberRecord::Admitted {
+                    member_id: a.member_id,
+                    raft_node: a.raft_node,
+                    key: a.member_key_spki_sha256,
+                    sponsor: a.sponsor_member_id,
+                    approval: digest,
+                }
+            }
+            Some(c) => {
+                // the leader's pre-check under the journal-pinned key (its --admin-approval-key verified the approval
+                // already, but only the pinned key counts at apply): a mismatch is refused before anything is proposed
+                let scope = self.sm.scope();
+                let pinned = verify_member_approval_record(
+                    approval.cose_bytes(),
+                    &c.admin_key,
+                    scope.trust_domain,
+                    scope.cluster_id,
+                );
+                if !pinned.is_ok_and(|v| v.payload_digest() == digest) {
+                    tracing::warn!(
+                        raft.node = a.raft_node,
+                        code = Refusal::ApprovalUnverified.code().as_str(),
+                        "verifier member admission refused: the approval does not verify under the member-approval \
+                         key the bootstrap ceremony pinned"
+                    );
+                    return Err(MemberError::Refused(Refusal::ApprovalUnverified));
+                }
+                MemberRecord::AdmittedV2 {
+                    approval: digest,
+                    cose: approval.cose_bytes().to_vec(),
+                }
+            }
+        };
         if applied {
             if !reg
                 .current
@@ -768,13 +864,7 @@ impl MemberControl {
             let voters = self.voters()?;
             // SEAM-13 INV-ID-40: the sponsor is a voter before this admission, plus the verified administrator approval
             check_admission(a, &digest, &reg, &voters).map_err(MemberError::Refused)?;
-            self.propose(MemberRecord::Admitted {
-                member_id: a.member_id,
-                raft_node: a.raft_node,
-                key: a.member_key_spki_sha256,
-                sponsor: a.sponsor_member_id,
-                approval: digest,
-            })?;
+            self.propose(record)?;
         }
         if !self.peers {
             tracing::warn!(

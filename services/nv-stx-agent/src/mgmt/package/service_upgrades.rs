@@ -78,6 +78,16 @@
 //!   records journalled since its `running` rev, when there are any: `active` of its release is `succeeded`, `failed`
 //!   of it is `failed`, `activating` stays unsettled, another release's is `failed` `ERR_FAILED_PREREQUISITE`. With none,
 //!   the activation never began, and the job runs again from `InstallRelease` (the gate included).
+//!
+//! **third-party-runtime: the safety gate only** (OQ-D0-17 (B) slice 1; SEAM-19 §3.19 step (2)). The kind is no longer
+//! refused at the kind check; its plan runs [`tpr_gate`] where a data-service plan runs its role gate: the member
+//! (`nv-stx-pd.service` or `nv-stx-tikv.service`, exactly one, from the kept manifest; else `MGT_FIELD_INVALID` on
+//! `staged_artifact_digest`), then PD's view from the CP-019 broker in storage (`storage.broker.local`'s scope-free
+//! meta-health read; the agent holds no meta-plane credential) and the verdict (`super::roll_safety`). Not quorum-safe,
+//! or unknown (no broker, no answer, a refusal, no single local member), is `DEP_ROLL_QUORUM_UNSAFE`; quorum-safe is still
+//! `unsupported_feature` until the roll lands (slice 3). Every answer comes after the replay and staged-artifact checks
+//! and before any write, so no third-party-runtime operation is journalled, and the start never sees one. On a 1 PD +
+//! 1 TiKV node every plan is refused by construction.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
@@ -108,7 +118,7 @@ use nv_stx_types::topology::ServiceRole;
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
-use super::{InstallTxn, PackageHost, eligible, idempotency_key};
+use super::{InstallTxn, PackageHost, eligible, idempotency_key, roll_safety};
 use crate::journal::store::PersistPhase;
 use crate::mgmt::idempotency::{self as idem, Prior};
 use crate::mgmt::listener::OsEntropy;
@@ -117,6 +127,7 @@ use crate::mgmt::operations as ops;
 use crate::mgmt::role_launch::Activated;
 use crate::mgmt::session::{Answer, Head, read_body};
 use crate::mgmt::upgrade_audit::{self, Origin as AuditOrigin, ServiceStep, UpgradeActor};
+use nv_stx_topology::meta_quorum::Verdict;
 
 /// The plan's operation name (route registry `system.service_upgrades.create`), its idempotency binding's operation.
 const CREATE_OPERATION: &str = "system.service_upgrades.create";
@@ -200,7 +211,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
                 Err(r) => return refuse(r),
             };
             match read_body(s, &head, MAX_BODY_BYTES).await {
-                Ok(body) => plan(p, by, &key, &body),
+                Ok(body) => plan(p, by, &key, &body).await,
                 Err(r) => refuse(r),
             }
         }
@@ -237,20 +248,59 @@ fn unsupported(field: &'static str) -> Refusal {
     }
 }
 
-/// Why an `artifact_kind` is not this route's (SEAM-17 §3.12, the joint ruling): `None` for `native-dependency` and
-/// (storage admission PR2) `data-service`. `core` has `/v1/system/upgrades` and `plugin`/`provider` the installation
-/// routes, so they are `validation_failed`; the other service kinds belong here but are not served, so they are
+/// Why an `artifact_kind` is not this route's (SEAM-17 §3.12, the joint ruling): `None` for `native-dependency`,
+/// (storage admission PR2) `data-service` and (OQ-D0-17 (B) slice 1) `third-party-runtime`, which goes on to its
+/// safety gate ([`tpr_gate`]). `core` has `/v1/system/upgrades` and `plugin`/`provider` the installation routes, so
+/// they are `validation_failed`; the other service kinds belong here but are not served, so they are
 /// `unsupported_feature`.
 fn kind_refusal(kind: ArtifactKind) -> Option<Refusal> {
     match kind {
-        ArtifactKind::NativeDependency | ArtifactKind::DataService => None,
+        ArtifactKind::NativeDependency
+        | ArtifactKind::DataService
+        | ArtifactKind::ThirdPartyRuntime => None,
         ArtifactKind::Core | ArtifactKind::Plugin | ArtifactKind::Provider => {
             Some(Refusal::field("artifact_kind"))
         }
-        ArtifactKind::KmsService
-        | ArtifactKind::ManagementService
-        | ArtifactKind::ThirdPartyRuntime
-        | ArtifactKind::Profile => Some(unsupported("artifact_kind")),
+        ArtifactKind::KmsService | ArtifactKind::ManagementService | ArtifactKind::Profile => {
+            Some(unsupported("artifact_kind"))
+        }
+    }
+}
+
+/// The gate of a third-party-runtime release `digest` (OQ-D0-17 (B) slice 1; SEAM-19 §3.19 step (2)), read before the
+/// store's hold (it waits for the broker) and applied under it after the replay and staged-artifact checks, so nothing is
+/// journalled or started on any answer. The target member comes from the kept manifest
+/// ([`roll_safety::roll_target`]; neither or both units is `MGT_FIELD_INVALID` on `staged_artifact_digest`), the
+/// verdict from PD's view through the CP-019 broker on a blocking thread ([`roll_safety::assess`]). `Unsafe` and
+/// `Unknown` are `DEP_ROLL_QUORUM_UNSAFE` (unknown counts as unsafe, SEAM-11's `SafetyReport` rule); `Safe` is still
+/// `unsupported_feature`, because the roll itself (drain, install, restart, readiness, resume) is slice 3. So every
+/// answer is a refusal in this slice, and no third-party-runtime operation is ever journalled or started.
+async fn tpr_gate(p: &PackageHost, digest: &ArtifactDigest) -> Refusal {
+    let target = match roll_safety::roll_target(p, digest) {
+        Ok(t) => t,
+        Err(why) => {
+            tracing::warn!(f.artifact = %digest, reason = %why,
+                "service upgrade: third-party-runtime refused before any write (no single member)");
+            return Refusal::field("staged_artifact_digest");
+        }
+    };
+    let broker = p.broker();
+    let verdict = tokio::task::spawn_blocking(move || {
+        roll_safety::assess(broker.as_ref(), target, roll_safety::local_addrs)
+    })
+    .await
+    .unwrap_or_else(|e| Verdict::Unknown(format!("the gate's thread failed: {e}")));
+    match verdict {
+        Verdict::Safe => {
+            tracing::warn!(f.artifact = %digest, member = ?target,
+                "service upgrade: third-party-runtime roll is quorum-safe, but the roll is not served yet");
+            unsupported("artifact_kind")
+        }
+        Verdict::Unsafe(why) | Verdict::Unknown(why) => {
+            tracing::warn!(f.artifact = %digest, member = ?target, reason = %why,
+                "service upgrade: third-party-runtime refused before any write (the roll is not quorum-safe)");
+            Refusal::problem(dep::DEP_ROLL_QUORUM_UNSAFE)
+        }
     }
 }
 
@@ -763,7 +813,7 @@ fn decide(p: &PackageHost, f: impl FnOnce(InstallTxn<'_>) -> Result<Decided, Ref
     }
 }
 
-fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
+async fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
     let req = match read_plan(body) {
         Ok(r) => r,
         Err(r) => return Answer::Refused(r),
@@ -771,6 +821,12 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
     // read before the store's hold: it reads the kept manifest and asks systemd (module doc, "data-service")
     let gate = (req.artifact_kind == ArtifactKind::DataService)
         .then(|| data_gate(p, &req.staged_artifact_digest));
+    // OQ-D0-17 (B) slice 1: a third-party-runtime member's safety gate, read before the hold too (it asks the broker)
+    let tpr = if req.artifact_kind == ArtifactKind::ThirdPartyRuntime {
+        Some(tpr_gate(p, &req.staged_artifact_digest).await)
+    } else {
+        None
+    };
     let decided = decide(p, |mut t| {
         let code = Refusal::problem;
         // S6-R18b: an unreadable store is never appended to
@@ -807,6 +863,12 @@ fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
         // SEAM-19 INV-DEP-21: a data-service is planned only for its one role's first admission (storage or lb), on a
         // card of that role whose unit is not running; refused before any write
         if let Some(Err(r)) = gate {
+            return Err(r);
+        }
+        // OQ-D0-17 (B) slice 1, SEAM-19 §3.19 step (2): a third-party-runtime member is planned only when restarting it
+        // keeps PD's and TiKV's quorums (unknown is unsafe), and the roll itself is not served yet; refused before any
+        // write
+        if let Some(r) = tpr {
             return Err(r);
         }
         // nv-stx ruling (a): the ID comes only from the agent's entropy
