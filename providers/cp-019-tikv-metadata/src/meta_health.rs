@@ -5,9 +5,21 @@
 //!
 //! - **What.** Five read-only PD HTTP routes, all on one PD endpoint so the view is one member's picture:
 //!   [`HEALTH`] (each member's name, client URLs and health), [`STORES`] (each store's id, address and state; `up` is
-//!   state `Up`), [`REPLICATE`] (`max-replicas`) and [`DOWN_PEER`] / [`MISS_PEER`] (their `count`). The vendored
+//!   state `Up` with a heartbeat since the store last started, [`heartbeat_since_start`]), [`REPLICATE`]
+//!   (`max-replicas`) and [`DOWN_PEER`] / [`MISS_PEER`] (their `count`). The vendored
 //!   client-rust exposes no public PD read (its `pd` module is crate-private), and `max-replicas` and the region
-//!   checks exist only on PD's HTTP API, so every value comes from there. Only `GET` is ever sent.
+//!   checks exist only on PD's HTTP API, so every value comes from there. The read sends only `GET`.
+//! - **Roll** (OQ-D0-17 (B) slice 3; SEAM-19 §3.19 steps (3) and (6); [`run_roll`]). The broker's member-roll call
+//!   (`BrokerCall::MetaRoll`) is the only writer here, and it writes only PD's scheduling state, never a record: a
+//!   store's drain adds PD's [`EVICT_LEADER`] scheduler for it (`POST` [`SCHEDULERS`]), its resume removes the store
+//!   from that scheduler (`DELETE`), and a PD member's drain transfers PD's leadership to the healthy member first by
+//!   name when, and only when, the member is the leader (`POST` [`LEADER`]`/transfer/<name>`). Each action reads before
+//!   it writes, so it is idempotent and a replay is safe; then the member's state is read ([`LEADER`], the scheduler's
+//!   [`EVICT_LIST`] and the store's `leader_count`). Same link, bounds and failure rules as the read. A hold (pilot
+//!   review HIGH-2) first takes or renews the cluster's one roll lease for the request's holder
+//!   (`crate::meta_roll_lease`, a TiKV record, not PD), then counts the other rolls' evidence: the stores other than
+//!   this member PD's evict-leader scheduler lists, plus 1 when another holder's live lease refused it. A resume
+//!   releases the holder's lease after the scheduler. A hold with no lease wired is an error (fail closed).
 //! - **How.** HTTP/1.0 with `Connection: close` (PD then answers without chunking and closes), over the same link the
 //!   TiKV client uses ([`MetaLink`]): mutual TLS 1.3 on aws-lc-rs with the meta-plane CA, client chain and key read
 //!   from their files at each read (as the TiKV client reads them by path), or plaintext only when every PD endpoint is
@@ -28,7 +40,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{NvStxError, err, md};
-use nv_stx_metadata::broker::{self, MetaHealth, PdMember, TikvStore};
+use nv_stx_metadata::broker::{
+    self, MetaHealth, MetaRollRequest, PdMember, RollAction, RollMember, RollState, TikvStore,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -36,6 +50,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::client::{MetaLink, MetaTls, all_loopback};
+use crate::meta_roll_lease::RollLease;
 
 /// PD's members and their health.
 pub const HEALTH: &str = "/pd/api/v1/health";
@@ -47,6 +62,16 @@ pub const REPLICATE: &str = "/pd/api/v1/config/replicate";
 pub const DOWN_PEER: &str = "/pd/api/v1/regions/check/down-peer";
 /// The regions missing a peer.
 pub const MISS_PEER: &str = "/pd/api/v1/regions/check/miss-peer";
+/// PD's leader member (roll); `POST {LEADER}/transfer/<name>` moves the leadership.
+pub const LEADER: &str = "/pd/api/v1/leader";
+/// PD's running schedulers (roll); `POST` adds one, `DELETE {SCHEDULERS}/<name>-<store>` removes a store from one.
+pub const SCHEDULERS: &str = "/pd/api/v1/schedulers";
+/// The evict-leader scheduler's stores (roll).
+pub const EVICT_LIST: &str = "/pd/api/v1/scheduler-config/evict-leader-scheduler/list";
+/// One store's row (roll): `{STORE}/<id>`.
+pub const STORE: &str = "/pd/api/v1/store";
+/// PD's evict-leader scheduler's name.
+pub const EVICT_LEADER: &str = "evict-leader-scheduler";
 
 /// The whole read's budget: under storage's 1 s broker call bound, so this read ends (and is refused `MD_DEADLINE`)
 /// before the call bound cancels it.
@@ -65,13 +90,35 @@ pub trait MetaHealthSource: Send + Sync {
     /// # Errors
     /// As [`MetaHealthReader::read`].
     fn read_by(&self, deadline: Instant) -> Result<MetaHealth, NvStxError>;
+
+    /// The member-roll call (OQ-D0-17 (B) slice 3, module docs "Roll"): `req`'s action executed by `deadline`, then
+    /// the member's state read after it (blocking).
+    ///
+    /// # Errors
+    /// As [`MetaHealthReader::roll`]; a source that does not roll is `ERR_FEATURE_DISABLED`.
+    fn roll_by(&self, req: &MetaRollRequest, deadline: Instant) -> Result<RollState, NvStxError> {
+        let _ = (req, deadline);
+        Err(code(err::ERR_FEATURE_DISABLED))
+    }
 }
 
-/// The PD reader over CP-019's own link: the PD endpoints and the meta-plane link the TiKV client was built with.
-#[derive(Clone, Debug)]
+/// The PD reader over CP-019's own link: the PD endpoints and the meta-plane link the TiKV client was built with, and
+/// the cluster roll lease the roll call's hold and resume use.
+#[derive(Clone)]
 pub struct MetaHealthReader {
     endpoints: Vec<String>,
     link: MetaLink,
+    lease: Option<Arc<dyn RollLease>>,
+}
+
+impl std::fmt::Debug for MetaHealthReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetaHealthReader")
+            .field("endpoints", &self.endpoints)
+            .field("link", &self.link)
+            .field("lease", &self.lease.is_some())
+            .finish()
+    }
 }
 
 fn code(c: nv_stx_errors::ErrorCode) -> NvStxError {
@@ -82,7 +129,18 @@ impl MetaHealthReader {
     /// A reader of `endpoints` (each `ip:port`, the TiKV client's PD endpoints) over `link`.
     #[must_use]
     pub fn new(endpoints: Vec<String>, link: MetaLink) -> Self {
-        Self { endpoints, link }
+        Self {
+            endpoints,
+            link,
+            lease: None,
+        }
+    }
+
+    /// The same reader whose roll call holds and releases `lease` (module docs, "Roll").
+    #[must_use]
+    pub fn with_lease(mut self, lease: Arc<dyn RollLease>) -> Self {
+        self.lease = Some(lease);
+        self
     }
 
     /// The view from the first endpoint that answers all five routes by `deadline` (module docs).
@@ -91,36 +149,72 @@ impl MetaHealthReader {
     /// `ERR_UNSUPPORTED` for a plaintext link to a non-loopback PD, `ERR_INTERNAL` when the credential cannot be
     /// read, `MD_DEADLINE` when the deadline passed, `MD_QUORUM_UNAVAILABLE` for every other failure.
     pub fn read(&self, deadline: Instant) -> Result<MetaHealth, NvStxError> {
-        let tls = match &self.link {
-            MetaLink::Mtls(t) => Some(tls_config(t).map_err(|why| {
+        let tls = self.tls()?;
+        self.first_endpoint(deadline, "view", |ep| {
+            read_view(|path: &str| http(ep, "GET", path, None, tls.clone(), deadline))
+        })
+    }
+
+    /// The member-roll call from the first endpoint that completes it by `deadline` (module docs, "Roll"). Every
+    /// action reads before it writes, so running it again on the next endpoint is safe.
+    ///
+    /// # Errors
+    /// As [`Self::read`].
+    pub fn roll(&self, req: &MetaRollRequest, deadline: Instant) -> Result<RollState, NvStxError> {
+        let tls = self.tls()?;
+        self.first_endpoint(deadline, "roll", |ep| {
+            run_roll(
+                |method: &str, path: &str, body: Option<&str>| {
+                    http(ep, method, path, body, tls.clone(), deadline)
+                },
+                self.lease.as_deref(),
+                deadline,
+                req,
+            )
+        })
+    }
+
+    /// The link's TLS client: `None` only for a plaintext link to loopback PD endpoints.
+    fn tls(&self) -> Result<Option<Arc<ClientConfig>>, NvStxError> {
+        match &self.link {
+            MetaLink::Mtls(t) => Ok(Some(tls_config(t).map_err(|why| {
                 tracing::error!(reason = %why, "cp019.meta_health: the meta-plane credential could not be read");
                 code(err::ERR_INTERNAL)
-            })?),
+            })?)),
             // SEAM-03 INV-MD-01: no TLS only to a PD on this host (operator ruling q40)
-            MetaLink::LoopbackPlaintext if all_loopback(&self.endpoints) => None,
+            MetaLink::LoopbackPlaintext if all_loopback(&self.endpoints) => Ok(None),
             MetaLink::LoopbackPlaintext => {
                 tracing::error!(
                     "cp019.meta_health: a plaintext read of a non-loopback PD is refused"
                 );
-                return Err(code(err::ERR_UNSUPPORTED));
+                Err(code(err::ERR_UNSUPPORTED))
             }
-        };
+        }
+    }
+
+    /// `f`'s result from the first endpoint where it succeeds by `deadline`; the deadline passed is `MD_DEADLINE`,
+    /// every endpoint failing `MD_QUORUM_UNAVAILABLE`.
+    fn first_endpoint<T>(
+        &self,
+        deadline: Instant,
+        what: &str,
+        mut f: impl FnMut(&str) -> Result<T, String>,
+    ) -> Result<T, NvStxError> {
         let mut last = String::from("no PD endpoint");
         for ep in &self.endpoints {
             if Instant::now() >= deadline {
                 break;
             }
-            let get = |path: &str| http_get(ep, path, tls.clone(), deadline);
-            match read_view(get) {
+            match f(ep) {
                 Ok(v) => return Ok(v),
                 Err(why) => {
-                    tracing::warn!(endpoint = %ep, reason = %why, "cp019.meta_health: a PD endpoint gave no view");
+                    tracing::warn!(endpoint = %ep, what, reason = %why, "cp019.meta_health: a PD endpoint gave no answer");
                     last = why;
                 }
             }
         }
         if Instant::now() >= deadline {
-            tracing::warn!(reason = %last, "cp019.meta_health: no view within the read's budget");
+            tracing::warn!(what, reason = %last, "cp019.meta_health: no answer within the budget");
             return Err(code(md::MD_DEADLINE));
         }
         Err(code(md::MD_QUORUM_UNAVAILABLE))
@@ -130,6 +224,10 @@ impl MetaHealthReader {
 impl MetaHealthSource for MetaHealthReader {
     fn read_by(&self, deadline: Instant) -> Result<MetaHealth, NvStxError> {
         self.read(deadline)
+    }
+
+    fn roll_by(&self, req: &MetaRollRequest, deadline: Instant) -> Result<RollState, NvStxError> {
+        self.roll(req, deadline)
     }
 }
 
@@ -193,10 +291,12 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
         .ok_or_else(|| "the read's deadline passed".to_owned())
 }
 
-/// One `GET path` of `endpoint` by `deadline`: the body of a whole 200 answer.
-fn http_get(
+/// One `method path` of `endpoint` by `deadline`, with a JSON `body` when given: the body of a whole 200 answer.
+fn http(
     endpoint: &str,
+    method: &str,
     path: &str,
+    body: Option<&str>,
     tls: Option<Arc<ClientConfig>>,
     deadline: Instant,
 ) -> Result<String, String> {
@@ -209,9 +309,16 @@ fn http_get(
     sock.set_read_timeout(Some(left))
         .and_then(|()| sock.set_write_timeout(Some(left)))
         .map_err(|e| format!("socket timeouts: {e}"))?;
-    let request = format!(
-        "GET {path} HTTP/1.0\r\nHost: {endpoint}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    );
+    let request = match body {
+        None => format!(
+            "{method} {path} HTTP/1.0\r\nHost: {endpoint}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        ),
+        Some(b) => format!(
+            "{method} {path} HTTP/1.0\r\nHost: {endpoint}\r\nAccept: application/json\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        ),
+    };
     let raw = match tls {
         Some(cfg) => {
             let conn = ClientConnection::new(cfg, ServerName::IpAddress(addr.ip().into()))
@@ -330,8 +437,9 @@ pub fn parse_health(body: &str) -> Result<Vec<PdMember>, String> {
         .collect()
 }
 
-/// [`STORES`]: `{count, stores: [{store: {id, address, state_name, ...}, status: {...}}]}`; PD writes `"stores": null`
-/// when it lists none.
+/// [`STORES`]: `{count, stores: [{store: {id, address, state_name, ...}, status: {start_ts, last_heartbeat_ts, ...}}]}`;
+/// PD writes `"stores": null` when it lists none. A store is `up` when PD's state is `Up` and it heartbeated since it
+/// last started ([`heartbeat_since_start`]).
 ///
 /// # Errors
 /// Not JSON of that shape.
@@ -355,10 +463,84 @@ pub fn parse_stores(body: &str) -> Result<Vec<TikvStore>, String> {
                 up: text(
                     s.get("state_name").ok_or("a store has no state_name")?,
                     "state_name",
-                )? == "Up",
+                )? == "Up"
+                    && r.get("status").is_some_and(heartbeat_since_start),
             })
         })
         .collect()
+}
+
+/// Whether a store's PD `status` shows a heartbeat after the store last started: `last_heartbeat_ts` in a later second
+/// than `start_ts`. PD keeps a store `Up` until its last heartbeat is 20 s old, and a store started again registers its
+/// new `start_ts` before its first heartbeat (about 10 s later), so in between PD shows `Up` for a store it has not
+/// heard from since its restart (oqd017b run 8: `start_ts` 09:43:11Z, last heartbeat 09:43:10.43 until 09:43:21.36;
+/// run 5: such a store turned `Disconnected` 3 s after it read `Up`). Either time missing or not RFC 3339 is `false`
+/// (fail closed). Only PD's two times are compared, never this node's clock.
+#[must_use]
+pub fn heartbeat_since_start(status: &Value) -> bool {
+    let at = |k: &str| status.get(k).and_then(Value::as_str).and_then(rfc3339_secs);
+    matches!((at("last_heartbeat_ts"), at("start_ts")), (Some(hb), Some(start)) if hb > start)
+}
+
+/// The Unix seconds of an RFC 3339 time as PD writes it (`2026-11-20T09:43:11Z`, `...11.123456789Z` or
+/// `...11+08:00`); the fraction is dropped. `None` for anything else.
+fn rfc3339_secs(t: &str) -> Option<i64> {
+    let b = t.as_bytes();
+    let num = |r: std::ops::Range<usize>| num_in(t, r);
+    if b.len() < 20
+        || b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || !matches!(b.get(10), Some(b'T' | b't'))
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    // the fraction, then the offset
+    let mut rest = t.get(19..)?;
+    if let Some(f) = rest.strip_prefix('.') {
+        let n = f.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 {
+            return None;
+        }
+        rest = f.get(n..)?;
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        o if o.len() == 6 && o.as_bytes().get(3) == Some(&b':') => {
+            let sign = match o.as_bytes().first() {
+                Some(b'+') => 1,
+                Some(b'-') => -1,
+                _ => return None,
+            };
+            let (oh, om) = (num_in(o, 1..3)?, num_in(o, 4..6)?);
+            sign * (oh * 3600 + om * 60)
+        }
+        _ => return None,
+    };
+    // days from 1970-01-01 of the proleptic Gregorian date (H. Hinnant's days_from_civil)
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + s - offset)
+}
+
+/// The decimal digits of `s[r]`, or `None`.
+fn num_in(s: &str, r: std::ops::Range<usize>) -> Option<i64> {
+    let v = s.get(r)?;
+    v.bytes()
+        .all(|c| c.is_ascii_digit())
+        .then(|| v.parse().ok())
+        .flatten()
 }
 
 /// [`REPLICATE`]: `{"max-replicas": n, ...}`, `n` at least 1.
@@ -414,6 +596,233 @@ pub fn read_view(
     // SEAM-03 INV-MD-34: a view the broker's reader would refuse is no view
     broker::check_health(&view).map_err(|e| format!("the view is out of bounds: {}", e.why))?;
     Ok(view)
+}
+
+/// [`LEADER`]: PD's leader member, `{name, member_id, client_urls, ...}`.
+///
+/// # Errors
+/// Not JSON with a string `name`.
+pub fn parse_leader(body: &str) -> Result<String, String> {
+    text(
+        json(body)?.get("name").ok_or("PD leader has no name")?,
+        "PD leader name",
+    )
+}
+
+/// [`SCHEDULERS`]: a JSON array of the running schedulers' names; whether PD's evict-leader scheduler is one.
+///
+/// # Errors
+/// Not a JSON array of strings.
+pub fn parse_has_evict_leader(body: &str) -> Result<bool, String> {
+    let v = json(body)?;
+    let names = v.as_array().ok_or("PD schedulers is not an array")?;
+    let mut found = false;
+    for n in names {
+        found |= n.as_str().ok_or("a scheduler name is not a string")? == EVICT_LEADER;
+    }
+    Ok(found)
+}
+
+/// [`EVICT_LIST`]: `{"store-id-ranges": {"<store id>": [...], ...}, ...}`; whether `store` is listed.
+///
+/// # Errors
+/// Not JSON with a `store-id-ranges` object.
+pub fn parse_evict_lists(body: &str, store: u64) -> Result<bool, String> {
+    let v = json(body)?;
+    let ranges = v
+        .get("store-id-ranges")
+        .and_then(Value::as_object)
+        .ok_or("PD evict-leader config has no store-id-ranges object")?;
+    Ok(ranges.contains_key(&store.to_string()))
+}
+
+/// `/pd/api/v1/store/{id}`: `{store: {id, ...}, status: {leader_count, start_ts, ...}}`; the store's leader count and
+/// its start mark (`start_ts`, opaque, changing when the store starts again). The row's `store.id` must be the store
+/// asked for.
+///
+/// # Errors
+/// Not JSON of that shape, or another store's row.
+pub fn parse_store_status(body: &str, store: u64) -> Result<(u64, String), String> {
+    let v = json(body)?;
+    if v.get("store")
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_u64)
+        != Some(store)
+    {
+        return Err("PD store row is not the store asked for".into());
+    }
+    let status = v.get("status");
+    let leaders = status
+        .and_then(|s| s.get("leader_count"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "PD store status has no numeric leader_count".to_owned())?;
+    let started = status
+        .and_then(|s| s.get("start_ts"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "PD store status has no start_ts".to_owned())?;
+    Ok((leaders, started.to_owned()))
+}
+
+/// Whether `name` may stand in a PD route's path: 1..=256 bytes of ASCII letters, digits, `.`, `_` and `-`.
+fn path_safe(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= broker::HEALTH_TEXT_MAX
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether PD's evict-leader scheduler lists `store`: the scheduler list first, its config only when it runs.
+fn evicting(
+    call: &mut impl FnMut(&str, &str, Option<&str>) -> Result<String, String>,
+    store: u64,
+) -> Result<bool, String> {
+    if !parse_has_evict_leader(&call("GET", SCHEDULERS, None)?)? {
+        return Ok(false);
+    }
+    parse_evict_lists(&call("GET", EVICT_LIST, None)?, store)
+}
+
+/// [`EVICT_LIST`]: the store IDs its `store-id-ranges` object lists.
+///
+/// # Errors
+/// Not JSON with a `store-id-ranges` object, or a key that is not a store ID.
+pub fn parse_evict_stores(body: &str) -> Result<Vec<u64>, String> {
+    let v = json(body)?;
+    v.get("store-id-ranges")
+        .and_then(Value::as_object)
+        .ok_or("PD evict-leader config has no store-id-ranges object")?
+        .keys()
+        .map(|k| {
+            k.parse::<u64>()
+                .map_err(|_| "a PD evict-leader store key is not a store ID".to_owned())
+        })
+        .collect()
+}
+
+/// Every store PD's evict-leader scheduler lists (none when it does not run).
+fn evicted_stores(
+    call: &mut impl FnMut(&str, &str, Option<&str>) -> Result<String, String>,
+) -> Result<Vec<u64>, String> {
+    if !parse_has_evict_leader(&call("GET", SCHEDULERS, None)?)? {
+        return Ok(Vec::new());
+    }
+    parse_evict_stores(&call("GET", EVICT_LIST, None)?)
+}
+
+/// The member as a lease names it, for diagnosis.
+fn member_text(m: &RollMember) -> String {
+    match m {
+        RollMember::Store(id) => format!("store:{id}"),
+        RollMember::Pd(name) => format!("pd:{name}"),
+    }
+}
+
+/// The roll call over one source (module docs, "Roll"): `call(method, path, body)` answers a route's 200 body. The
+/// action reads before it writes (a store already evicted is not added again, one not evicted is not removed, a PD
+/// member that is not the leader transfers nothing), so it is idempotent; then the member's state is read and checked.
+/// A hold takes or renews `lease` for the request's holder first, then counts the other rolls' evidence; a resume
+/// releases the holder's lease after the scheduler (module docs, "Roll"); `deadline` bounds the lease calls.
+///
+/// # Errors
+/// A route did not answer or its body did not parse (naming the route), a PD member with no other healthy member to
+/// lead, a name not safe in a path, a hold with no `lease` or a failed lease call, or a state out of the broker's
+/// bounds.
+pub fn run_roll(
+    mut call: impl FnMut(&str, &str, Option<&str>) -> Result<String, String>,
+    lease: Option<&dyn RollLease>,
+    deadline: Instant,
+    req: &MetaRollRequest,
+) -> Result<RollState, String> {
+    let mut c =
+        |m: &str, p: &str, b: Option<&str>| call(m, p, b).map_err(|e| format!("{m} {p}: {e}"));
+    let (mut lease_held, mut other_rolls) = (false, 0u64);
+    if req.action == RollAction::Hold {
+        // this roll's evidence first (the lease), then the other rolls' (pilot review HIGH-2)
+        let lease =
+            lease.ok_or("no cluster roll lease is wired: the roll lease cannot be taken")?;
+        lease_held = lease.hold(&req.holder, &member_text(&req.member), deadline)?;
+        let own = match &req.member {
+            RollMember::Store(id) => Some(*id),
+            RollMember::Pd(_) => None,
+        };
+        let others = evicted_stores(&mut c)?
+            .into_iter()
+            .filter(|s| Some(*s) != own)
+            .count();
+        other_rolls = u64::try_from(others)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::from(!lease_held));
+    }
+    match (&req.action, &req.member) {
+        (RollAction::Read | RollAction::Hold, _) | (RollAction::Resume, RollMember::Pd(_)) => {}
+        (RollAction::Drain, RollMember::Store(id)) => {
+            if !evicting(&mut c, *id)? {
+                let body = format!("{{\"name\":\"{EVICT_LEADER}\",\"store_id\":{id}}}");
+                c("POST", SCHEDULERS, Some(&body))?;
+                tracing::info!(
+                    f.store_id = id,
+                    "cp019.meta_roll: evict-leader scheduler added for the store"
+                );
+            }
+        }
+        (RollAction::Resume, RollMember::Store(id)) => {
+            if evicting(&mut c, *id)? {
+                c("DELETE", &format!("{SCHEDULERS}/{EVICT_LEADER}-{id}"), None)?;
+                tracing::info!(
+                    f.store_id = id,
+                    "cp019.meta_roll: the store is removed from the evict-leader scheduler"
+                );
+            }
+        }
+        (RollAction::Drain, RollMember::Pd(name)) => {
+            let leader = parse_leader(&c("GET", LEADER, None)?)?;
+            if leader == *name {
+                let members = parse_health(&c("GET", HEALTH, None)?)?;
+                let mut others: Vec<&PdMember> = members
+                    .iter()
+                    .filter(|m| m.healthy && m.name != *name && path_safe(&m.name))
+                    .collect();
+                others.sort_by(|a, b| a.name.cmp(&b.name));
+                let next = others
+                    .first()
+                    .ok_or("no other healthy PD member to take the leadership")?;
+                c(
+                    "POST",
+                    &format!("{LEADER}/transfer/{}", next.name),
+                    Some(""),
+                )?;
+                tracing::info!(f.member = %name, f.next = %next.name, "cp019.meta_roll: PD leadership transfer submitted");
+            }
+        }
+    }
+    // the resume releases only this roll's lease, after its scheduler (another holder's lease is never touched)
+    if req.action == RollAction::Resume
+        && let Some(lease) = lease
+    {
+        lease.release(&req.holder, deadline)?;
+    }
+    let pd_leader = parse_leader(&c("GET", LEADER, None)?)?;
+    let (evicting_now, (leader_count, store_started)) = match &req.member {
+        RollMember::Store(id) => (
+            evicting(&mut c, *id)?,
+            parse_store_status(&c("GET", &format!("{STORE}/{id}"), None)?, *id)?,
+        ),
+        RollMember::Pd(_) => (false, (0, String::new())),
+    };
+    let state = RollState {
+        evicting: evicting_now,
+        leader_count,
+        pd_leader,
+        store_started,
+        lease_held,
+        other_rolls,
+    };
+    // SEAM-03 INV-MD-34: a state the broker's reader would refuse is no state
+    broker::check_roll(&state)
+        .map_err(|e| format!("the roll state is out of bounds: {}", e.why))?;
+    Ok(state)
 }
 
 #[cfg(test)]

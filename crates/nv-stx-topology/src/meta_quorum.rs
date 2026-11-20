@@ -15,6 +15,10 @@
 //!   `max-peer-down-duration`), so anything less is unsafe.
 //! - **Unknown.** No member at all, `max_replicas` 0, or not exactly one local member (for a PD target) or local store
 //!   (for a TiKV target): the member to restart cannot be named, so nothing can be judged.
+//! - **Another roll** (both targets). Unsafe while [`MetaQuorumView::other_rolls`] counts any evidence of another roll in
+//!   progress anywhere in the cluster (another store under PD's evict-leader scheduler, another holder's roll lease):
+//!   PD keeps a restarting store `Up` for a while and down-peer counts lag, so the health fields alone cannot see a
+//!   member another roll is restarting right now. One member at a time (SEAM-19 §3.19).
 
 /// Which metadata member a roll would restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +60,8 @@ pub struct MetaQuorumView {
     pub down_peer_regions: u64,
     /// How many regions miss a peer.
     pub miss_peer_regions: u64,
+    /// The evidence of other rolls in progress in the cluster (module docs, "Another roll"); 0 when none was found.
+    pub other_rolls: u64,
 }
 
 /// The verdict on one member's restart (SEAM-11 §3.15 `Verdict`).
@@ -92,6 +98,14 @@ pub fn meta_roll_verdict(target: MetaRollTarget, view: &MetaQuorumView) -> Verdi
     let n = count(view.members.iter().map(|_| true));
     if n == 0 {
         return Verdict::Unknown("PD lists no member".into());
+    }
+    // one member at a time: another roll's restart may not show in PD's health yet
+    if view.other_rolls > 0 {
+        return Verdict::Unsafe(format!(
+            "{} other roll(s) in progress in the cluster (another store under PD's evict-leader scheduler or \
+             another roll's lease): one member at a time",
+            view.other_rolls
+        ));
     }
     match target {
         MetaRollTarget::Pd => {
