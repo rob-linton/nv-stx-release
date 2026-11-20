@@ -275,6 +275,35 @@ fn s419_t5_usage_sums_the_shards_and_the_deltas_in_one_snapshot() {
     assert!(!u.complete());
 }
 
+/// M32 (SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta), condition (5)). ALLOW: a counted bucket
+/// (coverage SINCE_CREATE) whose usage is a folded shard 0 (100), a growth row (+30) and metered decrements as NEGATIVE
+/// rows (-60, -20) reports the signed sum 50, counted and complete. DENY: once the COMPLETE sum is below zero (another
+/// negative row, -51) the bucket reads uncounted (`counted: false`, the coverage partial), adding nothing to the sums
+/// and never a negative or an exact 0; the other bucket stays counted.
+#[test]
+fn m32_negative_delta_rows_sum_signed_and_a_complete_sum_below_zero_reads_uncounted() {
+    use crate::bucket_admin::tests::plant_delta;
+    let mem = owned();
+    with_principal(&mem, 0x16);
+    with_bucket_in(&mem, NS, 0x30, b"signed", 0x16, true);
+    with_shard(&mem, NS, 0x30, 0, 100, 0, COVERAGE_SINCE_CREATE);
+    plant_delta(&mem, NS, 0x30, 0x61, 30);
+    plant_delta(&mem, NS, 0x30, 0x62, -60);
+    plant_delta(&mem, NS, 0x30, 0x63, -20);
+    with_bucket_in(&mem, NS, 0x31, b"other", 0x16, true);
+    plant_delta(&mem, NS, 0x31, 0x64, 7);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (2, 0));
+    assert_eq!((u.committed, u.reserved), (57, 0));
+    assert!(u.complete());
+    plant_delta(&mem, NS, 0x30, 0x65, -51);
+    let u = usage_of(&mem, actor()).unwrap();
+    assert_eq!((u.buckets, u.uncounted_buckets), (2, 1));
+    assert_eq!(u.committed, 7, "the negative bucket adds nothing");
+    assert!(!u.complete());
+    assert_eq!((u.owners[0].committed, u.owners[0].counted), (7, false));
+}
+
 /// S4.19 PR-A (nv-stx8 condition (d)): a bucket whose shards sum below zero is corruption: refused for that bucket
 /// (uncounted), never clamped to 0 and never subtracted from the namespace's sums. ALLOW: the other bucket is counted.
 #[test]

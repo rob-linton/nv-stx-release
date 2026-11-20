@@ -3,20 +3,26 @@
 //! storage's background fold) and CP-019 (`/usage`, the limits write's fold, DeleteBucket).
 //!
 //! A bucket's usage of one dimension is Σ UsageCounterShard `0x61` `committed` + Σ UsageDelta `delta`, both read in ONE
-//! transaction (C1):
-//! - A read-only reader reads both at the transaction's snapshot ([`snapshot_sum`]).
+//! transaction (C1). (M32, SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta)) A row is a growth
+//! (> 0) or a metered decrement (< 0), so every sum here is a signed `i128`, and a sum of part of a bucket's rows (a
+//! read that hit its page bound or stopped early) is NOT a bound of the whole in either direction:
+//! - A read-only reader reads both at the transaction's snapshot ([`snapshot_sum`]); so does a metered decrement's
+//!   unlocked pre-check, which trusts only a COMPLETE read (owner condition 8).
 //! - A writer whose write depends on the sum (a decrement's clamp, the limited path's check and write) reads the shards
 //!   locked first, then the deltas locked by key ([`locked_sum`]): a fold that committed before those locks has deleted
 //!   the rows it folded (they read absent) and its shard 0 carries them, so nothing is counted twice; a fold cannot
-//!   commit while the locks are held. A delta inserted after the transaction's snapshot is not seen: the sum is then
-//!   low (a decrement under-frees, within SEAM-21 INV-ADM-03's coverage-drop rule), never high.
+//!   commit while the locks are held. A growth inserted after the transaction's snapshot is not seen: the sum is then
+//!   low (a decrement under-frees, within SEAM-21 INV-ADM-03's coverage-drop rule); a decrement row inserted after it
+//!   is not seen either (the sum is then high by it; the bucket's total still carries both rows).
 //! - The fold ([`fold_in`]) moves rows into shard 0 in one transaction: shard 0 read locked (created when absent),
 //!   `committed += Σ`, every folded row deleted. A reader sees either the rows or the folded shard, never both, and a
 //!   fold that fails before its commit changes nothing (crash-safe).
 //!
 //! Bounds (C4, constants, never tunables): a reader reads at most [`DELTA_READ_PAGES`] pages of [`DELTA_PAGE`] rows per
 //! bucket; one fold transaction folds at most [`FOLD_PAGE`] rows, inside SEAM-03 §3.8's 256 mutations with the other
-//! writes of the transaction it shares (a limits write, a DeleteBucket).
+//! writes of the transaction it shares (a limits write, a DeleteBucket). A read past the bound is incomplete
+//! ([`DeltaSum::complete`] false): `/usage` reports the bucket uncounted, and a metered decrement never takes its fast
+//! path on it.
 
 use nv_stx_errors::{NvStxError, md};
 use nv_stx_types::id::BucketId;
@@ -30,7 +36,8 @@ use crate::records::usage_delta::UsageDelta;
 /// Rows one delta read page holds: [`MAX_SCAN_READ`].
 pub const DELTA_PAGE: u32 = MAX_SCAN_READ;
 /// Pages one reader reads for one bucket (C4): at most 16 × 256 = 4,096 rows. A bucket with more unfolded rows is read
-/// short ([`DeltaSum::complete`] false): a usage report shows it uncounted, a sum-dependent writer takes the rows read.
+/// short ([`DeltaSum::complete`] false): a usage report shows it uncounted, a sum-dependent writer takes the rows read
+/// (a partial, signed sum: neither a lower nor an upper bound of the whole).
 pub const DELTA_READ_PAGES: usize = 16;
 /// Rows one fold transaction folds: 128, so the fold's writes (the rows' deletes and shard 0) stay inside SEAM-03 §3.8's
 /// 256 mutations beside the writes of the transaction it may share.
@@ -39,11 +46,12 @@ pub const FOLD_PAGE: u32 = 128;
 /// One bucket's deltas of one dimension as a read found them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeltaSum {
-    /// Σ `delta` of the rows read (each > 0).
-    pub sum: u64,
+    /// Σ `delta` of the rows read, signed (M32: a row is a growth or a metered decrement).
+    pub sum: i128,
     /// Rows read (present rows of the dimension).
     pub rows: usize,
-    /// Every row of the bucket's range was read (no page bound hit, no early stop).
+    /// Every row of the bucket's range was read (no page bound hit, no early stop). Only a complete sum is the bucket's;
+    /// a partial one is neither a lower nor an upper bound of it (signed rows).
     pub complete: bool,
 }
 
@@ -52,26 +60,26 @@ pub struct DeltaSum {
 pub struct Folded {
     /// Delta rows folded (deleted).
     pub rows: usize,
-    /// Bytes they held, now on shard 0.
-    pub bytes: u64,
+    /// Σ of the bytes they held, signed (growth and decrements), now on shard 0.
+    pub bytes: i128,
 }
 
 fn overflow() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
 
-fn add(sum: u64, d: i64) -> Result<u64, MdError> {
-    // a stored delta is > 0 (the body's rule): u64 from it never fails for a row that decoded
-    sum.checked_add(u64::try_from(d).map_err(|_| overflow())?)
-        .ok_or_else(overflow)
+fn add(sum: i128, d: i64) -> Result<i128, MdError> {
+    // SEAM-21 INV-ADM-03: SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta): a row is signed and
+    // summed signed; an i128 holds any count of i64 rows a store can hold, the check is a guard only
+    sum.checked_add(i128::from(d)).ok_or_else(overflow)
 }
 
-/// Σ of `bucket`'s `dimension` deltas at `txn`'s snapshot (unlocked): for a transaction that writes nothing, whose
-/// shard reads are at the same snapshot (C1).
+/// Σ of `bucket`'s `dimension` deltas at `txn`'s snapshot (unlocked), every page up to the bound: for a transaction
+/// that writes nothing, or (M32) a metered decrement's pre-check, whose shard reads are at the same snapshot (C1).
 ///
 /// # Errors
 /// The scan's (the store's class, `MD_VALUE_MALFORMED` / `MD_OWNERSHIP_MISMATCH` for a row that does not decode);
-/// `MD_VALUE_MALFORMED` for a sum past `u64`.
+/// `MD_VALUE_MALFORMED` for a sum past `i128`.
 pub async fn snapshot_sum<T: GuardedTxn>(
     txn: &mut T,
     bucket: &BucketId,
@@ -140,11 +148,12 @@ pub async fn locked_page<T: GuardedTxn>(
 }
 
 /// Σ of `bucket`'s `dimension` deltas read LOCKED ([`locked_page`]), for a writer that read the bucket's shards locked
-/// first. With `enough`, the read stops after the page whose rows bring the sum to it (none at all for `Some(0)`), so a
-/// decrement locks no more pages than it needs; at most [`DELTA_READ_PAGES`] pages.
+/// first. With `enough`, the read stops after the page whose rows bring the running sum to it (none at all for
+/// `Some(0)`), so a decrement locks no more pages than it needs; a running sum below it reads on, until the range ends
+/// or [`DELTA_READ_PAGES`] pages. (M32) Rows are signed: an early stop's sum is partial, not a bound of the whole.
 ///
 /// # Errors
-/// As [`locked_page`]; `MD_VALUE_MALFORMED` for a sum past `u64`.
+/// As [`locked_page`]; `MD_VALUE_MALFORMED` for a sum past `i128`.
 pub async fn locked_sum<T: GuardedTxn>(
     txn: &mut T,
     bucket: &BucketId,
@@ -154,7 +163,7 @@ pub async fn locked_sum<T: GuardedTxn>(
     let mut out = DeltaSum::default();
     let mut after = None;
     for _ in 0..DELTA_READ_PAGES {
-        if enough.is_some_and(|e| out.sum >= e) {
+        if enough.is_some_and(|e| out.sum >= i128::from(e)) {
             return Ok(out);
         }
         let (rows, last, ended) = locked_page(txn, bucket, dimension, after, DELTA_PAGE).await?;
@@ -222,10 +231,10 @@ pub async fn fold_in<T: GuardedTxn>(
         },
         |z| z.record.clone(),
     );
-    body.committed = body
-        .committed
-        .checked_add(i64::try_from(out.bytes).map_err(|_| overflow())?)
-        .ok_or_else(overflow)?;
+    // SEAM-21 INV-ADM-03: (M32) a negative row folds like a positive one, no special case: shard 0 += the signed Σ
+    // (shard 0 may go below zero, as a decrement on it already could), summed in i128 and stored only if it fits i64
+    body.committed = i64::try_from(i128::from(body.committed).saturating_add(out.bytes))
+        .map_err(|_| overflow())?;
     txn.put_if_revision(&zero_key, &body, zero.as_ref().map(|z| z.revision))?;
     Ok(out)
 }
@@ -253,4 +262,29 @@ pub async fn fold_bucket_in<T: GuardedTxn>(
         .filter(|k| k.dimension == dimension)
         .collect();
     fold_in(txn, bucket, dimension, &keys).await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// (M32, SEAM-21 owner ruling, nv-stx8, 21 Nov 2026) ALLOW: rows sum signed (growth and decrements), a total below
+    /// zero included. DENY: a sum past `i128` is `MD_VALUE_MALFORMED`, never wrapped.
+    #[test]
+    fn rows_sum_signed_and_an_overflow_is_refused() {
+        let s = [60i64, -100, 15, -i64::MAX]
+            .into_iter()
+            .try_fold(0i128, add)
+            .unwrap();
+        assert_eq!(s, 60 - 100 + 15 - i128::from(i64::MAX));
+        assert_eq!(
+            add(i128::MAX, 1).unwrap_err().code(),
+            md::MD_VALUE_MALFORMED
+        );
+        assert_eq!(
+            add(i128::MIN, -1).unwrap_err().code(),
+            md::MD_VALUE_MALFORMED
+        );
+    }
 }

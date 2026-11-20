@@ -205,8 +205,8 @@ async fn level_of<T: BucketAdminTxn>(
         Err(e) => return Err(e),
     };
     if !deltas.complete {
-        // C4: more unfolded deltas than one read takes: the rows read are a lower bound (every delta is > 0), never
-        // reported as exact
+        // C4: more unfolded deltas than one read takes: (M32) the rows read are signed, so their partial sum is neither
+        // a lower nor an upper bound of the bucket's usage; reported uncounted, never as exact
         tracing::warn!(
             rows = deltas.rows,
             "md.usage: a bucket holds more unfolded usage deltas than one read takes; reported uncounted"
@@ -215,7 +215,7 @@ async fn level_of<T: BucketAdminTxn>(
             .clone()
             .map(|(_, v)| i128::from(v.record.committed))
             .sum::<i128>()
-            .saturating_add(i128::from(deltas.sum))
+            .saturating_add(deltas.sum)
             .max(0);
         let reserved = shards
             .clone()
@@ -226,11 +226,26 @@ async fn level_of<T: BucketAdminTxn>(
             counted: false,
         }));
     }
-    // SEAM-21 INV-ADM-03: (nv-stx8 condition (d)) a sum below zero is corruption: refused, never clamped
+    // SEAM-21 INV-ADM-43: SEAM-21 owner ruling, nv-stx8, 21 Nov 2026 (M32, signed UsageDelta), condition (5): a
+    // COMPLETE sum below zero (a race of two frees of bytes never counted, now that a metered decrement may be a
+    // negative row) reads as uncounted (`counted: false`, adding nothing to the namespace's sums), with one WARN for
+    // this bucket in this pass (one `level_of` per bucket per tally): never a negative or silently exact number
+    let total = shards
+        .clone()
+        .map(|(_, v)| i128::from(v.record.committed))
+        .sum::<i128>()
+        .saturating_add(deltas.sum);
+    if total < 0 {
+        tracing::warn!(
+            rows = deltas.rows,
+            "md.usage: a bucket's complete usage sums below zero; reported uncounted"
+        );
+        return Ok(None);
+    }
     let sum = match sum_usage(shards.clone().map(|(_, v)| &v.record), deltas.sum) {
         Ok(s) => s,
         Err(_) => {
-            tracing::error!("md.usage: a bucket's usage shards sum below zero; reported uncounted");
+            tracing::error!("md.usage: a bucket's usage counters overflow; reported uncounted");
             return Ok(None);
         }
     };
