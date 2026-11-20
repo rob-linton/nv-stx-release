@@ -688,3 +688,7 @@ fn s58w_a_time_limited_binding_seals_only_on_qualified_time_inside_its_window() 
         Ok(SystemAnswer::Concealed)
     );
 }
+
+// (S3.6 slice 2) The tenant user create end to end, over this store and these System bindings
+#[path = "tenant_user_tests.rs"]
+mod tenant_user;

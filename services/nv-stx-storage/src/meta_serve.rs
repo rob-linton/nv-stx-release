@@ -219,6 +219,38 @@ async fn bench_barrier(
     }
 }
 
+/// S6.23 MAJOR-B (`crate::exec::held_keys`): a `ResolveRead` that answers not found (`ERR_CONCEALED_NOT_FOUND`) answers
+/// the retryable `MD_AUTHORITY_UNAVAILABLE` (S3 503, the same refusal as the read barrier's) when the key is held by
+/// this node (its own held set, `crate::exec::held_keys::not_found_held`). Every other answer passes.
+#[cfg(feature = "data-path")]
+pub(crate) fn held_not_found(
+    bench: Option<&crate::exec::bench_ack::BenchAck>,
+    method: u16,
+    body: &[u8],
+    served: Result<Zeroizing<Vec<u8>>, ServeMetaError>,
+) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
+    let Err(ServeMetaError::Failed(e)) = &served else {
+        return served;
+    };
+    if method != nv_stx_cp_019_tikv_metadata::lb_adapter::method::RESOLVE_READ
+        || e.code() != err::ERR_CONCEALED_NOT_FOUND
+    {
+        return served;
+    }
+    let (Some(b), Ok(r)) = (
+        bench,
+        nv_stx_metadata::lb_adapter::wire::decode_resolve_read(body),
+    ) else {
+        return served;
+    };
+    if crate::exec::held_keys::not_found_held(&b.held, &r.ctx.scope, r.bucket.as_bytes(), &r.key) {
+        return Err(ServeMetaError::Failed(
+            crate::exec::held_keys::held_refusal(),
+        ));
+    }
+    served
+}
+
 impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
     /// A host over `ports`, driven on `rt` (the process runtime; never called from one of its own worker threads). Since
     /// S4.20 slice 1 the bed's start builds its adapter first (`with_meter`) and uses [`Self::from_adapter`]; the
@@ -393,7 +425,14 @@ where
             {
                 return Ok(Err(e));
             }
-            tokio::time::timeout(bound, self.serve_c2(peer, method, body)).await
+            tokio::time::timeout(bound, async {
+                let served = self.serve_c2(peer, method, body).await;
+                // S6.23 MAJOR-B: a not-found read of a key a member may still hold answers retryable instead
+                #[cfg(feature = "data-path")]
+                let served = held_not_found(self.bench(), method, body, served);
+                served
+            })
+            .await
         });
         served_outcome(served, method, bound)
     }
@@ -428,7 +467,14 @@ where
                 done(served_outcome(Ok(Err(e)), method, bound));
                 return;
             }
-            let served = tokio::time::timeout(bound, self.serve_c2(&peer, method, &body)).await;
+            let served = tokio::time::timeout(bound, async {
+                let served = self.serve_c2(&peer, method, &body).await;
+                // S6.23 MAJOR-B: a not-found read of a key a member may still hold answers retryable instead
+                #[cfg(feature = "data-path")]
+                let served = held_not_found(self.bench(), method, &body, served);
+                served
+            })
+            .await;
             done(served_outcome(served, method, bound));
         });
     }
@@ -480,11 +526,14 @@ where
         let bound = crate::broker::bound_for(body);
         // S6.25 (q77): a search reads published heads, so it waits for every publication answered before it, as LIST
         // and ResolveRead do (BENCH CEILING ONLY; this thread is the connection's own, never a runtime worker)
+        // OQ-D0-17 (B) slice 1: the meta-health read reads PD's view, no published head, so it never waits on the barrier
         #[cfg(feature = "data-path")]
-        if let Err(code) = search_barrier(
-            self.bench.get().map(|b| &**b),
-            self.replayed.get().map(|r| &**r),
-        ) {
+        if !crate::broker::is_meta_health(body)
+            && let Err(code) = search_barrier(
+                self.bench.get().map(|b| &**b),
+                self.replayed.get().map(|r| &**r),
+            )
+        {
             return crate::broker::refusal(code);
         }
         let served = self.rt.block_on(async {

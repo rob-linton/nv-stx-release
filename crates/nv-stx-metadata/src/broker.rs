@@ -17,6 +17,13 @@
 //!   both are over the hits the caller may read (S4.2 slice f, SEAM-03 INV-MD-29) in the whole query, on every page. A
 //!   search with an index filter (S4.2 (d) `content_type`, S4.2 (h) `size_range`, never both) is answered through that
 //!   built-in index, and its page carries the index watermark.
+//! - **Meta health** (OQ-D0-17 (B) slice 1; SEAM-19 §3.19 step (2)): one more read-only call, [`BrokerCall::MetaHealth`],
+//!   that carries no principal, no scope and no key or namespace input, only the optional trace. It reads no record:
+//!   CP-019 answers it from PD with its own meta-plane credential ([`MetaHealth`]: PD's members and whether each is
+//!   healthy, the TiKV stores and whether each is Up, `max-replicas`, and the down-peer and miss-peer region counts),
+//!   so the agent, which holds no meta-plane identity (SEAM-13 INV-ID-25), can judge a TiKV or PD member roll. Its
+//!   answer is a [`MetaHealth`] or a refusal ([`decode_health_answer`]); a scoped request's decoder refuses it, and the
+//!   scoped operations' pairing refuses a [`MetaHealth`] answer.
 //!
 //! Decode is strict (exact ID lengths, no zero ID, presence explicit, bounds checked) and encode runs the same checks,
 //! so a writer cannot send what a reader refuses. Every failure is a [`BrokerReject`] (`ERR_MALFORMED_MESSAGE`). The
@@ -62,6 +69,14 @@ pub const FACET_NAME_MAX: usize = 64;
 pub const FACET_VALUES_MAX: usize = 100;
 /// The longest facet value: a stored `content_type` is at most 1 KiB (§3.6.11).
 pub const FACET_VALUE_MAX: usize = 1024;
+/// The most PD members one meta-health answer lists (at least one).
+pub const HEALTH_MEMBERS_MAX: usize = 64;
+/// The most client URLs one PD member lists (at least one).
+pub const HEALTH_MEMBER_URLS_MAX: usize = 8;
+/// The most TiKV stores one meta-health answer lists.
+pub const HEALTH_STORES_MAX: usize = 1024;
+/// The longest PD member name, client URL or TiKV store address.
+pub const HEALTH_TEXT_MAX: usize = 256;
 
 /// A refused broker message: malformed, out of bounds or of an unknown shape. Rendered as `ERR_MALFORMED_MESSAGE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +150,59 @@ impl core::fmt::Debug for BrokerRequest {
             .field("op", &self.op)
             .finish()
     }
+}
+
+/// One call on the broker socket: a scoped request, or the scope-free meta-health read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrokerCall {
+    /// A request of one principal in one selected namespace ([`BrokerOp`]).
+    Scoped(Box<BrokerRequest>),
+    /// The meta-health read (OQ-D0-17 (B) slice 1): no principal, no scope, no key or namespace input.
+    MetaHealth(MetaHealthRequest),
+}
+
+/// The meta-health read: only the calling span's trace. CP-019 answers it from PD, never from a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MetaHealthRequest {
+    /// The W3C trace context bytes of the calling span, when there is one (SEAM-18 `TraceContext` v1).
+    pub trace: Option<[u8; 32]>,
+}
+
+/// One PD member as PD reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdMember {
+    /// The member's name (1..=256 bytes, unique in the answer).
+    pub name: String,
+    /// The member's advertised client URLs (1..=8, each 1..=256 bytes), as PD lists them.
+    pub client_urls: Vec<String>,
+    /// Whether PD reports the member healthy.
+    pub healthy: bool,
+}
+
+/// One TiKV store as PD reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TikvStore {
+    /// The store ID (≥ 1, unique in the answer).
+    pub id: u64,
+    /// The store's advertised address (1..=256 bytes, `host:port`).
+    pub address: String,
+    /// Whether PD reports the store's state as `Up`.
+    pub up: bool,
+}
+
+/// The meta-health answer: PD's own view of the metadata cluster, read by CP-019 at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaHealth {
+    /// Every PD member (1..=64).
+    pub members: Vec<PdMember>,
+    /// Every TiKV store PD lists (0..=1,024; a tombstone is not listed).
+    pub stores: Vec<TikvStore>,
+    /// PD's replication `max-replicas` (≥ 1).
+    pub max_replicas: u64,
+    /// How many regions PD reports with a down peer.
+    pub down_peer_regions: u64,
+    /// How many regions PD reports missing a peer.
+    pub miss_peer_regions: u64,
 }
 
 /// The broker operations of v1.
@@ -361,6 +429,8 @@ pub enum BrokerAnswer {
     Indexes(IndexList),
     /// The counts of a [`BrokerOp::CountVersions`].
     Counts(VersionCounts),
+    /// The meta-health view of a [`BrokerCall::MetaHealth`].
+    Health(MetaHealth),
     /// A registered refusal (SEAM-20 code).
     Refused(ErrorCode),
 }
@@ -384,6 +454,49 @@ pub mod pb {
         pub list_indexes: Option<ListIndexes>,
         #[prost(message, optional, tag = "12")]
         pub count_versions: Option<CountVersions>,
+        #[prost(message, optional, tag = "13")]
+        pub meta_health: Option<MetaHealth>,
+    }
+
+    /// `MetaHealth` (the request operation; no field).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct MetaHealth {}
+
+    /// `MetaHealthAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct MetaHealthAnswer {
+        #[prost(message, repeated, tag = "1")]
+        pub members: Vec<PdMember>,
+        #[prost(message, repeated, tag = "2")]
+        pub stores: Vec<TikvStore>,
+        #[prost(uint64, tag = "3")]
+        pub max_replicas: u64,
+        #[prost(uint64, tag = "4")]
+        pub down_peer_regions: u64,
+        #[prost(uint64, tag = "5")]
+        pub miss_peer_regions: u64,
+    }
+
+    /// `PdMember`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PdMember {
+        #[prost(string, tag = "1")]
+        pub name: String,
+        #[prost(string, repeated, tag = "2")]
+        pub client_urls: Vec<String>,
+        #[prost(bool, tag = "3")]
+        pub healthy: bool,
+    }
+
+    /// `TikvStore`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct TikvStore {
+        #[prost(uint64, tag = "1")]
+        pub id: u64,
+        #[prost(string, tag = "2")]
+        pub address: String,
+        #[prost(bool, tag = "3")]
+        pub up: bool,
     }
 
     /// `ListIndexes`.
@@ -454,6 +567,8 @@ pub mod pb {
         pub indexes: Option<IndexList>,
         #[prost(message, optional, tag = "4")]
         pub counts: Option<VersionCounts>,
+        #[prost(message, optional, tag = "5")]
+        pub health: Option<MetaHealthAnswer>,
     }
 
     /// `IndexList`.
@@ -676,6 +791,67 @@ fn check_index_list(l: &IndexList) -> Result<(), BrokerReject> {
     Ok(())
 }
 
+fn health_text(s: &str, why: &'static str) -> Result<(), BrokerReject> {
+    if s.is_empty() || s.len() > HEALTH_TEXT_MAX {
+        return Err(reject(why));
+    }
+    Ok(())
+}
+
+/// A meta-health answer's own bounds: 1..=64 members, each named once (1..=256 bytes) with 1..=8 client URLs of
+/// 1..=256 bytes; at most 1,024 stores, each ID ≥ 1 and listed once, each address 1..=256 bytes; `max_replicas` ≥ 1.
+/// CP-019 runs it on the view it read from PD before answering, so a view the reader would refuse is never sent.
+///
+/// # Errors
+/// A [`BrokerReject`] naming the bound broken.
+pub fn check_health(h: &MetaHealth) -> Result<(), BrokerReject> {
+    // SEAM-03 INV-MD-34: a view that names no member, or a member or store twice, is no view (never read as a default)
+    if h.members.is_empty() || h.members.len() > HEALTH_MEMBERS_MAX {
+        return Err(reject("members is not 1..=64 entries"));
+    }
+    for (i, m) in h.members.iter().enumerate() {
+        health_text(&m.name, "member name is not 1..=256 bytes")?;
+        if h.members.iter().take(i).any(|o| o.name == m.name) {
+            return Err(reject("member named twice"));
+        }
+        if m.client_urls.is_empty() || m.client_urls.len() > HEALTH_MEMBER_URLS_MAX {
+            return Err(reject("member client_urls is not 1..=8 entries"));
+        }
+        for u in &m.client_urls {
+            health_text(u, "member client URL is not 1..=256 bytes")?;
+        }
+    }
+    if h.stores.len() > HEALTH_STORES_MAX {
+        return Err(reject("more than 1,024 stores"));
+    }
+    for (i, s) in h.stores.iter().enumerate() {
+        if s.id == 0 {
+            return Err(reject("store id is 0"));
+        }
+        if h.stores.iter().take(i).any(|o| o.id == s.id) {
+            return Err(reject("store listed twice"));
+        }
+        health_text(&s.address, "store address is not 1..=256 bytes")?;
+    }
+    if h.max_replicas == 0 {
+        return Err(reject("max_replicas is 0"));
+    }
+    Ok(())
+}
+
+/// [`decode_answer`] for a [`BrokerCall::MetaHealth`]: a meta-health view or a refusal, never another kind.
+///
+/// # Errors
+/// A [`BrokerReject`] for anything but one well-formed meta-health answer.
+pub fn decode_health_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
+    match decode_answer(bytes)? {
+        a @ (BrokerAnswer::Health(_) | BrokerAnswer::Refused(_)) => Ok(a),
+        BrokerAnswer::Page(_) | BrokerAnswer::Indexes(_) | BrokerAnswer::Counts(_) => Err(reject(
+            "the answer is not of the requested operation's kind",
+        )),
+    }
+}
+
 /// Whether answer `a` is of the kind `op` asks for and fits it: for a search, a page that fits it
 /// ([`check_answer_for`]); for a list of indexes, an index list. A refusal always fits.
 ///
@@ -691,10 +867,16 @@ pub fn check_answer_op(op: &BrokerOp, a: &BrokerAnswer) -> Result<(), BrokerReje
         (BrokerOp::CountVersions(_), BrokerAnswer::Counts(_)) => {
             Err(reject("the counts are not of the requested bucket"))
         }
-        (BrokerOp::ListIndexes(_), BrokerAnswer::Page(_) | BrokerAnswer::Counts(_))
-        | (BrokerOp::CountVersions(_), BrokerAnswer::Page(_) | BrokerAnswer::Indexes(_)) => Err(
-            reject("the answer is not of the requested operation's kind"),
-        ),
+        (
+            BrokerOp::ListIndexes(_),
+            BrokerAnswer::Page(_) | BrokerAnswer::Counts(_) | BrokerAnswer::Health(_),
+        )
+        | (
+            BrokerOp::CountVersions(_),
+            BrokerAnswer::Page(_) | BrokerAnswer::Indexes(_) | BrokerAnswer::Health(_),
+        ) => Err(reject(
+            "the answer is not of the requested operation's kind",
+        )),
     }
 }
 
@@ -723,7 +905,7 @@ pub fn check_answer_for(s: &SearchKeyPrefix, a: &BrokerAnswer) -> Result<(), Bro
     let p = match a {
         BrokerAnswer::Page(p) => p,
         BrokerAnswer::Refused(_) => return Ok(()),
-        BrokerAnswer::Indexes(_) | BrokerAnswer::Counts(_) => {
+        BrokerAnswer::Indexes(_) | BrokerAnswer::Counts(_) | BrokerAnswer::Health(_) => {
             return Err(reject(
                 "the answer is not of the requested operation's kind",
             ));
@@ -805,6 +987,7 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
         search,
         list_indexes,
         count_versions,
+        meta_health: None,
     };
     let bytes = w.encode_to_vec();
     if bytes.len() > REQUEST_MAX as usize {
@@ -813,15 +996,62 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
     Ok(bytes)
 }
 
-/// Decodes a request: prost, then the strict conversion and the shape check, before any read.
+/// Encodes the meta-health read: its operation and, when set, the trace; no principal, scope or other operation.
+#[must_use]
+pub fn encode_meta_health_request(r: &MetaHealthRequest) -> Vec<u8> {
+    pb::BrokerRequest {
+        trace: r.trace.map(|t| t.to_vec()).unwrap_or_default(),
+        meta_health: Some(pb::MetaHealth {}),
+        ..pb::BrokerRequest::default()
+    }
+    .encode_to_vec()
+}
+
+fn trace_of(t: &[u8]) -> Result<Option<[u8; 32]>, BrokerReject> {
+    match t.len() {
+        0 => Ok(None),
+        32 => {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(t);
+            Ok(Some(a))
+        }
+        _ => Err(reject("trace is not 32 bytes")),
+    }
+}
+
+/// Decodes a scoped request ([`decode_call`]); the meta-health read is refused here, since it carries no scope.
 ///
 /// # Errors
-/// A [`BrokerReject`] for anything but one well-formed v1 request.
+/// A [`BrokerReject`] for anything but one well-formed v1 scoped request.
 pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
+    match decode_call(bytes)? {
+        BrokerCall::Scoped(r) => Ok(*r),
+        BrokerCall::MetaHealth(_) => Err(reject("meta_health is not a scoped request")),
+    }
+}
+
+/// Decodes one call: prost, then the strict conversion and the shape check, before any read. A `meta_health` call
+/// carries no principal, tenant, namespace or other operation; every other call is a scoped request.
+///
+/// # Errors
+/// A [`BrokerReject`] for anything but one well-formed v1 call.
+pub fn decode_call(bytes: &[u8]) -> Result<BrokerCall, BrokerReject> {
     if bytes.len() > REQUEST_MAX as usize {
         return Err(reject("request over its bound"));
     }
     let w = pb::BrokerRequest::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
+    if w.meta_health.is_some() {
+        // SEAM-03 INV-MD-34: exactly one operation; the meta-health read takes no scope input, so none may be sent
+        if w.search.is_some() || w.list_indexes.is_some() || w.count_versions.is_some() {
+            return Err(reject("more than one operation"));
+        }
+        if !(w.principal.is_empty() && w.tenant.is_empty() && w.namespace.is_empty()) {
+            return Err(reject("meta_health carries a principal or a scope"));
+        }
+        return Ok(BrokerCall::MetaHealth(MetaHealthRequest {
+            trace: trace_of(&w.trace)?,
+        }));
+    }
     let principal = id(
         &w.principal,
         PrincipalId::from_bytes,
@@ -839,20 +1069,12 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
             "namespace is not a 16-byte non-zero id",
         )?,
     };
-    let trace = match w.trace.len() {
-        0 => None,
-        32 => {
-            let mut t = [0u8; 32];
-            t.copy_from_slice(&w.trace);
-            Some(t)
-        }
-        _ => return Err(reject("trace is not 32 bytes")),
-    };
+    let trace = trace_of(&w.trace)?;
     // SEAM-03 INV-MD-34: exactly one operation, never a guess between two
     let s = match (w.search, w.list_indexes, w.count_versions) {
         (Some(s), None, None) => s,
         (None, Some(l), None) => {
-            return Ok(BrokerRequest {
+            return Ok(BrokerCall::Scoped(Box::new(BrokerRequest {
                 principal,
                 scope,
                 trace,
@@ -863,10 +1085,10 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
                         "bucket_id is not a 16-byte non-zero id",
                     )?,
                 }),
-            });
+            })));
         }
         (None, None, Some(c)) => {
-            return Ok(BrokerRequest {
+            return Ok(BrokerCall::Scoped(Box::new(BrokerRequest {
                 principal,
                 scope,
                 trace,
@@ -877,7 +1099,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
                         "bucket_id is not a 16-byte non-zero id",
                     )?,
                 }),
-            });
+            })));
         }
         (None, None, None) => return Err(reject("no operation")),
         _ => return Err(reject("more than one operation")),
@@ -912,12 +1134,12 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
         }),
     };
     check_search(&search)?;
-    Ok(BrokerRequest {
+    Ok(BrokerCall::Scoped(Box::new(BrokerRequest {
         principal,
         scope,
         trace,
         op: BrokerOp::Search(search),
-    })
+    })))
 }
 
 /// Encodes an answer after its shape check.
@@ -969,6 +1191,7 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                 refused: 0,
                 indexes: None,
                 counts: None,
+                health: None,
             }
         }
         BrokerAnswer::Counts(n) => {
@@ -985,6 +1208,36 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                     versions: n.versions,
                     delete_markers: n.delete_markers,
                 }),
+                health: None,
+            }
+        }
+        BrokerAnswer::Health(h) => {
+            check_health(h)?;
+            pb::BrokerAnswer {
+                health: Some(pb::MetaHealthAnswer {
+                    members: h
+                        .members
+                        .iter()
+                        .map(|m| pb::PdMember {
+                            name: m.name.clone(),
+                            client_urls: m.client_urls.clone(),
+                            healthy: m.healthy,
+                        })
+                        .collect(),
+                    stores: h
+                        .stores
+                        .iter()
+                        .map(|s| pb::TikvStore {
+                            id: s.id,
+                            address: s.address.clone(),
+                            up: s.up,
+                        })
+                        .collect(),
+                    max_replicas: h.max_replicas,
+                    down_peer_regions: h.down_peer_regions,
+                    miss_peer_regions: h.miss_peer_regions,
+                }),
+                ..pb::BrokerAnswer::default()
             }
         }
         BrokerAnswer::Indexes(l) => {
@@ -1009,6 +1262,7 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                         .collect(),
                 }),
                 counts: None,
+                health: None,
             }
         }
         BrokerAnswer::Refused(c) => pb::BrokerAnswer {
@@ -1016,6 +1270,7 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
             refused: c.get(),
             indexes: None,
             counts: None,
+            health: None,
         },
     };
     let bytes = w.encode_to_vec();
@@ -1025,7 +1280,7 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
     Ok(bytes)
 }
 
-/// Decodes an answer: exactly one of a page, an index list or a registered refusal code.
+/// Decodes an answer: exactly one of a page, an index list, counts, a meta-health view or a registered refusal code.
 ///
 /// # Errors
 /// A [`BrokerReject`] for anything else.
@@ -1034,6 +1289,42 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
         return Err(reject("answer over its bound"));
     }
     let w = pb::BrokerAnswer::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
+    if let Some(h) = w.health {
+        if w.page.is_some() || w.indexes.is_some() || w.counts.is_some() || w.refused != 0 {
+            return Err(reject(
+                "not exactly one of page, indexes, counts, health and refused",
+            ));
+        }
+        // bounded before any entry is converted
+        if h.members.len() > HEALTH_MEMBERS_MAX || h.stores.len() > HEALTH_STORES_MAX {
+            return Err(reject("more members or stores than the bound"));
+        }
+        let health = MetaHealth {
+            members: h
+                .members
+                .into_iter()
+                .map(|m| PdMember {
+                    name: m.name,
+                    client_urls: m.client_urls,
+                    healthy: m.healthy,
+                })
+                .collect(),
+            stores: h
+                .stores
+                .into_iter()
+                .map(|s| TikvStore {
+                    id: s.id,
+                    address: s.address,
+                    up: s.up,
+                })
+                .collect(),
+            max_replicas: h.max_replicas,
+            down_peer_regions: h.down_peer_regions,
+            miss_peer_regions: h.miss_peer_regions,
+        };
+        check_health(&health)?;
+        return Ok(BrokerAnswer::Health(health));
+    }
     match (w.page, w.indexes, w.counts, w.refused) {
         (None, None, Some(n), 0) => {
             if n.snapshot_ts == 0 {

@@ -228,6 +228,18 @@ fn a_version_count_gets_the_long_bound_and_nothing_else_does() {
     );
     assert_eq!(bound_for(b"\x0a\x01"), CALL_BOUND);
     assert!(CALL_BOUND < COUNT_CALL_BOUND);
+    // OQ-D0-17 (B) slice 1: the meta-health read takes the short bound, which CP-019's own read budget fits under, and
+    // only it skips the search barrier
+    let health = nv_stx_metadata::broker::encode_meta_health_request(
+        &nv_stx_metadata::broker::MetaHealthRequest::default(),
+    );
+    assert_eq!(bound_for(&health), CALL_BOUND);
+    assert!(nv_stx_cp_019_tikv_metadata::meta_health::READ_BUDGET < CALL_BOUND);
+    assert!(is_meta_health(&health));
+    assert!(!is_meta_health(&req(BrokerOp::ListIndexes(ListIndexes {
+        bucket
+    }))));
+    assert!(!is_meta_health(b"\x0a\x01"));
     // the agent's COUNT_CALL_TIMEOUT (9 s, checked there against its own HEAD_TIMEOUT)
     assert!(COUNT_CALL_BOUND < std::time::Duration::from_secs(9));
 }

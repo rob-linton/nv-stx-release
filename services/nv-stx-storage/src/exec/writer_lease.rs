@@ -586,6 +586,11 @@ impl WriterLease {
         self.node
     }
 
+    /// S6.23 MAJOR-B: this process's instance ID (its lease row's `instance`; the HeldKeyMarker writer).
+    pub(crate) fn instance(&self) -> [u8; 16] {
+        self.instance
+    }
+
     /// Whether this process may ack a one-sync write now: always when not `required`; otherwise only while its own
     /// generation's lease runs at least [`ACK_MARGIN`] past now, on this node's clock, and never once lost. One clock
     /// read and atomic loads: no lock, no I/O.

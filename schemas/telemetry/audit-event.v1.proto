@@ -287,6 +287,7 @@ message AuditDetails {
     // 458753 (0x00070001) mgt.session.bootstrap_consumed: slot held for SEAM-14's MgtBootstrapConsumed, to be imported
     // from schemas/telemetry/auz-audit-details.v1.proto when SEAM-14 publishes it (owed). Until then such an event
     // carries no details, or a member it cannot decode, which is kept as raw bytes.
+    AuzPrincipalCreated auz_principal_created = 65543;               // 0x00010007, SEAM-14 (S3.6 slice 2)
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
@@ -323,6 +324,7 @@ message AuditDetails {
     ExtTenantInstallationCreated ext_tenant_installation_created = 524301; // 0x0008000D, SEAM-16 (S2.7 task 3)
     ExtBindingEnabled ext_binding_enabled = 524302;                   // 0x0008000E, SEAM-16 (S2.7 task 3 slice 3)
     ExtBindingDisabled ext_binding_disabled = 524303;                 // 0x0008000F, SEAM-16 (S2.7 task 3 slice 3)
+    ExtBindingConfigUpdated ext_binding_config_updated = 524306;      // 0x00080012, SEAM-16 (S2.7 task 3 slice 4)
     ExtInstallationChange ext_installation_installed = 524305;        // 0x00080011, SEAM-16 (S2.7 3e B1)
     ExtJobFinished ext_job_finished = 524308;                         // 0x00080014, SEAM-16 (S3.7 task 4a)
     ExtHookDenied ext_hook_denied = 524309;                           // 0x00080015, SEAM-16 (S3.7 task 4b)
@@ -486,6 +488,16 @@ message MgtNamespaceLimitsUpdated {
   uint64 from_generation = 2;                   // the replaced generation (0: the namespace had none)
   uint64 to_generation = 3;                     // from_generation + 1
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
+}
+
+// auz.principal.created (S3.6 slice 2, EN-D2-07; the SEAM-14 owner's ruling Q3 of 20 November 2026): a tenant user and
+// its first S3 credential created by CP-019 in the create's own transaction (T1, the namespace the user joins). The
+// IDs and the access key ID only: never the secret, its hash or the sealed blob.
+message AuzPrincipalCreated {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 B: the new principal, never all zero
+  bytes credential_id = 3;                      // 16 B: its first credential, never all zero
+  string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
 }
 
 // mgt.system.ingress_group_updated (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
@@ -1212,6 +1224,19 @@ message ExtBindingDisabled {
   uint32 to_state = 5;                          // R22's EffectiveState code after: 3 DRAINING, 4 CANCELLING or 6 DISABLED
   uint64 binding_generation = 6;                // the binding's generation after, >= 1
   uint64 binding_set_generation = 7;            // the bucket's BindingSetGeneration after, >= 1
+}
+
+// ext.binding.config_updated (0x00080012, S2.7 task 3 slice 4): a bucket's plugin binding's settings changed in the CP-019
+// transaction that wrote them (or found unchanged, when the generations are unchanged and changed_count is 0). The bucket
+// is the envelope's target, never a details field. IDs, digest, generations and a count only (ruling R27): never a
+// value, a JSON Pointer or schema text.
+message ExtBindingConfigUpdated {
+  bytes binding_id = 1;                         // 16 B, the SEAM-02 BindingId, never all-zero
+  bytes installation_id = 2;                    // 16 B, the tenant installation it pins, never all-zero
+  bytes release_digest = 3;                     // 32 B, the release it pins, never all-zero
+  uint64 binding_generation = 4;                // the binding's generation after, >= 1
+  uint64 binding_set_generation = 5;            // the bucket's BindingSetGeneration after, >= 1
+  uint32 changed_count = 6;                     // the request's changes that changed a value, 0..=256 (0: none)
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

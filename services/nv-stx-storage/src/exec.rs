@@ -90,7 +90,7 @@ mod bench_ack_tests;
 #[cfg(feature = "data-path")]
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "data-path"))]
-mod bench_replay_tests;
+pub(crate) mod bench_replay_tests;
 // q87 MP2b: option (A)'s one-sync CompleteMultipartUpload (one carrier record under one fdatasync, answered before
 // its publication); data-path with the rest of option (A) (P3b-2 S4)
 #[cfg(feature = "data-path")]
@@ -98,11 +98,19 @@ pub(crate) mod complete_sync;
 #[cfg(feature = "data-path")]
 #[cfg(test)]
 mod complete_sync_tests;
-// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
-// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so (q150 P3-2) it answers one-sync only as
-// the ClusterMembership record's sole ack-capable member (`bench_ack::OneSyncFallback::of_membership`)
-#[cfg(feature = "bed-config-source")]
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync, over
+// CP-019's `bed_*_node_window` calls. S6.29-P4a: in a product build too: a product start whose membership-aware holder
+// count is more than one keeps its window (reads wait on the other nodes' rows); a single-holder one keeps none. q150
+// P3-2: a product node's one-sync is the ClusterMembership record's decision (`bench_ack::OneSyncFallback::of_membership`:
+// the sole ack-capable member only), so a node that keeps a window has another ack-capable member and writes two-sync
+#[cfg(feature = "data-path")]
 pub(crate) mod node_window;
+// S6.29-P4a: the product window's start, holders floor and fail-closed barrier
+#[cfg(all(test, feature = "data-path"))]
+mod node_window_product_tests;
+// S6.29-P4b: the product's cross-node fences on DeleteBucket and writer-lock changes: which start fences how
+#[cfg(all(test, feature = "data-path"))]
+mod fences_product_tests;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
@@ -121,6 +129,9 @@ mod writer_lease_tests;
 // S6.23 (the SEAM-03 owner's md.cleared_at gate): the one stamp-or-not decision of this process's DELETEs
 #[cfg(feature = "data-path")]
 pub(crate) mod cleared_at_gate;
+// S6.23 MAJOR-B: a returning node's held keys (per-key write gate, own not-found reads answered retryable)
+#[cfg(feature = "data-path")]
+pub(crate) mod held_keys;
 // S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; M9-1: in a product
 // build too, where (P3 slice 1) a node seeds the record from its catalog or adds itself, and (q150 P3-2) the record's
 // ack-capable members decide whether it answers one-sync
