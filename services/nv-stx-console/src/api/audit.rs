@@ -611,13 +611,46 @@ pub(crate) fn records(
     now_ms: u64,
     drafts: &[Draft],
 ) -> Result<Vec<Rec>, ErrorCode> {
+    chain(e, console_id, now_ms, drafts, None)
+}
+
+/// The C1 record of `d` (as [`record`]) for an operation that ran and failed with `code`: outcome `Failed` with that
+/// registered code's name, never `Succeeded` (S2.13: a bundle settled `failed`).
+pub(crate) fn record_failed(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now_ms: u64,
+    d: &Draft,
+    code: ErrorCode,
+) -> Result<Rec, ErrorCode> {
+    chain(e, console_id, now_ms, std::slice::from_ref(d), Some(code))?
+        .pop()
+        .ok_or(err::ERR_INTERNAL)
+}
+
+/// [`records`], each event's outcome `Failed` with `failed`'s name when given.
+fn chain(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now_ms: u64,
+    drafts: &[Draft],
+    failed: Option<ErrorCode>,
+) -> Result<Vec<Rec>, ErrorCode> {
     let occurred =
         i64::try_from(now_ms.saturating_mul(1_000_000)).map_err(|_| err::ERR_INTERNAL)?;
     let (mut index, mut prev) = e.c1_next();
     let mut out = Vec::with_capacity(drafts.len());
     for d in drafts {
         let event_id = draw_event_id().ok_or(err::ERR_INTERNAL)?;
-        let ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
+        let mut ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
+        if let Some(code) = failed {
+            let name = registry::lookup(code).ok_or(err::ERR_INTERNAL)?.name();
+            ev.outcome = Some(proto::AuditOutcome {
+                outcome: Some(Outcome::Failed(proto::Failed {
+                    error_code: name.into(),
+                })),
+            });
+        }
         let r = C1Record {
             index,
             prev,

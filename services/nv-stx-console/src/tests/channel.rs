@@ -4599,6 +4599,39 @@ fn dev_session_ops(b: &Bed, ds: &str) -> Vec<(u32, u32, Option<u64>, String)> {
         .unwrap()
 }
 
+/// The session's `con.dev_session.operation` records' outcomes, in C1 order: `(action, "succeeded" | "failed:<code>" |
+/// "other")`.
+fn dev_session_outcomes(b: &Bed, ds: &str) -> Vec<(u32, String)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    use nv_stx_telemetry::audit::proto::audit_outcome::Outcome;
+    let sid = nv_stx_types::id::DevSessionId::parse_text(ds)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    b.console
+        .store()
+        .read(|e| {
+            crate::store::tests::c1_view(e)
+                .into_iter()
+                .filter(|v| v.kind == "con.dev_session.operation")
+                .filter_map(|v| {
+                    let outcome = match v.event.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+                        Some(Outcome::Succeeded(_)) => "succeeded".to_owned(),
+                        Some(Outcome::Failed(f)) => format!("failed:{}", f.error_code),
+                        _ => "other".to_owned(),
+                    };
+                    match v.event.details.and_then(|x| x.details) {
+                        Some(Details::ConDevSessionOperation(d)) if d.session_id == sid => {
+                            Some((v.action, outcome))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
 /// S2.13 M1 (XO: MAJOR, secrets), DENY: the CT-TEL-04 canary scan runs at the settle, not only at the export. A card
 /// contribution carrying a secret-shaped string (an `nvx1` token in `platform.firmware`, printable ASCII the wire
 /// admits) makes the create answer the export's 422 `MGT_FIELD_INVALID` on `/document` without echoing the value; the
@@ -4687,6 +4720,14 @@ fn dev_bundles_create_refuses_a_secret_shaped_capture_with_the_export_422_and_st
                 (145, 6, Some(1), String::new())
             ]
         );
+        // the settle's record is outcome Failed with the settle's code, never Succeeded (XO: a false audit record)
+        assert_eq!(
+            dev_session_outcomes(&b, &ds),
+            vec![
+                (68, "succeeded".to_owned()),
+                (145, "failed:MGT_FIELD_INVALID".to_owned())
+            ]
+        );
     });
 }
 
@@ -4734,6 +4775,10 @@ fn dev_bundles_a_clean_capture_round_trips_byte_identical_through_create_get_and
         assert_eq!(
             dev_session_ops(&b, &ds),
             vec![(68, 6, Some(1), String::new()), (145, 6, Some(1), digest)]
+        );
+        assert_eq!(
+            dev_session_outcomes(&b, &ds),
+            vec![(68, "succeeded".to_owned()), (145, "succeeded".to_owned())]
         );
     });
 }

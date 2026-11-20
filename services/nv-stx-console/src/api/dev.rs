@@ -3968,7 +3968,8 @@ fn settle_bundle(
 ///    on `/document`, with no document stored.
 /// 5. The settle is a second transaction, written only while the record is still `requested`, with its own
 ///    `con.dev_session.operation` record (op 6 bundle, audit code 145 `dev.sessions.bundles.capture`): the bundle's
-///    seq, and its `bundle_digest` when it settled `captured` (none when `failed`, never a digest of refused bytes).
+///    seq, and its `bundle_digest` when it settled `captured`; a `failed` settle's record is outcome `Failed` with the
+///    settle's code and no digest (never a digest of refused bytes).
 ///    Not `tel.capture.created` (0x000C0004): that kind's details are a card core-dump capture's (XO ruling (A),
 ///    20 November 2026).
 #[allow(clippy::too_many_lines)]
@@ -4166,6 +4167,7 @@ pub(crate) async fn create_bundle(
         failure.get_or_insert((node.clone(), code));
     }
     let (next, refusal) = settle_bundle(rec, &cap, &got, failure);
+    let failed = refusal.as_ref().map(|(_, code)| *code);
     let c = Arc::clone(console);
     let stored = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
@@ -4176,17 +4178,39 @@ pub(crate) async fn create_bundle(
             {
                 Some(cur) if cur.state == BundleState::Requested => {
                     let v = bundle_detail(&next);
-                    // the settle's audit: op 6 with the digest of a captured document only
-                    let record = op_record(
-                        e,
-                        &c,
-                        now_ms(),
-                        who,
-                        &next.session,
-                        OP_BUNDLE_CAPTURE,
-                        Some(next.seq),
-                        next.bundle_digest.as_deref(),
-                    )?;
+                    // the settle's audit: op 6 with the digest of a captured document only; a `failed` settle is
+                    // outcome Failed with its code and no digest, never Succeeded
+                    let record = match failed {
+                        None => op_record(
+                            e,
+                            &c,
+                            now_ms(),
+                            who,
+                            &next.session,
+                            OP_BUNDLE_CAPTURE,
+                            Some(next.seq),
+                            next.bundle_digest.as_deref(),
+                        )?,
+                        Some(code) => {
+                            let id = DevSessionId::parse_text(&next.session)
+                                .map_err(|_| err::ERR_INTERNAL)?;
+                            let (action, op) = OP_BUNDLE_CAPTURE;
+                            audit::record_failed(
+                                e,
+                                c.store.console_id_bytes(),
+                                now_ms(),
+                                &audit::dev_operation(
+                                    who,
+                                    *id.as_bytes(),
+                                    action,
+                                    op,
+                                    Some(next.seq),
+                                    None,
+                                ),
+                                code,
+                            )?
+                        }
+                    };
                     Ok((vec![Rec::Bundle(next), record], v))
                 }
                 Some(cur) => Ok((Vec::new(), bundle_detail(cur))),
