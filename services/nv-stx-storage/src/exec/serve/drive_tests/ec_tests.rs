@@ -68,7 +68,19 @@ fn bed_sized(tag: &str, target: u64) -> Bed {
 
 /// [`bed_sized`] with `n` pools (S4.12b A2: 7 for a 5+2 layout).
 fn bed_of(tag: &str, n: u8, target: u64) -> Bed {
-    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    bed_from(tag, n, target, 0)
+}
+
+/// The segment-ID range of a bed whose test arms a CP-014 failpoint keyed by its segment: no other bed in this binary
+/// counts from here. Every other bed's IDs count from 0, so every S4.4 scrub test's source segment is the same ID. CP-014's
+/// failpoint registry is process-global, so under `cargo test` (one process) `s44_scrub_counts_..._eio`'s armed
+/// `pf.scrub.read_eio` fired in whichever scrub test read that ID first (the cp-014 race of arm-main-red 1c394f57243e).
+#[cfg(feature = "failpoints-pf")]
+const FAILPOINT_IDS: u64 = 0xF417 << 32;
+
+/// [`bed_of`] whose segment IDs count from `first`.
+fn bed_from(tag: &str, n: u8, target: u64, first: u64) -> Bed {
+    let ids = Arc::new(SegIds(AtomicU64::new(first)));
     let mut roots = Vec::new();
     let mut stores = Vec::new();
     let mut pools = Vec::new();
@@ -1081,6 +1093,138 @@ async fn concurrent(
     failed
 }
 
+/// The soft `RLIMIT_NOFILE` the fd-budget child runs under: a quarter of the arm builder's 1,024, the limit the test
+/// binary inherited when the arm main leg hit EMFILE.
+const FD_TEST_LIMIT: u64 = 256;
+
+/// Operator order (Rob, 19 November 2026: "artificially throttling because of a file handle limit is crazy"): the fd
+/// budget of a c32 load, measured. A child copy of this test binary runs under a soft `RLIMIT_NOFILE` of
+/// [`FD_TEST_LIMIT`] (nothing else in it opens files): 32 concurrent 4+2 PUTs on one six-pool bed, then 32 concurrent
+/// GETs of one object (relayed whole in slot mode, then into the engine's leases whole and by ranges). Every PUT and
+/// GET completes with no client-visible error, and the child reports its fd counts (the process at start, with the bed,
+/// and the peak of each phase, sampled every millisecond); the parent prints them to the test log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[allow(clippy::print_stderr)] // a measurement reports its figures to the test log (SEAM-01 §3.11)
+async fn fd_budget_c32_puts_and_gets_complete_under_a_low_nofile_limit() {
+    const CHILD: &str = "NV_STX_FD_BUDGET_CHILD";
+    const NAME: &str = "exec::serve::drive_tests::ec_tests::fd_budget_c32_puts_and_gets_complete_under_a_low_nofile_limit";
+    if std::env::var_os(CHILD).is_some() {
+        return fd_budget_child().await;
+    }
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -Sn {FD_TEST_LIMIT} && exec \"$0\" \"$@\""))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // `--nocapture` prints the test's name first, on the same line
+    let figures = stdout
+        .lines()
+        .find_map(|l| l.find("FD_BUDGET ").map(|at| &l[at..]))
+        .unwrap_or_default();
+    eprintln!("{figures}");
+    assert!(
+        out.status.success() && !figures.is_empty(),
+        "the c32 child failed under a soft limit of {FD_TEST_LIMIT}:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The child half of [`fd_budget_c32_puts_and_gets_complete_under_a_low_nofile_limit`].
+#[allow(clippy::print_stdout)] // the figures go to the parent on stdout (SEAM-01 §3.11)
+async fn fd_budget_child() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let count = || std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count().saturating_sub(1));
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    assert_eq!(
+        limit,
+        Some(FD_TEST_LIMIT),
+        "the child runs under the test limit"
+    );
+    let start = count();
+    let bed = Arc::new(bed("fd-budget"));
+    let with_bed = count();
+    // `bed` raised the soft limit to the hard one (`raise_nofile`, once per process): the load runs under the test
+    // limit again
+    let nofile = rustix::process::Resource::Nofile;
+    let hard = rustix::process::getrlimit(nofile).maximum;
+    rustix::process::setrlimit(
+        nofile,
+        rustix::process::Rlimit {
+            current: Some(FD_TEST_LIMIT),
+            maximum: hard,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rustix::process::getrlimit(nofile).current,
+        Some(FD_TEST_LIMIT),
+        "the c32 load runs under the test limit"
+    );
+    let peak = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (peak, stop) = (Arc::clone(&peak), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                peak.fetch_max(count(), Ordering::AcqRel);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        })
+    };
+    // 32 PUTs in flight
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..32u8 {
+        let bed = Arc::clone(&bed);
+        set.spawn(async move {
+            let body = small_body(0x40 + i);
+            let key = format!("fd-budget-{i}");
+            let (md, req) = put(&bed, key.as_bytes(), &body, true).await;
+            (md, req, body)
+        });
+    }
+    let mut objects = Vec::new();
+    while let Some(r) = set.join_next().await {
+        objects.push(r.expect("a PUT completes with no client-visible error"));
+    }
+    let put_peak = peak.swap(0, Ordering::AcqRel);
+    // 32 GETs in flight, each mode
+    let (md, req, body) = objects.swap_remove(0);
+    let body = Arc::new(body);
+    let engine = Arc::new(engine_as_storage(&bed, md));
+    let rs = SMALL / 4;
+    let ranges = [
+        None,
+        Some((rs - 3000, rs + 5000)),
+        Some((3 * rs - 777, SMALL)),
+    ];
+    let mut failed = Vec::new();
+    for slotted in [true, false] {
+        failed.extend(concurrent(&engine, &req, &bed.pools, &body, 32, slotted, &ranges).await);
+    }
+    let get_peak = peak.load(Ordering::Acquire);
+    stop.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    println!(
+        "FD_BUDGET limit={FD_TEST_LIMIT} start={start} with_bed={with_bed} put_c32_peak={put_peak} \
+         get_c32_peak={get_peak} gets_failed={}",
+        failed.len()
+    );
+    assert!(failed.is_empty(), "no GET failed: {failed:?}");
+    assert_eq!(
+        rustix::process::getrlimit(nofile).current,
+        Some(FD_TEST_LIMIT),
+        "nothing raised the limit during the load"
+    );
+    assert!(
+        put_peak.max(get_peak) < FD_TEST_LIMIT as usize,
+        "the c32 peaks stay under the limit"
+    );
+}
+
 /// S4.12 C6 (rehearsal 3: the c32 degraded GET pass answered 501 × 42, 503 × 4 and 124 connection resets, while the
 /// single oracle GET read back). ALLOW: a 16 MiB 4+2 object whose data member's pool has had its segment files
 /// truncated to 0 (the kit's drive fault; nothing heals it) reads back whole and exact under 32 GETs in flight, on a GET
@@ -1480,7 +1624,16 @@ pub(in crate::exec) async fn on_pools(bed: &Bed) -> Vec<Vec<RecordId>> {
 
 /// The product reclaimer's passes over `bed` (`Reclaimer::run_once`, each pool swept under its own READ and RECLAIM
 /// scopes as `spawn_reclaimer` builds them) until a pass retires and unlinks nothing; the segments unlinked.
-async fn reclaim_passes(bed: &Bed, md: &Mem, r: &crate::exec::reclaim::Reclaimer) -> usize {
+/// Boxed so the large inner future is not awaited by value in the tests (clippy `large_futures`, as #3184).
+fn reclaim_passes<'a>(
+    bed: &'a Bed,
+    md: &'a Mem,
+    r: &'a crate::exec::reclaim::Reclaimer,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + 'a>> {
+    Box::pin(reclaim_passes_inner(bed, md, r))
+}
+
+async fn reclaim_passes_inner(bed: &Bed, md: &Mem, r: &crate::exec::reclaim::Reclaimer) -> usize {
     let mut unlinked = 0;
     for _ in 0..4 {
         let run = r
@@ -2109,9 +2262,18 @@ struct MostlyDead {
 }
 
 async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> MostlyDead {
+    Box::pin(mostly_dead_from(tag, reclaim, 0)).await
+}
+
+/// [`mostly_dead`] over a bed whose segment IDs count from `first`.
+async fn mostly_dead_from(
+    tag: &str,
+    reclaim: &crate::exec::reclaim::Reclaimer,
+    first: u64,
+) -> MostlyDead {
     use crate::exec::audit_sealer::AuditSealer;
     use nv_stx_object_io::pipeline::delete::DeleteRequest;
-    let bed = bed(tag);
+    let bed = bed_from(tag, 6, 1 << 26, first);
     let md = Mem::default();
     seed_unversioned_bucket(&md);
     let bodies: Vec<Vec<u8>> = (0..5u8)
@@ -2394,7 +2556,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
         source,
         source_file,
     } = mostly_dead("s44-planner", &reclaim).await;
-    let passes = |n: usize| compaction_passes(&reclaim, &md, &bed, n);
+    let passes = |n: usize| Box::pin(compaction_passes(&reclaim, &md, &bed, n));
     let held = passes(4).await;
     assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
     assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
@@ -2480,7 +2642,7 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
     flip_record_byte(&m.source_file, &m.objects[3].1[0]);
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(
         control.compact_candidates >= 1,
         "CONTROL: proposed: {control:?}"
@@ -2515,7 +2677,7 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
         "ON: its segment is held"
     );
     reclaim.set_compaction(CompactionPolicy::default());
-    let after = compaction_passes(&reclaim, &m.md, &m.bed, 4).await;
+    let after = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 4)).await;
     assert_eq!(
         (after.compact_candidates, after.relocated_records),
         (0, 0),
@@ -2533,7 +2695,17 @@ async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothi
 /// and the reclaimer's candidates over one pass under the default policy after. Boxed (clippy `large_futures`: the
 /// bed's future is over 16 KiB).
 fn scrub_after<'a>(tag: &'a str, damage: impl FnOnce(&MostlyDead) + 'a) -> ScrubAfter<'a> {
-    Box::pin(scrub_after_unboxed(tag, damage))
+    Box::pin(scrub_after_unboxed(tag, 0, damage))
+}
+
+/// [`scrub_after`] over a bed whose segment IDs count from `first` (a failpoint test: [`FAILPOINT_IDS`]).
+#[cfg(feature = "failpoints-pf")]
+fn scrub_after_at<'a>(
+    tag: &'a str,
+    first: u64,
+    damage: impl FnOnce(&MostlyDead) + 'a,
+) -> ScrubAfter<'a> {
+    Box::pin(scrub_after_unboxed(tag, first, damage))
 }
 
 /// [`scrub_after`]'s boxed future: (corrupt records, counter, held, candidates).
@@ -2542,6 +2714,7 @@ type ScrubAfter<'a> =
 
 async fn scrub_after_unboxed(
     tag: &str,
+    first: u64,
     damage: impl FnOnce(&MostlyDead),
 ) -> (usize, u64, bool, usize) {
     use super::super::scrub::Scrubber;
@@ -2552,11 +2725,11 @@ async fn scrub_after_unboxed(
         burst_bytes: 0,
         ..CompactionPolicy::default()
     });
-    let m = mostly_dead(tag, &reclaim).await;
+    let m = Box::pin(mostly_dead_from(tag, &reclaim, first)).await;
     for (_, st) in m.bed.set.each() {
         st.seal_lanes_blocking(Duration::ZERO).unwrap();
     }
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(control.compact_candidates >= 1, "CONTROL: {control:?}");
     damage(&m);
     let on = Scrubber::new(1 << 30, CAP);
@@ -2570,7 +2743,7 @@ async fn scrub_after_unboxed(
         tokio::task::block_in_place(|| on.run_once(pools, &reclaim, std::time::Instant::now()));
     let held = reclaim.is_held(&m.source.segment_id);
     reclaim.set_compaction(CompactionPolicy::default());
-    let after = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let after = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     (
         run.corrupt,
         on.corrupt_total(),
@@ -2628,7 +2801,8 @@ async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durabl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
     use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
-    let got = Box::pin(scrub_after("s44-eio", |m| {
+    // its own segment IDs: the armed failpoint is keyed by the segment (FAILPOINT_IDS)
+    let got = Box::pin(scrub_after_at("s44-eio", FAILPOINT_IDS, |m| {
         failpoints::arm(m.source.segment_id, Failpoint::ScrubReadEio, 1);
     }))
     .await;
@@ -2641,23 +2815,65 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_payload_read_fails_eio() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s44_scrub_reports_nothing_for_a_segment_replaced_under_its_walk() {
     use nv_stx_cp_014_xfs_store::failpoints;
-    let (corrupt, total, held, _) = Box::pin(scrub_after("s44-m2", |m| {
-        flip_record_byte(&m.source_file, &m.objects[3].1[0]);
-        let path = m.source_file.clone();
-        failpoints::before_scrub_recheck(m.source.segment_id, move || {
-            let mut b = std::fs::read(&path).unwrap();
-            b[200] ^= 0x01;
-            let tmp = path.with_extension("new");
-            std::fs::write(&tmp, b).unwrap();
-            std::fs::rename(&tmp, &path).unwrap();
-        });
-    }))
-    .await;
+    // its own segment IDs: the re-check hook is keyed by the segment (FAILPOINT_IDS)
+    let (corrupt, total, held, _) =
+        Box::pin(scrub_after_at("s44-m2", FAILPOINT_IDS + (1 << 16), |m| {
+            flip_record_byte(&m.source_file, &m.objects[3].1[0]);
+            let path = m.source_file.clone();
+            failpoints::before_scrub_recheck(m.source.segment_id, move || {
+                let mut b = std::fs::read(&path).unwrap();
+                b[200] ^= 0x01;
+                let tmp = path.with_extension("new");
+                std::fs::write(&tmp, b).unwrap();
+                std::fs::rename(&tmp, &path).unwrap();
+            });
+        }))
+        .await;
     assert_eq!(
         (corrupt, total, held),
         (0, 0, false),
         "(corrupt, counter, held)"
     );
+}
+
+/// A failpoint armed for a failpoint test's source segment never fires in another scrub test's pass. Under `cargo test`
+/// (one process) every default bed's source segment is the same ID, so before [`FAILPOINT_IDS`] a pass over a default
+/// bed spent the EIO test's armed hit: (1, 1, true, 0) here, and the EIO test saw nothing.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_a_scrub_failpoint_armed_for_one_tests_segment_never_fires_in_another() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    use std::sync::{Arc, Mutex};
+    // A: a failpoint test's bed (its own slot in FAILPOINT_IDS, apart from the EIO and M2 tests')
+    let seg_a = Arc::new(Mutex::new([0u8; 16]));
+    let s = seg_a.clone();
+    let a = Box::pin(scrub_after_at(
+        "s44-iso-a",
+        FAILPOINT_IDS + (2 << 16),
+        move |m| {
+            *s.lock().unwrap() = m.source.segment_id;
+        },
+    ))
+    .await;
+    let seg_a = *seg_a.lock().unwrap();
+    // B: a default bed, scrubbed while A's EIO is armed
+    let seg_b = Arc::new(Mutex::new([0u8; 16]));
+    let s = seg_b.clone();
+    let b = Box::pin(scrub_after("s44-iso-b", move |m| {
+        *s.lock().unwrap() = m.source.segment_id;
+        failpoints::arm(seg_a, Failpoint::ScrubReadEio, 1);
+    }))
+    .await;
+    let left = failpoints::remaining(seg_a, Failpoint::ScrubReadEio);
+    failpoints::disarm(seg_a);
+    assert_ne!(
+        seg_a,
+        *seg_b.lock().unwrap(),
+        "A's source segment is its own"
+    );
+    assert_eq!((b.0, b.1, b.2), (0, 0, false), "B: nothing counted or held");
+    assert_eq!(b.3, a.3, "B: CP-017 still proposes its segment");
+    assert_eq!(left, 1, "A's armed hit is unspent");
 }
 
 /// S4.4 slice 3 (WP-D3-04 task 1): the reclaimer of a slice-3 test, with the repair queue and parity coder the product
@@ -3136,7 +3352,7 @@ async fn ct_ext_68_b_a_stale_compaction_proposal_switches_nothing() {
     });
     let m = mostly_dead("ct68-stale", &reclaim).await;
     // one pass retires the deletes' rows; the planner (burst 0) compacts nothing
-    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    let control = Box::pin(compaction_passes(&reclaim, &m.md, &m.bed, 1)).await;
     assert!(control.compact_candidates >= 1, "harness: {control:?}");
     assert_eq!(control.relocated_records, 0, "harness: {control:?}");
     let ctx = ctx();
@@ -5969,14 +6185,14 @@ async fn s412_b1_aborting_a_coded_upload_leaves_no_parity_record_and_no_descript
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     // as the exec Abort arm does after its commit (serve.rs)
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 1).await;
     assert_eq!(
         flipped,
         Some(6),
         "the committed part's 4 data and 2 parity rows retire"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(
         &after,
@@ -6108,14 +6324,14 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
     .expect("the DELETE commits");
     // the DELETE hands the upload gate its removed completion (`CompletionRemoved`: the version owns no record), and
     // the product passes stamp the upload `completed_ts`
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 2).await;
     assert_eq!(
         flipped,
         Some(11),
         "both parts' records retire: the coded part's 4 data and 2 parity, and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     gone(&after, &coded.records, "the deleted object's coded part");
     on_exactly(
@@ -7457,7 +7673,16 @@ async fn s412b_m3_a_scrub_context_deletes_nothing_whatever_the_reclaimer_flag() 
 }
 
 /// S4.12b R1d / R1d-2: one reclaimer pass with pool `lost` not open (every other pool's READ and relocation scopes).
-async fn pass_without(
+fn pass_without<'a>(
+    bed: &'a Bed,
+    md: &'a Mem,
+    reclaim: &'a crate::exec::reclaim::Reclaimer,
+    lost: Option<usize>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::exec::reclaim::ReclaimRun> + 'a>> {
+    Box::pin(pass_without_inner(bed, md, reclaim, lost))
+}
+
+async fn pass_without_inner(
     bed: &Bed,
     md: &Mem,
     reclaim: &crate::exec::reclaim::Reclaimer,
@@ -8485,7 +8710,16 @@ async fn s412b_r1i_the_derived_parity_header_is_byte_for_byte_the_one_the_put_wr
 }
 
 /// S4.12b R1i: [`r1h_pass`] over the store `store` (the bed's pools and scopes).
-async fn r1i_pass_on<S: EncodedStore>(
+fn r1i_pass_on<'a, S: EncodedStore>(
+    reclaim: &'a crate::exec::reclaim::Reclaimer,
+    bed: &'a Bed,
+    md: &'a Mem,
+    store: &'a S,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::exec::reclaim::ReclaimRun> + 'a>> {
+    Box::pin(r1i_pass_on_inner(reclaim, bed, md, store))
+}
+
+async fn r1i_pass_on_inner<S: EncodedStore>(
     reclaim: &crate::exec::reclaim::Reclaimer,
     bed: &Bed,
     md: &Mem,
@@ -9111,6 +9345,91 @@ async fn s412b_b_an_unwrap_refused_as_unavailable_is_unverifiable_never_scrub_ba
     opener.set(ScrubAnswer::Open);
     let run = pass_without(&bed, &md, &reclaim, None).await;
     assert_eq!((run.scrub_bad, queue.len()), (1, 1), "PRESERVE: {run:?}");
+}
+
+/// Arm main red, 19 November 2026 (XO MAJOR, the adversary panel's hypothesis), and the operator order of the same day
+/// (Rob: "artificially throttling because of a file handle limit is crazy"). CP-014's `pf.read.open_emfile` fails a
+/// HEALTHY sealed data member's segment open as the process's fd limit would (the arm builder's soft NOFILE was 1,024).
+/// - One hit: CP-014 closes its idle lanes and opens again inside the call, so nothing reaches the caller: the scrub
+///   pass finds nothing and a GET of member 2's bytes reads exact.
+/// - Two hits (the retry fails too): the scrub counts member 2 unverifiable, never `scrub_bad`, offers nothing and
+///   spends no open; a GET fails as a plain internal error (S3 500 `InternalError`, never a `SlowDown` throttle),
+///   rebuilding and offering nothing.
+/// - Either way no drive latches, the node's writes are never stopped, and once the fds free everything reads exact.
+#[cfg(feature = "failpoints-pf")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_b_a_member_read_failing_at_the_fd_limit_is_unverifiable_never_scrub_bad() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, req, enc) = sealed_stripe("sb-emfile", 0xD9).await;
+    let seg = decode_locator(&stripe_member(&md, 2).placements[0].locator)
+        .unwrap()
+        .segment_id;
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::Open);
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    let pass = |hits: u32, want: (usize, usize, usize, usize), what: &'static str| {
+        let (bed, md, reclaim, queue, opener) = (&bed, &md, &reclaim, &queue, &opener);
+        async move {
+            failpoints::arm(seg, Failpoint::ReadOpenEmfile, hits);
+            let run = pass_without(bed, md, reclaim, None).await;
+            let left = failpoints::remaining(seg, Failpoint::ReadOpenEmfile);
+            failpoints::disarm(seg);
+            assert_eq!(
+                left, 0,
+                "{what}: the scrub's read of member 2 spent every hit"
+            );
+            assert_eq!(
+                (
+                    run.scrub_bad,
+                    run.scrub_unverifiable,
+                    queue.len(),
+                    opener.calls()
+                ),
+                want,
+                "{what} (scrub_bad, unverifiable, queued, opens); writes stopped: {}; {run:?}",
+                bed.set.writes_stopped()
+            );
+            assert!(
+                !bed.set.writes_stopped(),
+                "{what}: an fd limit fails no drive"
+            );
+        }
+    };
+    Box::pin(pass(1, (0, 0, 0, 0), "one hit, absorbed inside the store")).await;
+    Box::pin(pass(2, (0, 1, 0, 0), "two hits, the retry failed too")).await;
+    Box::pin(pass(0, (0, 0, 0, 0), "the fds freed")).await;
+
+    let get = engine(&bed, rows_copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    let range = (2 * RS + 100, 2 * RS + 200);
+    for hits in [1, 2] {
+        failpoints::arm(seg, Failpoint::ReadOpenEmfile, hits);
+        let (got, e) = read(&get, &req, Some(range), scopes_without(&bed.pools, &[])).await;
+        let left = failpoints::remaining(seg, Failpoint::ReadOpenEmfile);
+        failpoints::disarm(seg);
+        assert_eq!(
+            left, 0,
+            "{hits} hit(s): the GET's read of member 2 spent every hit"
+        );
+        if hits == 1 {
+            assert!(e.is_none(), "one hit is absorbed: {e:?}");
+            assert_eq!(got, body()[range.0..range.1], "and the GET reads exact");
+        } else {
+            let e = e.expect("refused").into_error();
+            assert_eq!(e.code(), nv_stx_errors::err::ERR_INTERNAL, "{e:?}");
+            let s3 = nv_stx_errors::map::s3::to_s3(&e, nv_stx_errors::map::s3::S3Resource::Object);
+            assert_eq!(
+                (s3.code, s3.http),
+                ("InternalError", 500),
+                "never a throttle"
+            );
+        }
+        assert!(!bed.set.writes_stopped());
+    }
+    reads_exact(&get, &req, &body(), &bed.pools, &[]).await;
 }
 
 /// S4.12b part (b), nv-stx7's R2 (and condition 6): sealed data members 1 and 2 are corrupt and the KMS answers the
@@ -10254,14 +10573,14 @@ async fn s412b_b2_aborting_an_upload_with_multi_stripe_and_page_crossing_parts_l
     kept(&before, &live, "harness: the live 4+2 object");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 0x23).await;
     assert_eq!(
         flipped,
         Some(12),
         "the upload gate retires part 1's 8 data and 4 parity rows (part 2's 30 retired through its kind-7 handoff)"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(&after, &committed, false, "the aborted 2-stripe part");
     b2_each_stripe(&after, &crossing, false, "the aborted page-crossing part");
@@ -10336,7 +10655,7 @@ async fn s412b_b2_replacing_a_page_crossing_part_reclaims_every_stripes_parity_a
     b2_each_stripe(&before, &new, true, "harness: the replacement");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     reclaim.note(&ctx(), CAP);
-    b1_passes(&bed, &md, &reclaim, 4).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 4)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(&after, &old, false, "the replaced 5-stripe part");
     b2_each_stripe(&after, &new, true, "the replacement");
@@ -10479,14 +10798,14 @@ async fn s412b_b2_a_mixed_object_of_one_stripe_multi_stripe_and_copied_parts_rea
         )
     })
     .expect("the DELETE commits");
-    b1_passes(&bed, &md, &reclaim, 2).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 2)).await;
     let flipped = b1_gate(&md, key, 0x25).await;
     assert_eq!(
         flipped,
         Some(23),
         "every part's records retire: 4 + 2, 8 + 4 and the copied part's 5"
     );
-    b1_passes(&bed, &md, &reclaim, 3).await;
+    Box::pin(b1_passes(&bed, &md, &reclaim, 3)).await;
     let after = on_pools(&bed).await;
     b2_each_stripe(
         &after,
@@ -10511,4 +10830,319 @@ async fn s412b_b2_a_mixed_object_of_one_stripe_multi_stripe_and_copied_parts_rea
     reads_back(&bed, &engine, &live_req, &live_body, "the live 4+2 object").await;
     let (got, e) = read(&engine, &object, None, scopes_without(&bed.pools, &[])).await;
     assert!(got.is_empty() && e.is_some(), "the deleted object is gone");
+}
+
+/// S4.4 task 5b: one reclaimer pass's rebalance of the context's namespace on `bed`, with a fresh pass budget.
+async fn rebalance_pass(
+    reclaim: &crate::exec::reclaim::Reclaimer,
+    md: &Mem,
+    bed: &Bed,
+    ns: ([u8; 16], [u8; 16]),
+    pairs: &[(StoreScope, StoreScope)],
+) -> usize {
+    let mut b = reclaim.pass_budget().unwrap();
+    reclaim
+        .rebalance_namespace(md, &*bed.set, &ctx(), ns, pairs, &mut b)
+        .await
+}
+
+/// S4.4 task 5b: a rebalance hook whose answers the test sets: the allocations past high-water (with their pool) and
+/// each one's destination (allocation, pool).
+#[derive(Default)]
+struct SetRebalance {
+    past: std::sync::Mutex<Vec<([u8; 16], [u8; 16])>>,
+    to: std::sync::Mutex<Vec<Destination>>,
+    pools: Vec<([u8; 16], [u8; 16])>,
+}
+
+/// An allocation and the (allocation, pool) its data moves to.
+type Destination = ([u8; 16], ([u8; 16], [u8; 16]));
+
+impl crate::exec::reclaim::Rebalance for SetRebalance {
+    fn pool_of(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+        self.pools
+            .iter()
+            .find(|(a, _)| *a == allocation)
+            .map(|(_, p)| *p)
+    }
+
+    fn past_high_water(&self, allocation: [u8; 16], _shed: u64) -> bool {
+        let past = self.past.lock().unwrap();
+        past.iter().any(|(a, _)| *a == allocation)
+    }
+
+    fn destination(
+        &self,
+        allocation: [u8; 16],
+        _ns: ([u8; 16], [u8; 16]),
+        _need: u64,
+    ) -> Option<([u8; 16], [u8; 16])> {
+        let to = self.to.lock().unwrap();
+        to.iter().find(|(a, _)| *a == allocation).map(|(_, d)| *d)
+    }
+}
+
+/// The bed's (allocation, pool) pairs: allocation `[0xA0 + i; 16]` on pool `[0x90 + i; 16]`.
+fn bed_allocations(bed: &Bed) -> Vec<([u8; 16], [u8; 16])> {
+    bed.pools
+        .iter()
+        .flat_map(|p| p.allocations.iter().map(|a| (a.id, p.id)))
+        .collect()
+}
+
+/// The (READ, relocation) scope pairs of the context's namespace on every pool of `bed`, as the reclaimer gets them.
+fn bed_pairs(bed: &Bed) -> Vec<(StoreScope, StoreScope)> {
+    let c = ctx();
+    bed.pools
+        .iter()
+        .map(|p| {
+            (
+                super::super::store_scope(&p.allocations, &c, CAP, StoreOps::READ).unwrap(),
+                super::super::reclaim_scope(&p.allocations, &c, CAP).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// S4.4 task 5b (WP-D3-04 task 5, rebalance; XO L2 of 17 November 2026), on six real CP-014 pools: a plain object's
+/// records on pool 0 move to pool 1, its rows switch, and it reads back exact with pool 0 lost.
+/// - DENY (no loss window): a migration whose destination scope cannot write moves nothing: every row still names pool
+///   0, and the object still needs it.
+/// - ALLOW (durable before release): the rebalance moves the segment; pool 1's copies serve the object with pool 0 lost,
+///   while pool 0's source copy still reads at its old locator (the sweep releases it only after the grace).
+/// - DENY (no ping-pong): with pool 1 now past high-water and pool 0 its destination, nothing moves back within the
+///   window (the reverse of the move just made).
+/// - ALLOW: once the window has passed, pool 1's records move back to pool 0 and the object reads with pool 1 lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_window() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_encoded_store::store::{EncodedStore, ReadRequest};
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_object_io::pipeline::reclaim::{apply_migration, plan_migration};
+
+    let bed = bed("s44-5b");
+    let body = body();
+    let (md, req) = put(&bed, b"s44-5b", &body, false).await;
+    let snapshot = |md: &Mem| {
+        let copy = Mem::default();
+        *copy.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        engine(&bed, copy)
+    };
+    let c = ctx();
+    let s = c.scope();
+    let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let pairs = bed_pairs(&bed);
+    let (p0, p1, a0, a1) = (bed.pools[0].id, bed.pools[1].id, [0xA0; 16], [0xA1; 16]);
+    let (_, e) = read(&snapshot(&md), &req, None, scopes_without(&bed.pools, &[0])).await;
+    assert!(e.is_some(), "harness: the object has records on pool 0");
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+    let scope = MetadataScope::for_maintenance(&c, deadline());
+    let seg = plan_migration(&md, &*bed.set, &scope, &pairs[0].0, |_| false)
+        .await
+        .unwrap()
+        .expect("harness: pool 0 holds a whole-live segment of the object");
+    // DENY (no loss window): the destination refuses the write, nothing is switched or lost
+    let mut mint = || Ok(nv_stx_types::id::CommitId::from_bytes([0x5B; 16]).unwrap());
+    let n = apply_migration(
+        &md,
+        &*bed.set,
+        &scope,
+        &pairs[0].0,
+        &pairs[1].0,
+        &seg,
+        &mut mint,
+    )
+    .await
+    .unwrap();
+    assert_eq!(n, 0, "a READ-only destination scope writes nothing");
+    let (_, e) = read(&snapshot(&md), &req, None, scopes_without(&bed.pools, &[0])).await;
+    assert!(e.is_some(), "every row still names pool 0");
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[]).await;
+    // ALLOW (durable before release): the rebalance moves the segment to pool 1
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let hook = Arc::new(SetRebalance {
+        pools: bed_allocations(&bed),
+        ..SetRebalance::default()
+    });
+    *hook.past.lock().unwrap() = vec![(a0, p0)];
+    *hook.to.lock().unwrap() = vec![(a0, (a1, p1)), (a1, (a0, p0))];
+    assert!(reclaim.set_rebalance(hook.clone(), u64::MAX));
+    let moved = rebalance_pass(&reclaim, &md, &bed, ns, &pairs).await;
+    assert_eq!(moved, seg.live.len(), "pool 0's whole-live segment moved");
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[0]).await;
+    let first = &seg.live[0];
+    let mut buf = vec![0u8; usize::try_from(first.locator.span_len).unwrap()];
+    let source = bed
+        .set
+        .read_record(
+            &pairs[0].0,
+            ReadRequest {
+                record_id: first.record_id,
+                security_domain: first.security_domain,
+                locator: first.locator,
+                range: None,
+            },
+            &mut buf,
+        )
+        .await;
+    assert!(
+        source.is_ok(),
+        "the source copy is untouched until the sweep: {:?}",
+        source.err()
+    );
+    // DENY (no ping-pong): pool 1 past high-water, pool 0 its destination: nothing moves back within the window
+    *hook.past.lock().unwrap() = vec![(a1, p1)];
+    assert!(reclaim.moves_back(&p1, &p0, std::time::Instant::now()));
+    assert!(
+        !reclaim.moves_back(&p0, &p1, std::time::Instant::now()),
+        "only the reverse is blocked"
+    );
+    assert_eq!(
+        rebalance_pass(&reclaim, &md, &bed, ns, &pairs).await,
+        0,
+        "no move back against the one just made"
+    );
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[0]).await;
+    // ALLOW: once the window has passed, pool 1 may move to pool 0
+    reclaim.age_moves(reclaim.rebalance_window() + Duration::from_secs(1));
+    assert!(
+        rebalance_pass(&reclaim, &md, &bed, ns, &pairs).await > 0,
+        "after the window the pool past high-water sheds"
+    );
+    reads_exact(&snapshot(&md), &req, &body, &bed.pools, &[1]).await;
+}
+
+/// S4.4 task 5b: a source pool `over` bytes past high-water, as a capacity reading that counts its shed bytes as free.
+struct OverBy {
+    source: ([u8; 16], [u8; 16]),
+    to: ([u8; 16], [u8; 16]),
+    over: u64,
+    pools: Vec<([u8; 16], [u8; 16])>,
+}
+
+impl crate::exec::reclaim::Rebalance for OverBy {
+    fn pool_of(&self, allocation: [u8; 16]) -> Option<[u8; 16]> {
+        self.pools
+            .iter()
+            .find(|(a, _)| *a == allocation)
+            .map(|(_, p)| *p)
+    }
+
+    fn past_high_water(&self, allocation: [u8; 16], shed: u64) -> bool {
+        allocation == self.source.0 && shed < self.over
+    }
+
+    fn destination(
+        &self,
+        allocation: [u8; 16],
+        _ns: ([u8; 16], [u8; 16]),
+        _need: u64,
+    ) -> Option<([u8; 16], [u8; 16])> {
+        (allocation == self.source.0).then_some(self.to)
+    }
+}
+
+/// S4.4 task 5b (XO MAJOR of 17 November 2026): a pool well past high-water is brought back below it within a bounded
+/// number of passes, each pass moving as many whole-live segments as the per-pass byte budget (`[rebalance]
+/// bytes_per_pass`) allows, and no more than it must. Pool 0 holds six plain objects (segments rolled past 3 MiB) and
+/// is two segments' bytes past high-water; the budget takes one and a half segments a pass. Every pass moves within
+/// the budget, at least two passes move (the budget binds, the source is not capped at one segment), the moved bytes
+/// (counted as shed until the sweep) end at or past the excess, the next pass moves nothing, and pool 0 still holds a
+/// segment (nothing beyond the excess is moved). The objects read back exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_5b_a_pool_well_past_high_water_is_back_below_it_within_bounded_passes() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_object_io::pipeline::reclaim::plan_migration;
+
+    let bed = bed_sized("s44-5b-drain", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body();
+    let plain = &body[..M3_PLAIN];
+    let mut reqs = Vec::new();
+    for k in 0..6u8 {
+        let key = [b'd', b'0' + k];
+        reqs.push(
+            put_into(&bed, &md, &key, plain, false, 0xD0 + k, 0x50 + k)
+                .await
+                .0,
+        );
+    }
+    let c = ctx();
+    let s = c.scope();
+    let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let pairs = bed_pairs(&bed);
+    // the bytes of pool 0's next whole-live segment, if any
+    async fn probe(md: &Mem, bed: &Bed, read: &StoreScope) -> Option<u64> {
+        let deadline =
+            nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+        let scope = MetadataScope::for_maintenance(&ctx(), deadline);
+        plan_migration(md, &*bed.set, &scope, read, |_| false)
+            .await
+            .unwrap()
+            .map(|c| c.live_bytes)
+    }
+    let seg = probe(&md, &bed, &pairs[0].0)
+        .await
+        .expect("harness: pool 0 holds whole-live segments");
+    let over = 2 * seg;
+    let per_pass = seg + seg / 2;
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let hook = Arc::new(OverBy {
+        source: ([0xA0; 16], bed.pools[0].id),
+        to: ([0xA1; 16], bed.pools[1].id),
+        over,
+        pools: bed_allocations(&bed),
+    });
+    assert!(reclaim.set_rebalance(hook.clone(), per_pass));
+    let (mut passes, mut total) = (Vec::new(), 0u64);
+    for _ in 0..6 {
+        let mut b = reclaim.pass_budget().unwrap();
+        reclaim
+            .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs, &mut b)
+            .await;
+        assert!(
+            b.moved <= per_pass,
+            "a pass moved {} > its budget {per_pass}",
+            b.moved
+        );
+        passes.push(b.moved);
+        total += b.moved;
+        if b.moved == 0 {
+            break;
+        }
+    }
+    let moving = passes.iter().filter(|&&m| m > 0).count();
+    assert!(
+        moving >= 2,
+        "the budget binds, the source is not capped: {passes:?}"
+    );
+    assert!(
+        passes.len() <= 4,
+        "back below high-water within bounded passes: {passes:?}"
+    );
+    assert_eq!(passes.last(), Some(&0), "{passes:?}");
+    assert!(total >= over, "the excess is shed: {total} < {over}");
+    assert!(
+        total < over + seg,
+        "nothing beyond the excess moves: {total}"
+    );
+    assert!(
+        probe(&md, &bed, &pairs[0].0).await.is_some(),
+        "pool 0 keeps what it need not shed"
+    );
+    for (k, req) in reqs.iter().enumerate() {
+        let copy = Mem::default();
+        *copy.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let (got, e) = read(
+            &engine(&bed, copy),
+            req,
+            None,
+            scopes_without(&bed.pools, &[]),
+        )
+        .await;
+        assert!(e.is_none() && got == plain, "object {k} reads back: {e:?}");
+    }
 }

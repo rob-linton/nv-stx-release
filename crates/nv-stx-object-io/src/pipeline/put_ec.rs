@@ -115,6 +115,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// (S3 `503 SlowDown`) when no gather budget came within the wait: nothing is written, and the session writes
     /// nothing more (the PUT is never written plain for want of budget).
     pub fn set_ec(&mut self, ctx: &RequestContext, plan: EcPlan<'s>) -> Result<bool, NvStxError> {
+        // S4.8 task 3: compression under an EC layout is not served; refused, never written plain or as copies
+        if self.codec.is_some() {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
         if self.ec.is_some()
             || self.stripe.is_some()
             || self.inline.is_some()
