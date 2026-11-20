@@ -1120,8 +1120,9 @@ impl OneSyncFallback {
 /// two-sync), then the versioning rule over every namespace the
 /// catalog lists (`Catalog::namespaces`, the superset, as the bed's start reads every namespace of its source), each read
 /// through `read` within `bound`. No catalog: every PUT takes two-sync (fail-safe; a product start without a catalog
-/// has no `holders[]` row and builds no exec server). No writer-lock rule: a product exec server refuses every
-/// writer-lock acquire (no SEAM-06 trusted clock yet), so the bed's `writer_lock_multi_node_fallback` never applies.
+/// has no `holders[]` row and builds no exec server). No writer-lock rule: S6.29 P5 serves a product acquire only on
+/// SEAM-06 trusted time with the switch on, and changes a lock only while this node's membership gate is Clear (no
+/// other member declares windowless acks, `exec::serve::writer_lock_peer_gate`), so no PUT needs to leave one-sync.
 pub(crate) async fn catalog_fallback<F, Fut>(
     one_sync: bool,
     stand_ins: &ProductStandIns,

@@ -1089,8 +1089,9 @@ pub(crate) async fn product_prestart(
                 // served: a bucket versioning that cannot be read sends every PUT to two-sync, and each versioned
                 // bucket's PUTs take two-sync (never a refused start). q150 P3-2: the catalog's `holders[]` count no
                 // longer does; the ClusterMembership record's ack-capable members decide (the lease thread's join and
-                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: this server refuses every
-                // writer-lock acquire (`bench_ack::catalog_fallback`)
+                // demotion, `exec::membership::windowless_pass`). No writer-lock fallback: S6.29 P5's acquire (switch on,
+                // trusted time) changes a lock only while this node's membership gate is Clear
+                // (`exec::serve::writer_lock_peer_gate`), so it never overtakes another member's windowless acks
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
                 // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads

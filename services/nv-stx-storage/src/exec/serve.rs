@@ -4068,6 +4068,31 @@ pub(crate) fn writer_lock_trusted(
     stamp.trusted_time() || time.is_some_and(|t| t.now().is_ok())
 }
 
+/// S6.29 P5 (pilot review HIGH): a product keeps no NodeWindow, so [`super::writer_lock::lock_change`] runs this node's
+/// local fence and the transaction alone and cannot see another member's answered, unpublished one-sync PUTs: those
+/// are visible only through the membership record (`Member::windowless_acks`), as this node's SKEW-STALE-READ gate
+/// ([`super::membership::PeerGate`]). So on a node with that gate (every product node; a bed has none and keeps its
+/// windows), every writer-lock state change (acquire, release, reconcile, break) is refused retryable
+/// `MD_AUTHORITY_UNAVAILABLE`, before anything is read or written, unless the gate is Clear (no other member declares
+/// windowless acks; this node's own answered PUTs of the key are drained by the local fence). A heartbeat changes no
+/// state and passes (`lock_change`'s own rule). SEAM-06 INV-LK-04: a lock never changes over pendings it cannot see
+/// settle; the gate's Unread and Blocked are both refusals (fail closed).
+pub(crate) fn writer_lock_peer_gate(
+    op: u32,
+    bench: Option<&Arc<super::bench_ack::BenchAck>>,
+) -> Option<proto::ResponseEnvelope> {
+    if op == px::WRITER_LOCK_OP_HEARTBEAT {
+        return None;
+    }
+    let w = bench.and_then(|b| b.windowless())?;
+    (!w.gate.clear()).then(|| {
+        code(
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+        )
+    })
+}
+
 /// S6.29 P5: the writer-lock events' advisory time on a product (SEAM-03 §3.6.11 `time_ns`, SEAM-18 `occurred_unix_ns`
 /// ≥ 1): the lower bound of this node's trusted time now in ns, or the advisory minimum 1 if it reads unqualified
 /// (never a lock decision, SEAM-06 INV-LK-31).
@@ -5250,6 +5275,14 @@ impl<S: ExecSource> SessionExec<S> {
                 enabled = self.host.writer_lock_acquire,
                 replayed,
                 "exec: a writer-lock acquire refused: not enabled on this storage, or the start's replay has not finished"
+            );
+            return refused;
+        }
+        if let Some(refused) = writer_lock_peer_gate(t.op, self.host.bench.as_ref()) {
+            tracing::info!(
+                op = t.op,
+                "exec: a writer-lock change refused (retryable): another cluster member may hold windowless one-sync \
+                 acks (this product node's membership gate is not Clear), nothing written"
             );
             return refused;
         }
@@ -8679,6 +8712,67 @@ mod tests {
             1,
             "the product start only"
         );
+    }
+
+    /// S6.29 P5 (pilot review HIGH): a product node's writer-lock state change never overtakes another member's
+    /// windowless one-sync acks. DENY: with the node's membership gate Unread (no record read yet) or Blocked (another
+    /// member declares windowless acks), acquire, release, reconcile and break are each refused retryable
+    /// AUTHORITY_UNAVAILABLE `MD_AUTHORITY_UNAVAILABLE`, before anything is read. ALLOW: with the gate Clear every op
+    /// passes; a heartbeat (no state change) passes in every state; a host with no gate (a bed, which keeps windows) or
+    /// no `BenchAck` passes as before (PRESERVE).
+    #[test]
+    fn s629_p5_a_product_lock_change_waits_for_a_clear_membership_gate() {
+        use super::super::bench_ack::BenchAck;
+        use super::super::membership::{GateState, PeerGate, Windowless};
+        let changes = [
+            px::WRITER_LOCK_OP_ACQUIRE,
+            px::WRITER_LOCK_OP_RELEASE,
+            px::WRITER_LOCK_OP_RECONCILE,
+            px::WRITER_LOCK_OP_BREAK,
+        ];
+        let bed = Arc::new(BenchAck::default());
+        for op in changes.iter().chain([&px::WRITER_LOCK_OP_HEARTBEAT]) {
+            assert!(
+                writer_lock_peer_gate(*op, None).is_none(),
+                "no BenchAck, op {op}"
+            );
+            assert!(
+                writer_lock_peer_gate(*op, Some(&bed)).is_none(),
+                "no gate (a bed), op {op}"
+            );
+        }
+        let product = Arc::new(BenchAck::default());
+        let w = Arc::new(Windowless {
+            gate: PeerGate::unread(),
+            flaggable: true,
+            settled: Arc::new(|| true),
+        });
+        product.set_windowless(Arc::clone(&w));
+        for state in [GateState::Unread, GateState::Blocked, GateState::Clear] {
+            w.gate.set(state, &[]);
+            assert!(
+                writer_lock_peer_gate(px::WRITER_LOCK_OP_HEARTBEAT, Some(&product)).is_none(),
+                "a heartbeat passes, {state:?}"
+            );
+            for op in changes {
+                let r = writer_lock_peer_gate(op, Some(&product));
+                if state == GateState::Clear {
+                    assert!(r.is_none(), "op {op} passes a Clear gate");
+                } else {
+                    let r = r.expect("refused");
+                    assert_eq!(
+                        r.status,
+                        RpcStatus::AuthorityUnavailable.to_wire(),
+                        "op {op} {state:?}"
+                    );
+                    assert_eq!(
+                        r.error.as_ref().map(|e| e.code),
+                        Some(md::MD_AUTHORITY_UNAVAILABLE.get())
+                    );
+                    assert!(r.body.is_none());
+                }
+            }
+        }
     }
 
     /// S4.6 (XO ruling, 9 November 2026). DENY: with the switch off (the default) an acquire is refused
