@@ -648,18 +648,26 @@ pub struct MetadataScope {
     /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
-    /// (S4.20 P1b-1) A `ProviderOwnedRecords` scope's administrative families: the storage's static table row for the
-    /// grant's provider, the only families it may write. `None` for every other scope. Boxed behind one pointer, so
-    /// every scope (and each future holding one) grows by 8 bytes only (clippy large_futures).
-    owned_families: Option<Box<OwnedFamilies>>,
-    /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts: the two administrative rows it reaches and the
-    /// values its transaction re-checks. (S3.6 slice 2, the M2 re-check) Also a grant-built tenant-user
-    /// `PrincipalAdmin` scope's System allow ([`MetadataScope::for_tenant_user_create`]), with the same meaning. One
-    /// slot, read only through the purpose-checked [`MetadataScope::ingress_write`] and
-    /// [`MetadataScope::tenant_user_allow`], so one scope's facts never answer for the other's. `None` for every other
-    /// scope (the S3 CreatePrincipal's included). Boxed like `owned_families`, so both fields together do not push the
-    /// scope-holding futures past the clippy large_futures bound.
-    system_allow: Option<Box<IngressWriteFacts>>,
+    /// The facts only one purpose carries: (S5.8 slice 2) an `IngressGroupsWrite` scope's evaluated facts, the two
+    /// administrative rows it reaches and the values its transaction re-checks, and (S3.6 slice 2, the M2 re-check) a
+    /// grant-built tenant-user `PrincipalAdmin` scope's System allow with the same meaning (each read only through its
+    /// purpose-checked accessor, [`MetadataScope::ingress_write`] or [`MetadataScope::tenant_user_allow`], so one scope's
+    /// facts never answer for the other's); (S4.20 P1b-1) a `ProviderOwnedRecords` or `ProviderOwnedRead` scope's
+    /// administrative families, the storage's static table row for the grant's provider, the only families it may
+    /// reach (read only through the purpose-checked [`MetadataScope::owned_families`]). `None` for every other scope
+    /// (the S3 CreatePrincipal's included). One field, the families boxed, so the scope (held across many awaits) is
+    /// no larger than main's `Option<IngressWriteFacts>` left it (clippy large_futures).
+    facts: PurposeFacts,
+}
+
+/// [`MetadataScope`]'s per-purpose facts (one at most). The `None` and `IngressWrite` variants are nv-stx6's #3278's;
+/// when the two merge, the variants unite and #3278's `Copy` derive must be dropped (the families variant holds a
+/// `Box`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PurposeFacts {
+    None,
+    IngressWrite(IngressWriteFacts),
+    ProviderOwnedRecords(Box<OwnedFamilies>),
 }
 
 /// (S5.8 slice 2; nv-stx5's 0x04 guard and nv-stx7's binding-lock ruling) What an `IngressGroupsWrite` scope carries from
@@ -852,7 +860,7 @@ impl MetadataScope {
         );
         s.self_marked = Some(commit);
         s.profile_actor = Some(allow.principal);
-        s.system_allow = Some(Box::new(allow));
+        s.facts = PurposeFacts::IngressWrite(allow);
         s
     }
 
@@ -860,9 +868,12 @@ impl MetadataScope {
     /// state generation, the deciding System binding and that row's record revision. `None` for every other scope (the
     /// S3 CreatePrincipal's included).
     pub fn tenant_user_allow(&self) -> Option<&IngressWriteFacts> {
-        self.system_allow
-            .as_deref()
-            .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin)
+        match &self.facts {
+            PurposeFacts::IngressWrite(f) if self.purpose == ScopePurpose::PrincipalAdmin => {
+                Some(f)
+            }
+            _ => None,
+        }
     }
 
     /// (S4.7, WP-D3-07 task 2) The `IdentityAdmin` scope of an identity-mapping operation: every field from the
@@ -1028,7 +1039,7 @@ impl MetadataScope {
             && self.namespace_epoch == other.namespace_epoch
             && self.operation == other.operation
             && self.self_marked == other.self_marked
-            && self.owned_families == other.owned_families
+            && self.facts == other.facts
     }
 
     /// (S6.25 (F), SEAM-14 ruling item 3) The `OutboxScan` scope of a kernel-minted [`OutboxScanGrant`]: the grant's
@@ -1182,8 +1193,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            owned_families: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1301,8 +1311,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            owned_families: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1427,8 +1436,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            owned_families: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1460,8 +1468,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            owned_families: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1679,8 +1686,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            owned_families: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1782,8 +1788,7 @@ impl MetadataScope {
             binding_bucket: None,
             limits_namespace: None,
             meter_producer: None,
-            owned_families: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -1894,7 +1899,7 @@ impl MetadataScope {
             purpose: ScopePurpose::IngressGroupsWrite,
             binding_subject: Some(facts.principal),
             self_marked: Some(commit),
-            system_allow: Some(Box::new(facts)),
+            facts: PurposeFacts::IngressWrite(facts),
             ..Self::cluster_session_read(deadline)
         }
     }
@@ -1953,9 +1958,12 @@ impl MetadataScope {
 
     /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts; `None` for every other scope.
     pub fn ingress_write(&self) -> Option<&IngressWriteFacts> {
-        self.system_allow
-            .as_deref()
-            .filter(|_| self.purpose == ScopePurpose::IngressGroupsWrite)
+        match &self.facts {
+            PurposeFacts::IngressWrite(f) if self.purpose == ScopePurpose::IngressGroupsWrite => {
+                Some(f)
+            }
+            _ => None,
+        }
     }
 
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) The read-only `RoleBindingRead` scope of a
@@ -2054,8 +2062,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            owned_families: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
@@ -2219,7 +2226,7 @@ impl MetadataScope {
         let mut s = Self::build(p, ScopePurpose::ProviderOwnedRecords, None);
         s.delivery_consumer = Some(consumer.to_owned());
         s.self_marked = Some(commit);
-        s.owned_families = Some(Box::new(OwnedFamilies(families.to_vec())));
+        s.facts = PurposeFacts::ProviderOwnedRecords(Box::new(OwnedFamilies(families.to_vec())));
         Ok(s)
     }
 
@@ -2282,16 +2289,25 @@ impl MetadataScope {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let mut s = Self::build(p, ScopePurpose::ProviderOwnedRead, None);
-        s.owned_families = Some(Box::new(OwnedFamilies(families.to_vec())));
+        s.facts = PurposeFacts::ProviderOwnedRecords(Box::new(OwnedFamilies(families.to_vec())));
         Ok(s)
     }
 
     /// (S4.20 P1b-1) A `ProviderOwnedRecords` scope's administrative families (its storage's table row), and (P1b-3a) a
     /// `ProviderOwnedRead` scope's; empty for every other scope.
+    // SEAM-03 INV-MD-02: purpose-checked, so no other scope's facts answer as families
     pub fn owned_families(&self) -> &[u8] {
-        self.owned_families
-            .as_deref()
-            .map_or(&[], |f| f.0.as_slice())
+        match &self.facts {
+            PurposeFacts::ProviderOwnedRecords(f)
+                if matches!(
+                    self.purpose,
+                    ScopePurpose::ProviderOwnedRecords | ScopePurpose::ProviderOwnedRead
+                ) =>
+            {
+                f.0.as_slice()
+            }
+            _ => &[],
+        }
     }
 
     /// (S4.20 P1b-2a; SEAM-03 owner nv-stx5's R1) The `OutboxConsumerRegister` scope (purpose 49) of a kernel-minted
@@ -2431,8 +2447,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: namespace,
             meter_producer: None,
-            owned_families: None,
-            system_allow: None,
+            facts: PurposeFacts::None,
         }
     }
 
