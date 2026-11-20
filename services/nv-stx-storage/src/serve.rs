@@ -1067,6 +1067,8 @@ pub(crate) async fn product_prestart(
                 .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
                 .with_scrub(cfg.scrub_bytes_per_s)
+                // S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`; 0: off)
+                .with_rebalance(cfg.rebalance_bytes_per_pass)
                 // S6.23 L1: T of the release observer (`membership.release_after_ms`, default 10 min), as on the bed
                 .with_release_after(cfg.membership_release_after_ms)
                 // S4.19: `[billing] metering_enabled` (absent: on), one WARN when on, as on the bed
@@ -1176,10 +1178,15 @@ pub(crate) async fn product_prestart(
                         }
                     },
                 };
-                let resolver = Arc::new(
-                    crate::exec::resolver::Resolver::product(Arc::clone(&releases))
-                        .with_meters(plugin_meters.clone()),
-                );
+                let resolver = crate::exec::resolver::Resolver::product(Arc::clone(&releases))
+                    .with_meters(plugin_meters.clone());
+                // S3.3 (WP-D2-03 task 1): bound pre-publish gates mint their receipts on this node
+                let resolver =
+                    match nv_stx_types::id::NodeId::from_bytes(*service.issuer.node.as_bytes()) {
+                        Ok(node) => resolver.with_node(node),
+                        Err(_) => resolver,
+                    };
+                let resolver = Arc::new(resolver);
                 let e = e.with_resolver(Arc::clone(&resolver));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
@@ -1668,6 +1675,8 @@ async fn start_and_serve(
             .with_idle_trim(cfg.idle_trim_after_s)
             // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
             .with_scrub(cfg.scrub_bytes_per_s)
+            // S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`; 0: off)
+            .with_rebalance(cfg.rebalance_bytes_per_pass)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(

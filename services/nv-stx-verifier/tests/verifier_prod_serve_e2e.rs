@@ -34,6 +34,9 @@
 //! file `ceremony=recorded`, the root pin and the pinned approval key's SPKI digest), and keeps it after a restart
 //! without the artefact. DENY: the artefact under another root pin, or naming another listener leaf, refuses the
 //! start (78) and records nothing.
+//!
+//! S5.4 P4 (SEAM-13 §3.22, INV-ID-34): `ct_id_29_a_replaced_card_is_quarantined_and_a_returning_one_stays_so` (card
+//! replacement, the old node quarantined across a restart, the new node inheriting nothing).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -934,4 +937,157 @@ fn production_serve_records_the_bootstrap_ceremony_once() {
         assert_eq!(r.value("ceremony").as_deref(), Some("recorded"), "{name}");
         assert_eq!(r.value("bootstrap_root_pin"), Some(hex(&root.pin())));
     }
+}
+
+/// Sends SIGHUP to `server` (the administrator's approval step).
+fn hangup(server: &Server) {
+    let hup = Command::new("kill")
+        .arg("-HUP")
+        .arg(server.0.id().to_string())
+        .status()
+        .unwrap();
+    assert!(hup.success(), "harness: kill -HUP (NO DATA)");
+}
+
+/// `card`'s answer to `OpenChallenge` once its `MK` session is up and answers (within 20 s: an associations reload in
+/// flight), or `None` while its handshake is refused.
+async fn open_answer(run: &Run, pki: &Pki, card: &Card) -> Option<Message> {
+    let mut s = connect(run, pki, card).await.ok()?;
+    let open = Message::OpenChallenge(OpenChallengeRequest {
+        node_id: card.node.as_bytes().to_vec(),
+        purpose: 1,
+        formats_supported: vec![EvidenceFormat::DevelopmentNone.code()],
+    });
+    call(&mut s, 1, &open).await.ok()
+}
+
+/// S5.4 P4 (WP-D4-04 tasks 6 and 7; SEAM-13 §3.22, INV-ID-13, INV-ID-34; CT-ID-29's verifier half on one host: engine
+/// evidence, never multi-card), through the built binary in every build with a deployment profile. ALLOW: the
+/// administrator approves card B (a new `NodeId` with its own `MK`) replacing card A (`replaces=` on B's associations
+/// line, SIGHUP): the member-signed snapshot carries one `Node` entry revoking A whole with reason 2 (node replaced); B's
+/// `MK` session reads the feed and its `OpenChallenge` gets past the quarantine to the production mode's own answer
+/// (`ID_UNSUPPORTED_EVIDENCE_FORMAT`, no production policy yet), so B inherits nothing of A's revocation. DENY: A's
+/// `MK` gets no session once replaced; when A returns (listed again, SIGHUP) its `OpenChallenge` and `SubmitEvidence`
+/// answer `ID_ADMISSION_REVOKED` and its feed read `ID_ROLE_MISMATCH`, and after a restart on the same journal A is
+/// still quarantined while B is not.
+#[cfg(any(feature = "generic", feature = "provider-attest-bf3"))]
+#[test]
+fn ct_id_29_a_replaced_card_is_quarantined_and_a_returning_one_stays_so() {
+    let (base, _tmp) = scratch("replace");
+    let old = Card::new(&base.join("card-a"), [0x21; 16]);
+    let new = Card::new(&base.join("card-b"), [0x22; 16]);
+    let host = NodeId::from_bytes([0x11; 16]).unwrap();
+    let pki = provision(&base, &host, PROD);
+    let assoc = base.join("associations");
+    fs::write(&assoc, old.line(1)).unwrap();
+    let journal = || Some(("--journal-raft", base.join("verifier.raft")));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run_file = base.join("serve-1.run");
+    let mut server = Server(
+        production(&base, &pki, &host, &run_file, journal())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let run = read_run_file(&run_file, &mut server);
+    let quarantined = Subject::Node {
+        node_id: *old.node.as_bytes(),
+        below_key_epoch: None,
+    };
+    rt.block_on(async {
+        // control: before the replacement A is answered by the production mode itself
+        let r = open_answer(&run, &pki, &old).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_UNSUPPORTED_EVIDENCE_FORMAT");
+    });
+
+    // ALLOW: the administrator approves B replacing A
+    let b_line = format!(
+        "{} {} 1 replaces={}\n",
+        new.node.to_text(),
+        new.pin.fingerprint.display(),
+        old.node.to_text()
+    );
+    fs::write(&assoc, &b_line).unwrap();
+    hangup(&server);
+    let view = rt.block_on(async {
+        let start = Instant::now();
+        loop {
+            if let Ok(mut s) = connect(&run, &pki, &new).await {
+                let ask = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+                if let Ok(Message::RevocationFeed(_)) = call(&mut s, 1, &ask).await {
+                    break snapshot(&mut s, 2, &run).await;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the reload never associated the replacement"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    assert_eq!(view.entries().len(), 1, "{:?}", view.entries());
+    assert_eq!(view.entries()[0].subject, quarantined);
+    assert_eq!(view.entries()[0].reason, 2, "reason 2: node replaced");
+    rt.block_on(async {
+        // ALLOW: B is past the quarantine; the production mode answers it as any admitted-to-ask card
+        let r = open_answer(&run, &pki, &new).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_UNSUPPORTED_EVIDENCE_FORMAT");
+        // DENY: A, replaced, has no session that answers
+        assert!(open_answer(&run, &pki, &old).await.is_none(), "A's MK");
+    });
+
+    // DENY: A returns (the operator lists it again; B's approval line is done and a replaced node is never listed beside
+    // its replacement's replaces=): quarantined, with the named reason
+    fs::write(&assoc, format!("{}{}", new.line(1), old.line(1))).unwrap();
+    hangup(&server);
+    let returning = |run: &Run| {
+        rt.block_on(async {
+            let start = Instant::now();
+            loop {
+                if let Some(r) = open_answer(run, &pki, &old).await {
+                    let mut s = connect(run, &pki, &old).await.unwrap();
+                    let submit = call(&mut s, 1, &bundle_for(&old, [0x77; 16]))
+                        .await
+                        .unwrap();
+                    let ask = Message::GetRevocationSnapshot(GetRevocationSnapshotRequest {});
+                    let feed = call(&mut s, 2, &ask).await.unwrap();
+                    break (r, submit, feed);
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "the reload never associated the returning card"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let (open, submit, feed) = returning(&run);
+    assert_eq!(refusal_code(&open), "ID_ADMISSION_REVOKED");
+    assert_eq!(refusal_code(&submit), "ID_ADMISSION_REVOKED");
+    assert_eq!(refusal_code(&feed), "ID_ROLE_MISMATCH");
+    drop(server);
+
+    // DENY after a restart on the same journal: A still quarantined; ALLOW: B is not
+    let run_file = base.join("serve-2.run");
+    let mut server = Server(
+        production(&base, &pki, &host, &run_file, journal())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let run2 = read_run_file(&run_file, &mut server);
+    let (open, submit, _) = returning(&run2);
+    assert_eq!(refusal_code(&open), "ID_ADMISSION_REVOKED");
+    assert_eq!(refusal_code(&submit), "ID_ADMISSION_REVOKED");
+    rt.block_on(async {
+        let r = open_answer(&run2, &pki, &new).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_UNSUPPORTED_EVIDENCE_FORMAT");
+        let mut s = connect(&run2, &pki, &new).await.unwrap();
+        let view = snapshot(&mut s, 1, &run2).await;
+        assert_eq!(view.entries().len(), 1, "no second entry at the restart");
+        assert_eq!(view.entries()[0].subject, quarantined);
+    });
 }

@@ -124,6 +124,8 @@ pub mod cluster_membership;
 pub mod cluster_bootstrap;
 // S4.2-C: the administrative system-scope single-use first-grant marker, SystemFirstGrant 0x2C (pilot schema 0x0345).
 pub mod system_first_grant;
+// S4.2-D: the administrative system-scope system-home root record, SystemRoot 0x2D (pilot schema 0x0347).
+pub mod system_root;
 // S4.7 S1 (WP-D3-07): SEAM-14 §3.9 role bindings, administrative RoleBinding 0x06 and NamespaceRoleBinding 0x43
 // (schemas 0x0E02/0x0E01, the SEAM-03 owner's ruling of 14 November 2026).
 pub mod role_binding;
