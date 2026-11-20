@@ -24,6 +24,8 @@ impl DimensionCode {
     pub const OBJECT_COUNT: Self = Self(0x0005);
     /// `request_rate` (`0x0010`).
     pub const REQUEST_RATE: Self = Self(0x0010);
+    /// `plugin_jobs` (`0x0020`), concurrent plugin jobs and invocations.
+    pub const PLUGIN_JOBS: Self = Self(0x0020);
 
     /// The registry row of this code; `None` for a code this binary does not know.
     #[must_use]
@@ -291,6 +293,23 @@ impl DimensionRegistry {
         Self { enforced }
     }
 
+    /// The production registry of a bucket's limits (S3.4, WP-D2-04 task 5): [`Self::production`] plus `plugin_jobs`
+    /// (`0x0020`), which storage enforces at PUT admission on a bound bucket (one slot per PUT whose plans run a
+    /// binding's worker, held until its publication ends). Tenant and namespace limits keep [`Self::production`].
+    #[must_use]
+    pub const fn production_bucket() -> Self {
+        // SEAM-21 INV-ADM-48: plugin_jobs at B only (interim; N/P and the principal chain owed)
+        let mut r = Self::production();
+        let mut i = 0;
+        while i < ROWS.len() {
+            if ROWS[i].code.0 == DimensionCode::PLUGIN_JOBS.0 {
+                r.enforced[i] = Some(ROWS[i].code);
+            }
+            i += 1;
+        }
+        r
+    }
+
     /// A registry enforcing exactly `codes` that are known, settable rows (others are ignored: a code this binary
     /// has no row for can never be enforced by it). For tests and for the slice that wires a dimension's enforcement.
     #[must_use]
@@ -387,6 +406,21 @@ mod tests {
         assert!(!r.is_enforced(DimensionCode(0x0100)));
         assert!(!r.is_enforced(DimensionCode(0x7777)));
         assert!(!r.is_enforced(DimensionCode::OBJECT_COUNT));
+    }
+
+    /// S3.4 T5: a bucket's production registry adds `plugin_jobs` to production's set and nothing else; tenant and
+    /// namespace limits (production) still refuse it.
+    #[test]
+    fn production_bucket_adds_plugin_jobs_only() {
+        let b = DimensionRegistry::production_bucket();
+        assert_eq!(
+            b,
+            DimensionRegistry::enforcing(&[
+                DimensionCode::LOGICAL_TOTAL_BYTES,
+                DimensionCode::PLUGIN_JOBS
+            ])
+        );
+        assert!(!DimensionRegistry::production().is_enforced(DimensionCode::PLUGIN_JOBS));
     }
 
     #[test]

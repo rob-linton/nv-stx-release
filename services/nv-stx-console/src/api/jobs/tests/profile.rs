@@ -471,7 +471,7 @@ fn a_profile_resumes_after_a_reopen_without_a_second_job_for_a_step() {
 /// S2.6 (XO MAJOR M2, 17 Nov): a plugin member installs by the card's plugin form. P (a cached `plugin`) depends on
 /// the provider A. ALLOW: `[P (no instance), A=cp-023]` is ordered A, P; P's step records and shows no instance, its
 /// job sends a create with no `target_instance`, the card double (the agent's plugin form: 201 `installed`) installs
-/// it, and the profile ends `completed` with P's rollout `active` on P's digest. DENY, nothing recorded (no profile,
+/// it, and the profile ends `completed` with P's rollout `installed` (the card's own state) on P's digest. DENY, nothing recorded (no profile,
 /// no job, no C1 record): P naming an instance, and A naming none.
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -571,7 +571,8 @@ fn a_profile_installs_a_plugin_member_by_the_plugin_form() {
     let r = rollout(&c, &dj);
     assert_eq!(
         (r.state.as_str(), r.loaded_digest.as_deref()),
-        ("active", Some(p.as_str())),
+        // the card's plugin create staged P and activated nothing (40c MAJOR)
+        ("installed", Some(p.as_str())),
         "{r:?}"
     );
     let _ = std::fs::remove_dir_all(&d);

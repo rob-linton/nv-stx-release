@@ -620,6 +620,27 @@ f4c2b13440e0d40348036002722c0a10424242424242424242424242424242421210505050505050
 # why: duplicate at order 2^32 + 1, so a 32-bit narrowing reads 1 (S4.20)
 108180808010
 
+# name: own-meter-producer
+# op: own-meter-producer
+# ctx: -
+# expect: ok
+# why: the empty request, zero bytes (S4.21 5b-2)
+-
+
+# name: own-meter-producer-answer
+# op: own-meter-producer-answer
+# ctx: -
+# expect: ok
+# why: producer 0x4d at index 0 (omitted), generation 1 (S4.21 5b-2)
+0a104d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d1801
+
+# name: own-meter-producer-answer-wide
+# op: own-meter-producer-answer
+# ctx: -
+# expect: ok
+# why: index 7, generation 2^32 + 1, so a 32-bit narrowing reads 1 (S4.21 5b-2)
+0a104d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d1007188180808010
+
 # name: not-protobuf
 # op: lookup-credential
 # ctx: -
@@ -4962,3 +4983,52 @@ f4c2b13440e0d40348036002722c0a10424242424242424242424242424242421210505050505050
 # expect: reject
 # why: duplicate at order 0 (S4.20)
 1000
+
+# name: op-not-protobuf
+# op: own-meter-producer
+# ctx: -
+# expect: reject
+# why: a truncated length-delimited field (S4.21 5b-2)
+0a1022
+
+# name: opa-not-protobuf
+# op: own-meter-producer-answer
+# ctx: -
+# expect: reject
+# why: a truncated length-delimited field (S4.21 5b-2)
+0a104d
+
+# name: opa-producer-absent
+# op: own-meter-producer-answer
+# ctx: -
+# expect: reject
+# why: no producer_id (S4.21 5b-2)
+1801
+
+# name: opa-producer-zero
+# op: own-meter-producer-answer
+# ctx: -
+# expect: reject
+# why: a producer_id all zero (S4.21 5b-2)
+0a10000000000000000000000000000000001801
+
+# name: opa-producer-15
+# op: own-meter-producer-answer
+# ctx: -
+# expect: reject
+# why: a producer_id of 15 bytes (S4.21 5b-2)
+0a0f4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d1801
+
+# name: opa-index-65536
+# op: own-meter-producer-answer
+# ctx: -
+# expect: reject
+# why: producer_index 65536 (S4.21 5b-2)
+0a104d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d108080041801
+
+# name: opa-generation-0
+# op: own-meter-producer-answer
+# ctx: -
+# expect: reject
+# why: assignment_generation 0 (omitted) (S4.21 5b-2)
+0a104d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d

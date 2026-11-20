@@ -133,6 +133,9 @@ pub const MGT_TENANT_LIMITS_UPDATED: u32 = 0x0007_0018;
 /// `mgt.system.role_binding_created` (owner SEAM-17).
 pub const MGT_SYSTEM_ROLE_BINDING_CREATED: u32 = 0x0007_0019;
 
+/// `mgt.system.ingress_group_updated` (owner SEAM-17).
+pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -172,8 +175,23 @@ pub const EXT_BINDING_CREATED: u32 = 0x0008_000C;
 /// `ext.tenant_installation.created` (owner SEAM-16).
 pub const EXT_TENANT_INSTALLATION_CREATED: u32 = 0x0008_000D;
 
+/// `ext.binding.enabled` (owner SEAM-16).
+pub const EXT_BINDING_ENABLED: u32 = 0x0008_000E;
+
+/// `ext.binding.disabled` (owner SEAM-16).
+pub const EXT_BINDING_DISABLED: u32 = 0x0008_000F;
+
 /// `ext.installation.installed` (owner SEAM-16).
 pub const EXT_INSTALLATION_INSTALLED: u32 = 0x0008_0011;
+
+/// `ext.job.finished` (owner SEAM-16).
+pub const EXT_JOB_FINISHED: u32 = 0x0008_0014;
+
+/// `ext.hook.denied` (owner SEAM-16).
+pub const EXT_HOOK_DENIED: u32 = 0x0008_0015;
+
+/// `ext.job.replayed` (owner SEAM-16).
+pub const EXT_JOB_REPLAYED: u32 = 0x0008_0016;
 
 /// `bak.policy.created` (owner SEAM-24).
 pub const BAK_POLICY_CREATED: u32 = 0x0009_0001;
@@ -303,6 +321,12 @@ pub const TEL_AUDIT_REFUSAL_CEILING_REACHED: u32 = 0x000C_0002;
 
 /// `tel.observability.config_changed` (owner SEAM-18).
 pub const TEL_OBSERVABILITY_CONFIG_CHANGED: u32 = 0x000C_0003;
+
+/// `tel.capture.created` (owner SEAM-18).
+pub const TEL_CAPTURE_CREATED: u32 = 0x000C_0004;
+
+/// `tel.profile.created` (owner SEAM-18).
+pub const TEL_PROFILE_CREATED: u32 = 0x000C_0005;
 
 /// `rpc.request.rejected` (owner SEAM-08).
 pub const RPC_REQUEST_REJECTED: u32 = 0x000F_0001;
@@ -716,6 +740,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-17",
     },
     KindRow {
+        code: MGT_SYSTEM_INGRESS_GROUP_UPDATED,
+        name: "mgt.system.ingress_group_updated",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtSystemIngressGroupUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
         code: EXT_PACKAGE_VERIFIED,
         name: "ext.package.verified",
         streams: &[Stream::Node],
@@ -833,11 +866,56 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-16",
     },
     KindRow {
+        code: EXT_BINDING_ENABLED,
+        name: "ext.binding.enabled",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingEnabled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_BINDING_DISABLED,
+        name: "ext.binding.disabled",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtBindingDisabled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
         code: EXT_INSTALLATION_INSTALLED,
         name: "ext.installation.installed",
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtInstallationChange",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_JOB_FINISHED,
+        name: "ext.job.finished",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#ExtJobFinished",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_HOOK_DENIED,
+        name: "ext.hook.denied",
+        streams: &[Stream::Namespace, Stream::Node],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#ExtHookDenied",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_JOB_REPLAYED,
+        name: "ext.job.replayed",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A2,
+        details_schema: "audit-event.v1.proto#ExtJobReplayed",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },
@@ -1225,6 +1303,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#TelObservabilityConfigChanged",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TEL_CAPTURE_CREATED,
+        name: "tel.capture.created",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#TelCaptureCreated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-18",
+    },
+    KindRow {
+        code: TEL_PROFILE_CREATED,
+        name: "tel.profile.created",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#TelProfileCreated",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-18",
     },

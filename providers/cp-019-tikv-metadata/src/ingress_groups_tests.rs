@@ -39,7 +39,7 @@ fn gid(g: [u8; 16]) -> IngressGroupId {
 }
 
 /// A group of id `g` with one endpoint, two members (one draining) and one frontend.
-fn group(g: [u8; 16], revision: u64) -> IngressGroup {
+pub(crate) fn group(g: [u8; 16], revision: u64) -> IngressGroup {
     IngressGroup {
         schema_version: 1,
         group_id: g.to_vec(),

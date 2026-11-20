@@ -4,7 +4,8 @@
 use nv_stx_identity::evidence::{DeploymentProfile, IdentityTypes};
 
 /// Who asks for, or produced, a decision.
-// q74 (c): only the feature-gated `serve` constructs `Agent`, `Signer` and `Worker`
+// q74 (c): only the feature-gated development `serve` constructs `Agent` (the production `serve` builds its signer's
+// guard with `Signer` and `Worker` in every build)
 #[cfg_attr(not(feature = "dev-host-verifier"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
