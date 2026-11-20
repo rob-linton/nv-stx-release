@@ -1,0 +1,23 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S4.2-D; the XO's and nv-stx7's SEAM-14 rulings of 18 November 2026, with the SEAM-03
+// owner's approval): the administrative SystemRoot `0x2D` record (`schema_id` 0x0347, a pilot allocation in MD's
+// 0x03xx range; `schema_version` 1), system scope, tuple none: key `01 20 00 2D`. The cluster's one system-home root:
+// written once, insert-if-absent, by CP-019's first_tenant::write_system_root under the system-scope ClusterBootstrap
+// scope (no latched tenant), in the same transaction as the root's system-home Principal 0x04, its
+// PrincipalByLoginName 0x05 and its own LocalCredential 0x25, and never mutated or deleted. A storage node reads it to
+// name the system root (SEAM-14: the root's implicit set is the single-use first grant only). Decode rules R1, R2 and
+// R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. The value header's owner is all-zero (system scope, INV-MD-05).
+// Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x0347, administrative family 0x2D.
+message SystemRoot {
+  bytes principal_id = 1;      // the system root's PrincipalId (SEAM-02 `pi`), 16 B, never all-zero
+  bytes credential_id = 2;     // its own LocalCredential 0x25's CredentialId, 16 B, never all-zero
+  bytes statement_digest = 3;  // the bootstrap statement's payload digest (the 0x2B latch's), 32 B, never all-zero
+  bytes commit_id = 4;         // the CommitId of the writing transaction, 16 B, never all-zero
+}

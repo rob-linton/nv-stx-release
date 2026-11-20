@@ -18,6 +18,8 @@ use nv_stx_types::name::ObjectKey;
 
 use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on, bucket, ctx, scope};
+use crate::exec::jobs::test_audit_node;
+use nv_stx_telemetry::audit::proto::{ExtJobFinished, audit_details::Details};
 
 const P: u16 = 9;
 
@@ -380,11 +382,37 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         !text.contains("secret-key") && !text.contains(&hex_str(b"secret-key")),
         "{text}"
     );
-    let lines: Vec<serde_json::Value> = text
+    let all: Vec<serde_json::Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
         .collect();
+    // S3.7 (WP-D2-07 task 1): each attempt's lease steps are `ext.job.<step>` lines beside its delivery line
+    let (lines, steps): (Vec<_>, Vec<_>) = all.into_iter().partition(|v| v["op"] == "ext.hook");
     assert_eq!(lines.len(), 2, "{text}");
+    let ops: Vec<&str> = steps.iter().map(|v| v["op"].as_str().unwrap()).collect();
+    let attempt_ops = [
+        "ext.job.lease",
+        "ext.job.heartbeat",
+        "ext.job.checkpoint",
+        "ext.job.finish",
+    ];
+    assert_eq!(ops, [attempt_ops, attempt_ops].concat(), "{text}");
+    for (i, v) in steps.iter().enumerate() {
+        // the step names the attempt's job and lease, as its delivery line does, and was asked for by the feed
+        let hook = &lines[i / attempt_ops.len()]["ext"];
+        assert_eq!(v["job"]["job_id"], hook["job_id"], "{v}");
+        assert_eq!(v["job"]["lease_fence"], hook["lease_fence"], "{v}");
+        assert_eq!(v["job"]["attempt"], hook["attempt"], "{v}");
+        assert_eq!(v["job"]["by"], "feed");
+        assert_eq!(v["status"], "OK");
+        assert!(v.get("code").is_none(), "{v}");
+        assert_eq!(v["version_generation"], "41".repeat(16));
+        assert_eq!(v["correlation"], "31".repeat(16));
+        assert!(
+            v.get("request_id").is_none() && v.get("ext").is_none(),
+            "{v}"
+        );
+    }
     for (v, (outcome, status)) in lines
         .iter()
         .zip([("EXT_PROVIDER_UNAVAILABLE", "FAILED"), ("ack", "OK")])
@@ -400,8 +428,21 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
         assert_eq!(v["ext"]["mode"], "async");
         assert_eq!(v["ext"]["outcome"], outcome);
         assert!(v.get("request_id").is_none() && v.get("parent_span_id").is_none());
+        // S3.7 (WP-D2-07 task 4): the job and the lease the attempt ran under
+        let job = v["ext"]["job_id"].as_str().unwrap();
+        assert!(job.parse::<nv_stx_types::id::JobId>().is_ok(), "{job}");
+        assert!(
+            v["ext"]["lease_fence"].is_u64() && v["ext"]["attempt"].is_u64(),
+            "{v}"
+        );
     }
     assert_ne!(lines[0]["span_id"], lines[1]["span_id"]);
+    // one event, one job: the retry is the same job under a later attempt
+    assert_eq!(lines[0]["ext"]["job_id"], lines[1]["ext"]["job_id"]);
+    assert!(
+        lines[1]["ext"]["attempt"].as_u64() > lines[0]["ext"]["attempt"].as_u64(),
+        "{text}"
+    );
     // a port with no provider: the event is delivered, and nothing is written
     emitted(
         &mem,
@@ -554,7 +595,18 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
     assert_eq!(keys(&port), vec![b"k3".to_vec()]);
     assert_eq!(port.seen.lock().unwrap()[0].bucket, name.as_bytes());
     sink.sync();
-    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+    // one delivery line, and (S3.7, WP-D2-07 task 1) its job's four lease steps: lease, heartbeat, checkpoint, finish
+    let text = std::fs::read_to_string(&file).unwrap();
+    let count = |op: &str| text.lines().filter(|l| l.contains(op)).count();
+    assert_eq!(
+        (
+            count("\"op\":\"ext.hook\""),
+            count("\"op\":\"ext.job."),
+            text.lines().count()
+        ),
+        (1, 4, 5),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&mount);
 }
 
@@ -610,6 +662,7 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
             }],
             order: 1,
             output: None,
+            created_by: None,
             settings: None,
         };
         let mut body = Vec::new();
@@ -777,6 +830,7 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
             }],
             order: 1,
             output: None,
+            created_by: None,
             settings: Some(settings.to_vec()),
         };
         let mut body = Vec::new();
@@ -825,7 +879,13 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
         },
     ));
     let port = WorkerDeliver::new(gate, DEV).unwrap();
-    let f = CommittedFeed::new(Box::new(port), Arc::default(), crate::stamp::tests::ANY)
+    // S3.7 (WP-D2-07 task 4): a spool, so each delivery's `ext.hook` line can be read for its binding generation
+    let mount = std::env::temp_dir().join(format!("nvstx-feed-bound-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mount);
+    let file = crate::pools::spool::spool_dir(&mount).join(spans::SPAN_FILE);
+    let sink = Arc::new(ExecSpans::default());
+    sink.attach(&mount, crate::exec::spans::SPAN_FILE_CAP);
+    let f = CommittedFeed::new(Box::new(port), sink.clone(), crate::stamp::tests::ANY)
         .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     // ALLOW: the binding's settings reach the one launch, under the binding's own key
     bind(1, br#"{"key_prefix":"in/"}"#);
@@ -874,6 +934,26 @@ fn s423_the_worker_port_launches_the_buckets_binding_with_its_settings() {
     );
     assert_eq!(launcher.launches.lock().unwrap().len(), 2);
     assert_eq!(acked(&mem, &c), 3);
+    // S3.7 (WP-D2-07 task 4): each delivery's line names the generation of the binding its worker ran under (the
+    // event's, never the lease's, which the feed's jobs never carry): 1, 1, then 2 after the rebind
+    sink.sync();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let generations: Vec<_> = text
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["op"] == "ext.hook")
+        .map(|v| v["ext"]["binding_generation"].clone())
+        .collect();
+    assert_eq!(
+        generations,
+        [
+            serde_json::json!(1),
+            serde_json::json!(1),
+            serde_json::json!(2)
+        ],
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&mount);
 }
 
 /// S4.23 slice 1c (the XO's promoted M2 on #2288): DENY a recorded job whose binding was removed while it waited is
@@ -923,6 +1003,7 @@ fn s423_a_recorded_job_whose_binding_was_removed_is_cancelled_not_held() {
         }],
         order: 1,
         output: None,
+        created_by: None,
         settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
     };
     let mut body = Vec::new();
@@ -1035,7 +1116,33 @@ mod jobs {
             names.contains(&"Job"),
             "the scenario wrote its job: {names:?}"
         );
+        // (S3.7 task 4a) the one outbox write a job step makes: an ext.job.finished audit event in partition 0, decoded
+        // by the SEAM-18 codec; (ruling R45) or the ext.job.replayed event of the revive's replay; any other event the
+        // feed wrote is refused below
+        let audited: Vec<Vec<u8>> = mem
+            .outbox
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, e)| {
+                e.r#type == event_type(nv_stx_metadata::outbox::EventClass::AuditRequired)
+            })
+            .map(|(_, e)| {
+                use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, EXT_JOB_REPLAYED};
+                assert_eq!(e.partition, 0, "an audit event outside partition 0");
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                assert!(
+                    [EXT_JOB_FINISHED, EXT_JOB_REPLAYED].contains(&d.event().kind_code),
+                    "the feed's only audit kinds: {}",
+                    d.kind()
+                );
+                e.id.clone()
+            })
+            .collect();
         for (k, name) in rows.keys().zip(&names) {
+            if *name == "OutboxEvent" && audited.iter().any(|id| k.ends_with(id)) {
+                continue;
+            }
             assert!(
                 ALLOWED.contains(name),
                 "the feed wrote a {name} row: {k:02x?}"
@@ -1080,6 +1187,103 @@ mod jobs {
             None,
             "a succeeded job is forgotten"
         );
+        only_feed_records(&mem);
+    }
+
+    /// Each `ext.job.finished` audit event in the double's outbox: its partition, its order, its details and its bytes.
+    fn job_audits(mem: &Mem) -> Vec<(u16, u64, ExtJobFinished, Vec<u8>)> {
+        mem.outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (_, e))| e.r#type == event_type(EventClass::AuditRequired))
+            .map(|(&(p, o), (_, e))| {
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                let Some(Details::ExtJobFinished(x)) =
+                    d.event().details.as_ref().and_then(|x| x.details.clone())
+                else {
+                    panic!("an audit event other than ext.job.finished: {}", d.kind());
+                };
+                (p, o, x, e.data.clone())
+            })
+            .collect()
+    }
+
+    /// S3.7 task 4a, ALLOW (SEAM-18 conditions 1 and 3; SEAM-14 condition 5): a delivered event's job ends with exactly
+    /// one `ext.job.finished` event in partition 0 (the job's ID, `succeeded`, fence and attempt, its event's commit;
+    /// the system actor `storage` and this storage node as its source, the bucket its target; no byte of the object
+    /// key). DENY (hook loop): a later pass over partition 0, where that event sits, consumes it with no job enqueued
+    /// and no provider called, and writes no second audit event.
+    #[test]
+    fn s37_4a_a_finished_job_writes_one_audit_event_that_never_triggers_a_hook() {
+        use nv_stx_telemetry::audit::proto::{ExtJobOutcome, actor::Actor, audit_source::Source};
+        static NOW: AtomicU64 = AtomicU64::new(10_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        const KEY: &[u8] = b"s37-4a/private/object-key-0001";
+        let (mem, c) = (Mem::default(), ctx());
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::ObjectCommitted,
+            committed(KEY, 0x21, 5).encode().unwrap(),
+        );
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder(A, now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.failed), (1, 0, 0));
+        let jobs = enqueued(&f);
+        assert_eq!(jobs.len(), 1);
+        let audits = job_audits(&mem);
+        assert_eq!(audits.len(), 1, "one event per job end");
+        let (p, order, x, data) = &audits[0];
+        assert_eq!(*p, 0, "the namespace-level partition");
+        assert_eq!(x.job_id, jobs[0].as_bytes().to_vec());
+        assert_eq!(x.outcome, ExtJobOutcome::Succeeded as i32);
+        assert_eq!(
+            (x.outcome_code.as_str(), x.lease_fence, x.attempts),
+            ("", 1, 1)
+        );
+        assert_eq!(x.hook, "object.committed");
+        assert_eq!(x.input_commit_id, vec![0x21; 16]);
+        let ev = nv_stx_telemetry::audit::decode(data).unwrap();
+        let ev = ev.event();
+        assert!(matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(Actor::System(s)) if s.service == "storage"
+        ));
+        assert!(matches!(
+            ev.source.as_ref().and_then(|s| s.source.as_ref()),
+            Some(Source::Live(l)) if l.node_id == c.issuer().node.as_bytes().to_vec()
+        ));
+        let target = ev.target.as_ref().unwrap();
+        assert_eq!(
+            (target.resource_kind.as_str(), target.resource_id.clone()),
+            ("bucket", bucket().as_bytes().to_vec())
+        );
+        assert!(
+            !data.windows(KEY.len()).any(|w| w == KEY),
+            "CT-TEL-12: no object key byte in the audit event"
+        );
+        // the hook loop: partition 0, where the audit event sits, is drained like any other
+        f.committed(&c, bucket(), 0);
+        let _ = block_on(f.run_once(&mem));
+        assert_eq!(enqueued(&f).len(), 1, "an audit event enqueues no job");
+        assert_eq!(keys(&s), vec![KEY.to_vec()], "and calls no provider");
+        assert_eq!(job_audits(&mem).len(), 1, "and writes no second event");
+        let acked0 = mem
+            .get::<OutboxConsumer>(
+                &scope(&c),
+                &OutboxConsumerKey {
+                    consumer_id: CONSUMER.into(),
+                    partition: 0,
+                },
+            )
+            .map_or(0, |r| r.acked_order);
+        assert!(acked0 >= *order, "the feed consumed partition 0 past it");
         only_feed_records(&mem);
     }
 
@@ -1195,7 +1399,7 @@ mod jobs {
         let j = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), j)).unwrap();
         block_on(jobs.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Done)).unwrap();
+        block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Done, test_audit_node())).unwrap();
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), j);
         f.committed(&c, bucket(), P);
         let run = block_on(f.run_once(&mem));
@@ -1450,7 +1654,8 @@ mod jobs {
             *s.during.lock().unwrap() = Some(Box::new(move || {
                 if let Some(j) = f.pending_job(ns_of(&c), P, 1) {
                     let other = Jobs::with_holder(B, now);
-                    block_on(other.cancel(&*mem, &scope(&c), bucket(), j)).unwrap();
+                    block_on(other.cancel(&*mem, &scope(&c), bucket(), j, test_audit_node()))
+                        .unwrap();
                 }
             }));
         }
@@ -1501,8 +1706,15 @@ mod jobs {
         let jid = block_on(jobs.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&mem, &sc, bucket(), jid)).unwrap();
         block_on(jobs.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        let st = block_on(jobs.finish(&mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED")))
-            .unwrap();
+        let st = block_on(jobs.finish(
+            &mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         assert_eq!(st, JobState::DeadLetter);
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), jid);
         f.committed(&c, bucket(), P);
@@ -1576,8 +1788,15 @@ mod jobs {
         let refused = block_on(jobs.enqueue(&*mem, &sc, bucket(), input)).unwrap();
         let l = block_on(jobs.claim(&*mem, &sc, bucket(), refused)).unwrap();
         block_on(jobs.heartbeat(&*mem, &sc, bucket(), &l)).unwrap();
-        block_on(jobs.finish(&*mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED")))
-            .unwrap();
+        block_on(jobs.finish(
+            &*mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         f.pending.lock().unwrap().insert((ns_of(&c), P, 1), refused);
         {
             let (mem, c) = (mem.clone(), c.clone());
@@ -1665,7 +1884,15 @@ mod jobs {
         let jid = block_on(dead.enqueue(&mem, &sc, bucket(), input)).unwrap();
         let l = block_on(dead.claim(&mem, &sc, bucket(), jid)).unwrap();
         block_on(dead.heartbeat(&mem, &sc, bucket(), &l)).unwrap();
-        block_on(dead.finish(&mem, &sc, bucket(), &l, Finish::Refused("EXT_HOOK_DENIED"))).unwrap();
+        block_on(dead.finish(
+            &mem,
+            &sc,
+            bucket(),
+            &l,
+            Finish::Refused("EXT_HOOK_DENIED"),
+            test_audit_node(),
+        ))
+        .unwrap();
         let (b, sb) = feed();
         let b = b.with_jobs(Jobs::with_holder(B, now));
         b.committed(&c, bucket(), P);
@@ -1757,6 +1984,52 @@ mod jobs {
             (Some(JobState::Succeeded), 1, 1)
         );
         assert_eq!(acked(&mem, &c), 2);
+        // (SEAM-18 ruling R45) k1's audit trail in partition 0's order: finished(0) as a dead-letter, replayed(1) by
+        // the revive (the system actor, the fence kept, the last outcome's code name), finished(1) as succeeded
+        let trail: Vec<(u32, u32, i32, String)> = mem
+            .outbox
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, e)| e.r#type == event_type(EventClass::AuditRequired))
+            .filter_map(|(_, e)| {
+                let d = nv_stx_telemetry::audit::decode(&e.data).expect("a SEAM-18 event");
+                match d.event().details.as_ref().and_then(|x| x.details.clone()) {
+                    Some(Details::ExtJobFinished(x)) if x.job_id == j.job_id => {
+                        Some((d.event().kind_code, x.replays, x.outcome, x.outcome_code))
+                    }
+                    Some(Details::ExtJobReplayed(x)) if x.job_id == j.job_id => {
+                        assert_eq!(x.lease_fence, 5, "the dead-letter's fence, kept");
+                        Some((d.event().kind_code, x.replays, 0, x.last_outcome_code))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        {
+            use nv_stx_telemetry::audit::kinds::{EXT_JOB_FINISHED, EXT_JOB_REPLAYED};
+            use nv_stx_telemetry::audit::proto::ExtJobOutcome;
+            let unavailable = trail[0].3.clone();
+            assert!(!unavailable.is_empty(), "the dead-letter's code name");
+            assert_eq!(
+                trail,
+                [
+                    (
+                        EXT_JOB_FINISHED,
+                        0,
+                        ExtJobOutcome::DeadLetter as i32,
+                        unavailable.clone()
+                    ),
+                    (EXT_JOB_REPLAYED, 1, 0, unavailable),
+                    (
+                        EXT_JOB_FINISHED,
+                        1,
+                        ExtJobOutcome::Succeeded as i32,
+                        String::new()
+                    ),
+                ]
+            );
+        }
         only_feed_records(&mem);
     }
     /// Slice 5 (XO, slice 5 review M1): a provider that answers EXT_BINDING_REVOKED refuses the delivery for good.
@@ -2482,6 +2755,7 @@ mod derived_output {
             order: 1,
             output: output.map(|g| BindingOutput::of(DestinationGrantId::from_bytes(g).unwrap())),
             settings: None,
+            created_by: None,
         };
         let mut body = Vec::new();
         b.encode_body(&mut body).unwrap();
@@ -2927,7 +3201,8 @@ mod job_lease {
                 let jid = f.pending_job(ns_of(&c), P, 1).expect("the running job");
                 let mut r = vec![lease.heartbeat()];
                 let other = Jobs::with_holder(B, now);
-                block_on(other.cancel(&*mem, &scope(&c), bucket(), jid)).unwrap();
+                block_on(other.cancel(&*mem, &scope(&c), bucket(), jid, test_audit_node()))
+                    .unwrap();
                 let cancelled = job(&mem, &c, jid);
                 r.push(lease.heartbeat());
                 r.push(lease.checkpoint(b"late"));
@@ -3180,6 +3455,7 @@ mod s32_output_port {
             &self,
             _: &WorkerKey,
             _: &BindingConfigOffer,
+            _: &nv_stx_extension::supervisor::InvocationCharge,
             hook: HookId,
             object: ObservedObject<'_>,
             deadline: Duration,
@@ -3302,6 +3578,7 @@ mod s32_output_port {
                 release,
                 settings: None,
                 output: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                set_generation: 0,
                 namespace: Some([0x41; 16]),
             }));
             ev

@@ -977,6 +977,93 @@ fn kms2e_ii_a2_a_profile_update_needs_its_principal_and_idempotency_binding() {
 /// One change to a request.
 type Mutation = fn(&mut DispatchRequest);
 
+/// The forwarded update body CP-023 sends for the built-in compression default (laid by the independent encoder,
+/// `tools/fixture-ref/md_nsp_body.py`).
+fn update_compression_fixture() -> Vec<u8> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../schemas/records/md/fixtures/namespace-security-profile-bodies/v1/update-compression-builtin.hex",
+    );
+    let hex = std::fs::read_to_string(p).unwrap();
+    let hex = hex.trim();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// S4.8 task 3 slice B (owner rulings R1, 19 November 2026). ALLOW: a linked build admits the built-in default;
+/// an update naming no compression, or `none`, is admitted whether CP-010 is linked or not. DENY, before the grant
+/// (nothing read or written): a selected default in a build without CP-010 and another provider release
+/// (`EXT_PROVIDER_MISSING`), another codec of the built-in release (`ERR_UNSUPPORTED`).
+#[test]
+fn s48_a_compression_default_is_admitted_only_when_linked_and_built_in() {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        COMPRESSION_KIND_NONE, CompressionDefaultBody, DefaultsUpdate, decode_defaults_update,
+    };
+    let builtin = decode_defaults_update(&update_compression_fixture()).unwrap();
+    assert!(builtin.compression.is_some());
+    assert_eq!(admit_compression(&builtin, true), Ok(()));
+    assert_eq!(
+        admit_compression(&builtin, false),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut other_release = builtin.clone();
+    other_release
+        .compression
+        .as_mut()
+        .unwrap()
+        .provider
+        .as_mut()
+        .unwrap()
+        .release = vec![0x41; 16];
+    assert_eq!(
+        admit_compression(&other_release, true),
+        Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING)
+    );
+    let mut block = builtin.clone();
+    block.compression.as_mut().unwrap().codec_version = 1;
+    assert_eq!(admit_compression(&block, true), Err(err::ERR_UNSUPPORTED));
+    let unnamed = DefaultsUpdate {
+        compression: None,
+        ..builtin.clone()
+    };
+    let off = DefaultsUpdate {
+        compression: Some(CompressionDefaultBody {
+            kind: COMPRESSION_KIND_NONE,
+            ..CompressionDefaultBody::default()
+        }),
+        ..builtin
+    };
+    for linked in [true, false] {
+        assert_eq!(admit_compression(&unnamed, linked), Ok(()));
+        assert_eq!(admit_compression(&off, linked), Ok(()));
+    }
+}
+
+/// S4.8 task 3 slice B: the forwarded built-in body through `update_input` in this build: admitted where CP-010 is
+/// linked (`default`, `generic`), `EXT_PROVIDER_MISSING` before the grant in a build without it.
+#[test]
+fn s48_update_input_admits_the_builtin_default_only_in_a_cp010_build() {
+    let mut r = profile_request();
+    r.body = update_compression_fixture();
+    let got = update_input(&r);
+    if cfg!(feature = "provider-cp-010") {
+        let c = got.unwrap().body.compression.unwrap();
+        assert_eq!(
+            c.selection().unwrap(),
+            nv_stx_types::profile::Selection::Selected(
+                nv_stx_types::profile::CodecSelection::new(
+                    nv_stx_types::profile::BUILTIN_CP010_PROVIDER,
+                    nv_stx_types::profile::BUILTIN_CP010_CODEC,
+                )
+                .unwrap()
+            )
+        );
+    } else {
+        assert_eq!(got.err(), Some(nv_stx_errors::ext::EXT_PROVIDER_MISSING));
+    }
+}
+
 fn profile_event() -> ProfileEvent {
     ProfileEvent {
         event_id: [0xae; 16],
@@ -1518,6 +1605,32 @@ fn s27_a_binding_create_is_admitted_and_its_subscriptions_sorted() {
     assert_eq!(i.output.map(|g| *g.as_bytes()), Some([0x6d; 16]));
 }
 
+/// S3.3: the create's 201 body says whether the binding is Active or Pending, as `effective_state` in lowercase, beside
+/// the ID and the generation string (`PluginBindingCreated`); every other state is its lowercase name.
+#[test]
+fn s33_the_binding_create_body_carries_the_effective_state() {
+    use nv_stx_metadata::records::plugin_binding::EffectiveState as E;
+    let id = nv_stx_types::id::BindingId::from_bytes([0x42; 16]).unwrap();
+    let body = |e| {
+        serde_json::from_slice::<serde_json::Value>(&plugin_binding::created_body(id, 1, e))
+            .unwrap()
+    };
+    let active = body(E::Active);
+    assert_eq!(
+        active,
+        serde_json::json!({"binding_id": id.to_text(), "generation": "1", "effective_state": "active"})
+    );
+    assert_eq!(body(E::Pending)["effective_state"], "pending");
+    for (e, s) in [
+        (E::Draining, "draining"),
+        (E::Cancelling, "cancelling"),
+        (E::Suspended, "suspended"),
+        (E::Disabled, "disabled"),
+    ] {
+        assert_eq!(body(e)["effective_state"], s);
+    }
+}
+
 /// S2.7 task 3 slice 1, DENY: a two-entry chain and a missing field 4 are malformed; an If-Match is 412; each body
 /// fault (unknown member, unknown hook, unknown mode, a hook twice, a mode the hook does not offer, a timed mode with
 /// no deadline, no subscriptions, a digest that is not sha256 hex, config) is `MGT_FIELD_INVALID`, before any grant.
@@ -1969,6 +2082,235 @@ fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
     );
 }
 
+/// A binding read as CP-023 forwards it: `[tenant, namespace, bucket]`, the binding as field 6 `plugin_binding_id`,
+/// field 4 and 14 filled, no idempotency binding (a read is never keyed), no If-Match and no body.
+fn read_request() -> DispatchRequest {
+    let mut r = change_request(plugin_binding::OP_BINDING_GET, b"");
+    r.idempotency = None;
+    r
+}
+
+/// S2.7 binding read, ALLOW: CP-023's `metadata.plugin_bindings.get` is on the allowlist (and nobody else's: not the
+/// host, not CP-005); a read with no idempotency binding, If-Match or body is admitted, naming the chain's scope and
+/// bucket, field 6's binding and field 4's principal as the reader.
+#[test]
+fn s27g_a_binding_read_is_admitted_for_cp023_only() {
+    use plugin_binding::{OP_BINDING_GET, read_input};
+    let provider = |name: &str| Origin::Provider {
+        code: HOST_METHOD_METADATA_DISPATCH,
+        provider: name.into(),
+        release_digest: [0xc2; 32],
+    };
+    assert!(allowed(&provider("cp-023"), OP_BINDING_GET));
+    assert!(!allowed(&provider("cp-005"), OP_BINDING_GET));
+    assert!(!allowed(&Origin::Host, OP_BINDING_GET));
+    let i = read_input(&read_request()).unwrap();
+    assert_eq!(i.scope.tenant.as_bytes(), &[0x61; 16]);
+    assert_eq!(i.bucket.as_bytes(), &[0x91; 16]);
+    assert_eq!(i.binding.as_bytes(), &[0xBD; 16]);
+    assert_eq!(i.reader.as_bytes(), &PRINCIPAL);
+    // a stray idempotency binding is neither required nor read
+    let mut keyed = read_request();
+    keyed.idempotency = binding_request("").idempotency;
+    assert_eq!(read_input(&keyed).unwrap(), i);
+}
+
+/// S2.7 binding read, DENY: a chain other than `[tenant, namespace, bucket]`, no principal (field 4) and no principal
+/// state generation (field 14) are malformed; a field 6 that names no well-formed binding (missing, another name,
+/// another kind's ID, unparseable or non-canonical text, two entries) is the concealed not-found; an If-Match is 412 and
+/// a body 422; each before any grant or read.
+#[test]
+fn s27g_a_malformed_binding_read_is_refused_before_any_grant() {
+    use plugin_binding::{PLUGIN_BINDING_ID, read_input};
+    let mut short = read_request();
+    short.target_chain.pop();
+    let mut deep = read_request();
+    deep.target_chain.push(ScopeRef {
+        kind: 4,
+        id: vec![0xBD; 16],
+    });
+    let mut anon = read_request();
+    anon.principal = None;
+    let mut unverified = read_request();
+    unverified.principal_state_generation = 0;
+    for r in [short, deep, anon, unverified] {
+        assert_eq!(read_input(&r).unwrap_err(), err::ERR_MALFORMED_MESSAGE);
+    }
+    let upper = bd_text().to_uppercase().replacen("BD_", "bd_", 1);
+    for params in [
+        vec![],
+        vec![path_param("binding_id", &bd_text())],
+        vec![path_param(
+            PLUGIN_BINDING_ID,
+            &bd_text().replacen("bd_", "cb_", 1),
+        )],
+        vec![path_param(
+            PLUGIN_BINDING_ID,
+            "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz",
+        )],
+        vec![path_param(PLUGIN_BINDING_ID, &upper)],
+        vec![
+            path_param(PLUGIN_BINDING_ID, &bd_text()),
+            path_param(PLUGIN_BINDING_ID, &bd_text()),
+        ],
+    ] {
+        let mut r = read_request();
+        r.path_params = params;
+        assert_eq!(
+            read_input(&r).unwrap_err(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{:?}",
+            r.path_params
+        );
+    }
+    let mut matched = read_request();
+    matched.if_match = Some(1);
+    assert_eq!(
+        read_input(&matched).unwrap_err(),
+        err::ERR_REVISION_CONFLICT
+    );
+    let mut bodied = read_request();
+    bodied.body = b"{}".to_vec();
+    assert_eq!(
+        read_input(&bodied).unwrap_err(),
+        nv_stx_errors::mgt::MGT_FIELD_INVALID
+    );
+}
+
+/// A stored binding as CP-019's read answers it: a sync `put.admit` subscription with a deadline and an async
+/// `object.committed` one without.
+fn stored_binding() -> nv_stx_metadata::records::plugin_binding::PluginBinding {
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+    };
+    PluginBinding {
+        binding_id: vec![0xBD; 16],
+        generation: 2,
+        bucket_id: vec![0x91; 16],
+        installation_id: vec![0x42; 16],
+        installation_generation: 1,
+        release_digest: vec![0xD1; 32],
+        schema_digest: vec![0; 32],
+        desired_state: DesiredState::Enabled as i32,
+        disable_mode: 0,
+        effective_state: EffectiveState::Active as i32,
+        reason: 0,
+        subscriptions: vec![
+            Subscription {
+                hook: 1,
+                mode: HookMode::Sync as i32,
+                required: true,
+                deadline_ms: 5000,
+            },
+            Subscription {
+                hook: 8,
+                mode: HookMode::Async as i32,
+                required: false,
+                deadline_ms: 0,
+            },
+        ],
+        order: 1,
+        settings: None,
+        output: None,
+        created_by: None,
+    }
+}
+
+/// S2.7 binding read, ALLOW: the owner's read answers 200 with the generation as the ETag, no `AuditRef` (a read), and
+/// the `PluginBindingView` whose members are exactly the component's (read from `components.v1.json`, an independent
+/// oracle: every required member present, no member the component does not declare, the subscription items likewise),
+/// with the stored values; a disabled one reads `disabled`/`disabled`. DENY: every concealed cause (CP-019's for a
+/// non-owner, another namespace or bucket, an unknown binding; storage's own for a malformed field 6) is the same 404
+/// body byte for byte, with no detail code, no ETag and no view; a stored code this build cannot name is 500, never a
+/// partial view.
+#[test]
+fn s27g_the_owners_read_renders_the_view_and_every_concealed_cause_one_body() {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode, EffectiveState};
+    use plugin_binding::{read_answer, read_input};
+    let components: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/openapi/components.v1.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let schema = &components["components"]["schemas"]["PluginBindingView"];
+    assert_eq!(schema["additionalProperties"], false);
+    let item = &schema["properties"]["subscriptions"]["items"];
+    assert_eq!(item["additionalProperties"], false);
+    let fits = |v: &serde_json::Value, s: &serde_json::Value| {
+        let o = v.as_object().unwrap();
+        let declared = s["properties"].as_object().unwrap();
+        o.keys().all(|k| declared.contains_key(k))
+            && s["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| o.contains_key(r.as_str().unwrap()))
+    };
+    let ok = read_answer(Ok(stored_binding()), &RID);
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.etag_revision, Some(2));
+    assert!(ok.audit_ref.is_empty());
+    let v: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
+    assert!(fits(&v, schema), "{v}");
+    for s in v["subscriptions"].as_array().unwrap() {
+        assert!(fits(s, item), "{s}");
+    }
+    assert_eq!(v["binding_id"], bd_text());
+    assert_eq!(v["generation"], "2");
+    assert_eq!(v["desired_state"], "enabled");
+    assert_eq!(v["effective_state"], "active");
+    assert_eq!(v["release_digest"], format!("sha256:{}", "d1".repeat(32)));
+    assert_eq!(
+        v["subscriptions"],
+        serde_json::json!([
+            {"hook": "put.admit", "mode": "sync", "required": true, "deadline_ms": 5000},
+            {"hook": "object.committed", "mode": "async", "required": false},
+        ])
+    );
+    let off = nv_stx_metadata::records::plugin_binding::PluginBinding {
+        generation: 3,
+        desired_state: DesiredState::Disabled as i32,
+        disable_mode: DisableMode::Drain as i32,
+        effective_state: EffectiveState::Disabled as i32,
+        ..stored_binding()
+    };
+    let d = read_answer(Ok(off), &RID);
+    let v: serde_json::Value = serde_json::from_slice(&d.body).unwrap();
+    assert_eq!(
+        (d.etag_revision, &v["desired_state"], &v["effective_state"]),
+        (
+            Some(3),
+            &serde_json::json!("disabled"),
+            &serde_json::json!("disabled")
+        )
+    );
+    // DENY: one body for every concealed cause
+    let concealed = read_answer(
+        Err(nv_stx_errors::NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build()),
+        &RID,
+    );
+    let mut malformed = read_request();
+    malformed.path_params = vec![path_param(
+        plugin_binding::PLUGIN_BINDING_ID,
+        "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz",
+    )];
+    let early = plugin_binding::refuse(read_input(&malformed).unwrap_err(), &RID);
+    assert_eq!(concealed.status, 404);
+    assert_eq!(concealed.body, early.body);
+    assert_eq!(detail_code(&concealed), "");
+    assert!(concealed.etag_revision.is_none() && concealed.audit_ref.is_empty());
+    assert!(!String::from_utf8_lossy(&concealed.body).contains("bd_"));
+    // a stored mode this build cannot name: 500, no view
+    let mut odd = stored_binding();
+    odd.subscriptions[1].mode = 99;
+    let bad = read_answer(Ok(odd), &RID);
+    assert_eq!(bad.status, 500);
+    assert!(bad.etag_revision.is_none());
+}
+
 /// S2.7 task 3 slice 3: the enable and disable events pass the SEAM-18 codec (encode, then decode with every field
 /// rule) under their registered kinds, with their route's action and the states and generations as given. (#2685 L1,
 /// review HIGH) A disable of a suspended binding, which stays Suspended, passes too, so its route is served.
@@ -2097,6 +2439,7 @@ fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
         order: 1,
         settings: None,
         output: None,
+        created_by: None,
     };
     assert_eq!(
         plan_from(std::slice::from_ref(&active), Some(release)),
