@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::dispatch::{
-    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    BindingRef, CandidateView, HookDispatcher, MetadataView, PrePublishOutcome, WindowView,
 };
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -225,6 +225,24 @@ pub trait LiveWorker: Send {
         let _ = (hook, input, deadline);
         Err(ExtError::ProviderUnavailable)
     }
+    /// Runs one `put.inspect` gate on one window of a PUT's body (S3.8 slice 8, M1 bounded inspection: the first
+    /// window). An `Err` is a gate failure, never a pass. A worker whose wire cannot carry it answers
+    /// `EXT_PROVIDER_UNAVAILABLE` (the default), which fails closed.
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let _ = (hook, input, deadline);
+        Err(ExtError::ProviderUnavailable)
+    }
+    /// (S3.8 correlated state) Sets, or with `None` clears, the request the next gates are for: they send its
+    /// correlation and reach its context on that key (SEAM-16 §3.11). The default ignores it: a worker that cannot
+    /// carry it sends no correlation, and its state calls on that key answer as before.
+    fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        let _ = request;
+    }
     /// (WP-D2-04 task 7) What the broker observed of the last call, from its session ([`InvocationUsage`]; nothing by
     /// default). Never a figure the worker reported (SEAM-16 INV-EXT-61).
     fn usage(&self) -> InvocationUsage {
@@ -288,6 +306,9 @@ impl State {
 pub struct WorkerSupervisor<L> {
     launcher: L,
     state: Mutex<State>,
+    /// (S3.8) The live contexts of the requests this binding's hooks gate: a request's `put.admit` opens its context,
+    /// its `object.pre-publish` takes it (SEAM-16 §3.11).
+    requests: crate::broker::state::RequestContexts,
     /// The armed failpoints, each with its hook and object-key prefix (module docs, "Failpoints").
     #[cfg(feature = "dev-failpoints")]
     faults: Vec<FaultArm>,
@@ -320,10 +341,16 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
                 backoff: RESTART_BACKOFF_MIN,
                 served: false,
             }),
+            requests: crate::broker::state::RequestContexts::new(),
             #[cfg(feature = "dev-failpoints")]
             faults: Vec::new(),
             meters: None,
         }
+    }
+
+    /// How many request contexts are live (S3.8; diagnostics and tests).
+    pub fn live_requests(&self) -> usize {
+        self.requests.len()
     }
 
     /// Counts every worker call in `meters`, the broker's plugin-work counters (module docs, "Plugin-work counters").
@@ -333,6 +360,93 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         self
     }
 
+    /// As [`Self::gate_configured`], for the request `ctx` (S3.8 correlated state): a `put.admit` is sent the request's
+    /// correlation and reaches its context, opened here when it has none; any other gate (a GET's `get.admit`, which no
+    /// pre-publish follows) opens none, so it never takes a slot from a PUT in flight. `ctx`'s object key is the
+    /// failpoints' key, and the call is charged to `ctx` ([`charge_of`]).
+    ///
+    /// # Errors
+    /// As [`Self::gate`].
+    pub fn gate_request(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let request = (hook.name() == "put.admit")
+            .then(|| self.requests.open(correlation_of(ctx)))
+            .flatten();
+        let charge = charge_of(ctx);
+        self.gate_on(
+            key,
+            config,
+            object_key(ctx),
+            Some(&charge),
+            hook,
+            input,
+            deadline,
+            request,
+        )
+    }
+
+    /// As [`Self::pre_publish_configured`], for the request `ctx` (S3.8 correlated state): the request's last hook, so
+    /// it takes the request's context (what its `put.admit` stored there), which ends with this call. Charged to `ctx`.
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` is a refusal, never a publish.
+    pub fn pre_publish_request(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        let request = self.requests.take(correlation_of(ctx));
+        let charge = charge_of(ctx);
+        self.serve(
+            key,
+            config,
+            Some(hook),
+            Some(input.key),
+            Some(&charge),
+            deadline,
+            |w, d| in_request(w, request, |w| w.pre_publish(hook, input, d)),
+        )
+    }
+
+    /// Runs one `put.inspect` gate on one window of the request `ctx`'s body on the worker for `key` (S3.8 slice 8),
+    /// starting or replacing it first when needed, as [`Self::gate`] does: the same worker that answers the binding's
+    /// `put.admit` (INV-EXT-29). It reaches the request's context, which its `put.admit` opened (its pre-publish takes
+    /// it); it opens none. Charged to `ctx`.
+    ///
+    /// # Errors
+    /// As [`Self::gate`]; every `Err` refuses the PUT, never a pass.
+    pub fn inspect_request(
+        &self,
+        key: &WorkerKey,
+        config: &BindingConfigOffer,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let request = self.requests.find(correlation_of(ctx));
+        let charge = charge_of(ctx);
+        self.serve(
+            key,
+            config,
+            Some(hook),
+            Some(input.key),
+            Some(&charge),
+            deadline,
+            |w, d| in_request(w, request, |w| w.inspect(hook, input, d)),
+        )
+    }
     /// Arms `faults`, each for the calls of its hook (or of every hook) whose object key starts with its (non-empty)
     /// prefix; an empty prefix arms nothing (module docs, "Failpoints").
     #[cfg(feature = "dev-failpoints")]
@@ -399,12 +513,12 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        self.gate_on(key, config, None, charge, hook, input, deadline)
+        self.gate_on(key, config, None, charge, hook, input, deadline, None)
     }
 
     /// As [`Self::gate_configured`], for the request on the object key `object`, when it names one (the failpoints'
     /// key; module docs), charged to `charge` when given (module docs, "Plugin-work counters").
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // the call's key, settings, failpoint key, charge, hook, input, deadline and request
     fn gate_on(
         &self,
         key: &WorkerKey,
@@ -414,9 +528,10 @@ impl<L: WorkerLauncher> WorkerSupervisor<L> {
         hook: HookId,
         input: MetadataView<'_>,
         deadline: Duration,
+        request: Option<crate::broker::state::RequestState>,
     ) -> Result<GateOutcome, ExtError> {
         self.serve(key, config, Some(hook), object, charge, deadline, |w, d| {
-            w.gate(hook, input, d)
+            in_request(w, request, |w| w.gate(hook, input, d))
         })
     }
 
@@ -832,11 +947,10 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
-        self.supervisor.gate_on(
+        self.supervisor.gate_request(
             &key,
             &BindingConfigOffer::default(),
-            object_key(ctx),
-            Some(&charge_of(ctx)),
+            ctx,
             hook,
             input,
             deadline,
@@ -870,15 +984,8 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
             .map_or_else(BindingConfigOffer::default, |s| BindingConfigOffer {
                 settings_json: s.to_vec(),
             });
-        self.supervisor.gate_on(
-            &key,
-            &config,
-            object_key(ctx),
-            Some(&charge_of(ctx)),
-            hook,
-            input,
-            deadline,
-        )
+        self.supervisor
+            .gate_request(&key, &config, ctx, hook, input, deadline)
     }
 
     // S3.8 slice 3: the bound worker answers object.pre-publish as it answers put.admit; a worker that cannot carry it,
@@ -891,9 +998,54 @@ impl<L: WorkerLauncher> HookDispatcher for SupervisedGate<L> {
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
         let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
-        self.supervisor
-            .pre_publish_on(&key, Some(&charge_of(ctx)), hook, input, deadline)
+        // S3.8: the request's last hook takes its context, so it is freed as the request ends
+        self.supervisor.pre_publish_request(
+            &key,
+            &BindingConfigOffer::default(),
+            ctx,
+            hook,
+            input,
+            deadline,
+        )
     }
+
+    // S3.8 slice 8: the bound worker answers put.inspect on a whole PUT's first window, as it answers put.admit; a
+    // worker that cannot carry it, or cannot run, fails closed (INV-EXT-18), never as a pass
+    fn inspect_window(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let key = *self.key.lock().map_err(|_| ExtError::ProviderUnavailable)?;
+        self.supervisor.inspect_request(
+            &key,
+            &BindingConfigOffer::default(),
+            ctx,
+            hook,
+            input,
+            deadline,
+        )
+    }
+}
+
+/// Runs `call` on `w` for the request `request` (S3.8): set before, cleared after, so no later call, for another request,
+/// reaches this one's context.
+fn in_request<O>(
+    w: &mut dyn LiveWorker,
+    request: Option<crate::broker::state::RequestState>,
+    call: impl FnOnce(&mut dyn LiveWorker) -> O,
+) -> O {
+    let set = request.is_some();
+    if set {
+        w.set_request(request);
+    }
+    let out = call(w);
+    if set {
+        w.set_request(None);
+    }
+    out
 }
 
 /// (WP-D2-04 task 7) What a kernel-minted request context charges a plugin call to: its bucket and its verified
@@ -905,6 +1057,12 @@ pub fn charge_of(ctx: &RequestContext) -> InvocationCharge {
         bucket: ctx.bucket().map(|b| b.bucket),
         principal: Some(ctx.principal().principal),
     }
+}
+
+/// The request context's correlation (S3.8; SEAM-16 §3.11 "Request … ID"): the request's ID, which every hook of one
+/// request is given in the same context.
+fn correlation_of(ctx: &RequestContext) -> [u8; crate::broker::state::CORRELATION_LEN] {
+    *ctx.request_id().as_bytes()
 }
 
 /// The object key a request's context names (unresolved or resolved), for the supervisor's failpoints; `None` for a
@@ -927,6 +1085,9 @@ fn object_key(ctx: &RequestContext) -> Option<&[u8]> {
 pub struct LocalDevLauncher {
     launches: Mutex<std::sync::mpsc::Sender<LaunchJob>>,
     grants: Option<LocalGrantResolver>,
+    /// (S3.8) The capabilities each worker is granted, as far as local development implements them
+    /// (`LocalDevWorker::grant_requested`); empty: none, every host call denied.
+    capabilities: Vec<String>,
 }
 
 /// (S3.9) Each launch's host grant, by the launch's key; `None`: no grant (every host call denied).
@@ -969,6 +1130,7 @@ impl LocalDevLauncher {
         Ok(LocalDevLauncher {
             launches: Mutex::new(tx),
             grants: None,
+            capabilities: Vec::new(),
         })
     }
 
@@ -977,6 +1139,14 @@ impl LocalDevLauncher {
     #[must_use]
     pub fn with_grants(mut self, grants: LocalGrantResolver) -> Self {
         self.grants = Some(grants);
+        self
+    }
+
+    /// (S3.8) Grants every worker `capabilities` (the operator's `[dev_worker] capabilities`, as the unit launcher's
+    /// grant), intersected with what local development implements (SEAM-16 INV-EXT-14: no input adds a capability).
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.capabilities = capabilities;
         self
     }
 }
@@ -998,7 +1168,10 @@ impl WorkerLauncher for LocalDevLauncher {
             .recv()
             .map_err(|_| ExtError::ProviderUnavailable)?
             .map_err(|_| ExtError::ProviderUnavailable)?;
-        // S3.9: the binding's grant before any invocation; without one every host call stays denied
+        if !self.capabilities.is_empty() {
+            w.grant_requested(&self.capabilities);
+        }
+        // S3.9: the binding's grant before any invocation (it supersedes the capability list's cut)
         if let Some(g) = self.grants.as_ref().and_then(|g| g(key)) {
             w.set_host_grant(g);
         }
@@ -1055,6 +1228,23 @@ impl LiveWorker for crate::sandbox::local_dev::LocalDevWorker {
     ) -> Result<PrePublishOutcome, ExtError> {
         let input = candidate_input(input)?;
         crate::sandbox::local_dev::LocalDevWorker::pre_publish(self, hook, input, deadline)
+    }
+
+    fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        crate::sandbox::local_dev::LocalDevWorker::set_request(self, request);
+    }
+
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let bytes = input.bytes;
+        let (input, window) = inspect_input(input)?;
+        crate::sandbox::local_dev::LocalDevWorker::inspect(
+            self, hook, input, window, bytes, deadline,
+        )
     }
 
     // S2.8: the local worker runs configuration callbacks over the same session
@@ -1119,6 +1309,43 @@ fn candidate_input(c: CandidateView<'_>) -> Result<crate::rpc::proto::CandidateI
     })
 }
 
+/// The wire input of one `put.inspect` window. The window is checked against its SHA-256 before the
+/// worker sees a byte; a mismatch, or text that is not UTF-8, is refused (`EXT_PROVIDER_UNAVAILABLE`), never passed
+/// through altered.
+fn inspect_input(
+    w: WindowView<'_>,
+) -> Result<
+    (
+        crate::rpc::proto::InspectInput,
+        crate::rpc::proto::StreamWindow,
+    ),
+    ExtError,
+> {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, w.bytes);
+    if digest.as_ref() != w.sha256.as_slice() {
+        return Err(ExtError::ProviderUnavailable);
+    }
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
+    let mut user_metadata = std::collections::BTreeMap::new();
+    for (k, v) in w.user_metadata {
+        user_metadata.insert(text(k)?, text(v)?);
+    }
+    let input = crate::rpc::proto::InspectInput {
+        bucket: text(w.bucket)?,
+        key: text(w.key)?,
+        size: w.size,
+        content_type: text(w.content_type)?,
+        user_metadata,
+    };
+    let window = crate::rpc::proto::StreamWindow {
+        offset: w.offset,
+        len: u32::try_from(w.bytes.len()).map_err(|_| ExtError::ProviderUnavailable)?,
+        eos: w.eos,
+        extensions: Default::default(),
+    };
+    Ok((input, window))
+}
+
 /// The production worker (SEAM-16 §12.2; SEAM-19 §3.5): an `nvstx-worker@<uid>` unit that storage's launcher
 /// started through systemd ([`crate::sandbox::unit_launch::start_in_unit`]). Killing it ends the unit.
 impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
@@ -1168,6 +1395,22 @@ impl LiveWorker for crate::sandbox::unit_launch::UnitWorker {
     ) -> Result<PrePublishOutcome, ExtError> {
         let input = candidate_input(input)?;
         crate::sandbox::unit_launch::UnitWorker::pre_publish(self, hook, input, deadline)
+    }
+
+    fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        crate::sandbox::unit_launch::UnitWorker::set_request(self, request);
+    }
+
+    // S3.8 slice 8: the production worker answers put.inspect too, as the local worker does
+    fn inspect(
+        &mut self,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let bytes = input.bytes;
+        let (input, window) = inspect_input(input)?;
+        crate::sandbox::unit_launch::UnitWorker::inspect(self, hook, input, window, bytes, deadline)
     }
 
     // S2.8: the production worker runs the binding scope's `config.validate` callback too

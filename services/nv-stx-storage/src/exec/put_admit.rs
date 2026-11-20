@@ -113,6 +113,14 @@ fn pre_publish_of(
         .transpose()
 }
 
+/// (S2.7 3e, S3.8) The gates a bucket's binding installs on one PutObject on a resolving host: its W5 pre-publish gate
+/// and its W2 put.inspect gate, each the binding's own worker (`None`: that hook's plan is empty).
+#[derive(Default)]
+pub(crate) struct Gates {
+    pub(crate) pre_publish: Option<PrePublishGate>,
+    pub(crate) put_inspect: Option<PrePublishGate>,
+}
+
 /// S3.4 T5 (SEAM-21 INV-ADM-48): each bound bucket's `plugin_jobs` held by this process's PUTs in flight. A PUT whose
 /// plans run a binding's worker takes one slot before any byte is staged and holds it until its publication ends; the
 /// slot returns on every exit, a refusal, a panic or a cancelled client included ([`JobSlot`]'s `Drop`).
@@ -173,8 +181,8 @@ pub(crate) struct GateRead<const N: usize> {
     jobs: Option<Result<Option<u64>, NvStxError>>,
 }
 
-/// A PutObject's read: the `put.admit` and `object.pre-publish` plans.
-pub(crate) type PutRead = GateRead<2>;
+/// A PutObject's read: the `put.admit`, (S3.8) `put.inspect` and `object.pre-publish` plans.
+pub(crate) type PutRead = GateRead<3>;
 
 /// A CompleteMultipartUpload's read: the `object.pre-publish` plan.
 pub(crate) type CompleteRead = GateRead<1>;
@@ -221,11 +229,11 @@ fn plans_and_slot<'r, M: MetadataAuthority, const N: usize>(
     };
     Ok((plans, slot))
 }
-
 /// (S2.7 3e) A PutObject's gates on a resolving host (a product start, [`Resolver`]): one read of the bucket's records
-/// gives the `put.admit` and `object.pre-publish` plans; `put.admit` runs on the bound binding's worker, then `put`
-/// runs with the pre-publish gate its plan installs. Every refusal answers before `put` is called, so no byte is
-/// staged (D36 (c)); an unbound bucket runs no gate.
+/// gives the `put.admit`, `put.inspect` and `object.pre-publish` plans; `put.admit` runs on the bound binding's worker,
+/// then `put` runs with the gates the other two plans install ([`Gates`]; S3.8: put.inspect at W2 on the first window,
+/// under the binding's own key and settings). Every refusal answers before `put` is called, so no byte is staged
+/// (D36 (c)); an unbound bucket runs no gate.
 ///
 /// S3.4 T5 (SEAM-21 INV-ADM-48): when a plan runs a binding's worker, the PUT first takes one of the bucket's
 /// `plugin_jobs` slots ([`ProcessingSlots`]) and holds it through `put`, so its processing is reserved at admission. At
@@ -241,17 +249,17 @@ pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = PutRead>>) -> PutRead,
     ctx: &RequestContext,
     t: &px::PutTarget,
-    put: impl FnOnce(Option<PrePublishGate>) -> R,
+    put: impl FnOnce(Gates) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
     then_put_resolved_audited(None, resolver, md, block_on, ctx, t, put)
 }
 
 /// [`then_put_resolved`], whose refusal is also handed to `audit` as `ext.hook.denied` (S3.7: a refused hook is audited
 /// on the resolver path as on the gate path, [`then_put_audited`]): a refusal of the records read, of the `put.admit`
-/// plan or of its bound worker is the `put.admit` hook's, one of the `object.pre-publish` plan that hook's. The
-/// `plugin_jobs` ceiling's `ADM_RATE_LIMITED` (S3.4 T5) is admission, not a hook's refusal, and is not handed over.
-/// The refusal returned is exactly `then_put_resolved`'s, whatever the hand-over does, and an admitted PUT hands
-/// nothing over.
+/// plan or of its bound worker is the `put.admit` hook's, one of the `put.inspect` or `object.pre-publish` plan that
+/// hook's. The `plugin_jobs` ceiling's `ADM_RATE_LIMITED` (S3.4 T5) is admission, not a hook's refusal, and is not
+/// handed over. The refusal returned is exactly `then_put_resolved`'s, whatever the hand-over does, and an admitted PUT
+/// hands nothing over.
 ///
 /// # Errors
 /// The refusal's status and registered code.
@@ -262,7 +270,7 @@ pub(crate) fn then_put_resolved_audited<M: MetadataAuthority, R>(
     block_on: impl FnOnce(Pin<&mut dyn Future<Output = PutRead>>) -> PutRead,
     ctx: &RequestContext,
     t: &px::PutTarget,
-    put: impl FnOnce(Option<PrePublishGate>) -> R,
+    put: impl FnOnce(Gates) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
     let denied = |hook: &'static str| {
         move |e: (RpcStatus, ErrorCode)| {
@@ -271,12 +279,16 @@ pub(crate) fn then_put_resolved_audited<M: MetadataAuthority, R>(
         }
     };
     let admit_denied = denied(super::hook_denied::PUT_ADMIT);
-    let ([admit, pre], _slot) = plans_and_slot(
+    let ([admit, inspect, pre], _slot) = plans_and_slot(
         resolver,
         md,
         block_on,
         ctx,
-        [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
+        [
+            binding_gate::PUT_ADMIT,
+            binding_gate::PUT_INSPECT,
+            binding_gate::PRE_PUBLISH,
+        ],
     )
     .map_err(|e| {
         if e.1 == adm::ADM_RATE_LIMITED {
@@ -288,8 +300,15 @@ pub(crate) fn then_put_resolved_audited<M: MetadataAuthority, R>(
     if let Some((w, b)) = worker_of(resolver, admit).map_err(admit_denied)? {
         run_bound(&w, Some(w.release()), false, ctx, t, Some(&b)).map_err(admit_denied)?;
     }
-    let pre = pre_publish_of(resolver, pre).map_err(denied(super::hook_denied::PRE_PUBLISH))?;
-    Ok(put(pre))
+    // the same shape as pre-publish: the binding's worker, a required gate (a failure refuses, never a pass)
+    let put_inspect =
+        pre_publish_of(resolver, inspect).map_err(denied(super::hook_denied::PUT_INSPECT))?;
+    let pre_publish =
+        pre_publish_of(resolver, pre).map_err(denied(super::hook_denied::PRE_PUBLISH))?;
+    Ok(put(Gates {
+        pre_publish,
+        put_inspect,
+    }))
 }
 
 /// (S2.7 3e) A CompleteMultipartUpload's `object.pre-publish` gate on a resolving host, from the bucket's records.
@@ -336,24 +355,30 @@ pub(crate) fn complete_pre_publish_resolved_audited<'r, M: MetadataAuthority>(
 
 /// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
 /// No hook covers a multipart upload yet (no part-ready, and a Complete runs only `object.pre-publish`), so an upload
-/// would carry bytes past `put.admit`: a bucket whose `put.admit` plan runs refuses the create with `EXT_UNSUPPORTED`
-/// (`NotImplemented` 501). The plan's own refusal and a failed records read refuse too (SEAM-16 INV-EXT-18); an unbound
-/// bucket, or one bound to other hooks only, runs `create` as before, with no lookup, launch or worker RPC
-/// (INV-EXT-38). Every refusal answers before `create` is called, so no upload is stored.
+/// would carry bytes past `put.admit` (or, S3.8, past `put.inspect`): a bucket whose `put.admit` or `put.inspect` plan
+/// runs refuses the create with `EXT_UNSUPPORTED` (`NotImplemented` 501). The plan's own refusal and a failed records
+/// read refuse too (SEAM-16 INV-EXT-18); an unbound bucket, or one bound to other hooks only, runs `create` as before,
+/// with no lookup, launch or worker RPC (INV-EXT-38). Every refusal answers before `create` is called, so no upload is stored.
 ///
 /// # Errors
 /// The refusal's status and registered code.
 pub(crate) fn create_upload_resolved<M: MetadataAuthority, R>(
     md: &M,
-    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<2>>>) -> Plans<2>,
     ctx: &RequestContext,
     create: impl FnOnce() -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    let [(plan, _)] = resolved(md, ctx, [binding_gate::PUT_ADMIT], block_on)?;
-    match plan {
-        Plan::NoRecords | Plan::Empty => Ok(create()),
-        Plan::Refuse(c) => Err((RpcStatus::Failed, c)),
-        Plan::Run => Err((RpcStatus::Failed, ext::EXT_UNSUPPORTED)),
+    // S3.8: a put.inspect binding refuses too: an upload's parts would carry bytes it never inspects
+    let [(admit, _), (inspect, _)] = resolved(
+        md,
+        ctx,
+        [binding_gate::PUT_ADMIT, binding_gate::PUT_INSPECT],
+        block_on,
+    )?;
+    match (admit, inspect) {
+        (Plan::Refuse(c), _) | (_, Plan::Refuse(c)) => Err((RpcStatus::Failed, c)),
+        (Plan::Run, _) | (_, Plan::Run) => Err((RpcStatus::Failed, ext::EXT_UNSUPPORTED)),
+        _ => Ok(create()),
     }
 }
 
@@ -500,7 +525,9 @@ pub(crate) fn supervised(
             observe: s,
         });
     }
-    let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
+    // S3.8: the operator's capabilities, as the unit route's grant (`state.private` for a request's correlated state)
+    let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?
+        .with_capabilities(w.capabilities.clone());
     // S3.9: the local launch applies the same host grant as the unit route (S4.23 piece B)
     let launcher = match grants(w)? {
         Some(g) => launcher.with_grants(g),
