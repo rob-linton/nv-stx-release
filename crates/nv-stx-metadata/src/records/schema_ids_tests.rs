@@ -41,6 +41,7 @@ const BODIES: &[(&str, u16)] = bodies![
     credential::S3CredentialBody,
     delete_mark::DeleteMarkFloor,
     delete_mark::UnstampedDeleteMark,
+    meta_roll_lease::MetaRollLease,
     deployment_gc::DeploymentDescriptor,
     deployment_gc::GcCoordinatorLease,
     deployment_gc::ProtectedTimestampLease,
@@ -212,4 +213,7 @@ fn every_schema_id_is_unique() {
     // S85 (nv-stx5's SEAM-03 ruling of 19 November 2026; 0x034A is HeldKeyMarker's): 0x034B is the namespace
     // BindingState 0x85 value body
     assert_eq!(by_id.get(&0x034B), Some(&vec!["BindingStateValue"]));
+    // OQ-D0-17 (B) slice 3, pilot HIGH-2 (0x034A-0x034D claimed by open branches): 0x034E is the infrastructure
+    // MetaRollLease 0x25 body
+    assert_eq!(by_id.get(&0x034E), Some(&vec!["MetaRollLease"]));
 }
