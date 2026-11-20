@@ -2557,7 +2557,8 @@ job, SEAM-23 §3.18.1):
   The agent's refusals before the roll runs do not: no single member or a journal phase that is not this upgrade's
   (`ERR_FAILED_PREREQUISITE`), and no broker, no readable addresses or no single local member after the bounded wait
   (`DEP_ROLL_QUORUM_UNSAFE`) return without a resume (`services/nv-stx-agent/src/mgmt/package/meta_roll.rs:297-356`),
-  so a resumed roll that had drained keeps PD's evict-leader scheduler until a later resume (MINOR-LOG). The
+  so a resumed roll that had drained keeps PD's evict-leader scheduler; a `failed` upgrade is never resumed at a start,
+  so nothing on main removes it yet (the agent's reconcile that does is #3430, in the queue). The
   operation's final rev is one of these, with no outcome audit record, as for every service upgrade
   (`meta_roll.rs:370`; `service_upgrades.rs:1316`):
   - `succeeded`, shown `activated`, only after readiness and the resume (`service_upgrades.rs:512`);
