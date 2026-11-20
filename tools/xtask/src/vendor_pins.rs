@@ -285,7 +285,11 @@ mod tests {
                 "{g} is in the set"
             );
         }
-        // 61 names less the 9 forms of the three excluded keys (their dashed form is the key itself)
-        assert_eq!(got.len(), 52);
+        // 61 names less the 9 forms of the three excluded keys (their dashed form is the key itself), plus the
+        // 11 distinct forms of the four NIXL 1.5.2 pins (S0.9 task 4; libnixl.so is both soname and file)
+        assert_eq!(got.len(), 63);
+        for n in ["libnixl.so", "libplugin_UCX.so", "libnixl-common"] {
+            assert!(got.iter().any(|g| g == n), "{n} missing from {got:?}");
+        }
     }
 }
