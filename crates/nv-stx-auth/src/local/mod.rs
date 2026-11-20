@@ -20,7 +20,7 @@ pub mod password;
 
 use core::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Instant;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -38,7 +38,9 @@ pub use password::{
     PasswordPolicy, PhcString, PolicyError, Verified, argon2_computations_on_this_thread,
 };
 
-/// Concurrent hash computations per host (SEAM-14 §3.4).
+/// Concurrent hash computations per process (SEAM-14 §3.4): the size of the one [`HashPermitPool`] every
+/// [`LocalAccountAuthenticator`] in the process shares, so the Argon2id memory in flight is at most `HASH_PERMITS` ×
+/// the policy's `m` however many authenticators the process holds.
 pub const HASH_PERMITS: usize = 2;
 /// New-password length bounds in bytes, UTF-8 (SEAM-14 §3.4).
 pub const PASSWORD_LEN: core::ops::RangeInclusive<usize> = 15..=256;
@@ -243,20 +245,91 @@ pub struct LocalVerified {
 pub struct HashStats {
     /// Argon2id computations started, real or dummy.
     pub computed: u64,
-    /// The most computations ever in flight at once (never above [`HASH_PERMITS`]).
+    /// The most computations in flight at once in this authenticator's [`HashPermitPool`], as seen when it took a
+    /// permit (never above [`HASH_PERMITS`]).
     pub peak_in_flight: u64,
 }
 
-#[derive(Default)]
+/// A [`HashPermitPool`]'s counters, for telemetry and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HashPoolStats {
+    /// Hash permits held now.
+    pub in_flight: u64,
+    /// Attempts waiting for a permit now, local-socket and remote.
+    pub waiting: u64,
+    /// The most permits ever held at once (never above [`HASH_PERMITS`]).
+    pub peak_in_flight: u64,
+}
+
 struct PermitState {
     in_flight: usize,
     /// Local-socket attempts waiting for a permit; while any waits, no remote attempt takes one (§3.5.1).
     local_waiting: usize,
+    /// Every attempt waiting for a permit (counters only).
+    waiting: usize,
+    peak: usize,
 }
 
-struct Permits {
+/// The [`HASH_PERMITS`] hash permits (SEAM-14 §3.5.1 "Hash permits"). [`HashPermitPool::process`] is the one pool
+/// every [`LocalAccountAuthenticator::new`] in the process shares (the node realm's and the product realm's logins
+/// alike), so their Argon2id computations together never exceed [`HASH_PERMITS`]; local-socket attempts are served
+/// first across the whole pool.
+pub struct HashPermitPool {
     state: Mutex<PermitState>,
     freed: Condvar,
+}
+
+impl fmt::Debug for HashPermitPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HashPermitPool")
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+impl Default for HashPermitPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static PROCESS_HASH_POOL: LazyLock<Arc<HashPermitPool>> =
+    LazyLock::new(|| Arc::new(HashPermitPool::new()));
+
+impl HashPermitPool {
+    /// A pool of its own, shared only by the authenticators given it ([`LocalAccountAuthenticator::with_hash_pool`]).
+    /// A service uses [`HashPermitPool::process`]; an own pool is for tests that need permits no other test takes.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(PermitState {
+                in_flight: 0,
+                local_waiting: 0,
+                waiting: 0,
+                peak: 0,
+            }),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// The process's one pool, the one [`LocalAccountAuthenticator::new`] uses.
+    #[must_use]
+    pub fn process() -> Arc<Self> {
+        Arc::clone(&PROCESS_HASH_POOL)
+    }
+
+    /// The pool's counters now.
+    pub fn stats(&self) -> HashPoolStats {
+        let s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        HashPoolStats {
+            in_flight: s.in_flight as u64,
+            waiting: s.waiting as u64,
+            peak_in_flight: s.peak as u64,
+        }
+    }
 }
 
 /// Whether an attempt may take a hash permit now. A local-socket attempt (already counted in `local_waiting` while it
@@ -267,7 +340,7 @@ const fn may_take(s: &PermitState, local: bool) -> bool {
     s.in_flight < HASH_PERMITS && (local || s.local_waiting == 0)
 }
 
-struct PermitGuard<'a>(&'a Permits);
+struct PermitGuard<'a>(&'a HashPermitPool);
 
 impl Drop for PermitGuard<'_> {
     fn drop(&mut self) {
@@ -282,7 +355,7 @@ impl Drop for PermitGuard<'_> {
     }
 }
 
-impl Permits {
+impl HashPermitPool {
     fn acquire(&self, peak: &AtomicU64, channel: LoginChannel) -> PermitGuard<'_> {
         let mut s = self
             .state
@@ -292,6 +365,7 @@ impl Permits {
         if local {
             s.local_waiting += 1;
         }
+        s.waiting += 1;
         while !may_take(&s, local) {
             s = self
                 .freed
@@ -301,7 +375,9 @@ impl Permits {
         if local {
             s.local_waiting -= 1;
         }
+        s.waiting -= 1;
         s.in_flight += 1;
+        s.peak = s.peak.max(s.in_flight);
         if local && s.local_waiting == 0 && s.in_flight < HASH_PERMITS {
             // remote waiters held back by this attempt may have gone back to sleep while a permit is still free
             self.freed.notify_all();
@@ -326,7 +402,7 @@ pub struct LocalAccountAuthenticator<S: LocalCredentialStore> {
     store: S,
     policy: PasswordPolicy,
     dummy: PhcString,
-    permits: Permits,
+    permits: Arc<HashPermitPool>,
     computed: AtomicU64,
     peak: AtomicU64,
 }
@@ -340,12 +416,25 @@ impl<S: LocalCredentialStore> fmt::Debug for LocalAccountAuthenticator<S> {
 }
 
 impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
-    /// An authenticator over `store` under `policy`. A dummy verifier is computed once, under the same policy, so an
-    /// unknown login costs what a known one does (SEAM-14 §3.4 "Unknown login name").
+    /// An authenticator over `store` under `policy`, taking its hash permits from the process's one
+    /// [`HashPermitPool`]. A dummy verifier is computed once, under the same policy, so an unknown login costs what a
+    /// known one does (SEAM-14 §3.4 "Unknown login name").
     ///
     /// # Errors
     /// [`PolicyError::Hash`] if the dummy verifier cannot be computed.
     pub fn new(store: S, policy: PasswordPolicy) -> Result<Self, PolicyError> {
+        Self::with_hash_pool(store, policy, HashPermitPool::process())
+    }
+
+    /// [`new`](Self::new) with the hash permits taken from `pool` instead of the process's pool.
+    ///
+    /// # Errors
+    /// [`PolicyError::Hash`] if the dummy verifier cannot be computed.
+    pub fn with_hash_pool(
+        store: S,
+        policy: PasswordPolicy,
+        pool: Arc<HashPermitPool>,
+    ) -> Result<Self, PolicyError> {
         let mut random = Zeroizing::new([0u8; 32]);
         SystemRandom::new()
             .fill(&mut random[..])
@@ -355,10 +444,7 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
             store,
             policy,
             dummy,
-            permits: Permits {
-                state: Mutex::new(PermitState::default()),
-                freed: Condvar::new(),
-            },
+            permits: pool,
             computed: AtomicU64::new(0),
             peak: AtomicU64::new(0),
         })
@@ -367,6 +453,11 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
     /// The store.
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    /// The pool this authenticator takes its hash permits from.
+    pub fn hash_pool(&self) -> &Arc<HashPermitPool> {
+        &self.permits
     }
 
     /// Hash-computation counters.
@@ -567,6 +658,8 @@ mod tests {
         let st = |in_flight, local_waiting| PermitState {
             in_flight,
             local_waiting,
+            waiting: local_waiting,
+            peak: in_flight,
         };
         // DENY: a free permit while a local-socket attempt waits is not for a remote attempt
         assert!(!may_take(&st(1, 1), false));

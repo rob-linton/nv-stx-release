@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
-    AccountKey, Attempt, AttemptLimiter, CredentialState, HASH_PERMITS, KeyClass,
+    AccountKey, Attempt, AttemptLimiter, CredentialState, HASH_PERMITS, HashPermitPool, KeyClass,
     LocalAccountAuthenticator, LocalCredentialRecord, LocalCredentialStore, LoginChannel,
     LoginName, MECHANISM_LOCAL, PasswordPolicy, PhcString, Recorded, SecretBytes, StoreError,
     limiter,
@@ -110,7 +110,13 @@ impl LocalCredentialStore for Store {
 
 const PW: &[u8] = b"correct horse battery staple";
 
+/// An authenticator with a hash-permit pool of its own: the order and throttle tests below hold both permits, and the
+/// process pool is shared by every test running at once in this binary.
 fn auth() -> LocalAccountAuthenticator<Store> {
+    auth_in(Arc::new(HashPermitPool::new()))
+}
+
+fn auth_in(pool: Arc<HashPermitPool>) -> LocalAccountAuthenticator<Store> {
     // the floor policy: the cheapest the contract allows, never below it
     let pol = PasswordPolicy::new(19_456, 2, 1).unwrap();
     let v = pol.hash(&SecretBytes::new_password(PW).unwrap()).unwrap();
@@ -130,7 +136,7 @@ fn auth() -> LocalAccountAuthenticator<Store> {
         gate: Mutex::new(None),
         hold: (Mutex::new(false), Condvar::new()),
     };
-    LocalAccountAuthenticator::new(store, pol).unwrap()
+    LocalAccountAuthenticator::with_hash_pool(store, pol, pool).unwrap()
 }
 
 fn key(login: &str) -> AccountKey<'_> {
@@ -760,6 +766,83 @@ fn ct_auz_59_a_local_socket_attempt_is_served_before_queued_remote_ones() {
 }
 
 /// The §3.5.1 numbers, read from the document (an independent source), equal the crate's.
+/// SEAM-14 §3.4 HASH_PERMITS is per process: two authenticators on one pool (the node realm's and the product realm's
+/// logins in one agent) never hold more than [`HASH_PERMITS`] hashes at once. Deterministic: the holders block in
+/// `lookup` under their permits until the test releases them, and the third login is seen waiting in the pool, never
+/// inferred from a sleep.
+#[test]
+fn ct_auz_59_two_authenticators_share_the_hash_permits() {
+    let pool = Arc::new(HashPermitPool::new());
+    let a = Arc::new(auth_in(Arc::clone(&pool)));
+    let b = Arc::new(auth_in(Arc::clone(&pool)));
+    let (tx, rx) = mpsc::channel();
+    *a.store().gate.lock().unwrap() = Some(rx);
+    let lim = Arc::new(AttemptLimiter::new().unwrap());
+    let spawn =
+        |on: &Arc<LocalAccountAuthenticator<Store>>, login: &'static str, secret: SecretBytes| {
+            let (on, lim) = (Arc::clone(on), Arc::clone(&lim));
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let att = Attempt::account(key(login), b"src", LoginChannel::Remote).unwrap();
+                on.login(&lim, &att, realm(), &name(login), &secret, &|| t)
+                    .result
+            })
+        };
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "harness: {what} (NO DATA)"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let h1 = spawn(&a, "hold1", wrong());
+    let h2 = spawn(&a, "hold2", wrong());
+    wait_for("a's holders never took both permits", &|| {
+        a.store().lookups.load(Ordering::SeqCst) == 2
+    });
+    assert_eq!(pool.stats().in_flight, HASH_PERMITS as u64);
+    let hb = spawn(&b, "bob", right());
+    wait_for("b's login never queued for a permit", &|| {
+        pool.stats().waiting == 1
+    });
+    // DENY: b's login waits for a's permits: no lookup (so no hash) while both are held
+    assert_eq!(b.store().lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(pool.stats().in_flight, HASH_PERMITS as u64);
+    tx.send(()).unwrap();
+    // PRESERVE: a freed permit serves b, whose login succeeds as before
+    assert_eq!(hb.join().unwrap().unwrap().principal_id, principal(2));
+    tx.send(()).unwrap();
+    for h in [h1, h2] {
+        assert_eq!(h.join().unwrap(), Err(AuthError::LoginFailed));
+    }
+    let st = pool.stats();
+    assert_eq!((st.in_flight, st.waiting), (0, 0));
+    assert_eq!(st.peak_in_flight, HASH_PERMITS as u64);
+    assert_eq!(a.hash_stats().computed + b.hash_stats().computed, 3);
+}
+
+/// `LocalAccountAuthenticator::new` takes the process's one pool, so every authenticator a service builds shares it;
+/// an own pool (`with_hash_pool`) is the only way out of it.
+#[test]
+fn ct_auz_59_new_authenticators_take_the_process_pool() {
+    let pol = PasswordPolicy::new(19_456, 2, 1).unwrap();
+    let store = || Store {
+        records: Vec::new(),
+        lookups: AtomicU64::new(0),
+        order: Mutex::new(Vec::new()),
+        gate: Mutex::new(None),
+        hold: (Mutex::new(false), Condvar::new()),
+    };
+    let a = LocalAccountAuthenticator::new(store(), pol).unwrap();
+    let b = LocalAccountAuthenticator::new(store(), pol).unwrap();
+    assert!(Arc::ptr_eq(a.hash_pool(), b.hash_pool()));
+    assert!(Arc::ptr_eq(a.hash_pool(), &HashPermitPool::process()));
+    assert!(!Arc::ptr_eq(auth().hash_pool(), &HashPermitPool::process()));
+}
+
 #[test]
 fn ct_auz_59_the_crate_constants_are_the_documents() {
     let start = SEAM14
