@@ -10,10 +10,10 @@
 //! the connection's own buffer as before.
 
 use std::sync::Mutex;
+use std::sync::atomic::{Ordering, compiler_fence};
 
 use nv_stx_rpc::frame::{DEFAULT_MAX_FRAME_BODY, HEADER_LEN};
 use prost::bytes::Bytes;
-use zeroize::Zeroize;
 
 /// The largest packet (header included) a pooled buffer takes.
 pub(super) const FRAME_LEN: usize = HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize;
@@ -64,10 +64,21 @@ impl Drop for Frame {
     fn drop(&mut self) {
         // SEAM-09 INV-TR-05: the window's bytes are zeroed before the buffer takes another stream's packet
         if let Some(b) = self.buf.get_mut(..self.len) {
-            b.zeroize();
+            wipe(b);
         }
         keep(core::mem::take(&mut self.buf));
     }
+}
+
+/// Zeroes `b`, the INV-TR-05 wipe, at memset speed (s627q C2, XO ruling of 20 Nov 2026). `zeroize`'s per-byte volatile
+/// stores cost 0.37 CPU s/GiB on the drive threads of a 4-drive x86 PUT. `fill(0)` lowers to the vectorised memset.
+/// `black_box` hands the zeroed slice to an opaque use the optimiser must assume reads it, so the stores are never
+/// removed as dead, not even on the path where [`keep`] frees the buffer. The fence keeps them before the hand-off.
+/// Safe code: the crate forbids `unsafe`.
+fn wipe(b: &mut [u8]) {
+    b.fill(0);
+    std::hint::black_box(&mut *b);
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// The packet of `len` bytes received into `buf` (taken from [`take`]), as a `Bytes` that owns the buffer: slices of it
@@ -116,5 +127,83 @@ pub(super) mod tests {
         drop(frame);
         assert_eq!(&tail[..], b"ello", "a slice keeps the frame alive");
         drop(tail);
+    }
+
+    /// Whether the free list holds the buffer at `at` now, and if so whether it is all zero; `None` when another
+    /// thread took it first (it is then that thread's, wiped again when its frame drops).
+    fn pooled_buffer_is_zero(at: usize) -> Option<bool> {
+        let f = super::FREE.lock().expect("free list");
+        f.iter()
+            .find(|b| b.as_ptr() as usize == at)
+            .map(|b| b.iter().all(|&x| x == 0))
+    }
+
+    /// DENY (SEAM-09 INV-TR-05, s627q C2): once a frame's last slice drops, no byte of its packet is left in the buffer
+    /// the next stream takes. Read back from the free list, so it holds in a release build too (`cargo test --release`):
+    /// a wipe the optimiser removed would leave the packet there. Retried with a fresh frame when a test on another
+    /// thread takes the buffer first.
+    #[test]
+    fn s627q_c2_a_dropped_frame_leaves_its_buffer_all_zero_in_the_pool() {
+        for _ in 0..200 {
+            let mut buf = super::take();
+            let n = buf.len() - 3; // a packet that fills the buffer but its last bytes, odd-sized
+            buf[..n].fill(0xA5);
+            let at = buf.as_ptr() as usize;
+            let frame = super::freeze(buf, n);
+            assert!(frame.iter().all(|&x| x == 0xA5));
+            drop(frame);
+            if let Some(zero) = pooled_buffer_is_zero(at) {
+                assert!(
+                    zero,
+                    "a dropped frame's packet bytes are still in the pooled buffer"
+                );
+                return;
+            }
+        }
+        panic!("the buffer never came back to the free list in 200 tries");
+    }
+
+    /// DENY (s627q C2): the wipe itself zeroes every byte, at every length the memset's vector and tail paths take.
+    #[test]
+    fn s627q_c2_wipe_zeroes_every_byte_of_every_length() {
+        for len in [
+            1usize,
+            7,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            4095,
+            4096,
+            4097,
+            super::FRAME_LEN,
+        ] {
+            let mut b = vec![0xFFu8; len];
+            super::wipe(&mut b);
+            assert!(b.iter().all(|&x| x == 0), "len {len}");
+        }
+        super::wipe(&mut []);
+    }
+
+    /// ALLOW (s627q C2): a buffer reused after a wipe carries the next packet exactly, its bytes and its length, and
+    /// nothing of the earlier, longer packet past it.
+    #[test]
+    fn s627q_c2_a_reused_buffer_carries_the_next_packet_exactly() {
+        let mut old = super::take();
+        old[..1000].fill(0x5A);
+        let frame = super::freeze(old, 1000);
+        drop(frame);
+        let mut buf = super::take();
+        assert_eq!(buf.len(), super::FRAME_LEN);
+        assert!(
+            buf.iter().all(|&x| x == 0),
+            "a buffer from the pool is all zero"
+        );
+        buf[..3].copy_from_slice(b"new");
+        let frame = super::freeze(buf, 3);
+        assert_eq!(&frame[..], b"new");
+        drop(frame);
     }
 }

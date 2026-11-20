@@ -2453,4 +2453,124 @@ mod storage_faults {
         let d = DevFaultDisarmed::decode(b).unwrap();
         assert_eq!((d.state, d.hits), (FaultDisarmState::Ended, 0));
     }
+
+    /// nv-stx-storage behind the agent's real storage SCC handle's dial: it answers the `Hello` with a `HelloAck` of
+    /// launch `token_bytes()` offering `dev.faults.v1`, and each fault message with its `FaultResult` (ARMED,
+    /// DISARMED); every fault message that reached it is recorded.
+    struct Answering {
+        reached: Arc<Mutex<Vec<ScBody>>>,
+        answers: VecDeque<Vec<u8>>,
+    }
+
+    impl SccTransport for Answering {
+        fn send(&mut self, packet: &[u8]) -> std::io::Result<()> {
+            let answer = match scc::decode_packet(packet).unwrap() {
+                ScBody::Hello(_) => ScBody::HelloAck(HelloAck {
+                    protocol_major: 1,
+                    protocol_minor: 0,
+                    role: i32::from(Role::Storage),
+                    pid: 77,
+                    instance_token: token_bytes(),
+                    loaded_artifact_digest: vec![0xd1; 32],
+                    release_version: "0.1.0".into(),
+                    capabilities: vec![CAP_DEV_FAULTS_V1.to_owned()],
+                }),
+                b @ (ScBody::FaultArm(_) | ScBody::FaultDisarm(_)) => {
+                    let (id, state) = match &b {
+                        ScBody::FaultArm(a) => (a.id.clone(), FaultState::Armed),
+                        ScBody::FaultDisarm(d) => (d.id.clone(), FaultState::Disarmed),
+                        _ => unreachable!(),
+                    };
+                    self.reached.lock().unwrap().push(b);
+                    ScBody::FaultResult(FaultResult {
+                        id,
+                        state: state as i32,
+                        ..FaultResult::default()
+                    })
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            self.answers.push_back(scc::encode_packet(answer).unwrap());
+            Ok(())
+        }
+        fn recv(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            Ok(self.answers.pop_front())
+        }
+    }
+
+    /// The agent's one storage launch-token handle (`SupervisorStorageScc`, as `lifecycle::serve` builds it), with no
+    /// launch held, attached as the card's storage-faults end; its dial count and what reached storage.
+    #[allow(clippy::type_complexity)]
+    fn card_with_launch_handle(
+        tag: &str,
+    ) -> (
+        FaultsCard,
+        Arc<crate::mgmt::cluster_session::SupervisorStorageScc>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<ScBody>>>,
+    ) {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let (d, r) = (Arc::clone(&dials), Arc::clone(&reached));
+        let scc = Arc::new(
+            crate::mgmt::cluster_session::SupervisorStorageScc::launched(
+                InstanceToken::from_wire(&token_bytes()).unwrap(),
+                move || {
+                    d.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Box::new(Answering {
+                        reached: Arc::clone(&r),
+                        answers: VecDeque::new(),
+                    }) as Box<dyn SccTransport + Send>)
+                },
+            ),
+        );
+        scc.release();
+        let card = FaultsCard::new(tag);
+        card.dev
+            .dev
+            .attach_storage_faults(Arc::clone(&scc) as Arc<dyn StorageFaults>);
+        (card, scc, dials, reached)
+    }
+
+    /// B1 DENY: the storage launch-token handle with no launch held (no storage launched yet) dials nothing, sends
+    /// nothing and the storage arm answers `ERR_DEPENDENCY_UNAVAILABLE`; nothing stays armed.
+    #[test]
+    fn s213_deny_storage_arm_without_a_held_launch_is_dependency_unavailable() {
+        let (card, scc, dials, reached) = card_with_launch_handle("s213-nolaunch");
+        assert!(!scc.holds_launch());
+        let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let at = Instant::now();
+        let resp = card.run(&mut a, &arm_req(1, &storage_fault(node(LAST), 1)), at);
+        assert_eq!(code_of(&resp), Some(err::ERR_DEPENDENCY_UNAVAILABLE));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(reached.lock().unwrap().is_empty());
+        assert_eq!(card.armed(at), 0);
+    }
+
+    /// B1 ALLOW: once the storage launch holds its token on that same handle (`hold`, as `storage_launch` does), the
+    /// storage arm reaches storage (its `FaultArm` with the selector), answers 200, and the disarm reaches it too.
+    #[test]
+    fn s213_allow_storage_arm_reaches_storage_once_the_launch_holds_its_token() {
+        let (card, scc, dials, reached) = card_with_launch_handle("s213-launch");
+        scc.hold(InstanceToken::from_wire(&token_bytes()).unwrap());
+        let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+        let at = Instant::now();
+        let resp = card.run(&mut a, &arm_req(1, &storage_fault(node(LAST), 1)), at);
+        assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let got = reached.lock().unwrap().clone();
+        assert!(
+            matches!(&got[..], [ScBody::FaultArm(f)] if f.failpoint == "io.w6.before_commit"
+                && f.selector.as_ref().is_some_and(|s| s.key_prefix == b"fp-")),
+            "{got:?}"
+        );
+        assert_eq!(card.armed(at), 1);
+        let resp = card.run(&mut a, &disarm_req(2, 1), at);
+        assert_eq!(resp.http_status, 200);
+        assert!(matches!(
+            reached.lock().unwrap().last(),
+            Some(ScBody::FaultDisarm(_))
+        ));
+        assert_eq!(card.armed(at), 0);
+    }
 }
