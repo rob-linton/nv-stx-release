@@ -2322,7 +2322,7 @@ impl MetadataScope {
             meter_producer: None,
             budget_grant: Some((vec![namespace], grant_kind)),
             target_user: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
