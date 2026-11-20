@@ -10772,7 +10772,7 @@ async fn rebalance_pass(
 ) -> usize {
     let mut b = reclaim.pass_budget().unwrap();
     reclaim
-        .rebalance_namespace(md, &*bed.set, &ctx(), ns, pairs, &mut b)
+        .rebalance_namespace(md, &*bed.set, &ctx(), ns, pairs, &mut b, 0)
         .await
 }
 
@@ -11032,7 +11032,7 @@ async fn s44_5b_a_pool_well_past_high_water_is_back_below_it_within_bounded_pass
     for _ in 0..6 {
         let mut b = reclaim.pass_budget().unwrap();
         reclaim
-            .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs, &mut b)
+            .rebalance_namespace(&md, &*bed.set, &c, ns, &pairs, &mut b, 0)
             .await;
         assert!(
             b.moved <= per_pass,

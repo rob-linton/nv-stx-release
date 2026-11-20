@@ -828,6 +828,7 @@ impl Reclaimer {
     ///   the copies' `fdatasync`, and never touches the source; the sweep reclaims it after the grace.
     ///
     /// Returns the records moved.
+    #[allow(clippy::too_many_arguments)] // the pass's inputs plus its clock (the migration floor read)
     pub(crate) async fn rebalance_namespace<M: MetadataAuthority, S: EncodedStore>(
         &self,
         md: &M,
