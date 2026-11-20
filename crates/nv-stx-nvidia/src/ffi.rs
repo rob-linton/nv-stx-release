@@ -744,7 +744,8 @@ pub(crate) mod mock {
         out: *mut nvstx_build_info_t,
         d: *mut nvstx_detail_t,
     ) -> nvstx_status_t {
-        // SAFETY: ownership, bounds, aliasing, lifetime: the caller's pointers, forwarded unchanged (as build_info).
+        // SAFETY: ownership: the caller's pointers, forwarded unchanged (as build_info); bounds: as build_info;
+        // aliasing: as build_info; lifetime: this call.
         let st = unsafe { build_info(out, d) };
         // SAFETY: ownership: the caller's local (ffi::build_info); bounds: one struct; aliasing: unique &mut, the call
         // above has returned; lifetime: this call only.
