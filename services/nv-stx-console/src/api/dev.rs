@@ -3455,12 +3455,16 @@ fn bundle_view(x: &DevBundle) -> BundleView {
 }
 
 /// The create answer's and the detail's form of a bundle: the list form plus the captured document.
+///
+/// The stored document passes the CT-TEL-04 canary scan ([`secret_in_document`]) before it is served: one a pre-scan
+/// console stored with a secret-shaped string is answered without its `document`, the value never echoed (S2.13 M1).
 fn bundle_detail(x: &DevBundle) -> BundleView {
     BundleView {
         document: x
             .document
             .as_deref()
-            .and_then(|t| serde_json::from_str(t).ok()),
+            .and_then(|t| serde_json::from_str(t).ok())
+            .filter(|v| !secret_in_document(v, None)),
         ..bundle_view(x)
     }
 }
