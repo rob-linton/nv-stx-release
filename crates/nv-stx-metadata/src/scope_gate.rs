@@ -1527,7 +1527,7 @@ impl ScopeGate {
             // its OWN namespace (0x03 and the scope's namespace ID); another namespace's 0x03 shard is refused
             FAMILY_USAGE_COUNTER_SHARD => {
                 self.purpose == ScopePurpose::LimitsAdmin
-                    &&(tail.first() == Some(&QUOTA_SCOPE_BUCKET)
+                    && (tail.first() == Some(&QUOTA_SCOPE_BUCKET)
                         || self.own_namespace_shard(tail)
                         || self.own_user_shard(tail))
             }
