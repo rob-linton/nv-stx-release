@@ -37,8 +37,8 @@ use nv_stx_auth::s3cred::{
 use nv_stx_errors::{Deadline, NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, FolderSecurityKey, MdError,
-    NamespaceKey, PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey,
-    S3CredentialKey, STRIPES, StripeScope, Versioned,
+    NamespaceKey, PluginBindingKey, PolicyStripeKey, PrincipalMirrorKey, Record,
+    S3CredentialByIdKey, S3CredentialKey, STRIPES, StripeScope, Versioned,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
@@ -48,6 +48,7 @@ use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
 };
 use nv_stx_metadata::records::folder_security::FolderSecurity;
+use nv_stx_metadata::records::plugin_binding::BindingSetHead;
 use nv_stx_metadata::records::policy_state::{
     AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById, Versioning,
     assemble_bucket,
@@ -1509,6 +1510,17 @@ where
             let role_bindings =
                 role_bindings::read_caller_bindings(&mut snap, &scope, credential, bucket_owner)
                     .await?;
+            // SEAM-03 INV-MD-38: (S3.3 task 6, field 16) the answered bucket's binding-set head row in this snapshot,
+            // keyed by the bucket the read itself resolved (never a caller-named ID); no head row is 0 (R23)
+            let binding_set_generation = match &bucket {
+                Some(ctx) => read_record::<BindingSetHead, _>(
+                    &mut snap,
+                    PluginBindingKey::head(ctx.bucket).encode_in(&scope)?,
+                )
+                .await?
+                .map_or(0, |h| h.binding_set_generation),
+                None => 0,
+            };
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
@@ -1528,6 +1540,7 @@ where
                 caller_is_owner,
                 evaluated_selection,
                 evaluated_delete_marker,
+                binding_set_generation,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -1906,6 +1919,8 @@ async fn bucket_second_keys<P: PolicySnapshot>(
         }
         .encode_in(scope),
         BucketPolicyDocumentKey { bucket }.encode_in(scope),
+        // S3.3 task 6: the bucket's binding-set head row (answer field 16), in the same round trip
+        PluginBindingKey::head(bucket).encode_in(scope),
     ]
     .into_iter()
     .filter_map(Result::ok)

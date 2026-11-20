@@ -892,3 +892,132 @@ fn s37_the_failpoints_take_the_real_timeout_and_crash_paths_on_the_real_worker()
         "{pid1} {pid2} {pid3}"
     );
 }
+
+/// A worker whose gate waits for `go` once it has told `entered`, recording its kill (the withdrawal tests).
+struct Held {
+    entered: std::sync::mpsc::Sender<()>,
+    go: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    killed: Arc<AtomicBool>,
+}
+
+impl LiveWorker for Held {
+    fn digest(&self) -> [u8; 32] {
+        DIGEST
+    }
+    fn pid(&self) -> i32 {
+        9
+    }
+    fn gate(
+        &mut self,
+        _hook: HookId,
+        _input: MetadataView<'_>,
+        _deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        assert!(
+            !self.killed.load(Ordering::SeqCst),
+            "a killed worker was asked"
+        );
+        let _ = self.entered.send(());
+        self.go.lock().unwrap().recv().unwrap();
+        Ok(GateOutcome::Continue)
+    }
+    fn kill(&mut self) {
+        self.killed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Launches [`Held`] workers, counting launches and keeping each one's kill flag.
+struct HeldLauncher {
+    entered: std::sync::mpsc::Sender<()>,
+    go: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    launches: Arc<AtomicUsize>,
+    kills: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+}
+
+impl WorkerLauncher for HeldLauncher {
+    fn launch(
+        &self,
+        _key: &WorkerKey,
+        _config: &BindingConfigOffer,
+    ) -> Result<Box<dyn LiveWorker>, ExtError> {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        let killed = Arc::new(AtomicBool::new(false));
+        self.kills.lock().unwrap().push(Arc::clone(&killed));
+        Ok(Box::new(Held {
+            entered: self.entered.clone(),
+            go: Arc::clone(&self.go),
+            killed,
+        }))
+    }
+}
+
+/// Retiring a release mid-call: the call in flight finishes with its answer, then the worker ends and is never reused.
+#[test]
+fn s16_withdraw_retire_lets_the_call_in_flight_finish_then_ends_the_worker() {
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    let launches = Arc::new(AtomicUsize::new(0));
+    let kills = Arc::new(Mutex::new(Vec::new()));
+    let sup = Arc::new(WorkerSupervisor::new(HeldLauncher {
+        entered: entered_tx,
+        go: Arc::new(Mutex::new(go_rx)),
+        launches: Arc::clone(&launches),
+        kills: Arc::clone(&kills),
+    }));
+    let busy = Arc::clone(&sup);
+    let call = std::thread::spawn(move || busy.gate(&key(1), hook(), view(&[]), DEADLINE));
+    entered.recv().unwrap();
+    // the worker is busy: retiring returns at once, ending nothing yet
+    assert!(
+        !sup.retire_release(&DIGEST),
+        "a busy worker was ended mid-call"
+    );
+    assert!(!kills.lock().unwrap()[0].load(Ordering::SeqCst));
+    go.send(()).unwrap();
+    // ALLOW: the call in flight keeps its own answer
+    assert_eq!(call.join().unwrap(), Ok(GateOutcome::Continue));
+    // then the worker is ended, and no later call reaches it or launches another (DENY)
+    assert!(
+        kills.lock().unwrap()[0].load(Ordering::SeqCst),
+        "not ended after its call"
+    );
+    assert_eq!(sup.worker_pid(), None);
+    assert_eq!(
+        sup.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::ProviderUnavailable)
+    );
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        1,
+        "a retired release was launched again"
+    );
+}
+
+/// Retiring an idle worker ends it at once; another release on the same supervisor still serves (ALLOW).
+#[test]
+fn s16_withdraw_retire_ends_an_idle_worker_at_once_and_spares_other_releases() {
+    let l = Arc::new(Launcher::default());
+    let sup = WorkerSupervisor::new(Arc::clone(&l));
+    assert_eq!(
+        sup.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    let pid = sup.worker_pid().unwrap();
+    assert!(sup.retire_release(&DIGEST), "the idle worker was not ended");
+    assert!(l.killed(pid));
+    assert_eq!(
+        sup.gate(&key(1), hook(), view(&[]), DEADLINE),
+        Err(ExtError::ProviderUnavailable)
+    );
+    assert_eq!(l.launches.load(Ordering::SeqCst), 1);
+    // ALLOW: a key of another release is not retired
+    let other = WorkerKey {
+        digest: [0xE2; 32],
+        ..key(1)
+    };
+    assert_eq!(
+        sup.gate(&other, hook(), view(&[]), DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(l.launches.load(Ordering::SeqCst), 2);
+}

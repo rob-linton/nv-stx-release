@@ -78,7 +78,7 @@ const CP_023: &str = "cp-023";
 
 /// CP-019's dispatch allowlist (the SEAM-17 owners' ruling, 13 November 2026): deny by default, keyed by origin, a
 /// provider by `(provider_code, provider)` and never by its release digest. Adding an entry is a row here in a reviewed
-/// PR. No operation is served to the agent's own (host) dispatches over the SCC yet.
+/// PR. The agent's own (host) dispatches are served one operation, the test-clock frontier's (`test_clock_frontier`).
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     const PROVIDER: &[(u32, &str, &str)] = &[
@@ -249,7 +249,9 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             job_request::OP_JOB_CREATE,
         ),
     ];
-    const HOST: &[&str] = &[];
+    // test-clock slice (a) (nv-stx3's SCC-op ruling, 19 November 2026): the local agent's production re-entry inspects
+    // and discards a development test clock's TimeFrontier; the only operation served to the agent's own dispatches
+    const HOST: &[&str] = &[test_clock_frontier::OP_TEST_CLOCK_FRONTIER];
     match origin {
         Origin::Host => HOST.contains(&operation),
         Origin::Provider { code, provider, .. } => PROVIDER
@@ -1885,6 +1887,10 @@ impl MetadataHandler for ProductHandler {
             crate::scc_session::OP_EVALUATE => {
                 crate::scc_session::evaluate::answer(self, origin, &id, request)
             }
+            // test-clock slice (a): admitted for the host origin only (`allowed`); the handler rechecks the caller
+            test_clock_frontier::OP_TEST_CLOCK_FRONTIER => {
+                test_clock_frontier::answer(self, origin, &id, request)
+            }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
                 dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
@@ -2052,6 +2058,8 @@ mod ingress_groups;
 pub(crate) mod tenant_user;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
+// test-clock slice (a): the production re-entry's test-clock frontier inspect and discard
+mod test_clock_frontier;
 
 #[cfg(test)]
 mod tests;

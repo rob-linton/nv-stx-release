@@ -307,6 +307,7 @@ message AuditDetails {
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
     MgtNamespaceJobRequested mgt_namespace_job_requested = 458780;    // 0x0007001C, SEAM-16 (S3.9 slice 5)
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
+    MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -569,6 +570,14 @@ message MgtSystemRoleBindingCreated {
   bytes role_id = 3;                            // 16 B: the built-in role bound (system.super-admin), never all zero
   bool first_grant = 4;                         // true: the system root's single-use first grant
   uint64 not_after_ns = 5;                      // the binding's expiry, Unix ns on trusted time; 0: none
+}
+
+// mgt.devmode.test_clock_frontier_discarded (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4):
+// a production re-entry discarded the stored test-clock TimeFrontier, committed by CP-019 in the discard's own
+// transaction (T2). The generation and the node only.
+message MgtDevmodeTestClockFrontierDiscarded {
+  uint64 generation = 1;                        // the discarded frontier's generation, at least 1
+  bytes node = 2;                               // 16 B: the node whose storage discarded it, never all zero
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.

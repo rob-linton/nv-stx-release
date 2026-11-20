@@ -4,6 +4,12 @@
 //! No source outside this crate and `services/nv-stx-storage/` names them, and no source anywhere gives the time bodies
 //! a `Record` impl (which would open a scoped, typed path to families 0x0F, 0x16 and 0x18).
 //!
+//! Test-clock slice (a) (nv-stx5's SEAM-03 condition 3, 19 November 2026): the test-clock inspect and discard are
+//! narrower still. Only storage's `system.time.test_clock_frontier` handler (`services/nv-stx-storage/src/scc_metadata/
+//! test_clock_frontier*`) names the two methods, never the lb adapter, a records route or any other storage file; and
+//! only that handler and the agent's production re-entry client (`services/nv-stx-agent/src/devmode/test_clock*`) name
+//! the operation, so no other agent path (a route, a relay) can send it.
+//!
 //! A method cannot be re-exported under another name, so a caller elsewhere has to name it; nv-stx-storage has no
 //! library target, so a storage wrapper cannot hand it on. The scan covers every non-test `.rs` file of the
 //! workspace's crates, providers, services, tools and plugins, skipping the vendored client, `tests/`, `examples/`,
@@ -28,6 +34,23 @@ const RECORD_IMPLS: [&str; 3] = [
 const ALLOWED: [&str; 2] = [
     "providers/cp-019-tikv-metadata/",
     "services/nv-stx-storage/",
+];
+/// Test clock (a): the inspect and discard methods, named only by CP-019 and storage's one handler.
+const DISCARD_METHODS: [&str; 2] = [
+    concat!("inspect_test_clock", "_frontier("),
+    concat!("discard_test_clock", "_frontier("),
+];
+/// The paths allowed to name [`DISCARD_METHODS`].
+const DISCARD_ALLOWED: [&str; 2] = [
+    "providers/cp-019-tikv-metadata/",
+    "services/nv-stx-storage/src/scc_metadata/test_clock_frontier",
+];
+/// Test clock (a): the SCC operation's name, written only by storage's handler and the agent's re-entry client.
+const OPERATION: &str = concat!("\"system.time.test_clock", "_frontier\"");
+/// The paths allowed to name [`OPERATION`].
+const OPERATION_ALLOWED: [&str; 2] = [
+    "services/nv-stx-storage/src/scc_metadata/test_clock_frontier",
+    "services/nv-stx-agent/src/devmode/test_clock",
 ];
 
 fn skipped_dir(name: &str) -> bool {
@@ -54,6 +77,15 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether line `code` of the file at `rel` breaks a rule.
+fn offends(rel: &str, code: &str) -> bool {
+    let in_any = |allowed: &[&str]| allowed.iter().any(|a| rel.starts_with(a));
+    let method = !in_any(&ALLOWED) && METHODS.iter().any(|m| code.contains(m));
+    let discard = !in_any(&DISCARD_ALLOWED) && DISCARD_METHODS.iter().any(|m| code.contains(m));
+    let operation = !in_any(&OPERATION_ALLOWED) && code.contains(OPERATION);
+    method || discard || operation || RECORD_IMPLS.iter().any(|r| code.contains(r))
+}
+
 /// The offending uses, as `path:line`.
 fn offenders(root: &Path) -> (usize, Vec<String>) {
     let mut files = Vec::new();
@@ -70,11 +102,9 @@ fn offenders(root: &Path) -> (usize, Vec<String>) {
         let Ok(text) = std::fs::read_to_string(f) else {
             continue;
         };
-        let allowed = ALLOWED.iter().any(|a| rel.starts_with(a));
         for (i, l) in text.lines().enumerate() {
             let code = l.split("//").next().unwrap_or("");
-            let method = !allowed && METHODS.iter().any(|m| code.contains(m));
-            if method || RECORD_IMPLS.iter().any(|r| code.contains(r)) {
+            if offends(&rel, code) {
                 bad.push(format!("{rel}:{}", i + 1));
             }
         }
@@ -129,6 +159,65 @@ fn the_scan_reports_a_planted_foreign_caller_and_a_record_impl() {
         vec![
             "providers/cp-019-tikv-metadata/src/y.rs:4".to_owned(),
             "services/nv-stx-lb/src/x.rs:2".to_owned(),
+        ]
+    );
+}
+
+/// Test clock (a), nv-stx5's condition 3: the discard and inspect methods named outside storage's handler (another
+/// storage file, the lb adapter) and the operation named outside the handler and the agent's re-entry client (an
+/// agent route, a tool) are reported (DENY); the handler, its tests directory, CP-019 and the agent client are not
+/// (ALLOW).
+#[test]
+fn tclk_a_only_the_storage_handler_reaches_the_discard_and_only_the_reentry_names_its_operation() {
+    let root = std::env::temp_dir().join(format!("cp019-tclk-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let plant = |rel: &str, body: String| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        std::fs::write(p, body).expect("write");
+    };
+    let call = format!(
+        "fn f() {{\n    a.{}7, &ids).await;\n}}\n",
+        DISCARD_METHODS[1]
+    );
+    let read = format!("fn g() {{\n    a.{}).await;\n}}\n", DISCARD_METHODS[0]);
+    let op = format!("const OP: &str = {OPERATION};\n");
+    plant(
+        "services/nv-stx-storage/src/scc_metadata/test_clock_frontier.rs",
+        format!("{call}{op}"),
+    );
+    plant(
+        "services/nv-stx-storage/src/scc_metadata/test_clock_frontier/more.rs",
+        read.clone(),
+    );
+    plant(
+        "providers/cp-019-tikv-metadata/src/time_state.rs",
+        call.clone(),
+    );
+    plant(
+        "services/nv-stx-agent/src/devmode/test_clock.rs",
+        op.clone(),
+    );
+    plant("services/nv-stx-storage/src/time_sampler.rs", call.clone());
+    plant(
+        "providers/cp-019-tikv-metadata/src/lb_adapter.rs",
+        String::new(),
+    );
+    plant("services/nv-stx-lb/src/adapter.rs", read);
+    plant("services/nv-stx-agent/src/mgmt/routes.rs", op.clone());
+    plant("tools/nv-stxctl/src/x.rs", op);
+    let (scanned, bad) = offenders(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(scanned, 9, "harness: every planted source scanned");
+    let mut bad = bad;
+    bad.sort();
+    assert_eq!(
+        bad,
+        vec![
+            "services/nv-stx-agent/src/mgmt/routes.rs:1".to_owned(),
+            "services/nv-stx-lb/src/adapter.rs:2".to_owned(),
+            "services/nv-stx-storage/src/time_sampler.rs:2".to_owned(),
+            "tools/nv-stxctl/src/x.rs:1".to_owned(),
         ]
     );
 }
