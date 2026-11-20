@@ -49,6 +49,9 @@ pub const LK_WRITER_LOCK_BROKEN: u32 = 0x0003_0005;
 /// `lk.writer_lock.acquire_denied` (owner SEAM-06).
 pub const LK_WRITER_LOCK_ACQUIRE_DENIED: u32 = 0x0003_0006;
 
+/// `lk.time_policy.updated` (owner SEAM-06).
+pub const LK_TIME_POLICY_UPDATED: u32 = 0x0003_0007;
+
 /// `kms.downgrade.rejected` (owner SEAM-22).
 pub const KMS_DOWNGRADE_REJECTED: u32 = 0x0004_0001;
 
@@ -138,6 +141,9 @@ pub const MGT_SYSTEM_INGRESS_GROUP_UPDATED: u32 = 0x0007_001D;
 
 /// `mgt.devmode.test_clock_frontier_discarded` (owner SEAM-17).
 pub const MGT_DEVMODE_TEST_CLOCK_FRONTIER_DISCARDED: u32 = 0x0007_001F;
+
+/// `mgt.devmode.test_clock_script_set` (owner SEAM-17).
+pub const MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET: u32 = 0x0007_0022;
 
 /// `mgt.frontend_config.internal_read` (owner SEAM-12).
 pub const MGT_FRONTEND_CONFIG_INTERNAL_READ: u32 = 0x0007_0023;
@@ -497,6 +503,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-06",
     },
     KindRow {
+        code: LK_TIME_POLICY_UPDATED,
+        name: "lk.time_policy.updated",
+        streams: &[Stream::Infrastructure],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#LkTimePolicyUpdated",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-06",
+    },
+    KindRow {
         code: KMS_DOWNGRADE_REJECTED,
         name: "kms.downgrade.rejected",
         streams: &[Stream::Kms],
@@ -763,6 +778,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Infrastructure],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#MgtDevmodeTestClockFrontierDiscarded",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET,
+        name: "mgt.devmode.test_clock_script_set",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtDevmodeTestClockScriptSet",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
     },

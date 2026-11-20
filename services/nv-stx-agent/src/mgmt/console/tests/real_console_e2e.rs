@@ -1725,6 +1725,9 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
                 "dev.processes.list",
                 "dev.profiles.start",
                 "dev.state.snapshot",
+                // test-clock slice (c) of SEAM-06
+                "dev.test_clock.get",
+                "dev.test_clock.set",
                 "dev.workspace.reseed",
                 "dev.workspace.reset"
             ],
