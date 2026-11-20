@@ -2144,16 +2144,17 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     use nv_stx_metadata::records::node_window::NodeWindow;
     const X: [u8; 16] = [0x58; 16];
     const Y: [u8; 16] = [0x59; 16];
+    // q162: an entry declaring windowless acks needs protocol floor 2 (SKEW-STALE-READ): a flagged Y's record is at 2
     let rec = |empty: bool, y: Member| ClusterMembership {
         cluster_epoch: 3,
-        protocol_floor: 1,
+        protocol_floor: if y.windowless_acks { 2 } else { 1 },
         created_on_empty: empty,
         members: vec![
             Member {
                 node: X.to_vec(),
                 state: MemberState::Active as i32,
                 instance_generation: 1,
-                protocol: 1,
+                protocol: if y.windowless_acks { 2 } else { 1 },
                 fenced_at_generation: 0,
                 windowless_acks: false,
             },
@@ -2270,10 +2271,41 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         ReleaseOutcome::Released { .. }
     ));
     // the rule itself
-    assert!(release_allowed(true, false, true));
-    assert!(release_allowed(false, true, true));
-    assert!(release_allowed(false, false, false));
-    assert!(!release_allowed(false, false, true));
+    assert!(release_allowed(true, false, true, false));
+    assert!(release_allowed(false, true, true, false));
+    assert!(release_allowed(false, false, false, false));
+    assert!(!release_allowed(false, false, true, false));
+    // q162 option A: a victim declaring windowless acks is never released, whatever else holds
+    for (empty, lease, window) in [
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        assert!(!release_allowed(empty, lease, window, true));
+    }
+    // q162 option A, DENY inside the transaction: an M-aware victim (lease row, no window row) whose entry declares
+    // windowless acks is NotAllowed, nothing written; ALLOW: the same victim with the flag cleared is released
+    let flagged_y = Member {
+        state: MemberState::Active as i32,
+        protocol: 2,
+        windowless_acks: true,
+        ..joining_y.clone()
+    };
+    for empty in [false, true] {
+        assert_eq!(
+            apply(empty, flagged_y.clone(), true, false),
+            (ReleaseOutcome::NotAllowed, Vec::new()),
+            "a flagged member was released (created_on_empty {empty})"
+        );
+    }
+    let cleared_y = Member {
+        windowless_acks: false,
+        ..flagged_y
+    };
+    assert!(matches!(
+        apply(false, cleared_y, true, false).0,
+        ReleaseOutcome::Released { .. }
+    ));
 }
 
 /// S6.23 M6b-1 (the XO's ruling q135; nv-stx3's SEAM-18 rulings of 16 November 2026): a release and its PROVISIONAL

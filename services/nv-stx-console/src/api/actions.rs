@@ -254,6 +254,21 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         DEV_SESSION,
         false,
     ),
+    // S2.11 slice 2b: a chunk of a core file is not a read for this gate: the core may hold the provider's secrets
+    // (`may_contain_secrets`), so console.read-only never holds it
+    row(
+        "GET",
+        "/dev/v1/sessions/*/cards/*/dumps/*/core",
+        DEV_SESSION,
+        false,
+    ),
+    // S2.11 slice 3: a profile samples a provider process on the card (and may hold its secrets), so it is not a read
+    row(
+        "POST",
+        "/dev/v1/sessions/*/cards/*/profiles",
+        DEV_SESSION,
+        false,
+    ),
     row("GET", "/dev/v1/sessions/*/readiness", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/os-actions", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/builds", DEV_SESSION, true),
@@ -537,6 +552,18 @@ mod tests {
             DEV_SESSION,
             false,
         ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/cards/nd_x/dumps/cp_x/core?offset=0&length=61440",
+            DEV_SESSION,
+            false,
+        ),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/cards/nd_x/profiles",
+            DEV_SESSION,
+            false,
+        ),
         ("GET", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/builds/1", DEV_SESSION, false),
@@ -704,6 +731,8 @@ mod tests {
             ("DELETE", "/dev/v1/sessions/ds_x/cards/nd_x/dumps"),
             ("GET", "/dev/v1/sessions/ds_x/cards//dumps"),
             ("POST", "/dev/v1/sessions/ds_x/cards//dumps"),
+            ("GET", "/dev/v1/sessions/ds_x/cards/nd_x/profiles"),
+            ("POST", "/dev/v1/sessions/ds_x/cards//profiles"),
             ("GET", "/dev/v1/sessions/ds_x/cards//capabilities"),
         ] {
             let need = required(method, target);
