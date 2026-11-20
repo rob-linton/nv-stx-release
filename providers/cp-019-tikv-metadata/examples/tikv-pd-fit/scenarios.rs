@@ -3118,7 +3118,8 @@ pub(crate) async fn run(
     if std::env::var("NV_STX_FIT_ONLY").as_deref() == Ok("s31") {
         out.push((
             "s31_crashed_publication_locks",
-            s31_crashed_publication_locks(auth, raw, bucket).await,
+            // boxed: S4.19 T3's ownership bucket and the budget grant together grew the scope past large_futures
+            Box::pin(s31_crashed_publication_locks(auth, raw, bucket)).await,
         ));
         return out;
     }
@@ -3591,7 +3592,8 @@ pub(crate) async fn run(
     #[cfg(feature = "test-doubles")]
     out.push((
         "s31_crashed_publication_locks",
-        s31_crashed_publication_locks(auth, raw, bucket).await,
+        // boxed: S4.19 T3's ownership bucket and the budget grant together grew the scope past large_futures
+        Box::pin(s31_crashed_publication_locks(auth, raw, bucket)).await,
     ));
     // S32: the bench (A) crash replay's bed-only reads, on fresh scopes (it waits out a lock TTL)
     #[cfg(feature = "bed-config-source")]
