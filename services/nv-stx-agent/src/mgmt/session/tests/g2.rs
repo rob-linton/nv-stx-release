@@ -34,7 +34,15 @@ fn bluefield_facts(seq: u64) -> InventoryFacts {
         ..ProbeSnapshot::default()
     };
     let nics = ["oob_net0", "p0", "pf0hpf", "tmfifo_net0"].map(str::to_owned);
-    InventoryFacts::from_startup(&s, 16 << 30, nics.to_vec(), seq, AT)
+    InventoryFacts::from_startup(&s, 16 << 30, nics.to_vec(), seq, AT).with_debug(
+        nv_stx_mgmt_api::inventory::DebugQualificationView {
+            lockdown: Some("integrity".to_owned()),
+            ptrace_scope: Some("1".to_owned()),
+            core_pattern: None,
+            perf_event_paranoid: Some("2".to_owned()),
+            memlock: Some("8388608/8388608".to_owned()),
+        },
+    )
 }
 
 /// A generic x86_64 host's snapshot form, with no card facts.
@@ -117,9 +125,15 @@ fn the_node_inventory_is_self_only_and_is_the_topology_report() {
         AT,
     );
     report.validate().unwrap();
-    let want = serde_json::to_value(view(&report, own.clone()).unwrap()).unwrap();
+    let want = serde_json::to_value(view(&report, own.clone(), &facts.debug).unwrap()).unwrap();
     let got = json(&body);
     assert_eq!(got, want);
+    // S2.11 task 1: the startup debug qualification is served beside the report, outside its digest
+    assert_eq!(
+        got["debug_qualification"],
+        serde_json::json!({"lockdown": "integrity", "ptrace_scope": "1", "core_pattern": null,
+            "perf_event_paranoid": "2", "memlock": "8388608/8388608"})
+    );
     // independent oracles: the digest over the topology crate's canonical body, and the literal words
     assert_eq!(
         got["content_digest"],
@@ -194,7 +208,7 @@ fn the_generic_host_inventory_carries_its_host_class_and_bad_facts_are_503() {
     let got = json(&body);
     assert_eq!(
         got,
-        serde_json::to_value(view(&report, own.clone()).unwrap()).unwrap()
+        serde_json::to_value(view(&report, own.clone(), &facts.debug).unwrap()).unwrap()
     );
     assert!(got["dpu"].is_null());
     assert_eq!(got["host_class"]["value"], "generic-x86_64-nvme");

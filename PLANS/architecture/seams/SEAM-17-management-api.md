@@ -1910,6 +1910,17 @@ Only `plugin` and `provider` may be referenced by `/plugin-installations`; `core
 only by `/v1/system/service-upgrades` (SEAM-19 §3.19 role upgrades). A reference from any other route fails with kind `validation_failed`
 [ARCH] for `core` (ADMIN §1.1 L30; PDE §8 L167); [PROPOSED] for the other kinds.
 
+Which of those kinds `/v1/system/service-upgrades` serves today [PROPOSED] (code-first, as built on main): only
+`native-dependency` (ends `installed`) and `data-service` (ends `activated`, storage admission).
+- The route answers `kms-service`, `management-service`, `third-party-runtime` and `profile` `unsupported_feature`
+  (the agent's `kind_refusal`). Such an artifact can be staged but not applied, from node authority or the console
+  alike.
+- The route is channel-delegable in group `core_upgrade` (§3.12). For both served kinds, a SEAM-23 `ServiceUpgrade`
+  job (§3.18.1) applies the artifact over the channel as the binding's console delegate. This closes OQ-D0-17
+  (DEV-0 plan §10) for `data-service`.
+- `third-party-runtime` is served once the card implements SEAM-19 §3.19's TiKV/PD rolling procedure. OQ-D0-17's
+  other half is a WP-D1-02 follow-up.
+
 ```mermaid
 stateDiagram-v2
   [*] --> Open: reserve
