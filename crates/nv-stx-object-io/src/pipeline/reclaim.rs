@@ -3113,16 +3113,27 @@ pub async fn plan_migration<M: MetadataAuthority, S: EncodedStore>(
     scope: &MetadataScope,
     read: &StoreScope,
     held: impl Fn(&[u8; 16]) -> bool,
+    now_ms: u64,
 ) -> Result<Option<CompactSegment>, NvStxError> {
     refuse_scrub(scope)?;
-    if reclaim_floor(scope).is_some() {
-        return Ok(None);
-    }
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
     let allocation = *read.allocation.as_bytes();
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
+    // SEAM-24 INV-BAK-05: no migration is proposed while a reclaim floor exists (S4.18: read in this transaction; an
+    // unreadable floor proposes none)
+    match pass_floor(&mut txn, scope, FloorSource::Read, now_ms).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            let _ = txn.rollback().await;
+            return Ok(None);
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    }
     let mut budget = COMPACT_READS_PER_PASS;
     let mut found = None;
     'segments: for seg in &segments {
@@ -3186,6 +3197,7 @@ pub async fn plan_migration<M: MetadataAuthority, S: EncodedStore>(
 /// # Errors
 /// Metadata store errors; a commit identity `mint` refuses; `ERR_INTERNAL` for a plan outside the bounds or a `write`
 /// scope on the source allocation.
+#[allow(clippy::too_many_arguments)] // the migration's inputs plus the pass clock its floor read needs
 pub async fn apply_migration<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
     store: &S,
@@ -3194,6 +3206,7 @@ pub async fn apply_migration<M: MetadataAuthority, S: EncodedStore>(
     write: &StoreScope,
     c: &CompactSegment,
     mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+    now_ms: u64,
 ) -> Result<usize, NvStxError> {
     use nv_stx_encoded_store::store::{
         ReadRequest, RecordWrite, RelocatedRecord, Representation, WriteBatch, WriteIo,
@@ -3204,7 +3217,13 @@ pub async fn apply_migration<M: MetadataAuthority, S: EncodedStore>(
         return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-24 INV-BAK-05: an unfinished checkpoint may read the old locator, so nothing moves while a floor exists
-    if reclaim_floor(scope).is_some() {
+    // (S4.18: the floor read in a transaction of the apply's own, never the plan's; an unreadable floor moves nothing)
+    let mut ftxn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let floor = pass_floor(&mut ftxn, scope, FloorSource::Read, now_ms).await;
+    let _ = ftxn.rollback().await;
+    if floor?.is_some() {
         return Ok(0);
     }
     // SEAM-04 INV-PF-09: (§3.18) every source span read and verified before the first write

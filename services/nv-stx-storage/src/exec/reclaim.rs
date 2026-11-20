@@ -836,6 +836,7 @@ impl Reclaimer {
         ns: ([u8; 16], [u8; 16]),
         pairs: &[(StoreScope, StoreScope)],
         budget: &mut PassBudget,
+        now: u64,
     ) -> usize {
         let Some((rb, _)) = self.rebalance.get() else {
             return 0;
@@ -849,14 +850,15 @@ impl Reclaimer {
             };
             while budget.left > 0 && rb.past_high_water(source, self.shed(&from, Instant::now())) {
                 let scope = MetadataScope::for_maintenance(ctx, deadline());
-                let c = match plan_migration(md, store, &scope, read, |s| self.is_held(s)).await {
-                    Ok(Some(c)) => c,
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::warn!(code = %e.code(), "exec: a rebalance could not plan");
-                        break;
-                    }
-                };
+                let c =
+                    match plan_migration(md, store, &scope, read, |s| self.is_held(s), now).await {
+                        Ok(Some(c)) => c,
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::warn!(code = %e.code(), "exec: a rebalance could not plan");
+                            break;
+                        }
+                    };
                 if c.live_bytes > budget.left {
                     break;
                 }
@@ -879,7 +881,7 @@ impl Reclaimer {
                     break;
                 };
                 let scope = MetadataScope::for_maintenance(ctx, deadline());
-                match apply_migration(md, store, &scope, read, write, &c, &mut mint).await {
+                match apply_migration(md, store, &scope, read, write, &c, &mut mint, now).await {
                     Ok(0) => break,
                     Ok(n) => {
                         moved += n;
@@ -1647,7 +1649,7 @@ impl Reclaimer {
             }
             if let (Some(pairs), Some(b)) = (rebalance_pairs, rb_budget.as_mut()) {
                 run.migrated_records += self
-                    .rebalance_namespace(md, store, &ctx, ns, &pairs, b)
+                    .rebalance_namespace(md, store, &ctx, ns, &pairs, b, now)
                     .await;
             }
         }

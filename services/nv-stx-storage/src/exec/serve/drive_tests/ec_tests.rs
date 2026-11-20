@@ -10868,7 +10868,7 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
     let deadline =
         || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
     let scope = MetadataScope::for_maintenance(&c, deadline());
-    let seg = plan_migration(&md, &*bed.set, &scope, &pairs[0].0, |_| false)
+    let seg = plan_migration(&md, &*bed.set, &scope, &pairs[0].0, |_| false, 0)
         .await
         .unwrap()
         .expect("harness: pool 0 holds a whole-live segment of the object");
@@ -10882,6 +10882,7 @@ async fn s44_5b_a_rebalance_moves_a_segment_durably_and_never_back_within_the_wi
         &pairs[1].0,
         &seg,
         &mut mint,
+        0,
     )
     .await
     .unwrap();
@@ -11009,7 +11010,7 @@ async fn s44_5b_a_pool_well_past_high_water_is_back_below_it_within_bounded_pass
         let deadline =
             nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
         let scope = MetadataScope::for_maintenance(&ctx(), deadline);
-        plan_migration(md, &*bed.set, &scope, read, |_| false)
+        plan_migration(md, &*bed.set, &scope, read, |_| false, 0)
             .await
             .unwrap()
             .map(|c| c.live_bytes)
