@@ -3441,7 +3441,7 @@ pub(crate) async fn run(
     if let Some(p) = probe {
         out.push((
             "s17_one_phase_commit",
-            s17_one_phase_commit(auth, &a, bucket, p).await,
+            Box::pin(s17_one_phase_commit(auth, &a, bucket, p)).await,
         ));
         // S19 before S18: S18 leaves the namespace's head and version families in two regions
         out.push((

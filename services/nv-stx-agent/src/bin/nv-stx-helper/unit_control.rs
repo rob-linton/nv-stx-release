@@ -1981,8 +1981,8 @@ fn act(
             }),
         HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
             .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
-        // S2.11 slice 2: its own fixed systemctl calls (show MainPID, start the writer), never a compiled row's
-        HelperAction::DevDump { .. } => crate::dev_dump::serve(
+        // S2.11 slices 2 and 3: its own fixed systemctl calls (show MainPID, start the writer), never a compiled row's
+        HelperAction::DevDump { .. } | HelperAction::DevProfile { .. } => crate::dev_dump::serve(
             h,
             agent.gid,
             req,

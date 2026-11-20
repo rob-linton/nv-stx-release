@@ -31,6 +31,12 @@ serde_json = { workspace = true }
 aws-lc-rs = { workspace = true }
 # S4.18, `backup verify-object`: the pure SEAM-24 §3.10.2 NXBK codec (L2, no I/O, no crypto: the digest comes from here)
 nv-stx-backup = { workspace = true }
+# S5.3 (WP-D4-03 task 2), `package verify`: the pure SEAM-19 §3.15 verifier (`verify_target_independent`, the console
+# precheck path) and `TrustPolicy`/`verify_trust_timestamp`, offline. L2, no features, no I/O beyond the reader it is
+# handed; its edges (mgmt-api without `client`, config, types, aws-lc-rs, serde_json, ruzstd) are already in the
+# workspace graph through nv-stx-plugin; no new crate. Was a dev-dependency (WP-D1-14 slice 7: the console e2e packs a
+# real `.nvx` with it), which it still serves
+nv-stx-package = { workspace = true }
 # S1.6 task 7, profiles (SEAM-17 §3.24.1): toml reads `config.toml` into a generic table that src/profile.rs checks key by
 # key, so no parser message can echo a value (the workspace pin's features: `std`, `parse`, `serde`, never `display`);
 # serde (derive) shapes `profile list|show --output json`. Both [library] and already in the graph through nv-stx-config
@@ -47,8 +53,6 @@ zeroize = { workspace = true }
 [dev-dependencies]
 # Tests only: rustix `pty` (openpt, grantpt, unlockpt, ptsname) opens a real pseudo-terminal for the prompt's echo tests
 rustix = { workspace = true, features = ["termios", "pty"] }
-# WP-D1-14 slice 7: the console e2e packs a real `.nvx` (the dev packer's path) to upload
-nv-stx-package = { workspace = true }
 # Tests only: console_e2e claims the port it hands `serve --listen` through the shared flocked claim (ports)
 nv-stx-testkit = { workspace = true }
 

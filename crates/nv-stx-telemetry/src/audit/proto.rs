@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458778, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458778, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -615,9 +615,24 @@ pub mod audit_details {
         /// 0x0008000D `ext.tenant_installation.created` (SEAM-16; S2.7 task 3).
         #[prost(message, tag = "524301")]
         ExtTenantInstallationCreated(super::ExtTenantInstallationCreated),
+        /// 0x0008000E `ext.binding.enabled` (SEAM-16; S2.7 task 3 slice 3).
+        #[prost(message, tag = "524302")]
+        ExtBindingEnabled(super::ExtBindingEnabled),
+        /// 0x0008000F `ext.binding.disabled` (SEAM-16; S2.7 task 3 slice 3).
+        #[prost(message, tag = "524303")]
+        ExtBindingDisabled(super::ExtBindingDisabled),
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
+        /// 0x00080014 `ext.job.finished` (SEAM-16; S3.7 task 4a).
+        #[prost(message, tag = "524308")]
+        ExtJobFinished(super::ExtJobFinished),
+        /// 0x00080015 `ext.hook.denied` (SEAM-16; S3.7 task 4b).
+        #[prost(message, tag = "524309")]
+        ExtHookDenied(super::ExtHookDenied),
+        /// 0x00080016 `ext.job.replayed` (SEAM-16; S3.7, ruling R45).
+        #[prost(message, tag = "524310")]
+        ExtJobReplayed(super::ExtJobReplayed),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -681,6 +696,9 @@ pub mod audit_details {
         /// 0x0007001A `mgt.bucket.ownership_transferred` (SEAM-14; S4.19 T3).
         #[prost(message, tag = "458778")]
         MgtBucketOwnershipTransferred(super::MgtBucketOwnershipTransferred),
+        /// 0x0007001D `mgt.system.ingress_group_updated` (SEAM-17; S5.8 slice 2).
+        #[prost(message, tag = "458781")]
+        MgtSystemIngressGroupUpdated(super::MgtSystemIngressGroupUpdated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -753,6 +771,12 @@ pub mod audit_details {
         /// 0x000C0003 `tel.observability.config_changed` (SEAM-18; S4.22 S1).
         #[prost(message, tag = "786435")]
         TelObservabilityConfigChanged(super::TelObservabilityConfigChanged),
+        /// 0x000C0004 `tel.capture.created` (SEAM-18; S2.11 slice 2b).
+        #[prost(message, tag = "786436")]
+        TelCaptureCreated(super::TelCaptureCreated),
+        /// 0x000C0005 `tel.profile.created` (SEAM-18; S2.11 slice 3).
+        #[prost(message, tag = "786437")]
+        TelProfileCreated(super::TelProfileCreated),
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
@@ -1050,6 +1074,28 @@ pub struct MgtNamespaceLimitsUpdated {
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,
+/// committed by CP-019 in the group write's own transaction (T2, the system's administrative stream). The group's ID
+/// and its record revisions only, never an address, hostname, alias or SNI of the body.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtSystemIngressGroupUpdated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The 16-byte SEAM-02 `IngressGroupId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub ingress_group_id: Vec<u8>,
+    /// The replaced record revision (0: the group was created).
+    #[prost(uint64, tag = "3")]
+    pub prior_revision: u64,
+    /// The new record revision: `prior_revision + 1`.
+    #[prost(uint64, tag = "4")]
+    pub new_revision: u64,
+    /// Whether the group was created (`prior_revision == 0`).
+    #[prost(bool, tag = "5")]
+    pub created: bool,
 }
 
 /// `KmsUnsealShareSubmitted` (WP-D3-14 task 5): an officer unseal share submitted at node authority; never a share
@@ -1702,6 +1748,106 @@ pub struct TelObservabilityConfigChanged {
     pub audit_sink_count: u32,
 }
 
+/// `TelCaptureCreated` (S2.11 slice 2b): one controlled development core dump of one hosted provider process. Ids,
+/// digests, sizes and counts only: never memory bytes, a path, a symbol name or an environment.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelCaptureCreated {
+    /// Required; origin `CONSOLE_CHANNEL`.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B, SEAM-02 `CaptureId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub capture_id: Vec<u8>,
+    /// 16 B, the dumped provider's installation.
+    #[prost(bytes = "vec", tag = "3")]
+    pub installation_id: Vec<u8>,
+    /// 1-32 B, the hosted provider instance.
+    #[prost(string, tag = "4")]
+    pub instance: String,
+    /// 16 B, the development session.
+    #[prost(bytes = "vec", tag = "5")]
+    pub dev_session_id: Vec<u8>,
+    /// At least 1.
+    #[prost(uint64, tag = "6")]
+    pub development_epoch: u64,
+    /// At least 1: the `0x8032` deciding record the dump was bound to.
+    #[prost(uint64, tag = "7")]
+    pub journal_seq: u64,
+    /// 64 lowercase hex: the installation's release artifact digest.
+    #[prost(string, tag = "8")]
+    pub release_sha256: String,
+    /// The core file's size, at least 64 (one ELF header).
+    #[prost(uint64, tag = "9")]
+    pub core_size: u64,
+    /// 64 lowercase hex: SHA-256 of the core file.
+    #[prost(string, tag = "10")]
+    pub core_sha256: String,
+    /// Readable bytes the size cap left out.
+    #[prost(uint64, tag = "11")]
+    pub truncated_bytes: u64,
+    /// Mappings that could not be read.
+    #[prost(uint64, tag = "12")]
+    pub unreadable_segments: u64,
+    /// Always true.
+    #[prost(bool, tag = "13")]
+    pub may_contain_secrets: bool,
+    /// Always `dev-capture`.
+    #[prost(string, tag = "14")]
+    pub class: String,
+}
+
+/// `TelProfileCreated` (S2.11 slice 3): one controlled development CPU profile (perf.data) of one hosted provider
+/// process. Ids, digests, sizes and the parameters actually used only: never samples, a path, a symbol name or an
+/// environment.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelProfileCreated {
+    /// Required; origin `CONSOLE_CHANNEL`.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B, SEAM-02 `CaptureId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub capture_id: Vec<u8>,
+    /// 16 B, the profiled provider's installation.
+    #[prost(bytes = "vec", tag = "3")]
+    pub installation_id: Vec<u8>,
+    /// 1-32 B, the hosted provider instance.
+    #[prost(string, tag = "4")]
+    pub instance: String,
+    /// 16 B, the development session.
+    #[prost(bytes = "vec", tag = "5")]
+    pub dev_session_id: Vec<u8>,
+    /// At least 1.
+    #[prost(uint64, tag = "6")]
+    pub development_epoch: u64,
+    /// At least 1: the deciding record the profile was bound to.
+    #[prost(uint64, tag = "7")]
+    pub journal_seq: u64,
+    /// 64 lowercase hex: the installation's release artifact digest.
+    #[prost(string, tag = "8")]
+    pub release_sha256: String,
+    /// The perf.data file's size, at least 1 (never empty).
+    #[prost(uint64, tag = "9")]
+    pub profile_size: u64,
+    /// 64 lowercase hex: SHA-256 of the perf.data file.
+    #[prost(string, tag = "10")]
+    pub profile_sha256: String,
+    /// 1-5: the seconds the helper actually recorded.
+    #[prost(uint64, tag = "11")]
+    pub seconds: u64,
+    /// 1-999: the sampling frequency the helper actually used.
+    #[prost(uint64, tag = "12")]
+    pub frequency_hz: u64,
+    /// Samples perf reported lost; `None` when not read (never 0 for unknown).
+    #[prost(uint64, optional, tag = "13")]
+    pub samples_lost: Option<u64>,
+    /// Always true.
+    #[prost(bool, tag = "14")]
+    pub may_contain_secrets: bool,
+    /// Always `dev-profile`.
+    #[prost(string, tag = "15")]
+    pub class: String,
+}
+
 /// `TelAuditReserveTierChanged`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TelAuditReserveTierChanged {
@@ -2059,6 +2205,166 @@ pub struct ExtTenantInstallationCreated {
     /// The installation's generation, at least 1.
     #[prost(uint64, tag = "5")]
     pub generation: u64,
+}
+
+/// `ExtJobOutcome` (S3.7 task 4a): how a hook delivery job ended (SEAM-16 §3.18.1); closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtJobOutcome {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// 1: succeeded.
+    Succeeded = 1,
+    /// 2: dead-letter (refused for good, or its attempts spent).
+    DeadLetter = 2,
+    /// 3: cancelled.
+    Cancelled = 3,
+}
+
+/// `ExtJobFinished` (SEAM-16; S3.7 task 4a): the details of `ext.job.finished`, the job step that ended a hook
+/// delivery job, written in that step's transaction. IDs, generations, counts and closed code names only: no object
+/// key, user metadata or payload (CT-TEL-12).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtJobFinished {
+    /// 16 bytes, the SEAM-02 `JobId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+    /// The catalogue hook the job delivered (1-64 bytes, `[a-z][a-z0-9.-]*`).
+    #[prost(string, tag = "2")]
+    pub hook: String,
+    /// [`ExtJobOutcome`], never `Unspecified`.
+    #[prost(enumeration = "ExtJobOutcome", tag = "3")]
+    pub outcome: i32,
+    /// `DeadLetter` only: the SEAM-20 code name that ended the job; empty otherwise.
+    #[prost(string, tag = "4")]
+    pub outcome_code: String,
+    /// The job's fence when it ended.
+    #[prost(uint64, tag = "5")]
+    pub lease_fence: u64,
+    /// The attempts spent (0 for a job cancelled before its first claim).
+    #[prost(uint32, tag = "6")]
+    pub attempts: u32,
+    /// The authorised dead-letter replays before this end.
+    #[prost(uint32, tag = "7")]
+    pub replays: u32,
+    /// Empty, or 16 bytes, the SEAM-02 `PluginBindingId`.
+    #[prost(bytes = "vec", tag = "8")]
+    pub binding_id: Vec<u8>,
+    /// At least 1 with a `binding_id`, 0 exactly when it is empty.
+    #[prost(uint64, tag = "9")]
+    pub binding_generation: u64,
+    /// Empty, or 16 bytes, the `CommitId` of the publication the delivered event announced.
+    #[prost(bytes = "vec", tag = "10")]
+    pub input_commit_id: Vec<u8>,
+    /// Empty, or 16 bytes, the `InternalGenerationId` of the job's derived output.
+    #[prost(bytes = "vec", tag = "11")]
+    pub output_generation: Vec<u8>,
+}
+
+/// `ExtHookDenied` (SEAM-16; S3.7 task 4b): the details of `ext.hook.denied`, a metadata gate's refusal of a PUT, one
+/// record per (namespace, bucket, hook, refusal code) per 60 s window (S1, folded at emission). Code names, the bucket
+/// ID and counts only: no object key, user metadata or payload (CT-TEL-12).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtHookDenied {
+    /// `put.admit` or `object.pre-publish`.
+    #[prost(string, tag = "1")]
+    pub hook: String,
+    /// The SEAM-20 code name the caller saw.
+    #[prost(string, tag = "2")]
+    pub refusal_code: String,
+    /// 16 bytes, the SEAM-02 `BucketId`; empty exactly on an overflow record.
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket_id: Vec<u8>,
+    /// The window's later refusals folded into this record (saturating).
+    #[prost(uint32, tag = "4")]
+    pub suppressed: u32,
+    /// The hook's overflow record: refusals of keys the full fold table did not hold.
+    #[prost(bool, tag = "5")]
+    pub overflow: bool,
+}
+
+/// `ExtJobReplayed` (SEAM-16; S3.7, nv-stx3's SEAM-18 ruling R45): the details of `ext.job.replayed`, the replay that
+/// moved a dead-letter hook delivery job back to queued, written in that replay's transaction. `(job_id, replays)` lines
+/// up with `ext.job.finished`'s. IDs, generations, counts and closed code names only: no object key, user metadata or
+/// payload (CT-TEL-12).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtJobReplayed {
+    /// 16 bytes, the SEAM-02 `JobId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+    /// The catalogue hook the job delivers (1-64 bytes, `[a-z][a-z0-9.-]*`).
+    #[prost(string, tag = "2")]
+    pub hook: String,
+    /// The job's authorised replays after this one (at least 1).
+    #[prost(uint32, tag = "3")]
+    pub replays: u32,
+    /// The job's fence, kept by the replay (at least 1: a job whose attempts were spent was claimed).
+    #[prost(uint64, tag = "4")]
+    pub lease_fence: u64,
+    /// The SEAM-20 code name that dead-lettered the job, kept by the replay.
+    #[prost(string, tag = "5")]
+    pub last_outcome_code: String,
+    /// Empty, or 16 bytes, the SEAM-02 `PluginBindingId`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub binding_id: Vec<u8>,
+    /// At least 1 with a `binding_id`, 0 exactly when it is empty.
+    #[prost(uint64, tag = "7")]
+    pub binding_generation: u64,
+}
+
+/// `ExtBindingEnabled` (SEAM-16; S2.7 task 3 slice 3): the details of `ext.binding.enabled`, a bucket's plugin binding
+/// enabled (or found enabled at that state: then the generations are unchanged and the states equal); `to_state` is 1
+/// `Pending` or 2 `Active`. The bucket is the envelope's target, never a details field.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtBindingEnabled {
+    /// 16 bytes, the SEAM-02 `BindingId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// 16 bytes, the tenant installation the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the release the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+    /// R22's `EffectiveState` code before the change, 1..=6.
+    #[prost(uint32, tag = "4")]
+    pub from_state: u32,
+    /// R22's `EffectiveState` code after the change (equal to `from_state` when nothing changed).
+    #[prost(uint32, tag = "5")]
+    pub to_state: u32,
+    /// The binding's generation after, at least 1.
+    #[prost(uint64, tag = "6")]
+    pub binding_generation: u64,
+    /// The bucket's `BindingSetGeneration` after, at least 1.
+    #[prost(uint64, tag = "7")]
+    pub binding_set_generation: u64,
+}
+
+/// `ExtBindingDisabled` (SEAM-16; S2.7 task 3 slice 3): the details of `ext.binding.disabled`, the same shape as
+/// [`ExtBindingEnabled`]; `to_state` is 3 `Draining`, 4 `Cancelling` or 6 `Disabled`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtBindingDisabled {
+    /// 16 bytes, the SEAM-02 `BindingId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// 16 bytes, the tenant installation the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the release the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+    /// R22's `EffectiveState` code before the change, 1..=6.
+    #[prost(uint32, tag = "4")]
+    pub from_state: u32,
+    /// R22's `EffectiveState` code after the change (equal to `from_state` when nothing changed).
+    #[prost(uint32, tag = "5")]
+    pub to_state: u32,
+    /// The binding's generation after, at least 1.
+    #[prost(uint64, tag = "6")]
+    pub binding_generation: u64,
+    /// The bucket's `BindingSetGeneration` after, at least 1.
+    #[prost(uint64, tag = "7")]
+    pub binding_set_generation: u64,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

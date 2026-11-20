@@ -26,17 +26,17 @@ use openraft::{EmptyNode, Raft, RaftSnapshotBuilder as _, ServerState};
 use super::store::{LOG_FILE, RedbStateMachine, SM_FILE};
 use super::*;
 
-const TD: &str = "dev-raftj";
-const CL: [u8; 16] = [0xC1; 16];
+pub(super) const TD: &str = "dev-raftj";
+pub(super) const CL: [u8; 16] = [0xC1; 16];
 /// Any wait of the harness ends here (NoData).
-const CAP: Duration = Duration::from_secs(60);
-const POLL: Duration = Duration::from_millis(20);
+pub(super) const CAP: Duration = Duration::from_secs(60);
+pub(super) const POLL: Duration = Duration::from_millis(20);
 /// The append timeout of the cases that expect no quorum.
-const SHORT: Duration = Duration::from_secs(3);
+pub(super) const SHORT: Duration = Duration::from_secs(3);
 
-type Metrics = openraft::RaftMetrics<u64, EmptyNode>;
+pub(super) type Metrics = openraft::RaftMetrics<u64, EmptyNode>;
 
-fn entry(id: u8) -> RevocationEntry {
+pub(super) fn entry(id: u8) -> RevocationEntry {
     RevocationEntry {
         id: [id; 16],
         subject: Subject::Node {
@@ -55,10 +55,10 @@ fn entry(id: u8) -> RevocationEntry {
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Scratch {
+    pub(super) fn new(tag: &str) -> Scratch {
         let p = std::env::temp_dir().join(format!(
             "nvstx-vraft-{}-{tag}-{}",
             std::process::id(),
@@ -68,7 +68,7 @@ impl Scratch {
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
     }
-    fn member(&self, id: u64) -> PathBuf {
+    pub(super) fn member(&self, id: u64) -> PathBuf {
         self.0.join(format!("m{id}"))
     }
 }
@@ -80,33 +80,52 @@ impl Drop for Scratch {
 }
 
 // -------------------------------------------------------------------------------------------------------------
-// in-memory network: a stopped member is unreachable
+// in-memory network: a stopped member is unreachable, and (S5.4 P1) the target refuses every RPC from a removed
+// member's node through its state machine's `peer_allowed`, as every peer transport must
 
 #[derive(Clone, Default)]
-struct Router(Arc<Mutex<BTreeMap<u64, Raft<VerifierRaft>>>>);
+pub(super) struct Router(Arc<Mutex<BTreeMap<u64, Member>>>);
 
 impl Router {
-    fn target(&self, to: u64) -> Result<Raft<VerifierRaft>, std::io::Error> {
-        self.0
+    /// The target's engine, when it is up and admits an RPC from `from`.
+    fn target(&self, from: u64, to: u64) -> Result<Raft<VerifierRaft>, std::io::Error> {
+        let m = self
+            .0
             .lock()
             .unwrap()
             .get(&to)
             .cloned()
-            .ok_or_else(|| std::io::Error::other(format!("member {to} down")))
+            .ok_or_else(|| std::io::Error::other(format!("member {to} down")))?;
+        // SEAM-13 INV-ID-13: a removed member's votes and appends are refused (CT-ID-29)
+        if !m.sm.peer_allowed(from) {
+            return Err(std::io::Error::other(format!(
+                "member {to} refuses removed member {from}"
+            )));
+        }
+        Ok(m.raft)
     }
 }
 
-struct Net {
-    to: u64,
+/// One member's view of the router (the transport knows who sends).
+#[derive(Clone)]
+pub(super) struct Factory {
+    from: u64,
     router: Router,
 }
 
-impl RaftNetworkFactory<VerifierRaft> for Router {
+pub(super) struct Net {
+    pub(super) from: u64,
+    pub(super) to: u64,
+    pub(super) router: Router,
+}
+
+impl RaftNetworkFactory<VerifierRaft> for Factory {
     type Network = Net;
     async fn new_client(&mut self, target: u64, _node: &EmptyNode) -> Net {
         Net {
+            from: self.from,
             to: target,
-            router: self.clone(),
+            router: self.router.clone(),
         }
     }
 }
@@ -119,7 +138,7 @@ impl RaftNetwork<VerifierRaft> for Net {
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, EmptyNode, RaftError<u64>>> {
         let raft = self
             .router
-            .target(self.to)
+            .target(self.from, self.to)
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
         raft.append_entries(rpc)
             .await
@@ -136,7 +155,7 @@ impl RaftNetwork<VerifierRaft> for Net {
     > {
         let raft = self
             .router
-            .target(self.to)
+            .target(self.from, self.to)
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
         raft.install_snapshot(rpc)
             .await
@@ -150,7 +169,7 @@ impl RaftNetwork<VerifierRaft> for Net {
     ) -> Result<VoteResponse<u64>, RPCError<u64, EmptyNode, RaftError<u64>>> {
         let raft = self
             .router
-            .target(self.to)
+            .target(self.from, self.to)
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
         raft.vote(rpc)
             .await
@@ -161,16 +180,25 @@ impl RaftNetwork<VerifierRaft> for Net {
 // -------------------------------------------------------------------------------------------------------------
 // the in-process group
 
-struct Group {
-    rt: tokio::runtime::Runtime,
-    router: Router,
+pub(super) struct Group {
+    pub(super) rt: tokio::runtime::Runtime,
+    pub(super) router: Router,
     dirs: Scratch,
     ids: Vec<u64>,
-    members: BTreeMap<u64, Member>,
+    pub(super) members: BTreeMap<u64, Member>,
 }
 
 impl Group {
     fn new(ids: &[u64]) -> Group {
+        let g = Group::started(ids);
+        let all: BTreeSet<u64> = ids.iter().copied().collect();
+        let first = g.members[&ids[0]].raft.clone();
+        g.rt.block_on(first.initialize(all)).unwrap();
+        g
+    }
+
+    /// (S5.4 P1) Every member of `ids` started, none initialized.
+    pub(super) fn started(ids: &[u64]) -> Group {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -186,26 +214,27 @@ impl Group {
         for &id in ids {
             g.start(id);
         }
-        let all: BTreeSet<u64> = ids.iter().copied().collect();
-        let first = g.members[&ids[0]].raft.clone();
-        g.rt.block_on(first.initialize(all)).unwrap();
         g
     }
 
-    fn start(&mut self, id: u64) {
+    pub(super) fn start(&mut self, id: u64) {
         let dir = self.dirs.member(id);
         prepare_dir(&dir).unwrap();
         let cfg = Arc::new(journal_config().unwrap());
+        let net = Factory {
+            from: id,
+            router: self.router.clone(),
+        };
         let m = self
             .rt
-            .block_on(start_member(id, &dir, TD, CL, cfg, self.router.clone()))
+            .block_on(start_member(id, &dir, TD, CL, cfg, net))
             .unwrap();
-        self.router.0.lock().unwrap().insert(id, m.raft.clone());
+        self.router.0.lock().unwrap().insert(id, m.clone());
         self.members.insert(id, m);
     }
 
     /// Stops member `id` and waits until its databases are closed, so it can be started again on the same files.
-    fn stop(&mut self, id: u64) {
+    pub(super) fn stop(&mut self, id: u64) {
         let m = self.members.remove(&id).unwrap();
         self.router.0.lock().unwrap().remove(&id);
         self.rt.block_on(m.raft.shutdown()).unwrap();
@@ -221,7 +250,11 @@ impl Group {
         }
     }
 
-    fn wait<T>(&self, what: &str, mut done: impl FnMut(&[(u64, Metrics)]) -> Option<T>) -> T {
+    pub(super) fn wait<T>(
+        &self,
+        what: &str,
+        mut done: impl FnMut(&[(u64, Metrics)]) -> Option<T>,
+    ) -> T {
         let start = Instant::now();
         loop {
             let ms: Vec<(u64, Metrics)> = self
@@ -255,7 +288,7 @@ impl Group {
         })
     }
 
-    fn journal(&self, id: u64, timeout: Duration) -> ReplicatedJournal {
+    pub(super) fn journal(&self, id: u64, timeout: Duration) -> ReplicatedJournal {
         ReplicatedJournal::attach(
             self.members[&id].clone(),
             self.rt.handle().clone(),
@@ -265,11 +298,11 @@ impl Group {
         )
     }
 
-    fn applied(&self, id: u64) -> Vec<RevocationEntry> {
+    pub(super) fn applied(&self, id: u64) -> Vec<RevocationEntry> {
         self.journal(id, SHORT).committed().unwrap()
     }
 
-    fn wait_applied(&self, id: u64, want: &[RevocationEntry]) {
+    pub(super) fn wait_applied(&self, id: u64, want: &[RevocationEntry]) {
         self.wait(
             &format!("member {id} applies {} entries", want.len()),
             |_| (self.applied(id) == want).then_some(()),
@@ -279,6 +312,9 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
+        if let Ok(mut r) = self.router.0.lock() {
+            r.clear();
+        }
         for id in self.members.keys().copied().collect::<Vec<_>>() {
             if let Some(m) = self.members.remove(&id) {
                 let _ = self.rt.block_on(m.raft.shutdown());
