@@ -475,6 +475,8 @@ const OP_BUILD: (u32, u32) = (audit::ACTION_DEV_BUILDS_CREATE, 3);
 const OP_BUILD_CANCEL: (u32, u32) = (audit::ACTION_DEV_BUILDS_CANCEL, 4);
 const OP_ARTIFACT: (u32, u32) = (audit::ACTION_DEV_ARTIFACTS_CREATE, 5);
 const OP_BUNDLE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CREATE, 6);
+/// The bundle's settle (S2.13): the same op 6, its own audit code.
+const OP_BUNDLE_CAPTURE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CAPTURE, 6);
 const OP_CORE_BOOTSTRAP: (u32, u32) = (audit::ACTION_DEV_CORE_BOOTSTRAPS_CREATE, 7);
 const OP_RUN: (u32, u32) = (audit::ACTION_DEV_RUNS_CREATE, 8);
 const OP_RUN_CANCEL: (u32, u32) = (audit::ACTION_DEV_RUNS_CANCEL, 9);
@@ -3777,12 +3779,16 @@ fn bundle_view(x: &DevBundle) -> BundleView {
 }
 
 /// The create answer's and the detail's form of a bundle: the list form plus the captured document.
+///
+/// The stored document passes the CT-TEL-04 canary scan ([`secret_in_document`]) before it is served: one a pre-scan
+/// console stored with a secret-shaped string is answered without its `document`, the value never echoed (S2.13 M1).
 fn bundle_detail(x: &DevBundle) -> BundleView {
     BundleView {
         document: x
             .document
             .as_deref()
-            .and_then(|t| serde_json::from_str(t).ok()),
+            .and_then(|t| serde_json::from_str(t).ok())
+            .filter(|v| !secret_in_document(v, None)),
         ..bundle_view(x)
     }
 }
@@ -3842,6 +3848,16 @@ fn secret_in_document(v: &serde_json::Value, member: Option<&str>) -> bool {
             .any(|(k, x)| secret_shaped(k) || secret_in_document(x, Some(k))),
         _ => false,
     }
+}
+
+/// The canary scan's refusal, at the settle and at the export alike: 422 `MGT_FIELD_INVALID` on `/document`, never
+/// echoing the value.
+fn secret_refusal() -> Answer {
+    super::field_invalid(
+        "document",
+        "/document".to_owned(),
+        "no string shaped like a secret (an nvx1 token, PEM armour, or 43 or more bytes of base64 alphabet only)",
+    )
 }
 
 /// Every JSON number in `v` as its decimal string (the document's u64 rule: a JCS number is a double and would round
@@ -4065,6 +4081,19 @@ fn settle_bundle(
         tracing::warn!(f.dev_session_id = %rec.session, f.seq = rec.seq, "console: the bundle document has no JCS form");
         return failed(rec, all, err::ERR_INTERNAL);
     };
+    // the CT-TEL-04 canary scan over the exact bytes that would be stored (the export's gate, run at the settle too):
+    // a secret-shaped string settles the bundle `failed` with no document, so no stored document is ever unscanned
+    if serde_json::from_str::<serde_json::Value>(&jcs)
+        .map_or(true, |v| secret_in_document(&v, None))
+    {
+        // the value is never logged or answered: only that the gate refused
+        tracing::warn!(
+            f.dev_session_id = %rec.session,
+            f.seq = rec.seq,
+            "console: the bundle capture's canary scan found a secret-shaped string; no document stored"
+        );
+        return failed(rec, all, mgt::MGT_FIELD_INVALID);
+    }
     if jcs.len() > MAX_BUNDLE_DOCUMENT {
         tracing::warn!(
             f.dev_session_id = %rec.session,
@@ -4109,11 +4138,15 @@ fn settle_bundle(
 ///    document). Otherwise it settles `failed` with the first failing card's code, which is answered unchanged: the
 ///    card's refusal, no live channel `CON_CHANNEL_DISCONNECTED`, a lost answer `CON_REQUEST_EXPIRED` (safe: the card
 ///    op is a read, so no `unknown` state exists and a retry is a new bundle), an answer that does not decode or is
-///    at another epoch `ERR_INTERNAL`, a document over [`MAX_BUNDLE_DOCUMENT`] `ERR_LIMIT_EXCEEDED`.
-/// 5. The settle is a second transaction, written only while the record is still `requested`.
-///
-/// The settle's audit kind (`tel.capture.created`, 0x000C0004) is not on main yet: until it is, the settle writes a
-/// log line only.
+///    at another epoch `ERR_INTERNAL`, a document over [`MAX_BUNDLE_DOCUMENT`] `ERR_LIMIT_EXCEEDED`, a document the
+///    CT-TEL-04 canary scan refuses ([`secret_in_document`], the export's gate) the export's 422 `MGT_FIELD_INVALID`
+///    on `/document`, with no document stored.
+/// 5. The settle is a second transaction, written only while the record is still `requested`, with its own
+///    `con.dev_session.operation` record (op 6 bundle, audit code 145 `dev.sessions.bundles.capture`): the bundle's
+///    seq, and its `bundle_digest` when it settled `captured`; a `failed` settle's record is outcome `Failed` with the
+///    settle's code and no digest (never a digest of refused bytes).
+///    Not `tel.capture.created` (0x000C0004): that kind's details are a card core-dump capture's (XO ruling (A),
+///    20 November 2026).
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn create_bundle(
     ds: &str,
@@ -4309,6 +4342,7 @@ pub(crate) async fn create_bundle(
         failure.get_or_insert((node.clone(), code));
     }
     let (next, refusal) = settle_bundle(rec, &cap, &got, failure);
+    let failed = refusal.as_ref().map(|(_, code)| *code);
     let c = Arc::clone(console);
     let stored = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
@@ -4319,7 +4353,40 @@ pub(crate) async fn create_bundle(
             {
                 Some(cur) if cur.state == BundleState::Requested => {
                     let v = bundle_detail(&next);
-                    Ok((vec![Rec::Bundle(next)], v))
+                    // the settle's audit: op 6 with the digest of a captured document only; a `failed` settle is
+                    // outcome Failed with its code and no digest, never Succeeded
+                    let record = match failed {
+                        None => op_record(
+                            e,
+                            &c,
+                            now_ms(),
+                            who,
+                            &next.session,
+                            OP_BUNDLE_CAPTURE,
+                            Some(next.seq),
+                            next.bundle_digest.as_deref(),
+                        )?,
+                        Some(code) => {
+                            let id = DevSessionId::parse_text(&next.session)
+                                .map_err(|_| err::ERR_INTERNAL)?;
+                            let (action, op) = OP_BUNDLE_CAPTURE;
+                            audit::record_failed(
+                                e,
+                                c.store.console_id_bytes(),
+                                now_ms(),
+                                &audit::dev_operation(
+                                    who,
+                                    *id.as_bytes(),
+                                    action,
+                                    op,
+                                    Some(next.seq),
+                                    None,
+                                ),
+                                code,
+                            )?
+                        }
+                    };
+                    Ok((vec![Rec::Bundle(next), record], v))
                 }
                 Some(cur) => Ok((Vec::new(), bundle_detail(cur))),
                 None => Err(err::ERR_CONCEALED_NOT_FOUND),
@@ -4327,7 +4394,6 @@ pub(crate) async fn create_bundle(
         })
     })
     .await;
-    // the settle's audit kind (tel.capture.created, 0x000C0004) is owed until its code is on main; this line stands in
     match (stored, refusal) {
         (Ok(Ok(v)), None) => {
             tracing::info!(
@@ -4349,6 +4415,10 @@ pub(crate) async fn create_bundle(
                 f.principal_id = %session.principal_id.to_text(),
                 "console: development bundle failed, the code relayed"
             );
+            // the settle's canary refusal is answered exactly as the export's (one gate, one 422)
+            if code == mgt::MGT_FIELD_INVALID {
+                return secret_refusal();
+            }
             Answer::Problem(code, None)
         }
         (Ok(Err(e)), _) => store_answer(e, |code| Answer::Problem(code, None)),
@@ -4462,11 +4532,7 @@ pub(crate) fn export_bundle(ds: &str, n: u32, body: &[u8], console: &Console) ->
             f.bundle_digest = want,
             "console: the bundle export's canary scan found a secret-shaped string; nothing exported"
         );
-        return super::field_invalid(
-            "document",
-            "/document".to_owned(),
-            "no string shaped like a secret (an nvx1 token, PEM armour, or 43 or more bytes of base64 alphabet only)",
-        );
+        return secret_refusal();
     }
     tracing::info!(
         f.dev_session_id = %ds,

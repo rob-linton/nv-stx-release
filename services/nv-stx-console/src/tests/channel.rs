@@ -4531,6 +4531,262 @@ fn dev_bundles_capture_carries_the_ex_d1_10_content_and_exports_the_digested_jcs
     });
 }
 
+/// One active session over one card, a create answered with `contribution`: the create's status and body, the scratch
+/// dir (its journal) and the session id; the bed and the card session stay up for the caller.
+async fn bundle_capture_with(
+    name: &str,
+    contribution: nv_stx_console_proto::envelope::DevBundleContribution,
+) -> (Bed, std::path::PathBuf, String, u16, String) {
+    use nv_stx_console_proto::envelope::DEV_BUNDLES_CAPTURE_OP;
+    let d = scratch(name);
+    let b = bed_at(&d, None).await;
+    b.console.channels.set_heartbeat_ms(20_000);
+    let g = 3;
+    let card = Card::new(&b.console, 0x59, g);
+    delegate_dev(&b.console, &card.node);
+    let ds = bundle_session(&b, &card.node, &["bundles"]).await;
+    let mut s = connect(
+        &b,
+        &card,
+        g,
+        &dev_hello(&card, &b, g, true, ModeCode::Development, 4),
+    )
+    .await;
+    let (st, body) = start_session(&b, &ds).await;
+    assert_eq!(st, 200, "{body}");
+    let p = {
+        let (http, addr, req) = (
+            b.http.clone(),
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles"),
+                &b.token,
+                r#"{"label": "repro-1"}"#,
+            ),
+        );
+        tokio::spawn(async move { ask(&http, addr, req).await.unwrap() })
+    };
+    let (stream, req) = s.dev_request_of(DEV_BUNDLES_CAPTURE_OP).await;
+    s.respond(stream, &inline_ok(&req, contribution.encode().unwrap()));
+    let (st, body) = p.await.unwrap();
+    s.still_up().await;
+    (b, d, ds, st, body)
+}
+
+/// The session's `con.dev_session.operation` records, in C1 order: `(action, op, seq, digest as sha256:<hex> or "")`.
+fn dev_session_ops(b: &Bed, ds: &str) -> Vec<(u32, u32, Option<u64>, String)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let sid = nv_stx_types::id::DevSessionId::parse_text(ds)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    b.console
+        .store()
+        .read(|e| {
+            crate::store::tests::c1_view(e)
+                .into_iter()
+                .filter(|v| v.kind == "con.dev_session.operation")
+                .filter_map(|v| match v.event.details.and_then(|x| x.details) {
+                    Some(Details::ConDevSessionOperation(d)) if d.session_id == sid => {
+                        let digest = if d.digest.is_empty() {
+                            String::new()
+                        } else {
+                            format!("sha256:{}", crate::api::rollout::hex(&d.digest))
+                        };
+                        Some((v.action, d.op, d.seq, digest))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
+/// The session's `con.dev_session.operation` records' outcomes, in C1 order: `(action, "succeeded" | "failed:<code>" |
+/// "other")`.
+fn dev_session_outcomes(b: &Bed, ds: &str) -> Vec<(u32, String)> {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    use nv_stx_telemetry::audit::proto::audit_outcome::Outcome;
+    let sid = nv_stx_types::id::DevSessionId::parse_text(ds)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    b.console
+        .store()
+        .read(|e| {
+            crate::store::tests::c1_view(e)
+                .into_iter()
+                .filter(|v| v.kind == "con.dev_session.operation")
+                .filter_map(|v| {
+                    let outcome = match v.event.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+                        Some(Outcome::Succeeded(_)) => "succeeded".to_owned(),
+                        Some(Outcome::Failed(f)) => format!("failed:{}", f.error_code),
+                        _ => "other".to_owned(),
+                    };
+                    match v.event.details.and_then(|x| x.details) {
+                        Some(Details::ConDevSessionOperation(d)) if d.session_id == sid => {
+                            Some((v.action, outcome))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
+/// S2.13 M1 (XO: MAJOR, secrets), DENY: the CT-TEL-04 canary scan runs at the settle, not only at the export. A card
+/// contribution carrying a secret-shaped string (an `nvx1` token in `platform.firmware`, printable ASCII the wire
+/// admits) makes the create answer the export's 422 `MGT_FIELD_INVALID` on `/document` without echoing the value; the
+/// bundle is `failed` with no document, digest or capture time, the journal never holds the string, and the export
+/// has nothing to serve (`ERR_FAILED_PREREQUISITE`).
+#[test]
+fn dev_bundles_create_refuses_a_secret_shaped_capture_with_the_export_422_and_stores_nothing() {
+    rt().block_on(async {
+        let canary = "nvx1CANARYc4n4ryS2d13M1";
+        let mut c = bundle_contribution(4);
+        c.platform.firmware = Some(canary.to_owned());
+        let (b, d, ds, st, body) = bundle_capture_with("chan-dev-bundle-canary", c).await;
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (422, "MGT_FIELD_INVALID"),
+            "{body}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["field_errors"][0]["pointer"], "/document", "{body}");
+        assert!(!body.contains(canary), "the 422 echoes the value: {body}");
+
+        let (st, one) = admin_get(&b, &format!("/dev/v1/sessions/{ds}/bundles/1")).await;
+        assert_eq!(st, 200, "{one}");
+        assert_eq!(
+            (
+                one["state"].clone(),
+                one["detail_code"].clone(),
+                one["bundle_digest"].clone(),
+                one["captured_at"].clone(),
+                one.get("document").is_none()
+            ),
+            (
+                "failed".into(),
+                "MGT_FIELD_INVALID".into(),
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                true
+            ),
+            "{one}"
+        );
+        let rec = b
+            .console
+            .store()
+            .read(|e| {
+                e.bundles
+                    .iter()
+                    .find(|x| x.session == ds && x.seq == 1)
+                    .cloned()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (rec.document, rec.bundle_digest, rec.captured_unix_ms),
+            (None, None, None)
+        );
+        let journal = std::fs::read(d.join(crate::store::JOURNAL_FILE)).unwrap();
+        assert!(
+            !journal
+                .windows(canary.len())
+                .any(|w| w == canary.as_bytes()),
+            "the journal holds the secret-shaped string"
+        );
+        let (st, exported) = ask(
+            &b.http,
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles/1/export"),
+                &b.token,
+                "",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            detail_code(&exported),
+            "ERR_FAILED_PREREQUISITE",
+            "{st} {exported}"
+        );
+        // S2.13 settle audit (XO ruling (A)): the create's op 6 (68) and the settle's op 6 (145), the failure with no
+        // digest, never one of the refused bytes
+        assert_eq!(
+            dev_session_ops(&b, &ds),
+            vec![
+                (68, 6, Some(1), String::new()),
+                (145, 6, Some(1), String::new())
+            ]
+        );
+        // the settle's record is outcome Failed with the settle's code, never Succeeded (XO: a false audit record)
+        assert_eq!(
+            dev_session_outcomes(&b, &ds),
+            vec![
+                (68, "succeeded".to_owned()),
+                (145, "failed:MGT_FIELD_INVALID".to_owned())
+            ]
+        );
+    });
+}
+
+/// S2.13 M1, ALLOW: a normal capture (the shared contribution, every text clean) passes the settle's scan and its one
+/// stored document is served byte-identical everywhere: the create's document, the detail's document and the export's
+/// bytes have one RFC 8785 JCS text, whose SHA-256 is the bundle's `bundle_digest`.
+#[test]
+fn dev_bundles_a_clean_capture_round_trips_byte_identical_through_create_get_and_export() {
+    rt().block_on(async {
+        let (b, _d, ds, st, body) =
+            bundle_capture_with("chan-dev-bundle-clean", bundle_contribution(4)).await;
+        assert_eq!(st, 201, "{body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["state"], "captured", "{body}");
+        let (st, one) = admin_get(&b, &format!("/dev/v1/sessions/{ds}/bundles/1")).await;
+        assert_eq!(st, 200, "{one}");
+        let (st, exported) = ask(
+            &b.http,
+            b.addr,
+            admin_req(
+                "POST",
+                &format!("/dev/v1/sessions/{ds}/bundles/1/export"),
+                &b.token,
+                "",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{exported}");
+        let (mut at_create, mut at_get) = (String::new(), String::new());
+        jcs_oracle(&created["document"], &mut at_create);
+        jcs_oracle(&one["document"], &mut at_get);
+        assert_eq!(at_create, exported);
+        assert_eq!(at_get, exported);
+        let digest = format!(
+            "sha256:{}",
+            crate::api::rollout::hex(
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, exported.as_bytes()).as_ref()
+            )
+        );
+        assert_eq!(created["bundle_digest"], digest.as_str());
+        assert_eq!(one["bundle_digest"], digest.as_str());
+        // S2.13 settle audit (XO ruling (A)): exactly one settle record, op 6 under code 145, its digest the
+        // bundle_digest
+        assert_eq!(
+            dev_session_ops(&b, &ds),
+            vec![(68, 6, Some(1), String::new()), (145, 6, Some(1), digest)]
+        );
+        assert_eq!(
+            dev_session_outcomes(&b, &ds),
+            vec![(68, "succeeded".to_owned()), (145, "succeeded".to_owned())]
+        );
+    });
+}
+
 /// S2.13 PR-4 slice 1, `POST D/bundles` DENY halves. In an active session: the card's refusal
 /// (`CON_ACTION_NOT_DELEGATED`, 403) is answered unchanged and the bundle is recorded `failed` with that `detail_code`,
 /// no digest, no capture time and no document; a contribution at another epoch, and an answer that does not decode,
