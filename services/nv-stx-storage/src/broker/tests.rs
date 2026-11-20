@@ -240,6 +240,18 @@ fn a_version_count_gets_the_long_bound_and_nothing_else_does() {
         bucket
     }))));
     assert!(!is_meta_health(b"\x0a\x01"));
+    // OQ-D0-17 (B) slice 3: the member-roll call takes the same bound and skips the barrier too
+    let roll = nv_stx_metadata::broker::encode_meta_roll_request(
+        &nv_stx_metadata::broker::MetaRollRequest {
+            trace: None,
+            action: nv_stx_metadata::broker::RollAction::Drain,
+            member: nv_stx_metadata::broker::RollMember::Store(1),
+            holder: [0x0A; 16],
+        },
+    )
+    .unwrap();
+    assert_eq!(bound_for(&roll), CALL_BOUND);
+    assert!(is_meta_health(&roll));
     // the agent's COUNT_CALL_TIMEOUT (9 s, checked there against its own HEAD_TIMEOUT)
     assert!(COUNT_CALL_BOUND < std::time::Duration::from_secs(9));
 }

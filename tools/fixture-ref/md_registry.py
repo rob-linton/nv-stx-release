@@ -91,6 +91,12 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # 2026); the §3.4.6 row follows in the daily docs PR
            dict(domain="administrative", tag=0x2D, name="SystemRoot",
                 tuple=[], alt=[], shape="plain", optional=False),
+           # OQ-D0-17 (B) slice 3, pilot HIGH-2 (the SEAM-03 owner's yes for one infrastructure roll-lease key): the
+           # cluster's one MetaRollLease row (tuple none), read and written only by CP-019 for the agent's MetaRoll
+           # role; tag cleared against main and every open PR branch (20 Nov 2026); the §3.4.5 row follows in the daily
+           # docs PR
+           dict(domain="infrastructure", tag=0x25, name="MetaRollLease",
+                tuple=[], alt=[], shape="plain", optional=False),
            # S3.6 slice 1b (EN-D2-07; SEAM-03 owner nv-stx5's condition (iii)): the per-tenant NamespaceNameIndex, a
            # namespace name unique within its tenant (tenant scope, key the canonical SEAM-02 NamespaceName); tag 0x2E
            # cleared against main and every open PR branch (0x2D is SystemRoot's on #2957/#3116, 20 November 2026);
@@ -196,10 +202,11 @@ def rows(exact=True):
     # pending namespace UnstampedDeleteMark 0x1C and infrastructure DeleteMarkFloor 0x24 (S6.23 (b2)); 145 with the
     # pending administrative SystemFirstGrant 0x2C (S4.2-C); 146 with the pending namespace UsageDelta 0x64 (S4.19
     # metering-on follow-up); 147 with the pending administrative SystemRoot 0x2D (S4.2-D); 148 with the pending
-    # namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 149 with the pending administrative NamespaceNameIndex 0x2E (S3.6
-    # slice 1b). --check-lead lets the document lead: more rows there than in the code is not an error.
+    # namespace HeldKeyMarker 0x1D (S6.23 MAJOR-B); 149 with the pending infrastructure MetaRollLease 0x25 (OQ-D0-17
+    # (B) slice 3); 150 with the pending administrative NamespaceNameIndex 0x2E (S3.6 slice 1b). --check-lead lets the
+    # document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 149, f"expected 149 families, found {len(out)}"
+        assert len(out) == 150, f"expected 150 families, found {len(out)}"
     return out
 
 

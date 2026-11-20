@@ -62,7 +62,8 @@ use rustix::fs::{
 use rustix::io::{Errno, pread, pwritev};
 
 use crate::data_io::{
-    DirectFail, PoolIo, ReadMode, direct_aligned, read_direct_exact, refusal, write_direct_at,
+    DirectFail, PoolIo, ReadMode, WriteWay, direct_aligned, read_direct_exact, refusal,
+    write_direct_at,
 };
 use crate::zero_ahead::{WriteLoad, ZeroAhead, ZeroProgress, wants_zeros};
 
@@ -1232,11 +1233,14 @@ impl Lane {
             }
             // S6.27 c): a large record whose span is page-aligned goes out O_DIRECT (the same bytes at the same offset);
             // one that is not stays buffered, never re-laid out
-            if let Some(io) = &self.io
-                && io.pool.writes_direct(p.receipt.stored_length, hint)
-            {
-                if !direct_aligned(p.offset, p.span) {
+            // S6.27 C1 instrument: the reason this record goes buffered, counted once its write returned
+            let mut way = WriteWay::Other;
+            if let Some(io) = &self.io {
+                if !io.pool.writes_direct(p.receipt.stored_length, hint) {
+                    way = io.pool.buffered_why(p.receipt.stored_length, hint);
+                } else if !direct_aligned(p.offset, p.span) {
                     io.pool.counted_unaligned_write();
+                    way = WriteWay::Unaligned;
                 } else if let Some(fd) = &io.direct {
                     let wrote = if io.pool.take_injected_write_refusal() {
                         Err(Errno::INVAL)
@@ -1253,6 +1257,8 @@ impl Lane {
                     match wrote {
                         Ok(()) => {
                             io.pool.counted_direct_write();
+                            io.pool
+                                .counted_write(p.receipt.stored_length, WriteWay::Direct);
                             continue;
                         }
                         // latched for the pool; this record is written buffered below, over the same span
@@ -1276,6 +1282,9 @@ impl Lane {
                     [zeros, &p.trailer],
                     p.offset,
                 )?;
+            }
+            if let Some(io) = &self.io {
+                io.pool.counted_write(p.receipt.stored_length, way);
             }
         }
         Ok(())
