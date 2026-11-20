@@ -81,8 +81,9 @@ use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
-    BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP, check_caps, check_cleared_at_caps,
-    check_lineage_caps,
+    BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP, BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP,
+    check_caps, check_cleared_at_caps, check_created_by_caps, check_lineage_caps,
+    check_output_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
@@ -1107,6 +1108,11 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
         }
+        // SEAM-03 INV-MD-05: (S5.8 slice 2) an infrastructure value (the IngressGroup 0x0B the write scope puts) is owned
+        // by no tenant: all-zero, as `encode_ingress_group_record` stamps it
+        (DomainClass::Infrastructure, None, None) if R::DOMAIN == DomainClass::Infrastructure => {
+            ([0u8; 16], [0u8; 16])
+        }
         // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
         // also when a namespace target's limits scope writes it beside that namespace's own rows
         (_, Some(t), _)
@@ -1166,21 +1172,32 @@ fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(
 }
 
 /// C2, checked on every write and every read beside [`check_header_rules`]: the header requires
-/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings.
+/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings, and (S3.5 (b))
+/// `md.binding-output` exactly when it carries field 17 `output`.
 fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
-    let has_settings =
+    let binding =
         if header.family == FAMILY_PLUGIN_BINDING && header.schema_id == PLUGIN_BINDING_SCHEMA_ID {
-            Some(
-                PluginBinding::decode_body(body, header.schema_version)?
-                    .settings
-                    .is_some(),
-            )
+            Some(PluginBinding::decode_body(body, header.schema_version)?)
         } else {
             None
         };
     // SEAM-03 INV-MD-39: the capability travels with the field it guards, so a reader that predates the field
     // refuses the record instead of running a binding without its settings (C2 condition 1)
-    check_caps(&header.required_caps, has_settings)?;
+    check_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.settings.is_some()),
+    )?;
+    // SEAM-03 INV-MD-39: S3.5 (b), md.binding-output exactly when a PluginBinding carries field 17; both mismatches
+    // refuse the record (a binding with output never stored without the capability an older reader must refuse it by)
+    check_output_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.output.is_some()),
+    )?;
+    // SEAM-03 INV-MD-39: md.binding-created-by exactly when a PluginBinding carries field 30; both mismatches refuse
+    check_created_by_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.created_by.is_some()),
+    )?;
     // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage exactly when an ObjectVersion carries field 24, found by walking the
     // body's top-level fields (no second decode of an inline payload); both mismatches refuse the record
     let has_lineage = if header.family == FAMILY_OBJECT_VERSION
@@ -1706,9 +1723,10 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 }
 
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
-/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5) and `md.cleared_at` (S6.23). A record
-/// requiring any other code is unreadable here, never stripped or downgraded. Ascending: it is also the set this
-/// binary advertises in its `NodeMdCapabilities` row.
+/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5), `md.cleared_at` (S6.23) and
+/// `md.binding-output` (S3.5 (b)) and `md.binding-created-by` (PluginBinding field 30). A record requiring any other code
+/// is unreadable here, never stripped or downgraded. Ascending: it is also the set this binary advertises in its
+/// `NodeMdCapabilities` row.
 pub const KNOWN_CAPS: &[u16] = &[
     BINDING_SETTINGS_CAP,
     LINEAGE_CAP,
@@ -1716,6 +1734,8 @@ pub const KNOWN_CAPS: &[u16] = &[
     // S6.23 (b2): advertised only (no record requires it): this binary marks every head-clearing write with no order
     // stamp (UnstampedDeleteMark 0x1C)
     nv_stx_metadata::records::binding_settings::DELETE_MARK_CAP,
+    BINDING_OUTPUT_CAP,
+    BINDING_CREATED_BY_CAP,
 ];
 
 /// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
@@ -2019,9 +2039,27 @@ pub enum ReleaseOutcome {
 /// process of the protocol held a lease, so it sees the fence), or it has no NodeWindow `0x1B` row in any bed
 /// namespace (nothing of it to settle). A member with window rows and no lease row may be a pre-protocol writer, which
 /// never sees a release: never released.
+///
+/// q162 option A (XO, 20 Nov 2026): a member whose entry declares windowless acks (`Member::windowless_acks`) is never
+/// released either. No window row lists which keys it may hold unpublished, so a release would let every other member
+/// serve those keys at their prior version until it returned (the S1 window); kept, the others' META reads stay refused
+/// (retryable) until it returns, publishes and clears its flag. There is no administrator path past it yet (a DELETE
+/// refuses an Active member, `removed_record`); the dead-disk step is q134's, and q162 option C replaces this pause.
 #[must_use]
-pub fn release_allowed(created_on_empty: bool, lease_row: bool, window_rows: bool) -> bool {
-    created_on_empty || lease_row || !window_rows
+pub fn release_allowed(
+    created_on_empty: bool,
+    lease_row: bool,
+    window_rows: bool,
+    windowless_acks: bool,
+) -> bool {
+    // q162 option A: a member that may hold acks no window row lists is never released by silence
+    !windowless_acks && (created_on_empty || lease_row || !window_rows)
+}
+
+/// q162 option A: whether `victim`'s entry in `rec` declares windowless acks (absent entry: no).
+#[must_use]
+pub fn declares_windowless_acks(rec: &ClusterMembership, victim: &[u8; 16]) -> bool {
+    rec.member(victim).is_some_and(|m| m.windowless_acks)
 }
 
 /// (S6.23 M6a): the pure half of [`TikvAuthority::release_member`] over the values read locked: the record
@@ -2082,6 +2120,7 @@ pub(crate) fn release_apply(
         old.created_on_empty,
         row.is_some(),
         rows.iter().any(Option::is_some),
+        declares_windowless_acks(&old, victim),
     ) {
         return Ok((ReleaseOutcome::NotAllowed, Vec::new()));
     }
@@ -4284,6 +4323,11 @@ pub struct TikvTxn<'a> {
     /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked before every typed get, range read,
     /// put and delete and before the marker; it restricts only the two outbox-grant purposes.
     gate: ScopeGate,
+    /// (S5.8 slice 2; nv-stx5's ruling (A): two scopes, one transaction) The joined administrative audit scope and its
+    /// own gate ([`GuardedTxn::join_admin_audit`]): the T2 audit families `0x20`-`0x22` are built, gated and decoded
+    /// under it; every other family under `scope`. `None` until joined. Boxed: every transaction's future carries this
+    /// field, and only the one write that joins an audit scope fills it.
+    audit: Option<Box<(MetadataScope, ScopeGate)>>,
     buf: WriteBuffer,
     /// Keys `Guard::NoWriterLock` requires absent, and (S4.6 slice 3) the keys `Guard::WriterLockHeld` requires held by
     /// the publisher: locked and checked in `apply`'s one batch, with no write.
@@ -4445,6 +4489,7 @@ impl MetadataAuthority for TikvAuthority {
                 .with_x_at(t),
             scope: scope.clone(),
             gate,
+            audit: None,
             buf: WriteBuffer::new(&opts),
             absent: Vec::new(),
             held: std::collections::HashMap::new(),
@@ -4745,17 +4790,42 @@ impl TikvTxn<'_> {
         }
     }
 
+    /// (S5.8 slice 2) Whether `R` is built, gated and decoded under the joined audit scope: a T2 audit family, once a
+    /// scope was joined ([`GuardedTxn::join_admin_audit`]).
+    fn audit_lane<R: Record>(&self) -> bool {
+        self.audit.is_some()
+            && nv_stx_metadata::admin_audit::is_admin_audit_family(R::DOMAIN, R::FAMILY)
+    }
+
+    /// The scope `R`'s keys are built and decoded under (`scope`, or the joined audit scope for its families).
+    fn scope_of<R: Record>(&self) -> &MetadataScope {
+        match self.audit.as_deref() {
+            Some((s, _)) if self.audit_lane::<R>() => s,
+            _ => &self.scope,
+        }
+    }
+
+    /// The gate `R`'s reads and writes pass (`gate`, or the joined audit scope's for its families).
+    fn gate_of<R: Record>(&mut self) -> &mut ScopeGate {
+        let lane = self.audit_lane::<R>();
+        match self.audit.as_deref_mut() {
+            Some((_, g)) if lane => g,
+            _ => &mut self.gate,
+        }
+    }
+
     async fn read<R: Record>(
         &mut self,
         k: &R::Key,
         lock: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
-        // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
-        let key = k.encode(&self.scope)?;
+        // SEAM-03 INV-MD-02: the key is built under this transaction's scope (S5.8 slice 2: or, for the T2 audit
+        // families, its joined audit scope), never from a caller's bytes
+        let key = k.encode(self.scope_of::<R>())?;
         // SEAM-03 INV-MD-02: S6.25 (F) D3, the purpose's family gate, before the store is asked
-        self.gate.get::<R>(&key)?;
+        self.gate_of::<R>().get::<R>(&key)?;
         let got = self.read_at::<R>(key.clone(), lock).await?;
-        self.gate.read::<R>(&key, got.as_ref());
+        self.gate_of::<R>().read::<R>(&key, got.as_ref());
         Ok(got)
     }
 
@@ -4765,7 +4835,7 @@ impl TikvTxn<'_> {
         lock: bool,
     ) -> Result<Option<Versioned<R>>, MdError> {
         let got = self.read_raw(key.clone(), lock).await?;
-        got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
+        got.map(|bytes| decode::<R>(self.scope_of::<R>(), &key, &bytes))
             .transpose()
     }
 
@@ -4966,11 +5036,11 @@ impl TikvTxn<'_> {
         v: Option<&R>,
         expect: Expect,
     ) -> Result<(), MdError> {
-        let key = k.encode(&self.scope)?;
+        let key = k.encode(self.scope_of::<R>())?;
         // SEAM-03 INV-MD-02: S6.25 (F) D3, every put and delete passes the purpose's family gate here, the one point
-        // `put`, `put_if_revision`, `delete` and `emit` share
+        // `put`, `put_if_revision`, `delete` and `emit` share (S5.8 slice 2: the joined audit scope's for its families)
         match v {
-            Some(v) => self.gate.put(
+            Some(v) => self.gate_of::<R>().put(
                 &key,
                 v,
                 match &expect {
@@ -4979,12 +5049,12 @@ impl TikvTxn<'_> {
                     Expect::Revision(r) => Some(Some(*r)),
                 },
             )?,
-            None => self.gate.delete::<R>(&key)?,
+            None => self.gate_of::<R>().delete::<R>(&key)?,
         }
         let (op, size) = match v {
             Some(v) => {
                 // §3.6.11 R9 (0.13): a writer never stores a body under a key other than the one it names
-                check_self_key(&self.scope, v, &key)?;
+                check_self_key(self.scope_of::<R>(), v, &key)?;
                 let mut body = Vec::new();
                 v.encode_body(&mut body)?;
                 let size = key.len().saturating_add(body.len());
@@ -4994,7 +5064,7 @@ impl TikvTxn<'_> {
                             required_caps: v.required_caps(),
                             // (S4.19 PR-A) the body's own version: an older one when it needs no newer field
                             schema_version: v.schema_version(),
-                            ..header_of::<R>(&self.scope)?
+                            ..header_of::<R>(self.scope_of::<R>())?
                         },
                         body,
                     },
@@ -5500,6 +5570,21 @@ impl GuardedTxn for TikvTxn<'_> {
         self.queue(m.key(), Some(m.body()), Expect::Absent)
     }
 
+    fn join_admin_audit(&mut self, audit: &MetadataScope) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: (S5.8 slice 2, nv-stx5's ruling (A)) only the AdminAudit scope built of this transaction's
+        // own system-authority scope joins it, once; its own gate then answers for the T2 audit families
+        if self.audit.is_some() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        MetadataScope::check_admin_audit_join(&self.scope, audit)?;
+        if audit.deadline().expired(Instant::now()) {
+            return Err(NvStxError::builder(md::MD_DEADLINE).build());
+        }
+        let gate = ScopeGate::new(audit)?;
+        self.audit = Some(Box::new((audit.clone(), gate)));
+        Ok(())
+    }
+
     async fn guard(&mut self, g: Guard) -> Result<(), MdError> {
         // S6.25 (F) D3: a guard's key enters the write set; refused under a grant scope
         self.gate.unchecked()?;
@@ -5855,10 +5940,13 @@ impl GuardedTxn for TikvTxn<'_> {
         partition: u16,
     ) -> Result<Option<(AdminAuditBatchKey, AdminAuditBatch)>, MdError> {
         // SEAM-03 INV-MD-07: one partition of this transaction's own Administrative 0x22 range, newest first, one row,
-        // read at the start timestamp (never locked: a stale read over-reports the T2 lag, so the bound fails closed)
-        let r = admin_audit_batch_range(&self.scope, partition)?;
+        // read at the start timestamp (never locked: a stale read over-reports the T2 lag, so the bound fails closed).
+        // (S5.8 slice 2) Under the joined audit scope when there is one
+        let scope = self.scope_of::<AdminAuditBatch>().clone();
+        let r = admin_audit_batch_range(&scope, partition)?;
         // SEAM-03 INV-MD-02: (S1.18 (C)) the purpose's family gate and its partition-prefix bound, before the store
-        self.gate.scan_range::<AdminAuditBatch>(&r)?;
+        self.gate_of::<AdminAuditBatch>()
+            .scan_range::<AdminAuditBatch>(&r)?;
         let mut pairs = self
             .txn
             .scan_reverse(r.start..r.end, 1)
@@ -5870,9 +5958,9 @@ impl GuardedTxn for TikvTxn<'_> {
         let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
         let k = Vec::<u8>::from(k);
         // SEAM-03 INV-MD-02: the key's header is proven to be the scope's before its tuple is parsed
-        let key = AdminAuditBatchKey::decode_under(&self.scope, &k)?;
+        let key = AdminAuditBatchKey::decode_under(&scope, &k)?;
         // SEAM-03 INV-MD-05: the §3.5 owner check before the body is released
-        let body = decode::<AdminAuditBatch>(&self.scope, &k, &v)?.record;
+        let body = decode::<AdminAuditBatch>(&scope, &k, &v)?.record;
         if key.partition != partition {
             return Err(
                 MdCodecError::ValueMalformed("admin audit batch row outside its range").into(),

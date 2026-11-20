@@ -63,8 +63,8 @@ pub(crate) struct Taken {
 /// The `<32 lowercase hex>.seg` names in `dir`.
 fn seg_names(dir: &OwnedFd) -> Result<Vec<String>, NvStxError> {
     let io = |_| NvStxError::builder(pf::PF_IO).build();
-    // `read_from` opens `.` for its own descriptor: at the fd limit `PF_BACKPRESSURE` (`fd_err`; the PUT path's lane
-    // create reaches this through `take`)
+    // `read_from` opens `.` for its own descriptor: at the fd limit the store's internal fd-limit error (`fd_err`; the
+    // PUT path's lane create reaches this through `take`, and its write runs once more after idle lanes close)
     let mut d = rustix::fs::Dir::read_from(dir).map_err(crate::lane::fd_err)?;
     let mut out = Vec::new();
     while let Some(e) = d.read() {

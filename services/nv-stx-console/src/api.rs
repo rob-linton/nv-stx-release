@@ -967,11 +967,14 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_suffix(dev::READINESS_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_card_read = dev::card_read_path(&head.target);
+    let dev_dump_fetch = dev::dump_fetch_path(&head.target);
+    let dev_profiles = dev::profiles_path(&head.target);
     let dev_build = dev::build_path(&head.target);
     let dev_run = dev::run_path(&head.target);
     let dev_fault = dev::fault_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
+    let dev_bundle_export = dev::bundle_export_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
     let dev_deployment = dev::deployment_path(&head.target);
     let grant_rest = head
@@ -1228,6 +1231,11 @@ async fn route<S: AsyncRead + Unpin>(
         ("GET", _) if dev_readiness.is_some() => {
             dev::readiness(dev_readiness.unwrap_or_default(), &session, console)
         }
+        // S2.11 slice 2b: GET D/cards/{node_id}/dumps/{capture_id}/core sends dev.dumps.fetch
+        ("GET", _) if dev_dump_fetch.is_some() => match dev_dump_fetch {
+            Some((ds, node, cp, q)) => dev::fetch_dump(ds, node, cp, q, &session, console).await,
+            None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         ("GET", _) if dev_card_read.is_some() => match dev_card_read {
             Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,
             None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
@@ -1238,6 +1246,11 @@ async fn route<S: AsyncRead + Unpin>(
                 None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
             }
         }
+        // S2.11 slice 3: POST D/cards/{node_id}/profiles sends dev.profiles.start
+        ("POST", _) if dev_profiles.is_some() => match dev_profiles {
+            Some((ds, node)) => dev::start_profile(ds, node, &body, &session, console).await,
+            None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         // the D/deployments routes (SEAM-17 §3.18.5; S2.6): a core deployment is an ordinary deployment job, so its
         // create takes the request's one Idempotency-Key as S/deployment-jobs does
         (method, _) if dev_deployment.is_some() => match (method, dev_deployment) {
@@ -1261,6 +1274,11 @@ async fn route<S: AsyncRead + Unpin>(
         (method, _) if dev_bundle.is_some() => match (method, dev_bundle) {
             ("POST", Some((ds, None))) => dev::create_bundle(ds, &body, &session, console).await,
             ("GET", Some((ds, one))) => dev::bundles(ds, one, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // S2.13 EX-D1-15: D/bundles/{seq}/export, the captured document behind the CT-TEL-04 canary scan
+        (method, _) if dev_bundle_export.is_some() => match (method, dev_bundle_export) {
+            ("POST", Some((ds, n))) => dev::export_bundle(ds, n, &body, console),
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         // the D/artifacts routes (SEAM-17 §3.18.5)

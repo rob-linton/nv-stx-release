@@ -350,6 +350,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             preset_dropins,
             identity,
             platform_baseline,
+            card_facts,
         },
         platform,
     ) = match preflight(&a) {
@@ -563,13 +564,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // position, and then no report is held (503)
     let report_seq = claim_host.store.journal_head().ok().flatten();
     let inventory_facts = match (inventory, report_seq, startup_observation(now)) {
-        (Some(i), Some(seq), Some(at)) => Some(mgmt::inventory::InventoryFacts::from_startup(
-            &i.snapshot,
-            i.memory_bytes,
-            i.nic_names,
-            seq,
-            at,
-        )),
+        (Some(i), Some(seq), Some(at)) => Some(
+            mgmt::inventory::InventoryFacts::from_startup(
+                &i.snapshot,
+                i.memory_bytes,
+                i.nic_names,
+                seq,
+                at,
+            )
+            // S2.11 task 1: the debug qualification, read once here, read-only, from /proc and /sys
+            .with_debug(mgmt::inventory::debug_qualification(std::path::Path::new(
+                "/",
+            ))),
+        ),
         _ => None,
     };
     // WP-D1-04 task 3: the one data-stack state (the role units up) that the console channel's HELLO reports and its
@@ -772,6 +779,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Some(p) = &packages {
         // S1.4 (a): an installation's provider Start sends the service's preset drop-in first
         p.set_preset_dropins(std::sync::Arc::clone(&preset_dropins));
+        // S2.13 PR-4: dev.bundles.capture reports the admitted facts and their BOM
+        if let Some(c) = &card_facts {
+            p.set_card_facts(std::sync::Arc::clone(c));
+        }
         p.set_providers(std::sync::Arc::clone(&provider_set));
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
@@ -1572,8 +1583,21 @@ pub(crate) fn preflight(
     #[cfg(not(feature = "bed-probe-root"))]
     let prober = probe::PlatformProber::production();
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
-    // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
-    let (_node, platform) = facts::admit(&resolved.bom, &snapshot)?;
+    // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts and the BOM
+    // that admitted them are dev.bundles.capture's (S2.13 PR-4)
+    let (node_facts, platform) = facts::admit(&resolved.bom, &snapshot)?;
+    let card_facts = mgmt::dev_bundles::CardFacts::new(
+        node_facts,
+        resolved.bom.card_slug.clone(),
+        &resolved.preset.bom,
+    )
+    .map(std::sync::Arc::new);
+    if card_facts.is_none() {
+        tracing::warn!(
+            preset = %resolved.preset.id,
+            "agent: the preset's bom is not 64 lowercase hex digits; dev.bundles.capture answers unsupported"
+        );
+    }
     // §3.12: the preset fit check after the BOM preflight; DEP_PRESET_UNFIT stops the start here, before READY
     preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
     // S1.4 (a), SEAM-19 §3.8 "Render outputs" (1): only a preset the fit check admitted renders its units' drop-ins
@@ -1625,6 +1649,7 @@ pub(crate) fn preflight(
             preset_dropins,
             identity: loaded.config.identity,
             platform_baseline,
+            card_facts,
         },
         platform,
     ))
@@ -1686,6 +1711,9 @@ pub(crate) struct Binds {
     /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` when the preset has no budget (the route's 503).
     pub(crate) platform_baseline:
         Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
+    /// S2.13 PR-4: the admitted node facts and the BOM that admitted them, `dev.bundles.capture`'s platform facts;
+    /// `None` only when the preset's `bom` is not a digest (it always is, once the preset parsed).
+    pub(crate) card_facts: Option<std::sync::Arc<crate::mgmt::dev_bundles::CardFacts>>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

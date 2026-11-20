@@ -24,7 +24,7 @@ revocation-feed = {
 entry = {
   1 => bstr .size 16,          ; id: RevocationId (SEAM-02 kind 0x00E6)
   2 => subject,
-  3 => uint,                   ; reason (1 = superseded by a newer admission)
+  3 => uint,                   ; reason (1 = superseded by a newer admission, 2 = node replaced by a new card)
   4 => uint .ge 1,             ; effective_generation, at most the message's generation
   5 => uint,                   ; effective_from_ms (0.8, rule 7)
   6 => bstr .size 16,          ; issued_by: verifier member ID
