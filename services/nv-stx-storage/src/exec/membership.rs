@@ -52,7 +52,6 @@
 //! No lb in this slice.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -160,12 +159,14 @@ pub(crate) fn floor_pass(j: &Join) {
 #[derive(Clone)]
 pub(crate) struct Join {
     pub(crate) port: Arc<dyn MembershipPort>,
-    /// The bed source's `holders[]`, in file order.
+    /// The seed: the bed source's `holders[]` (in file order), or a product start's signed catalog's.
     pub(crate) holders: Vec<NodeId>,
     /// The bed source names no namespace yet (the record's `created_on_empty`).
     pub(crate) empty: bool,
-    /// S6.23 M9-1: whether this node may create the record from `holders` (a bed's seed). A product start passes
-    /// `false`: it joins only an entry the record already holds for it, and never builds a record from nothing.
+    /// S6.23 M9-1: whether this node may create the record from `holders` (the seed), or add its own entry to a record
+    /// that does not name it. Every start passes `true` since nv-stx5's P3 slice 1 (#3047): a product start seeds from
+    /// its signed catalog's `holders[]` (each other holder Declared-seeded, so it counts as a member that may hold an
+    /// ack) or adds itself. `false` (tests only): it joins only an entry the record already holds for it.
     pub(crate) create: bool,
     /// S6.23 M6a: T, how long another member must show no activity before this node releases it (the config's
     /// `membership.release_after_ms`, checked at load by [`check_release_after`]; the sim sets its own).
@@ -267,33 +268,12 @@ pub(crate) struct Windowless {
     /// (`BenchAck::pending_all` 0 and `!replay_pending`); with #2997's held carriers, their HeldKeyMarker rows committed
     /// too (not on main yet). Read only after the demotion took effect.
     pub(crate) settled: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// q150 P1 rework: whether this process's own entry declares windowless acks as this process last COMMITTED it: set
-    /// by its join's CAS ([`join_once_as`]) when that write declares the flag (or by the re-read at this process's own
-    /// generation that proves an earlier such CAS committed), cleared by its own flag-clear CAS ([`windowless_pass`])
-    /// and by any read showing its entry unflagged or gone (fail closed). Never set from another process's write;
-    /// `false` (the start value) until the join commits. Read per Complete by `BenchAck::may_answer_windowless`.
-    pub(crate) declared: AtomicBool,
-}
-
-impl Windowless {
-    /// q150 P1 rework: [`Self::declared`].
-    pub(crate) fn declared(&self) -> bool {
-        self.declared.load(Ordering::SeqCst)
-    }
-
-    /// q150 P1 rework: a CAS of this process's own entry committed with `declared` as its windowless flag.
-    pub(crate) fn note_declared(&self, declared: bool) {
-        // SEAM-05 INV-IO-01: SeqCst, stored before the join is noted (`WriterLease::note_joined`, so before any ack)
-        // and after the flag-clear commits (`windowless_pass`)
-        self.declared.store(declared, Ordering::SeqCst);
-    }
 }
 
 impl core::fmt::Debug for Windowless {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Windowless")
             .field("gate", &self.gate.state())
-            .field("declared", &self.declared())
             .finish_non_exhaustive()
     }
 }
@@ -503,12 +483,6 @@ pub(crate) struct Joined {
     pub(crate) windowless: bool,
 }
 
-/// q150 P1 rework: whether `rec`'s entry for `node` declares windowless acks.
-fn own_declares(rec: &ClusterMembership, node: NodeId) -> bool {
-    rec.member(node.as_bytes())
-        .is_some_and(|m| m.windowless_acks)
-}
-
 impl Joined {
     fn of(rec: &ClusterMembership, node: NodeId, draining: bool) -> Self {
         Self {
@@ -584,11 +558,7 @@ pub(crate) fn join_once_as(
             join.empty,
             join.windowless.as_ref().is_some_and(|w| w.flaggable),
         ) else {
-            // already joined at this generation: the stored entry is as the join would write it (this process's own
-            // earlier join CAS at its own generation, committed though its outcome was not seen)
-            if let (Some(w), Some((r, _))) = (join.windowless.as_ref(), stored.as_ref()) {
-                w.note_declared(own_declares(r, node));
-            }
+            // already joined at this generation: the stored entry is as the join would write it
             return Ok(stored.as_ref().map_or(
                 Joined {
                     draining,
@@ -598,13 +568,7 @@ pub(crate) fn join_once_as(
             ));
         };
         match join.port.put(node, stored.map(|(_, rev)| rev), &new) {
-            Ok(_) => {
-                // q150 P1 rework: the join CAS committed: its own entry's windowless flag is what this write declared
-                if let Some(w) = join.windowless.as_ref() {
-                    w.note_declared(own_declares(&new, node));
-                }
-                return Ok(Joined::of(&new, node, draining));
-            }
+            Ok(_) => return Ok(Joined::of(&new, node, draining)),
             Err(e) if e.code() == md::MD_CONFLICT => {
                 tracing::debug!(
                     attempt,
@@ -978,9 +942,6 @@ pub(crate) fn windowless_pass(
     if !flagged {
         // SEAM-05 INV-IO-01: a windowless process answers one-sync only under its own flag as the sole member
         lease.note_one_sync_off("this node's own membership entry declares no windowless acks");
-        // q150 P1 rework: a read never sets the flag, but one that shows it gone clears it (fail closed: a flag-clear
-        // CAS whose commit this process did not see, or a missing entry)
-        w.note_declared(false);
         return;
     }
     if !other {
@@ -1006,20 +967,111 @@ pub(crate) fn windowless_pass(
     };
     m.windowless_acks = false;
     match join.port.put(node, Some(*revision), &next) {
-        Ok(_) => {
-            // q150 P1 rework: the flag-clear CAS committed: this process no longer declares windowless acks
-            w.note_declared(false);
-            tracing::info!(
-                node_id = %node.to_text(),
-                "SKEW-STALE-READ: every windowless one-sync ack of this node is published; its membership entry no \
-                 longer declares windowless acks (the other members' META reads may be served)"
-            );
-        }
+        Ok(_) => tracing::info!(
+            node_id = %node.to_text(),
+            "SKEW-STALE-READ: every windowless one-sync ack of this node is published; its membership entry no longer \
+             declares windowless acks (the other members' META reads may be served)"
+        ),
         Err(e) => tracing::debug!(
             code = %e.code(),
             "SKEW-STALE-READ: the windowless flag clear did not commit (or its outcome is unknown); the next pass's read \
              decides"
         ),
+    }
+}
+
+/// q150 P3-2 (pure): whether this windowless process's membership and lease admit one-sync PUTs now
+/// (`BenchAck::admit`'s lease and demotion checks), with N, the ack-capable members of `rec` ([`may_hold_ack`], this
+/// node's own entry included; `None`: no record read this pass), and the reason. `rec` is the record this pass's
+/// [`windowless_pass`] decided on (or `None` when it was gone or unread).
+pub(crate) fn one_sync_mode(
+    lease: &WriterLease,
+    w: &Windowless,
+    rec: Option<&ClusterMembership>,
+) -> (bool, Option<usize>, &'static str) {
+    let node = lease.node();
+    let n = rec.map(|r| {
+        r.members
+            .iter()
+            .filter(|m| may_hold_ack(m.member_state()))
+            .count()
+    });
+    let why = if !w.flaggable {
+        "one-sync is off on this node (reader-only)"
+    } else if !lease.joined() {
+        "this node's own membership entry is not joined yet"
+    } else if lease.lost() {
+        "the writer lease is lost or fenced (two-sync until this process restarts)"
+    } else if lease.draining() {
+        "this node's own membership entry is Draining or Drained"
+    } else if lease.one_sync_off() {
+        match rec {
+            None => "the membership record is gone or unread",
+            Some(r) => {
+                let others: Vec<&Member> = r
+                    .members
+                    .iter()
+                    .filter(|m| {
+                        m.node.as_slice() != node.as_bytes() && may_hold_ack(m.member_state())
+                    })
+                    .collect();
+                if others
+                    .iter()
+                    .any(|m| m.member_state() == MemberState::DeclaredSeeded)
+                {
+                    "a seeded peer (Declared-seeded, never removed or released)"
+                } else if !others.is_empty() {
+                    "another member that may hold an ack (live or missing heartbeats, not removed or released)"
+                } else if r.protocol_floor < WINDOWLESS_PROTOCOL {
+                    "the record's protocol floor is below the windowless protocol"
+                } else {
+                    "demoted earlier in this process (one-sync returns at its next start as the sole member)"
+                }
+            }
+        }
+    } else if !lease.held_for_ack() {
+        "a lapsed writer lease (until a renewal commits)"
+    } else {
+        return (
+            true,
+            n,
+            "the sole ack-capable member, under its own windowless flag",
+        );
+    };
+    (false, n, why)
+}
+
+/// q150 P3-2 (the SEAM-11 co-owner's condition 2): one INFO line per one-sync/two-sync transition of a windowless
+/// process (a product start; a bed's `join` has none and logs nothing here), at its first pass and on every later
+/// pass that changes the mode, naming N and the reason from the same record read ([`one_sync_mode`]).
+pub(crate) fn log_one_sync_mode(lease: &WriterLease, join: &Join, rec: Option<&ClusterMembership>) {
+    let Some(w) = join.windowless.as_ref() else {
+        return;
+    };
+    let (on, n, reason) = one_sync_mode(lease, w, rec);
+    if !lease.note_one_sync_mode(on) {
+        return;
+    }
+    let ack_members = n.unwrap_or(0);
+    let record_read = n.is_some();
+    if on {
+        tracing::info!(
+            one_sync = true,
+            ack_members,
+            record_read,
+            reason,
+            generation = lease.generation(),
+            "q150 P3-2: this node's PUTs may be answered one-sync (membership record)"
+        );
+    } else {
+        tracing::info!(
+            one_sync = false,
+            ack_members,
+            record_read,
+            reason,
+            generation = lease.generation(),
+            "q150 P3-2: this node's PUTs take two-sync (membership record or writer lease)"
+        );
     }
 }
 

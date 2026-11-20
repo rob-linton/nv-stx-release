@@ -147,5 +147,8 @@ pub(crate) fn answer<D: SessionResolveDeps>(
     }
 }
 
+// S5.8 slice 2 part E: the ingress-group write
+pub(crate) mod put;
+
 #[cfg(test)]
 mod tests;

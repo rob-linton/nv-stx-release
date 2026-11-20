@@ -253,7 +253,8 @@ def build(d, opts):
     if o.get("snapshot_dirty_end"):
         write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
     for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
-                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip", "ethtool", "dd"]),
+                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip", "ethtool", "dd",
+                                  "sync"]),
                         ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo", "getent"])):
         for t in tools:
             exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
@@ -488,6 +489,10 @@ def tool(host, name, argv):
     m = modes()
     if name == "nproc":
         print(m.get("nproc", 8))
+    elif name == "sync":
+        # the settle gate's `sync` (minio_session.py wb_script): the card's own, never the test host's; under three
+        # overlapping gates (u238, 18 Nov 2026) every settle timed out at its 240 s script bound and the tier went NoData
+        return 0
     elif name == "systemctl":
         if m.get("limit_missing") and "bf3-cpu-limit" in argv:
             print("disabled" if argv[0] == "is-enabled" else "inactive")
@@ -981,6 +986,10 @@ def nvstx_wrapper(argv):
     m = modes()
     rec = os.path.join(run, f"wrapper-{rid}.json")
     pids = {}
+    # as nvstx-guarded.sh (`rm -f "$MARKER" "$PIDS"`): a previous run's nvstx.pids never survives into this start
+    pids_file = os.path.join(run, "nvstx.pids")
+    if os.path.exists(pids_file):
+        os.remove(pids_file)
 
     def record(end, code):
         write(rec, json.dumps({"schema": "nv-stx.d37.nvstx-guarded.v1", "run_id": rid, "end": end, "exit": code,
@@ -995,17 +1004,18 @@ def nvstx_wrapper(argv):
         kids[role] = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3600)", role, run],
                                       start_new_session=True)
         pids[role] = kids[role].pid
-    write(os.path.join(bed, "launch", "nvstx", "lb.pid"), f"{pids['lb']}\n")
-    write(os.path.join(bed, "launch", "nvstx", "storage.pid"), f"{pids['storage']}\n")
-    # what the real launcher and storage leave for the driver's keep (plan 1(b)): a stderr and a spool log line
-    write(os.path.join(bed, "launch", "nvstx", "lb.stderr"), f"stub lb stderr {rid}\n")
-    write(os.path.join(a["--pool"], "a", "nv-stx-spool", "storage", "log.v1.jsonl"), f'{{"run":"{rid}"}}\n')
+    # the real order: bed-meta (PD/TiKV pid files, seed, creds) before the launcher's lb/storage pid files, which the
+    # launcher's `health` reads; nvstx.pids last of all (below), after the wrapper's own health
     write(os.path.join(bed, "pd.pid"), f"{pids['pd']}\n")
     write(os.path.join(bed, "tikv.pid"), f"{pids['tikv']}\n")
     write(os.path.join(bed, "seed.json"), json.dumps({"credential": {"access_key_id": NVSTX_KEY_ID}}))
     write(os.path.join(bed, "creds"), f"access_key_id={NVSTX_KEY_ID}\nsecret_access_key="
           f"{NVSTX_SECRET_VALUES['s3-test-secret-1']}\n", 0o600)
-    write(os.path.join(run, "nvstx.pids"), "".join(f"{r}={p}\n" for r, p in pids.items()))
+    write(os.path.join(bed, "launch", "nvstx", "lb.pid"), f"{pids['lb']}\n")
+    write(os.path.join(bed, "launch", "nvstx", "storage.pid"), f"{pids['storage']}\n")
+    # what the real launcher and storage leave for the driver's keep (plan 1(b)): a stderr and a spool log line
+    write(os.path.join(bed, "launch", "nvstx", "lb.stderr"), f"stub lb stderr {rid}\n")
+    write(os.path.join(a["--pool"], "a", "nv-stx-spool", "storage", "log.v1.jsonl"), f'{{"run":"{rid}"}}\n')
     # R4: the card's /proc/<pid>/io of the lb, storage and TiKV (PD's is left unreadable: no file)
     write(os.path.join(shared(), "proc-io-pids.json"), json.dumps(pids))
     for role in ("lb", "storage", "tikv"):
@@ -1023,6 +1033,7 @@ def nvstx_wrapper(argv):
     lp = os.path.join(shared(), "card-listen.txt")
     with open(lp, "a") as f:
         f.write("".join(r + "\n" for r in rows))
+    write(pids_file, "".join(f"{r}={p}\n" for r, p in pids.items()))
 
     def clean():
         for k in kids.values():
@@ -1152,6 +1163,11 @@ def guard(argv):
     # `kingston-hot-pulled-back`: the card pulls back once the driver's host stop has touched the run's stop marker
     # (checked before the workload's own exit, which that marker also causes)
     pull_back_on = None
+    # test-only `guard_stall`: this guard loop is descheduled until its workload has ended (a starved gate slot, made
+    # deterministic); bounded by the workload's end, which the driver's teardown forces, and the run's max_duration_s
+    if m.get("guard_stall", {}).get(rid):
+        while p.poll() is None and time.time() - t0 < d["max_duration_s"]:
+            time.sleep(0.05)
     while end is None:
         time.sleep(0.2)
         now = time.time()
@@ -1163,7 +1179,10 @@ def guard(argv):
             end = {"kind": "PulledBack", "trigger": "nvme-t2-time", "source": "nvme-smart-log"}
             log("card", "pulled-back-after-host-stop", [rid])
             break
-        rc = p.poll()
+        # Event-ordered (XO ruling (a) on the d37 flake, 18 Nov 2026): an injected run's workload end is observed only
+        # once its injection has fired, so the injection always lands inside the run. The wall-clock order alone lets
+        # a guard loop descheduled past the workload's end report Completed (driver rc 0) under oversubscribed gates.
+        rc = p.poll() if fired or not kind else None
         if rc is not None:
             end = {"kind": "Completed", "exit_code": rc}
             if kind == "survivors":

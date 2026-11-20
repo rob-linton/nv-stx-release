@@ -577,21 +577,21 @@ fn s623_c1_the_complete_arm_checks_the_lease_after_the_hand_off_and_before_the_a
     );
 }
 
-/// q150 P1 rework: a product Complete's per-request gate ([`super::complete_sync::one_sync_windowless`]) reads
-/// `BenchAck::may_answer_windowless` at each call, never a value cached at the start: the same `BenchAck` answers
-/// differently as its state moves between calls. DENY (each counted in `COMPLETE_MULTI_HOLDER`): no windowless state
-/// and no lease; the windowless state with no lease; a lease set but never acquired; an acquired, joined lease with no
-/// committed flag; then, after an ALLOW, the lease demoted (`one_sync_off`). ALLOW: a held lease, the committed flag,
-/// not demoted, no process fallback.
+/// q150 P1: a product Complete's gate, read for each Complete, never at the start. Step 1 is
+/// [`super::complete_sync::one_sync_windowless`]: only a windowless node with a writer lease set tries (DENY, each
+/// counted in `COMPLETE_MULTI_HOLDER`: no windowless state, no lease, neither). Step 2 is the one-sync PUT's own
+/// admission at the Complete's place (`BenchPut::start`, i.e. `BenchAck::admit`), on one `BenchAck` whose state moves
+/// between calls. DENY: the lease never acquired; acquired but not joined. ALLOW: acquired and joined (a sole member's
+/// join, under its own windowless flag). DENY after an ALLOW: demoted (`one_sync_off`); and, on a second node, the
+/// process fallback. The full join, demotion and flag-clear sequence is in `membership_tests`.
 #[test]
-fn q150_p1_a_product_complete_is_one_sync_only_while_it_may_answer_windowless() {
+fn q150_p1_a_product_complete_is_one_sync_only_while_the_put_admission_admits_it() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     use nv_stx_types::id::NodeId;
 
     use super::complete_sync::{COMPLETE_MULTI_HOLDER, one_sync_windowless};
-    use super::membership::{PeerGate, Windowless};
     use super::writer_lease::{DEFAULT_RENEW_MS, DEFAULT_TTL_MS, LeaseCas, LeasePort, WriterLease};
 
     /// Grants every write of the lease row at generation 1.
@@ -619,61 +619,72 @@ fn q150_p1_a_product_complete_is_one_sync_only_while_it_may_answer_windowless() 
         }
     }
 
-    let ack = super::bench_ack::object_meta_gate(None, true).expect("one-sync on");
-    let check = |one_sync: bool, why: &str| {
+    // step 1
+    for (windowless, lease) in [(false, false), (true, false), (false, true)] {
         let before = COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed);
-        assert_eq!(one_sync_windowless(&ack), one_sync, "{why}");
+        assert!(!one_sync_windowless(windowless, lease), "DENY");
         // other tests bump the process-wide count concurrently: a no always adds at least one
-        if !one_sync {
-            assert!(
-                COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > before,
-                "{why}: counted"
-            );
-        }
+        assert!(
+            COMPLETE_MULTI_HOLDER.load(Ordering::Relaxed) > before,
+            "counted"
+        );
+    }
+    assert!(
+        one_sync_windowless(true, true),
+        "ALLOW: a windowless node with a lease"
+    );
+    // step 2, on one BenchAck whose state moves between Completes
+    let product = || {
+        let ack = super::bench_ack::object_meta_gate(None, true).expect("one-sync on");
+        let lease = Arc::new(
+            WriterLease::new(
+                true,
+                NodeId::from_bytes([0x4C; 16]).unwrap(),
+                [0xA1; 16],
+                DEFAULT_TTL_MS,
+                DEFAULT_RENEW_MS,
+            )
+            .require_join(),
+        );
+        ack.set_lease(Arc::clone(&lease));
+        (ack, lease)
     };
-    check(
-        false,
-        "DENY: no windowless state, no lease (a bed or one-sync-off build)",
+    let (ack, lease) = product();
+    let key = b"k".as_slice();
+    assert!(
+        ack.admit(bucket(), key).is_none(),
+        "DENY: the lease never acquired"
     );
-    let w = Arc::new(Windowless {
-        gate: PeerGate::unread(),
-        flaggable: true,
-        settled: Arc::new(|| true),
-        declared: AtomicBool::new(false),
-    });
-    ack.set_windowless(Arc::clone(&w));
-    check(false, "DENY: no lease");
-    let lease = Arc::new(
-        WriterLease::new(
-            true,
-            NodeId::from_bytes([0x4C; 16]).unwrap(),
-            [0xA1; 16],
-            DEFAULT_TTL_MS,
-            DEFAULT_RENEW_MS,
-        )
-        .require_join(),
-    );
-    ack.set_lease(Arc::clone(&lease));
-    check(false, "DENY: the lease never acquired");
     let _ = lease.renew_once(&Grant);
+    assert!(ack.admit(bucket(), key).is_none(), "DENY: not joined yet");
     lease.note_joined();
-    assert!(lease.held_for_ack());
-    check(false, "DENY: no committed windowless flag");
-    // the join CAS's commit (`membership::join_once_as`) sets it
-    w.note_declared(true);
-    check(
-        true,
-        "ALLOW: held lease, committed flag, not demoted, no fallback",
+    let t = ack
+        .admit(bucket(), key)
+        .expect("ALLOW: held, joined, not demoted, no fallback");
+    ack.finish(&t);
+    lease.note_one_sync_off("q150 P1 test");
+    assert!(
+        ack.admit(bucket(), key).is_none(),
+        "DENY: demoted after an ALLOW (read per Complete)"
     );
-    lease.note_one_sync_off("q150 P1 rework test");
-    check(false, "DENY: demoted after an ALLOW (read per Complete)");
+    assert_eq!(ack.pending(bucket()), 0, "no place left behind");
+    let (ack2, lease2) = product();
+    let _ = lease2.renew_once(&Grant);
+    lease2.note_joined();
+    let t = ack2.admit(bucket(), key).expect("ALLOW");
+    ack2.finish(&t);
+    ack2.two_sync_process("q150 P1 test");
+    assert!(
+        ack2.admit(bucket(), key).is_none(),
+        "DENY: the process fallback"
+    );
 }
 
-/// q150 P1 rework: in the Complete arm (`SessionExec::complete_one_sync`) a start with no window asks the product gate
-/// (`one_sync_windowless(ack)`, i.e. `BenchAck::may_answer_windowless` for this Complete) before the ceiling probe, the
-/// audit reserve, the key's place and the carrier, so a product Complete that may not answer windowless writes nothing
-/// one-sync; the arm is not bed-only. The product start decides nothing for Completes: it only sets the windowless state
-/// on its `BenchAck`, with the flag false until its join commits.
+/// q150 P1: in the Complete arm (`SessionExec::complete_one_sync`) a start with no window asks the product gate
+/// (`one_sync_windowless`) before the ceiling probe, the audit reserve, the key's place and the carrier, and its place
+/// is the one-sync PUT's admission (`bench.start(`, before the carrier), so a product Complete the PUT's rule would not
+/// admit writes nothing one-sync; the arm is not bed-only. The product start decides nothing for Completes: it sets the
+/// windowless state on its `BenchAck` (and the lease, membership on) and the lease thread moves it.
 #[test]
 fn q150_p1_the_product_branch_is_checked_before_anything_else() {
     let src = include_str!("serve.rs");
@@ -690,7 +701,7 @@ fn q150_p1_the_product_branch_is_checked_before_anything_else() {
             .unwrap_or_else(|| panic!("{needle} not in the arm"))
     };
     let gate = at(
-        "        } else {\n            super::complete_sync::one_sync_windowless(ack)\n        };\n        if !admitted {\n            ack.fell_back();\n            return two_sync();\n        }",
+        "        } else {\n            super::complete_sync::one_sync_windowless(\n                ack.windowless().is_some(),\n                ack.lease().is_some(),\n            )\n        };\n        if !admitted {\n            ack.fell_back();\n            return two_sync();\n        }",
     );
     assert!(
         at("let admitted = if window {") < gate,
@@ -698,17 +709,18 @@ fn q150_p1_the_product_branch_is_checked_before_anything_else() {
     );
     assert!(gate < at("one_sync_unlimited("), "before the ceiling probe");
     assert!(gate < at("complete_gate("), "before the audit reserve");
-    assert!(gate < at("bench.start("), "before the key's place");
-    assert!(gate < at("complete_early("), "before the carrier");
-    let start = include_str!("../serve.rs");
-    let set = start
-        .find("ack.set_windowless(Arc::new(crate::exec::membership::Windowless {")
-        .expect("the product start sets the windowless state");
+    let place = at(
+        "let Some(slot) = bench.start(a.ctx.scope(), bucket, key, lease) else {\n            ack.fell_back();\n            return two_sync();\n        };",
+    );
+    assert!(gate < place, "before the key's place");
     assert!(
-        start[set..]
-            .find("declared: std::sync::atomic::AtomicBool::new(false),")
-            .is_some_and(|d| d < 600),
-        "the flag starts false (set only by the join's commit)"
+        place < at("complete_early("),
+        "the place before the carrier"
+    );
+    let start = include_str!("../serve.rs");
+    assert!(
+        start.contains("ack.set_windowless(Arc::new(crate::exec::membership::Windowless {"),
+        "the product start sets the windowless state"
     );
 }
 

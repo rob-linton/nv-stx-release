@@ -153,7 +153,12 @@ impl Subscription {
         }
     }
 
-    fn check(&self) -> Result<(), MdCodecError> {
+    /// R22's rules for one subscription: a subscribable hook, a mode it offers, and `deadline_ms` in 1..=30000 for a
+    /// timed mode and 0 otherwise (a route checks a request with this before any transaction).
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` naming the rule broken.
+    pub fn check(&self) -> Result<(), MdCodecError> {
         let mode = self.hook_mode()?;
         let offered = usize::try_from(self.hook)
             .ok()
@@ -364,9 +369,12 @@ impl PluginBinding {
         if (effective == EffectiveState::Suspended) != reason.is_some() {
             return Err(bad("reason disagrees with effective_state"));
         }
+        // R22 (#2685 L1, XO MAJOR): a Suspended binding the owner disabled keeps its suspension and reason (desired
+        // Disabled with Drain), so a later enable still finds it suspended; only the host clears a suspension
         let ok = match effective {
-            EffectiveState::Pending | EffectiveState::Active | EffectiveState::Suspended => {
-                desired == DesiredState::Enabled
+            EffectiveState::Pending | EffectiveState::Active => desired == DesiredState::Enabled,
+            EffectiveState::Suspended => {
+                desired == DesiredState::Enabled || mode == Some(DisableMode::Drain)
             }
             EffectiveState::Draining => mode == Some(DisableMode::Drain),
             EffectiveState::Cancelling => mode == Some(DisableMode::Cancel),

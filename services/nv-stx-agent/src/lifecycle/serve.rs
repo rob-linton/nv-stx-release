@@ -350,6 +350,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             preset_dropins,
             identity,
             platform_baseline,
+            card_facts,
         },
         platform,
     ) = match preflight(&a) {
@@ -729,15 +730,25 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
         _ => None,
     };
-    // S4.28 slice 1: the DTS adapter's last report, kept for node /capabilities (read there without any call)
+    // S4.28 slice 1: the DTS adapter's last report, kept for node /capabilities (read there without any call); S4.28
+    // R2: the BMC adapter's in its own context, so neither can stand in the other's entry
     let nvi06_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
+    let nvi11_ctx = std::sync::Arc::new(mgmt::providers::IntegrationContext::default());
     let provider_cfg: mgmt::providers::ConfigFor = {
         let inner = provider_cfg;
-        let nvi06_ctx = std::sync::Arc::clone(&nvi06_ctx);
+        let (nvi06_ctx, nvi11_ctx) = (
+            std::sync::Arc::clone(&nvi06_ctx),
+            std::sync::Arc::clone(&nvi11_ctx),
+        );
         Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
+            let ctx = if *spec == mgmt::providers::NVI11BMC {
+                &nvi11_ctx
+            } else {
+                &nvi06_ctx
+            };
             inner(spec)
                 .with_export(export_ctx.clone())
-                .with_integration(Some(std::sync::Arc::clone(&nvi06_ctx)))
+                .with_integration(Some(std::sync::Arc::clone(ctx)))
         })
     };
     // WP-D3-07 slice 4d: the helper UnitControl requests of this start for each row of the compiled provider-unit
@@ -762,6 +773,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Some(p) = &packages {
         // S1.4 (a): an installation's provider Start sends the service's preset drop-in first
         p.set_preset_dropins(std::sync::Arc::clone(&preset_dropins));
+        // S2.13 PR-4: dev.bundles.capture reports the admitted facts and their BOM
+        if let Some(c) = &card_facts {
+            p.set_card_facts(std::sync::Arc::clone(c));
+        }
         p.set_providers(std::sync::Arc::clone(&provider_set));
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
@@ -776,13 +791,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     }
     // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
     // S4.18 B4: CP-005's management session is supervised for the backup routes; /services does not list it yet
-    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]
+    // S4.28 slice 1: the DTS adapter's state and last report feed node /capabilities integrations[]; R2 the BMC one's
     let [
         cp023_status,
         cp020_status,
         cp006_status,
         _cp005_status,
         nvi06_status,
+        nvi11_status,
     ] = provider_set.statuses();
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
@@ -820,6 +836,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_cp006_provider(cp006_status)
         .with_cp006_export(cp006_export)
         .with_nvi06(nvi06_status, nvi06_ctx)
+        .with_nvi11(nvi11_status, nvi11_ctx)
         .with_audit_export(audit_export)
         .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
@@ -1560,8 +1577,21 @@ pub(crate) fn preflight(
     #[cfg(not(feature = "bed-probe-root"))]
     let prober = probe::PlatformProber::production();
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
-    // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
-    let (_node, platform) = facts::admit(&resolved.bom, &snapshot)?;
+    // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts and the BOM
+    // that admitted them are dev.bundles.capture's (S2.13 PR-4)
+    let (node_facts, platform) = facts::admit(&resolved.bom, &snapshot)?;
+    let card_facts = mgmt::dev_bundles::CardFacts::new(
+        node_facts,
+        resolved.bom.card_slug.clone(),
+        &resolved.preset.bom,
+    )
+    .map(std::sync::Arc::new);
+    if card_facts.is_none() {
+        tracing::warn!(
+            preset = %resolved.preset.id,
+            "agent: the preset's bom is not 64 lowercase hex digits; dev.bundles.capture answers unsupported"
+        );
+    }
     // §3.12: the preset fit check after the BOM preflight; DEP_PRESET_UNFIT stops the start here, before READY
     preset::fit(&resolved.preset, &prober, &loaded.config.providers.hosted)?;
     // S1.4 (a), SEAM-19 §3.8 "Render outputs" (1): only a preset the fit check admitted renders its units' drop-ins
@@ -1613,6 +1643,7 @@ pub(crate) fn preflight(
             preset_dropins,
             identity: loaded.config.identity,
             platform_baseline,
+            card_facts,
         },
         platform,
     ))
@@ -1674,6 +1705,9 @@ pub(crate) struct Binds {
     /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` when the preset has no budget (the route's 503).
     pub(crate) platform_baseline:
         Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
+    /// S2.13 PR-4: the admitted node facts and the BOM that admitted them, `dev.bundles.capture`'s platform facts;
+    /// `None` only when the preset's `bom` is not a digest (it always is, once the preset parsed).
+    pub(crate) card_facts: Option<std::sync::Arc<crate::mgmt::dev_bundles::CardFacts>>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

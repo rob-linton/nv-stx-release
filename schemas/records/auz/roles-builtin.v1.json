@@ -37,7 +37,8 @@
       "scope_kind": "system",
       "system_only": true,
       "actions": [
-        "mgmt:system.ingress_groups.read"
+        "mgmt:system.ingress_groups.read",
+        "mgmt:system.ingress_groups.write"
       ],
       "never_combined_with": []
     },
@@ -47,7 +48,8 @@
       "scope_kind": "system",
       "system_only": true,
       "actions": [
-        "mgmt:tenants.limits.update"
+        "mgmt:tenants.limits.update",
+        "mgmt:system.role_bindings.create"
       ],
       "never_combined_with": []
     }

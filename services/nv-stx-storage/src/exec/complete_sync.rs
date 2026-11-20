@@ -72,24 +72,23 @@ pub(crate) fn may_try_one_sync(object_meta: bool, pre_publish_bound: bool, pinne
     object_meta && !pre_publish_bound && !pinned
 }
 
-/// q150 P1 rework: a product (windowless) Complete's membership gate (the bed's is [`one_sync_membership`]), read for
-/// THIS Complete, never at the start: one-sync only while `BenchAck::may_answer_windowless` holds (the writer lease
-/// held for an ack, this process's own committed windowless flag, not demoted, no process fallback). A no is counted in [`COMPLETE_MULTI_HOLDER`] and logged at a limited rate (the first, then every 100th);
-/// the client never sees a refusal, only the mode falls back.
-pub(crate) fn one_sync_windowless(ack: &super::bench_ack::BenchAck) -> bool {
-    if ack.may_answer_windowless() {
+/// q150 P1: whether a Complete on a start that keeps no NodeWindow rows (a product start; the bed's gate is
+/// [`one_sync_membership`]) may try one-sync: only on a windowless node (`windowless`: `BenchAck::windowless` set, a
+/// product one-sync start) with a writer lease set (`lease`: its membership is on). This gate decides nothing else: the
+/// one-sync PUT's own admission decides for THIS Complete, when it takes its key's place (`BenchPut::start`, i.e.
+/// `BenchAck::admit`): the lease held for an ack, this node's own entry not Draining, not demoted (`one_sync_off`: one
+/// ack-capable member only, under its own windowless flag), and no process or bucket fallback. A no here is counted in
+/// [`COMPLETE_MULTI_HOLDER`]; the client never sees a refusal, only the mode falls back.
+pub(crate) fn one_sync_windowless(windowless: bool, lease: bool) -> bool {
+    if windowless && lease {
         return true;
     }
-    let n = COMPLETE_MULTI_HOLDER
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
-    if n == 1 || n.is_multiple_of(100) {
-        tracing::info!(
-            complete_multi_holder = n,
-            "q150 P1: this node may not answer windowless one-sync acks now (no held lease, no committed windowless \
-             flag, demoted, or the process fallback); a Complete takes two-sync"
-        );
-    }
+    COMPLETE_MULTI_HOLDER.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(
+        windowless,
+        lease,
+        "q150 P1: a Complete on a start with no window rows and no windowless writer lease takes two-sync"
+    );
     false
 }
 

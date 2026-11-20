@@ -15,10 +15,16 @@ provider-cp-017 = ["dep:nv-stx-cp-017-gc"]
 provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 # (S1.18 verifier step 4) `cluster-session-mint`: the read-only grant one `internal.auz.session_resolve` dispatch reads
 # its 0x29, 0x28 and 0x04 rows under (`scc_session`); granted to this package in SEAM-01 [kernel-features]
-provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/backup-policy-mint"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "data-path", "first-tenant", "provider-version-lifecycle"]
+# (S2.7 task 3) `bucket-binding-mint`: the grant one forwarded `metadata.plugin_bindings.*` dispatch writes its bucket's
+# 0x80 rows under (`scc_metadata`); granted to this package in SEAM-01 [kernel-features]
+# (S2.7 task 3 slice 1) `installation-admin-mint`: the grant one forwarded tenant installation create writes its tenant's
+# 0x07 row under (`scc_metadata`); granted to this package in SEAM-01 [kernel-features]
+# (S4.18 B4) `backup-policy-mint`: the grant one cp-005-origin backup-policy create writes under (`scc_metadata`); granted
+# to this package in SEAM-01 [kernel-features]
+provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/bucket-binding-mint", "nv-stx-kernel/installation-admin-mint", "nv-stx-kernel/backup-policy-mint"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "data-path", "first-tenant", "provider-version-lifecycle"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "data-path", "first-tenant", "provider-version-lifecycle"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "provider-cp-011", "provider-cp-010", "data-path", "first-tenant", "provider-version-lifecycle"]
 # P9 9b-2: the first-tenant driver (`src/first_tenant.rs`) and the kernel's `bootstrap-mint` funnel, granted to this
 # crate alone in SEAM-01 `[kernel-features]`; it needs CP-019's latch
 first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
@@ -56,6 +62,11 @@ data-path = ["provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-
 # RetireCensusGrant a key-retirement census reads under (`cp011::retire_census`); granted to this package in SEAM-01
 # [kernel-features]
 provider-cp-011 = ["data-path", "dep:nv-stx-cp-011-crypto-at-rest", "nv-stx-kernel/retire-census-mint"]
+# S4.8 task 3 (slice A): CP-010 record compression. A PUT into a compressed bucket compresses each record with CP-010's
+# software LZ4 (lz4_flex, safe decode only; no `doca`) and a GET decodes it (`src/cp010.rs`). In `default` and `generic`;
+# linked as an rlib, as CP-011 is (S4.12b C3 precedent), until OD-EXT-03. A build without it refuses every PUT to a
+# compressed bucket with nothing written and reads no compressed record. No other crate names CP-010.
+provider-cp-010 = ["data-path", "dep:nv-stx-cp-010-compression"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -142,7 +153,8 @@ nv-stx-topology = { workspace = true }
 nv-stx-admission = { workspace = true, features = ["json"] }
 nv-stx-kms-client = { workspace = true }
 nv-stx-backup = { workspace = true }
-# S4.18 B4: the backup-policy create's dispatch body is CP-005's JSON form (serde_json, [library])
+# S4.18 B4: the backup-policy create's dispatch body is CP-005's JSON form; S2.7 task 3 slice 1: the plugin-binding create
+# route's JSON body, forwarded verbatim by CP-023 (serde_json, [library]; was a dev edge for the D9-1a config tests)
 serde_json = { workspace = true }
 nv-stx-billing = { workspace = true }
 nv-stx-telemetry = { workspace = true }
@@ -158,6 +170,7 @@ nv-stx-malloc-trim = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
+nv-stx-cp-010-compression = { workspace = true, optional = true }
 nv-stx-cp-011-crypto-at-rest = { workspace = true, optional = true }
 nv-stx-cp-013-placement = { workspace = true, optional = true }
 nv-stx-cp-014-xfs-store = { workspace = true, optional = true }
@@ -208,8 +221,6 @@ nv-stx-testkit = { workspace = true }
 # D9 E2b: the open pass's bounds (timeout, retry, stop latency) are tested on tokio's paused clock, and the GET engine on
 # a multi-thread test runtime; dev edge only, as in nv-stx-object-io
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
-# D9-1a config tests build effective-config files
-serde_json = { workspace = true }
 # D9-1b: the in-process initiator and the bed fixtures of tests/storage_acceptor.rs (and the bed configs of
 # tests/storage_start.rs and tests/ct_ffi_11_artifact.rs): `bed-test-pki` is SEAM-13 0.23's scratch CA, test tooling
 # that only dev-dependencies enable (SEAM-13 §3.15a); since SEAM-01 0.49 sealed to this dev edge by layers.toml

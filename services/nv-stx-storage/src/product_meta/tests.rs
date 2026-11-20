@@ -24,6 +24,11 @@
 #[path = "../../../../crates/nv-stx-identity/tests/support/cluster_pki.rs"]
 mod pki;
 
+// S4.21 5a: method 7 through the product wiring over the assignment records (the in-memory authority is data-path's)
+#[cfg(feature = "data-path")]
+#[path = "tests_meter.rs"]
+mod meter;
+
 use std::fs;
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
@@ -1085,6 +1090,7 @@ mod start_order {
                 account,
                 &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
+                None,
             ))
     }
 
@@ -1257,6 +1263,7 @@ mod start_order {
                 lb_account,
                 &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 agent,
+                None,
             ))
     }
 
@@ -1406,6 +1413,7 @@ mod start_order {
                 lb_account,
                 &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
+                None,
             ));
         // the agent counts an exchange before its answer is written; the bounded wait stays as a guard only
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
