@@ -15,8 +15,9 @@
 //!   bucket needs a bound version-lifecycle provider, as a PUT does, else 501). Pinned from the kernel-minted context: the owner
 //!   (the context's principal, which is also the initiator, so `initiator` stays empty), the policy generation, and the
 //!   bucket context's pipeline generation and encryption profile (the values a publication of the same context writes
-//!   into its version); the placement generation from the Dispatch's pins. Pilot stand-ins: no writer fence (no
-//!   `WriterFenceRef` bytes yet), no provider profile generation (0, "not pinned"), no requested headers
+//!   into its version); the placement generation from the Dispatch's pins; the writer fence (a `WriterFencePin`, S5.12
+//!   steps 2a and 2b: the key's lock record, or the holder's own holding). Pilot stand-ins: no provider profile
+//!   generation (0, "not pinned"), no requested headers
 //!   (`content_type`, `user_metadata`), no staging lease or quota reservation. The checksum algorithm the client
 //!   requested (`UploadTarget.checksum_alg`) is stored, and [`commit_part`] refuses a part naming another one.
 //! - [`abort_upload`] marks an `Initiated` upload `Aborted`. Its parts become unreferenced staging (SEAM-05 §3.17 Abort
@@ -64,7 +65,7 @@
 //! nv-stx8), so a request naming another key's upload learns nothing about it.
 
 use md5::{Digest as _, Md5};
-use nv_stx_errors::{NvStxError, err, io, md, s3};
+use nv_stx_errors::{NvStxError, err, io, lk, md, s3};
 use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, InteriorEntry, MAX_PAGE_ENTRIES, ManifestPageV1, PartEntry,
     decode_manifest_page, encode_manifest_page,
@@ -87,7 +88,7 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry,
 };
-use nv_stx_metadata::records::writer_lock::WriterLock;
+use nv_stx_metadata::records::writer_lock::{WriterFencePin, WriterLock, held_absent_refusal};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
     AuditEventId, BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId,
@@ -99,7 +100,7 @@ use super::engine::{ExpectedHead, MAX_INLINE_RECORDS, PutCondition, PutMetadata}
 use super::gc_handoff::{self, Handoff};
 use super::lease_guard::{LeaseGuard, guard_of, guarded_commit};
 use super::publication::{
-    GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
+    GateFacts, HeldWriter, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
     PublishRequest, ReleaseRecord, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
     commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, part_leaf, part_root,
     precheck, precheck_part, selection_moved, sha256, staged_manifest, version_absent,
@@ -221,6 +222,84 @@ fn same_bucket(ctx: &RequestContext, bucket: BucketId) -> Result<(), NvStxError>
 enum UploadRead {
     ForUpdate,
     Snapshot,
+}
+
+/// S5.12 step 2a, SEAM-06 §3.9 "completion requires the pinned fence to equal the current record": the key's WriterLock
+/// record, read locked (latest committed, and held until this commit, so no acquire or break lands in between), must
+/// still be what `upload` pinned at Create. A held record answers its own code, as `Guard::NoWriterLock` would; any
+/// other difference (absent against present, another fencing counter) is `LK_FENCED`: a lock was held on the key since
+/// Create, so a part may have been staged under it. An upload with an empty `writer_fence` (created before step 2a) is
+/// not pinned and keeps only the guard. Called after the parts are read locked, so every part this Complete publishes
+/// committed before this read: a lock it committed under has already moved the record.
+///
+/// S5.12 step 2b, the holder's own Complete (`writer`): the record must still be its holding
+/// ([`WriterLock::held_refusal`], the guard's mapping, here a double use; absent is [`held_absent_refusal`]), and the
+/// upload must have been created under that very holding (the held pin, [`WriterFencePin::held`]); an upload created
+/// with no token, under another holding, or before step 2a is `LK_FENCED`: the pin cannot vouch for its parts' history.
+/// A token-less Complete of a held-pinned upload meets either the holder's still-active lock (its code) or a record that
+/// differs from the held pin (`LK_FENCED`), so it never publishes.
+async fn pinned_fence_holds<T: GuardedTxn>(
+    txn: &mut T,
+    ctx: &RequestContext,
+    upload: &MultipartUpload,
+    (bucket, key): (BucketId, &ObjectKey),
+    writer: Option<&HeldWriter>,
+) -> Result<(), NvStxError> {
+    let pin = WriterFencePin::from_bytes(&upload.writer_fence)
+        .map_err(|_| integrity(ctx, "an upload's writer_fence does not decode"))?;
+    if pin.is_none() && writer.is_none() {
+        return Ok(());
+    }
+    let lock = txn
+        .get_for_update::<WriterLock>(&WriterLockKey {
+            bucket,
+            key: key.clone(),
+        })
+        .await?;
+    let lock = lock.as_ref().map(|l| &l.record);
+    let (refusal, current) = match writer {
+        // SEAM-06 INV-LK-05: the holder's own Complete: its exact active holding, and an upload pinned under it
+        Some(w) => {
+            let holder = w.holder();
+            let refusal = match lock {
+                None => Some(held_absent_refusal()),
+                Some(l) => l.held_refusal(&holder),
+            };
+            (refusal, Some(WriterFencePin::held(&holder)))
+        }
+        None => (
+            lock.and_then(WriterLock::publish_refusal),
+            WriterFencePin::of(lock),
+        ),
+    };
+    if let Some(code) = refusal {
+        return Err(NvStxError::builder(code).build());
+    }
+    // SEAM-06 INV-LK-05: a lock held on the key since Create (released or broken since), or a Complete under another
+    // holding than the Create's, fences the Complete
+    if current != pin {
+        tracing::warn!(
+            request_id = %ctx.request_id(),
+            origin = ORIGIN,
+            pinned = ?pin.as_ref().map(pin_kind),
+            current = ?current.as_ref().map(pin_kind),
+            holder = writer.is_some(),
+            "io.multipart: the key's writer lock changed since CreateMultipartUpload; Complete refused LK_FENCED"
+        );
+        return Err(NvStxError::builder(lk::LK_FENCED).build());
+    }
+    Ok(())
+}
+
+/// A pin's form and fencing counter for a log line, never its lock session (SEAM-06 INV-LK-40).
+fn pin_kind(p: &WriterFencePin) -> (&'static str, u64) {
+    match p {
+        WriterFencePin::Absent => ("absent", 0),
+        WriterFencePin::Released { fencing_counter } => ("released", *fencing_counter),
+        WriterFencePin::Held {
+            fencing_counter, ..
+        } => ("held", *fencing_counter),
+    }
 }
 
 /// The upload, read as `how` says, if it is this key's and `Initiated`; every other case is the concealed miss.
@@ -362,10 +441,29 @@ where
 ///   ([`super::versioning::publish_disposition`]).
 /// - `ERR_INTERNAL`: an upload already exists under this ID (the lb mints a fresh 128-bit one, so it is a replay or a
 ///   wiring fault, never overwritten), or `now_ns` is 0.
+/// - `LK_LOCK_HELD`, `LK_LOCK_ORPHANED`, `LK_LOCK_RECOVERY_BLOCKED`, `LK_UNSUPPORTED_RECORD`: the key's writer lock
+///   refuses a token-less Create (`Guard::NoWriterLock`, SEAM-06 §3.9).
 /// - `IO_PUBLISH_CONFLICT`, `IO_COMMIT_AMBIGUOUS` and any other store error, as in the module doc.
 pub async fn create_upload<Md: MetadataAuthority>(
     md: &Md,
     req: &UploadRequest<'_>,
+) -> Result<(), NvStxError> {
+    create_upload_held(md, req, None).await
+}
+
+/// [`create_upload`] by the holder of the key's writer lock, presenting its token (S5.12 step 2b; SEAM-06 §3.9
+/// "Multipart on a held object": initiate requires the owner's valid token while the key is locked). `writer` is the
+/// opened token's holding, as a held PUT's ([`PublishRequest::writer`]): the Create declares `Guard::WriterLockHeld`
+/// in place of `Guard::NoWriterLock` and pins the held form ([`WriterFencePin::held`]), so only a Complete under the
+/// same holding publishes the upload. `None` is [`create_upload`].
+///
+/// # Errors
+/// As [`create_upload`]; with `writer`, the guard's `WriterLock::held_refusal` codes instead of the lock's own
+/// (`LK_FENCED` for a released, broken or absent lock, `LK_LOCK_HELD` for another owner's or epoch's).
+pub async fn create_upload_held<Md: MetadataAuthority>(
+    md: &Md,
+    req: &UploadRequest<'_>,
+    writer: Option<&HeldWriter>,
 ) -> Result<(), NvStxError> {
     same_bucket(req.ctx, req.bucket)?;
     let bucket = req
@@ -420,14 +518,59 @@ pub async fn create_upload<Md: MetadataAuthority>(
         if b.record.state != BucketState::Active as i32 {
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
-        // SEAM-06 INV-LK-05: §3.9 "Multipart on a held object", initiate needs the owner's token while the key is
-        // locked, and no multipart step carries one yet, so a held lock refuses Create here (row 5's code by state).
-        // Locked like a publication's, so a Create racing an acquire serializes with it; once per upload, never per part
-        txn.guard(Guard::NoWriterLock {
-            bucket: req.bucket,
-            key: req.key.clone(),
-        })
-        .await?;
+        let pin = if let Some(w) = writer {
+            // SEAM-06 INV-LK-05: §3.9 "Multipart on a held object", the holder's own Create (S5.12 step 2b): its exact
+            // active holding (`Guard::WriterLockHeld`, locked like a held PUT's, checked inside this transaction), and
+            // the upload pins that holding, so only a Complete under it publishes the upload. The snapshot read answers a
+            // record that is not the holding first, with the guard's code, as the token-less branch answers its own
+            txn.guard(w.guard(req.bucket, req.key.clone())).await?;
+            let holder = w.holder();
+            let lock = txn
+                .get::<WriterLock>(&WriterLockKey {
+                    bucket: req.bucket,
+                    key: req.key.clone(),
+                })
+                .await?;
+            let refusal = match lock {
+                None => Some(held_absent_refusal()),
+                Some(l) => l.record.held_refusal(&holder),
+            };
+            if let Some(code) = refusal {
+                return Err(NvStxError::builder(code).build());
+            }
+            WriterFencePin::held(&holder)
+        } else {
+            // SEAM-06 INV-LK-05: §3.9 "Multipart on a held object", initiate needs the owner's token while the key is
+            // locked, so a held lock refuses a token-less Create here (row 5's code by state). Locked like a
+            // publication's, so a Create racing an acquire serializes with it; once per upload, never per part
+            txn.guard(Guard::NoWriterLock {
+                bucket: req.bucket,
+                key: req.key.clone(),
+            })
+            .await?;
+            // SEAM-06 INV-LK-05: §3.9, the upload pins WriterFenceRef (S5.12 step 2a): what the key's WriterLock record
+            // is now, absent or released at its counter, so Complete refuses once any lock was held on the key since
+            // (the record is never deleted and its counter only grows). A snapshot read: an acquire committing between
+            // it and this commit's locked guard read leaves the pin older than the record, which only makes Complete
+            // refuse
+            let lock = txn
+                .get::<WriterLock>(&WriterLockKey {
+                    bucket: req.bucket,
+                    key: req.key.clone(),
+                })
+                .await?;
+            let lock = lock.as_ref().map(|l| &l.record);
+            let Some(pin) = WriterFencePin::of(lock) else {
+                // a record the guard refuses: answered with its code (`publish_refusal`), as the guard would
+                let code = lock
+                    .and_then(WriterLock::publish_refusal)
+                    .unwrap_or(lk::LK_UNSUPPORTED_RECORD);
+                return Err(NvStxError::builder(code).build());
+            };
+            pin
+        };
+        let mut upload = upload.clone();
+        upload.writer_fence = pin.to_bytes();
         super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
         // S4.6 Object Lock slice 2 step 2d: a default rule Complete could not apply refuses here first (advisory, as
         // the versioning decision above; Complete's G11 is authoritative)
@@ -673,17 +816,24 @@ async fn commit_part_with<Md: MetadataAuthority>(
             Err(e) => return Err(e),
         };
         // SEAM-06 INV-LK-05: §3.9 "Multipart on a held object", parts need the owner's token while the key is locked,
-        // and none carries one yet, so a held lock refuses the part, with the code `Guard::NoWriterLock` gives
-        // (`publish_refusal`). A snapshot read, never the guard's lock: every concurrent part of one upload would queue
-        // on that one key (the 7 November ten-parts finding above). An answered part (q87 MP1) is an orphan, never a
-        // failure: it stays unreferenced staging, so Complete never finds it
+        // so a held lock refuses a token-less part, with the code `Guard::NoWriterLock` gives (`publish_refusal`), and
+        // the holder's part (S5.12 step 2b: `staged.writer`, its opened token) is admitted only under its exact holding
+        // (`held_refusal`, `Guard::WriterLockHeld`'s mapping; an absent record `held_absent_refusal`). A snapshot read,
+        // never the guard's lock: every concurrent part of one upload would queue on that one key (the 7 November
+        // ten-parts finding above); Complete's locked read and its pin are what decide publication. An answered part
+        // (q87 MP1) is an orphan, never a failure: it stays unreferenced staging, so Complete never finds it
         let lock = txn
             .get::<WriterLock>(&WriterLockKey {
                 bucket,
                 key: key.clone(),
             })
             .await?;
-        if let Some(code) = lock.and_then(|l| l.record.publish_refusal()) {
+        let refusal = match (&staged.writer, lock) {
+            (None, lock) => lock.and_then(|l| l.record.publish_refusal()),
+            (Some(_), None) => Some(held_absent_refusal()),
+            (Some(w), Some(l)) => l.record.held_refusal(&w.holder()),
+        };
+        if let Some(code) = refusal {
             if by_order {
                 fate = PartFate::Orphaned;
                 return settled_part_handoff(txn, req, bucket).await;
@@ -1778,9 +1928,27 @@ where
     Md: MetadataAuthority,
     G: FnOnce(&CompleteCandidate) -> Result<(PutMetadata, Option<ReleaseRecord>), NvStxError>,
 {
+    complete_upload_gated_held(md, req, None, gate).await
+}
+
+/// [`complete_upload_gated`] by the holder of the key's writer lock (S5.12 step 2b), published as
+/// [`complete_upload_held`].
+///
+/// # Errors
+/// As [`complete_upload_gated`] and [`complete_upload_held`].
+pub async fn complete_upload_gated_held<Md, G>(
+    md: &Md,
+    req: &CompleteRequest<'_>,
+    writer: Option<&HeldWriter>,
+    gate: G,
+) -> Result<CompleteOutcome, NvStxError>
+where
+    Md: MetadataAuthority,
+    G: FnOnce(&CompleteCandidate) -> Result<(PutMetadata, Option<ReleaseRecord>), NvStxError>,
+{
     let candidate = complete_candidate(md, req).await?;
     let (metadata, release) = gate(&candidate)?;
-    complete_upload(
+    complete_upload_held(
         md,
         // S4.7 folder ACL slice B (pilot review H1): `expected_head` is the caller's, kept, never dropped here
         &CompleteRequest {
@@ -1790,6 +1958,7 @@ where
             release: release.as_ref(),
             ..*req
         },
+        writer,
     )
     .await
 }
@@ -1815,6 +1984,24 @@ where
 pub async fn complete_upload<Md: MetadataAuthority>(
     md: &Md,
     req: &CompleteRequest<'_>,
+) -> Result<CompleteOutcome, NvStxError> {
+    complete_upload_held(md, req, None).await
+}
+
+/// [`complete_upload`] by the holder of the key's writer lock, presenting its token (S5.12 step 2b; SEAM-06 §3.9
+/// "Multipart on a held object", rows 7-9). `writer` is the opened token's holding, as a held PUT's
+/// ([`PublishRequest::writer`]): the Complete declares `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, and its
+/// C7 lock read requires the record to still be that holding and the upload to have been created under it (the held
+/// pin). `None` is [`complete_upload`], under which an upload the holder created never publishes.
+///
+/// # Errors
+/// As [`complete_upload`]; with `writer`, `WriterLock::held_refusal`'s codes for a record that is not its holding, and
+/// `LK_FENCED` for an upload not pinned under that holding (created with no token, under another holding, or before
+/// S5.12 step 2a).
+pub async fn complete_upload_held<Md: MetadataAuthority>(
+    md: &Md,
+    req: &CompleteRequest<'_>,
+    writer: Option<&HeldWriter>,
 ) -> Result<CompleteOutcome, NvStxError> {
     complete_precheck(req)?;
     let ctx = req.ctx;
@@ -1846,12 +2033,13 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         // C1: the BucketRecord, read on every attempt but never locked (the bucket's one record would serialize every
         // Complete in it); S4.6 slice 2b: its versioning state is decided below as a PUT publication's is.
         // WP-D0-13 task 5: Complete publishes, so it carries the namespace fence (read with the BucketRecord, one round
-        // trip) and the empty writer-lock read
-        let b = super::publication::fenced_bucket(
+        // trip) and the empty writer-lock read; the holder's own Complete (S5.12 step 2b) its WriterLockHeld instead
+        let b = super::publication::fenced_bucket_as(
             txn,
             ctx.fencing().namespace_epoch,
             req.bucket,
             req.key,
+            writer,
         )
         .await?
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
@@ -1926,6 +2114,10 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         // SEAM-05 INV-IO-54: the token-bound generation names no committed version (E2 expected absent)
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        // SEAM-06 INV-LK-05: §3.9, the pinned writer fence equals the current record (S5.12 step 2a), or the holder's
+        // own holding (step 2b), read locked after the parts (C3) and in the head's lock order (C7, as the guard's
+        // commit lock was), before any write
+        pinned_fence_holds(txn, ctx, &upload.record, (req.bucket, req.key), writer).await?;
         // SEAM-05 INV-IO-07: (S3 If-None-Match) G3 on the head read for update, after the replay check (R3 before G3, as
         // a PUT: an own committed attempt reconciles, never fails its own precondition); a miss is never retried
         if req.if_none_match_any
@@ -2410,6 +2602,11 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         // one-sync path that ends here (storage's `complete` routes it to two-sync, whose C7 holds the pin)
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        // SEAM-06 INV-LK-05: §3.9, the pinned writer fence equals the current record (S5.12 step 2a), read locked in the
+        // head's lock order, before any write; an acked Complete meeting a changed record is refused, as it is under a
+        // held lock (`Guard::NoWriterLock` above). It carries no token (S5.12 step 2b serves the holder's two-sync
+        // Complete only), so an upload the holder created is refused here, never published token-less
+        pinned_fence_holds(txn, ctx, &upload.record, (req.bucket, req.key), None).await?;
         // last writer wins by order (S6.23 A2): a head of unknown or later age is never replaced
         let newer = current.as_ref().is_some_and(|h| {
             !h.record.current.is_empty()

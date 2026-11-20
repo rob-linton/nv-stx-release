@@ -328,7 +328,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      service-upgrades start <upgrade_id> [--wait] [--wait-timeout-s <s>] [--idempotency-key <key>]   (key generated when absent; --wait polls every 2 s until activated or installed, 1..=3600 s, default 600; a timeout exits 17)\n          \
      upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
      upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
-     upgrades show <upgrade_id>\n          \
+     upgrades show <upgrade_id> [--wait] [--wait-timeout-s <s>]   (--wait polls every 2 s until completed, cancelled, reverted or failed, 1..=3600 s, default 600; a timeout exits 17)\n          \
+     upgrades list   (a reserved row (stage M1): the node answers 501, exit 9)\n          \
+     service-upgrades list   (a reserved row (stage D1): the node answers 501, exit 9)\n          \
+     service-upgrades show <upgrade_id>\n          \
+     service-upgrades cancel <upgrade_id> [--idempotency-key <key>]   (a reserved row (stage D1): the node answers 501, exit 9; key generated when absent)\n          \
      console bindings show <binding_id>\n          \
      console register --url https://<console>[:<port>] --ca-sha256 <64 hex> [--spki-sha256 <64 hex>] [--groups <g>[,<g>]...] [--idempotency-key <key>]   (key generated when absent)\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
@@ -527,6 +531,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("upgrades plan", "system.upgrades.create"),
     ("upgrades start", "system.upgrades.start"),
     ("upgrades show", "system.upgrades.get"),
+    ("upgrades list", "system.upgrades.list"),
+    ("service-upgrades list", "system.service_upgrades.list"),
+    ("service-upgrades show", "system.service_upgrades.get"),
+    ("service-upgrades cancel", "system.service_upgrades.cancel"),
     ("console bindings show", "system.console_bindings.get"),
     ("console register", "system.console_bindings.create"),
     ("login", "auth.sessions.create"),
@@ -668,8 +676,23 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
-    /// `upgrades show <upgrade_id>` (S2.3 G9): `GET /v1/system/upgrades/{upgrade_id}`.
+    /// `upgrades show <upgrade_id> [--wait [--wait-timeout-s <s>]]` (S2.3 G9; --wait S2.19 slice 10b): `GET
+    /// /v1/system/upgrades/{upgrade_id}`; with --wait, [`wait_core_upgrade`].
     CoreUpgradeShow(String),
+    /// `upgrades list` (S2.19 slice 10): `GET /v1/system/upgrades`, a reserved row (stage M1) the node answers 501.
+    CoreUpgradeList,
+    /// `service-upgrades list` (S2.19 slice 10): `GET /v1/system/service-upgrades`, a reserved row (stage D1).
+    ServiceUpgradeList,
+    /// `service-upgrades show <upgrade_id>` (S2.19 slice 10): `GET /v1/system/service-upgrades/{upgrade_id}`.
+    ServiceUpgradeShow(String),
+    /// `service-upgrades cancel <upgrade_id> [--idempotency-key <key>]` (S2.19 slice 10): `POST
+    /// /v1/system/service-upgrades/{upgrade_id}/cancel`, no body; a reserved row (stage D1) the node answers 501.
+    ServiceUpgradeCancel {
+        /// The canonical `op_…` text.
+        upgrade_id: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
     BindingShow(String),
     /// `console register --url … --ca-sha256 … [--spki-sha256 …] [--groups …] [--idempotency-key <key>]` (WP-D1-16
@@ -1909,6 +1932,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::CoreUpgradeShow(id) => {
             Some(format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH))
         }
+        Command::CoreUpgradeList => Some(nv_stx_mgmt_api::upgrade::UPGRADES_PATH.to_owned()),
+        Command::ServiceUpgradeList => Some(SERVICE_UPGRADES_PATH.to_owned()),
+        Command::ServiceUpgradeShow(id) => Some(service_upgrade_target(id)),
         Command::RacksSnapshot { namespace } => Some(racks::snapshot_path(namespace)),
         Command::NsMetrics { namespace } => {
             Some(nv_stx_mgmt_api::metrics::ns_metrics_path(namespace))
@@ -2013,6 +2039,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Install { .. }
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
+        | Command::ServiceUpgradeCancel { .. }
         | Command::ConsoleRegister { .. }
         | Command::CoreUpgradePlan { .. }
         | Command::CoreUpgradeStart { .. }
@@ -2178,7 +2205,7 @@ pub(crate) struct Remote {
     pub(crate) output: Output,
     /// `--wait[=<seconds>]` (WP-D1-14), `operations show` (the console's `console deploy` takes it too): how long
     /// [`wait_operation`] polls for a terminal state; and `service-upgrades start --wait [--wait-timeout-s <s>]`'s
-    /// limit for [`wait_service_upgrade`].
+    /// limit for [`wait_service_upgrade`], and `upgrades show --wait`'s for [`wait_core_upgrade`].
     pub(crate) wait: Option<Duration>,
 }
 
@@ -2660,7 +2687,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             words.as_slice(),
             ["accounts", "create"]
                 | ["accounts", "disable", _]
-                | ["service-upgrades", "plan" | "start", _]
+                | ["service-upgrades", "plan" | "start" | "cancel", _]
                 | ["upgrades", "plan" | "start", _]
                 | ["plugins", "staged", "delete", _]
                 | [
@@ -2682,7 +2709,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--if-match belongs to `trust update`, `system observability apply`, `config apply` and `plugins \
              installations set-state` only, --file to `trust update`, `system observability apply`, `config apply`, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
-             observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
+             observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, \
              `plugins staged delete` and `plugins installations set-state|remove|revoke`"
                 .to_owned(),
@@ -3211,6 +3238,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             key: valid_key(key)?,
         },
         (["upgrades", "show", id], None) => Command::CoreUpgradeShow(op_id(id)?),
+        // S2.19 slice 10: the core lifecycle's lists, the service upgrade's view and its cancel
+        (["upgrades", "list"], None) => Command::CoreUpgradeList,
+        (["service-upgrades", "list"], None) => Command::ServiceUpgradeList,
+        (["service-upgrades", "show", id], None) => Command::ServiceUpgradeShow(op_id(id)?),
+        (["service-upgrades", "cancel", id], None) => Command::ServiceUpgradeCancel {
+            upgrade_id: op_id(id)?,
+            key: valid_key(key)?,
+        },
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         // WP-D1-16 task 1: the body is checked by the node's own validator before any connection; a refusal names
         // the member, never its value (SEAM-17 §3.10.5)
@@ -3454,16 +3489,22 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if su_kind.is_some() {
         return Err("--kind belongs to `service-upgrades plan` only".to_owned());
     }
-    let su_start = matches!(command, Command::ServiceUpgradeStart { .. });
+    // S2.19 slice 10b: `upgrades show --wait` takes the service upgrade's wait form (--wait alone, --wait-timeout-s)
+    let su_start = matches!(
+        command,
+        Command::ServiceUpgradeStart { .. } | Command::CoreUpgradeShow(_)
+    );
     if wait_timeout_s.is_some() && !(su_start && wait_flag.is_some()) {
         return Err(
-            "--wait-timeout-s belongs to `service-upgrades start <upgrade_id> --wait` only"
+            "--wait-timeout-s belongs to `service-upgrades start <upgrade_id> --wait` and `upgrades show \
+             <upgrade_id> --wait` only"
                 .to_owned(),
         );
     }
     if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) && !su_start {
         return Err(
-            "--wait belongs to `operations show <op_id>` and `service-upgrades start <upgrade_id>` only"
+            "--wait belongs to `operations show <op_id>`, `service-upgrades start <upgrade_id>` and `upgrades show \
+             <upgrade_id>` only"
                 .to_owned(),
         );
     }
@@ -4255,6 +4296,144 @@ fn wait_service_upgrade(
     }
 }
 
+/// `upgrades show <id> --wait` (S2.19 slice 10b): `GET /v1/system/upgrades/{id}` every 2 s (at most `pace.cap`), each
+/// on its own verified connection, until the state ends the wait or `limit` (counted from the first request) is
+/// reached. Every view is read with `nv-stx-mgmt-api`'s `UpgradeView` and held to its `check`, so the states and their
+/// rules are the route's own. One stderr line per state change; stdout is the last view, printed once.
+///
+/// A `GET` that got no answer, or a 5xx or 429 answer, is retried within the limit (the agent restarts during a core
+/// upgrade; one stderr line per distinct failure); any other refusal ends the wait by its problem.
+///
+/// Exits: `completed` 0; `cancelled` or `reverted_uncommitted` 13 (nothing of the upgrade is in effect); a failed or
+/// uncertain state (`failed_before_boundary`, `failed_after_boundary`, `activation_uncertain`, which need an operator)
+/// by its `failure` problem's kind and effect, never 0; still in progress at the limit 17 (SEAM-20 INV-ERR-26: the
+/// upgrade continues on the node); no view read at all by the limit 13; an answer that is not this upgrade's valid view
+/// 1.
+#[allow(clippy::too_many_arguments)]
+fn wait_core_upgrade(
+    r: &Remote,
+    pin: MgmtPin,
+    host: &str,
+    token: Option<&str>,
+    id: &str,
+    limit: Duration,
+    pace: Pace,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    use nv_stx_mgmt_api::upgrade::{CoreUpgradeState as S, UpgradeView};
+    let target = format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH);
+    let start = Instant::now();
+    let deadline = start.checked_add(limit).unwrap_or(start);
+    let interval = SERVICE_UPGRADE_POLL.min(pace.cap);
+    let mut shown: Option<S> = None;
+    let mut last_view: Vec<u8> = Vec::new();
+    let mut retrying: Option<String> = None;
+    loop {
+        let req = match get_request(&target, host, token, USER_AGENT) {
+            Ok(q) => q,
+            Err(e) => {
+                let _ = writeln!(err, "nv-stxctl: {}", request_error(e, host));
+                return EXIT_USAGE;
+            }
+        };
+        let failed = match exchange(r, pin, &[req.as_bytes()]) {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                let view = serde_json::from_slice::<UpgradeView>(&body)
+                    .ok()
+                    .filter(|v| v.check().is_ok() && v.upgrade_id.to_string() == id);
+                let Some(view) = view else {
+                    print_body(r, &body, out);
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: core upgrade {id}: the answer is not this upgrade's valid upgrade view"
+                    );
+                    return EXIT_INTERNAL;
+                };
+                retrying = None;
+                if shown != Some(view.state) {
+                    let _ = writeln!(err, "core upgrade {id}: {}", view.state.as_str());
+                    shown = Some(view.state);
+                }
+                match view.state {
+                    S::Completed => {
+                        print_body(r, &body, out);
+                        return 0;
+                    }
+                    S::Cancelled | S::RevertedUncommitted => {
+                        print_body(r, &body, out);
+                        return exit_code(ErrorKind::Cancelled, Effect::None)
+                            .unwrap_or(EXIT_INTERNAL);
+                    }
+                    S::FailedBeforeBoundary | S::FailedAfterBoundary | S::ActivationUncertain => {
+                        print_body(r, &body, out);
+                        // `check` holds `failure` present exactly in these three states
+                        let Some(p) = view.failure else {
+                            return EXIT_INTERNAL;
+                        };
+                        let _ = writeln!(
+                            err,
+                            "core upgrade {id}: {}: {}: {}",
+                            view.state.as_str(),
+                            p.detail_code.as_deref().unwrap_or(p.code.as_str()),
+                            p.detail
+                        );
+                        return problem_exit_of(&p).max(EXIT_INTERNAL);
+                    }
+                    S::Planned
+                    | S::Started
+                    | S::Draining
+                    | S::Installing
+                    | S::Restarting
+                    | S::Committing => {}
+                }
+                last_view = body;
+                None
+            }
+            Ok((status, _)) if status >= 500 || status == 429 => Some(format!("HTTP {status}")),
+            Ok((status, body)) => {
+                print_body(r, &body, out);
+                let _ = writeln!(err, "HTTP {status}");
+                return problem_exit(&body);
+            }
+            Err(f) => Some(format!("{}:{}: {}", r.host, r.port, f.msg)),
+        };
+        if let Some(why) = failed
+            && retrying.as_deref() != Some(why.as_str())
+        {
+            let _ = writeln!(
+                err,
+                "core upgrade {id}: GET failed ({why}); retrying until the limit"
+            );
+            retrying = Some(why);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if last_view.is_empty() {
+                let _ = writeln!(
+                    err,
+                    "core upgrade {id}: no view read within {} s",
+                    limit.as_secs()
+                );
+                return exit_code(ErrorKind::TransportFailure, Effect::None)
+                    .unwrap_or(EXIT_INTERNAL);
+            }
+            print_body(r, &last_view, out);
+            let state = shown.map_or("unknown", S::as_str);
+            let _ = writeln!(
+                err,
+                "core upgrade {id}: still {state} after {} s; the upgrade continues on the node (`upgrades show \
+                 {id}` reads it)",
+                limit.as_secs()
+            );
+            // SEAM-20 INV-ERR-26: an accepted upgrade is never reported as complete
+            return EXIT_ACCEPTED;
+        }
+        // never past the deadline: the last look lands on it
+        std::thread::sleep(interval.min(deadline.saturating_duration_since(now)));
+    }
+}
+
 /// `node show` without an ID (S6-R8): `GET /v1/readiness` with the same token, and the `node_id` it names. A refusal
 /// is printed and exits as any response does; an answer without a valid `nd_…` ID is 1, and nothing more is sent.
 fn readiness_node(
@@ -4356,6 +4535,9 @@ pub(crate) fn run_paced(
     // WP-D1-14: without --wait the verb is the single GET below, unchanged
     if let (Command::OperationShow(id), Some(limit)) = (&r.command, r.wait) {
         return wait_operation(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
+    }
+    if let (Command::CoreUpgradeShow(id), Some(limit)) = (&r.command, r.wait) {
+        return wait_core_upgrade(r, pin, &host, token.as_deref(), id, limit, pace, out, err);
     }
     let client = UploadClient {
         host_header: &host,
@@ -4690,7 +4872,14 @@ pub(crate) fn run_paced(
                 replay = Some(call::replay_line(c, k));
             }
             (
-                client.route_head(c.method, &c.path, c.if_match, key.as_deref(), len),
+                // SEAM-17 INV-MGT-11: the row's own entity-tag form (a cluster row's "r<n>")
+                client.route_head_tagged(
+                    c.method,
+                    &c.path,
+                    c.if_match_tag().as_deref(),
+                    key.as_deref(),
+                    len,
+                ),
                 c.method != nv_stx_mgmt_api::route::Method::Get,
             )
         }
@@ -4803,6 +4992,29 @@ pub(crate) fn run_paced(
                 "idempotency key: {key} (replay: nv-stxctl ... service-upgrades start {upgrade_id} --idempotency-key {key})"
             ));
             (client.service_upgrade_start(upgrade_id, &key), true)
+        }
+        // S2.19 slice 10: no body, under the caller's key or one from the OS CSPRNG
+        Command::ServiceUpgradeCancel { upgrade_id, key } => {
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades cancel {upgrade_id} --idempotency-key {key})"
+            ));
+            (
+                client.route_head(
+                    nv_stx_mgmt_api::route::Method::Post,
+                    &service_upgrade_cancel_path(upgrade_id),
+                    None,
+                    Some(&key),
+                    None,
+                ),
+                true,
+            )
         }
         // WP-D1-16 task 1: the checked RegisterConsoleRequest, under the caller's key or a generated one
         Command::ConsoleRegister { body, key } => {
@@ -5182,6 +5394,12 @@ pub(crate) fn service_upgrade_plan_body(artifact: &str, kind: ArtifactKind) -> O
         "staged_artifact_digest": artifact,
     }))
     .ok()
+}
+
+/// `POST /v1/system/service-upgrades/{upgrade_id}/cancel`'s path (S2.19 slice 10; the ID already checked as `op_…`
+/// text).
+pub(crate) fn service_upgrade_cancel_path(upgrade_id: &str) -> String {
+    format!("{SERVICE_UPGRADES_PATH}/{upgrade_id}/cancel")
 }
 
 /// `GET /v1/system/service-upgrades/{upgrade_id}`'s target (the ID already checked as `op_…` text).

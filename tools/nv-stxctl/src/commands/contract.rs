@@ -155,27 +155,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "system.upgrades.list",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage M1): the node answers 501; `api call` reaches it; `upgrades list` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "system.service_upgrades.list",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage D1): the node answers 501; `service-upgrades list` comes with slice 10",
-    ),
-    allow(
-        Registry,
-        "system.service_upgrades.cancel",
-        ReservedPlanned,
-        Some("slice 10"),
-        "a reserved row (stage D1): the node answers 501; `service-upgrades cancel` comes with slice 10",
-    ),
-    allow(
-        Registry,
         "recovery.control_state.create",
         ReservedPlanned,
         Some("slice 12"),
