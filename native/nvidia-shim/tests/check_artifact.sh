@@ -59,19 +59,23 @@ if [ -z "$extra" ] && [ -n "$needed" ]; then
 else
   bad "NEEDED outside the allowed set: ${extra:-<none read>}"
 fi
-if [ "$backend" = doca ]; then
+# Sets $missing to the sonames of $1 absent from $needed. One copy of the search for every soname set
+# (test_check_artifact.py rebuilds the pre-#635 form from it and needs it exactly once).
+lacking() {
   missing=""
   # #635: no `writer | grep -q` under pipefail. grep -q exits at its first match, a writer still writing takes
   # SIGPIPE, and pipefail turns that 141 into a false result. Search a here-string instead (as #637 did for #633).
-  for s in $doca_sonames; do grep -qxF "$s" <<<"$needed" || missing="$missing $s"; done
+  for s in $1; do grep -qxF "$s" <<<"$needed" || missing="$missing $s"; done
+}
+if [ "$backend" = doca ]; then
+  lacking "$doca_sonames"
   if [ -z "$missing" ]; then ok "NEEDED has $vendor_what"; else bad "NEEDED lacks DOCA sonames:$missing"; fi
 else
   # libcuobjserver in a null build fails the allowed-set check above (it is outside the null set).
   if grep -q '^libdoca_' <<<"$needed"; then bad "null build links a DOCA library"; else ok "null build links no DOCA library"; fi
 fi
 if [ -n "$nixl_sonames" ]; then
-  missing=""
-  for s in $nixl_sonames; do grep -qxF "$s" <<<"$needed" || missing="$missing $s"; done
+  lacking "$nixl_sonames"
   if [ -z "$missing" ]; then ok "NEEDED has $nixl_sonames"; else bad "NEEDED lacks the UCX/NIXL sonames:$missing"; fi
 fi
 
