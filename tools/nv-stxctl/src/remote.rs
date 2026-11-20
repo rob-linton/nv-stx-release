@@ -4527,7 +4527,14 @@ pub(crate) fn run_paced(
                 replay = Some(call::replay_line(c, k));
             }
             (
-                client.route_head(c.method, &c.path, c.if_match, key.as_deref(), len),
+                // SEAM-17 INV-MGT-11: the row's own entity-tag form (a cluster row's "r<n>")
+                client.route_head_tagged(
+                    c.method,
+                    &c.path,
+                    c.if_match_tag().as_deref(),
+                    key.as_deref(),
+                    len,
+                ),
                 c.method != nv_stx_mgmt_api::route::Method::Get,
             )
         }

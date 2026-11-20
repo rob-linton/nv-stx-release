@@ -1151,7 +1151,7 @@ fn agent_revision_of(tag: &str) -> Option<u64> {
 /// `api call` of a revision-guarded cluster row (`namespaces.security_profile.update`, `IfMatchRequired`) over the
 /// pinned TLS fixture at cluster authority. ALLOW: `--if-match 3` is sent as the agent's entity tag, so the agent's own
 /// rule reads revision 3 (a bare `"3"` reads as none: the agent answers 412 to every such call). DENY, paired: the
-/// same row at node authority is refused before any connection.
+/// same row at node authority is refused before any connection. PRESERVE: a node row keeps its bare `"<n>"`.
 #[test]
 fn api_call_of_a_cluster_row_sends_if_match_as_the_agents_entity_tag() {
     let d = tmp("api-ifm");
@@ -1181,5 +1181,21 @@ fn api_call_of_a_cluster_row_sends_if_match_as_the_agents_entity_tag() {
     );
     let e = profile::parse(&node_argv(&words), &no_env).err().unwrap();
     assert!(e.contains("is a cluster-authority route"), "{e}");
+    // PRESERVE: a node row's If-Match stays the bare generation its handler compares (`system.trust.update`)
+    let Command::Call(c) = parse_argv(&node_argv(&[
+        "api",
+        "call",
+        "system.trust.update",
+        "--file",
+        "/t.json",
+        "--if-match",
+        "7",
+    ]))
+    .unwrap()
+    .command
+    else {
+        panic!("not an api call")
+    };
+    assert_eq!(c.if_match_tag().as_deref(), Some("\"7\""));
     let _ = std::fs::remove_dir_all(d);
 }
