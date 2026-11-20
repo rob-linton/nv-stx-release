@@ -32,7 +32,7 @@ pub(crate) const OP_INGRESS_GROUP_GET: &str = "metadata.ingress_group.get";
 /// The one path parameter the read takes.
 pub(crate) const PARAM_INGRESS_GROUP_ID: &str = "ingress_group_id";
 
-fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+pub(super) fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id)
         .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
         .unwrap_or(DispatchResponse {
@@ -44,7 +44,7 @@ fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 }
 
 /// The origin as the kernel's mint takes it.
-fn origin_ref(origin: &Origin) -> DispatchOriginRef<'_> {
+pub(super) fn origin_ref(origin: &Origin) -> DispatchOriginRef<'_> {
     match origin {
         Origin::Host => DispatchOriginRef::Host,
         Origin::Provider { code, provider, .. } => DispatchOriginRef::Provider {
