@@ -30,8 +30,8 @@
 
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
-    GuardedTxn, IngressGroupKey, MdError, MetadataAuthority, MetadataScope, PrincipalKey,
-    RoleBindingKey, ScopePurpose, TxnMode, TxnOptions,
+    GuardedTxn, IngressGroupKey, IngressWriteFacts, MdError, MetadataAuthority, MetadataScope,
+    PrincipalKey, RoleBindingKey, ScopePurpose, TxnMode, TxnOptions,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::ingress_group::{IngressGroup, ingress_group_key};
@@ -117,12 +117,9 @@ pub struct IngressGroupWritten {
     pub audit_event_id: [u8; 16],
 }
 
-/// Whether `p` is still the principal the grant was decided on: the system home's row of that principal, `Active`, at
-/// the grant's state generation (the 0x04 guard).
-fn principal_stands(p: Option<&PrincipalRecord>, scope: &MetadataScope) -> bool {
-    let Some(f) = scope.ingress_write() else {
-        return false;
-    };
+/// Whether `p` is still the principal the grant `f` was decided on: the system home's row of that principal, `Active`,
+/// at the grant's state generation (the 0x04 guard). Shared with the TimePolicy change (`time_state`, XO ruling M1).
+pub(crate) fn principal_stands(p: Option<&PrincipalRecord>, f: &IngressWriteFacts) -> bool {
     p.is_some_and(|p| {
         p.principal_id.as_slice() == f.principal.as_bytes().as_slice()
             && p.home_tenant_id.is_empty()
@@ -131,12 +128,10 @@ fn principal_stands(p: Option<&PrincipalRecord>, scope: &MetadataScope) -> bool 
     })
 }
 
-/// Whether `b` (at record revision `revision`) is still the binding the grant was decided on: that binding, `Active`,
-/// the principal's own, System-scoped, at the revision read (nv-stx7's binding lock).
-fn binding_stands(b: Option<(&RoleBinding, u64)>, scope: &MetadataScope) -> bool {
-    let Some(f) = scope.ingress_write() else {
-        return false;
-    };
+/// Whether `b` (at record revision `revision`) is still the binding the grant `f` was decided on: that binding,
+/// `Active`, the principal's own, System-scoped, at the revision read (nv-stx7's binding lock). Shared with the
+/// TimePolicy change (`time_state`, XO ruling M1).
+pub(crate) fn binding_stands(b: Option<(&RoleBinding, u64)>, f: &IngressWriteFacts) -> bool {
     b.is_some_and(|(b, revision)| {
         revision == f.binding_revision
             && b.binding_id.as_slice() == f.binding.as_bytes().as_slice()
@@ -149,6 +144,53 @@ fn binding_stands(b: Option<(&RoleBinding, u64)>, scope: &MetadataScope) -> bool
                 BindingScopeKind::try_from(s.kind).ok() == Some(BindingScopeKind::System)
             })
     })
+}
+
+/// Steps 1 and 2 of [`write_ingress_group`] inside the caller's open transaction `txn`: the System allow `facts` was
+/// decided on, re-read and re-checked before anything is written. The principal's system-home `0x04` and the deciding
+/// System `0x06` are each read FOR UPDATE (so a disable or revoke committing after these reads conflicts with the
+/// caller's commit, `MD_CONFLICT`, instead of passing unseen) and must still stand as decided ([`principal_stands`],
+/// [`binding_stands`]). Shared by every write whose grant carries a System allow's facts: the ingress-group write and
+/// (S3.6 slice 2) the tenant user create (`write` names it in the log line). Writes nothing.
+///
+/// # Errors
+/// - `AUZ_POLICY_CHANGED`: the principal or the binding no longer stands as decided.
+/// - The store's failure class, and `MD_SCOPE_VIOLATION` when the transaction's scope does not admit the two keys.
+pub(crate) async fn recheck_system_allow<T: GuardedTxn>(
+    txn: &mut T,
+    facts: &IngressWriteFacts,
+    write: &'static str,
+) -> Result<(), MdError> {
+    // (1) SEAM-14 INV-AUZ-30: (the 0x04 guard) the principal as decided, locked: a disable since the evaluation writes
+    // nothing, and one after this read conflicts with the commit
+    let principal = txn
+        .get_for_update::<PrincipalRecord>(&PrincipalKey {
+            home: None,
+            principal: facts.principal,
+        })
+        .await?;
+    if !principal_stands(principal.as_ref().map(|v| &v.record), facts) {
+        tracing::info!(
+            write,
+            "System allow re-check: the principal moved since its evaluation; refused"
+        );
+        return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
+    }
+    // (2) SEAM-14 INV-AUZ-30: (nv-stx7's binding lock: a revoke bumps the row, never the principal's generation) the
+    // granting binding as decided, locked
+    let binding = txn
+        .get_for_update::<RoleBinding>(&RoleBindingKey {
+            binding: facts.binding,
+        })
+        .await?;
+    if !binding_stands(binding.as_ref().map(|v| (&v.record, v.revision)), facts) {
+        tracing::info!(
+            write,
+            "System allow re-check: the granting binding changed since its evaluation; refused"
+        );
+        return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
+    }
+    Ok(())
 }
 
 /// Steps 1-5 of [`write_ingress_group`] inside the caller's open transaction `txn` (module docs). `audit` builds the
@@ -169,31 +211,8 @@ where
     let facts = *req.scope.ingress_write().ok_or_else(violation)?;
     // SEAM-03 INV-MD-02: (ruling (A)) the audit rows go under the system's AdminAudit scope, joined to this transaction
     txn.join_admin_audit(req.audit)?;
-    // (1) SEAM-14 INV-AUZ-30: (the 0x04 guard) the principal as decided, locked: a disable since the evaluation writes
-    // nothing, and one after this read conflicts with the commit
-    let principal = txn
-        .get_for_update::<PrincipalRecord>(&PrincipalKey {
-            home: None,
-            principal: facts.principal,
-        })
-        .await?;
-    if !principal_stands(principal.as_ref().map(|v| &v.record), req.scope) {
-        tracing::info!("ingress group write: the principal moved since its evaluation; refused");
-        return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
-    }
-    // (2) SEAM-14 INV-AUZ-30: (nv-stx7's binding lock: a revoke bumps the row, never the principal's generation) the
-    // granting binding as decided, locked
-    let binding = txn
-        .get_for_update::<RoleBinding>(&RoleBindingKey {
-            binding: facts.binding,
-        })
-        .await?;
-    if !binding_stands(binding.as_ref().map(|v| (&v.record, v.revision)), req.scope) {
-        tracing::info!(
-            "ingress group write: the granting binding changed since its evaluation; refused"
-        );
-        return Err(NvStxError::builder(auz::AUZ_POLICY_CHANGED).build());
-    }
+    // (1), (2) SEAM-14 INV-AUZ-30: the principal and the granting binding as decided, both locked
+    recheck_system_allow(txn, &facts, "ingress group write").await?;
     // (3) SEAM-03 INV-MD-16: (ruling (D)) compare-and-put on the record revision, inside the locking read
     let key = IngressGroupKey { group: req.group };
     let current = txn.get_for_update::<IngressGroup>(&key).await?;

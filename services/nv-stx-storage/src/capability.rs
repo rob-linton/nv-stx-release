@@ -56,6 +56,17 @@ impl Held {
     }
 }
 
+/// What a native fail-stop does to storage (S0.9 task 5, CT-FFI-10): one audit line, then the process exits with the
+/// dedicated status and systemd restarts the unit (`Restart=on-failure`; the status is not in
+/// `RestartPreventExitStatus=`, and the unit's StartLimit leaves it failed after a restart storm).
+// SEAM-10 INV-FFI-08: quarantine without quiescence proof is released only by process exit and driver cleanup, so the
+// product recovers by a supervised restart, never by an operator or an in-process re-init.
+#[cfg(feature = "provider-cp-015")]
+pub(crate) const ON_FAIL_STOP: nv_stx_cp_015_nvidia_transport::discovery::FailStopPolicy =
+    nv_stx_cp_015_nvidia_transport::discovery::FailStopPolicy::ExitProcess(
+        nv_stx_cp_015_nvidia_transport::discovery::FAIL_STOP_EXIT_STATUS,
+    );
+
 /// The held answer of CP-015's discovery, computed once at start for this node in `mode` with storage's configuration
 /// `cfg` (module docs).
 #[cfg(feature = "provider-cp-015")]
@@ -68,7 +79,7 @@ pub(crate) fn at_activation(
     let mode = cp015_mode(mode);
     let Some(selected) = cfg.shim_release else {
         // no shim selected: the definite absent answer; the admitted-native document is never read
-        return Arc::new(held_of(discovery::activate(None, node, mode)));
+        return Arc::new(held_of(discovery::activate(None, node, mode, ON_FAIL_STOP)));
     };
     let root = std::path::Path::new(nv_stx_mgmt_api::service_upgrade::NATIVE_DEPS_ROOT)
         .join(nv_stx_config::admitted_native::SHIM_NAME);
@@ -89,7 +100,12 @@ pub(crate) fn at_activation(
         mode,
         &root,
     ) {
-        Ok(src) => Arc::new(held_of(discovery::activate(Some(&src), node, mode))),
+        Ok(src) => Arc::new(held_of(discovery::activate(
+            Some(&src),
+            node,
+            mode,
+            ON_FAIL_STOP,
+        ))),
         Err(reason) => {
             tracing::warn!(
                 reason,

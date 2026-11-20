@@ -86,8 +86,9 @@ use nv_stx_metadata::records::binding_settings::{
     check_output_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
-    decode_cluster_membership, encode_cluster_membership, released_record,
+    ClusterMembership, MemberState, PendingStep, check_own_change, check_release,
+    cluster_membership_key, decode_cluster_membership, encode_cluster_membership, released_record,
+    with_pending_bucket,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
@@ -2295,6 +2296,99 @@ pub(crate) fn cluster_membership_apply(
     Ok((revision, v))
 }
 
+/// q162 C (C1): what [`TikvAuthority::add_pending_bucket`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingAddOutcome {
+    /// Committed: the bucket is listed on the writer's own entry, the record at `revision`.
+    Added {
+        /// The record's new revision.
+        revision: u64,
+    },
+    /// The bucket was already listed (or the entry already has `pending_all`): nothing written.
+    Listed,
+    /// Committed: the list was full, so the entry's `pending_all` is set and its list cleared, the record at
+    /// `revision`.
+    AllPending {
+        /// The record's new revision.
+        revision: u64,
+    },
+    /// The record is absent or not at the expected revision: nothing written (the caller re-reads).
+    Changed,
+}
+
+/// q162 C (C1, pure; the rule [`TikvAuthority::add_pending_bucket`] runs over the record it read locked, and test
+/// stand-ins run over theirs): `stored` (the record and its revision) with `bucket` added to `writer`'s own pending
+/// list ([`with_pending_bucket`]), only at revision `expected`. Answers the outcome and the record to write at
+/// `expected + 1` (`None`: nothing written).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` when the step is refused (a floor below 3, no own entry, an entry without the windowless flag
+/// or not in an own state, a zero bucket) or the result breaks the own-entry rule; `MD_VALUE_MALFORMED` at revision
+/// overflow. Nothing is written on any of them.
+pub fn pending_bucket_step(
+    stored: Option<(&ClusterMembership, u64)>,
+    writer: &[u8; 16],
+    bucket: &[u8; 16],
+    expected: u64,
+) -> Result<(PendingAddOutcome, Option<ClusterMembership>), MdError> {
+    let Some((old, rev)) = stored else {
+        return Ok((PendingAddOutcome::Changed, None));
+    };
+    // SEAM-03 INV-MD-16: written only over the revision its writer read
+    if rev != expected {
+        return Ok((PendingAddOutcome::Changed, None));
+    }
+    let revision = rev.checked_add(1).ok_or_else(malformed)?;
+    let (outcome, new) = match with_pending_bucket(old, writer, bucket) {
+        PendingStep::Unchanged => return Ok((PendingAddOutcome::Listed, None)),
+        PendingStep::Refused => {
+            return Err(MdCodecError::ScopeViolation(
+                "a pending bucket added other than to the writer's own windowless entry at floor 3",
+            )
+            .into());
+        }
+        PendingStep::Added(new) => (PendingAddOutcome::Added { revision }, new),
+        PendingStep::Overflow(new) => (PendingAddOutcome::AllPending { revision }, new),
+    };
+    // M8: the add is an own-entry change, never another member's
+    check_own_change(Some(old), &new, writer)?;
+    Ok((outcome, Some(new)))
+}
+
+/// q162 C (C1): the byte half of [`TikvAuthority::add_pending_bucket`] over the `stored` value at `key`
+/// ([`pending_bucket_step`]), the new value encoded and read back through the reader's checks.
+///
+/// # Errors
+/// As [`pending_bucket_step`]; `MD_VALUE_MALFORMED` for a stored record that does not decode (never overwritten).
+pub(crate) fn pending_bucket_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    writer: &[u8; 16],
+    bucket: &[u8; 16],
+    expected: u64,
+) -> Result<(PendingAddOutcome, Option<Vec<u8>>), MdError> {
+    let current = stored
+        .map(|v| decode_cluster_membership(key, v))
+        .transpose()?;
+    let (outcome, new) = pending_bucket_step(
+        current.as_ref().map(|(r, rev)| (r, *rev)),
+        writer,
+        bucket,
+        expected,
+    )?;
+    let (
+        Some(new),
+        PendingAddOutcome::Added { revision } | PendingAddOutcome::AllPending { revision },
+    ) = (new, outcome)
+    else {
+        return Ok((outcome, None));
+    };
+    let v = encode_cluster_membership(key, &new, revision)?;
+    // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
+    decode_cluster_membership(key, &v)?;
+    Ok((outcome, Some(v)))
+}
+
 /// The infrastructure audit head as a product membership write read it locked ([`product_membership_apply`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeadRead<'a> {
@@ -2517,6 +2611,9 @@ pub struct TikvAuthority {
 #[derive(Debug)]
 pub(crate) struct MemberFence {
     node: [u8; 16],
+    /// S6.23 MAJOR-B: this process's instance ID (`TikvAuthority::bind_member_instance`), the only instance a
+    /// HeldKeyMarker `0x1D` it writes may name; unset: every marker write refused.
+    instance: OnceLock<[u8; 16]>,
     fresh_ms: u64,
     renewed_ts: AtomicU64,
     logged: std::sync::atomic::AtomicBool,
@@ -3523,6 +3620,69 @@ impl TikvAuthority {
         }
     }
 
+    /// q162 C (C1): adds `bucket` to `writer`'s OWN pending bucket list in the ClusterMembership record, in ONE
+    /// pessimistic transaction that reads the record locked and writes it at the next revision only if it is at
+    /// `expected` ([`pending_bucket_apply`]): insert only, kept sorted, no other entry, no cluster-wide field and no lease
+    /// row touched; past the cap the entry's `pending_all` is set instead. Nothing in production calls it yet (C2: a
+    /// windowless node, before the first one-sync ack in a bucket it does not list).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` (no own windowless entry at floor 3, a zero bucket), `MD_VALUE_MALFORMED` (a stored record
+    /// that does not decode, never overwritten), the metadata store's (the outcome may be unknown: an over-listing,
+    /// which is safe). Nothing is written on a refusal or on [`PendingAddOutcome::Changed`].
+    pub async fn add_pending_bucket(
+        &self,
+        writer: nv_stx_types::id::NodeId,
+        bucket: BucketId,
+        expected: u64,
+    ) -> Result<PendingAddOutcome, MdError> {
+        let rkey = cluster_membership_key()?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let stored = match txn.get_for_update(rkey.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        let (outcome, value) = match pending_bucket_apply(
+            &rkey,
+            stored.as_deref(),
+            writer.as_bytes(),
+            bucket.as_bytes(),
+            expected,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let Some(value) = value else {
+            let _ = txn.rollback().await;
+            return Ok(outcome);
+        };
+        if let Err(e) = txn.put(rkey, value).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        match txn.commit().await {
+            Ok(_) => Ok(outcome),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
+    }
+
     /// (S6.23 M6a, the return of a released node): acquires `node`'s MemberLease row over the fence its release
     /// wrote ([`nv_stx_metadata::records::member_lease::rejoin_step`]: the next generation, unfenced), only while the
     /// node's ClusterMembership entry is Fenced (a release committed; else [`MemberLeaseCas::Fenced`], nothing written).
@@ -3700,10 +3860,22 @@ impl TikvAuthority {
     pub fn install_member_fence(&self, node: nv_stx_types::id::NodeId, fresh_ms: u64) {
         let _ = self.member_fence.set(MemberFence {
             node: *node.as_bytes(),
+            instance: OnceLock::new(),
             fresh_ms,
             renewed_ts: AtomicU64::new(0),
             logged: std::sync::atomic::AtomicBool::new(false),
         });
+    }
+
+    /// (S6.23 MAJOR-B, H2 ruled (A)): binds this process's instance ID (its MemberLease `instance`) to the installed
+    /// membership fence, once: a HeldKeyMarker `0x1D` this authority commits must name exactly the fence's node and this
+    /// instance ([`crate::held_marker::marker_only`]). Answers whether `instance` is the bound one: `false` with no fence
+    /// installed, or when another instance was bound first (nothing changes).
+    pub fn bind_member_instance(&self, instance: [u8; 16]) -> bool {
+        let Some(f) = self.member_fence.get() else {
+            return false;
+        };
+        *f.instance.get_or_init(|| instance) == instance
     }
 
     /// (S6.23, XO design B): whether [`Self::install_member_fence`] ran (this process is a member's, so its start replay
@@ -4308,7 +4480,24 @@ impl TikvAuthority {
     /// authority not built by [`TikvAuthority::connect`].
     #[must_use]
     pub fn meta_health_reader(&self) -> Option<crate::meta_health::MetaHealthReader> {
-        self.meta_health.clone()
+        let reader = self.meta_health.clone()?;
+        // OQ-D0-17 (B) slice 3, pilot HIGH-2: the roll call's cluster roll lease goes through this authority's own TiKV
+        // client, its transactions in this broker's active set; outside a runtime there is none, and a hold then
+        // fails closed
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => Some(
+                reader.with_lease(std::sync::Arc::new(
+                    crate::meta_roll_lease::TikvRollLease::new(self.client.clone(), rt)
+                        .with_gc(self.gc.clone()),
+                )),
+            ),
+            Err(_) => {
+                tracing::warn!(
+                    "cp019: no runtime to drive the cluster roll lease; every roll hold is refused"
+                );
+                Some(reader)
+            }
+        }
     }
 
     fn txn_options(one_pc: bool) -> TransactionOptions {
@@ -4803,6 +4992,50 @@ impl TikvTxn<'_> {
                 false
             }
         }
+    }
+
+    /// (S6.23 MAJOR-B): whether this `HeldKeyMarker` transaction's write set is markers of this process only
+    /// ([`crate::held_marker::marker_only`]), decided from the buffered writes before `apply` takes them.
+    fn held_marker_set(&self) -> Result<usize, &'static str> {
+        use crate::held_marker::{MarkerWrite, marker_only};
+        if !self.absent.is_empty() || !self.lease_rows.is_empty() {
+            return Err("guard keys or lease rows in the transaction");
+        }
+        let (Some(t), Some(n)) = (self.scope.tenant_id(), self.scope.namespace_id()) else {
+            return Err("no namespace scope");
+        };
+        let fence = self.owner.member_fence.get();
+        let writes = self.buf.muts.iter().map(|m| MarkerWrite {
+            key: &m.key,
+            put: match &m.op {
+                Op::Put { body, .. } => Some(body.as_slice()),
+                Op::Delete => None,
+            },
+        });
+        marker_only(
+            writes,
+            (*t.as_bytes(), *n.as_bytes()),
+            fence.map(|f| f.node),
+            fence.and_then(|f| f.instance.get().copied()),
+        )
+    }
+
+    /// (S6.23 MAJOR-B; nv-stx5's yes, item 2): whether a commit the membership fence refused (`e`) is a HeldKeyMarker
+    /// write of this process's own markers (`decided`, [`Self::held_marker_set`]): the narrow exemption, so a released
+    /// process writes its markers BEFORE its rejoin. Logged at INFO when admitted.
+    fn fenced_markers(e: &MdError, decided: Option<usize>) -> bool {
+        if e.code() != md::MD_INSTANCE_FENCED {
+            return false;
+        }
+        let Some(markers) = decided else {
+            return false;
+        };
+        tracing::info!(
+            markers,
+            "S6.23 MAJOR-B: this released node's commit is its own HeldKeyMarker rows; admitted through its \
+             membership fence"
+        );
+        true
     }
 
     /// (S5.8 slice 2) Whether `R` is built, gated and decoded under the joined audit scope: a T2 audit family, once a
@@ -6117,6 +6350,24 @@ impl GuardedTxn for TikvTxn<'_> {
         let withdraw_only = fence_write_set(self.owner.member_fence.get().is_some(), || {
             self.withdraw_only_set()
         });
+        // S6.23 MAJOR-B (nv-stx5's yes of 18 November 2026, item 2): a HeldKeyMarker scope commits only markers naming
+        // this process's node and instance, fenced or not; that set alone passes the fence (below)
+        let held_markers =
+            if self.scope.purpose() == nv_stx_metadata::authority::ScopePurpose::HeldKeyMarker {
+                match self.held_marker_set() {
+                    Ok(n) => Some(n),
+                    Err(why) => {
+                        tracing::warn!(
+                            why,
+                            "S6.23 MAJOR-B: a HeldKeyMarker write set is refused; nothing written"
+                        );
+                        let e = NvStxError::builder(md::MD_SCOPE_VIOLATION).build();
+                        return Err(self.abort(e).await);
+                    }
+                }
+            } else {
+                None
+            };
         let t = Instant::now();
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
@@ -6134,6 +6385,7 @@ impl GuardedTxn for TikvTxn<'_> {
                 )
                 .await
             && !Self::fenced_withdrawal(&e, withdraw_only)
+            && !Self::fenced_markers(&e, held_markers)
         {
             return Err(self.abort(e).await);
         }

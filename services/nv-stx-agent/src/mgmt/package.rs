@@ -301,6 +301,9 @@ pub(crate) struct PackageHost {
     /// OQ-D0-17 (B) slice 1 (`roll_safety`): the CP-019 broker client (`storage.broker.local`) the third-party-runtime
     /// roll's quorum gate reads PD's view through. Unset (a test's store): no view can be read, so every roll is refused.
     broker: std::sync::OnceLock<Arc<dyn super::search::BrokerClient>>,
+    /// Held by a metadata member roll's job for its whole run and by `meta_roll::reconcile_left_scheduler` while it
+    /// reads and acts: the reconcile never resumes a store a roll is draining.
+    pub(crate) roll_guard: Mutex<()>,
     inner: Mutex<Inner>,
 }
 
@@ -1080,6 +1083,7 @@ impl PackageHost {
             preset_dropins: std::sync::OnceLock::new(),
             card_facts: std::sync::OnceLock::new(),
             broker: std::sync::OnceLock::new(),
+            roll_guard: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -4803,6 +4807,7 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
 
 /// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
 /// OQ-D0-17 (B) slice 1: the quorum gate of a third-party-runtime (TiKV/PD) member roll.
+pub(crate) mod meta_roll;
 pub(crate) mod roll_safety;
 pub(crate) mod service_upgrades;
 /// EX-D0-04: `GET /v1/system/plugin-packages/staged/{artifact_digest}`, the staged artifact's configuration descriptor.

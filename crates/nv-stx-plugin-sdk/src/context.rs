@@ -17,7 +17,7 @@ use crate::host::{
 macro_rules! config_methods {
     () => {
         /// The binding's validated settings as canonical JSON (RFC 8785, JCS), or `{}` for a configless package.
-        /// Parse them with the JSON crate of your choice; a typed form arrives with the SDK's `#[config]`.
+        /// Read them typed with [`Self::config`].
         pub fn config_json(&self) -> &str {
             self.config.json()
         }
@@ -25,6 +25,15 @@ macro_rules! config_methods {
         /// SHA-256 of [`Self::config_json`]'s bytes: the `config_digest` the broker's receipts carry.
         pub fn config_digest(&self) -> [u8; 32] {
             self.config.digest()
+        }
+
+        /// (WP-D1-08 task 2, slice C2) The binding's settings as the `#[config]` struct `T`, read from
+        /// [`Self::config_json`] and checked against the constraints `T`'s schema states.
+        ///
+        /// # Errors
+        /// The field and the constraint it broke; never the value.
+        pub fn config<T: crate::Config>(&self) -> Result<T, crate::ConfigError> {
+            T::from_config_json(self.config_json())
         }
     };
 }
@@ -86,10 +95,11 @@ macro_rules! host_methods {
             host::state_compare_exchange(key, expected, value)
         }
 
-        /// The key of the operation this invocation gates (WP-D2-02 slice 5): the 16 bytes of its SEAM-20
-        /// `ReconcileRef` ID, or `None` when the host sent none (and on a context built with `::new`). It is a
-        /// reconcile key, never a deduplication key: the parts of one upload share it, so state stored under it
-        /// collects what one operation's hooks saw. It is scoped to this binding: it names only this binding's state.
+        /// The key of the operation this invocation gates (WP-D2-02 slice 5): 16 bytes naming it (on storage's gated
+        /// requests, S3.8: the request's ID, which its `put.admit` and `object.pre-publish` share), or `None` when the
+        /// host sent none (and on a context built with `::new`). It is a reconcile key, never a deduplication key, so
+        /// state stored under it collects what one operation's hooks saw: storage keeps that key as the request's
+        /// context (SEAM-16 §3.11), dropped when the request's last hook ends. It is scoped to this binding.
         pub fn correlation_key(&self) -> Option<BindingKey> {
             host::correlation_key(self.correlation)
         }
@@ -333,6 +343,8 @@ pub struct WindowContext<'a> {
     offset: u64,
     eos: bool,
     bytes: &'a [u8],
+    /// (S3.8 slice 8) The binding's settings, as every gate's context carries them.
+    config: Arc<BindingSettings>,
 }
 
 impl<'a> WindowContext<'a> {
@@ -352,6 +364,7 @@ impl<'a> WindowContext<'a> {
             offset,
             eos,
             bytes,
+            config: candidate.config.clone(),
         }
     }
 
@@ -369,6 +382,7 @@ impl<'a> WindowContext<'a> {
             offset: window.offset,
             eos: window.eos,
             bytes,
+            config: rt_config::current(),
         }
     }
 
@@ -411,6 +425,8 @@ impl<'a> WindowContext<'a> {
     pub fn bytes(&self) -> &'a [u8] {
         self.bytes
     }
+
+    config_methods!();
 }
 
 /// What a `multipart.part-ready` gate sees of one UploadPart (SEAM-16 §3.9 0x0004, WP-D2-03 task 3): the upload's

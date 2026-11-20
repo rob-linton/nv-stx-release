@@ -362,6 +362,9 @@ pub(crate) struct BenchAck {
     /// storage node, before any PUT is served; S6.23 M9-1: also at a product start whose ClusterMembership record
     /// names this node. Unset (one storage node, or an undeclared product start): every lease check passes.
     lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
+    /// S6.23 MAJOR-B: this process's held carriers after a release (`super::held_keys`): the per-key write gate and
+    /// the own-key not-found check.
+    pub(crate) held: Arc<super::held_keys::HeldKeys>,
     /// SKEW-STALE-READ: a windowless (product) process's read gate and settled check ([`Self::set_windowless`]);
     /// unset on a bed (every node keeps a window), where reads are never gated on it.
     windowless: std::sync::OnceLock<Arc<super::membership::Windowless>>,
@@ -1300,6 +1303,16 @@ impl BenchAck {
         self.windowless.get().is_none_or(|w| w.gate.clear())
     }
 
+    /// q162 C: [`Self::peers_clear`] narrowed to `bucket`: always when no gate is set, else the gate serves it (Clear,
+    /// or Listed with `bucket` not listed by another member).
+    pub(crate) fn peers_clear_for(&self, bucket: BucketId) -> bool {
+        self.peers_clear()
+            || self
+                .windowless
+                .get()
+                .is_some_and(|w| w.gate.serves(bucket.as_bytes()))
+    }
+
     /// SKEW-STALE-READ: this windowless process's gate and settled check, once set.
     pub(crate) fn windowless(&self) -> Option<Arc<super::membership::Windowless>> {
         self.windowless.get().cloned()
@@ -1311,8 +1324,8 @@ impl BenchAck {
         let _ = self.lease.set(lease);
     }
 
-    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it; the stamp gate
-    /// and the second pass read it in every build).
+    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it). Every build: the
+    /// start's second pass, the stamp gate and the held keys read it (a product start sets it too, M9-1).
     pub(crate) fn lease(&self) -> Option<Arc<super::writer_lease::WriterLease>> {
         self.lease.get().cloned()
     }
@@ -2025,9 +2038,10 @@ impl BenchAck {
         match meta_read(method, body) {
             // option (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
             Some(_) if self.replay_pending() => false,
-            // SKEW-STALE-READ: another member may hold one-sync acks no window lists (or this node's membership is not
-            // judged yet): refused as the replay's (retryable), never a stale answer
-            Some(_) if !self.peers_clear() => false,
+            // SKEW-STALE-READ: another member may hold one-sync acks no window lists in this bucket (q162 C: a listed
+            // bucket, or any while the gate is Blocked or this node's membership is not judged yet): refused as the
+            // replay's (retryable), never a stale answer
+            Some(r) if !self.peers_clear_for(r.bucket()) => false,
             Some(r) => {
                 let bound = bound.min(READ_BARRIER);
                 // S6.25 (q77): this node's pending publications of the keys the read names, never the whole bucket
@@ -2585,9 +2599,10 @@ pub(crate) fn cross_node_barrier_within(
     // S6.29-P4d: a multi-holder product node that should keep a window and has none never passes. SKEW-STALE-READ
     // (pilot review HIGH-1): a windowless product node's peer gate: while another member may hold one-sync acks no
     // window lists (or this node's membership is not judged), every Dispatch barrier refuses (a read, a DELETE, a
-    // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's. Either alone refuses
-    // (XO ruling 19 Nov: the stricter of the two)
-    if ack.windowless_refuses() || !ack.peers_clear() {
+    // Complete, a conditional PUT, a DeleteBucket, a lock change), retryable as the bed's window's; q162 C: only for a
+    // bucket another member lists while the gate is Listed. Either alone refuses (XO ruling 19 Nov: the stricter of the
+    // two)
+    if ack.windowless_refuses() || !ack.peers_clear_for(bucket) {
         return false;
     }
     ack.window
@@ -3160,7 +3175,9 @@ pub(crate) fn publish_replayed(
     rt: &tokio::runtime::Handle,
     job: &Job,
 ) -> Result<Published, NvStxError> {
-    match settle_with(publisher, rt, job, SETTLE_BUDGET, settle_pause, true)? {
+    // S6.23 MAJOR-B: a replayed publication resolves its key, so it deletes the key's HeldKeyMarker in its commit
+    // (alarm: as main's replay publication, `true`)
+    match settle_held(publisher, rt, job, SETTLE_BUDGET, settle_pause, true, true)? {
         Settled::Committed => Ok(Published::Committed),
         Settled::Superseded => Ok(Published::Superseded),
         Settled::Unordered => Ok(Published::Unordered),
@@ -3341,6 +3358,20 @@ fn settle_with(
     pause: impl Fn(u32) -> Duration,
     alarm: bool,
 ) -> Result<Settled, NvStxError> {
+    settle_held(publisher, rt, job, budget, pause, alarm, false)
+}
+
+/// [`settle_with`]; `held_marker`: the publication also deletes the key's HeldKeyMarker `0x1D` (S6.23 MAJOR-B, a
+/// restart replay's publication: `PublishRequest::held_marker`).
+fn settle_held(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    budget: Duration,
+    pause: impl Fn(u32) -> Duration,
+    alarm: bool,
+    held_marker: bool,
+) -> Result<Settled, NvStxError> {
     use nv_stx_object_io::pipeline::engine::PutCondition;
     use nv_stx_object_io::pipeline::reconcile::MarkerState;
     // last writer wins (small-put-parity-replay.md §3): evaluated as G3 on the head the publication locks, so an older
@@ -3390,7 +3421,10 @@ fn settle_with(
         // the PUT's own deadline is spent once a stall outlasts it (it has answered): each attempt gets a fresh one (a
         // replayed publication's bound), or the store would refuse every transaction after the outage (MD_DEADLINE)
         let deadline = super::bench_replay::deadline();
-        let req = publish_request(job, &guarded);
+        let req = PublishRequest {
+            held_marker,
+            ..publish_request(job, &guarded)
+        };
         // q87 MP2b: a Complete publishes by order over its pinned root; whatever its fate, its marker committed
         if let Some(c) = &job.complete {
             match complete_job(publisher, rt, job, c) {
@@ -3891,6 +3925,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // Rob q125: a copied PUT is never answered early (`PutExec::early_eligible`); its copies go with it regardless
         copies: job.ready.copies(),
         release: None,
+        // S6.23 MAJOR-B: set by a restart replay's publication only (`publish_replayed`)
+        held_marker: false,
     }
 }
 
