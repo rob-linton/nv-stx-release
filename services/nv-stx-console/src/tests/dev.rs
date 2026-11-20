@@ -3053,6 +3053,19 @@ fn dev_bundles_export_refuses_a_planted_canary_and_a_bundle_not_captured() {
             .unwrap();
         assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
         assert_eq!(journal(), before, "an export writes nothing");
+
+        // S2.13 M1 (XO: MAJOR, secrets): the detail scans a stored document too. Seq 4 is a capture as a pre-fix
+        // console stored it, unscanned, with the token in a label: GET answers it captured with its digest but no
+        // `document`, never echoing the value; the clean seq 3 keeps its document (ALLOW)
+        let (st, body) = ask(get(&format!("{bundles}/4"), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["state"].clone()), (200, "captured".into()), "{body}");
+        assert!(val(&body).get("document").is_none(), "{body}");
+        assert!(!body.contains(&admin), "the detail echoes the planted token: {body}");
+        let (st, body) = ask(get(&format!("{bundles}/3"), Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let mut text = String::new();
+        super::channel::jcs_oracle(&val(&body)["document"], &mut text);
+        assert_eq!(text, clean_text, "{body}");
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
