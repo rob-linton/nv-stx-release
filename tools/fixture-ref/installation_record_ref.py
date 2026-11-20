@@ -63,7 +63,8 @@ script uses as accepted (or as the unregistered refusal) is asserted present (or
 
 Lines:
   accept <label> <state-code> <bytes>
-  refuse <label> <class> <bytes>      class: Malformed (not nvstx-dcbor-v1), UnknownKey, Rule
+  refuse <label> <class> <bytes>      class: Malformed (not nvstx-dcbor-v1), UnknownKey, Rule, PluginState,
+                                      UnknownInstance
   refuse-version <label> <payload_version> <bytes>   refused as UnknownPayloadVersion (SEAM-19 §5)
   accept-v2 <label> <state-code> <bytes>    decoded as payload_version 2
   refuse-v2 <label> <class> <bytes>         refused as payload_version 2 (class: DesiredShape, UnknownKey, Rule)
@@ -172,7 +173,14 @@ REFUSE_VALUES = [
     ("floor-0", "Rule", rec(REVOKED, {7: 0})),
     ("generation-0", "Rule", rec(ACTIVE, {4: 0})),
     ("generation-2-53", "Rule", rec(ACTIVE, {4: 1 << 53})),
-    ("instance-cp-099", "Rule", rec(ACTIVE, {2: "cp-099"})),
+    # field row 43r3: a well-formed record naming a provider in the instance grammar ^[a-z0-9][a-z0-9-]{0,31}$ outside
+    # the compiled list (a newer core's) is UnknownInstance, its own class a reader may skip; with any other defect it
+    # keeps that defect's class, and a name outside the grammar stays Rule
+    ("instance-cp-099", "UnknownInstance", rec(ACTIVE, {2: "cp-099"})),
+    ("instance-unknown-artifact-31-bytes", "Rule", rec(ACTIVE, {2: "cp-099", 3: ART[:31]})),
+    ("instance-unknown-generation-0", "Rule", rec(ACTIVE, {2: "cp-099", 4: 0})),
+    ("instance-unknown-installed", "PluginState", rec(INSTALLED, {2: "cp-099"})),
+    ("instance-uppercase", "Rule", rec(ACTIVE, {2: "CP-099"})),
     ("instance-path", "Rule", rec(ACTIVE, {2: "../x"})),
     ("instance-as-bstr", "Rule", rec(ACTIVE, {2: b"cp-020"})),
     ("artifact-31-bytes", "Rule", rec(ACTIVE, {3: ART[:31]})),

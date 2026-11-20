@@ -308,6 +308,13 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     ),
     row("*", "/dev/v1/sessions/*/bundles", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/bundles/*", DEV_SESSION, false),
+    // S2.13 EX-D1-15: the export answers a captured document, so it is not a read
+    row(
+        "POST",
+        "/dev/v1/sessions/*/bundles/*/export",
+        DEV_SESSION,
+        false,
+    ),
     row(
         "*",
         "/dev/v1/sessions/*/core-bootstraps",
@@ -625,6 +632,12 @@ mod tests {
         ("POST", "/dev/v1/sessions/ds_x/bundles", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/bundles", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/bundles/1", DEV_SESSION, false),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/bundles/1/export",
+            DEV_SESSION,
+            false,
+        ),
         (
             "POST",
             "/dev/v1/sessions/ds_x/core-bootstraps",

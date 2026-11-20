@@ -4,7 +4,7 @@
   "x-nv-stx-seam": "SEAM-17",
   "x-nv-stx-seam-version": "1.0",
   "title": "nv-stx reproduction bundle document nv-stx.repro-bundle.v1 (SEAM-17 §3.18.6; OD-MGT-22 (a): MGT owns it)",
-  "description": "The document a PDK console captures for POST /dev/v1/sessions/{session_id}/bundles in an active session (S2.13 PR-4 slice 1): each bundle card's dev.bundles.capture contribution at its pinned development epoch, plus the console's own artifact and fault records. Built from typed values only (IDs, digests, counters, bounded printable-ASCII card facts and state words): no principal, token, key, password, fault selector or free-form card text (SEAM-18 CT-TEL-04). Every u64 is a decimal string, since a JSON number is a double. bundle_digest is sha256: and the lowercase hex SHA-256 of the document's RFC 8785 JCS text, which is at most 48 KiB (XO ruling OQ5: inline only, no export yet). Labelled crash_consistent (no real quiescing yet). Empty by construction in this slice: fixtures, grants (q78 retired grants), traces; workload, outcome and each card's storage are null. bundle_id is the bundle's seq within session_id (no BundleId ID kind in v1, OQ3 default). Every object is closed.",
+  "description": "The document a PDK console captures for POST /dev/v1/sessions/{session_id}/bundles in an active session (S2.13 PR-4 slice 1): each bundle card's dev.bundles.capture contribution at its pinned development epoch, plus the console's own artifact and fault records. Built from typed values only (IDs, digests, counters, bounded printable-ASCII card facts and state words): no principal, token, key, password, fault selector or free-form card text (SEAM-18 CT-TEL-04). Every u64 is a decimal string, since a JSON number is a double. bundle_digest is sha256: and the lowercase hex SHA-256 of the document's RFC 8785 JCS text, which is at most 48 KiB (XO ruling OQ5: inline only, no export yet). Labelled crash_consistent (no real quiescing yet). S2.13 EX-D1-10/-14 (additive, optional members, so a document captured before them still validates): each card's console device labels, seeds (each armed fault's trigger seed), workload and fixtures (the create request's optional caller values, else null and []), signature_bypass, dev_limitations and restore (unsupported_feature: restore is not built). Still empty or null, by construction: grants (q78 retired grants); traces (the console keeps no D/traces record); each card's storage (neither the console's registry nor the card's contribution carries the storage attachment or its label, OQ4); outcome (no run outcome is linked). POST /dev/v1/sessions/{session_id}/bundles/{seq}/export answers the document's exact JCS bytes only after the CT-TEL-04 canary scan. bundle_id is the bundle's seq within session_id (no BundleId ID kind in v1, OQ3 default). Every object is closed.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -36,8 +36,69 @@
       "type": "array",
       "items": { "$ref": "#/$defs/config_generation" }
     },
-    "fixtures": { "type": "array", "maxItems": 0 },
-    "workload": { "description": "Needs runner records; null in this slice.", "type": "null" },
+    "fixtures": {
+      "description": "The create request's fixtures (S2.13 EX-D1-10), in the order given; [] when it named none.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "digest"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9._-]{1,64}$" },
+          "digest": { "$ref": "#/$defs/digest" }
+        }
+      }
+    },
+    "workload": {
+      "description": "The create request's workload order and seed (S2.13 EX-D1-10), supplied by the caller or its runner; null when it named none.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["order", "seed"],
+          "properties": {
+            "order": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "type": "string", "pattern": "^[a-z0-9._-]+/[a-z0-9._-]+$", "maxLength": 128 } },
+            "seed": { "$ref": "#/$defs/u64" }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
+    "seeds": {
+      "description": "Optional (S2.13 EX-D1-10): the trigger seed of each fault a card reported armed at capture whose D/faults definition is a probability trigger. The workload's seed is workload.seed.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node_id", "fault_seq", "seed"],
+        "properties": {
+          "node_id": { "$ref": "#/$defs/node_id" },
+          "fault_seq": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+          "seed": { "$ref": "#/$defs/u64" }
+        }
+      }
+    },
+    "signature_bypass": {
+      "description": "Optional (S2.13 EX-D1-14): the bundle's signature-bypass state. Every development artifact is unsigned and unverified (SEAM-23 §3.20.1), the same words as each artifact's signature_status and provenance_status.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["signature_status", "provenance_status"],
+      "properties": {
+        "signature_status": { "const": "not_required_development" },
+        "provenance_status": { "const": "unverified" }
+      }
+    },
+    "dev_limitations": {
+      "description": "Optional (S2.13 EX-D1-14): the capture's limitations in SEAM-01 §3.20's registered dev_limitations vocabulary (schemas/evidence/run-record.v1.schema.json): always development-mode, unsigned-development and crash-consistency-only; single-card when the bundle has one card.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["development-mode", "unsigned-development", "crash-consistency-only", "single-card"] }
+    },
+    "restore": {
+      "description": "Optional (S2.13): whether this bundle can be restored. Restore is not built: unsupported_feature (the restore route answers ERR_FEATURE_PLANNED).",
+      "enum": ["unsupported_feature"]
+    },
     "faults": {
       "description": "The session's faults armed on each card at capture, with the console's D/faults definition when it still holds the record.",
       "type": "array",
@@ -45,7 +106,7 @@
     },
     "development_epochs": { "type": "array", "items": { "$ref": "#/$defs/development_epoch" } },
     "grants": { "description": "Retired by q78.", "type": "array", "maxItems": 0 },
-    "traces": { "type": "array", "maxItems": 0 },
+    "traces": { "description": "Trace references; [] because the console keeps no D/traces record for a session (the trace query is a planned route).", "type": "array", "maxItems": 0 },
     "capture_classification": {
       "type": "object",
       "additionalProperties": false,
@@ -74,6 +135,13 @@
       "required": ["node_id", "loaded_core", "core_generation", "platform", "storage"],
       "properties": {
         "node_id": { "$ref": "#/$defs/node_id" },
+        "labels": {
+          "description": "Optional (S2.13 EX-D1-10): the card's console device labels (SEAM-23 §3.15.1 selection labels, at most 32) at capture; {} when it has none.",
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": { "pattern": "^[a-z0-9._/-]{1,63}$" },
+          "additionalProperties": { "type": "string", "pattern": "^[A-Za-z0-9._-]{0,63}$" }
+        },
         "loaded_core": { "description": "The loaded core's measured digest; null while the card does not know it.", "oneOf": [{ "$ref": "#/$defs/digest" }, { "type": "null" }] },
         "core_generation": { "$ref": "#/$defs/u64" },
         "platform": {
@@ -93,7 +161,7 @@
             "bom_digest": { "$ref": "#/$defs/digest" }
           }
         },
-        "storage": { "description": "The storage attachment and its qualification label (OQ4: its source is open); null in this slice.", "type": "null" }
+        "storage": { "description": "The storage attachment and its qualification label. null: neither the console's registry nor the card's dev.bundles.capture contribution carries it (OQ4: its source is open), so the console does not invent one.", "type": "null" }
       }
     },
     "artifact": {

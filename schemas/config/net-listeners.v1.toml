@@ -24,7 +24,7 @@ x-nv-stx-seam-version = "1.0"
 # - `socket_mode` (unix rows only, §3.3.1): absent unless §3.3.1 states the mode, or, for a row §3.3.1 does not list
 #   yet, SEAM-19 §3.9's `/run/nv-stx/` entry citing the row (CT-NET-05 holds either); the unix Binder refuses `None`.
 # - `tls_policy`: tls.s3 | tls.mgmt | tls.console | tls.service | tls.kms | tls.quic (§3.6).
-# - `preauth`: s3 | mgmt | service-mtls | kms | local | telemetry (§3.7).
+# - `preauth`: s3 | mgmt | service-mtls | kms | local | telemetry | probe (§3.7).
 # - `enabled_when`: host-enabled | role-assigned:<SEAM-11 role> | provider-installed:<cp-NNN> | profile-selected:<name>
 #   | assignment-installed | role-service-installed | reserved.
 
@@ -66,6 +66,21 @@ tls_policy = "tls.s3"
 preauth = "s3"
 # §3.3 also needs the lb role and an Active endpoint; CP-021 is the condition the bed lb checks (WP-D0-16 P5-3d-0)
 enabled_when = "provider-installed:cp-021"
+
+[[listener]]
+id = 0x0012
+name = "lb.readiness"
+# S5.8 slice 4 (WP-D4-08 task 2): the per-pool readiness endpoint HAProxy probes (§3.11.1), separate from public S3
+service = "lb"
+plane = "management"
+transport = "tcp-tls"
+alpn = ["http/1.1"]
+default_port = 7444
+# svc-mtls-v1 (§3.6): TLS 1.3 only, mutual; the client is the SEAM-13 `frontend` readiness identity (INV-ID-48)
+tls_policy = "tls.service"
+preauth = "probe"
+# §3.3: the lb role assigned; the listener reports not ready until the lb is ready
+enabled_when = "role-assigned:ingress"
 
 [[listener]]
 id = 0x0013

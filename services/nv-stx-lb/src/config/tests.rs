@@ -2454,3 +2454,79 @@ fn s117_authz_is_refused_without_cp018_linked() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
     assert!(parse_mapped(&file(values("no-authz-ok"), ROLE)).is_ok());
 }
+
+/// S5.8 slice 4: `[readiness]` with `[net.management]` (and an optional `net.listeners.lb_readiness.port`).
+fn with_readiness(mut v: Value) -> Value {
+    v["net"]["management"] = json!({ "interface": "oob_net0", "address": "192.0.2.10" });
+    v["readiness"] = json!({ "pool": "p_5be0c1", "member": "m_a1" });
+    v
+}
+
+/// S5.8 slice 4: a product build takes `[readiness]` with its Management binding (default port 7444, or the override);
+/// each half alone, a bad token, a bad address or port 0 is refused.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn a_production_build_takes_readiness_with_its_management_binding() {
+    // PRESERVE: absent, nothing is bound
+    let c = parse_mapped(&file(values("rdy-none"), ROLE)).expect("valid");
+    assert_eq!(c.readiness, None);
+    let c = parse_mapped(&file(with_readiness(values("rdy-ok")), ROLE)).expect("valid");
+    let r = c.readiness.expect("readiness");
+    assert_eq!(r.management.plane, NetworkPlane::Management);
+    assert_eq!(r.management.interface.as_str(), "oob_net0");
+    assert_eq!(r.listener.listener, LB_READINESS);
+    assert_eq!(r.listener.port, Some(LB_READINESS_DEFAULT_PORT));
+    assert_eq!((r.pool.as_str(), r.member.as_str()), ("p_5be0c1", "m_a1"));
+    let mut v = with_readiness(values("rdy-port"));
+    v["net"]["listeners"]["lb_readiness"] = json!({ "port": 17444 });
+    let c = parse_mapped(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.readiness.expect("readiness").listener.port, Some(17444));
+    // DENY: one rule each
+    type Break = fn(&mut Value);
+    let cases: [(&str, Break); 7] = [
+        ("net.management", |v| {
+            v["net"].as_object_mut().expect("net").remove("management");
+        }),
+        ("net.management", |v| {
+            v.as_object_mut().expect("values").remove("readiness");
+        }),
+        ("readiness.pool", |v| {
+            v["readiness"]["pool"] = json!("P_UPPER")
+        }),
+        ("readiness.member", |v| v["readiness"]["member"] = json!("")),
+        ("net.management.address", |v| {
+            v["net"]["management"]["address"] = json!("oob")
+        }),
+        ("net.listeners.lb_readiness.port", |v| {
+            v["net"]["listeners"]["lb_readiness"] = json!({ "port": 0 })
+        }),
+        ("net.management.interface", |v| {
+            v["net"]["management"]["interface"] = json!("")
+        }),
+    ];
+    for (key, break_it) in cases {
+        let mut v = with_readiness(values("rdy-deny"));
+        break_it(&mut v);
+        match refused(v) {
+            LbConfigError::Field { key: k, .. } => assert_eq!(k, key),
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    // a port override alone is refused too
+    let mut v = values("rdy-port-alone");
+    v["net"]["listeners"]["lb_readiness"] = json!({ "port": 7444 });
+    match refused(v) {
+        LbConfigError::Field { key, .. } => assert_eq!(key, "net.listeners.lb_readiness.port"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// S5.8 slice 4: a bed build refuses `[readiness]` (no frontend plane to verify a probe under).
+#[cfg(feature = "bed-file-identity")]
+#[test]
+fn the_bed_build_refuses_readiness() {
+    match refused(with_readiness(values("rdy-bed"))) {
+        LbConfigError::Field { key, .. } => assert_eq!(key, "readiness"),
+        other => panic!("{other:?}"),
+    }
+}
