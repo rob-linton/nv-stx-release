@@ -4067,46 +4067,101 @@ fn mint_access_key_id(rng: &SystemRandom) -> Option<String> {
     Some(s)
 }
 
-/// S1.14 task 3, after admission: mints the principal, its credential, the access key ID, the 30-byte secret and the
-/// `CommitId`, runs `create` (CP-019's `create_principal` in the product) and answers `PrincipalDone`.
+/// (S3.6 slice 2) Everything one principal create draws before anything is written: the principal, its credential,
+/// the `CommitId`, the creation time, the access key ID and the 30-byte secret. Shared by the S3 CreatePrincipal
+/// ([`create_principal_with`]) and the management `POST /v1/tenants/{tenant_id}/users`
+/// (`scc_metadata::tenant_user`), so the identifiers and the secret are drawn in one place. No `Debug`: the secret and
+/// the access key ID are never rendered (SEAM-07 INV-S3-39, SEAM-14 INV-AUZ-42).
+pub(crate) struct PrincipalMaterial {
+    pub(crate) principal: nv_stx_types::id::PrincipalId,
+    pub(crate) credential: nv_stx_types::id::CredentialId,
+    pub(crate) commit_id: nv_stx_types::id::CommitId,
+    pub(crate) created_at_ms: u64,
+    pub(crate) access_key_id: String,
+    /// Wiped on drop.
+    pub(crate) secret: zeroize::Zeroizing<[u8; SECRET_LEN]>,
+}
+
+impl PrincipalMaterial {
+    /// CP-019's request of this material under `scope`.
+    pub(crate) fn request<'a>(&'a self, scope: &'a MetadataScope) -> CreatePrincipalRequest<'a> {
+        CreatePrincipalRequest {
+            scope,
+            principal: self.principal,
+            credential: self.credential,
+            access_key_id: &self.access_key_id,
+            secret: &self.secret,
+            created_at_ms: self.created_at_ms,
+            commit_id: self.commit_id,
+        }
+    }
+}
+
+/// Why [`mint_principal_material`] drew nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaterialRefused {
+    /// The entropy or the random source failed.
+    Internal,
+    /// No creation time could be read.
+    TimeUntrusted,
+}
+
+/// (S3.6 slice 2) Draws a principal create's identifiers and secret ([`PrincipalMaterial`]), at `created_at_ms`.
 ///
 /// SEAM-02 INV-DM-03: every identifier is storage-minted (L4: `ids::mint::<Storage, …>`, the pilot kinds of
 /// `STORAGE_PILOT_ISSUED` for the principal and credential), never taken from the request, which names none.
-pub(crate) fn create_principal_with(
-    md_scope: &MetadataScope,
-    stamp: crate::stamp::StampClock,
-    create: impl FnOnce(&CreatePrincipalRequest<'_>) -> Result<CreatedPrincipal, NvStxError>,
-) -> proto::ResponseEnvelope {
+///
+/// # Errors
+/// [`MaterialRefused::Internal`] when an ID or the secret cannot be drawn; [`MaterialRefused::TimeUntrusted`] without a
+/// creation time. Nothing is drawn that a refusal would leave behind.
+pub(crate) fn mint_principal_material(
+    created_at_ms: Option<u64>,
+) -> Result<PrincipalMaterial, MaterialRefused> {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
-    // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for
-    // CreateTenantPrincipal only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026)
+    // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for a tenant
+    // principal's create only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026; S3.6 slice 2 shares
+    // it, never a second call site)
     let (Ok(principal), Ok(credential), Ok(commit_id)) = (
         ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
         ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new()),
         ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
     ) else {
-        return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        return Err(MaterialRefused::Internal);
     };
     // P3b-2 S2: the record's creation time is informational (no decision reads it); no stamp, nothing is created
-    let Some(created_at_ms) = stamp.unix_ms() else {
-        return time_untrusted();
-    };
+    let created_at_ms = created_at_ms.ok_or(MaterialRefused::TimeUntrusted)?;
     let rng = SystemRandom::new();
     // SEAM-14 INV-AUZ-42: the secret comes from the OS CSPRNG alone, held wiped-on-drop; an RNG failure creates nothing
     let mut secret = zeroize::Zeroizing::new([0u8; SECRET_LEN]);
     let Some(access_key_id) = mint_access_key_id(&rng).filter(|_| rng.fill(&mut *secret).is_ok())
     else {
-        return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        return Err(MaterialRefused::Internal);
     };
-    let req = CreatePrincipalRequest {
-        scope: md_scope,
+    Ok(PrincipalMaterial {
         principal,
         credential,
-        access_key_id: &access_key_id,
-        secret: &secret,
-        created_at_ms,
         commit_id,
+        created_at_ms,
+        access_key_id,
+        secret,
+    })
+}
+
+/// S1.14 task 3, after admission: mints the principal, its credential, the access key ID, the 30-byte secret and the
+/// `CommitId` ([`mint_principal_material`]), runs `create` (CP-019's `create_principal` in the product) and answers
+/// `PrincipalDone`.
+pub(crate) fn create_principal_with(
+    md_scope: &MetadataScope,
+    stamp: crate::stamp::StampClock,
+    create: impl FnOnce(&CreatePrincipalRequest<'_>) -> Result<CreatedPrincipal, NvStxError>,
+) -> proto::ResponseEnvelope {
+    let m = match mint_principal_material(stamp.unix_ms()) {
+        Ok(m) => m,
+        Err(MaterialRefused::Internal) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+        Err(MaterialRefused::TimeUntrusted) => return time_untrusted(),
     };
+    let commit_id = m.commit_id;
+    let req = m.request(md_scope);
     match create(&req) {
         Ok(created) => {
             // SEAM-07 INV-S3-39: the secret and the access key ID are never logged; the principal is not a secret
@@ -4115,8 +4170,8 @@ pub(crate) fn create_principal_with(
                 outcome: Some(px::Outcome {
                     kind: Some(px::outcome::Kind::Principal(px::PrincipalDone {
                         principal_id: created.principal.as_bytes().to_vec(),
-                        access_key_id: access_key_id.into_bytes(),
-                        secret: secret.to_vec(),
+                        access_key_id: m.access_key_id.as_bytes().to_vec(),
+                        secret: m.secret.to_vec(),
                         commit_id: commit_id.as_bytes().to_vec(),
                     })),
                 }),

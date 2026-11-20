@@ -424,3 +424,109 @@ fn s36u_the_s3_create_principal_path_still_passes_the_gate() {
     let out = block_on(create_principal(&mem, &sealer(), &req(&s, 0x95))).unwrap();
     assert_eq!(out.credential, credential());
 }
+
+/// ALLOW (the brief's "the credential resolves"): CP-019's own `LookupCredential` over the rows the tenant user create
+/// wrote derives the new key through its namespace's endpoint, with the mirror's facts (a local user homed in the
+/// path's tenant, active) and the secret it sealed. DENY: through another tenant's endpoint the same key is unknown,
+/// exactly as an invented key there.
+#[test]
+fn s36u_the_created_credential_resolves_through_its_namespaces_endpoint_only() {
+    use crate::lb_adapter::{AdapterPorts, LbAdapter};
+    use crate::test_doubles::{FixtureParts, LbAdapterFixture, MemPolicyStore};
+    use nv_stx_auth::s3cred::date_start_ms;
+    use nv_stx_metadata::lb_adapter::{LookupCredential, MembershipFact, wire};
+    use nv_stx_types::generation::EndpointGeneration;
+    use nv_stx_types::id::{EndpointId, NodeId};
+    use nv_stx_types::{ServiceInstanceRef, ServiceRole};
+
+    const DATE: [u8; 8] = *b"20261103";
+    let mem = Mem::gated();
+    plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
+    let s = user_scope(T_A, NS, 0x91);
+    create(&mem, &s, 0x91, &idem(1, 0xD1)).unwrap();
+    let (a, b) = (ns_of(T_A, NS), ns_of(T_B, NS));
+    let lb_node = NodeId::from_bytes([0x4C; 16]).unwrap();
+    let fx = LbAdapterFixture::for_test(FixtureParts {
+        endpoints: vec![
+            (
+                EndpointId::from_bytes([0x45; 16]).unwrap(),
+                EndpointGeneration::new(1).unwrap(),
+                a,
+            ),
+            (
+                EndpointId::from_bytes([0x46; 16]).unwrap(),
+                EndpointGeneration::new(1).unwrap(),
+                b,
+            ),
+        ],
+        assignments: vec![(lb_node, a), (lb_node, b)],
+        credentials: vec![],
+        now_ms: date_start_ms(DATE).unwrap() + 3_600_000,
+        ring_key: Zeroizing::new(RING_KEY),
+        principal_mirrors: vec![],
+        principal_facts: vec![],
+        tenant_mirrors: vec![],
+        namespace_owners: vec![],
+        namespace_authorities: vec![],
+        token_root: vec![],
+        token_root_active: None,
+        cluster: ClusterId::from_bytes([0xC1; 16]).unwrap(),
+        holders: vec![],
+    })
+    .unwrap();
+    let mut store = MemPolicyStore::default();
+    for (k, v) in mem.snapshot() {
+        store.insert(k, v);
+    }
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: &fx,
+        assignments: &fx,
+        store,
+        guards: &fx,
+        opener: &fx,
+        clock: &fx,
+        ring: &fx,
+        holders: &fx,
+        cluster: fx.cluster(),
+    });
+    let peer = ServiceInstanceRef {
+        node: lb_node,
+        role: ServiceRole::Lb,
+    };
+    let request = |e: u8, akid: &str| {
+        wire::encode_lookup_credential(&LookupCredential {
+            endpoint: EndpointId::from_bytes([e; 16]).unwrap(),
+            endpoint_generation: EndpointGeneration::new(1).unwrap(),
+            access_key_id: akid.as_bytes().to_vec(),
+            date: DATE,
+            region: "us-east-1".to_string(),
+        })
+        .unwrap()
+    };
+    let bytes = block_on(adapter.lookup_credential(&peer, &request(0x45, AKID))).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &a.namespace).unwrap();
+    assert_eq!(
+        (
+            ans.principal,
+            ans.principal_kind,
+            ans.principal_home,
+            ans.membership
+        ),
+        (
+            principal(),
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(a.tenant),
+            MembershipFact::Active
+        )
+    );
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*nv_stx_auth::s3cred::sigv4_signing_key(&SECRET, DATE, "us-east-1")
+    );
+    let foreign = block_on(adapter.lookup_credential(&peer, &request(0x46, AKID))).unwrap_err();
+    let invented =
+        block_on(adapter.lookup_credential(&peer, &request(0x46, "NXZZZZZZZZZZZZZZZZZZ")))
+            .unwrap_err();
+    assert_eq!(foreign.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(format!("{foreign:?}"), format!("{invented:?}"));
+}
