@@ -404,6 +404,21 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.buckets.integrity.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice",
+    ),
+    allow(
+        Registry,
+        "namespaces.buckets.integrity.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only (cluster authority); its nv-stxctl command comes in a later slice. \
+         An older release cannot read a bucket with this flag set; clear it before a rollback",
+    ),
+    allow(
+        Registry,
         "namespaces.buckets.plugin_bindings.create",
         ApiCallOnly,
         Some("a later slice"),
