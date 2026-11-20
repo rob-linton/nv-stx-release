@@ -3806,6 +3806,29 @@
         "required": ["installation_id", "generation"],
         "type": "object"
       },
+      "TenantUserCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users (S3.6 slice 2, EN-D2-07, API-B03; SEAM-14 owner ruling of 20 November 2026): the namespace of the path's tenant the new user joins, and initial_s3_credential, which must be true (the user is created with its first S3 key; any other value is 400)",
+        "properties": {
+          "initial_s3_credential": { "enum": [true], "type": "boolean" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id", "initial_s3_credential"],
+        "type": "object"
+      },
+      "TenantUserCreated": {
+        "additionalProperties": false,
+        "description": "The created tenant user and its first S3 credential (S3.6 slice 2, API-B03; SEAM-14 INV-AUZ-42). The secret is returned exactly once: a replay under the same Idempotency-Key answers the same IDs with secret null and secret_status already_delivered, and no secret is stored for replay",
+        "properties": {
+          "access_key_id": { "pattern": "^NX[A-Z2-7]{18}$", "type": "string" },
+          "credential_id": { "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "secret": { "maxLength": 40, "minLength": 40, "type": ["string", "null"] },
+          "secret_status": { "enum": ["already_delivered"], "type": "string" },
+          "user_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["user_id", "credential_id", "access_key_id", "secret"],
+        "type": "object"
+      },
       "TrustPolicyDocument": {
         "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)",
         "type": "object"
@@ -8770,6 +8793,63 @@
           "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/users": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.users.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserCreated" } }
+            },
+            "description": "The user's and credential's IDs, the access key ID and, the first time only, the secret"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Create a tenant user and its first S3 credential in a namespace of the path's tenant (S3.6 slice 2, EN-D2-07; SEAM-14 owner ruling of 20 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.create). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.create through an Active System system.super-admin binding; the tenant administrator's grant is deferred, SEAM-14 line 3043): any other caller, a tenant-home principal and the tenant's root included, is 403. initial_s3_credential must be true (400 otherwise). One CP-019 transaction reads the namespace's own record (another tenant's namespace, an absent one and one that is not active are the concealed 404, nothing written), writes the principal, the credential and its index, the namespace's T1 audit event (auz.principal.created) and the actor's idempotency record. The secret is returned once; a replay answers secret null with secret_status already_delivered. Without a sealing key the request is 503 and nothing is created. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.users.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     }
   },
   "servers": [

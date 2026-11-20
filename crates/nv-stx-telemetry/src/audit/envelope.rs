@@ -306,6 +306,7 @@ const MGT_MEMBER: Shape = Shape {
 const DETAILS: Shape = Shape {
     oneof: true,
     subs: &[
+        (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -432,6 +433,7 @@ fn singular(b: &[u8], shape: &Shape) -> Result<(), AuditCodecError> {
 /// The field number of a `details` member this build defines.
 fn member_number(d: &Details) -> u32 {
     match d {
+        Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
@@ -600,6 +602,15 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
 
 fn id16(b: &[u8]) -> bool {
     b.len() == 16 && b.iter().any(|x| *x != 0)
+}
+
+/// An access key ID's text (SEAM-14 §3.8): `NX` and 18 characters of the RFC 4648 base32 alphabet (`A-Z`, `2-7`).
+fn access_key_id_text(k: &str) -> bool {
+    k.len() == 20
+        && k.starts_with("NX")
+        && k.bytes()
+            .skip(2)
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
 }
 
 /// A recovery key's `key_id` text: `sha256:` and 64 lowercase hex.
@@ -1487,6 +1498,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.new_revision",
             )?;
             ensure(m.created == (m.prior_revision == 0), "details.created")
+        }
+        Details::AuzPrincipalCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S3.6 slice 2) the new principal and its credential by their 16-byte IDs
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            // SEAM-14 INV-AUZ-42: the access key ID only, in its one shape (`NX` + 18 base32); never the secret
+            ensure(
+                access_key_id_text(&m.access_key_id),
+                "details.access_key_id",
+            )
         }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;
