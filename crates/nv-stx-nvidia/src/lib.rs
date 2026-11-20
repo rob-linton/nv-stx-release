@@ -37,6 +37,8 @@ pub use engine::{
     Op, TaskId, check_cuobj,
 };
 pub use ffi::{OwnedBuffer, RegistrableMemory};
+// S0.9 task 5: what a context's fail-stop does (latch, or exit for a supervised restart) and the dedicated status.
+pub use lifecycle::{FAIL_STOP_EXIT_STATUS, FailStopPolicy};
 pub use region::{Access, OwnerTag, RangeRef, Region, check_range};
 
 pub use admit::{

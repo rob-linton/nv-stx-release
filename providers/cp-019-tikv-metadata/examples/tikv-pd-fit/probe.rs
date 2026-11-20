@@ -580,13 +580,87 @@ fn tls_http(addr: SocketAddr, request: &[u8], cfg: Arc<ClientConfig>) -> Option<
     tls_http_why(addr, request, cfg, 4 << 20).ok()
 }
 
+/// [`tls_http_get`] with the reason a request got no 200 (its status line and the start of its answer).
+#[allow(dead_code)]
+pub(crate) fn tls_http_get_why(
+    addr: SocketAddr,
+    path: &str,
+    cfg: Arc<ClientConfig>,
+) -> Result<String, String> {
+    tls_http_why(
+        addr,
+        format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(),
+        cfg,
+        4 << 20,
+    )
+}
+
+/// [`tls_http_post`] with the reason a request got no 200 (its status line and the start of its answer).
+#[allow(dead_code)]
+pub(crate) fn tls_http_post_why(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    cfg: Arc<ClientConfig>,
+) -> Result<String, String> {
+    tls_http_why(
+        addr,
+        format!(
+            "POST {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+        cfg,
+        4 << 20,
+    )
+}
+
+/// [`tls_http_post_why`] that waits up to `read` for the answer instead of [`PROBE_TIMEOUT`]: for a request the server
+/// answers only when its work is done (PD's region split answers when the split shows in its region cache).
+#[allow(dead_code)]
+pub(crate) fn tls_http_post_wait_why(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    cfg: Arc<ClientConfig>,
+    read: Duration,
+) -> Result<String, String> {
+    tls_http_why_read(
+        addr,
+        format!(
+            "POST {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+        cfg,
+        4 << 20,
+        Some(read),
+    )
+}
+
 fn tls_http_why(
     addr: SocketAddr,
     request: &[u8],
     cfg: Arc<ClientConfig>,
     cap: usize,
 ) -> Result<String, String> {
+    tls_http_why_read(addr, request, cfg, cap, None)
+}
+
+/// [`tls_http_why`] with the read timeout `read` when given (else [`PROBE_TIMEOUT`]).
+fn tls_http_why_read(
+    addr: SocketAddr,
+    request: &[u8],
+    cfg: Arc<ClientConfig>,
+    cap: usize,
+    read: Option<Duration>,
+) -> Result<String, String> {
     let (mut sock, mut conn) = open(addr, cfg)?;
+    if let Some(read) = read {
+        let _ = sock.set_read_timeout(Some(read));
+    }
     let mut buf = Vec::new();
     {
         let mut s = rustls::Stream::new(&mut conn, &mut sock);
@@ -613,8 +687,15 @@ fn tls_http_why(
             .next()
             .unwrap_or_default()
             .to_owned();
+        // the start of the answer's body (PD's error text), for the caller's diagnosis
+        let body = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .and_then(|i| buf.get(i + 4..))
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(body.get(..body.len().min(512)).unwrap_or_default());
         format!(
-            "not a whole 200 answer ({} bytes, status line {status:?})",
+            "not a whole 200 answer ({} bytes, status line {status:?}, body {body:?})",
             buf.len()
         )
     })

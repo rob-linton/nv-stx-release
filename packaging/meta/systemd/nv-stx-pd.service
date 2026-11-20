@@ -1,0 +1,59 @@
+# Third-party runtime release (artifact_kind third-party-runtime, the pinned PD v8.5.8):
+# /usr/local/lib/systemd/system/nv-stx-pd.service (SEAM-19 §3.2, §3.5; OQ-D0-17 (B) slice 2).
+# The helper installs the release, digest-checked, only where this node is a PD member (SEAM-19 §3.2 "When PD
+# member"). It is a role unit, not a core unit: it lives beside the other role releases' packaging/, never under
+# packaging/core/, whose systemd/ files all ship in the core-only package (tools/xtask package_core).
+# The §3.5 role-unit sketch with the kms unit's hardening, each comment on its own line because systemd reads "#" only
+# at the start of a line. CPU, memory, LimitMEMLOCK, TasksMax and LimitNOFILE come from the rendered
+# 50-nv-stx-preset.conf drop-in, never from this file. Installed disabled: no [Install], started only through the
+# helper's UnitControl.
+[Unit]
+Description=nv-stx metadata placement driver member (PD, third-party runtime)
+# ordering only: no Requires=/BindsTo= between roles (INV-DEP-23)
+After=nv-stx-agent.service
+# a start that keeps failing stops after 10 starts in 300 s, never an endless 5 s loop
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# the pinned PD sends no sd_notify; its readiness is read from PD itself (/health, the member list)
+Type=simple
+# TiKV and PD share one account (SEAM-19 §3.4)
+User=nvstx-tikv
+Group=nvstx-tikv
+Slice=nvstx-meta.slice
+# The TOML configuration is rendered for the role into its services/ directory (§3.9, §3.10), with data-dir naming the
+# member's data directory; the unit never names a data path on its command line (as nv-stx-tikv.service)
+ExecStart=/var/lib/nv-stx/roles/metadata-pd/active/bin/pd-server --config /var/lib/nv-stx/services/metadata-pd/pd.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+# empty: PD holds no capability; its client and peer listeners (2379, 2380) are unprivileged ports
+CapabilityBoundingSet=
+ProtectSystem=strict
+# its data directory only (§3.9 `pd/`, nvstx-tikv 0700); its keys in /var/lib/nv-stx/keys/tikv are read only. A
+# development card keeps its PD data on the data disk beside the pool root (§3.9 `nv-stx-meta/pd/`, D24): that
+# placement adds its path by its own drop-in, as dev-combined-kms adds the KMS development path
+ReadWritePaths=/var/lib/nv-stx/pd
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+# AF_INET/AF_INET6 for the PD client and peer listeners; AF_UNIX for the journal
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# no core dumps of a role holding metadata keys (§3.5)
+LimitCORE=0
+# under memory pressure the metadata member is reclaimed before the core (tikv-pd-METHOD.md §3.2)
+OOMScoreAdjust=1000
+# IPv4/IPv6 counters for the footprint windows (§3.23, INV-DEP-67)
+IPAccounting=yes

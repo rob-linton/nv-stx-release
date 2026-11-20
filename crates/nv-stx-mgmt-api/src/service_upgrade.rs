@@ -161,18 +161,21 @@ impl ServiceUpgradeView {
             return Err(ServiceViewInconsistent::LifecycleState);
         }
         let kind = self.request.artifact_kind;
-        if !matches!(
+        // OQ-D0-17 (B) slice 3: a third-party-runtime (TiKV or PD member roll) is served too
+        let activated_kind = matches!(
             kind,
-            ArtifactKind::NativeDependency | ArtifactKind::DataService
-        ) {
+            ArtifactKind::DataService | ArtifactKind::ThirdPartyRuntime
+        );
+        if kind != ArtifactKind::NativeDependency && !activated_kind {
             return Err(ServiceViewInconsistent::ArtifactKind);
         }
-        // SEAM-19 INV-DEP-21: installed is a native-dependency's end and activated a data-service's, never swapped
+        // SEAM-19 INV-DEP-21: installed is a native-dependency's end and activated a data-service's or a
+        // third-party-runtime's, never swapped
         match self.state {
             ServiceUpgradeState::Installed if kind != ArtifactKind::NativeDependency => {
                 return Err(ServiceViewInconsistent::StateForKind);
             }
-            ServiceUpgradeState::Activated if kind != ArtifactKind::DataService => {
+            ServiceUpgradeState::Activated if !activated_kind => {
                 return Err(ServiceViewInconsistent::StateForKind);
             }
             _ => {}
@@ -307,6 +310,27 @@ mod tests {
             Err(ServiceViewInconsistent::StateForKind)
         );
         assert!(serde_json::from_value::<ServiceUpgradeView>(view("reverted", json!({}))).is_err());
+    }
+
+    /// OQ-D0-17 (B) slice 3: a third-party-runtime member roll is served with the data-service's states. ALLOW:
+    /// planned, installing and activated. DENY: installed (a roll is never reported as an install), and still a kind
+    /// that is not served (`kms-service`).
+    #[test]
+    fn the_third_party_runtime_view_rules() {
+        let tpr = json!({"artifact_kind": "third-party-runtime", "staged_artifact_digest": DIGEST});
+        for s in ["planned", "installing", "activated"] {
+            let v = view(s, json!({"request": tpr}));
+            assert_eq!(parse(&v).check(), Ok(()), "{s}");
+        }
+        assert_eq!(
+            parse(&view("installed", json!({"request": tpr}))).check(),
+            Err(ServiceViewInconsistent::StateForKind)
+        );
+        let kms = json!({"artifact_kind": "kms-service", "staged_artifact_digest": DIGEST});
+        assert_eq!(
+            parse(&view("planned", json!({"request": kms}))).check(),
+            Err(ServiceViewInconsistent::ArtifactKind)
+        );
     }
 
     /// The data-service view (storage admission, PR2; SEAM-19 INV-DEP-21). ALLOW: planned, installing, activated (no
