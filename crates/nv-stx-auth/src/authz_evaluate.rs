@@ -32,7 +32,7 @@ use core::fmt;
 
 use nv_stx_types::action::ActionId;
 use nv_stx_types::generation::PrincipalStateGeneration;
-use nv_stx_types::id::{ClusterId, NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{ClusterId, CredentialId, NamespaceId, PrincipalId, TenantId};
 use prost::Message as _;
 
 /// The dispatch operation.
@@ -52,6 +52,24 @@ pub struct AuthzEvaluateRequest {
     pub action: String,
     #[prost(message, optional, tag = "4")]
     pub target: Option<AuthzTargetWire>,
+    /// (S4.14) Field 5: the KMS admin op the route will send on an `ALLOW`, asking storage to mint the SEAM-14
+    /// `KmsAdminAssertion` for it. Absent on every route that reaches no KMS.
+    #[prost(message, optional, tag = "5")]
+    pub kms_op: Option<AuthzKmsOp>,
+}
+
+/// `AuthzKmsOp` (S4.14): what the assertion binds that storage cannot read itself.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuthzKmsOp {
+    /// The SEAM-22 §3.19 op code (1..=0xFFFF).
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    /// SHA-256 of the exact `op_body` the route sends (32 bytes).
+    #[prost(bytes = "vec", tag = "2")]
+    pub op_body_digest: Vec<u8>,
+    /// The verified cluster session's `CredentialId` (16 bytes): the assertion's key 3.
+    #[prost(bytes = "vec", tag = "3")]
+    pub session_id: Vec<u8>,
 }
 
 /// `AuthzPrincipal`.
@@ -97,6 +115,10 @@ pub struct AuthzEvaluateResult {
     pub echo: Option<AuthzEvaluateEcho>,
     #[prost(string, tag = "3")]
     pub unavailable_code: String,
+    /// (S4.14) Field 4: the minted `KmsAdminAssertion` (an untagged COSE_Sign1), `ALLOW` only and only when the request
+    /// carried `kms_op`; empty otherwise. Opaque here: never logged, never parsed by the agent.
+    #[prost(bytes = "vec", tag = "4")]
+    pub kms_admin_assertion: Vec<u8>,
 }
 
 /// `AuthzEvaluateEcho`.
@@ -144,7 +166,33 @@ pub struct EvaluateRequest {
     pub tenant: TenantId,
     /// The target chain's namespace, from the matched path.
     pub namespace: NamespaceId,
+    /// (S4.14) The KMS admin op an `ALLOW` must mint an assertion for (field 5); `None` on every other route.
+    pub kms_op: Option<KmsOp>,
 }
+
+/// (S4.14) The KMS admin op of one evaluate (field 5), typed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct KmsOp {
+    /// The SEAM-22 §3.19 op code (non-zero).
+    pub op: u16,
+    /// SHA-256 of the op's exact `op_body`.
+    pub op_digest: [u8; 32],
+    /// The verified cluster session's ID.
+    pub session_id: CredentialId,
+}
+
+impl fmt::Debug for KmsOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // the op only: the session ID is a credential's name and is never printed
+        f.debug_struct("KmsOp")
+            .field("op", &format_args!("{:#06x}", self.op))
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S4.14) The largest `kms_admin_assertion` either side accepts: SEAM-13 `signing::ASSERTION_CAP`, 8 KiB (held equal
+/// by the storage tests; this crate links no `nv-stx-identity`).
+pub const MAX_ASSERTION: usize = 8192;
 
 /// A body the decoder refused (module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +224,11 @@ pub fn encode_request(r: &EvaluateRequest) -> Vec<u8> {
             tenant_id: r.tenant.as_bytes().to_vec(),
             namespace_id: r.namespace.as_bytes().to_vec(),
             system_cluster_id: Vec::new(),
+        }),
+        kms_op: r.kms_op.map(|k| AuthzKmsOp {
+            op: u32::from(k.op),
+            op_body_digest: k.op_digest.to_vec(),
+            session_id: k.session_id.as_bytes().to_vec(),
         }),
     }
     .encode_to_vec()
@@ -215,6 +268,20 @@ fn namespace_request(r: AuthzEvaluateRequest) -> Result<EvaluateRequest, Malform
         action: r.action.parse().map_err(|_| Malformed)?,
         tenant: TenantId::from_bytes(id16(&t.tenant_id)?).map_err(|_| Malformed)?,
         namespace: NamespaceId::from_bytes(id16(&t.namespace_id)?).map_err(|_| Malformed)?,
+        kms_op: r.kms_op.map(|k| decode_kms_op(&k)).transpose()?,
+    })
+}
+
+/// Field 5, whole: a non-zero op that fits a `u16`, a 32-byte digest and a 16-byte, non-zero session ID.
+fn decode_kms_op(k: &AuthzKmsOp) -> Result<KmsOp, Malformed> {
+    let op = u16::try_from(k.op).map_err(|_| Malformed)?;
+    if op == 0 {
+        return Err(Malformed);
+    }
+    Ok(KmsOp {
+        op,
+        op_digest: <[u8; 32]>::try_from(k.op_body_digest.as_slice()).map_err(|_| Malformed)?,
+        session_id: CredentialId::from_bytes(id16(&k.session_id)?).map_err(|_| Malformed)?,
     })
 }
 
@@ -258,6 +325,8 @@ pub fn encode_system_request(r: &SystemEvaluateRequest) -> Vec<u8> {
             namespace_id: Vec::new(),
             system_cluster_id: r.cluster.as_bytes().to_vec(),
         }),
+        // a System target never asks for a KMS admin assertion (S4.14: the namespace key routes only)
+        kms_op: None,
     }
     .encode_to_vec()
 }
@@ -343,9 +412,26 @@ pub enum Answer {
     Unavailable(Unavailable),
 }
 
-/// Storage's result body for `answer` to `request` (echoed whole; `policy_generation` only with `Allow`).
+/// Storage's result body for `answer` to `request` (echoed whole; `policy_generation` only with `Allow`), with no
+/// assertion.
 #[must_use]
 pub fn encode_result(request: &EvaluateRequest, answer: Answer) -> Vec<u8> {
+    encode_result_minted(request, answer, None)
+}
+
+/// (S4.14) [`encode_result`] carrying `assertion` in field 4. The assertion rides only on an `Allow` to a request that
+/// asked for one (`kms_op`); on any other answer, or a request without `kms_op`, it is dropped, so a result never
+/// carries an assertion the decoder would refuse.
+#[must_use]
+pub fn encode_result_minted(
+    request: &EvaluateRequest,
+    answer: Answer,
+    assertion: Option<&[u8]>,
+) -> Vec<u8> {
+    let kms_admin_assertion = match (answer, request.kms_op, assertion) {
+        (Answer::Allow { .. }, Some(_), Some(a)) => a.to_vec(),
+        _ => Vec::new(),
+    };
     let (outcome, policy_generation, unavailable_code) = match answer {
         Answer::Allow { policy_generation } => (
             AuthzEvaluateOutcome::Allow,
@@ -375,15 +461,28 @@ pub fn encode_result(request: &EvaluateRequest, answer: Answer) -> Vec<u8> {
             granting_binding_id: Vec::new(),
         }),
         unavailable_code,
+        kms_admin_assertion,
     }
     .encode_to_vec()
 }
 
 /// A decoded result: the answer and its echo, not yet checked against the request.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Decoded {
     answer: Answer,
     echo: AuthzEvaluateEcho,
+    assertion: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for Decoded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // INV-AUZ-42: the assertion's length only
+        f.debug_struct("Decoded")
+            .field("answer", &self.answer)
+            .field("echo", &self.echo)
+            .field("assertion_len", &self.assertion.as_ref().map(Vec::len))
+            .finish()
+    }
 }
 
 /// The echo did not repeat the request (the agent answers `ERR_INTERNAL`, never an allow).
@@ -411,10 +510,64 @@ impl Decoded {
             && e.action == request.action.as_str()
             && e.tenant_id.as_slice() == request.tenant.as_bytes().as_slice()
             && e.namespace_id.as_slice() == request.namespace.as_bytes().as_slice();
-        if same {
+        // (S4.14) and an assertion only where one was asked: a result that carries one for a request without
+        // `kms_op` is not this request's answer
+        if same && (request.kms_op.is_some() || self.assertion.is_none()) {
             Ok(self.answer)
         } else {
             Err(EchoMismatch)
+        }
+    }
+
+    /// (S4.14) [`Decoded::checked`] for a request that asked for an assertion (`kms_op`): the answer and, with an
+    /// `Allow`, the assertion storage minted. An `Allow` without one is not an answer to this request
+    /// ([`EchoMismatch`]): storage never allows a KMS op without minting (it answers `UNAVAILABLE` instead).
+    ///
+    /// # Errors
+    /// [`EchoMismatch`] on any difference, on a request without `kms_op`, or on an `Allow` without an assertion.
+    pub fn checked_minted(self, request: &EvaluateRequest) -> Result<Minted, EchoMismatch> {
+        if request.kms_op.is_none() {
+            return Err(EchoMismatch);
+        }
+        let assertion = self.assertion.clone();
+        match (self.checked(request)?, assertion) {
+            (Answer::Allow { policy_generation }, Some(a)) => Ok(Minted::Allow {
+                policy_generation,
+                assertion: a,
+            }),
+            (Answer::Allow { .. }, None) => Err(EchoMismatch),
+            (other, _) => Ok(Minted::Other(other)),
+        }
+    }
+}
+
+/// (S4.14) The answer to an evaluate that asked for a KMS assertion.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Minted {
+    /// Allowed, with the assertion storage minted for exactly the request's `kms_op`.
+    Allow {
+        /// The NsPolicy generation read.
+        policy_generation: u64,
+        /// The `KmsAdminAssertion` (COSE_Sign1 bytes), opaque.
+        assertion: Vec<u8>,
+    },
+    /// Any answer but `Allow` (never with an assertion).
+    Other(Answer),
+}
+
+impl fmt::Debug for Minted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // INV-AUZ-42: the assertion's length only, never its bytes
+        match self {
+            Self::Allow {
+                policy_generation,
+                assertion,
+            } => f
+                .debug_struct("Allow")
+                .field("policy_generation", policy_generation)
+                .field("assertion_len", &assertion.len())
+                .finish(),
+            Self::Other(a) => f.debug_tuple("Other").field(a).finish(),
         }
     }
 }
@@ -424,9 +577,17 @@ impl Decoded {
 /// # Errors
 /// [`Malformed`]: not a protobuf `AuthzEvaluateResult`, an unset, unknown or reserved (`DENIED`) outcome, no echo, an
 /// `ALLOW` without a policy generation, a policy generation on any other outcome, an `UNAVAILABLE` without a known
-/// code, or a code on any other outcome.
+/// code, or a code on any other outcome; (S4.14) an assertion above [`MAX_ASSERTION`] or beside any outcome but `ALLOW`.
 pub fn decode_result(body: &[u8]) -> Result<Decoded, Malformed> {
     let r = AuthzEvaluateResult::decode(body).map_err(|_| Malformed)?;
+    // (S4.14) field 4: bounded, and only beside an ALLOW
+    if r.kms_admin_assertion.len() > MAX_ASSERTION {
+        return Err(Malformed);
+    }
+    let assertion = (!r.kms_admin_assertion.is_empty()).then_some(r.kms_admin_assertion);
+    if assertion.is_some() && r.outcome != AuthzEvaluateOutcome::Allow as i32 {
+        return Err(Malformed);
+    }
     let echo = r.echo.ok_or(Malformed)?;
     // (S5.8 slice 1) a System answer never reads as a namespace one
     if !echo.system_cluster_id.is_empty()
@@ -449,7 +610,11 @@ pub fn decode_result(body: &[u8]) -> Result<Decoded, Malformed> {
         }
         _ => return Err(Malformed),
     };
-    Ok(Decoded { answer, echo })
+    Ok(Decoded {
+        answer,
+        echo,
+        assertion,
+    })
 }
 
 /// (S5.8 slice 1, SEAM-14 part I) One answer over the `[System]` target, typed.
@@ -522,6 +687,8 @@ pub fn encode_system_result(request: &SystemEvaluateRequest, answer: SystemAnswe
             granting_binding_id,
         }),
         unavailable_code,
+        // a System decision never carries a KMS admin assertion (S4.14: minted for namespace key routes only)
+        kms_admin_assertion: Vec::new(),
     }
     .encode_to_vec()
 }

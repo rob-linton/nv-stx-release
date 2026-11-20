@@ -45,6 +45,12 @@ fn main() -> ExitCode {
     };
     // nothing sets the flag: the unit stops the process with a signal
     let stop = AtomicBool::new(false);
-    provider::serve_listener(&listener, &cfg, &stop);
+    // S4.14: the cluster key routes' relay client, from the unit's KMS endpoint record and CP-023's own credential
+    // directory; either absent leaves the key routes answering 503
+    let relay: std::sync::Arc<dyn nv_stx_cp_023_admin::kms_admin::KmsRelay> =
+        std::sync::Arc::new(nv_stx_cp_023_admin::kms_admin::MtlsRelay::from_env(|k| {
+            std::env::var(k).ok()
+        }));
+    provider::serve_listener_with(&listener, &cfg, &stop, &relay);
     ExitCode::SUCCESS
 }
