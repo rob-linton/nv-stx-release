@@ -747,3 +747,108 @@ fn a_direct_hinted_batch_issues_no_receipt_before_its_covering_sync() {
     assert_eq!(back.payload, &pb[..]);
     failpoints::disarm(o.pool_id);
 }
+
+/// A second security domain: a batch holding records of both domains is two lane groups.
+const DOMAIN_B: [u8; 16] = [0x5B; 16];
+
+/// One write batch of `records` (id, domain, payload) through `st` under `sc`.
+fn write_batch(
+    st: &XfsStore,
+    sc: &StoreScope,
+    records: &[(u64, [u8; 16], &[u8])],
+) -> Result<Vec<nv_stx_encoded_store::receipt::DurabilityReceipt>, NvStxError> {
+    let rep = Representation {
+        representation_version: 1,
+        chunking: ReprTag {
+            code: CHUNKING_RAW,
+            version: 1,
+        },
+        checksum_code: CHECKSUM_CRC32C_BLOCKED,
+        compression: ReprTag {
+            code: COMPRESSION_NONE,
+            version: 1,
+        },
+        encryption: ReprTag {
+            code: ENCRYPTION_NONE,
+            version: 1,
+        },
+    };
+    let tlvs = [profile_context()];
+    let recs: Vec<_> = records
+        .iter()
+        .map(|(id, domain, p)| nv_stx_encoded_store::store::RecordWrite {
+            record_id: RecordId::from_bytes(test_id(0xB6, *id)).unwrap(),
+            kind: RecordKind::DataChunk,
+            security_domain: SecurityDomainId::from_bytes(*domain).unwrap(),
+            representation: rep,
+            logical_length: p.len() as u64,
+            payload: p,
+            tlvs: &tlvs,
+            staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+        })
+        .collect();
+    block_on(st.write_records(
+        sc,
+        WriteBatch {
+            lane: LaneClass::LargeSequential,
+            media: MediaClass::Nvme,
+            records: &recs,
+            stream: None,
+            io: nv_stx_encoded_store::store::WriteIo::Pool,
+        },
+    ))
+}
+
+/// #3177 review M1: the write path's fd-limit retry is the failing lane group's own, never the whole batch's (a group
+/// already durable is never written twice). Domain A's lane exists (one PUT); then a batch of two groups, A then B,
+/// whose B lane creation meets the fd limit (`pf.lane.create_emfile`). The oracle is the segment files on disk: the
+/// old whole-batch retry, after the relief sealed A's idle lane, wrote A's group again on a second A segment.
+/// - ALLOW (1 hit): the batch succeeds; A's group is written once, on A's first segment, and B's on a fresh lane after
+///   the relief: two segment files in all. Every record reads back.
+/// - DENY (2 hits, B fails again after the relief): the batch fails as the fd-limit internal error (`ERR_INTERNAL`,
+///   never a throttle), the point fired exactly twice, and A's group was still written once: no second A segment and no
+///   B segment.
+#[test]
+fn an_fd_limit_lane_creation_retries_its_own_group_and_never_rewrites_an_earlier_one() {
+    for (tag, hits) in [(0xD8u8, 1u32), (0xD9, 2)] {
+        let o = owner(tag);
+        let pool = Pool::new(&o);
+        let (st, sc) = store_on(&pool, &o);
+        let a = o.security_domain_id;
+        let (p0, p1, p2) = (pattern(40, 4096), pattern(41, 8192), pattern(42, 8192));
+        write_batch(&st, &sc, &[(0, a, &p0)]).unwrap();
+        assert_eq!(segments(&pool, &o), 1, "A's lane");
+        failpoints::arm(o.pool_id, Failpoint::LaneCreateEmfile, hits);
+        let got = write_batch(&st, &sc, &[(1, a, &p1), (2, DOMAIN_B, &p2)]);
+        assert_eq!(
+            failpoints::remaining(o.pool_id, Failpoint::LaneCreateEmfile),
+            0,
+            "{hits}: every armed creation fired"
+        );
+        if hits == 1 {
+            let rs = got.expect("ALLOW: the batch succeeds after one relief");
+            assert_eq!(segments(&pool, &o), 2, "A's group written once; B's lane");
+            assert_ne!(rs[0].locator.segment_id, rs[1].locator.segment_id);
+            for (r, p) in rs.iter().zip([&p1, &p2]) {
+                let mut buf = vec![0u8; p.len()];
+                let back = block_on(st.read_record(
+                    &sc,
+                    ReadRequest {
+                        record_id: r.record_id,
+                        security_domain: r.security_domain,
+                        locator: r.locator,
+                        range: None,
+                    },
+                    &mut buf,
+                ))
+                .unwrap();
+                assert_eq!(back.payload, &p[..]);
+            }
+        } else {
+            let e = got.expect_err("DENY: still at the fd limit after the relief");
+            assert_eq!(e.code(), nv_stx_errors::err::ERR_INTERNAL);
+            assert_eq!(segments(&pool, &o), 1, "A's group written once, no B lane");
+        }
+        failpoints::disarm(o.pool_id);
+    }
+}

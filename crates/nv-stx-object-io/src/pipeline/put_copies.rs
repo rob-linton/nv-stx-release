@@ -1,6 +1,7 @@
 //! Rob q125 (14 November 2026; cargo feature `ec-provisional`): the PUT session's half of a body written as `m + 1`
-//! full copies under an EC layout. Every body the layout does not erasure-code (more than one stripe, a multipart part,
-//! a sealed or stream-lane session, a body under the cell size, fewer pools than `m + 2`) is stored as `m + 1` copies
+//! full copies under an EC layout. Every body the layout does not erasure-code (more records than its publication
+//! holds, a multipart part of at most the inline size, a sealed session the layout does not code, a body under the
+//! cell size, fewer pools than `m + 2`) is stored as `m + 1` copies
 //! on `m + 1` distinct pools, so it survives the loss of `m` pools as a coded stripe does, and is never acknowledged as
 //! one copy. [`PutSession::set_copies`] takes the copy pools before any byte; every gathered batch is then written to
 //! every pool at once, each pool on its own writer threads ([`DynDriveIo`]), the same record (ID, representation,
@@ -63,6 +64,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     ) -> Result<bool, NvStxError> {
         if self.failed {
             return Err(refuse(err::ERR_INTERNAL));
+        }
+        // S4.8 task 3: compression under an EC layout (copies) is not served; refused, never written uncopied
+        if self.codec.is_some() {
+            return Err(refuse(err::ERR_UNSUPPORTED));
         }
         if !self.writes_records() {
             return Ok(false);

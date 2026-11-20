@@ -7,14 +7,18 @@
 //! `dev_runs_submit` add a record to a session; `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record
 //! cancelled. Those records only state what the tooling already did, or what it asks the off-card runner to do: the
 //! console never reaches a card for them, and none builds, captures, bootstraps, runs or performs anything on a card.
+//! The one exception is `dev_bundles_create` in an active session: the console then reads each bundle card's
+//! `dev.bundles.capture` (a read; nothing on the card changes) to capture the bundle.
 //! Four reach a card. `dev_faults_create` and `dev_faults_remove`: the console relays them to the card's
 //! `dev.faults.arm` and `dev.faults.disarm` (SEAM-17 §3.18.5 `D/faults`), arming or disarming a failpoint fault there.
 //! `dev_sessions_reset` and `dev_sessions_reseed`: the console records the session's next workspace generation and,
 //! for an active session, relays `dev.workspace.reset|reseed` to each card the session pinned, which replaces the
 //! session's disposable workspace there and drops every fault the session armed.
 //! `dev_core_bootstraps_record` takes no credential: no key, password or token argument exists. Every other tool is
-//! read-only; `dev_cards_capabilities_show` and `dev_cards_state_show` read one card of the caller's active session,
-//! which the console asks over its channel (`dev.capabilities.get`, `dev.state.snapshot`). No tool may log in, log out, change mode, deliver or reach anything over SSH.
+//! read-only; `dev_cards_capabilities_show`, `dev_cards_state_show` and `dev_cards_dumps_list` read one card of the
+//! caller's active session, which the console asks over its channel (`dev.capabilities.get`, `dev.state.snapshot`,
+//! `dev.dumps.list`). `dev_cards_dumps_list` answers capture metadata only (IDs, sizes, epoch): no tool captures or
+//! fetches a dump, so no core byte reaches the model (S2.11, WP-D1-11 task 7: MCP gets redacted metadata). No tool may log in, log out, change mode, deliver or reach anything over SSH.
 //! Arguments are validated against the tool's schema before anything runs, and the child's argv is built only from
 //! validated, typed fields: an argument can never become an option or a second word of the command line, and no value
 //! the adapter passes can start with `-`.
@@ -407,8 +411,12 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         description: "WRITES. Runs `nv-stxctl console dev bundles create <session_id> --bundle-label <label> \
                       [--bundle-card <nd_…>]… [--bundle-artifact <sha256:…>]… --output json` (POST \
                       /dev/v1/sessions/{session_id}/bundles on the PDK console): RECORDS a reproduction-bundle \
-                      request in one of the caller's development sessions. The bundle stays requested: nothing \
-                      captures it, and the tool touches no card. Without cards it names every card of the session. \
+                      request in one of the caller's development sessions. In a session not yet started the bundle \
+                      stays requested and the tool touches no card. In an active session the console then READS each \
+                      bundle card over its channel (dev.bundles.capture; nothing on the card changes) and answers the \
+                      captured bundle with its nv-stx.repro-bundle.v1 document and bundle_digest; a card that does \
+                      not contribute leaves the bundle failed and its code is the error (a card refusal unchanged, \
+                      CON_CHANNEL_DISCONNECTED or CON_REQUEST_EXPIRED). Without cards it names every card of the session. \
                       Each call records another bundle. Needs a console-authority profile. A card the session did not \
                       pin, or a session not permitted bundles, is permission_denied (exit 4); a session that is not \
                       the caller's, stopped or expired, or an artifact digest the session has not recorded, is \
@@ -708,6 +716,21 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
                       card's code, and a card that does not answer in time is CON_REQUEST_EXPIRED. Needs a \
                       console-authority profile. Read-only.",
         words: &["console", "dev", "sessions", "state"],
+        args: Args::SessionCard,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_cards_dumps_list",
+        description: "Runs `nv-stxctl console dev sessions dumps list <session_id> <card> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/cards/{card}/dumps on the PDK console): the console asks the card, \
+                      over its channel, for the controlled development dumps it holds (dev.dumps.list) and answers \
+                      their metadata only: capture ID, installation ID, provider instance, core size, truncated bytes, \
+                      unreadable segments and development epoch (each number a decimal string), and how many the \
+                      card's bound left out. No core byte is returned: capturing and fetching a dump are not MCP tools. \
+                      The session must be the caller's, active, and pin the card, else not_found (exit 5); a card \
+                      refusal passes through with the card's code, and a card that does not answer in time is \
+                      CON_REQUEST_EXPIRED. Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "sessions", "dumps", "list"],
         args: Args::SessionCard,
         effect: Effect::Read,
     },

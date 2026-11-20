@@ -1,6 +1,11 @@
 //! CT-NET-07 (SEAM-12 §3.10.2-§3.10.3, INV-NET-07, INV-NET-22, INV-NET-27): the renderer's output equals the golden
 //! fixture, which was written by hand from §3.10.2's illustrative rendering (not produced by the renderer); the lint
 //! refuses each forbidden directive and each missing required one; backend names hold no tenant or namespace ID.
+//!
+//! S5.8 slice 5 amended the fixture's `default-server` line by hand (the renderer still never writes it): the
+//! readiness check carries `check-alpn http/1.1`, the group's `crt`, the service-plane `ca-file` and `verify required`
+//! (SEAM-12 INV-NET-10 OD-NET-02, SEAM-13 INV-ID-48). The group's text form in the path, `ig_2vbddnpptvbddnpptvbddnpptv`
+//! for sixteen `0x5b` bytes, was computed apart from the crate's `Display`.
 #![allow(
     clippy::expect_used,
     clippy::panic,
@@ -13,12 +18,18 @@ use std::path::PathBuf;
 use nv_stx_net::endpoint::AliasName;
 use nv_stx_net::haproxy::{
     BackendModel, BackendName, CheckModel, FrontendListener, FrontendModel, LintRule, RenderError,
-    ServerModel, SniRoute, Token, lint, render,
+    ServerModel, SniRoute, Token, lint, readiness_client_pem, render,
 };
 use nv_stx_types::generation::IngressRevision;
+use nv_stx_types::id::IngressGroupId;
 
 const GOLDEN: &str = "schemas/config/fixtures/haproxy/one-endpoint-three-members.cfg";
 const BE: &str = "be_9f1c2a7d44e0b311";
+/// The fixture's group: sixteen `0x5b` bytes.
+const GROUP: [u8; 16] = [0x5b; 16];
+/// The fixture's readiness client certificate path, written out (not built by the function under test).
+const GROUP_PEM: &str =
+    "/var/lib/nv-stx/keys/frontend/ig_2vbddnpptvbddnpptvbddnpptv/readiness-client.pem";
 
 fn golden() -> String {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -58,6 +69,7 @@ fn model() -> FrontendModel {
             ],
         }],
         check: CheckModel {
+            group: IngressGroupId::from_bytes(GROUP).unwrap(),
             pool: Token::new("p_5be0c1").unwrap(),
             port: 7444,
             inter_s: 2,
@@ -204,6 +216,125 @@ fn lint_refuses_each_missing_required_directive() {
         rules(&g.replace("default-server check check-ssl", "default-server check-ssl"))
             .contains(&LintRule::ReadinessCheck)
     );
+}
+
+const CA_FILE: &str = "/var/lib/nv-stx/keys/frontend/trust/service-ca.pem";
+
+/// S5.8 slice 5: the one path builder gives SEAM-19's fixed path for the typed group, and the group's text can put no
+/// separator or dot segment into it, whatever its bytes.
+#[test]
+fn readiness_client_pem_is_the_fixed_path_of_the_typed_group() {
+    let ig = IngressGroupId::from_bytes(GROUP).unwrap();
+    assert_eq!(readiness_client_pem(&ig), GROUP_PEM);
+    for b in [[0x01; 16], [0xff; 16], [0x2e; 16], [0x2f; 16], {
+        let mut b = [0u8; 16];
+        b[15] = 1;
+        b
+    }] {
+        let ig = IngressGroupId::from_bytes(b).unwrap();
+        let p = readiness_client_pem(&ig);
+        let middle = p
+            .strip_prefix("/var/lib/nv-stx/keys/frontend/")
+            .and_then(|r| r.strip_suffix("/readiness-client.pem"))
+            .unwrap_or_else(|| panic!("{p}"));
+        assert_eq!(middle, ig.to_text(), "{p}");
+        assert!(middle.starts_with("ig_") && middle.len() == 29, "{p}");
+        assert!(
+            middle[3..]
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()),
+            "{p}"
+        );
+    }
+}
+
+/// S5.8 slice 5 ALLOW: the rendered readiness check offers ALPN `http/1.1`, presents the group's client certificate,
+/// carries the service-plane CA bundle and requires verification; it never adds `ssl` (no TLS to the S3 port),
+/// `verify none` or `verifyhost`.
+#[test]
+fn the_readiness_check_carries_alpn_client_certificate_and_verification() {
+    let text = render(&model()).unwrap().text;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("default-server"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let toks: Vec<&str> = lines[0].split_whitespace().collect();
+    let after = |k: &str| {
+        toks.iter()
+            .position(|t| *t == k)
+            .map(|i| toks[i + 1])
+            .unwrap_or_else(|| panic!("{k}: {}", lines[0]))
+    };
+    assert!(toks.contains(&"check") && toks.contains(&"check-ssl"));
+    assert_eq!(after("check-alpn"), "http/1.1");
+    assert_eq!(after("crt"), GROUP_PEM);
+    assert_eq!(after("ca-file"), CA_FILE);
+    assert_eq!(after("verify"), "required");
+    assert_eq!(after("port"), "7444");
+    for absent in ["ssl", "verifyhost", "none", "check-sni"] {
+        assert!(!toks.contains(&absent), "{absent}: {}", lines[0]);
+    }
+    assert_eq!(lint(&text), Ok(()));
+}
+
+/// S5.8 slice 5 DENY: the lint refuses a readiness check without `crt`, without `ca-file` or without
+/// `verify required`, and `verify none` anywhere (a default-server, a server override, the global
+/// `ssl-server-verify`). ALLOW: the golden fixture, and a server that carries the TLS keywords itself.
+#[test]
+fn lint_refuses_a_readiness_check_without_mtls_or_verification() {
+    let g = golden();
+    let crt = format!("crt {GROUP_PEM} ");
+    let ca = format!("ca-file {CA_FILE} ");
+    for (what, text) in [
+        ("no crt", g.replacen(&crt, "", 1)),
+        ("no ca-file", g.replacen(&ca, "", 1)),
+        ("no verify", g.replacen("verify required ", "", 1)),
+        (
+            "verify none",
+            g.replacen("verify required", "verify none", 1),
+        ),
+    ] {
+        assert_ne!(text, g, "{what}: the edit applied");
+        let got = rules(&text);
+        assert!(got.contains(&LintRule::CheckTls), "{what}: {got:?}");
+        // one violation per server (three), at the server lines
+        let at: Vec<usize> = lint(&text)
+            .unwrap_err()
+            .into_iter()
+            .filter(|v| v.rule == LintRule::CheckTls)
+            .map(|v| v.line)
+            .collect();
+        assert_eq!(at.len(), 3, "{what}: {at:?}");
+    }
+    assert!(
+        rules(&g.replacen("verify required", "verify none", 1)).contains(&LintRule::VerifyNone)
+    );
+    // a server's own `verify none` overrides the default: refused twice over
+    let own = g.replacen(
+        "weight 100 send-proxy-v2\n",
+        "weight 100 send-proxy-v2 verify none\n",
+        1,
+    );
+    let got = rules(&own);
+    assert!(
+        got.contains(&LintRule::VerifyNone) && got.contains(&LintRule::CheckTls),
+        "{got:?}"
+    );
+    // the global switch, anywhere in the file
+    let global = format!("global\n    ssl-server-verify none\n{g}");
+    assert_eq!(rules(&global), vec![LintRule::VerifyNone]);
+    // ALLOW: the fixture, and the TLS keywords on the server lines instead of the default-server line
+    assert_eq!(lint(&g), Ok(()));
+    let moved = g
+        .replacen(&crt, "", 1)
+        .replacen(&ca, "", 1)
+        .replacen("verify required ", "", 1)
+        .replace(
+            "weight 100 send-proxy-v2\n",
+            &format!("weight 100 send-proxy-v2 {crt}{ca}verify required\n"),
+        );
+    assert_eq!(lint(&moved), Ok(()), "{moved}");
 }
 
 #[test]

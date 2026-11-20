@@ -862,6 +862,12 @@ impl LeftUnpublished {
         *self.counts_mut() = FinalCounts::default();
     }
 
+    /// S6.29-P4a: the buckets noted, leaving them (a product start's lease decides its rejoin from them; its window,
+    /// started after it, takes them).
+    pub(crate) fn noted(&self) -> std::collections::BTreeSet<BucketId> {
+        self.set().clone()
+    }
+
     /// The buckets noted, leaving none.
     pub(crate) fn take(&self) -> std::collections::BTreeSet<BucketId> {
         std::mem::take(&mut *self.set())
@@ -1420,6 +1426,10 @@ pub(crate) fn replay_namespace_quarantining(
     // S6.25 (P): a namespace whose carriers are all current takes no context on the fast path; its feeds learn it
     // once, through the first current carrier's (any context of the namespace queues all its partitions)
     let mut fed = false;
+    // S6.24 slice 3 (XO ruling (B)): the keys of versioned buckets whose older record a writer lock refused in this pass;
+    // their later records are held behind it (records sort by key, then answer), never published over it
+    let mut held_keys: std::collections::HashSet<(BucketId, Vec<u8>)> =
+        std::collections::HashSet::new();
     for ((m, receipt), current) in metas.into_iter().zip(fast) {
         if current {
             out.current = out.current.saturating_add(1);
@@ -1490,6 +1500,7 @@ pub(crate) fn replay_namespace_quarantining(
                 ids,
                 &mut out,
                 &intrinsic,
+                &mut held_keys,
             ) {
                 Ok(()) => break,
                 Err(e) if is_conflict(&e) && wait(attempt) => {
@@ -1634,6 +1645,7 @@ fn replay_one(
     ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
     out: &mut Replayed,
     intrinsic: &std::cell::Cell<bool>,
+    held_keys: &mut std::collections::HashSet<(BucketId, Vec<u8>)>,
 ) -> Result<(), NvStxError> {
     // XO HIGH (M1 on 35393c40c): only a refusal of this record's own content, or a generation conflict proven for its
     // key, marks the failure the record's; every other failure (the store, a guard, an ID draw) is never its own
@@ -1968,6 +1980,24 @@ fn replay_one(
                         quota: port.quota(&job).map_err(|e| step_failed("quota", e))?,
                         ..job
                     };
+                    // SEAM-05 INV-IO-45: S6.24 slice 3 (XO ruling (B)), a versioned key's older record a writer lock
+                    // refused in this pass holds its later ones: left unpublished as it is (marker absent, segments off
+                    // the floor), so a later start publishes them in answer order and none overtakes it
+                    let key_of = (job.put.bucket, job.put.key.as_bytes().to_vec());
+                    if live.versioned.contains(&job.put.bucket) && held_keys.contains(&key_of) {
+                        tracing::warn!(
+                            namespace = %live.scope.namespace,
+                            bucket = ?job.put.bucket,
+                            commit_id = %hex16(job.commit_id.as_bytes()),
+                            "BENCH REPLAY: an answered PUT of a versioned bucket is held behind an older version of its \
+                             key a writer lock refused in this pass; left unpublished (marker absent), a later start \
+                             publishes both in answer order"
+                        );
+                        out.refused = out.refused.saturating_add(1);
+                        port.left_unpublished(job.put.bucket);
+                        port.kept(&job);
+                        return Ok(());
+                    }
                     match port.publish(&job) {
                         Ok(super::bench_ack::Published::Committed) => {}
                         // S6.23 (XO design B): G3 found a newer version, or a later DELETE's order stamp, current: a
@@ -2029,6 +2059,10 @@ fn replay_one(
                             // S6.23 (review M4): the lock holder's DELETE of the key on this node withdraws it with
                             // the DELETE, so a later start never publishes it over that DELETE
                             port.kept(&job);
+                            // S6.24 slice 3: its key's later versions in this pass wait behind it
+                            if live.versioned.contains(&job.put.bucket) {
+                                held_keys.insert(key_of);
+                            }
                             return Ok(());
                         }
                         Err(e) => {

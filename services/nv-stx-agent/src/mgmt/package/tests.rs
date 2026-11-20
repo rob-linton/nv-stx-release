@@ -3515,6 +3515,13 @@ fn a_progress_file_that_proves_nothing_falls_back_to_the_journal() {
         );
         let (s, b) = complete(&h, &admin, &id);
         assert_eq!(s, 202, "{case}: {b}");
+        // the verification the 202 started settles before this host and its directory are dropped, as in every other
+        // completing test: one left running past the test aborted the test process at exit (SIGABRT after `ok`, u197)
+        let v = settled(&h, &admin, &id);
+        assert!(
+            v["state"] == "verified" || v["state"] == "failed",
+            "{case}: {v}"
+        );
     }
 }
 

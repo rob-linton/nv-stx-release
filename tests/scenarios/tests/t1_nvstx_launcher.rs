@@ -10,13 +10,15 @@
 //!   - storage gets exactly `--config <R>/nvstx/storage-config.json` (D9-1a, #566): an effective config of role
 //!     `storage` whose `values` are exactly the `nv-stx.storage-config.v1` bed tree (`pools` = the data dirs,
 //!     `metadata.pd_endpoints`, `runtime_dir`, `identity.files`) sourced from arm.env;
-//!   - empty removes only each data dir's `nv-stx/` pool (SEAM-04 §3.4), never `nvstx/` or MinIO's `minio/` beside
-//!     it, and the arm is ready again;
+//!   - empty removes only each data dir's `nv-stx/` pool (SEAM-04 §3.4) and `nv-stx-spool/` (storage's S1 audit
+//!     spool, its name read from the product), never `nvstx/` or MinIO's `minio/` beside them, and the arm is ready
+//!     again;
 //!   - stop stops lb, then storage; a second stop is a no-op; health fails once stopped;
 //!   - precheck accepts this launcher with lb and storage bed build records (`bed-file-identity`), and its D9 row is
 //!     green with the launcher as it stands.
 //! - **DENY:**
 //!   - a wildcard or public listen is a usage error (2) and nothing starts;
+//!   - empty with a mount's `nv-stx-spool` a symlink or a file is NO DATA (3) and removes nothing;
 //!   - NO DATA (3), and nothing runs: a binary whose sha256 is not its recorded one; a TLS key, lb service key,
 //!     storage service key or metadata key wider than 0600; a missing storage trust bundle; a listen address no
 //!     interface holds; a launcher with no config writer;
@@ -355,15 +357,28 @@ fn storage_starts_before_the_lb_and_stops_after_it() {
         format!("--config\n{}", st_path.display())
     );
     check_storage_config(&b, &st_path);
-    // A3.7: empty removes only each data dir's nv-stx/ pool (SEAM-04 §3.4) and brings the arm back ready. Storage
-    // creates the pool itself, so the test plants it; the old nvstx/ subtree and MinIO's minio/ beside it are kept
-    for dir in ["d1/nv-stx/a", "d1/nvstx", "d1/minio"] {
+    // A3.7: empty removes only each data dir's nv-stx/ pool (SEAM-04 §3.4) and its nv-stx-spool/ (storage's S1
+    // audit spool, whose header names the node that wrote it: c1d rehearsal, 18 Nov 2026) and brings the arm back
+    // ready. Storage creates both itself, so the test plants them; the old nvstx/ subtree and MinIO's minio/ beside
+    // them are kept
+    let spool = spool_top();
+    for dir in [
+        "d1/nv-stx/a",
+        "d1/nvstx",
+        "d1/minio",
+        &format!("d1/{spool}/storage"),
+        &format!("d2/{spool}/storage"),
+    ] {
         std::fs::create_dir_all(b.root.join(dir)).unwrap();
     }
     std::fs::write(b.root.join("d1/keep"), "kept").unwrap();
     std::fs::write(b.root.join("d1/nv-stx/a/object"), "arm data").unwrap();
     std::fs::write(b.root.join("d1/nvstx/keep"), "kept").unwrap();
     std::fs::write(b.root.join("d1/minio/keep"), "kept").unwrap();
+    for d in ["d1", "d2"] {
+        let seg = format!("{d}/{spool}/storage/s1-00000001-0000000000000001.nvj");
+        std::fs::write(b.root.join(seg), "the last epoch's node").unwrap();
+    }
     let o = b.run("empty", &[]);
     assert_eq!(code(&o), 0, "empty: {o:?}");
     for kept in ["d1/keep", "d1/nvstx/keep", "d1/minio/keep"] {
@@ -376,6 +391,12 @@ fn storage_starts_before_the_lb_and_stops_after_it() {
         !b.root.join("d1/nv-stx").exists(),
         "empty left the arm's pool"
     );
+    for d in ["d1", "d2"] {
+        assert!(
+            !b.root.join(format!("{d}/{spool}")).exists(),
+            "empty left {d}'s S1 audit spool"
+        );
+    }
     assert_eq!(code(&b.run("health", &[])), 0, "ready again after empty");
     assert_eq!(code(&b.run("stop", &[])), 0);
     let order = b.order();
@@ -386,6 +407,67 @@ fn storage_starts_before_the_lb_and_stops_after_it() {
     );
     assert_eq!(code(&b.run("stop", &[])), 0, "a second stop is a no-op");
     assert_ne!(code(&b.run("health", &[])), 0, "health after stop");
+}
+
+/// Storage's S1 audit spool directory under a pool mount, read from the product (`SPOOL_TOP` in
+/// services/nv-stx-storage/src/exec/audit_s1.rs), never from the launcher under test.
+fn spool_top() -> String {
+    let src = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../services/nv-stx-storage/src/exec/audit_s1.rs"),
+    )
+    .unwrap();
+    let line = src
+        .lines()
+        .find(|l| l.starts_with("const SPOOL_TOP: &str = \""))
+        .expect("NO DATA: audit_s1.rs has no SPOOL_TOP line");
+    line.split('"').nth(1).unwrap().to_owned()
+}
+
+/// A3.7's empty and storage's S1 audit spool (c1d rehearsal, 18 Nov 2026).
+/// - **DENY:** a mount's spool entry that is a symlink, or not a directory, is NO DATA (3) after the stop and before
+///   any removal: every pool and the symlink's target are untouched.
+/// - **PRESERVE:** the removal itself is `storage_starts_before_the_lb_and_stops_after_it`.
+#[test]
+fn empty_refuses_a_spool_that_is_not_a_real_directory_and_removes_nothing() {
+    let spool = spool_top();
+    for (n, planted) in ["symlink", "file"].into_iter().enumerate() {
+        let b = Bed::new(
+            &format!("spool-{planted}"),
+            &format!("127.0.0.1:{}", 19460 + n),
+        );
+        assert_eq!(code(&b.run("start", &[])), 0, "start");
+        std::fs::create_dir_all(b.root.join("d1/nv-stx/a")).unwrap();
+        std::fs::write(b.root.join("d1/nv-stx/a/object"), "arm data").unwrap();
+        std::fs::create_dir_all(b.root.join("elsewhere")).unwrap();
+        std::fs::write(b.root.join("elsewhere/keep"), "kept").unwrap();
+        // d2 is checked after d1: d1's pool must survive a refusal found on the second mount
+        let entry = b.root.join(format!("d2/{spool}"));
+        if planted == "symlink" {
+            std::os::unix::fs::symlink(b.root.join("elsewhere"), &entry).unwrap();
+        } else {
+            std::fs::write(&entry, "not a directory").unwrap();
+        }
+        let o = b.run("empty", &[]);
+        assert_eq!(code(&o), 3, "{planted}: {o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("is not the S1 spool"),
+            "{planted}: {o:?}"
+        );
+        assert!(
+            b.root.join("d1/nv-stx/a/object").exists(),
+            "{planted}: d1's pool removed"
+        );
+        assert!(
+            b.root.join("elsewhere/keep").exists(),
+            "{planted}: the target removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&entry).is_ok(),
+            "{planted}: the entry removed"
+        );
+        assert_eq!(code(&b.run("stop", &[])), 0);
+    }
 }
 
 /// D9-1b storage (#576) requires `identity.files.admission_result`, `identity.files.admission_signers` and
