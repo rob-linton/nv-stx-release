@@ -3768,7 +3768,14 @@ fn complete_job(
             outbox_event_id: job.outbox_event_id,
         },
     };
-    let (fate, overrode) = publisher.complete_upload_ordered_on(rt, &req)?;
+    let t_pub = std::time::Instant::now();
+    let published = publisher.complete_upload_ordered_on(rt, &req);
+    tracing::info!(
+        pub_us = u64::try_from(t_pub.elapsed().as_micros()).unwrap_or(u64::MAX),
+        ok = published.is_ok(),
+        "q150 P1 timing: one-sync Complete background publication"
+    );
+    let (fate, overrode) = published?;
     tracing::debug!(
         upload_id = %c.upload_id.to_text(),
         fate = ?fate,

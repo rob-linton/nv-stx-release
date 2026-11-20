@@ -232,7 +232,10 @@ pub(crate) fn complete_early(
     if req.expected_head.is_some() || req.if_none_match_any {
         return EarlyComplete::TwoSync;
     }
-    let (root_page, logical_length, etag) = match ports.plan(req) {
+    let t_plan = std::time::Instant::now();
+    let planned = ports.plan(req);
+    let plan_us = u64::try_from(t_plan.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let (root_page, logical_length, etag) = match planned {
         Err(e) => return EarlyComplete::Answer(Err(e)),
         // S3's repeated Complete: the generation the first one published, nothing written
         Ok(CompletePlan::Repeated { etag, generation }) => {
@@ -306,7 +309,17 @@ pub(crate) fn complete_early(
     let Ok(meta) = meta.encode() else {
         return EarlyComplete::TwoSync;
     };
-    let receipt = match ports.write_carrier(ids.record_id, &root_page, meta) {
+    let t_carrier = std::time::Instant::now();
+    let written = ports.write_carrier(ids.record_id, &root_page, meta);
+    tracing::info!(
+        plan_us,
+        carrier_us = u64::try_from(t_carrier.elapsed().as_micros()).unwrap_or(u64::MAX),
+        parts = req.parts.len(),
+        page_bytes = root_page.len(),
+        logical_length,
+        "q150 P1 timing: one-sync Complete plan and carrier (write + fdatasync)"
+    );
+    let receipt = match written {
         Ok(r) => r,
         // SEAM-20 INV-ERR-13: a receipt that does not name the record may be durable (the replay would publish it):
         // the outcome is open, never a definite refusal; any other store error wrote nothing durable
