@@ -98,11 +98,19 @@ pub(crate) mod complete_sync;
 #[cfg(feature = "data-path")]
 #[cfg(test)]
 mod complete_sync_tests;
-// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
-// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so (q150 P3-2) it answers one-sync only as
-// the ClusterMembership record's sole ack-capable member (`bench_ack::OneSyncFallback::of_membership`)
-#[cfg(feature = "bed-config-source")]
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync, over
+// CP-019's `bed_*_node_window` calls. S6.29-P4a: in a product build too: a product start whose membership-aware holder
+// count is more than one keeps its window (reads wait on the other nodes' rows); a single-holder one keeps none. q150
+// P3-2: a product node's one-sync is the ClusterMembership record's decision (`bench_ack::OneSyncFallback::of_membership`:
+// the sole ack-capable member only), so a node that keeps a window has another ack-capable member and writes two-sync
+#[cfg(feature = "data-path")]
 pub(crate) mod node_window;
+// S6.29-P4a: the product window's start, holders floor and fail-closed barrier
+#[cfg(all(test, feature = "data-path"))]
+mod node_window_product_tests;
+// S6.29-P4b: the product's cross-node fences on DeleteBucket and writer-lock changes: which start fences how
+#[cfg(all(test, feature = "data-path"))]
+mod fences_product_tests;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
