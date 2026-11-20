@@ -1157,6 +1157,7 @@ fn api_call_of_a_cluster_row_sends_if_match_as_the_agents_entity_tag() {
     let d = tmp("api-ifm");
     let f = d.join("p.json");
     std::fs::write(&f, br#"{"encryption_default":{"kind":"none"}}"#).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
     let words = [
         "api",
         "call",
