@@ -164,6 +164,13 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/system/ingress-groups/{ingress_group_id}. 111 is main's membership.release; 117-135 are taken on main or
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
     (136, "system.ingress_groups.update"),
+    // Test-clock slice (c) (owner ruling "(C)" and the XO, 19 November 2026, ledger row 143): the console's PUT
+    // /dev/v1/sessions/{ds}/cards/{nd}/test-clock, the action of the card agent's mgt.devmode.test_clock_script_set
+    // record. 137-139 are on open PR branches (lane nv-stx8's re-check, 20 November 2026)
+    (143, "dev.sessions.cards.test_clock.set"),
+    // (SEAM-06 §3.15.5; nv-stx3's SEAM-18 ruling of 20 November 2026, ledger row 144) PATCH /v1/system/time-policy, the
+    // action of CP-019's lk.time_policy.updated record
+    (144, "system.time_policy.update"),
     (145, "dev.sessions.bundles.capture"),
     // S3.6 slice 2 (EN-D2-07; nv-stx3's SEAM-18 allocation of 20 November 2026): POST /v1/tenants/{tenant_id}/users.
     // 137-145 are taken on main or open PR branches (re-scan of 20 November 2026)

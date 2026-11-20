@@ -45,6 +45,26 @@
       "data_access": false
     },
     {
+      "id": "mgmt:namespaces.keys.list",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:namespaces.keys.get",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:system.ingress_groups.read",
       "plane": "mgmt",
       "scope_kind": "system",
@@ -56,6 +76,26 @@
     },
     {
       "id": "mgmt:system.ingress_groups.write",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:system.time_policy.read",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:system.time_policy.update",
       "plane": "mgmt",
       "scope_kind": "system",
       "system_only": true,

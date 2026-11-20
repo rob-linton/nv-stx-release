@@ -17,7 +17,7 @@
 //!   `CONCEALED` is [`Refused::Concealed`], which the route renders as an unknown namespace.
 
 use nv_stx_auth::authz_evaluate::{
-    self, Answer, EvaluateRequest, SystemAnswer, SystemEvaluateRequest,
+    self, Answer, EvaluateRequest, KmsOp, Minted, SystemAnswer, SystemEvaluateRequest,
 };
 use nv_stx_auth::cluster_session::VerifiedClusterSession;
 use nv_stx_errors::{ErrorCode, auz, err, md};
@@ -92,6 +92,65 @@ pub(crate) fn evaluate_once(
     action: &ActionId,
     target: PathTarget,
 ) -> Result<Answer, ErrorCode> {
+    let (rq, decoded) = exchange(scc, request, attempt, session, action, target, None)?;
+    // SEAM-14 INV-AUZ-15: (nv-stx7's ruling, item 3) an answer whose echo is not this request is never acted on
+    decoded.checked(&rq).map_err(|e| {
+        tracing::error!(error = %e, action = %rq.action.as_str(), "authz evaluate: answer for another request; refused");
+        err::ERR_INTERNAL
+    })
+}
+
+/// (S4.14) A key route's ask: the op code and the SHA-256 of the exact `op_body` the agent will send. The session ID
+/// is added from the verified session of each attempt, never from the caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyRouteOp {
+    pub(crate) op: u16,
+    pub(crate) op_digest: [u8; 32],
+}
+
+impl core::fmt::Debug for KeyRouteOp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyRouteOp")
+            .field("op", &self.op)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`evaluate_once`] with `kms_op` (field 5): the checked answer, and on `ALLOW` the assertion storage minted.
+///
+/// # Errors
+/// As [`evaluate_once`]; an `ALLOW` without an assertion is `ERR_INTERNAL` (not this request's answer).
+fn evaluate_minted_once(
+    scc: &dyn StorageScc,
+    request: &RequestId,
+    attempt: u8,
+    session: &VerifiedClusterSession,
+    action: &ActionId,
+    target: PathTarget,
+    op: KeyRouteOp,
+) -> Result<Minted, ErrorCode> {
+    let kms = KmsOp {
+        op: op.op,
+        op_digest: op.op_digest,
+        session_id: session.session_id,
+    };
+    let (rq, decoded) = exchange(scc, request, attempt, session, action, target, Some(kms))?;
+    decoded.checked_minted(&rq).map_err(|e| {
+        tracing::error!(error = %e, action = %rq.action.as_str(), "authz evaluate: answer for another request or an allow without its assertion; refused");
+        err::ERR_INTERNAL
+    })
+}
+
+/// The one SCC exchange of an evaluate: the request sent and its decoded (unchecked) answer.
+fn exchange(
+    scc: &dyn StorageScc,
+    request: &RequestId,
+    attempt: u8,
+    session: &VerifiedClusterSession,
+    action: &ActionId,
+    target: PathTarget,
+    kms_op: Option<KmsOp>,
+) -> Result<(EvaluateRequest, authz_evaluate::Decoded), ErrorCode> {
     let rq = EvaluateRequest {
         request_id: evaluate_id(request, attempt),
         // SEAM-14 INV-AUZ-15: (nv-stx7's ruling, item 2) the principal from the verified session, the target from the
@@ -101,6 +160,7 @@ pub(crate) fn evaluate_once(
         action: action.clone(),
         tenant: target.tenant,
         namespace: target.namespace,
+        kms_op,
     };
     let dispatch = DispatchRequest {
         request_id: rq.request_id.to_vec(),
@@ -126,11 +186,67 @@ pub(crate) fn evaluate_once(
         tracing::warn!(error = %e, "authz evaluate: storage's answer is malformed");
         auz::AUZ_DEPENDENCY_UNAVAILABLE
     })?;
-    // SEAM-14 INV-AUZ-15: (nv-stx7's ruling, item 3) an answer whose echo is not this request is never acted on
-    decoded.checked(&rq).map_err(|e| {
-        tracing::error!(error = %e, action = %rq.action.as_str(), "authz evaluate: answer for another request; refused");
-        err::ERR_INTERNAL
-    })
+    Ok((rq, decoded))
+}
+
+/// (S4.14) [`authorize`] for a key route: the same STALE rule, and on `ALLOW` the [`Permit`] with the assertion storage
+/// minted for exactly `op` (the only source of the `KmsAdminHop`'s assertion).
+///
+/// # Errors
+/// [`Refused`].
+pub(crate) fn authorize_kms(
+    scc: &dyn StorageScc,
+    request: &RequestId,
+    session: &VerifiedClusterSession,
+    reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+    action: &ActionId,
+    target: PathTarget,
+    op: KeyRouteOp,
+) -> Result<(Permit, Vec<u8>), Refused> {
+    let once = |attempt: u8, s: &VerifiedClusterSession| {
+        evaluate_minted_once(scc, request, attempt, s, action, target, op).map_err(Refused::Code)
+    };
+    let (minted, generation) = match once(0, session)? {
+        Minted::Other(Answer::Stale) => {
+            let again = reresolve().map_err(Refused::Code)?;
+            match once(1, &again)? {
+                Minted::Other(Answer::Stale) => {
+                    tracing::info!("authz evaluate: the principal moved twice; 401");
+                    return Err(Refused::Code(auz::AUZ_TOKEN_INVALID));
+                }
+                m => (m, again.principal_state_generation.get()),
+            }
+        }
+        m => (m, session.principal_state_generation.get()),
+    };
+    match minted {
+        // SEAM-14 INV-AUZ-22: only an explicit allow grants, and only with its assertion
+        Minted::Allow {
+            policy_generation,
+            assertion,
+        } => Ok((
+            Permit {
+                policy_generation,
+                principal_state_generation: generation,
+            },
+            assertion,
+        )),
+        Minted::Other(a) => Err(refusal(a)),
+    }
+}
+
+fn refusal(a: Answer) -> Refused {
+    match a {
+        Answer::Concealed => Refused::Concealed,
+        Answer::Unavailable(u) => Refused::Code(if u == authz_evaluate::Unavailable::Quorum {
+            md::MD_QUORUM_UNAVAILABLE
+        } else {
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        }),
+        Answer::Stale => Refused::Code(auz::AUZ_TOKEN_INVALID),
+        // never reached: checked_minted answers an ALLOW only as Minted::Allow; fail closed if it ever is
+        Answer::Allow { .. } => Refused::Code(err::ERR_INTERNAL),
+    }
 }
 
 /// [`evaluate_once`], and on `STALE` one re-resolve (`reresolve`) and one more ask (module docs). Only an explicit

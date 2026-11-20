@@ -1644,6 +1644,307 @@ fn s58w_h_deny_a_body_naming_another_principal_never_moves_the_caller() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// (SEAM-06 §3.15.5) the time-policy rows (nv-stx7's SEAM-14 ruling: the change is super-admin only, the read is held by
+// the infrastructure and super administrators; nv-stx3's SEAM-17/SEAM-18 ruling: System scope, If-Match required).
+// The agent's evaluate is the edge gate; who holds the action is storage's answer (an infrastructure administrator or
+// a read-only principal changing the policy is storage's CONCEALED, tested at storage's evaluate). Each DENY sends
+// nothing to CP-023.
+
+const TP_PATH: &str = "/v1/system/time-policy";
+const TP_BODY: &[u8] = br#"{"sources":[]}"#;
+
+/// One time-policy request (`method` on `TP_PATH`, `params` as given) for `session` against storage answering
+/// `script`; CP-023's stand-in relays one nested write and answers 200 at generation 2 with a T2 reference.
+#[allow(clippy::too_many_arguments)]
+fn tp_run(
+    method: &str,
+    session: &VerifiedClusterSession,
+    params: &[(&'static str, &str)],
+    if_match: Option<&str>,
+    key: Option<&str>,
+    body: &[u8],
+    query: Option<&str>,
+    script: Vec<SystemAnswer>,
+) -> (Result<Routed, Refused>, Arc<WriteCp023>, Arc<Storage>) {
+    let (row, _) = nv_stx_mgmt_api::route::resolve(method, TP_PATH).unwrap();
+    let i = RouteInput {
+        row,
+        path: TP_PATH,
+        params,
+        if_match: Ok(if_match),
+        idempotency_key: Ok(key),
+        body,
+        query,
+    };
+    let h = Arc::new(WriteCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's names are CP-023's and the registry's: `GET` and `PATCH S/time-policy` are System rows with no path
+/// parameter; the PATCH is the write row (If-Match and Idempotency-Key required, a JSON body of at most 16384 bytes,
+/// audit code 144, never channel-delegable), the GET is not.
+#[test]
+fn ttp_h_the_time_policy_rows_are_cp023s_and_the_registrys() {
+    use nv_stx_cp_023_admin::time_policy as cp023;
+    use nv_stx_mgmt_api::route::{BodyKind, IdempotencyRule, RevisionRule};
+    assert_eq!(super::OP_TIME_POLICY_GET, cp023::OP_GET);
+    assert_eq!(super::OP_TIME_POLICY_UPDATE, cp023::OP_UPDATE);
+    let (get, gp) = nv_stx_mgmt_api::route::resolve("GET", TP_PATH).unwrap();
+    let (patch, pp) = nv_stx_mgmt_api::route::resolve("PATCH", TP_PATH).unwrap();
+    assert_eq!(
+        (get.operation.0, patch.operation.0),
+        (super::OP_TIME_POLICY_GET, super::OP_TIME_POLICY_UPDATE)
+    );
+    assert!(gp.is_empty() && pp.is_empty());
+    assert!(super::is_system_row(get) && !super::is_system_write_row(get));
+    assert!(super::is_system_row(patch) && super::is_system_write_row(patch));
+    assert_eq!(patch.revision, RevisionRule::IfMatchRequired);
+    assert_eq!(patch.idempotency, IdempotencyRule::Required);
+    assert_eq!(patch.body, BodyKind::Json { max_bytes: 16384 });
+    assert_eq!(patch.audit_code, Some(144));
+    assert!(!patch.channel_delegable && !get.channel_delegable);
+    assert_eq!(get.audit_code, None);
+}
+
+/// SEAM-14 INV-AUZ-22 ALLOW: a super administrator (storage's System ALLOW for `mgmt:system.time_policy.update`)
+/// changes the policy: the chain `[System(cluster)]`, no field 6 or 7, If-Match "r1" as 1 (and "0" or "r0" as 0, no
+/// policy expected), the body as sent, field 9 bound to the SYSTEM actor over the exact If-Match and body, field 14
+/// the session's generation; CP-019's 200 passes with its generation. The evaluate asked exactly the update action.
+#[test]
+fn ttp_h_allow_a_super_admin_patch_dispatches_the_system_chain() {
+    for (tag, want) in [("\"r1\"", 1), ("\"0\"", 0), ("\"r0\"", 0)] {
+        let (r, h, s) = tp_run(
+            "PATCH",
+            &system_session(),
+            &[],
+            Some(tag),
+            Some(KEY),
+            TP_BODY,
+            None,
+            vec![allow()],
+        );
+        assert_eq!(
+            r.unwrap(),
+            Routed::Ok(200, br#"{"revision":"2"}"#.to_vec(), Some(2)),
+            "{tag}"
+        );
+        let seen = h.seen.lock().unwrap();
+        let [o] = seen.as_slice() else {
+            panic!("{}", seen.len())
+        };
+        assert_eq!(o.operation, super::OP_TIME_POLICY_UPDATE);
+        assert_eq!(
+            (
+                o.target_chain.len(),
+                o.target_chain[0].kind,
+                o.target_chain[0].id.as_slice()
+            ),
+            (1, ScopeKind::System as i32, CLUSTER.as_slice())
+        );
+        assert!(o.path_params.is_empty() && o.query.is_empty());
+        assert_eq!(o.if_match, Some(want), "{tag}");
+        assert_eq!(o.body, TP_BODY);
+        assert_eq!(o.principal_state_generation, PSG);
+        let binding = nv_stx_errors::idempotency::BindingTuple {
+            authority_scope: nv_stx_errors::idempotency::AuthorityScope::Cluster,
+            authority_id: CLUSTER,
+            actor_scope: nv_stx_errors::idempotency::ActorScope::System,
+            actor: PRINCIPAL,
+            operation_id: super::OP_TIME_POLICY_UPDATE,
+            target: TP_PATH,
+            if_match: Some(tag.as_bytes()),
+            schema_digest: None,
+            body_digest: crate::mgmt::idempotency::body_digest(TP_BODY),
+        }
+        .digest_input()
+        .unwrap();
+        assert_eq!(
+            o.idempotency.as_ref().unwrap().binding_digest,
+            nv_stx_package::sha256(&binding).to_vec()
+        );
+        assert!(dispatch::check_request(o).is_ok());
+        let asked = s.asked.lock().unwrap();
+        let [(ed, rq)] = asked.as_slice() else {
+            panic!("{}", asked.len())
+        };
+        assert!(ed.path_params.is_empty() && ed.query.is_empty());
+        assert_eq!(rq.action.as_str(), "mgmt:system.time_policy.update");
+        assert_eq!(
+            rq.action.as_str(),
+            nv_stx_auth::catalogue::ACTION_SYSTEM_TIME_POLICY_UPDATE
+        );
+        assert_eq!(rq.cluster, ClusterId::from_bytes(CLUSTER).unwrap());
+        assert_eq!(rq.principal_state_generation.get(), PSG);
+    }
+}
+
+/// ALLOW: the read asks `mgmt:system.time_policy.read` and dispatches the System chain with no field 6, 7 or 9.
+#[test]
+fn ttp_h_allow_the_read_asks_the_read_action() {
+    let (r, h, s) = tp_run(
+        "GET",
+        &system_session(),
+        &[],
+        None,
+        None,
+        b"",
+        None,
+        vec![allow()],
+    );
+    assert!(matches!(r, Ok(Routed::Ok(200, _, Some(2)))));
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen[0].operation, super::OP_TIME_POLICY_GET);
+    assert!(seen[0].path_params.is_empty() && seen[0].query.is_empty());
+    assert!(seen[0].idempotency.is_none() && seen[0].if_match.is_none());
+    let asked = s.asked.lock().unwrap();
+    assert_eq!(
+        asked[0].1.action.as_str(),
+        nv_stx_auth::catalogue::ACTION_SYSTEM_TIME_POLICY_READ
+    );
+    assert_eq!(asked[0].1.action.as_str(), "mgmt:system.time_policy.read");
+}
+
+/// SEAM-14 INV-AUZ-17 / INV-AUZ-22 DENY, nothing dispatched to CP-023: a tenant principal is 403 before storage is
+/// asked; a principal storage does not allow (an infrastructure administrator, a read-only or unbound principal:
+/// CONCEALED) is the same 403; no If-Match is 428, a tag that is not "0", "r0" or "r<n>" is 412, no key is 400, any
+/// query is `MGT_FIELD_INVALID` and any path parameter is 501, all before storage is asked.
+#[test]
+fn ttp_h_deny_who_and_the_rows_own_refusals_with_nothing_sent() {
+    let mut tenant = system_session();
+    tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap());
+    for (method, if_match, key, body) in [
+        ("GET", None, None, &b""[..]),
+        ("PATCH", Some("\"r1\""), Some(KEY), TP_BODY),
+    ] {
+        let (r, h, s) = tp_run(
+            method,
+            &tenant,
+            &[],
+            if_match,
+            key,
+            body,
+            None,
+            vec![allow()],
+        );
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{method}");
+        assert_eq!(s.asks(), 0, "{method}: storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+        let (r, h, s) = tp_run(
+            method,
+            &system_session(),
+            &[],
+            if_match,
+            key,
+            body,
+            None,
+            vec![SystemAnswer::Concealed],
+        );
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{method}");
+        assert_eq!(s.asks(), 1);
+        assert!(h.seen.lock().unwrap().is_empty(), "{method}: nothing sent");
+    }
+    let param: &[(&'static str, &str)] = &[(PARAM_INGRESS_GROUP_ID, IG)];
+    type Case<'a> = (
+        &'a [(&'static str, &'a str)],
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Refused,
+    );
+    let cases: [Case<'_>; 6] = [
+        (
+            &[],
+            None,
+            Some(KEY),
+            None,
+            Refused::Code(err::ERR_PRECONDITION_REQUIRED),
+        ),
+        (
+            &[],
+            Some("\"1\""),
+            Some(KEY),
+            None,
+            Refused::Code(err::ERR_REVISION_CONFLICT),
+        ),
+        (
+            &[],
+            Some("\"r1\""),
+            None,
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            &[],
+            Some("\"r1\""),
+            Some(KEY),
+            Some("x=1"),
+            Refused::Field(dispatch::ParamsField::Query.path()),
+        ),
+        (
+            param,
+            Some("\"r1\""),
+            Some(KEY),
+            None,
+            Refused::Code(err::ERR_FEATURE_PLANNED),
+        ),
+        (
+            &[],
+            Some("\"rx\""),
+            Some(KEY),
+            None,
+            Refused::Code(err::ERR_REVISION_CONFLICT),
+        ),
+    ];
+    for (params, if_match, key, query, want) in cases {
+        let (r, h, s) = tp_run(
+            "PATCH",
+            &system_session(),
+            params,
+            if_match,
+            key,
+            TP_BODY,
+            query,
+            vec![allow()],
+        );
+        assert_eq!(
+            r.unwrap_err(),
+            want,
+            "{params:?} {if_match:?} {key:?} {query:?}"
+        );
+        assert_eq!(s.asks(), 0, "{if_match:?}: storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    // the GET's own: a query or a path parameter
+    for (params, query, want) in [
+        (
+            &[][..],
+            Some("x=1"),
+            Refused::Field(dispatch::ParamsField::Query.path()),
+        ),
+        (param, None, Refused::Code(err::ERR_FEATURE_PLANNED)),
+    ] {
+        let (r, h, s) = tp_run(
+            "GET",
+            &system_session(),
+            params,
+            None,
+            None,
+            b"",
+            query,
+            vec![allow()],
+        );
+        assert_eq!(r.unwrap_err(), want);
+        assert_eq!(s.asks(), 0);
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // S3.6 slice 2: the tenant user create, a tenant row a system principal acts on. Each DENY sends nothing to CP-023; those
 // refused before authorization ask storage nothing either.
 
