@@ -862,6 +862,12 @@ impl LeftUnpublished {
         *self.counts_mut() = FinalCounts::default();
     }
 
+    /// S6.29-P4a: the buckets noted, leaving them (a product start's lease decides its rejoin from them; its window,
+    /// started after it, takes them).
+    pub(crate) fn noted(&self) -> std::collections::BTreeSet<BucketId> {
+        self.set().clone()
+    }
+
     /// The buckets noted, leaving none.
     pub(crate) fn take(&self) -> std::collections::BTreeSet<BucketId> {
         std::mem::take(&mut *self.set())

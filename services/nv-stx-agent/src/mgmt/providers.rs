@@ -875,17 +875,19 @@ struct Restart {
 /// runs it on its own short-lived thread (S2.2 task 5d-b).
 pub(crate) type Stopper = Arc<dyn Fn(HostedInstance, u64) -> bool + Send + Sync>;
 
-/// The least time between two `UnitControl Stop` requests for one instance ([`ProviderSet::stop_unwanted`]), so that a
-/// persistent refusal cannot spin the helper queue.
+/// The least time between two `UnitControl Stop` requests for one instance bound to the same record
+/// ([`ProviderSet::stop_unwanted`]), so that a persistent refusal cannot spin the helper queue. A newer record's Stop is
+/// never held back by an older record's (43r5 EX17-CANCEL).
 pub(crate) const STOP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// One instance's owed Stop: whether one is in flight, when the last one was queued, and the seq of the record a Stop
-/// was executed for. An executed Stop is not asked again for the same record, even if a socket path outlives it (the
-/// template's `RemoveOnStop=yes` removes it, but a file left by an older template stays); a newer record clears it.
+/// One instance's owed Stop: whether one is in flight, when the last one was queued and the seq it was bound to, and
+/// the seq of the record a Stop was executed for. An executed Stop is not asked again for the same record, even if a
+/// socket path outlives it (the template's `RemoveOnStop=yes` removes it, but a file left by an older template stays);
+/// a newer record clears it.
 #[derive(Default)]
 struct Stopping {
     in_flight: Arc<AtomicBool>,
-    last: Option<Instant>,
+    last: Option<(Instant, u64)>,
     done: Arc<Mutex<Option<u64>>>,
     /// The teardown mode of a revoke or a removal this process journalled for the instance, keyed by that record's seq
     /// (S2.2 M3 [`ProviderSet::note_revoke`]; S2.2 task 5d-b-3 [`ProviderSet::note_removal`]): read only while that
@@ -1599,7 +1601,7 @@ impl ProviderSet {
                         // the Stop is taken now, bound to the record's seq
                         let on_end = st.held.take().and_then(|h| h.on_end);
                         st.in_flight.store(true, Ordering::SeqCst);
-                        st.last = Some(Instant::now());
+                        st.last = Some((Instant::now(), seq));
                         let sup = slot.take();
                         status.set(ProviderState::NotInstalled);
                         let ctl = Arc::new(DrainCtl::new(preempted == Some(spec.instance)));
@@ -1680,7 +1682,8 @@ impl ProviderSet {
     /// Queues the `UnitControl Stop` of every instance in `stop` (its current installation's latest `0x8032` record is
     /// desired disabled, failed, removed or revoked: `Fold::stop_set`) whose socket unit is live, bound to that record's
     /// seq, unless one is in
-    /// flight for it, the last was queued less than the Stop interval ago (none yet: at once), or one was already
+    /// flight for it, the last for that same record was queued less than the Stop interval ago (none yet, or the last
+    /// was for another record: at once), or one was already
     /// executed for that same record. Cancel semantics: the Stop is queued at once, with no drain. Each runs the
     /// [`Stopper`] on its own thread, so this never blocks. Never for an instance with no `0x8032` record (node.toml's
     /// fallback is not in `stop`), and nothing on `Err` (A1 mirror: an unreadable journal stops nothing).
@@ -1719,8 +1722,11 @@ impl ProviderSet {
             }
             *done = None;
             drop(done);
+            // SEAM-16 INV-EXT-13: the interval holds back only a repeat for this record; a newer one is stopped at once
             if st.in_flight.load(Ordering::SeqCst)
-                || st.last.is_some_and(|t| t.elapsed() < self.stop_interval)
+                || st
+                    .last
+                    .is_some_and(|(t, q)| q == seq && t.elapsed() < self.stop_interval)
                 || !socket_live(&(self.cfg)(spec).unit_socket)
             {
                 continue;
@@ -1729,7 +1735,7 @@ impl ProviderSet {
                 continue;
             };
             st.in_flight.store(true, Ordering::SeqCst);
-            st.last = Some(Instant::now());
+            st.last = Some((Instant::now(), seq));
             // S2.2 M3: the Stop is taken; a mode held for it is spent (here, cancel: no session is held), and a
             // removal's operation is told by this Stop (S2.2 task 5d-b-3)
             let on_end = st.held.take().and_then(|h| h.on_end);

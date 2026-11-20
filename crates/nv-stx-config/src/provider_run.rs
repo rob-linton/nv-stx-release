@@ -203,7 +203,9 @@ pub struct Fold {
 }
 
 /// Decodes every `0x8032` frame of `frames` (`(seq, record_type, payload_version, payload)` in journal order; frames
-/// of other types are skipped).
+/// of other types are skipped). A record naming a provider this build does not host
+/// ([`irec::Decoded::UnknownInstance`], well formed in every other rule) is skipped too: it cannot be any known
+/// instance's, so it never enters the run set or a binding.
 ///
 /// # Errors
 /// The first `0x8032` frame that does not decode (A1: the whole journal is refused, never read past).
@@ -216,9 +218,13 @@ pub fn fold<'a>(
             continue;
         }
         // SEAM-19 INV-DEP-62: an undecodable critical record refuses the read; no later or earlier record stands in
-        let rec =
-            irec::decode(payload, payload_version).map_err(|error| FoldError { seq, error })?;
-        records.push((seq, rec));
+        match irec::decode_classified(payload, payload_version)
+            .map_err(|error| FoldError { seq, error })?
+        {
+            irec::Decoded::Known(rec) => records.push((seq, rec)),
+            // SEAM-19 INV-DEP-62: a provider this build does not host is skipped, never hosted
+            irec::Decoded::UnknownInstance(_) => {}
+        }
     }
     Ok(Fold { records })
 }
@@ -579,6 +585,69 @@ mod tests {
             irec::encode(&rec("cp-023", InstallationState::Active)).unwrap(),
         ));
         assert_eq!(folded(&v2).unwrap_err().seq, 6);
+    }
+
+    /// `payload` (a `0x8032` map) with key 2 set to the tstr `name`, re-encoded through the generic codec.
+    fn renamed(payload: &[u8], name: &str) -> Vec<u8> {
+        let nv_stx_dcbor::DValue::Map(mut m) =
+            nv_stx_dcbor::decode(payload, nv_stx_dcbor::MAX_CAP).unwrap()
+        else {
+            panic!("not a map")
+        };
+        for (k, v) in &mut m {
+            if *k == nv_stx_dcbor::DValue::Uint(2) {
+                *v = nv_stx_dcbor::DValue::Text(name.to_owned());
+            }
+        }
+        nv_stx_dcbor::encode(&nv_stx_dcbor::DValue::Map(m)).unwrap()
+    }
+
+    /// Field row 43r3 (SEAM-19 INV-DEP-62). ALLOW: a well-formed record naming a provider this build does not host
+    /// (`cp-099`, a newer core's) is skipped, and the other records fold, run and decide as before. DENY: it is in no
+    /// run set, stop set or `at`; and an unknown-instance record with any other defect (a 31-byte artifact) still
+    /// refuses the whole journal at its seq.
+    #[test]
+    fn s19_an_unknown_instance_record_is_skipped_and_a_malformed_one_still_refuses() {
+        let without = frames(&[
+            (4, rec("cp-023", InstallationState::Active)),
+            (5, inst(8, "cp-020", 1, InstallationState::Active)),
+            (6, inst(8, "cp-020", 1, InstallationState::Revoked)),
+        ]);
+        let unknown = renamed(
+            &irec::encode(&rec("cp-020", InstallationState::Active)).unwrap(),
+            "cp-099",
+        );
+        let mut v = without.clone();
+        v.push((7, irec::RECORD_TYPE, irec::PAYLOAD_VERSION, unknown.clone()));
+        let f = folded(&v).unwrap();
+        assert_eq!(f, folded(&without).unwrap(), "as if the frame were absent");
+        assert_eq!(f.at(7), None, "never decoded as a record");
+        assert_eq!(f.at(4).map(|r| r.instance.as_str()), Some("cp-023"));
+        assert_eq!(f.latest("cp-020").map(|(s, _)| s), Some(6));
+        assert_eq!(
+            f.run_set(&hosted(&[])),
+            BTreeMap::from([("cp-023", RunSource::Journal { seq: 4 })])
+        );
+        assert_eq!(f.stop_set(), BTreeMap::from([("cp-020", 6)]));
+        // DENY: the same unknown name with a 31-byte artifact is the old refusal, at its seq
+        let nv_stx_dcbor::DValue::Map(mut m) =
+            nv_stx_dcbor::decode(&unknown, nv_stx_dcbor::MAX_CAP).unwrap()
+        else {
+            panic!("not a map")
+        };
+        for (k, val) in &mut m {
+            if *k == nv_stx_dcbor::DValue::Uint(3) {
+                *val = nv_stx_dcbor::DValue::Bytes(vec![0x5e; 31]);
+            }
+        }
+        let bad = nv_stx_dcbor::encode(&nv_stx_dcbor::DValue::Map(m)).unwrap();
+        let mut v_bad = v.clone();
+        v_bad.push((8, irec::RECORD_TYPE, irec::PAYLOAD_VERSION, bad));
+        let e = folded(&v_bad).unwrap_err();
+        assert_eq!(
+            (e.seq, e.error),
+            (8, irec::RecordError::Rule("artifact is not a 32-byte bstr"))
+        );
     }
 
     #[test]

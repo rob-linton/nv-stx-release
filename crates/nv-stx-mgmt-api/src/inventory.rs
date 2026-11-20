@@ -84,7 +84,7 @@ pub const SOURCE_AGENT_PROBE: &str = "agent_probe";
 pub const SOURCE_OPERATOR_INVENTORY: &str = "operator_inventory";
 
 /// The exact members of view v1, in their wire order.
-pub const MEMBERS: [&str; 9] = [
+pub const MEMBERS: [&str; 10] = [
     "schema",
     "node_id",
     "report_seq",
@@ -93,7 +93,16 @@ pub const MEMBERS: [&str; 9] = [
     "dpu",
     "host_class",
     "nics",
+    "debug_qualification",
     "content_digest",
+];
+/// The exact members of `debug_qualification`, in their wire order.
+pub const DEBUG_QUALIFICATION_MEMBERS: [&str; 5] = [
+    "lockdown",
+    "ptrace_scope",
+    "core_pattern",
+    "perf_event_paranoid",
+    "memlock",
 ];
 /// The exact members of `host`, in their wire order.
 pub const HOST_MEMBERS: [&str; 6] = [
@@ -183,6 +192,25 @@ pub struct NicView {
     pub claim: ClaimView,
 }
 
+/// `debug_qualification` (S2.11, WP-D1-11 task 1): the kernel settings that bound development profiling and dumps, read
+/// once at agent startup, read-only, from fixed `/proc` and `/sys` files only. Each is the file's value as text, or null
+/// when the file is absent, unreadable or not of its expected form (never a guessed value). Changing any of them needs
+/// the operator's go; this view only reports them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugQualificationView {
+    /// `/sys/kernel/security/lockdown`: the selected mode (`none`, `integrity` or `confidentiality`).
+    pub lockdown: Option<String>,
+    /// `/proc/sys/kernel/yama/ptrace_scope`: a decimal integer.
+    pub ptrace_scope: Option<String>,
+    /// `/proc/sys/kernel/core_pattern`: at most 128 printable ASCII bytes.
+    pub core_pattern: Option<String>,
+    /// `/proc/sys/kernel/perf_event_paranoid`: a decimal integer, possibly negative.
+    pub perf_event_paranoid: Option<String>,
+    /// The agent's `Max locked memory` from `/proc/self/limits`: `<soft>/<hard>`, each a decimal byte count or
+    /// `unlimited`.
+    pub memlock: Option<String>,
+}
+
 /// `GET /v1/system/nodes/{node_id}/inventory`: the node's inventory report v1. Exactly one of `dpu` and `host_class`
 /// is non-null; null is serialised, never omitted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +231,10 @@ pub struct NodeInventoryView {
     pub host_class: Option<HostClassView>,
     /// The network interfaces, in the report's order.
     pub nics: Vec<NicView>,
+    /// The debug qualification read at startup (S2.11 task 1). Not part of the report, so not under
+    /// `content_digest`; absent from an older agent's view, which reads as null.
+    #[serde(default)]
+    pub debug_qualification: Option<DebugQualificationView>,
     /// `sha256:<64 lowercase hex>` of the report's canonical body.
     pub content_digest: String,
 }
@@ -248,6 +280,13 @@ mod tests {
                 kind: NIC_KIND_OTHER.to_owned(),
                 claim: claim("runtime_observed", "agent_probe:netlink-links"),
             }],
+            debug_qualification: Some(DebugQualificationView {
+                lockdown: Some("integrity".to_owned()),
+                ptrace_scope: Some("1".to_owned()),
+                core_pattern: None,
+                perf_event_paranoid: Some("-1".to_owned()),
+                memlock: Some("8388608/unlimited".to_owned()),
+            }),
             content_digest: format!("{DIGEST_PREFIX}{}", "0".repeat(64)),
         }
     }
@@ -295,6 +334,17 @@ mod tests {
         let mut want = CLAIM_MEMBERS.to_vec();
         want.sort_unstable();
         assert_eq!(c, want);
+        let q: Vec<&str> = v["debug_qualification"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut want = DEBUG_QUALIFICATION_MEMBERS.to_vec();
+        want.sort_unstable();
+        assert_eq!(q, want);
+        // an unreadable value is null, never omitted
+        assert!(v["debug_qualification"]["core_pattern"].is_null());
     }
 
     #[test]
@@ -312,6 +362,15 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<NodeInventoryView>(v).unwrap(),
             generic()
+        );
+        // an older agent's view without the member reads as null
+        let mut v = serde_json::to_value(generic()).unwrap();
+        v.as_object_mut().unwrap().remove("debug_qualification");
+        assert_eq!(
+            serde_json::from_value::<NodeInventoryView>(v)
+                .unwrap()
+                .debug_qualification,
+            None
         );
     }
 }
