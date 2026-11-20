@@ -250,7 +250,9 @@ async fn free<T: GuardedTxn + Send>(
     if req.metered {
         super::quota::free_metered_in(txn, req.bucket, req.commit_id, len).await
     } else {
-        super::quota::free_in(txn, req.bucket, len).await
+        // a bound versioning provider means `attempt` locked and checked the key's stripe (`fence_versioning`), the
+        // fence `free_in`'s lock-free read of an absent shard needs
+        super::quota::free_in(txn, req.bucket, len, req.versioning.is_some()).await
     }
 }
 

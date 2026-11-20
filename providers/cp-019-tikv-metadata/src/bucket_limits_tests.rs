@@ -670,3 +670,73 @@ fn s419a_e_a_limit_put_after_a_clamped_delete_sets_the_limit_and_coverage_stays_
     .unwrap();
     assert_eq!(shard_of(&mem, 0x67, 0), Some((0, COVERAGE_UNKNOWN, false)));
 }
+
+/// Bucket `b`'s policy generation in namespace [`A`] as (BucketRecord, each of its S stripes; `None` for an absent one).
+fn policy_generations(mem: &Mem, b: u8) -> (u64, Vec<Option<u64>>) {
+    let s = scope(A, OWNER, None);
+    let record = mem
+        .get::<BucketRecord>(&s, &BucketRecordKey { bucket: bucket(b) })
+        .unwrap()
+        .record
+        .bucket_policy_generation;
+    let stripes = (0..STRIPES)
+        .map(|stripe| {
+            mem.get::<PolicyStripe>(
+                &s,
+                &PolicyStripeKey {
+                    scope: StripeScope::Bucket(bucket(b)),
+                    stripe,
+                },
+            )
+            .map(|v| v.record.policy_generation)
+        })
+        .collect();
+    (record, stripes)
+}
+
+/// pfdel lever (XO GO, 20 November 2026): the stripe fence an object DELETE's lock-free read of an absent shard 0
+/// relies on. ALLOW: every limits write (making the bucket limited, and changing another dimension) advances the
+/// BucketRecord's policy generation and every one of its S stripes to that one value, so a DELETE whose snapshot
+/// predates it conflicts on its stripe. DENY: a refused write (a stale generation) advances nothing.
+#[test]
+fn a_limits_write_advances_the_policy_generation_on_the_record_and_every_stripe() {
+    let mem = Mem::default();
+    new_bucket(&mem, A, 0x68, b"fenced", 1);
+    let reg = test_registry();
+    let (g0, stripes) = policy_generations(&mem, 0x68);
+    assert!(
+        stripes.iter().all(|s| *s == Some(g0)),
+        "harness: created at one generation"
+    );
+    put(&mem, A, 0x68, 0, &limit(LimitValue::Max(1 << 30)), &reg, 2).unwrap();
+    let (g1, stripes) = policy_generations(&mem, 0x68);
+    assert_eq!(g1, g0 + 1);
+    assert!(stripes.iter().all(|s| *s == Some(g1)), "{stripes:?}");
+    put(
+        &mem,
+        A,
+        0x68,
+        1,
+        &set(DimensionCode::REQUEST_RATE, rate(100)),
+        &reg,
+        3,
+    )
+    .unwrap();
+    assert_eq!(policy_generations(&mem, 0x68).0, g0 + 2);
+    // DENY: a stale generation is refused and nothing moves
+    assert_eq!(
+        code(put(
+            &mem,
+            A,
+            0x68,
+            1,
+            &limit(LimitValue::Max(1 << 31)),
+            &reg,
+            4
+        )),
+        err::ERR_REVISION_CONFLICT
+    );
+    let (g, stripes) = policy_generations(&mem, 0x68);
+    assert_eq!(g, g0 + 2);
+    assert!(stripes.iter().all(|s| *s == Some(g0 + 2)));
+}

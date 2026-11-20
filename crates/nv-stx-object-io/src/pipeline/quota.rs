@@ -587,14 +587,14 @@ pub async fn free_metered_in<T: GuardedTxn + Send>(
     len: u64,
 ) -> Result<(), NvStxError> {
     if limit_in(txn, bucket).await? != Limit::Unlimited {
-        return free_in(txn, bucket, len).await;
+        return free_in(txn, bucket, len, false).await;
     }
     if len == 0 {
         return Ok(());
     }
     match decrement_unlimited(txn, bucket, commit, len).await? {
         Decrement::Applied => Ok(()),
-        Decrement::Sealed => free_in(txn, bucket, len).await,
+        Decrement::Sealed => free_in(txn, bucket, len, false).await,
     }
 }
 
@@ -1211,14 +1211,27 @@ pub async fn convert_in<T: GuardedTxn + Send>(
 /// R7 DELETE: `len` counted bytes leave `bucket`, in the DELETE's own transaction, only when the bucket has a shard
 /// (it was counted once; an unlimited bucket has none and writes nothing).
 ///
+/// `stripe_fenced`: the caller has locked the key's PolicyStripe in this transaction and checked it against the
+/// BucketRecord of this transaction's snapshot (the DELETE's `fence_versioning`). Every limits write advances the
+/// bucket's policy generation on all of its stripes (CP-019 `put_bucket_limits`), so a limit that landed after the
+/// snapshot has already failed this attempt with `MD_CONFLICT`, and one that lands later waits on the stripe lock. A
+/// shard absent at the snapshot is then absent for the whole transaction, and it is read without a lock: an unlimited
+/// bucket's DELETEs no longer all queue on the one shard-0 key (pfdel, 20 November 2026: commits strictly serial at
+/// about 11.5 ms each, every one of them waiting on `0x61`). A present shard is read locked, as before (R2).
+///
 /// # Errors
 /// The store's failure class.
 pub async fn free_in<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
     len: u64,
+    stripe_fenced: bool,
 ) -> Result<(), NvStxError> {
     let key = shard_key(bucket);
+    // SEAM-21 INV-ADM-03: the lock-free read only behind the stripe fence; an unfenced caller locks as before
+    if stripe_fenced && txn.get::<UsageCounterShard>(&key).await?.is_none() {
+        return Ok(());
+    }
     let Some(shard) = txn.get_for_update::<UsageCounterShard>(&key).await? else {
         return Ok(());
     };

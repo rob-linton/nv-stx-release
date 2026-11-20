@@ -2552,3 +2552,144 @@ fn a_governance_version_is_removed_only_with_the_bypass_and_compliance_never() {
         assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
     }
 }
+
+// ---- pfdel lever (XO GO, 20 November 2026): the stripe-fenced DELETE reads an absent usage shard without a lock ----
+
+use crate::pipeline::publication::tests::Rows;
+
+/// The rows a limits write (CP-019 `put_bucket_limits`) leaves for this bucket: shard 0 holding `committed`, and, when
+/// `fenced`, the BucketRecord and every stripe advanced to policy generation 2 (the bucket is seeded at 1), as that
+/// write does since this lever. Built on a scratch store, so a `before_commit` hook can drop them in.
+fn limits_write_rows(ctx: &RequestContext, committed: u64, fenced: bool) -> Rows {
+    let scratch = Mem::default();
+    seed_shard(&scratch, ctx, committed);
+    if fenced {
+        seed_bucket(&scratch, ctx, Versioning::Unversioned);
+        let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+        let k = BucketRecordKey {
+            bucket: bucket_ctx().bucket,
+        };
+        let mut rec = read::<BucketRecord>(&scratch, ctx, &k).unwrap().record;
+        rec.bucket_policy_generation = 2;
+        let mut body = Vec::new();
+        rec.encode_body(&mut body).unwrap();
+        scratch
+            .0
+            .lock()
+            .unwrap()
+            .rows
+            .insert(k.encode(&scope).unwrap(), (body, 1));
+        seed_stripes(&scratch, ctx, 2);
+    }
+    let rows = scratch.0.lock().unwrap().rows.clone();
+    rows.into_iter().map(|(k, (b, _))| (k, (b, 2))).collect()
+}
+
+/// SEAM-21 INV-ADM-03 (pfdel: every DELETE of an unlimited bucket queued on its absent shard-0 key, ~11.5 ms each).
+/// ALLOW: with the shard key held by another transaction, a stripe-fenced DELETE of an unlimited bucket (provider bound)
+/// commits on its first attempt, an unversioned key DELETE and a versioned named DELETE alike: it never locks the
+/// absent shard. PRESERVE (R2): a limited bucket's present shard is still read locked, so the held key refuses it; and
+/// an unfenced DELETE (no provider, so no stripe lock) still locks the absent shard as before.
+#[test]
+fn pfdel_an_unlimited_buckets_fenced_delete_takes_no_shard_lock() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let shard0 = crate::pipeline::quota::shard_key(bucket_ctx().bucket)
+        .encode(&scope)
+        .unwrap();
+    let hold = |md: &Mem| {
+        md.0.lock().unwrap().held.insert(shard0.clone());
+    };
+    let unversioned = || {
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        put(&md, &ctx, GEN_A, 0x41);
+        hold(&md);
+        md
+    };
+    // ALLOW: an unversioned key DELETE, one commit
+    let md = unversioned();
+    let before = md.0.lock().unwrap().commits;
+    delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        before + 1,
+        "no conflict retry"
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    // ALLOW: a versioned named DELETE (delete.rs's second `free` site)
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    hold(&md);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    // PRESERVE: a limited bucket's present shard is read locked, so the held key refuses the fenced DELETE
+    let md = unversioned();
+    seed_shard(&md, &ctx, 5);
+    assert_eq!(
+        delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER))
+            .unwrap_err()
+            .code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    // PRESERVE: unfenced (no provider bound), the absent shard is still read locked
+    let md = unversioned();
+    assert_eq!(
+        delete(&md, &ctx, GEN_A).unwrap_err().code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+}
+
+/// SEAM-21 INV-ADM-03, the XO's condition 1 (deterministic interleave): a limit committed after the DELETE's snapshot
+/// and before its commit (the double's `before_commit`, locked reads checked at commit as CP-019's pessimistic locks
+/// behave). ALLOW: with the limits write advancing the record and every stripe (CP-019 since this lever), the DELETE's
+/// first attempt conflicts on its stripe, the loop decides again on a fresh snapshot, finds shard 0 and frees the
+/// removed bytes on it: the counter stays exact. The oracle: the same interleave with a limits write that advanced no
+/// stripe commits on the first attempt and leaves the bytes counted, so the stripe advance is what keeps it exact.
+#[test]
+fn pfdel_a_limit_set_after_the_deletes_snapshot_conflicts_and_the_retry_frees_on_shard_zero() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    for fenced in [true, false] {
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        put(&md, &ctx, GEN_A, 0x41);
+        let len = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A))
+            .unwrap()
+            .record
+            .logical_length;
+        assert!(len > 0, "harness: the version holds bytes");
+        let rows = limits_write_rows(&ctx, len, fenced);
+        let (before, first) = {
+            let mut s = md.0.lock().unwrap();
+            s.locked_reads_conflict = true;
+            (s.commits, s.commits + 1)
+        };
+        md.0.lock().unwrap().before_commit = Some(Box::new(move |n, r: &mut Rows| {
+            if n == first {
+                r.extend(rows.clone());
+            }
+        }));
+        delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+        assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+        let counted = crate::pipeline::quota::tests::shard(&md, &ctx, bucket_ctx().bucket);
+        let commits = md.0.lock().unwrap().commits - before;
+        if fenced {
+            assert_eq!(
+                commits, 2,
+                "one conflict on the stripe, one re-decided attempt"
+            );
+            assert_eq!(
+                counted,
+                Some((0, 0)),
+                "the retry freed the bytes on shard 0"
+            );
+        } else {
+            assert_eq!(commits, 1, "oracle: nothing fenced the lock-free read");
+            assert_eq!(counted, Some((i64::try_from(len).unwrap(), 0)));
+        }
+    }
+}

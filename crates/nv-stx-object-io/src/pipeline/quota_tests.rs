@@ -1854,3 +1854,70 @@ fn s419_t5_the_decrement_clamp_counts_the_deltas() {
     assert_eq!(fold(&md, &ctx, 0xF1).folded, 2);
     assert_eq!(sum_of(&md, &ctx, b), 0);
 }
+
+/// [`delete_of`] with a versioning provider bound: the stripe-fenced DELETE (pfdel lever).
+fn fenced_delete_of(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    commit: u8,
+) -> Result<(), NvStxError> {
+    use crate::pipeline::delete::{DeleteRequest, delete_current};
+    let p = crate::pipeline::versioning::tests::Aws { attachment: false };
+    block_on(delete_current(
+        md,
+        &DeleteRequest {
+            ctx,
+            bucket: c.put.bucket,
+            key: &c.put.key,
+            generation: c.put.generation,
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x01; 16])
+                .unwrap(),
+            now_ns: 1_762_000_000_000_000_000,
+            versioning: Some(&p),
+            marker_generation: None,
+            bypass_governance: false,
+            withdraw: &[],
+            withdraw_ids: &[],
+            withdraw_chunks: &[],
+            removed_event_id: None,
+            metered: false,
+        },
+    ))
+    .map(drop)
+}
+
+/// pfdel lever (XO GO, 20 November 2026), SEAM-21 INV-ADM-03 with the stripe-fenced DELETE, whose `free_in` reads shard
+/// 0 lock-free only while it is absent: a limited bucket's shard is present, so every fenced DELETE frees on it
+/// exactly. Ten PUTs and five DELETEs leave committed equal to the live bytes. DENY: a PUT past the ceiling is still
+/// `ADM_QUOTA_EXCEEDED` at W1, before and after the frees, with nothing written. ALLOW: one that fits after the frees
+/// commits. (Generations stay in 0x20..0x2F: `Case::new` numbers records by the low nibble, so each case owns its
+/// records.)
+#[test]
+fn pfdel_fenced_deletes_free_exactly_and_the_ceiling_still_refuses() {
+    let (md, ctx, b) = limited(100);
+    let cases: Vec<Case> = (0..10u8)
+        .map(|i| case_at(0x20 + i, format!("k{i}").as_bytes(), 10))
+        .collect();
+    for (i, c) in (0u8..).zip(&cases) {
+        put(&md, &ctx, c, [0xE0 + i; 16]);
+    }
+    assert_eq!(shard(&md, &ctx, b), Some((100, 0)));
+    let over = case_at(0x2C, b"over", 1);
+    let e = w1(&md, &ctx, &over, [0xF0; 16], 0, false).unwrap_err();
+    assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
+    assert_eq!(shard(&md, &ctx, b), Some((100, 0)), "nothing written");
+    for (i, c) in (0u8..).zip(&cases).filter(|(i, _)| i % 2 == 0) {
+        fenced_delete_of(&md, &ctx, c, 0xA0 + i).unwrap();
+    }
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((50, 0)),
+        "exactly the five removed"
+    );
+    put(&md, &ctx, &case_at(0x2A, b"fits", 50), [0xF1; 16]);
+    assert_eq!(shard(&md, &ctx, b), Some((100, 0)));
+    let e = w1(&md, &ctx, &case_at(0x2B, b"over2", 1), [0xF2; 16], 0, false).unwrap_err();
+    assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
+}

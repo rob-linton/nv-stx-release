@@ -30,13 +30,13 @@ use nv_stx_admission::{BurstPolicy, DimensionCode, DimensionRegistry, LimitTerms
 use nv_stx_errors::{adm, err};
 use nv_stx_metadata::authority::{
     BucketLimitsKey, BucketRecordKey, CommitOutcome, GuardedTxn as _, MarkerPut, MdError,
-    MetadataAuthority, MetadataScope, OP_GET_BUCKET_LIMITS, OP_PUT_BUCKET_LIMITS, ScopedRange,
-    TxnOptions, UsageCounterShardKey, commit_placed,
+    MetadataAuthority, MetadataScope, OP_GET_BUCKET_LIMITS, OP_PUT_BUCKET_LIMITS, PolicyStripeKey,
+    STRIPES, ScopedRange, StripeScope, TxnOptions, UsageCounterShardKey, commit_placed,
 };
 use nv_stx_metadata::records::bucket_limits::{BucketLimitEntry, BucketLimitsDocument};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::Body as _;
-use nv_stx_metadata::records::publication::PublicationMarker;
+use nv_stx_metadata::records::publication::{PolicyStripe, PublicationMarker};
 use nv_stx_metadata::records::quota::{
     COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN, MAX_SHARDS, METERED_SHARDS, SCOPE_KIND_BUCKET,
     UsageCounterShard,
@@ -395,11 +395,53 @@ async fn shards_follow_limit<T: BucketAdminTxn>(
     Ok(())
 }
 
+/// (pfdel lever, XO GO of 20 November 2026) A limits write advances the bucket's policy generation and every one of its
+/// S stripes, as a versioning write does (`bucket_admin::stage_put_versioning`). An object DELETE reads the bucket's
+/// usage shard 0 without a lock when it is absent at its snapshot (nv-stx-object-io `quota::free_in`, stripe-fenced):
+/// a DELETE whose snapshot predates this write locks its key's stripe, finds it newer and decides again; one that
+/// locked first makes this write wait. The stripes are locked first, before the document and the shards, in the order
+/// the DELETE takes them (stripe, then shard), so the two never wait on each other in a cycle.
+async fn fence_deletes<T: BucketAdminTxn>(txn: &mut T, bucket: BucketId) -> Result<(), MdError> {
+    let record_key = BucketRecordKey { bucket };
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's bucket of this ID is concealed
+    let Some(current) = txn.get_for_update::<BucketRecord>(&record_key).await? else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    if current.record.state != BucketState::Active as i32 {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    let stripes: Vec<PolicyStripeKey> = (0..STRIPES)
+        .map(|stripe| PolicyStripeKey {
+            scope: StripeScope::Bucket(bucket),
+            stripe,
+        })
+        .collect();
+    txn.get_many::<PolicyStripe>(&stripes, true).await?;
+    let next = current
+        .record
+        .bucket_policy_generation
+        .checked_add(1)
+        .ok_or_else(|| integrity("the bucket policy generation is exhausted"))?;
+    let mut record = current.record.clone();
+    record.bucket_policy_generation = next;
+    txn.put_if_revision(&record_key, &record, Some(current.revision))?;
+    // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation
+    for key in &stripes {
+        txn.put(
+            key,
+            &PolicyStripe {
+                policy_generation: next,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 async fn stage_put<T: BucketAdminTxn>(
     txn: &mut T,
     req: &PutBucketLimitsRequest<'_>,
 ) -> Result<(PublicationMarker, u64), MdError> {
-    active_bucket(txn, req.bucket).await?;
+    fence_deletes(txn, req.bucket).await?;
     let key = BucketLimitsKey { bucket: req.bucket };
     // read for update, so two writes from one generation conflict instead of both advancing it
     let current = txn.get_for_update::<BucketLimitsDocument>(&key).await?;
