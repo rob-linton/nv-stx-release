@@ -576,13 +576,9 @@ fn metered() -> crate::owner_transfer::MeteredTransfer {
 fn shard(mem: &Mem, b: u8, n: u16, committed: i64, reserved: u64, coverage: u32) {
     use nv_stx_metadata::records::quota::{SCOPE_KIND_BUCKET, UsageCounterShard};
     let dimension = nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0;
-    let key = nv_stx_metadata::authority::UsageCounterShardKey {
-        bucket: bucket(b),
-        dimension,
-        shard: n,
-    }
-    .encode(&read_scope())
-    .unwrap();
+    let key = nv_stx_metadata::authority::UsageCounterShardKey::bucket(bucket(b), dimension, n)
+        .encode(&read_scope())
+        .unwrap();
     let body = UsageCounterShard {
         scope_kind: SCOPE_KIND_BUCKET,
         scope_id: bucket(b).as_bytes().to_vec(),

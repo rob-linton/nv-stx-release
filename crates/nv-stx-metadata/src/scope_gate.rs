@@ -1412,12 +1412,7 @@ impl ScopeGate {
                 .encode(scope)?;
                 // the stripe number is the key's last two bytes (SEAM-03 §3.4.4)
                 stripe_prefix.truncate(stripe_prefix.len().saturating_sub(2));
-                let mut shard_prefix = UsageCounterShardKey {
-                    bucket: *bucket,
-                    dimension: 0,
-                    shard: 0,
-                }
-                .encode(scope)?;
+                let mut shard_prefix = UsageCounterShardKey::bucket(*bucket, 0, 0).encode(scope)?;
                 // the dimension and the shard are the key's last four bytes (SEAM-03 §3.4.4)
                 shard_prefix.truncate(shard_prefix.len().saturating_sub(4));
                 Some(Box::new(OwnershipKeys {
@@ -1563,11 +1558,11 @@ impl ScopeGate {
             FAMILY_BUCKET_RECORD if self.purpose == ScopePurpose::LimitsAdmin => true,
             // SEAM-03 INV-MD-02: (S4.19 T3) a counter of one of its buckets (0x04; `put` keeps those read-only) or of
             // its OWN namespace (0x03 and the scope's namespace ID); another namespace's 0x03 shard is refused
-            FAMILY_USAGE_COUNTER_SHARD => {
-                self.purpose == ScopePurpose::LimitsAdmin
-                    && (tail.first() == Some(&QUOTA_SCOPE_BUCKET)
-                        || self.own_namespace_shard(tail)
-                        || self.own_user_shard(tail))
+            // (merge of #3040 and the fold) guarded, so a BucketOwnershipAdmin transfer reaches its own arm below
+            FAMILY_USAGE_COUNTER_SHARD if self.purpose == ScopePurpose::LimitsAdmin => {
+                tail.first() == Some(&QUOTA_SCOPE_BUCKET)
+                    || self.own_namespace_shard(tail)
+                    || self.own_user_shard(tail)
             }
             // SEAM-03 INV-MD-02: (S4.19 T3) the accepted grant's instance, a namespace target's own namespace only
             // (`own_key` pinned the header); (user grant) a point key names the install's own kind: 0x01 for the

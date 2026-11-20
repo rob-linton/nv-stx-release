@@ -289,13 +289,9 @@ fn s419_prb_bucket_ownership_admin_reads_its_buckets_counter_shards_and_writes_n
     let s = bo_scope(2, BUCKET);
     let mut g = ScopeGate::new(&s).unwrap();
     let shard = |b: [u8; 16], dimension: u16, shard: u16| {
-        UsageCounterShardKey {
-            bucket: BucketId::from_bytes(b).unwrap(),
-            dimension,
-            shard,
-        }
-        .encode(&s)
-        .unwrap()
+        UsageCounterShardKey::bucket(BucketId::from_bytes(b).unwrap(), dimension, shard)
+            .encode(&s)
+            .unwrap()
     };
     for (d, n) in [(4, 0), (4, 7), (4, 63), (1, 0)] {
         g.get::<UsageCounterShard>(&shard(BUCKET, d, n)).unwrap();

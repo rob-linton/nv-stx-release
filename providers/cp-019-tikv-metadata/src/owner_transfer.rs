@@ -130,11 +130,7 @@ async fn locked_level<T: BucketAdminTxn>(
     }
     let keys: Vec<UsageCounterShardKey> = shards
         .iter()
-        .map(|&shard| UsageCounterShardKey {
-            bucket,
-            dimension,
-            shard,
-        })
+        .map(|&shard| UsageCounterShardKey::bucket(bucket, dimension, shard))
         .collect();
     // SEAM-21 INV-ADM-03: the level is summed from the locked values (absent keys locked too), so a counting commit
     // that locked a shard first is in it and one that comes later waits on this transaction
