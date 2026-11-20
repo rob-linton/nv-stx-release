@@ -4803,6 +4803,7 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
 
 /// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
 /// OQ-D0-17 (B) slice 1: the quorum gate of a third-party-runtime (TiKV/PD) member roll.
+pub(crate) mod meta_roll;
 pub(crate) mod roll_safety;
 pub(crate) mod service_upgrades;
 /// EX-D0-04: `GET /v1/system/plugin-packages/staged/{artifact_digest}`, the staged artifact's configuration descriptor.

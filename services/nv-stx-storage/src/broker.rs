@@ -70,12 +70,14 @@ pub(crate) fn bound_for(body: &[u8]) -> Duration {
         _ => CALL_BOUND,
     }
 }
-/// Whether `body` is the scope-free meta-health read (OQ-D0-17 (B) slice 1; bound by [`CALL_BOUND`]).
+/// Whether `body` is a scope-free meta-plane call: the meta-health read (OQ-D0-17 (B) slice 1) or the member-roll
+/// call (slice 3); both bound by [`CALL_BOUND`] and never behind the search barrier.
 #[cfg(any(feature = "data-path", test))]
 pub(crate) fn is_meta_health(body: &[u8]) -> bool {
     matches!(
         nv_stx_metadata::broker::decode_call(body),
-        Ok(nv_stx_metadata::broker::BrokerCall::MetaHealth(_))
+        Ok(nv_stx_metadata::broker::BrokerCall::MetaHealth(_)
+            | nv_stx_metadata::broker::BrokerCall::MetaRoll(_))
     )
 }
 
