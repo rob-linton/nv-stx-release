@@ -154,6 +154,15 @@ pub const CODES: &[(u32, &str)] = &[
     // S2.11 slice 3 (nv-stx3 as SEAM-18 owner, 18 November 2026): the card op
     // dev.profiles.start over the console channel, the action of its tel.profile.created record (not a registry row)
     (123, "dev.profiles.start"),
+    // S4.19 T1 slice 5 (nv-stx3 as SEAM-18 owner, 18 November 2026, the audit ledger; 120-126 are held by other lanes):
+    // a system-role caller's tenant get and list, audited on the agent's node stream (auz.system_read.*); the GET rows
+    // carry the code as the racks read's 102 does
+    (127, "tenants.get"),
+    (128, "tenants.list"),
+    // S4.19 T1 slice 6 (nv-stx3 as SEAM-18 owner, the audit ledger, 18 November 2026): a system-role caller's namespace
+    // list of one tenant and namespace get, audited as the tenant reads (auz.system_read.*)
+    (129, "tenants.namespaces.list"),
+    (130, "namespaces.get"),
     // S3.7 (WP-D2-07 task 4a; nv-stx3's SEAM-18 ruling R41, 18 November 2026): the action of storage's
     // ext.job.finished audit record (services/nv-stx-storage/src/exec/jobs/audit.rs `ACTION`); no route
     (131, "ext.job.finished"),

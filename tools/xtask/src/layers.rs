@@ -5822,6 +5822,13 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // system role-binding grants, built only by the kernel (its mint functions are part C of the slice)
     ("IngressGroupReadGrant", "mint"),
     ("RoleBindingReadGrant", "mint"),
+    // S4.19 T1 slice 3 (SEAM-03 owner nv-stx5's yes of 18 November 2026, purpose 42, C5): the read-only tenant
+    // inventory grant, built only by the kernel's `mint_tenant_inventory_read_grant` (kernel feature
+    // `namespace-profile-mint`)
+    ("TenantInventoryReadGrant", "mint"),
+    // S4.19 T1 slice 5 (SEAM-03 owner nv-stx5, purpose 44): the read-only system inventory grant, built only by the
+    // kernel's `mint_system_inventory_read_grant` (kernel feature `namespace-profile-mint`)
+    ("SystemInventoryReadGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
@@ -9924,6 +9931,33 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    /// (S4.19 T1 slice 5, SEAM-03 purpose 44) the system inventory read grant is minted only by the kernel: a mint in
+    /// storage, the agent or CP-019 (direct, as a path, or through the full type path) is refused. PRESERVE: the
+    /// kernel's own mint, the declaring crate and the grant's accessors.
+    #[test]
+    fn s419_t1e_system_inventory_read_grant_mint_refused_outside_the_kernel() {
+        for (pkg, src) in [
+            (
+                "nv-stx-storage",
+                "let g = SystemInventoryReadGrant::mint(&seal, issuer, deadline);",
+            ),
+            ("nv-stx-agent", "let f = SystemInventoryReadGrant::mint;"),
+            (
+                "cp-019-tikv-metadata",
+                "let g = nv_stx_types::context::SystemInventoryReadGrant::mint(s, i, d);",
+            ),
+        ] {
+            let e = kernel_only_constructor_violations(pkg, src);
+            assert_eq!(e.len(), 1, "{pkg}: {src}: {e:?}");
+            assert!(e[0].contains("SystemInventoryReadGrant::mint"), "{e:?}");
+        }
+        let kernel = "Ok(SystemInventoryReadGrant::mint(&SEAL, local.issuer, deadline))";
+        assert!(kernel_only_constructor_violations("nv-stx-kernel", kernel).is_empty());
+        assert!(kernel_only_constructor_violations("nv-stx-types", kernel).is_empty());
+        let use_only = "let d = grant.deadline(); let by = grant.minted_by();";
+        assert!(kernel_only_constructor_violations("nv-stx-storage", use_only).is_empty());
     }
 
     /// SEAM-02 INV-DM-32 / CT-DM-12, SEAM-01 0.39 (#463 review F3, nv-stx7): every route to a kernel-only constructor is
