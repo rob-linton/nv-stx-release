@@ -4,7 +4,10 @@
 //!
 //! * **TLS.** SEAM-12 `tls.service` (`nv_stx_net::tls::service_server_config`: TLS 1.3 only, the service groups, no
 //!   0-RTT, ALPN `http/1.1` required), the lb's own `svc` leaf as the server certificate, and [`verify`]'s client
-//!   verifier: only a SEAM-13 `frontend` certificate chained to the trust bundle's `frontend` plane.
+//!   verifier: only a SEAM-13 `frontend` certificate chained to the trust bundle's `frontend` plane whose qualifier is
+//!   this lb's ingress group.
+//! * **Sources.** (slice 7) Only TCP from `[readiness] allowed_sources` ([`sources`]); any other source is reset at
+//!   accept, before the pre-auth gate and the TLS acceptor.
 //! * **Evaluation.** nv-stx-net's [`Evaluator`] every [`EVALUATION_PERIOD_MS`] over [`LbInputs`]; probes are answered
 //!   from the cached report, never evaluated at probe time (INV-NET-10).
 //! * **Requests.** One HTTP/1.1 request per connection: `GET /readiness/v1/pools/{pool}` is 200, 404 or 503 with the
@@ -15,16 +18,17 @@
 //! `not_assigned` (INV-NET-11); the service decision missing or past its `not_after` is `authority_invalid` or
 //! `admission_expired`, and an unsynchronised kernel clock `clock_untrusted` (each fail closed); a storage session down
 //! (`STATUS=` degraded) is `metadata_unreachable` (transient); a stop is `draining` (404). Transport capacity and RDMA
-//! have no source yet and read as available. The pool and member come from the configuration until the agent's frontend
-//! reconciler delivers the ingress-group record.
+//! have no source yet and read as available. The pool, the member and the ingress group come from the configuration until
+//! the agent's frontend reconciler delivers the ingress-group record.
 
 use core::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nv_stx_net::bind::{BindPlan, plan_bind};
+use nv_stx_net::egress::IpNet;
 use nv_stx_net::plane::NodeNetworkConfig;
 use nv_stx_net::readiness::{
     EVALUATION_PERIOD_MS, Evaluator, OpaquePoolRef, ReadinessInputs, ReadinessReport,
@@ -45,6 +49,7 @@ use crate::config::{LB_READINESS, LbConfigError, ReadinessConfig, field};
 use crate::serve::gate::{ConnPermit, Gate, Limits};
 use crate::serve::respond::{Head, HeadSource, read_head};
 
+pub(crate) mod sources;
 pub(crate) mod verify;
 
 /// The listener's registry name (SEAM-12 §3.3 0x0012).
@@ -309,19 +314,39 @@ enum Outcome {
     Answered(u16),
 }
 
-/// The accept loop of `lb.readiness`; never returns. Dropping it closes the listener and aborts every connection.
+/// The accept loop of `lb.readiness`, taking TCP only from `allowed`; never returns. Dropping it closes the listener
+/// and aborts every connection.
 pub(crate) async fn run(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     limits: Limits,
+    allowed: Vec<IpNet>,
     cache: watch::Receiver<ReadinessReport>,
 ) -> Infallible {
     let gate = Gate::new(limits);
+    let mut fold = sources::RefusalFold::default();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept() => match accepted {
+                // SEAM-12 INV-NET-18: approved HAProxy frontend sources only (§3.3 row 0x0012), checked first: any
+                // other source is reset before the gate and the TLS acceptor read a byte
+                Ok((tcp, peer)) if !sources::allows(&allowed, peer.ip()) => {
+                    crate::serve::refuse(tcp);
+                    if let Some(r) = fold.refused(peer.ip(), Instant::now()) {
+                        // SEAM-18 INV-TEL-10: a source address is S3 class, so the record names its family only
+                        tracing::info!(
+                            listener = LB_READINESS_NAME,
+                            outcome = "source_not_allowed",
+                            source_family = if peer.ip().to_canonical().is_ipv4() { "ipv4" } else { "ipv6" },
+                            overflow = r.overflow,
+                            suppressed = r.suppressed,
+                            refused_total = r.refused_total,
+                            "probe connection refused: source not in readiness.allowed_sources"
+                        );
+                    }
+                }
                 Ok((tcp, peer)) => match gate.admit(peer.ip()) {
                     Ok(permit) => {
                         let (acceptor, gate, cache) = (acceptor.clone(), Arc::clone(&gate), cache.clone());
@@ -443,6 +468,8 @@ pub(crate) fn answer(request: ReadinessRequest, report: &ReadinessReport) -> (u1
 pub(crate) struct Prepared {
     /// The planned address.
     pub(crate) addr: SocketAddr,
+    /// The approved HAProxy frontend sources (slice 7).
+    pub(crate) allowed: Vec<IpNet>,
     /// `tls.service` with the frontend verifier.
     pub(crate) acceptor: TlsAcceptor,
     /// The evaluation and its inputs.
@@ -471,18 +498,13 @@ impl Prepared {
     ) -> Result<Prepared, LbConfigError> {
         let addr = plan(r, cfg_generation, id.admission_ref.service.node)?;
         let verifier =
-            verify::FrontendProbeVerifier::new(bundle, &id.peers.trust_domain).map_err(|_| {
-                field(
-                    "identity.store.trust_bundle",
-                    "lb.readiness needs a usable frontend plane in the trust bundle",
-                )
-            })?;
-        // nv-stx7's SEAM-13 ruling (2): the unmatched qualifier is visible once, at start
-        tracing::warn!(
-            listener = LB_READINESS_NAME,
-            "{}",
-            verify::QUALIFIER_UNBOUND
-        );
+            verify::FrontendProbeVerifier::new(bundle, &id.peers.trust_domain, r.ingress_group)
+                .map_err(|_| {
+                    field(
+                        "identity.store.trust_bundle",
+                        "lb.readiness needs a usable frontend plane in the trust bundle",
+                    )
+                })?;
         let signals = Arc::new(Signals::default());
         let leaf = leaf_of(id).ok_or(field(
             "identity.store.key_store",
@@ -497,6 +519,7 @@ impl Prepared {
             .ok_or(field("identity.store.admission_result", "generation 0"))?;
         Ok(Prepared {
             addr,
+            allowed: r.allowed_sources.clone(),
             acceptor,
             evaluator: Evaluator::new(
                 r.member.clone(),
@@ -520,6 +543,7 @@ impl Prepared {
     pub(crate) async fn serve(self, limits: Limits) -> Infallible {
         let Prepared {
             addr,
+            allowed,
             acceptor,
             mut evaluator,
             inputs,
@@ -543,13 +567,14 @@ impl Prepared {
             %addr,
             tls_policy = "tls.service",
             pool = evaluator.pool().as_str(),
+            allowed_sources = allowed.len(),
             "lb.readiness bound and accepting probes"
         );
         let (tx, rx) = cache(&mut evaluator, &inputs);
         let eval = evaluate(evaluator, inputs, tx);
         tokio::select! {
             never = eval => match never {},
-            never = run(listener, acceptor, limits, rx) => match never {},
+            never = run(listener, acceptor, limits, allowed, rx) => match never {},
         }
     }
 }

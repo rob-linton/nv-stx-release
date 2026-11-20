@@ -249,6 +249,7 @@ fn cp023() -> HostSession {
         let cfg = nv_stx_cp_023_admin::provider::ProviderConfig {
             release_digest: CP023_DIGEST,
             host_uid: uid,
+            frontend: None,
         };
         nv_stx_cp_023_admin::provider::serve_one(&mut prov, &cfg);
     });
