@@ -2154,7 +2154,13 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     const Y: [u8; 16] = [0x59; 16];
     // q162: an entry declaring windowless acks needs protocol floor 2 (SKEW-STALE-READ): a flagged Y's record is at 2,
     // or at Y's protocol when higher (q163: floor 3 lets an entry list its pending buckets)
-    let floor = |y: &Member| if y.windowless_acks { y.protocol.max(2) } else { 1 };
+    let floor = |y: &Member| {
+        if y.windowless_acks {
+            y.protocol.max(2)
+        } else {
+            1
+        }
+    };
     let rec = |empty: bool, y: Member| ClusterMembership {
         cluster_epoch: 3,
         protocol_floor: floor(&y),
@@ -2341,7 +2347,11 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         .expect("the record is written");
     let y = stored.member(&Y).expect("Y's entry");
     assert_eq!(y.member_state(), MemberState::Fenced);
-    assert_eq!(y.pending_buckets, vec![vec![1; 16]], "the list survives the release");
+    assert_eq!(
+        y.pending_buckets,
+        vec![vec![1; 16]],
+        "the list survives the release"
+    );
     let cleared_y = Member {
         windowless_acks: false,
         ..flagged_y

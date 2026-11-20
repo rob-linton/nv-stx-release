@@ -171,10 +171,7 @@ impl MembershipPort for Record {
             old.created_on_empty,
             now.lease.is_some(),
             now.windows.iter().any(Option::is_some),
-            nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(
-                &old,
-                victim.as_bytes(),
-            ),
+            nv_stx_cp_019_tikv_metadata::authority::windowless_unlisted(&old, victim.as_bytes()),
         ) {
             return Ok(ReleaseOutcome::NotAllowed);
         }
