@@ -948,8 +948,8 @@ async fn an_opened_pool_with_the_get_engine_is_ready() {
     let keep = r.hosted.expect("hosted");
     // D9-4: the engine is shared with the exec server, so what is kept is its Arc
     assert!(
-        keep.is::<Arc<GetEngine<NoMeta>>>(),
-        "the engine is what is kept"
+        keep.is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>(),
+        "the engine (and the s627q C1 drain log) is what is kept"
     );
 }
 
@@ -1002,7 +1002,11 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
         r.statuses
     );
     let keep = r.hosted.expect("hosted");
-    assert!(keep.is::<(Arc<GetEngine<NoMeta>>, StageLineExporter)>());
+    assert!(keep.is::<(
+        Arc<GetEngine<NoMeta>>,
+        StageLineExporter,
+        super::DataIoDrainLog<TestPool>
+    )>());
     assert_eq!(spans_at.lock().unwrap().as_deref(), Some(mount.as_path()));
     let text = std::fs::read_to_string(spool_dir(&mount).join(STAGE_FILE)).unwrap();
     let stages: Vec<Stage> = text.lines().map(|l| parse_line(l).unwrap().stage).collect();
@@ -1044,8 +1048,8 @@ async fn two_open_pools_host_the_engine_over_both() {
     );
     let keep = r.hosted.expect("hosted");
     assert!(
-        keep.is::<Arc<GetEngine<NoMeta>>>(),
-        "the engine is what is kept"
+        keep.is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>(),
+        "the engine (and the s627q C1 drain log) is what is kept"
     );
 }
 
@@ -1059,11 +1063,15 @@ async fn drive_writers_off_keeps_the_one_pool_rule() {
         r.sources.read.is_none(),
         "no engine health over two pools with drive_writers off"
     );
-    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    assert!(
+        !r.keep
+            .is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>()
+    );
     let mut h = GetHost::new(NoMeta, Handle::current());
     let r = h.host(vec![TestPool([0x81; 16])]);
     assert!(
-        r.keep.is::<Arc<GetEngine<NoMeta>>>(),
+        r.keep
+            .is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>(),
         "one pool is hosted with drive_writers off"
     );
 }
@@ -1075,11 +1083,17 @@ async fn two_pools_with_one_id_or_none_host_no_engine() {
     let mut h = GetHost::new(NoMeta, Handle::current()).with_drive_writers(true);
     let r = h.host(vec![TestPool([0x81; 16]), TestPool([0x81; 16])]);
     assert!(r.sources.read.is_none(), "no engine health");
-    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    assert!(
+        !r.keep
+            .is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>()
+    );
     let mut h = GetHost::new(NoMeta, Handle::current());
     let r = Host::<TestPool>::host(&mut h, Vec::new());
     assert!(r.sources.read.is_none());
-    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    assert!(
+        !r.keep
+            .is::<(Arc<GetEngine<NoMeta>>, super::DataIoDrainLog<TestPool>)>()
+    );
 }
 
 /// DENY: an open role whose GET lease pool cannot be allocated hosts no engine and reads `engine_stage_no_worker`.
@@ -1411,7 +1425,9 @@ fn no_write_path_reaches_an_opened_pool() {
     // `tests/q5_product_sources.rs` (lane nv-stx's #715 round 3): this scan is the second line, for code a feature this
     // run did not build leaves out.
     // the opened store (D9-4 pilot, the slice that serves a PUT): wrapped once, then shared with exactly two holders,
-    // the GET engine and the exec server's data sink (whose PUT arm writes it), and never cloned otherwise
+    // the GET engine and the exec server's data sink (whose PUT arm writes it), and never cloned otherwise. The third
+    // share is s627q C1's drain log: read-only, its drop reads each pool's data-I/O counters and nothing else
+    // (`DataIoDrainLog`)
     let pools_rs = crate_dir.join("src/pools.rs");
     let pools = code_lines(&std::fs::read_to_string(&pools_rs).unwrap());
     let count = |needle: &str| pools.iter().filter(|(_, l)| l.contains(needle)).count();
@@ -1430,6 +1446,11 @@ fn no_write_path_reaches_an_opened_pool() {
         1,
         "harness: the store's hand-off to the exec server"
     );
+    assert_eq!(
+        count(concat!("DataIoDrainLog(Arc::clone(&", "store))")),
+        1,
+        "harness: the drain log's one read-only share"
+    );
     for (n, line) in &pools {
         for needle in [
             concat!("store", ".clone()"),
@@ -1440,7 +1461,8 @@ fn no_write_path_reaches_an_opened_pool() {
                 !line.contains(needle)
                     || line.contains(concat!("let store = Arc::new(", "store);"))
                     || line.contains(concat!("GetEngine::start(meta, Arc::clone(&", "store)"))
-                    || line.contains(concat!("Arc::clone(&", "store) as _")),
+                    || line.contains(concat!("Arc::clone(&", "store) as _"))
+                    || line.contains(concat!("DataIoDrainLog(Arc::clone(&", "store))")),
                 "src/pools.rs:{n}: the opened store is cloned or shared again: {line}"
             );
         }
