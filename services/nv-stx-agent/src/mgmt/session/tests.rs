@@ -1152,10 +1152,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "GET /v1/system/ingress-groups/{ingress_group_id}",
         "GET /v1/system/ingress-groups/{ingress_group_id}/frontend-config",
         "GET /v1/system/membership",
+        "GET /v1/system/time-policy",
         // S4.19 task 1: the tenant list and get (ProductAdmin)
         "GET /v1/tenants",
         "GET /v1/tenants/{tenant_id}",
-        "GET /v1/system/time-policy",
         "GET /v1/tenants/{tenant_id}/limits",
         // S4.19 task 1 slice 4: the tenant namespace list (ProductAdmin)
         "GET /v1/tenants/{tenant_id}/namespaces",
