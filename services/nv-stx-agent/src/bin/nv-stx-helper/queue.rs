@@ -290,10 +290,15 @@ pub(crate) fn read_done(
         .collect()
 }
 
-/// Records a completed request: appends it and keeps the last [`DONE_RING_ENTRIES`].
+/// Records a completed request: appends it and keeps the last [`DONE_RING_ENTRIES`]. The result file of each request
+/// that leaves the ring is removed (S5.8 slice 9, the XO's M1): every result file is written for a request in the ring
+/// (a run's own, or a duplicate's recorded one), so `results/` holds at most [`DONE_RING_ENTRIES`] files from here on,
+/// however many requests come. A submitter reads its result within its wait while the helper acts on one request per
+/// run, so a file is never removed before its reader had it.
 pub(crate) fn record_done(
     helper: &OwnedFd,
     root_uid: u32,
+    agent: &AgentIds,
     request_id: &str,
     result: &HelperResult,
 ) -> Result<(), Refusal> {
@@ -307,5 +312,34 @@ pub(crate) fn record_done(
         out.extend_from_slice(r);
         out.push(b'\n');
     }
-    write_atomic(helper, "done", &out, 0o600, None)
+    write_atomic(helper, "done", &out, 0o600, None)?;
+    // the request already ran and its ring line is durable: a prune that fails costs one file, never the run
+    if skip > 0
+        && let Err(e) = prune_results(helper, root_uid, agent, ring.iter().take(skip))
+    {
+        tracing::warn!(error = %e.detail, "nv-stx-helper: a result file of a request out of the ring was not removed");
+    }
+    Ok(())
+}
+
+/// Removes `results/<id>.json` for each of `gone` (beneath the checked results directory; a missing file is fine). An
+/// ID that is not a plain file-name stem is skipped.
+fn prune_results<'a>(
+    helper: &OwnedFd,
+    root_uid: u32,
+    agent: &AgentIds,
+    gone: impl Iterator<Item = &'a (String, Vec<u8>)>,
+) -> Result<(), Refusal> {
+    let dir = results_dir(helper, root_uid, agent)?;
+    for (id, _) in gone {
+        if id.is_empty() || id.starts_with('.') || id.contains('/') || id.contains('\0') {
+            continue;
+        }
+        let name = format!("{id}.json");
+        match unlinkat(&dir, name.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(errno(&name, e)),
+        }
+    }
+    rustix::fs::fsync(&dir).map_err(|e| errno("the results directory", e))
 }
