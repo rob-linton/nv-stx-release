@@ -37,6 +37,7 @@ use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::context::RoleBindingReadGrant;
 use nv_stx_types::context::SystemRoleBindingGrant;
 use nv_stx_types::context::TenantInstallationGrant;
+use nv_stx_types::context::TenantUserCreateGrant;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::BindingId;
 use nv_stx_types::id::BucketId;
@@ -734,6 +735,66 @@ impl MetadataScope {
             ScopePurpose::PrincipalAdmin,
             Some(OP_CREATE_PRINCIPAL),
         ))
+    }
+
+    /// (S3.6 slice 2, `POST /v1/tenants/{tenant_id}/users`; SEAM-03 owner nv-stx's ruling Q1 option (b) of 20 November
+    /// 2026: no new purpose, no family or key change) The `PrincipalAdmin` scope of a kernel-minted
+    /// [`TenantUserCreateGrant`] (consumed: one grant, one scope), the scope [`MetadataScope::for_principal_admin`]
+    /// gives the S3 CreatePrincipal, built from the grant alone: its tenant and namespace, operation
+    /// [`OP_CREATE_PRINCIPAL`], its actor (the System evaluation's allowed principal) as the one actor whose
+    /// Idempotency `0x0B` rows it reaches, its CommitId as its reconcile identity (self-marked: the `0x0B` record
+    /// records it), its deadline, and no principal context (the actor is the grant's). The namespace epoch and policy
+    /// generation are the floors, read by nothing under this purpose. Which tenant the namespace belongs to is not
+    /// decided here: CP-019 point-reads the namespace's own NamespaceFence `0x0F` row (the one read
+    /// [`crate::scope_gate`] admits for it) in the write's transaction and refuses, concealed, a namespace that is not
+    /// the grant's tenant's or not Active.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_tenant_user_create(grant: TenantUserCreateGrant) -> Self {
+        Self::tenant_user_create(
+            NamespaceScope {
+                tenant: grant.tenant(),
+                namespace: grant.namespace(),
+            },
+            grant.actor(),
+            grant.commit(),
+            grant.deadline(),
+        )
+    }
+
+    /// (S3.6 slice 2) A test `PrincipalAdmin` scope that no kernel minted, as [`MetadataScope::for_tenant_user_create`]
+    /// builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_tenant_user_create(
+        scope: NamespaceScope,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::tenant_user_create(scope, actor, commit, deadline)
+    }
+
+    fn tenant_user_create(
+        scope: NamespaceScope,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::PrincipalAdmin,
+            Some(OP_CREATE_PRINCIPAL),
+        );
+        s.self_marked = Some(commit);
+        s.profile_actor = Some(actor);
+        s
     }
 
     /// (S4.7, WP-D3-07 task 2) The `IdentityAdmin` scope of an identity-mapping operation: every field from the

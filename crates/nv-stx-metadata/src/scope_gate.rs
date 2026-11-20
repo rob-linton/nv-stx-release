@@ -183,6 +183,13 @@
 //! operation, every other family and every other domain is refused. It is the one restricted purpose a read snapshot
 //! serves (`authority::snapshot_scope`); the snapshot's reads check this same table (`authority::snapshot_key`,
 //! `snapshot_range`, and the census pages' `directory_census_range` and `staging_lease_range`).
+//!
+//! (S3.6 slice 2; SEAM-03 owner nv-stx's ruling Q3 of 20 November 2026) [`ScopePurpose::PrincipalAdmin`] stays
+//! unrestricted but for ONE arm: its own namespace's NamespaceFence `0x0F` row is reached only by an exact point get
+//! (the scope's namespace header and the family byte), the read the grant-built scope of `POST
+//! /v1/tenants/{tenant_id}/users` makes to refuse a namespace that is not its tenant's or not Active; every range read,
+//! write and delete of `0x0F` under the purpose is refused. The S3 CreatePrincipal context, which never touches `0x0F`,
+//! passes every other family exactly as before.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -206,6 +213,7 @@ use crate::authority::FAMILY_JOB_IDEMPOTENCY_INDEX;
 use crate::authority::FAMILY_JOB_QUEUE_INDEX;
 use crate::authority::FAMILY_LIMITS_CONFIG;
 use crate::authority::FAMILY_LOCAL_CREDENTIAL;
+use crate::authority::FAMILY_NAMESPACE_FENCE;
 use crate::authority::FAMILY_NAMESPACE_SECURITY_PROFILE;
 use crate::authority::FAMILY_OBJECT_VERSION;
 use crate::authority::FAMILY_OUTBOX_CONSUMER;
@@ -1494,6 +1502,35 @@ impl ScopeGate {
         Ok(())
     }
 
+    /// (S3.6 slice 2; SEAM-03 owner nv-stx's ruling Q3 of 20 November 2026) The one `PrincipalAdmin` arm: under that
+    /// purpose (unrestricted otherwise, so the S3 CreatePrincipal context passes exactly as before) the NamespaceFence
+    /// `0x0F` family is reached only by a point get (`point` = `Some(key)`) of the scope's own namespace's row, its key
+    /// exactly the scope's namespace header and the family byte, nothing after it: the record that holds the
+    /// namespace's owning tenant (its owner stamp, and the key's tenant) and its lifecycle (`fence_state`), which the
+    /// grant-built `PrincipalAdmin` scope of `POST /v1/tenants/{tenant_id}/users` reads before it creates anything. A
+    /// range read, write or delete of `0x0F` (`point` = `None`) is refused. Every other purpose and family is unchanged.
+    // SEAM-03 INV-MD-02: (nv-stx's Q3) one read of the grant's own namespace's record, never another namespace's key
+    fn principal_admin_fence(
+        &self,
+        domain: DomainClass,
+        family: u8,
+        point: Option<&[u8]>,
+    ) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::PrincipalAdmin
+            || domain != DomainClass::Namespace
+            || family != FAMILY_NAMESPACE_FENCE
+        {
+            return Ok(());
+        }
+        let exact = point.is_some_and(|k| {
+            !self.header.is_empty()
+                && k.len() == self.header.len().saturating_add(1)
+                && k.starts_with(self.header.as_slice())
+                && k.last() == Some(&FAMILY_NAMESPACE_FENCE)
+        });
+        if exact { Ok(()) } else { Err(violation()) }
+    }
+
     /// Whether this gate restricts anything (module doc).
     pub fn restricted(&self) -> bool {
         restricts(self.purpose)
@@ -1522,6 +1559,7 @@ impl ScopeGate {
     // SEAM-03 INV-MD-02: a grant scope reads only the ruled families
     pub fn get<R: Record>(&self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, Some(key))?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -1688,6 +1726,7 @@ impl ScopeGate {
             return Err(violation());
         }
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         // SEAM-03 INV-MD-02: (S4.2-B) only a tenant target's role check range-reads the System 0x06 rows (the codec
         // builds its bounds under the System header alone); a namespace target's scope never does
         if self.purpose == ScopePurpose::LimitsAdmin
@@ -1712,6 +1751,7 @@ impl ScopeGate {
     // SEAM-03 INV-MD-07: (nv-stx5's condition 1) every audit scan is bounded to the scope's own partition prefix
     pub fn scan_range<R: Record>(&self, range: &KeyRange) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Scan)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
             let Some((prefix, _)) = &self.binding else {
@@ -1781,6 +1821,7 @@ impl ScopeGate {
         expected: Option<Option<u64>>,
     ) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -2013,6 +2054,7 @@ impl ScopeGate {
     /// one ([`Self::meter_prunes`]).
     pub fn delete<R: Record>(&mut self, key: &[u8]) -> Result<(), MdError> {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Delete)?;
+        self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-61: (S4.21 task 5, nv-stx's conditions (b), (c)) the meter scope deletes only one own meter

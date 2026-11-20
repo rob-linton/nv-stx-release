@@ -29,10 +29,14 @@ use nv_stx_auth::s3cred::{
 };
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, MarkerPut, MdError, MetadataAuthority, MetadataScope,
-    OP_CREATE_PRINCIPAL, PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose,
-    TxnOptions, commit_placed,
+    CommitOutcome, GuardedTxn, IdempotencyRecordKey, MarkerPut, MdError, MetadataAuthority,
+    MetadataScope, NamespaceFenceKey, OP_CREATE_PRINCIPAL, OutboxEventDraft, OutboxPosition,
+    PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose, TxnOptions,
+    commit_placed,
 };
+use nv_stx_metadata::records::credential::S3CredentialBody;
+use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
+use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::policy_state::S3CredentialById;
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
@@ -213,6 +217,253 @@ where
         credential: req.credential,
         mirror_generation: 1,
         commit_ts,
+    })
+}
+
+/// (S3.6 slice 2) What the management create committed (or, for a replay, what the first request committed), and where
+/// its T1 audit row sits. Holds no secret; its `Debug` never renders the access key ID (SEAM-07 INV-S3-39).
+#[derive(Clone, PartialEq, Eq)]
+pub struct TenantUserCreated {
+    pub principal: PrincipalId,
+    pub credential: CredentialId,
+    /// The credential's access key ID (`NX` and 18 base32 characters).
+    pub access_key_id: String,
+    /// The `auz.principal.created` row's outbox position.
+    pub audit: OutboxPosition,
+    /// That event's SEAM-18 event ID.
+    pub audit_event_id: [u8; 16],
+    /// `true`: a replay of a committed request under the same key and digest; nothing was written now, and no secret
+    /// exists for it (SEAM-14 INV-AUZ-42).
+    pub replayed: bool,
+}
+
+impl core::fmt::Debug for TenantUserCreated {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TenantUserCreated")
+            .field("principal", &self.principal)
+            .field("credential", &self.credential)
+            .field("audit", &self.audit)
+            .field("replayed", &self.replayed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S3.6 slice 2) What the audit closure of [`create_tenant_user`] is told: the new principal, its credential and its
+/// access key ID, never the secret.
+pub struct CreatedIds<'a> {
+    pub principal: PrincipalId,
+    pub credential: CredentialId,
+    pub access_key_id: &'a str,
+}
+
+/// The one refusal of the namespace check (SEAM-03 owner nv-stx's ruling Q3: concealed, never `MD_SCOPE_VIOLATION`
+/// with detail): an absent namespace, another tenant's and one whose lifecycle admits no principal answer alike.
+fn concealed() -> MdError {
+    refuse(err::ERR_CONCEALED_NOT_FOUND)
+}
+
+fn replay_malformed(why: &'static str) -> MdError {
+    MdError::from(nv_stx_metadata::error::MdCodecError::ValueMalformed(why))
+}
+
+/// (S3.6 slice 2, `POST /v1/tenants/{tenant_id}/users`, EN-D2-07; SEAM-03 owner nv-stx's rulings Q1 (b) and Q3 of 20
+/// November 2026, SEAM-14 owner nv-stx7's rulings of the same day) The management create of a tenant user and its first
+/// S3 credential: the same rows as [`create_principal`] (the mirror at generation 1, the coupled `0x08` + `0x45`, each
+/// insert-if-absent, the secret sealed by `sealer`, through the one [`stage_create`]), plus the mutation's own T1 audit
+/// row and idempotency record, in one guarded transaction (SEAM-17 §3.6 "Storage"):
+///
+/// 1. The scope is the grant-built `PrincipalAdmin` scope ([`MetadataScope::for_tenant_user_create`]): operation
+///    CreatePrincipal, self-marked with `req.commit_id`, its actor `idem.actor`; anything else is `MD_SCOPE_VIOLATION`
+///    before anything is read. The secret is sealed before the transaction opens (no `Active` member:
+///    `AUZ_DEPENDENCY_UNAVAILABLE`, nothing begun).
+/// 2. The actor's Idempotency `0x0B` record for the key fingerprint: present with the same binding digest, the first
+///    request's principal, credential and access key ID are answered (read back from its `0x45` and `0x08` rows) and
+///    nothing is written, with no secret; present with another digest, `ERR_IDEMPOTENCY_KEY_REUSED`.
+/// 3. ONE point read of the namespace's own NamespaceFence `0x0F` row under the scope (its key carries the grant's
+///    tenant and namespace, and its value header the owning tenant): absent (no such namespace, or another tenant's) or
+///    not `Active` is `ERR_CONCEALED_NOT_FOUND` with nothing written.
+/// 4. The rows, then the caller's `audit.required` event (`audit`, told the IDs and never the secret; outbox partition
+///    0), then the `0x0B` record of the outcome (status 201, `resource_id` the credential), insert-if-absent; committed
+///    with the CreatePrincipal marker. All of it commits together or not at all.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`, `ERR_MALFORMED_MESSAGE`, `AUZ_DEPENDENCY_UNAVAILABLE`: as [`create_principal`], before any
+///   transaction.
+/// - `ERR_IDEMPOTENCY_KEY_REUSED`; `ERR_CONCEALED_NOT_FOUND` (step 3); nothing written.
+/// - The audit closure's refusal; `MD_CONFLICT` (a reused principal, credential, access key ID or key record),
+///   `MD_AMBIGUOUS_COMMIT` with the CommitId, or the store's failure class.
+pub async fn create_tenant_user<A, F>(
+    authority: &A,
+    sealer: &dyn SecretSealer,
+    req: &CreatePrincipalRequest<'_>,
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    audit: F,
+) -> Result<TenantUserCreated, MdError>
+where
+    A: MetadataAuthority,
+    F: FnOnce(&CreatedIds<'_>) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
+{
+    // SEAM-03 INV-MD-02: only the grant's own scope (its CommitId, its actor) writes here; the S3 context's never does
+    if req.scope.purpose() != ScopePurpose::PrincipalAdmin
+        || req.scope.operation() != Some(OP_CREATE_PRINCIPAL)
+        || req.scope.self_marked_commit() != Some(&req.commit_id)
+        || req.scope.profile_actor() != Some(&idem.actor)
+    {
+        return Err(refuse(md::MD_SCOPE_VIOLATION));
+    }
+    if !is_record_access_key_id(req.access_key_id) {
+        return Err(refuse(err::ERR_MALFORMED_MESSAGE));
+    }
+    let (Some(tenant), Some(namespace)) = (req.scope.tenant_id(), req.scope.namespace_id()) else {
+        return Err(refuse(md::MD_SCOPE_VIOLATION));
+    };
+    let ns = NamespaceScope { tenant, namespace };
+    let rec = credential_record(ns, req, sealer)?;
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_tenant_user(&mut txn, req, &rec, ns, idem, audit).await {
+        Ok((created, Some(m))) => {
+            let CommitOutcome::Committed { .. } =
+                commit_placed(txn, MarkerPut::standalone, m).await?;
+            Ok(created)
+        }
+        // a replay wrote nothing: the transaction is let go
+        Ok((created, None)) => {
+            let _ = txn.rollback().await;
+            Ok(created)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// [`create_tenant_user`]'s steps 2-4 in `txn`; `None` for the marker: a replay, nothing queued.
+async fn stage_tenant_user<T, F>(
+    txn: &mut T,
+    req: &CreatePrincipalRequest<'_>,
+    rec: &S3CredentialRecord,
+    ns: NamespaceScope,
+    idem: &crate::namespace_profile::ProfileIdempotency,
+    audit: F,
+) -> Result<(TenantUserCreated, Option<PublicationMarker>), MdError>
+where
+    T: GuardedTxn + Send,
+    F: FnOnce(&CreatedIds<'_>) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
+{
+    let key = IdempotencyRecordKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request, before anything
+    // else is read or written
+    if let Some(prior) = txn.get::<IdempotencyRecord>(&key).await? {
+        return replayed(txn, &prior.record, idem).await.map(|c| (c, None));
+    }
+    // SEAM-03 INV-MD-02: (nv-stx's Q3) the one read of the namespace's own record, keyed from the grant's namespace under
+    // its tenant: another tenant's namespace has no row under this key, so it answers exactly as an absent one
+    let fence = txn.get::<NamespaceFence>(&NamespaceFenceKey).await?;
+    match fence {
+        Some(f) if f.record.state()? == FenceState::Active => {}
+        _ => {
+            tracing::info!(
+                "tenant user create: the namespace is not this tenant's Active one; concealed"
+            );
+            return Err(concealed());
+        }
+    }
+    let marker = stage_create(txn, req, rec, ns)?;
+    // SEAM-18 INV-TEL-02: the create's T1 audit row commits with it or not at all (SEAM-17 §3.6 "Storage")
+    let (draft, audit_event_id) = audit(&CreatedIds {
+        principal: req.principal,
+        credential: req.credential,
+        access_key_id: req.access_key_id,
+    })?;
+    let at = txn.emit(draft).await?;
+    // SEAM-20 INV-ERR-24: the outcome's record, insert-if-absent (a concurrent first request conflicts); it names the
+    // credential, never the secret (SEAM-14 INV-AUZ-42: no secret is stored for replay)
+    txn.put_if_revision(
+        &key,
+        &IdempotencyRecord {
+            actor_id: idem.actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: idem.binding_digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: 201,
+            etag_revision: None,
+            commit_id: req.commit_id.as_bytes().to_vec(),
+            audit_event_id: audit_event_id.to_vec(),
+            audit_partition: u32::from(at.partition),
+            audit_commit_order: at.commit_order,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: req.credential.as_bytes().to_vec(),
+        },
+        None,
+    )?;
+    Ok((
+        TenantUserCreated {
+            principal: req.principal,
+            credential: req.credential,
+            access_key_id: req.access_key_id.to_owned(),
+            audit: at,
+            audit_event_id,
+            replayed: false,
+        },
+        Some(marker),
+    ))
+}
+
+/// A replay's answer: the first request's IDs, read back from its credential's `0x45` and `0x08` rows (the record
+/// names the credential), with nothing written and no secret.
+async fn replayed<T: GuardedTxn + Send>(
+    txn: &mut T,
+    r: &IdempotencyRecord,
+    idem: &crate::namespace_profile::ProfileIdempotency,
+) -> Result<TenantUserCreated, MdError> {
+    if r.binding_digest.as_slice() != idem.binding_digest {
+        return Err(refuse(err::ERR_IDEMPOTENCY_KEY_REUSED));
+    }
+    let (Ok(credential), Ok(audit_event_id), Ok(partition)) = (
+        <[u8; 16]>::try_from(r.resource_id.as_slice())
+            .map_err(|_| ())
+            .and_then(|c| CredentialId::from_bytes(c).map_err(|_| ())),
+        <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
+        u16::try_from(r.audit_partition),
+    ) else {
+        return Err(replay_malformed("idempotency record names no credential"));
+    };
+    let index = txn
+        .get::<S3CredentialById>(&S3CredentialByIdKey { credential })
+        .await?
+        .ok_or_else(|| replay_malformed("a replayed credential has no 0x45 row"))?;
+    let body = txn
+        .get::<S3CredentialBody>(&S3CredentialKey {
+            access_key_id: index.record.access_key_id.clone(),
+        })
+        .await?
+        .ok_or_else(|| replay_malformed("a replayed credential has no 0x08 row"))?;
+    // SEAM-03 INV-MD-38: the coupled rows name each other
+    if body.record.credential_id.as_slice() != credential.as_bytes().as_slice() {
+        return Err(replay_malformed("a replayed credential's rows disagree"));
+    }
+    let principal = <[u8; 16]>::try_from(body.record.principal_id.as_slice())
+        .ok()
+        .and_then(|p| PrincipalId::from_bytes(p).ok())
+        .ok_or_else(|| replay_malformed("a replayed credential names no principal"))?;
+    let access_key_id = String::from_utf8(index.record.access_key_id.clone())
+        .map_err(|_| replay_malformed("a replayed access key ID is not text"))?;
+    Ok(TenantUserCreated {
+        principal,
+        credential,
+        access_key_id,
+        audit: OutboxPosition {
+            partition,
+            commit_order: r.audit_commit_order,
+        },
+        audit_event_id,
+        replayed: true,
     })
 }
 
