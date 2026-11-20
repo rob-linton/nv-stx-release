@@ -241,3 +241,184 @@ fn s27_3e_a_tree_that_breaks_a_rule_is_refused() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// The log lines `f` emits at `info` and above, captured on this thread (the R-FLAKE-1 second dispatcher forced, so the
+/// scoped subscriber is asked about every callsite).
+pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    });
+    std::sync::LazyLock::force(&SECOND);
+    let log = Log::default();
+    let w = log.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let out = tracing::subscriber::with_default(sub, || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// The withdrawal refusal's log line.
+pub(crate) const WITHDRAWN_LINE: &str = "releases: the release is withdrawn on this node; refused";
+
+/// A scratch state directory with `releases/` (0755) beneath it, the node's layout ([`ReleaseTree::at_state`]).
+pub(crate) fn state_scratch(tag: &str) -> PathBuf {
+    let state = scratch(tag);
+    let releases = state.join(RELEASES);
+    std::fs::create_dir(&releases).unwrap();
+    std::fs::set_permissions(&releases, std::fs::Permissions::from_mode(0o755)).unwrap();
+    state
+}
+
+/// Writes the helper's marker for `release` under the state directory `state`: `releases-withdrawn/` 0755 (made
+/// when absent) and `<hex>` as an empty 0444 file.
+pub(crate) fn withdraw(state: &Path, release: &[u8; 32]) {
+    let dir = state.join(WITHDRAWN_DIR);
+    if !dir.exists() {
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let m = dir.join(hex(release));
+    std::fs::write(&m, b"").unwrap();
+    std::fs::set_permissions(&m, std::fs::Permissions::from_mode(0o444)).unwrap();
+}
+
+/// DENY: a withdrawn release is refused `EXT_PROVIDER_UNAVAILABLE` with one warn; ALLOW: the same tree reads unmarked.
+#[test]
+fn s16_withdraw_a_marked_release_is_refused_with_one_warn() {
+    let state = state_scratch("withdraw-file");
+    let release = Plugin::new(WORKER).install(&state.join(RELEASES));
+    let other = Plugin::new(b"\x7fELF another worker").install(&state.join(RELEASES));
+    let tree = ReleaseTree::at_state(&state, me());
+    // ALLOW: not withdrawn (no releases-withdrawn/ at all yet)
+    assert!(tree.plugin(&release).is_ok());
+    assert_eq!(tree.refuse_withdrawn(&release), Ok(()));
+    withdraw(&state, &release);
+    let (r, text) = logged(|| tree.plugin(&release).map(|_| ()));
+    assert_eq!(r, Err(ext::EXT_PROVIDER_UNAVAILABLE));
+    assert_eq!(text.matches(WITHDRAWN_LINE).count(), 1, "{text}");
+    assert!(text.contains("WARN"), "{text}");
+    assert!(text.contains(&hex(&release)), "{text}");
+    assert_eq!(
+        tree.refuse_withdrawn(&release),
+        Err(ext::EXT_PROVIDER_UNAVAILABLE)
+    );
+    // ALLOW: another release beside it is untouched
+    assert!(tree.plugin(&other).is_ok());
+    // ALLOW: the marker gone (a reinstall), the release reads again through the same held descriptors
+    std::fs::remove_file(state.join(WITHDRAWN_DIR).join(hex(&release))).unwrap();
+    assert!(tree.plugin(&release).is_ok());
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// DENY: a marker that is a directory, a symlink (dangling or not) or a FIFO refuses too: any type, never followed.
+#[test]
+fn s16_withdraw_a_marker_of_any_type_refuses() {
+    for kind in ["dir", "symlink", "dangling", "fifo"] {
+        let state = state_scratch(&format!("withdraw-{kind}"));
+        let release = Plugin::new(WORKER).install(&state.join(RELEASES));
+        let tree = ReleaseTree::at_state(&state, me());
+        assert!(
+            tree.plugin(&release).is_ok(),
+            "{kind}: the unmarked tree reads"
+        );
+        let dir = state.join(WITHDRAWN_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = dir.join(hex(&release));
+        match kind {
+            "dir" => std::fs::create_dir(&m).unwrap(),
+            "symlink" => std::os::unix::fs::symlink(state.join(RELEASES), &m).unwrap(),
+            "dangling" => std::os::unix::fs::symlink(state.join("nowhere"), &m).unwrap(),
+            _ => rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &m,
+                FileType::Fifo,
+                Mode::from_raw_mode(0o444),
+                0,
+            )
+            .unwrap(),
+        }
+        let (r, text) = logged(|| tree.plugin(&release).map(|_| ()));
+        assert_eq!(r, Err(ext::EXT_PROVIDER_UNAVAILABLE), "{kind}");
+        assert_eq!(text.matches(WITHDRAWN_LINE).count(), 1, "{kind}: {text}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}
+
+/// DENY: a `releases-withdrawn` that is a symlink, a file or group-writable refuses every release (fail closed).
+#[test]
+fn s16_withdraw_an_untrusted_markers_directory_refuses_every_release() {
+    for kind in ["symlink", "file", "group-writable"] {
+        let state = state_scratch(&format!("withdraw-dir-{kind}"));
+        let release = Plugin::new(WORKER).install(&state.join(RELEASES));
+        let dir = state.join(WITHDRAWN_DIR);
+        match kind {
+            "symlink" => {
+                let elsewhere = state.join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+            }
+            "file" => std::fs::write(&dir, b"").unwrap(),
+            _ => {
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+            }
+        }
+        let tree = ReleaseTree::at_state(&state, me());
+        assert_eq!(
+            tree.plugin(&release).map(|_| ()),
+            Err(ext::EXT_PROVIDER_UNAVAILABLE),
+            "{kind}"
+        );
+        // ALLOW twin: the directory made right, with no marker in it, the release reads
+        let _ = std::fs::remove_file(&dir);
+        let _ = std::fs::remove_dir(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            ReleaseTree::at_state(&state, me()).plugin(&release).is_ok(),
+            "{kind}"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}
+
+/// A `releases-withdrawn/` created after the first check (absent at start) is still seen by the next check.
+#[test]
+fn s16_withdraw_a_markers_directory_made_after_start_is_seen() {
+    let state = state_scratch("withdraw-late");
+    let release = Plugin::new(WORKER).install(&state.join(RELEASES));
+    let tree = ReleaseTree::at_state(&state, me());
+    assert_eq!(tree.refuse_withdrawn(&release), Ok(()));
+    assert!(tree.withdrawn.get().is_none(), "nothing to hold yet");
+    withdraw(&state, &release);
+    assert_eq!(
+        tree.refuse_withdrawn(&release),
+        Err(ext::EXT_PROVIDER_UNAVAILABLE)
+    );
+    assert!(
+        tree.withdrawn.get().is_some(),
+        "held from the first check that found it"
+    );
+    let _ = std::fs::remove_dir_all(&state);
+}

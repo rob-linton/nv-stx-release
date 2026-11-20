@@ -85,6 +85,17 @@
         "tls_pin": { "type": "string", "pattern": "^(spki|cert)-sha256:[0-9a-f]{64}$", "description": "The BMC certificate's pin: the SHA-256 of its SubjectPublicKeyInfo or of its DER, as 64 lowercase hex digits." }
       }
     },
+    "frontend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ingress_group", "frontend"],
+      "description": "Interim (D3; S5.8 slice 9), replaced by the assignment record (SEAM-11/12): the ingress group and frontend this node serves as an agent-managed HAProxy frontend (SEAM-12 §3.10.4 Managed). Absent binds nothing: no frontend reconciler runs. nv-stx-helper writes ingress_group and frontend into CP-023's service drop-in (NVSTX_CP023_FRONTEND_INGRESS_GROUP, NVSTX_CP023_FRONTEND_ID) after checking them again; CP-023's closed internal frontend-config op renders only that binding.",
+      "properties": {
+        "ingress_group": { "type": "string", "pattern": "^ig_[a-z2-7]{26}$", "description": "The canonical text of the SEAM-02 IngressGroupId (it must round-trip)." },
+        "frontend": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$", "description": "The SEAM-12 frontend token: 1-32 bytes of [a-z0-9_-], a letter first." },
+        "poll_s": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 5, "description": "Seconds between reconcile passes." }
+      }
+    },
     "identity": {
       "type": "object",
       "additionalProperties": false,
