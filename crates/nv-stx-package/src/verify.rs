@@ -2427,7 +2427,8 @@ mod step7_vendor_pins {
                 "{n} is pinned"
             );
         }
-        assert_eq!(VENDOR_PINNED_NAMES.len(), 52);
+        // 52, plus 11 forms of the four NIXL 1.5.2 pins (S0.9 task 4; libnixl.so is both soname and file)
+        assert_eq!(VENDOR_PINNED_NAMES.len(), 63);
     }
 
     /// The rule covers exactly the core kinds on a generic-host target.

@@ -7,7 +7,7 @@
 // Sorted bytewise and deduplicated. Compiled in: never read from a file at run time.
 // Declared as `crate::generated::vendor_pins`; read through `crate::verify`.
 
-/// The pinned vendor library names (52 entries), sorted, so `binary_search` finds an exact match.
+/// The pinned vendor library names (63 entries), sorted, so `binary_search` finds an exact match.
 pub(crate) const VENDOR_PINNED_NAMES: &[&str] = &[
     "libcuobjserver",
     "libcuobjserver.so.2",
@@ -42,10 +42,21 @@ pub(crate) const VENDOR_PINNED_NAMES: &[&str] = &[
     "libmlx5",
     "libmlx5.so.1",
     "libmlx5.so.1.27.64.0",
+    "libnixl",
+    "libnixl-build",
+    "libnixl-common",
+    "libnixl.so",
+    "libnixl_build",
+    "libnixl_build.so",
+    "libnixl_common",
+    "libnixl_common.so",
     "libnvstx-nvidia-shim",
     "libnvstx_nvidia_shim",
     "libnvstx_nvidia_shim.so.1",
     "libnvstx_nvidia_shim.so.1.0.0",
+    "libplugin-ucx",
+    "libplugin_UCX.so",
+    "libplugin_ucx",
     "librdmacm",
     "librdmacm.so.1",
     "librdmacm.so.1.4.64.0",
