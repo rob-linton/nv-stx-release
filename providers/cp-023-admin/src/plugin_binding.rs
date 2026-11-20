@@ -23,6 +23,11 @@
 //! `plugin_binding_id` (field 6; nv-stx3's SEAM-17 ruling of 16 November 2026: a binding is a sub-resource of the bucket,
 //! never a scope), forwarding `metadata.plugin_bindings.enable` or `.disable`; their success is 200, and a 2xx of any
 //! other status is not one.
+//!
+//! S2.7 task 3 slice 4: `PATCH …/plugin-bindings/{plugin_binding_id}/config` is a [`change`] ([`Verb::ConfigUpdate`])
+//! that carries its `If-Match` (required: `ERR_PRECONDITION_REQUIRED` without it) and forwards
+//! `metadata.plugin_bindings.config.update`; [`config_get`] serves `GET …/config`, a read with no key, forwarding
+//! `metadata.plugin_bindings.config.get`. Settings, schema and values are CP-019's and storage's to judge.
 
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{
@@ -160,11 +165,20 @@ pub const ENABLE_OPERATION: &str = "namespaces.buckets.plugin_bindings.enable";
 /// (S2.7 task 3 slice 3) The disable route's operation (SEAM-17 registry row).
 pub const DISABLE_OPERATION: &str = "namespaces.buckets.plugin_bindings.disable";
 
-/// Which of the two change routes a dispatch is.
+/// (S2.7 task 3 slice 4) The config read's operation (SEAM-17 registry row).
+pub const CONFIG_GET_OPERATION: &str = "namespaces.buckets.plugin_bindings.config.get";
+/// (S2.7 task 3 slice 4) The config change's operation (SEAM-17 registry row).
+pub const CONFIG_UPDATE_OPERATION: &str = "namespaces.buckets.plugin_bindings.config.update";
+/// (S2.7 task 3 slice 4) The inner operation CP-019 serves for the config read.
+pub const INNER_CONFIG_GET: &str = "metadata.plugin_bindings.config.get";
+
+/// Which of the binding's keyed routes a dispatch is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verb {
     Enable,
     Disable,
+    /// (S2.7 task 3 slice 4) `PATCH …/config`: the one keyed route that carries an `If-Match`.
+    ConfigUpdate,
 }
 
 impl Verb {
@@ -174,6 +188,7 @@ impl Verb {
         match self {
             Self::Enable => "metadata.plugin_bindings.enable",
             Self::Disable => "metadata.plugin_bindings.disable",
+            Self::ConfigUpdate => "metadata.plugin_bindings.config.update",
         }
     }
 }
@@ -237,9 +252,14 @@ pub fn change(
         );
         return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
     }
-    if request.if_match.is_some() {
-        return refuse(err::ERR_REVISION_CONFLICT, &id);
-    }
+    // (slice 4) the config change carries its If-Match (428 without it, SEAM-17 INV-MGT-11); the enable and disable
+    // take none
+    let if_match = match (verb, request.if_match) {
+        (Verb::ConfigUpdate, None) => return refuse(err::ERR_PRECONDITION_REQUIRED, &id),
+        (Verb::ConfigUpdate, m) => m,
+        (_, Some(_)) => return refuse(err::ERR_REVISION_CONFLICT, &id),
+        (_, None) => None,
+    };
     // The SEAM-16 §3.19.5 inner hop, as for create
     let inner = DispatchRequest {
         request_id: request.request_id.clone(),
@@ -250,7 +270,7 @@ pub fn change(
             value: binding.to_text(),
         }],
         principal: request.principal.clone(),
-        if_match: None,
+        if_match,
         idempotency: request.idempotency.clone(),
         body: request.body.clone(),
         deadline_unix_ms: request.deadline_unix_ms,
@@ -373,6 +393,75 @@ pub fn get(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispatch
             tracing::warn!("cp-023: binding read not answered; nothing was written");
             refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id)
         }
+    }
+}
+
+/// (S2.7 task 3 slice 4) Handles the owner's `GET …/plugin-bindings/{plugin_binding_id}/config`, a read: the chain is
+/// `[tenant, namespace, bucket]` and the dispatch carries fields 3, 4 and 14 (malformed otherwise), field 6 names the
+/// binding (a malformed or missing one is the concealed not-found), the caller is a principal of the target's own
+/// tenant (anyone else is the concealed not-found), no `If-Match` (412). The inner `metadata.plugin_bindings.config.get`
+/// carries fields 4 and 14, no field 9, and the binding's canonical field 6, and nothing is forwarded for a refusal.
+/// CP-019's 200 is answered when it carries the configuration's ETag; a read wrote nothing, so an unanswered forward is
+/// `ERR_DEPENDENCY_UNAVAILABLE`.
+pub fn config_get(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
+    let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
+        // decode_request refuses it first; never reached
+        return DispatchResponse {
+            status: 400,
+            body: Vec::new(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        };
+    };
+    let (Some(target), Some(principal)) = (target_of(&request.target_chain), reader_of(request))
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, &id);
+    };
+    // SEAM-14 INV-AUZ-15: the binding is looked up only under the chain's bucket, and a malformed ID names no binding
+    let Some(binding) = binding_of(&request.path_params) else {
+        tracing::info!(
+            "cp-023: binding config read refused: field 6 names no well-formed plugin binding"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    };
+    // SEAM-14 INV-AUZ-62: only a principal of the bucket's own tenant can own it; anyone else sees an absent binding
+    let home = matches!(
+        principal.home,
+        nv_stx_types::principal::PrincipalHome::Tenant(t) if *t.as_bytes() == target.0
+    );
+    if !home {
+        tracing::info!(
+            "cp-023: binding config read refused: the caller is not of the bucket's tenant"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    }
+    if request.if_match.is_some() {
+        return refuse(err::ERR_REVISION_CONFLICT, &id);
+    }
+    let inner = DispatchRequest {
+        request_id: request.request_id.clone(),
+        operation: INNER_CONFIG_GET.to_owned(),
+        target_chain: request.target_chain.clone(),
+        path_params: vec![PathParam {
+            name: PLUGIN_BINDING_ID.to_owned(),
+            value: binding.to_text(),
+        }],
+        principal: request.principal.clone(),
+        if_match: None,
+        idempotency: None,
+        body: Vec::new(),
+        deadline_unix_ms: request.deadline_unix_ms,
+        principal_state_generation: request.principal_state_generation,
+        ..DispatchRequest::default()
+    };
+    match forward.forward(&inner) {
+        Forwarded::Answered(r) if r.status == 200 && r.etag_revision.is_none() => {
+            tracing::error!("cp-023: CP-019's binding config view has no revision");
+            refuse(err::ERR_INTERNAL, &id)
+        }
+        Forwarded::Answered(r) => r,
+        // a read wrote nothing whatever became of it: retry
+        Forwarded::NotSent | Forwarded::Unknown => refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id),
     }
 }
 
@@ -591,6 +680,7 @@ mod tests {
         let (op, body) = match verb {
             Verb::Enable => (ENABLE_OPERATION, &b""[..]),
             Verb::Disable => (DISABLE_OPERATION, &br#"{"teardown":"drain"}"#[..]),
+            Verb::ConfigUpdate => (CONFIG_UPDATE_OPERATION, PATCH_BODY),
         };
         r.operation = op.into();
         r.body = body.to_vec();
@@ -828,5 +918,129 @@ mod tests {
             answer: None,
         };
         assert_eq!(get(&read_request(TENANT, TENANT), &silent).status, 503);
+    }
+
+    /// A config PATCH body, carried verbatim (storage parses it).
+    const PATCH_BODY: &[u8] =
+        br#"{"schema_digest":"sha256:5c5c","changes":[{"op":"unset","path":"/mode"}]}"#;
+
+    /// The config read as the agent dispatches it: the bucket chain, the binding as field 6, fields 3, 4 and 14 and no
+    /// field 9 (a read has no key).
+    fn get_request(home: [u8; 16], tenant: [u8; 16]) -> DispatchRequest {
+        let mut r = request(home, tenant);
+        r.operation = CONFIG_GET_OPERATION.into();
+        r.path_params = vec![param(PLUGIN_BINDING_ID, &bd())];
+        r.idempotency = None;
+        r.body = Vec::new();
+        r
+    }
+
+    fn config_view() -> DispatchResponse {
+        DispatchResponse {
+            status: 200,
+            body: br#"{"revision":"3","schema_digest":"sha256:5c","values":{}}"#.to_vec(),
+            etag_revision: Some(3),
+            audit_ref: Vec::new(),
+        }
+    }
+
+    /// S2.7 task 3 slice 4, ALLOW: the owner's config read is forwarded once as `metadata.plugin_bindings.config.get`
+    /// with the bucket chain, the binding's canonical field 6, fields 4 and 14, no key, no If-Match and no body, and
+    /// CP-019's 200 is answered as it is; the owner's PATCH is forwarded once as `.config.update` with its If-Match, its
+    /// key and the body verbatim, and CP-019's 200 with this namespace's T1 reference is answered.
+    #[test]
+    fn s27g_the_owners_config_routes_are_forwarded_and_answered() {
+        let fwd = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(config_view()),
+        };
+        let r = config_get(&get_request(TENANT, TENANT), &fwd);
+        assert_eq!(r.status, 200, "{:?}", code_of(&r));
+        assert_eq!(r.etag_revision, Some(3));
+        let sent = fwd.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].operation, INNER_CONFIG_GET);
+        assert_eq!(sent[0].target_chain, chain(TENANT));
+        assert_eq!(sent[0].path_params, [param(PLUGIN_BINDING_ID, &bd())]);
+        assert!(sent[0].idempotency.is_none() && sent[0].if_match.is_none());
+        assert!(sent[0].authority.is_none() && sent[0].body.is_empty());
+        assert_eq!(sent[0].principal_state_generation, 7);
+        let fwd = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(changed(TENANT)),
+        };
+        let mut req = change_request(TENANT, TENANT, Verb::ConfigUpdate);
+        req.if_match = Some(2);
+        let r = change(&req, &fwd, Verb::ConfigUpdate);
+        assert_eq!(r.status, 200, "{:?}", code_of(&r));
+        let sent = fwd.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].operation, "metadata.plugin_bindings.config.update");
+        assert_eq!(sent[0].if_match, Some(2));
+        assert_eq!(sent[0].body, PATCH_BODY);
+        assert_eq!(sent[0].idempotency, req.idempotency);
+        assert_eq!(sent[0].path_params, [param(PLUGIN_BINDING_ID, &bd())]);
+    }
+
+    /// S2.7 task 3 slice 4, DENY (tenancy): on the read, another tenant's principal and a system principal are the
+    /// concealed 404, a field 6 naming no well-formed binding is the concealed 404, an If-Match is 412 and a dispatch
+    /// without field 14 is malformed, each forwarding nothing; a 200 without a revision is not answered as one. On the
+    /// PATCH, another tenant's principal is the concealed 404 and a missing If-Match is 428, forwarding nothing; a 200
+    /// carrying another tenant's T1 stream is outcome unknown.
+    #[test]
+    fn s27g_config_routes_refuse_other_tenants_a_bad_binding_and_a_missing_if_match() {
+        let fwd = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(config_view()),
+        };
+        for home in [OTHER_TENANT, [0; 16]] {
+            let a = config_get(&get_request(home, TENANT), &fwd);
+            assert_eq!((a.status, code_of(&a).as_deref()), (404, Some("not_found")));
+        }
+        for params in [
+            vec![],
+            vec![param("binding_id", &bd())],
+            vec![param(PLUGIN_BINDING_ID, &bd().replacen("bd_", "cb_", 1))],
+            vec![param(PLUGIN_BINDING_ID, "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz")],
+        ] {
+            let mut r = get_request(TENANT, TENANT);
+            r.path_params = params;
+            assert_eq!(config_get(&r, &fwd).status, 404, "{:?}", r.path_params);
+        }
+        let mut r = get_request(TENANT, TENANT);
+        r.if_match = Some(3);
+        assert_eq!(config_get(&r, &fwd).status, 412);
+        let mut r = get_request(TENANT, TENANT);
+        r.principal_state_generation = 0;
+        assert_eq!(config_get(&r, &fwd).status, 400);
+        let mut r = get_request(TENANT, TENANT);
+        r.target_chain.pop();
+        assert_eq!(config_get(&r, &fwd).status, 400);
+        // PATCH: another tenant, and no If-Match
+        let mut other = change_request(OTHER_TENANT, TENANT, Verb::ConfigUpdate);
+        other.if_match = Some(2);
+        assert_eq!(change(&other, &fwd, Verb::ConfigUpdate).status, 404);
+        let blind = change_request(TENANT, TENANT, Verb::ConfigUpdate);
+        let a = change(&blind, &fwd, Verb::ConfigUpdate);
+        assert_eq!(a.status, 428, "{:?}", code_of(&a));
+        assert!(fwd.sent.borrow().is_empty());
+        // a read answer without its revision
+        let bare = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(DispatchResponse {
+                etag_revision: None,
+                ..config_view()
+            }),
+        };
+        assert_eq!(config_get(&get_request(TENANT, TENANT), &bare).status, 500);
+        // a PATCH answer naming another tenant's stream
+        let foreign = Fwd {
+            sent: RefCell::new(vec![]),
+            answer: Some(changed(OTHER_TENANT)),
+        };
+        let mut req = change_request(TENANT, TENANT, Verb::ConfigUpdate);
+        req.if_match = Some(2);
+        let a = change(&req, &foreign, Verb::ConfigUpdate);
+        assert_eq!(code_of(&a).as_deref(), Some("outcome_unknown"));
     }
 }

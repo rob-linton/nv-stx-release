@@ -135,6 +135,21 @@ fn s27_3e_an_installed_plugin_release_reads_with_its_worker_and_descriptor() {
     assert_eq!(hex(&r.schema_digest), SCOPES_DIGEST);
     // the pinned executable's own check accepts the installed bytes
     assert!(r.exe.open().is_ok());
+    // S3.8: a manifest with no capabilities requests none
+    assert!(r.capabilities.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+    // S3.8: the requested capabilities are the manifest's names, in its order
+    let root = scratch("caps");
+    let mut p = Plugin::new(WORKER);
+    p.manifest["extension"]["capabilities"] = json!([
+        {"name": "state.private", "version": "1", "reason": "r"},
+        {"name": "log.emit", "version": "1", "reason": "r"},
+    ]);
+    let release = p.install(&root);
+    assert_eq!(
+        read(&root, &release).unwrap().capabilities,
+        ["state.private", "log.emit"]
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -192,7 +207,7 @@ fn s27_3e_a_tree_that_breaks_a_rule_is_refused() {
     assert!(read(&root, &release).is_ok(), "the restored tree reads");
     let _ = std::fs::remove_dir_all(&root);
     // manifest variants, each installed under its own digest
-    let variants: [(&str, Mutate); 4] = [
+    let variants: [(&str, Mutate); 6] = [
         ("provider", |p| {
             p.manifest["artifact_kind"] = json!("provider")
         }),
@@ -204,6 +219,13 @@ fn s27_3e_a_tree_that_breaks_a_rule_is_refused() {
         }),
         ("entry", |p| {
             p.manifest["extension"]["hosting"]["entry"] = json!("other")
+        }),
+        // S3.8: a capability list that cannot be read is refused, never read as "none requested"
+        ("caps-shape", |p| {
+            p.manifest["extension"]["capabilities"] = json!("state.private")
+        }),
+        ("caps-name", |p| {
+            p.manifest["extension"]["capabilities"] = json!([{"version": "1"}])
         }),
     ];
     for (tag, mutate) in variants {
