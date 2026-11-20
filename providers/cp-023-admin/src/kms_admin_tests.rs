@@ -536,6 +536,7 @@ fn s414_the_endpoint_record_reads_whole() {
         ),
     )
     .unwrap();
+    set_mode(&p, 0o644);
     let e = KmsEndpoint::from_record(&p).unwrap();
     assert_eq!((e.node_id, e.fingerprint), (node, fp));
     std::fs::write(
@@ -548,4 +549,58 @@ fn s414_the_endpoint_record_reads_whole() {
     )
     .unwrap();
     assert!(KmsEndpoint::from_record(&p).is_err());
+}
+
+fn set_mode(p: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// nv-stx6's SEAM-16 condition on #2748 (the endpoint record pins the KMS card): DENY a symlink, a group- or
+/// other-writable file, another owner and a non-regular file; ALLOW the reader's own 0644 and 0600 file, and root's.
+#[test]
+fn s414_the_endpoint_record_is_trusted_only_as_a_private_regular_file() {
+    let c = card("trust");
+    let d = tempdir::Dir::new("record-trust");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let p = d.0.join("kms-endpoint.json");
+    let (node, fp) = c.endpoint_pin;
+    std::fs::write(
+        &p,
+        format!(
+            r#"{{"node_id":"{}","mk_fingerprint":"{}","address":"127.0.0.1:7443"}}"#,
+            node.to_text(),
+            fp
+        ),
+    )
+    .unwrap();
+    // ALLOW: the reader's own file, not group- or other-writable
+    for mode in [0o644, 0o600, 0o400] {
+        set_mode(&p, mode);
+        assert!(KmsEndpoint::from_record(&p).is_ok(), "mode {mode:o}");
+    }
+    // DENY: group- or other-writable
+    for mode in [0o664, 0o646, 0o666] {
+        set_mode(&p, mode);
+        assert_eq!(
+            KmsEndpoint::from_record(&p),
+            Err("group or other writable"),
+            "mode {mode:o}"
+        );
+    }
+    set_mode(&p, 0o644);
+    // DENY: a symlink to the very same good record is never followed
+    let link = d.0.join("link.json");
+    std::os::unix::fs::symlink(&p, &link).unwrap();
+    assert_eq!(KmsEndpoint::from_record(&link), Err("unreadable"));
+    // DENY: a directory
+    assert!(KmsEndpoint::from_record(&d.0).is_err());
+    // the pure rule: another owner is refused, root and the reader's own uid are trusted
+    assert_eq!(super::record_trusted(4242, 0o100_644, 1000), Err("owner"));
+    assert_eq!(super::record_trusted(0, 0o100_644, 1000), Ok(()));
+    assert_eq!(super::record_trusted(1000, 0o100_600, 1000), Ok(()));
+    assert_eq!(
+        super::record_trusted(1000, 0o040_755, 1000),
+        Err("not a regular file")
+    );
 }
