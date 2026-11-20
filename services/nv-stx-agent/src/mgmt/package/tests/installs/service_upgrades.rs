@@ -572,6 +572,8 @@ fn a_third_party_runtime_plan_with_no_readable_quorum_is_refused_and_nothing_is_
 struct RollBroker {
     view: Mutex<Vec<u8>>,
     evicting: Mutex<bool>,
+    /// The resume call does not answer (the broker or PD failing at that moment).
+    fail_resume: Mutex<bool>,
     calls: Mutex<Vec<nv_stx_metadata::broker::MetaRollRequest>>,
 }
 
@@ -580,6 +582,7 @@ impl RollBroker {
         Arc::new(Self {
             view: Mutex::new(view),
             evicting: Mutex::new(false),
+            fail_resume: Mutex::new(false),
             calls: Mutex::new(Vec::new()),
         })
     }
@@ -607,6 +610,10 @@ impl crate::mgmt::search::BrokerClient for RollBroker {
                     RollMember::Store(1),
                     "the local store, by PD's ID"
                 );
+                if r.action == RollAction::Resume && *self.fail_resume.lock().unwrap() {
+                    self.calls.lock().unwrap().push(r);
+                    return Err(crate::mgmt::search::BrokerUnavailable);
+                }
                 let mut e = self.evicting.lock().unwrap();
                 match r.action {
                     RollAction::Drain => *e = true,
@@ -778,6 +785,108 @@ fn a_third_party_runtime_start_whose_gate_fails_now_stops_nothing() {
         broker.actions()
     );
     assert!(!*broker.evicting.lock().unwrap());
+}
+
+/// Executes the inert `InstallRelease`; refuses the activation (after the drain).
+fn refuses_activation(r: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match r.action {
+        HelperAction::InstallRelease { .. } => (Outcome::Executed, None),
+        _ => (Outcome::Refused, Some("DEP_ARTIFACT_DIGEST_MISMATCH")),
+    }
+}
+
+/// #3375 review M1 (Rob's q134: no operator step), ALLOW: a TiKV roll is drained, its activation refused, and its
+/// abort's resume fails at the broker, so the upgrade ends `failed` `DEP_HELPER_REFUSED` with the store still under
+/// PD's evict-leader scheduler (no start resumes a `failed` upgrade). Once the broker answers again, the agent's
+/// reconcile reads the store and resumes it as that roll (holder = the upgrade's operation ID): the scheduler is gone.
+/// A second look for the same failed roll makes no broker call.
+#[test]
+fn a_failed_roll_whose_resume_failed_is_reconciled_by_itself() {
+    use nv_stx_metadata::broker::RollAction;
+    let d = tmp("su-tpr-reconcile");
+    stage_releases(&d.0, &[(ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, refuses_activation);
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    *broker.fail_resume.lock().unwrap() = true;
+    let p = h.packages.as_ref().unwrap();
+    p.set_broker(broker.clone());
+    let id = plan_tpr(&h, &admin, SU_KEY, TIKV_RT);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["failure"]["detail_code"], "DEP_HELPER_REFUSED", "{v}");
+    assert!(
+        *broker.evicting.lock().unwrap(),
+        "the failed resume left the scheduler"
+    );
+    // the broker answers again: the reconcile removes it, as the failed roll
+    *broker.fail_resume.lock().unwrap() = false;
+    let before = broker.actions().len();
+    let clear = crate::mgmt::package::meta_roll::reconcile_left_scheduler(p, None);
+    assert_eq!(clear.map(|c| c.to_text()), Some(id.clone()));
+    assert!(
+        !*broker.evicting.lock().unwrap(),
+        "the scheduler is removed"
+    );
+    assert_eq!(
+        broker.actions()[before..],
+        [RollAction::Read, RollAction::Resume]
+    );
+    let op = OperationId::parse_text(&id).unwrap();
+    assert_eq!(
+        broker.calls.lock().unwrap().last().unwrap().holder,
+        *op.as_bytes()
+    );
+    // the same failed roll, known clear: no broker call
+    let n = broker.actions().len();
+    assert_eq!(
+        crate::mgmt::package::meta_roll::reconcile_left_scheduler(p, clear),
+        clear
+    );
+    assert_eq!(broker.actions().len(), n);
+}
+
+/// #3375 review M1, DENY: the reconcile never resumes a store while a third-party-runtime upgrade is unsettled (started,
+/// its helper never answered: `awaiting_reconciliation`, whose own resume settles the store), nor when no roll of this
+/// node ever failed (a scheduler the agent did not leave): no broker call either time, and PD's scheduler stays.
+#[test]
+fn the_reconcile_leaves_an_unsettled_roll_and_a_scheduler_no_failed_roll_left() {
+    let d = tmp("su-tpr-reconcile-deny");
+    stage_releases(&d.0, &[(ArtifactKind::ThirdPartyRuntime, TIKV_RT, "8.5.8")]);
+    // no helper: the upgrade's InstallRelease is never answered
+    let h = install_host(&d.0, Duration::from_millis(300));
+    let (_, admin) = tokens(&h);
+    let broker = RollBroker::new(gate_view(&["127.0.0.1", "192.0.2.2", "192.0.2.3"], 3));
+    *broker.evicting.lock().unwrap() = true;
+    let p = h.packages.as_ref().unwrap();
+    p.set_broker(broker.clone());
+    // no upgrade at all
+    assert_eq!(
+        crate::mgmt::package::meta_roll::reconcile_left_scheduler(p, None),
+        None
+    );
+    let id = plan_tpr(&h, &admin, SU_KEY, TIKV_RT);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while revs(&h, &id).last().map(|r| r.1) != Some(OperationState::AwaitingReconciliation)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        revs(&h, &id).last().map(|r| r.1),
+        Some(OperationState::AwaitingReconciliation)
+    );
+    assert_eq!(
+        crate::mgmt::package::meta_roll::reconcile_left_scheduler(p, None),
+        None
+    );
+    assert!(broker.actions().is_empty(), "{:?}", broker.actions());
+    assert!(*broker.evicting.lock().unwrap(), "PD's scheduler stays");
 }
 
 /// A second TiKV release of the same member (another staged artifact).

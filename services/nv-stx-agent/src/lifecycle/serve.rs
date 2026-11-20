@@ -783,6 +783,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // OQ-D0-17 (B) slice 3: a metadata member roll left unsettled resumes once its broker client is attached; it
         // waits, bounded, for the broker to answer (storage may still be starting)
         mgmt::package::service_upgrades::resume_meta_rolls(p);
+        // and a store a failed roll left under PD's evict-leader scheduler is resumed by itself (#3375 review M1)
+        mgmt::package::meta_roll::spawn_reconcile(p);
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
         // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
