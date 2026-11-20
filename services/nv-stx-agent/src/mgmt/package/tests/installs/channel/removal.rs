@@ -9,7 +9,8 @@
 //!   record and the event are its delegate's, the same key replays, and its view says `removed`.
 //! - S2.7 3e removal, a plugin installation the binding created over the channel: DENY another binding's removal of
 //!   it (byte for byte an unknown or a malformed ID's concealed 404, nothing journalled); ALLOW its own binding's (prior
-//!   `installed`, no operation, the delegate's record and event, the replay, the view `removed`).
+//!   `installed`, its withdrawal's operation (the SEAM-19 ruling of 20 November 2026), the delegate's record and event,
+//!   the replay, the view `removed`).
 
 use nv_stx_mgmt_api::installation::{InstallationRemoved, STATE_REASON_RELEASE_KEPT};
 use nv_stx_telemetry::audit::proto::actor::Actor;
@@ -241,8 +242,9 @@ fn plugin_create_body() -> Vec<u8> {
 /// S2.7 3e removal over the channel (SEAM-17 INV-MGT-09; module doc). DENY: another binding's delegate removing a
 /// plugin installation it did not create gets byte for byte the concealed 404 of an unknown and a malformed ID, with
 /// nothing journalled. ALLOW: the creating binding's delegate removes it once its create settled (prior `installed`,
-/// teardown `drain`, no operation), the record and the event are that delegate's, the same key replays, and the view
-/// says `removed` with the release kept.
+/// teardown `drain`; the last live installation of its release, so with its withdrawal's operation, the SEAM-19 ruling
+/// of 20 November 2026), the record and the event are that delegate's, the same key replays, and the view says
+/// `removed` with the release kept; the withdrawal settles once the helper answers.
 #[test]
 fn a_binding_removes_only_its_own_settled_plugin_installation() {
     let d = tmp("chan-plugin-remove");
@@ -316,14 +318,15 @@ fn a_binding_removes_only_its_own_settled_plugin_installation() {
             a.prior_state.as_str(),
             a.teardown.as_str(),
             a.state_reason.as_str(),
-            a.operation.is_none()
+            a.operation.as_ref().map(|o| (o.kind, o.state))
         ),
         (
             id.clone(),
             "installed",
             "drain",
             STATE_REASON_RELEASE_KEPT,
-            true
+            // no helper answers yet (it was dropped after the create): the withdrawal is still running
+            Some((OperationKind::PluginInstallation, OperationState::Running))
         )
     );
     assert_eq!(out[0].body.bytes(), out[1].body.bytes());
@@ -342,8 +345,8 @@ fn a_binding_removes_only_its_own_settled_plugin_installation() {
         ),
         ("removed", "removed", Some(STATE_REASON_RELEASE_KEPT))
     );
-    // one batch: the record and its event, the delegate's
-    assert_eq!(journal_frames(&h).len(), before + 2);
+    // one batch: the record, the withdrawal's operation and the event, the delegate's
+    assert_eq!(journal_frames(&h).len(), before + 3);
     let delegate = delegate_principal(ConsoleBindingId::from_bytes(BINDING).unwrap()).unwrap();
     let last = installs(&h).last().cloned().unwrap();
     assert_eq!(
@@ -354,4 +357,9 @@ fn a_binding_removes_only_its_own_settled_plugin_installation() {
         )
     );
     assert_eq!(removed_actors(&h), vec![(76, delegate.as_bytes().to_vec())]);
+    // the helper answers the queued WithdrawRelease: the removal's operation settles
+    let helper = FakeHelper::start(&d.0, executes);
+    let rm_op = a.operation.unwrap().id.to_text();
+    assert_eq!(settled_op(&h, &rm_op).state, OperationState::Succeeded);
+    assert_eq!(helper.verbs(), ["withdraw_release"]);
 }
