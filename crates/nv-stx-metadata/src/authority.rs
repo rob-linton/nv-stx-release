@@ -2321,6 +2321,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
@@ -2365,6 +2366,7 @@ impl MetadataScope {
             limits_namespace: None,
             meter_producer: None,
             system_allow: None,
+            time_policy_write: None,
         }
     }
 
