@@ -408,6 +408,9 @@ pub(crate) struct DevMode {
     /// Test clock (a): storage's test-clock frontier operation, set once at start; unset, the fifth re-entry
     /// requirement stays pending (fail closed).
     frontiers: OnceLock<Arc<dyn test_clock::FrontierSource>>,
+    /// Test clock (a2): whether this node holds the storage role (the agent's start decision), set once at start;
+    /// unset reads as a storage role, so the fifth requirement is always asked through storage (fail closed).
+    storage_role: OnceLock<bool>,
     /// The supervision state file's writer (SEAM-19 §3.22, [`crate::supervision_state`]), set once by the service
     /// before `READY=1`; every durable transition after that rewrites the file under the write lock.
     publisher: OnceLock<Publisher>,
@@ -489,6 +492,7 @@ impl DevMode {
             storage: std::sync::OnceLock::new(),
             facts: OnceLock::new(),
             frontiers: OnceLock::new(),
+            storage_role: OnceLock::new(),
             publisher: OnceLock::new(),
             changed: tokio::sync::watch::Sender::new(ModeState { mode, epoch }),
         };
@@ -1361,9 +1365,44 @@ impl DevMode {
         }
     }
 
+    /// Test clock (a2): sets whether this node holds the storage role (once, at start: the storage launcher exists, or
+    /// a bed storage token was given); a second call is ignored. Unset reads as a storage role.
+    pub(crate) fn set_storage_role(&self, storage_role: bool) {
+        if self.storage_role.set(storage_role).is_err() {
+            tracing::warn!(
+                "development mode: the storage role was already set; the second is ignored"
+            );
+        }
+    }
+
+    /// Test clock (a2), [`test_clock::agent_only_without_storage_launch`]: no storage role and no storage launch record
+    /// in the host journal. Takes the journal lock briefly; call it with no state lock held. A poisoned lock is false.
+    fn agent_only_without_storage_launch(&self) -> bool {
+        let Ok(j) = self.journal.lock() else {
+            tracing::warn!(
+                "development re-entry: the host journal lock is poisoned; the test-clock frontier is asked through storage"
+            );
+            return false;
+        };
+        test_clock::agent_only_without_storage_launch(self.storage_role.get().copied(), &*j)
+    }
+
     /// Test clock (a): the stored frontier as storage's inspect answers it, read only (the view); `None`: no answer.
+    /// (a2): an agent-only card that never launched storage reads `Absent` with no storage call.
     fn inspect_frontiers(&self) -> Option<FrontierInspect> {
+        if self.agent_only_without_storage_launch() {
+            return Some(FrontierInspect::Absent);
+        }
         self.frontiers.get().and_then(|s| s.inspect())
+    }
+
+    /// Test clock (a): the re-entry's discard, then the read it evaluates ([`test_clock::discard_then_inspect`]).
+    /// (a2): an agent-only card that never launched storage reads `Absent` with no storage call.
+    fn discard_then_inspect_frontiers(&self) -> Option<FrontierInspect> {
+        if self.agent_only_without_storage_launch() {
+            return Some(FrontierInspect::Absent);
+        }
+        test_clock::discard_then_inspect(self.frontiers.get().map(Arc::as_ref))
     }
 
     /// When the disable that led to `ProductionIneligible` began: the time of the `dev.mode.disable` audit record in
@@ -1529,7 +1568,7 @@ impl DevMode {
         // state lock held (storage I/O), and only from the one state requalify leaves; in ProductionIneligible no
         // production build writes a test-clock frontier (CP-019 refuses one outside the bed), so the gap admits none
         let frontiers = if self.state().mode == NodeMode::ProductionIneligible {
-            test_clock::discard_then_inspect(self.frontiers.get().map(Arc::as_ref))
+            self.discard_then_inspect_frontiers()
         } else {
             None
         };
@@ -1674,7 +1713,8 @@ impl DevMode {
         // test clock (a): the fifth requirement from storage's read-only inspect (the view never discards). A
         // requalified node passed it at its requalify (the transition needs it) and no production build stores a
         // test-clock frontier (CP-019 refuses one outside the bed), so it reads as none without a storage call; a node
-        // that never entered owes nothing and asks nothing
+        // that never entered owes nothing and asks nothing; (a2) an agent-only card that never launched storage reads
+        // none without a storage call too (`inspect_frontiers`)
         let frontiers = if requalified {
             Some(FrontierInspect::Production)
         } else if entered {
