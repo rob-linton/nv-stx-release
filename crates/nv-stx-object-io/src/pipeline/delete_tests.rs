@@ -1220,7 +1220,9 @@ fn a_delete_racing_a_versioning_change_conflicts_and_removes_nothing() {
 /// S4.6 (Rob, q140): a node with `[metadata] versioning = "off"` binds no provider, so its DELETE is main's path before
 /// S4.6: no PolicyStripe `get_for_update`. Oracle: the stripe is stale (generation 2 against the bucket's 1), which
 /// the fenced DELETE above refuses; with no provider the same DELETE commits, and reads exactly one row fewer than the
-/// fenced DELETE does once the stripe is current again.
+/// fenced DELETE does once the stripe is current again. (pfdel lever, XO order of 20 November 2026: on a LIMITED
+/// bucket, as here; an unlimited bucket's versioning-off DELETE now locks its key's stripe in place of the bucket's one
+/// shard-0 lock, `pfdel_versioning_off_trades_the_shard_lock_for_the_stripe_and_refuses_a_stale_one`.)
 #[test]
 fn a_delete_with_no_provider_reads_no_stripe_even_when_stale() {
     let p = Aws { attachment: false };
@@ -1229,6 +1231,7 @@ fn a_delete_with_no_provider_reads_no_stripe_even_when_stale() {
         let md = Mem::default();
         seed_bucket(&md, &ctx, Versioning::Unversioned);
         put(&md, &ctx, GEN_A, 0x41);
+        seed_shard(&md, &ctx, 5);
         seed_stripes(&md, &ctx, stripe);
         md.0.lock().unwrap().single_reads = 0;
         delete_with(&md, &ctx, GEN_A, versioning, Some(MARKER)).unwrap();
@@ -2634,13 +2637,52 @@ fn pfdel_an_unlimited_buckets_fenced_delete_takes_no_shard_lock() {
         io::IO_PUBLISH_CONFLICT
     );
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
-    // PRESERVE: unfenced (no provider bound), the absent shard is still read locked
+    // ALLOW (XO order, versioning off as q140's perf runs): no provider bound, the DELETE locks its key's stripe in
+    // place of the shard and commits on its first attempt
     let md = unversioned();
+    let before = md.0.lock().unwrap().commits;
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert_eq!(md.0.lock().unwrap().commits, before + 1);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+}
+
+/// pfdel lever, XO order of 20 November 2026 (`[metadata] versioning = "off"`, q140): with no provider bound, an
+/// unlimited bucket's DELETE fences on its key's stripe instead of the shard. DENY: a stale stripe (generation 2
+/// against the bucket's 1, a change after the snapshot) refuses it, removing nothing, so the fence is live on this
+/// path. ALLOW: with the stripe current it commits and reads the stripe exactly once.
+#[test]
+fn pfdel_versioning_off_trades_the_shard_lock_for_the_stripe_and_refuses_a_stale_one() {
+    let ctx = context();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_stripes(&md, &ctx, 2);
     assert_eq!(
         delete(&md, &ctx, GEN_A).unwrap_err().code(),
         io::IO_PUBLISH_CONFLICT
     );
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    seed_stripes(&md, &ctx, 1);
+    md.0.lock().unwrap().reads_of.clear();
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    let stripe_reads: usize = {
+        use nv_stx_metadata::authority::{PolicyStripeKey, STRIPES, StripeScope};
+        let s = md.0.lock().unwrap();
+        (0..STRIPES)
+            .filter_map(|stripe| {
+                let k = PolicyStripeKey {
+                    scope: StripeScope::Bucket(bucket_ctx().bucket),
+                    stripe,
+                }
+                .encode(&scope)
+                .unwrap();
+                s.reads_of.get(&k).copied()
+            })
+            .sum()
+    };
+    assert_eq!(stripe_reads, 1, "one stripe, read once");
 }
 
 /// SEAM-21 INV-ADM-03, the XO's condition 1 (deterministic interleave): a limit committed after the DELETE's snapshot
@@ -2653,7 +2695,13 @@ fn pfdel_an_unlimited_buckets_fenced_delete_takes_no_shard_lock() {
 fn pfdel_a_limit_set_after_the_deletes_snapshot_conflicts_and_the_retry_frees_on_shard_zero() {
     let p = Aws { attachment: false };
     let ctx = context();
-    for fenced in [true, false] {
+    // with a provider bound, and with `[metadata] versioning = "off"` (q140; the XO's order of 20 November 2026)
+    for (versioning, fenced) in [
+        (Some(&p as &dyn VersionPolicy), true),
+        (Some(&p as &dyn VersionPolicy), false),
+        (None, true),
+        (None, false),
+    ] {
         let md = Mem::default();
         seed_bucket(&md, &ctx, Versioning::Unversioned);
         put(&md, &ctx, GEN_A, 0x41);
@@ -2673,7 +2721,7 @@ fn pfdel_a_limit_set_after_the_deletes_snapshot_conflicts_and_the_retry_frees_on
                 r.extend(rows.clone());
             }
         }));
-        delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+        delete_with(&md, &ctx, GEN_A, versioning, Some(MARKER)).unwrap();
         assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
         let counted = crate::pipeline::quota::tests::shard(&md, &ctx, bucket_ctx().bucket);
         let commits = md.0.lock().unwrap().commits - before;

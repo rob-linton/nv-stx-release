@@ -1211,13 +1211,16 @@ pub async fn convert_in<T: GuardedTxn + Send>(
 /// R7 DELETE: `len` counted bytes leave `bucket`, in the DELETE's own transaction, only when the bucket has a shard
 /// (it was counted once; an unlimited bucket has none and writes nothing).
 ///
-/// `stripe_fenced`: the caller has locked the key's PolicyStripe in this transaction and checked it against the
-/// BucketRecord of this transaction's snapshot (the DELETE's `fence_versioning`). Every limits write advances the
+/// `absent_and_fenced` (pfdel lever, XO GO of 20 November 2026): the caller read shard 0 absent at this transaction's
+/// snapshot ([`shard_zero_absent`]) and holds the key's PolicyStripe lock, checked against the BucketRecord of the same
+/// snapshot (the DELETE's `fence_versioning`, with or without a versioning provider). Every limits write advances the
 /// bucket's policy generation on all of its stripes (CP-019 `put_bucket_limits`), so a limit that landed after the
-/// snapshot has already failed this attempt with `MD_CONFLICT`, and one that lands later waits on the stripe lock. A
-/// shard absent at the snapshot is then absent for the whole transaction, and it is read without a lock: an unlimited
-/// bucket's DELETEs no longer all queue on the one shard-0 key (pfdel, 20 November 2026: commits strictly serial at
-/// about 11.5 ms each, every one of them waiting on `0x61`). A present shard is read locked, as before (R2).
+/// snapshot has already failed this attempt with `MD_CONFLICT`, and one that lands later waits on the stripe lock: the
+/// bucket was unlimited throughout and nothing is freed, with no lock on the shard. Before this an unlimited bucket's
+/// DELETEs all queued on its one absent shard-0 key (pfdel, 20 November 2026: commits strictly serial at about 11.5 ms
+/// each). Another writer may still create shard 0 in the window (a W1 reserve once a limit exists), but nothing counted
+/// there predates this transaction, so there is nothing of this DELETE's to free on it. Otherwise shard 0 is read
+/// locked, as before (R2).
 ///
 /// # Errors
 /// The store's failure class.
@@ -1225,13 +1228,13 @@ pub async fn free_in<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
     len: u64,
-    stripe_fenced: bool,
+    absent_and_fenced: bool,
 ) -> Result<(), NvStxError> {
-    let key = shard_key(bucket);
-    // SEAM-21 INV-ADM-03: the lock-free read only behind the stripe fence; an unfenced caller locks as before
-    if stripe_fenced && txn.get::<UsageCounterShard>(&key).await?.is_none() {
+    // SEAM-21 INV-ADM-03: skipped only behind the stripe fence on a shard read absent at the snapshot
+    if absent_and_fenced {
         return Ok(());
     }
+    let key = shard_key(bucket);
     let Some(shard) = txn.get_for_update::<UsageCounterShard>(&key).await? else {
         return Ok(());
     };
@@ -1239,6 +1242,21 @@ pub async fn free_in<T: GuardedTxn + Send>(
     let zero = ShardZero::with_deltas(txn, bucket, Some(shard)).await?;
     let next = escrow::free(zero.counts(), len);
     zero.write(txn, bucket, next)
+}
+
+/// (pfdel lever) Whether `bucket`'s usage shard 0 is absent at this transaction's snapshot: a plain read, no lock. Only
+/// [`free_in`]'s `absent_and_fenced` caller uses it, behind the stripe fence.
+///
+/// # Errors
+/// The store's failure class.
+pub async fn shard_zero_absent<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+) -> Result<bool, NvStxError> {
+    Ok(txn
+        .get::<UsageCounterShard>(&shard_key(bucket))
+        .await?
+        .is_none())
 }
 
 /// R7 multipart Complete: W1 and E8 in the Complete's one transaction (no UploadPart reservation, F8). On a limited

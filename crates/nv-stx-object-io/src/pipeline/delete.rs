@@ -241,19 +241,27 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
 /// The removed version's `len` bytes leave the bucket's usage in the DELETE's transaction: with metering off exactly
 /// as before ([`super::quota::free_in`], a limited bucket's shard 0); with it on, an unlimited bucket's metered counter
 /// too ([`super::quota::free_metered_in`]).
+///
+/// (pfdel lever, XO GO of 20 November 2026) With metering off, a shard 0 absent at the snapshot is skipped behind the
+/// key's stripe lock instead of locked: with a provider bound `attempt` already locked and checked the stripe
+/// (`fence_versioning`); without one (`[metadata] versioning = "off"`, q140) it is locked and checked here, and only
+/// then. `record` is the BucketRecord this attempt decided on.
 async fn free<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
+    record: &BucketRecord,
     len: u64,
 ) -> Result<(), NvStxError> {
     // SEAM-21 INV-ADM-03: (S4.19 PR-A, XO ruling Q1) the metering-off DELETE gains no usage read or write
     if req.metered {
-        super::quota::free_metered_in(txn, req.bucket, req.commit_id, len).await
-    } else {
-        // a bound versioning provider means `attempt` locked and checked the key's stripe (`fence_versioning`), the
-        // fence `free_in`'s lock-free read of an absent shard needs
-        super::quota::free_in(txn, req.bucket, len, req.versioning.is_some()).await
+        return super::quota::free_metered_in(txn, req.bucket, req.commit_id, len).await;
     }
+    let absent = super::quota::shard_zero_absent(txn, req.bucket).await?;
+    if absent && req.versioning.is_none() {
+        // SEAM-21 INV-ADM-03: the fence a lock-free skip needs, the one stripe (of 16) the limits write advances
+        fence_versioning(txn, req, record).await?;
+    }
+    super::quota::free_in(txn, req.bucket, len, absent).await
 }
 
 /// One attempt's reads, checks and buffered deletes. Lock order: the head, then the version key, as a publication.
@@ -288,9 +296,17 @@ async fn attempt<T: GuardedTxn + Send>(
     // disposition for a key DELETE; the refusals above (an Enabled or Suspended bucket with no provider bound or
     // answering) hold for it too
     if names_a_version(req) {
-        return delete_named(txn, req, head_key, version_key, stage, events)
-            .await
-            .map(|root| (root, None));
+        return delete_named(
+            txn,
+            req,
+            &bucket.record,
+            head_key,
+            version_key,
+            stage,
+            events,
+        )
+        .await
+        .map(|root| (root, None));
     }
     // R2: only while the head's current generation is the bound one. No head, or no current version (a concurrent
     // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
@@ -332,7 +348,7 @@ async fn attempt<T: GuardedTxn + Send>(
     // SEAM-21 INV-ADM-03: (owner ruling R7) the removed version's bytes leave a limited bucket's usage in this
     // transaction (a bucket with no shard was never counted and writes nothing)
     *stage = "quota_free";
-    free(txn, req, version.record.logical_length).await?;
+    free(txn, req, &bucket.record, version.record.logical_length).await?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // SEAM-05 INV-IO-45: S6.23 (XO ruling on Q4), the DELETE's order stamp, its transaction's PD TSO, so an answered
@@ -480,6 +496,7 @@ pub(crate) fn is_live(v: &ObjectVersion, null_version: &[u8]) -> bool {
 async fn delete_named<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
+    record: &BucketRecord,
     head_key: &ObjectHeadKey,
     version_key: &ObjectVersionKey,
     stage: &mut &'static str,
@@ -521,7 +538,7 @@ async fn delete_named<T: GuardedTxn + Send>(
     // bucket's usage in this transaction; a versioned bucket counts every version (`quota::net_delta`), so without this
     // a permanent version delete would leave its bytes counted for good (a marker's length is 0)
     *stage = "quota_free";
-    free(txn, req, version.record.logical_length).await?;
+    free(txn, req, record, version.record.logical_length).await?;
     let null_version = if named_null {
         Vec::new()
     } else {
