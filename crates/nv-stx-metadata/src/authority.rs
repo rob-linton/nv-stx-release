@@ -614,14 +614,20 @@ pub struct MetadataScope {
     /// read and insert. `None` for every other scope.
     meter_producer: Option<ProducerId>,
     /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts: the two administrative rows it reaches and the
-    /// values its transaction re-checks. `None` for every other scope.
-    ingress_write: Option<IngressWriteFacts>,
+    /// values its transaction re-checks. (S3.6 slice 2, the M2 re-check) Also a grant-built tenant-user
+    /// `PrincipalAdmin` scope's System allow ([`MetadataScope::for_tenant_user_create`]), with the same meaning. One
+    /// slot, read only through the purpose-checked [`MetadataScope::ingress_write`] and
+    /// [`MetadataScope::tenant_user_allow`], so one scope's facts never answer for the other's. `None` for every other
+    /// scope (the S3 CreatePrincipal's included).
+    system_allow: Option<IngressWriteFacts>,
 }
 
 /// (S5.8 slice 2; nv-stx5's 0x04 guard and nv-stx7's binding-lock ruling) What an `IngressGroupsWrite` scope carries from
 /// its kernel-minted grant: the principal the System evaluation allowed, its state generation, and the System
 /// RoleBinding `0x06` row (with its record revision) that granted. The write's transaction locks exactly that
 /// principal's system-home `0x04` and that `0x06` row and writes nothing unless both still stand as evaluated.
+/// (S3.6 slice 2) A grant-built tenant-user `PrincipalAdmin` scope carries the same facts of its own System allow
+/// ([`MetadataScope::tenant_user_allow`]), re-checked the same way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IngressWriteFacts {
     /// The principal allowed.
@@ -747,7 +753,9 @@ impl MetadataScope {
     /// generation are the floors, read by nothing under this purpose. Which tenant the namespace belongs to is not
     /// decided here: CP-019 point-reads the namespace's own NamespaceFence `0x0F` row (the one read
     /// [`crate::scope_gate`] admits for it) in the write's transaction and refuses, concealed, a namespace that is not
-    /// the grant's tenant's or not Active.
+    /// the grant's tenant's or not Active. It also carries the allow's facts ([`MetadataScope::tenant_user_allow`]): the
+    /// actor's system-home `0x04` and the deciding System `0x06` are the two administrative rows it reaches, each by
+    /// its exact point get, and CP-019 writes nothing unless both still stand as decided.
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
     pub fn for_tenant_user_create(grant: TenantUserCreateGrant) -> Self {
         Self::tenant_user_create(
@@ -755,28 +763,34 @@ impl MetadataScope {
                 tenant: grant.tenant(),
                 namespace: grant.namespace(),
             },
-            grant.actor(),
+            // SEAM-14 INV-AUZ-30: the allow's own facts, set by the kernel from the decision, never a request field
+            IngressWriteFacts {
+                principal: grant.actor(),
+                principal_state_generation: grant.actor_state_generation(),
+                binding: grant.binding(),
+                binding_revision: grant.binding_revision(),
+            },
             grant.commit(),
             grant.deadline(),
         )
     }
 
     /// (S3.6 slice 2) A test `PrincipalAdmin` scope that no kernel minted, as [`MetadataScope::for_tenant_user_create`]
-    /// builds one. `test-doubles` only.
+    /// builds one: `allow.principal` is its actor. `test-doubles` only.
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
     #[cfg(any(test, feature = "test-doubles"))]
     pub fn for_test_tenant_user_create(
         scope: NamespaceScope,
-        actor: PrincipalId,
+        allow: IngressWriteFacts,
         commit: CommitId,
         deadline: Deadline,
     ) -> Self {
-        Self::tenant_user_create(scope, actor, commit, deadline)
+        Self::tenant_user_create(scope, allow, commit, deadline)
     }
 
     fn tenant_user_create(
         scope: NamespaceScope,
-        actor: PrincipalId,
+        allow: IngressWriteFacts,
         commit: CommitId,
         deadline: Deadline,
     ) -> Self {
@@ -793,8 +807,18 @@ impl MetadataScope {
             Some(OP_CREATE_PRINCIPAL),
         );
         s.self_marked = Some(commit);
-        s.profile_actor = Some(actor);
+        s.profile_actor = Some(allow.principal);
+        s.system_allow = Some(allow);
         s
+    }
+
+    /// (S3.6 slice 2, the M2 re-check) A grant-built tenant-user `PrincipalAdmin` scope's System allow: the actor, its
+    /// state generation, the deciding System binding and that row's record revision. `None` for every other scope (the
+    /// S3 CreatePrincipal's included).
+    pub fn tenant_user_allow(&self) -> Option<&IngressWriteFacts> {
+        self.system_allow
+            .as_ref()
+            .filter(|_| self.purpose == ScopePurpose::PrincipalAdmin)
     }
 
     /// (S4.7, WP-D3-07 task 2) The `IdentityAdmin` scope of an identity-mapping operation: every field from the
@@ -1056,7 +1080,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -1174,7 +1198,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -1299,7 +1323,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -1331,7 +1355,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -1549,7 +1573,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -1651,7 +1675,7 @@ impl MetadataScope {
             binding_bucket: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -1762,7 +1786,7 @@ impl MetadataScope {
             purpose: ScopePurpose::IngressGroupsWrite,
             binding_subject: Some(facts.principal),
             self_marked: Some(commit),
-            ingress_write: Some(facts),
+            system_allow: Some(facts),
             ..Self::cluster_session_read(deadline)
         }
     }
@@ -1782,7 +1806,7 @@ impl MetadataScope {
             && of.domain == DomainClass::Infrastructure
             && of.tenant.is_none()
             && of.namespace.is_none()
-            && of.ingress_write.is_some();
+            && of.ingress_write().is_some();
         let Some(commit) = of.self_marked.filter(|_| system_mutator) else {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         };
@@ -1821,7 +1845,9 @@ impl MetadataScope {
 
     /// (S5.8 slice 2) An `IngressGroupsWrite` scope's evaluated facts; `None` for every other scope.
     pub fn ingress_write(&self) -> Option<&IngressWriteFacts> {
-        self.ingress_write.as_ref()
+        self.system_allow
+            .as_ref()
+            .filter(|_| self.purpose == ScopePurpose::IngressGroupsWrite)
     }
 
     /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) The read-only `RoleBindingRead` scope of a
@@ -1920,7 +1946,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -2075,7 +2101,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: namespace,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -4010,7 +4036,15 @@ impl RecordKey for PrincipalKey {
         let ingress_write_principal = self.home.is_none()
             && scope.purpose == ScopePurpose::IngressGroupsWrite
             && scope
-                .ingress_write
+                .ingress_write()
+                .is_some_and(|f| f.principal == self.principal);
+        // SEAM-03 INV-MD-02: (S3.6 slice 2, the M2 re-check) a grant-built tenant-user PrincipalAdmin scope names exactly
+        // its allow's actor's row at the system home, the one 0x04 its transaction re-reads: never another principal or
+        // home, and the S3 CreatePrincipal scope (no allow) names none
+        let tenant_user_actor = self.home.is_none()
+            && scope.purpose == ScopePurpose::PrincipalAdmin
+            && scope
+                .tenant_user_allow()
                 .is_some_and(|f| f.principal == self.principal);
         // SEAM-03 INV-MD-02: (S4.2-C) a SystemRoleBindingAdmin scope names its own actor's and its subject's rows at the
         // system home (the grant's role check and its subject check): two exact keys, never another principal or home
@@ -4028,6 +4062,7 @@ impl RecordKey for PrincipalKey {
             && !usage_owner
             && !limits_actor_system
             && !ingress_write_principal
+            && !tenant_user_actor
             && !system_grant
         {
             cluster_session_scope(scope)?;

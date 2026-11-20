@@ -2871,7 +2871,9 @@ impl core::fmt::Debug for SystemRoleBindingGrant {
 /// dispatch that CP-023 forwarded, exactly one principal and its first S3 credential in namespace
 /// [`TenantUserCreateGrant::namespace`] of tenant [`TenantUserCreateGrant::tenant`]. It is minted only from the System
 /// evaluator's sealed allow of `mgmt:tenants.users.create` ([`SystemWriteAllow`], consumed), so no allow, no grant; it
-/// carries the allowed principal (the write's actor), the tenant of the path and the namespace of the body (neither is
+/// carries the allowed principal (the write's actor) with the state generation, System binding and binding record
+/// revision the allow was decided on (the write's transaction re-checks all three, as the ingress-group write does),
+/// the tenant of the path and the namespace of the body (neither is
 /// authority by itself: CP-019 point-reads the namespace's own record in the write's transaction and refuses one that is
 /// not the tenant's), the dispatch's CommitId and a deadline no later than the dispatch's. One grant, one scope
 /// (`MetadataScope::for_tenant_user_create`, purpose `PrincipalAdmin`).
@@ -2900,6 +2902,9 @@ pub struct TenantUserCreateGrant {
     tenant: crate::id::TenantId,
     namespace: crate::id::NamespaceId,
     actor: crate::id::PrincipalId,
+    actor_state_generation: u64,
+    binding: crate::id::RoleBindingId,
+    binding_revision: u64,
     commit: crate::id::CommitId,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
@@ -2928,10 +2933,15 @@ impl TenantUserCreateGrant {
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
     ) -> Self {
+        // SEAM-14 INV-AUZ-30: the values the decision was made on, taken from the allow alone (never from the request), so
+        // the write's transaction re-checks exactly them
         Self {
             tenant: target.tenant,
             namespace: target.namespace,
             actor: allow.principal,
+            actor_state_generation: allow.principal_state_generation,
+            binding: allow.binding,
+            binding_revision: allow.binding_revision,
             commit: target.commit,
             minted_by,
             deadline,
@@ -2949,6 +2959,18 @@ impl TenantUserCreateGrant {
     /// The principal the System evaluation allowed: the write's actor.
     pub fn actor(&self) -> crate::id::PrincipalId {
         self.actor
+    }
+    /// The actor's state generation the evaluation was decided at; the write re-checks it.
+    pub fn actor_state_generation(&self) -> u64 {
+        self.actor_state_generation
+    }
+    /// The System binding the evaluation decided on; the write re-checks it.
+    pub fn binding(&self) -> crate::id::RoleBindingId {
+        self.binding
+    }
+    /// That binding row's record revision as the evaluation read it; the write re-checks it.
+    pub fn binding_revision(&self) -> u64 {
+        self.binding_revision
     }
     /// The write's CommitId.
     pub fn commit(&self) -> crate::id::CommitId {

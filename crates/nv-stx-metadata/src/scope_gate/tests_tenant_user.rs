@@ -5,16 +5,32 @@
 
 use super::*;
 use crate::authority::{
-    NamespaceFenceKey, OP_CREATE_PRINCIPAL, PrincipalMirrorKey, S3CredentialByIdKey,
-    S3CredentialKey,
+    IngressWriteFacts, NamespaceFenceKey, OP_CREATE_PRINCIPAL, PrincipalMirrorKey, RoleBindingKey,
+    S3CredentialByIdKey, S3CredentialKey, ScopedRange,
 };
-use crate::key::ScopeHeader;
+use crate::key::{AdminScope, KeyBuf, ScopeHeader};
+use crate::records::cluster_session::PrincipalRecord;
 use crate::records::credential::S3CredentialBody;
 use crate::records::namespace_fence::NamespaceFence;
 use crate::records::policy_state::S3CredentialById;
 use crate::records::principal_mirror::PrincipalMirror;
+use crate::records::role_binding::RoleBinding;
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{CommitId, PrincipalId};
+use nv_stx_types::id::{CommitId, PrincipalId, RoleBindingId};
+
+const ACTOR: [u8; 16] = [0xA1; 16];
+/// Not the slice-1 read tests' 0xB6 nor the ingress write's 0xB8.
+const BINDING: [u8; 16] = [0xB9; 16];
+
+/// The System allow the grant was minted from: the actor, its state generation, the deciding binding and its revision.
+fn allow() -> IngressWriteFacts {
+    IngressWriteFacts {
+        principal: PrincipalId::from_bytes(ACTOR).unwrap(),
+        principal_state_generation: 3,
+        binding: RoleBindingId::from_bytes(BINDING).unwrap(),
+        binding_revision: 2,
+    }
+}
 
 fn user_scope(n: u8) -> MetadataScope {
     MetadataScope::for_test_tenant_user_create(
@@ -22,10 +38,28 @@ fn user_scope(n: u8) -> MetadataScope {
             tenant: tenant(),
             namespace: ns(n),
         },
-        PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+        allow(),
         CommitId::from_bytes([0xC3; 16]).unwrap(),
         deadline(),
     )
+}
+
+/// A Principal `0x04` key written out from its layout: `home` `None` is the system home.
+fn principal_at(home: Option<[u8; 16]>, principal: [u8; 16]) -> Vec<u8> {
+    let scope = match home {
+        None => AdminScope::System,
+        Some(t) => AdminScope::Tenant(t),
+    };
+    let mut k = KeyBuf::administrative(scope, 0x04).unwrap();
+    k.id(&principal).unwrap();
+    k.finish().unwrap()
+}
+
+/// A RoleBinding `0x06` key written out from its layout.
+fn binding_at(scope: AdminScope, binding: [u8; 16]) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(scope, 0x06).unwrap();
+    k.id(&binding).unwrap();
+    k.finish().unwrap()
 }
 
 /// The S3 CreatePrincipal scope's shape (a `PrincipalAdmin` scope carrying `OP_CREATE_PRINCIPAL`), as CP-019's tests
@@ -132,4 +166,142 @@ fn s36u_the_grant_built_scope_carries_the_grants_tenant_namespace_actor_and_comm
     // the S3 context's scope names no actor and no commit of its own
     let o = op55_scope(4);
     assert!(o.profile_actor().is_none() && o.self_marked_commit().is_none());
+    // (the M2 re-check) the grant's allow rides on its scope; the S3 context's carries none
+    assert_eq!(s.tenant_user_allow(), Some(&allow()));
+    assert!(o.tenant_user_allow().is_none());
+}
+
+/// (S3.6 slice 2, the M2 re-check; SEAM-03 owner nv-stx's ruling (2) and test (5d)) The two allow arms. ALLOW: the
+/// grant-built scope point-gets exactly its allow's actor's system-home `0x04` and the deciding System `0x06` (the codec
+/// builds exactly the written-out keys). DENY under this purpose: another principal's `0x04` (by gate and by codec), the
+/// actor under a tenant home, another System binding (by gate and by codec), the binding under a tenant's header, a
+/// range read of either family, and any write or delete of either row. The S3 CreatePrincipal scope (op 55) reaches
+/// neither row (no allow, no exact key; its codec refuses to build them), and PRESERVE: it still writes its
+/// CreatePrincipal rows on the same gate after every refusal.
+#[test]
+fn s36u_the_allow_arms_admit_only_the_grants_actor_and_binding() {
+    let s = user_scope(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = principal_at(None, ACTOR);
+    let bind = binding_at(AdminScope::System, BINDING);
+    // the codec builds exactly those keys under the scope
+    let actor_key = PrincipalKey {
+        home: None,
+        principal: allow().principal,
+    };
+    assert_eq!(actor_key.encode(&s).unwrap(), own);
+    let bind_key = RoleBindingKey {
+        binding: allow().binding,
+    };
+    assert_eq!(bind_key.encode(&s).unwrap(), bind);
+    // ALLOW
+    g.get::<PrincipalRecord>(&own).unwrap();
+    g.get::<RoleBinding>(&bind).unwrap();
+    // DENY: another principal's 0x04, by key bytes and by the codec
+    scope_violation(
+        g.get::<PrincipalRecord>(&principal_at(None, [0xA2; 16])),
+        "another principal's 0x04",
+    );
+    scope_violation(
+        PrincipalKey {
+            home: None,
+            principal: PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "another principal's 0x04 key",
+    );
+    scope_violation(
+        g.get::<PrincipalRecord>(&principal_at(Some(*tenant().as_bytes()), ACTOR)),
+        "the actor under its scope's tenant home",
+    );
+    scope_violation(
+        PrincipalKey {
+            home: Some(tenant()),
+            principal: allow().principal,
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "the actor's tenant-home 0x04 key",
+    );
+    // DENY: another binding, by key bytes and by the codec; the binding under a tenant's header
+    scope_violation(
+        g.get::<RoleBinding>(&binding_at(AdminScope::System, [0xB6; 16])),
+        "another System binding",
+    );
+    scope_violation(
+        RoleBindingKey {
+            binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "another binding's key",
+    );
+    scope_violation(
+        g.get::<RoleBinding>(&binding_at(
+            AdminScope::Tenant(*tenant().as_bytes()),
+            BINDING,
+        )),
+        "a tenant's 0x06",
+    );
+    // DENY: no range read of either family
+    scope_violation(g.scan_of::<RoleBinding>(), "a 0x06 range read");
+    scope_violation(g.scan_of::<PrincipalRecord>(), "a 0x04 range read");
+    scope_violation(
+        ScopedRange::<RoleBinding>::family().bounds(&s).map(|_| ()),
+        "the 0x06 range bounds",
+    );
+    // DENY: no write or delete of either row, in any form
+    for expected in [None, Some(None), Some(Some(2))] {
+        scope_violation(
+            g.put(&own, &PrincipalRecord::default(), expected),
+            "a 0x04 write",
+        );
+        scope_violation(
+            g.put(&bind, &RoleBinding::default(), expected),
+            "a 0x06 write",
+        );
+    }
+    scope_violation(g.delete::<PrincipalRecord>(&own), "a 0x04 delete");
+    scope_violation(g.delete::<RoleBinding>(&bind), "a 0x06 delete");
+    // PRESERVE on the same gate after every refusal
+    g.get::<PrincipalRecord>(&own).unwrap();
+    g.get::<RoleBinding>(&bind).unwrap();
+
+    // the S3 CreatePrincipal scope (op 55): neither row, by gate or by codec
+    let o = op55_scope(2);
+    let mut og = ScopeGate::new(&o).unwrap();
+    scope_violation(og.get::<PrincipalRecord>(&own), "op 55: the actor's 0x04");
+    scope_violation(og.get::<RoleBinding>(&bind), "op 55: the binding's 0x06");
+    scope_violation(actor_key.encode(&o).map(|_| ()), "op 55: the 0x04 key");
+    scope_violation(bind_key.encode(&o).map(|_| ()), "op 55: the 0x06 key");
+    // PRESERVE: its CreatePrincipal rows, insert-if-absent, and its fence read, unchanged
+    let p = PrincipalId::from_bytes([0x61; 16]).unwrap();
+    let mirror = PrincipalMirrorKey { principal: p }.encode(&o).unwrap();
+    og.put(&mirror, &PrincipalMirror::default(), Some(None))
+        .unwrap();
+    let akid = S3CredentialKey {
+        access_key_id: b"NXPPPPPPPPPPPPPPPPPP".to_vec(),
+    }
+    .encode(&o)
+    .unwrap();
+    og.put(&akid, &S3CredentialBody::default(), Some(None))
+        .unwrap();
+    let by_id = S3CredentialByIdKey {
+        credential: nv_stx_types::id::CredentialId::from_bytes([0x71; 16]).unwrap(),
+    }
+    .encode(&o)
+    .unwrap();
+    og.put(&by_id, &S3CredentialById::default(), Some(None))
+        .unwrap();
+    og.get::<NamespaceFence>(&fence_key(2)).unwrap();
+
+    // another purpose's reach of 0x04/0x06 is unchanged: the ingress write still reads its own two rows
+    let w = scope(ScopePurpose::IngressGroupsWrite, 2);
+    let wg = ScopeGate::new(&w).unwrap();
+    let wf = *w.ingress_write().unwrap();
+    wg.get::<PrincipalRecord>(&principal_at(None, *wf.principal.as_bytes()))
+        .unwrap();
+    wg.get::<RoleBinding>(&binding_at(AdminScope::System, *wf.binding.as_bytes()))
+        .unwrap();
 }

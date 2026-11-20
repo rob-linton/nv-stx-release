@@ -276,6 +276,11 @@ fn replay_malformed(why: &'static str) -> MdError {
 ///    CreatePrincipal, self-marked with `req.commit_id`, its actor `idem.actor`; anything else is `MD_SCOPE_VIOLATION`
 ///    before anything is read. The secret is sealed before the transaction opens (no `Active` member:
 ///    `AUZ_DEPENDENCY_UNAVAILABLE`, nothing begun).
+///    First in the transaction, the System allow the grant was minted from ([`MetadataScope::tenant_user_allow`]) is
+///    re-read as the ingress-group write re-reads its own (`ingress_groups::recheck_system_allow`, shared): the actor's
+///    system-home `0x04` and the deciding System `0x06`, each read FOR UPDATE; an actor that is absent, not `Active`
+///    or at another state generation, or a binding that is absent, not `Active`, another subject's, not System-scoped
+///    or at another record revision (a revoke bumps it) is `AUZ_POLICY_CHANGED` with nothing written.
 /// 2. The actor's Idempotency `0x0B` record for the key fingerprint: present with the same binding digest, the first
 ///    request's principal, credential and access key ID are answered (read back from its `0x45` and `0x08` rows) and
 ///    nothing is written, with no secret; present with another digest, `ERR_IDEMPOTENCY_KEY_REUSED`.
@@ -289,7 +294,8 @@ fn replay_malformed(why: &'static str) -> MdError {
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`, `ERR_MALFORMED_MESSAGE`, `AUZ_DEPENDENCY_UNAVAILABLE`: as [`create_principal`], before any
 ///   transaction.
-/// - `ERR_IDEMPOTENCY_KEY_REUSED`; `ERR_CONCEALED_NOT_FOUND` (step 3); nothing written.
+/// - `AUZ_POLICY_CHANGED` (step 1, the allow's re-check); `ERR_IDEMPOTENCY_KEY_REUSED`; `ERR_CONCEALED_NOT_FOUND`
+///   (step 3); nothing written.
 /// - The audit closure's refusal; `MD_CONFLICT` (a reused principal, credential, access key ID or key record),
 ///   `MD_AMBIGUOUS_COMMIT` with the CommitId, or the store's failure class.
 pub async fn create_tenant_user<A, F>(
@@ -303,11 +309,16 @@ where
     A: MetadataAuthority,
     F: FnOnce(&CreatedIds<'_>) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
 {
-    // SEAM-03 INV-MD-02: only the grant's own scope (its CommitId, its actor) writes here; the S3 context's never does
+    // SEAM-03 INV-MD-02: only the grant's own scope (its CommitId, its actor, its System allow) writes here; the S3
+    // context's never does
     if req.scope.purpose() != ScopePurpose::PrincipalAdmin
         || req.scope.operation() != Some(OP_CREATE_PRINCIPAL)
         || req.scope.self_marked_commit() != Some(&req.commit_id)
         || req.scope.profile_actor() != Some(&idem.actor)
+        || req
+            .scope
+            .tenant_user_allow()
+            .is_none_or(|f| f.principal != idem.actor)
     {
         return Err(refuse(md::MD_SCOPE_VIOLATION));
     }
@@ -353,12 +364,20 @@ where
     T: GuardedTxn + Send,
     F: FnOnce(&CreatedIds<'_>) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send,
 {
+    let allow = *req
+        .scope
+        .tenant_user_allow()
+        .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?;
+    // SEAM-14 INV-AUZ-30: (the M2 re-check, the ingress-group write's own) the actor's 0x04 and the deciding System 0x06
+    // re-read in this transaction, locked: a revoke, disable or generation move since the decision is
+    // AUZ_POLICY_CHANGED with nothing written, and one after these reads conflicts with the commit
+    crate::ingress_groups::recheck_system_allow(txn, &allow, "tenant user create").await?;
     let key = IdempotencyRecordKey {
         actor_id: *idem.actor.as_bytes(),
         idem_key: idem_key_of(&idem.key_fingerprint),
     };
     // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request, before anything
-    // else is read or written
+    // of the request is read or written
     if let Some(prior) = txn.get::<IdempotencyRecord>(&key).await? {
         return replayed(txn, &prior.record, idem).await.map(|c| (c, None));
     }

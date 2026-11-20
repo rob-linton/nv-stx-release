@@ -10,6 +10,12 @@
 //!   ring member (`AUZ_DEPENDENCY_UNAVAILABLE`, nothing begun); a scope that is not the grant's (`MD_SCOPE_VIOLATION`,
 //!   nothing begun); a refused audit event (nothing written);
 //! - PRESERVE: the S3 CreatePrincipal path (op 55) still creates under the same gate.
+//! - (The M2 re-check, the ingress-group write's own, shared) Every create first re-reads, locked, the actor's
+//!   system-home `0x04` and the deciding System `0x06` its grant's allow names; the fixture plants both standing as
+//!   decided ([`standing`]). DENY (`AUZ_POLICY_CHANGED`, exactly what the ingress-group write answers on the same race;
+//!   nothing written, no mirror, `0x08` or `0x45`): the binding revoked after the decision (its revision bumped, or not)
+//!   or gone; the binding's revision moved while it stayed Active; another subject's binding under that ID; the actor's
+//!   state generation moved, the actor disabled or gone. ALLOW: nothing changed (the commit test reads both rows locked).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -21,18 +27,26 @@ use nv_stx_auth::s3cred::SECRET_LEN;
 use nv_stx_auth::s3cred::seal::RingSecretSealer;
 use nv_stx_errors::auz;
 use nv_stx_metadata::authority::{
-    IdempotencyRecordKey, NamespaceFenceKey, OP_CREATE_PRINCIPAL, OutboxEventDraft, OutboxEventKey,
-    PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey,
+    IdempotencyRecordKey, IngressWriteFacts, NamespaceFenceKey, OP_CREATE_PRINCIPAL,
+    OutboxEventDraft, OutboxEventKey, PrincipalKey, PrincipalMirrorKey, RoleBindingKey,
+    S3CredentialByIdKey, S3CredentialKey,
 };
 use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::cluster_session::{
+    PRINCIPAL_ACTIVE, PRINCIPAL_SUSPENDED, PrincipalRecord,
+};
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::policy_state::S3CredentialById;
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
+use nv_stx_metadata::records::role_binding::{
+    BindingScope, BindingScopeKind, RoleBinding, RoleBindingState, binding_subject::Subject,
+};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::OutboxEventId;
+use nv_stx_types::id::RoleBindingId;
 use zeroize::Zeroizing;
 
 const AKID: &str = "NXUUUUUUUUUUUUUUUUUU";
@@ -42,6 +56,14 @@ const T_A: u8 = 0x1A;
 const T_B: u8 = 0x1B;
 const NS: u8 = 0x3C;
 const ACTOR: [u8; 16] = [0xA7; 16];
+/// The System binding the allow was decided on.
+const BINDING: [u8; 16] = [0xB9; 16];
+/// The actor's state generation at the decision.
+const GEN: u64 = 3;
+/// The binding row's record revision the decision read.
+const BREV: u64 = 2;
+/// The built-in `system.super-admin` RoleId (SEAM-14 §3.9, 0x0101).
+const SUPER_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01];
 
 fn ns_of(t: u8, n: u8) -> NamespaceScope {
     NamespaceScope {
@@ -54,14 +76,110 @@ fn actor() -> PrincipalId {
     PrincipalId::from_bytes(ACTOR).unwrap()
 }
 
+/// The System allow the grant was minted from, as the kernel copies it out of the decision.
+fn allow() -> IngressWriteFacts {
+    IngressWriteFacts {
+        principal: actor(),
+        principal_state_generation: GEN,
+        binding: RoleBindingId::from_bytes(BINDING).unwrap(),
+        binding_revision: BREV,
+    }
+}
+
 /// The grant-built scope of tenant `t`'s namespace `n`, self-marked with `commit(c)`.
 fn user_scope(t: u8, n: u8, c: u8) -> MetadataScope {
     MetadataScope::for_test_tenant_user_create(
         ns_of(t, n),
-        actor(),
+        allow(),
         commit(c),
         Deadline::after(Instant::now(), Duration::from_secs(5)),
     )
+}
+
+/// Stores `record` at the administrative `key` system-owned (all-zero owner) at record revision `rev`, read back
+/// through CP-019's own decoder (as the ingress-group write's tests plant them).
+fn plant_admin<R: Record>(mem: &Mem, key: Vec<u8>, record: &R, rev: u64) {
+    let mut body = Vec::new();
+    record.encode_body(&mut body).unwrap();
+    let header = ValueHeader {
+        domain: R::DOMAIN,
+        family: R::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: R::SCHEMA_ID,
+        schema_version: R::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: [0; 16],
+        owner_namespace: [0; 16],
+        record_revision: rev,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    let bytes = encode_value(&kh, &header, &body).unwrap();
+    crate::authority::decode_record::<R>(&key, &bytes).unwrap();
+    mem.insert_value(key, bytes);
+}
+
+/// The actor's system-home Principal `0x04` key (the codec's, under the grant-built scope).
+fn actor_key() -> Vec<u8> {
+    PrincipalKey {
+        home: None,
+        principal: actor(),
+    }
+    .encode(&user_scope(T_A, NS, 1))
+    .unwrap()
+}
+
+/// The deciding System RoleBinding `0x06` key (the codec's, under the grant-built scope).
+fn binding_key() -> Vec<u8> {
+    RoleBindingKey {
+        binding: allow().binding,
+    }
+    .encode(&user_scope(T_A, NS, 1))
+    .unwrap()
+}
+
+/// The actor's system-home `0x04` in `state` at `generation`.
+fn plant_actor(mem: &Mem, state: u32, generation: u64) {
+    let record = PrincipalRecord {
+        principal_id: ACTOR.to_vec(),
+        kind: 1,
+        home_tenant_id: Vec::new(),
+        state,
+        state_generation: generation,
+    };
+    plant_admin(mem, actor_key(), &record, 1);
+}
+
+/// The System `system.super-admin` binding [`BINDING`] of `subject` in `state`, stored at record revision `rev`.
+fn plant_binding(mem: &Mem, subject: [u8; 16], state: RoleBindingState, rev: u64) {
+    let b = RoleBinding {
+        binding_id: BINDING.to_vec(),
+        subject: Some(Subject::PrincipalId(subject.to_vec())),
+        role_id: SUPER_ADMIN.to_vec(),
+        scope: Some(BindingScope {
+            kind: BindingScopeKind::System as i32,
+            tenant_id: Vec::new(),
+            namespace_id: Vec::new(),
+            bucket_id: Vec::new(),
+            prefix: Vec::new(),
+        }),
+        conditions: Vec::new(),
+        delegable: false,
+        granted_by: [0x6B; 16].to_vec(),
+        generation: rev,
+        state: state as i32,
+        not_after_ns: None,
+    };
+    plant_admin(mem, binding_key(), &b, rev);
+}
+
+/// A gated store where the actor stands as decided: Active at [`GEN`], its super-admin binding Active at [`BREV`].
+fn standing() -> Mem {
+    let mem = Mem::gated();
+    plant_actor(&mem, PRINCIPAL_ACTIVE, GEN);
+    plant_binding(&mem, ACTOR, RoleBindingState::Active, BREV);
+    mem
 }
 
 /// The S3 CreatePrincipal context's scope (op 55) in tenant A's namespace, as the S3 path's tests build it: a
@@ -185,7 +303,7 @@ fn no_credential_rows(mem: &Mem, s: &MetadataScope) {
 
 #[test]
 fn s36u_create_tenant_user_commits_the_rows_the_audit_row_and_the_record_together() {
-    let mem = Mem::gated();
+    let mem = standing();
     plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
     let s = user_scope(T_A, NS, 0x91);
     let out = create(&mem, &s, 0x91, &idem(1, 0xD1)).unwrap();
@@ -284,11 +402,128 @@ fn s36u_create_tenant_user_commits_the_rows_the_audit_row_and_the_record_togethe
         .filter(|(k, _)| k.len() == fence_key.len() && k.last() == fence_key.last())
         .collect();
     assert_eq!(fence_reads, vec![(fence_key, false)]);
+    // (the M2 re-check) the allow's two rows, each read once and locked, before anything else
+    let log = mem.read_log();
+    assert_eq!(
+        log.get(..2),
+        Some([(actor_key(), true), (binding_key(), true)].as_slice())
+    );
+    let admin_reads = log
+        .iter()
+        .filter(|(k, _)| *k == actor_key() || *k == binding_key())
+        .count();
+    assert_eq!(admin_reads, 2);
+}
+
+/// Nothing of the create exists: no mirror, no `0x08`, no `0x45`, and the store is byte-identical to `before`.
+fn minted_nothing(mem: &Mem, s: &MetadataScope, before: &BTreeMap<Vec<u8>, Vec<u8>>) {
+    assert_eq!(&mem.snapshot(), before, "nothing written");
+    no_credential_rows(mem, s);
+    assert!(
+        mem.get::<PrincipalMirror>(
+            s,
+            &PrincipalMirrorKey {
+                principal: principal(),
+            },
+        )
+        .is_none()
+    );
+}
+
+/// DENY (the M2 re-check; SEAM-14 INV-AUZ-30): the super administrator was allowed, then its binding was revoked before
+/// CP-019's transaction ran. A revoke bumps the row's revision (nv-stx7's binding lock); a revoked row at the decided
+/// revision and a binding gone altogether answer alike. Each is `AUZ_POLICY_CHANGED`, the ingress-group write's answer
+/// to the same race, with no mirror, `0x08` or `0x45` written. PRESERVE: on the same fixture with the binding back as
+/// decided, the create commits.
+#[test]
+fn s36u_a_super_admin_revoked_between_check_and_commit_mints_nothing() {
+    let s = user_scope(T_A, NS, 0x91);
+    for (state, rev) in [
+        (Some(RoleBindingState::Revoked), BREV + 1),
+        (Some(RoleBindingState::Revoked), BREV),
+        (None, 0),
+    ] {
+        let mem = standing();
+        plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
+        match state {
+            Some(st) => plant_binding(&mem, ACTOR, st, rev),
+            None => mem.remove_value(&binding_key()),
+        }
+        let before = mem.snapshot();
+        let e = create(&mem, &s, 0x91, &idem(6, 0xD7)).unwrap_err();
+        assert_eq!(e.code(), auz::AUZ_POLICY_CHANGED, "{state:?} at {rev}");
+        minted_nothing(&mem, &s, &before);
+    }
+    // PRESERVE: the binding as decided
+    let mem = standing();
+    plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
+    create(&mem, &s, 0x91, &idem(6, 0xD7)).unwrap();
+}
+
+/// DENY: the binding's record revision moved between the decision and the write while it stayed Active (any edit of the
+/// row), in either direction, and a binding under the decided ID that names another subject. `AUZ_POLICY_CHANGED`,
+/// nothing written.
+#[test]
+fn s36u_the_binding_revision_moved_between_decision_and_write_mints_nothing() {
+    let s = user_scope(T_A, NS, 0x91);
+    for (subject, rev) in [(ACTOR, BREV + 1), (ACTOR, BREV - 1), ([0xA8; 16], BREV)] {
+        let mem = standing();
+        plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
+        plant_binding(&mem, subject, RoleBindingState::Active, rev);
+        let before = mem.snapshot();
+        let e = create(&mem, &s, 0x91, &idem(7, 0xD8)).unwrap_err();
+        assert_eq!(e.code(), auz::AUZ_POLICY_CHANGED, "revision {rev}");
+        minted_nothing(&mem, &s, &before);
+    }
+}
+
+/// DENY: the actor's state generation moved between the decision and the write (a disable and re-enable, any state
+/// change), the actor disabled at the decided generation, and the actor gone. `AUZ_POLICY_CHANGED`, nothing written.
+#[test]
+fn s36u_the_actors_state_generation_moved_mints_nothing() {
+    let s = user_scope(T_A, NS, 0x91);
+    for (state, generation) in [
+        (Some(PRINCIPAL_ACTIVE), GEN + 1),
+        (Some(PRINCIPAL_SUSPENDED), GEN),
+        (None, 0),
+    ] {
+        let mem = standing();
+        plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
+        match state {
+            Some(st) => plant_actor(&mem, st, generation),
+            None => mem.remove_value(&actor_key()),
+        }
+        let before = mem.snapshot();
+        let e = create(&mem, &s, 0x91, &idem(8, 0xD9)).unwrap_err();
+        assert_eq!(
+            e.code(),
+            auz::AUZ_POLICY_CHANGED,
+            "{state:?} at {generation}"
+        );
+        minted_nothing(&mem, &s, &before);
+    }
+}
+
+/// DENY: a replay under the same key and digest after the actor's binding was revoked is refused like a new request
+/// (the re-check runs first; no IDs are answered to a revoked actor), and writes nothing.
+#[test]
+fn s36u_a_replay_after_the_revoke_is_refused() {
+    let mem = standing();
+    plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
+    create(&mem, &user_scope(T_A, NS, 0x91), 0x91, &idem(9, 0xDA)).unwrap();
+    plant_binding(&mem, ACTOR, RoleBindingState::Revoked, BREV + 1);
+    let before = mem.snapshot();
+    let s = user_scope(T_A, NS, 0x92);
+    assert_eq!(
+        code(create(&mem, &s, 0x92, &idem(9, 0xDA))),
+        auz::AUZ_POLICY_CHANGED
+    );
+    assert_eq!(mem.snapshot(), before);
 }
 
 #[test]
 fn s36u_a_replay_answers_the_first_ids_and_another_digest_is_refused() {
-    let mem = Mem::gated();
+    let mem = standing();
     plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
     let s = user_scope(T_A, NS, 0x91);
     let first = create(&mem, &s, 0x91, &idem(2, 0xD2)).unwrap();
@@ -326,7 +561,7 @@ fn s36u_a_replay_answers_the_first_ids_and_another_digest_is_refused() {
 #[test]
 fn s36u_another_tenants_namespace_an_absent_one_and_an_inactive_one_answer_concealed_alike() {
     // DENY: the namespace exists, but under tenant B; the grant names tenant A
-    let mem = Mem::gated();
+    let mem = standing();
     plant_fence(&mem, T_B, NS, &NamespaceFence::active(3));
     let s = user_scope(T_A, NS, 0x91);
     let before = mem.snapshot();
@@ -336,13 +571,14 @@ fn s36u_another_tenants_namespace_an_absent_one_and_an_inactive_one_answer_conce
     no_credential_rows(&mem, &s);
     no_credential_rows(&mem, &user_scope(T_B, NS, 0x91));
     // DENY: no namespace at all answers exactly alike
-    let empty = Mem::gated();
+    let empty = standing();
     let absent = create(&empty, &s, 0x91, &idem(3, 0xD4)).unwrap_err();
     assert_eq!(format!("{absent:?}"), format!("{foreign:?}"));
-    assert!(empty.snapshot().is_empty());
+    // nothing beyond the actor's two planted rows
+    assert_eq!(empty.snapshot(), standing().snapshot());
     // DENY: the tenant's own namespace, not Active
     for state in [FenceState::Suspended, FenceState::Fenced] {
-        let mem = Mem::gated();
+        let mem = standing();
         let mut f = NamespaceFence::active(3);
         f.fence_state = state as i32;
         if state == FenceState::Fenced {
@@ -355,14 +591,14 @@ fn s36u_another_tenants_namespace_an_absent_one_and_an_inactive_one_answer_conce
         assert_eq!(mem.snapshot(), before);
     }
     // PRESERVE: the same request against tenant A's own Active namespace commits
-    let mem = Mem::gated();
+    let mem = standing();
     plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
     create(&mem, &s, 0x91, &idem(3, 0xD4)).unwrap();
 }
 
 #[test]
 fn s36u_no_active_ring_member_and_a_foreign_scope_refuse_before_any_transaction() {
-    let mem = Mem::gated();
+    let mem = standing();
     plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
     let before = mem.snapshot();
     let s = user_scope(T_A, NS, 0x91);
@@ -398,7 +634,7 @@ fn s36u_no_active_ring_member_and_a_foreign_scope_refuse_before_any_transaction(
 
 #[test]
 fn s36u_a_refused_audit_event_writes_nothing() {
-    let mem = Mem::gated();
+    let mem = standing();
     plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
     let before = mem.snapshot();
     let s = user_scope(T_A, NS, 0x91);
@@ -440,7 +676,7 @@ fn s36u_the_created_credential_resolves_through_its_namespaces_endpoint_only() {
     use nv_stx_types::{ServiceInstanceRef, ServiceRole};
 
     const DATE: [u8; 8] = *b"20261103";
-    let mem = Mem::gated();
+    let mem = standing();
     plant_fence(&mem, T_A, NS, &NamespaceFence::active(3));
     let s = user_scope(T_A, NS, 0x91);
     create(&mem, &s, 0x91, &idem(1, 0xD1)).unwrap();

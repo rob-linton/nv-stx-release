@@ -4983,11 +4983,31 @@ mod tests {
                 (g.actor(), g.tenant(), g.namespace(), g.commit()),
                 (actor, target.tenant, target.namespace, target.commit)
             );
+            // (the M2 re-check) the decision's own state generation, binding and binding revision, from the allow
+            let decided = RoleBindingId::from_bytes([0xB6; 16]).unwrap();
+            assert_eq!(
+                (
+                    g.actor_state_generation(),
+                    g.binding(),
+                    g.binding_revision()
+                ),
+                (3, decided, 2)
+            );
             assert!(
                 g.deadline()
                     .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
             );
             let s = MetadataScope::for_tenant_user_create(g);
+            let f = s.tenant_user_allow().unwrap();
+            assert_eq!(
+                (
+                    f.principal,
+                    f.principal_state_generation,
+                    f.binding,
+                    f.binding_revision
+                ),
+                (actor, 3, decided, 2)
+            );
             assert_eq!(s.purpose(), ScopePurpose::PrincipalAdmin);
             assert_eq!(s.operation(), Some(OP_CREATE_PRINCIPAL));
             assert_eq!(

@@ -19,10 +19,13 @@
 //!   ([`super::limits::super_admin_answer`]).
 //! - **Write.** The identifiers and the secret are drawn by the one helper the S3 CreatePrincipal uses
 //!   ([`crate::exec::serve::mint_principal_material`]); the kernel's `mint_tenant_user_create_grant` consumes the allow
-//!   into a one-use grant for (the path's tenant, the body's namespace, the actor, the drawn CommitId), and its scope
+//!   into a one-use grant for (the path's tenant, the body's namespace, the actor with the state generation, binding
+//!   and binding revision the allow was decided on, the drawn CommitId), and its scope
 //!   ([`MetadataScope::for_tenant_user_create`]) reaches the namespace's own record by one point read. CP-019's
-//!   `create_tenant_user` checks the namespace is that tenant's and `Active` (another tenant's, an absent one and an
-//!   inactive one are the concealed 404, nothing written), then writes the mirror, the coupled `0x08` + `0x45`, the
+//!   `create_tenant_user` first re-reads, locked, the actor's `0x04` and that binding's `0x06` as the ingress-group
+//!   write does (moved, revoked or gone since the decision: `AUZ_POLICY_CHANGED`, nothing written), checks the
+//!   namespace is that tenant's and `Active` (another tenant's, an absent one and an inactive one are the concealed
+//!   404, nothing written), then writes the mirror, the coupled `0x08` + `0x45`, the
 //!   `auz.principal.created` T1 outbox row and the actor's `0x0B` record, in one transaction.
 //! - **Answer.** 201 `{user_id, credential_id, access_key_id, secret}` with the T1 `AuditRef`; the secret is in this
 //!   answer only (never logged, audited, traced or stored for replay). A replay under the same key and digest answers
