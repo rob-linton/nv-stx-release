@@ -74,20 +74,26 @@ use nv_stx_cp_019_tikv_metadata::meta_roll_lease::{RollLease, TikvRollLease};
 use nv_stx_metadata::broker::{
     self, BrokerAnswer, MetaHealth, MetaRollRequest, RollAction, RollMember,
 };
-use nv_stx_topology::meta_quorum::{MemberHealth, MetaQuorumView, MetaRollTarget, StoreHealth};
+use nv_stx_topology::meta_quorum::{
+    MemberHealth, MetaQuorumView, MetaRollTarget, StoreHealth, Verdict, meta_roll_verdict,
+};
 use nv_stx_topology::meta_roll::{
     Activation, MemberState, RollCall, RollEnd, RollFailure, RollLimits, RollPhase, RollPorts, run,
 };
 
 /// The diagnosis lines of this test (target `oqd017b`): a plain stderr subscriber, each line stamped with the UTC time in
 /// milliseconds. Libraries install no subscriber (SEAM-18 §3.3); this one lives in the test binary alone and lets only
-/// its own target through.
+/// its own target through, and CP-019's warnings about an `MD_CONFLICT` (the conflicting key's record family and its
+/// primary's, never key bytes), tagged `cp019`: an S27 `MD_CONFLICT` was seen once and not since.
 mod trace_out {
     use std::fmt::Write as _;
     use tracing::field::{Field, Visit};
     use tracing::{Event, Metadata, Subscriber, span};
 
     pub(crate) struct Stderr;
+
+    /// CP-019's module that maps a TiKV key error to `MD_CONFLICT` and logs it.
+    const CP019: &str = "nv_stx_cp_019_tikv_metadata::authority";
 
     struct Line(String);
 
@@ -121,7 +127,7 @@ mod trace_out {
 
     impl Subscriber for Stderr {
         fn enabled(&self, m: &Metadata<'_>) -> bool {
-            m.target() == "oqd017b"
+            m.target() == "oqd017b" || (m.target() == CP019 && *m.level() == tracing::Level::WARN)
         }
         fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
             span::Id::from_u64(1)
@@ -131,6 +137,12 @@ mod trace_out {
         fn event(&self, e: &Event<'_>) {
             let mut l = Line(String::new());
             e.record(&mut l);
+            if e.metadata().target() == CP019 {
+                if l.0.contains("MD_CONFLICT") {
+                    eprintln!("OQD017B {} {} cp019{}", utc_ms(), e.metadata().level(), l.0);
+                }
+                return;
+            }
             eprintln!("OQD017B {} {}{}", utc_ms(), e.metadata().level(), l.0);
         }
         fn enter(&self, _: &span::Id) {}
@@ -139,13 +151,14 @@ mod trace_out {
 }
 
 /// From the last PD member's restart until the scenarios finish, every 100 ms: each PD member's leader answer and
-/// `/health`, and a TSO round trip on a client of the scenarios' kind (CP-019's `client_config`); PD's TSO counter on
-/// each member every 10th poll. Diagnosis only: it asserts nothing.
+/// `/health`, and a TSO round trip on a client of the scenarios' kind (CP-019's `client_config`) until `tso_off` is set
+/// (the scenarios start); PD's TSO counter on each member every 10th poll. Diagnosis only: it asserts nothing.
 fn post_roll_monitor(
     pds: Vec<String>,
     tls: MetaTls,
     http: Arc<rustls::ClientConfig>,
     stop: Arc<AtomicBool>,
+    tso_off: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -186,6 +199,9 @@ fn post_roll_monitor(
                 members.push(format!("{e}: leader={leader} health={health} {tso}"));
             }
             let tso = match &client {
+                // the scenarios count PD's timestamp requests around each publication: a monitor request in that
+                // window is counted as theirs (run 6: S19's [2, 3, 2] for 1, one monitor round trip in each window)
+                Ok(_) if tso_off.load(Ordering::SeqCst) => "off (scenarios running)".to_owned(),
                 Ok(c) => {
                     let t1 = Instant::now();
                     // the timer is made inside the runtime (a timeout built outside it panics)
@@ -215,24 +231,27 @@ fn post_roll_monitor(
 /// PD's `pd_server_handle_tso_duration_seconds_count` on one member (the sum of its series), or why not.
 fn pd_tso_count(a: std::net::SocketAddr, http: &Arc<rustls::ClientConfig>) -> String {
     match probe::tls_http_get_why(a, "/metrics", Arc::clone(http)) {
-        Ok(text) => {
-            let sum: f64 = text
-                .lines()
-                .filter_map(|l| l.strip_prefix("pd_server_handle_tso_duration_seconds_count"))
-                .filter_map(|r| {
-                    r.rsplit_once(' ')
-                        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
-                })
-                .sum();
-            format!("tso_count={sum}")
-        }
+        Ok(text) => format!("tso_count={}", tso_sum(&text)),
         Err(w) => format!("tso_count=ERR {w}"),
     }
+}
+
+/// The sum of the `pd_server_handle_tso_duration_seconds_count` series in one member's `/metrics` text.
+fn tso_sum(text: &str) -> f64 {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("pd_server_handle_tso_duration_seconds_count"))
+        .filter_map(|r| {
+            r.rsplit_once(' ')
+                .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+        })
+        .sum()
 }
 
 /// The members of each kind.
 const N: usize = 3;
 const SCENARIO_LIMIT: Duration = Duration::from_secs(300);
+/// How long a scenario's PD POST waits for PD's answer.
+const POST_WAIT: Duration = Duration::from_secs(60);
 /// The roll's bounds here: a read every 500 ms, 60 s for a drain, 120 s for readiness.
 const LIMITS: RollLimits = RollLimits {
     poll_ms: 500,
@@ -315,6 +334,13 @@ impl Drop for Cluster {
 }
 
 impl Cluster {
+    fn pd_raw(&self) -> PdRaw {
+        PdRaw {
+            endpoints: self.pd_endpoints.clone(),
+            http: Arc::clone(&self.clients.health),
+        }
+    }
+
     fn reader(&self) -> MetaHealthReader {
         let r = MetaHealthReader::new(self.pd_endpoints.clone(), MetaLink::Mtls(self.tls.clone()));
         match &self.lease {
@@ -353,13 +379,77 @@ impl Cluster {
         })
     }
 
-    fn pd_post(&self, path: &str, body: &str) -> Option<String> {
+    /// Every PD member's own 200 answer to `path` (two tries each), or the first member that gave none. For `/metrics`
+    /// one line (target `oqd017b`) with each member's TSO counter.
+    fn pd_get_all(&self, path: &str) -> Result<Vec<String>, String> {
+        let mut bodies = Vec::new();
+        let mut counts = Vec::new();
+        for e in &self.pd_endpoints {
+            let a = e.parse().map_err(|x| format!("{e}: {x}"))?;
+            let mut last = String::new();
+            let mut got = None;
+            for _ in 0..2 {
+                match probe::tls_http_get_why(a, path, Arc::clone(&self.clients.health)) {
+                    Ok(b) => {
+                        got = Some(b);
+                        break;
+                    }
+                    Err(why) => last = why,
+                }
+            }
+            let Some(b) = got else {
+                tracing::warn!(target: "oqd017b", endpoint = %e, path, why = %last, "scenario probe: a PD member gave no 200 (every member asked)");
+                return Err(format!("PD GET {path} on {e}: no 200 answer: {last}"));
+            };
+            if path == "/metrics" {
+                counts.push(format!("{e}={}", tso_sum(&b)));
+            }
+            bodies.push(b);
+        }
+        if path == "/metrics" {
+            tracing::info!(target: "oqd017b", per_member = ?counts, "scenario probe: PD /metrics TSO count on every member");
+        }
+        Ok(bodies)
+    }
+
+    /// The endpoint of PD's current leader, as the first member that answers `/pd/api/v1/leader` names it.
+    fn pd_leader_endpoint(&self) -> Option<String> {
         self.pd_endpoints.iter().find_map(|e| {
-            match probe::tls_http_post_why(
+            let b = probe::tls_http_get_why(
+                e.parse().ok()?,
+                "/pd/api/v1/leader",
+                Arc::clone(&self.clients.health),
+            )
+            .ok()?;
+            let v: serde_json::Value = serde_json::from_str(&b).ok()?;
+            let urls = v["client_urls"].as_array()?;
+            self.pd_endpoints
+                .iter()
+                .find(|c| {
+                    urls.iter()
+                        .any(|u| u.as_str().is_some_and(|u| u.ends_with(c.as_str())))
+                })
+                .cloned()
+        })
+    }
+
+    /// A POST to PD's current leader (to each member in turn when no member names a leader), waiting up to
+    /// [`POST_WAIT`] for its answer: PD answers a region split only when the split is done, which after a PD leader
+    /// change took 13 s (run 4) and 26.6 s (run 6, PD's operator log), past the probe's 4 s read timeout.
+    fn pd_post(&self, path: &str, body: &str) -> Option<String> {
+        let leader = self.pd_leader_endpoint();
+        tracing::info!(target: "oqd017b", path, leader = ?leader, "scenario probe: PD POST to the current leader");
+        let order: Vec<String> = match leader {
+            Some(l) => vec![l],
+            None => self.pd_endpoints.clone(),
+        };
+        order.iter().find_map(|e| {
+            match probe::tls_http_post_wait_why(
                 e.parse().ok()?,
                 path,
                 body,
                 Arc::clone(&self.clients.health),
+                POST_WAIT,
             ) {
                 Ok(b) => {
                     tracing::info!(target: "oqd017b", endpoint = %e, path, answer = %b, "scenario probe: PD POST answered");
@@ -374,8 +464,9 @@ impl Cluster {
     }
 }
 
-/// CP-019's view now, whole: 3 healthy PD members, 3 Up stores, `max-replicas` 3, no region down or missing a peer.
-fn whole(reader: &MetaHealthReader) -> Result<MetaHealth, String> {
+/// CP-019's view now, whole: 3 healthy PD members, 3 Up stores, `max-replicas` 3, no region down or missing a peer;
+/// and in PD's own store list every store has heartbeated since it last started ([`PdRaw::heartbeat_since_start`]).
+fn whole(reader: &MetaHealthReader, pd: &PdRaw) -> Result<MetaHealth, String> {
     let v = reader
         .read(Instant::now() + READ_BUDGET)
         .map_err(|e| format!("no view: {}", e.code()))?;
@@ -386,11 +477,11 @@ fn whole(reader: &MetaHealthReader) -> Result<MetaHealth, String> {
         && v.max_replicas == 3
         && v.down_peer_regions == 0
         && v.miss_peer_regions == 0;
-    if ok {
-        Ok(v)
-    } else {
-        Err(format!("not whole: {v:?}"))
+    if !ok {
+        return Err(format!("not whole: {v:?}"));
     }
+    pd.heartbeat_since_start()?;
+    Ok(v)
 }
 
 /// Downloads the pins and starts the cluster; NO DATA on any harness failure.
@@ -566,10 +657,11 @@ fn start(base: &Path) -> Cluster {
         m.spawn();
     }
     let reader = cl.reader();
-    if wait_until(Duration::from_secs(180), || whole(&reader).is_ok()).is_none() {
+    let pd = cl.pd_raw();
+    if wait_until(Duration::from_secs(180), || whole(&reader, &pd).is_ok()).is_none() {
         no_data(format!(
             "the 3+3 cluster is not whole in 180 s: {:?}; {:?}",
-            whole(&reader).err(),
+            whole(&reader, &pd).err(),
             log_tail(&cl.tikvs[0].log, 5)
         ));
     }
@@ -677,11 +769,153 @@ struct Ports<'a> {
     restarted: bool,
     restarts: u32,
     calls: Vec<RollCall>,
+    /// PD's own HTTP API, for the gate-refusal lines.
+    pd: PdRaw,
+    /// The other rolls the last `Hold` answer counted (the gate adds them to the view it judges).
+    held_other_rolls: u64,
 }
 
 impl Ports<'_> {
     fn addr(&self) -> String {
         self.process.addr.clone()
+    }
+
+    /// One line (target `oqd017b`) at a gate refusal: the view the gate judged per store (id, address, local, Up as
+    /// CP-019 read PD) and per PD member, PD's own `/pd/api/v1/stores` per store (state, last heartbeat, start), and
+    /// the harness's own "whole" check read now. Diagnosis only (run 3 step 6 refused both rolls, the TiKV gate saying
+    /// "1 other TiKV store(s) not Up" right after step 5's settle found the cluster whole).
+    fn log_refusal(&self, why: &str, h: Option<&MetaHealth>) {
+        let me = self.addr();
+        let (stores, members): (Vec<String>, Vec<String>) = match h {
+            Some(h) => (
+                h.stores
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "id={} addr={} local={} up={}",
+                            s.id,
+                            s.address,
+                            self.target == MetaRollTarget::Tikv && s.address == me,
+                            s.up
+                        )
+                    })
+                    .collect(),
+                h.members
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{:?} local={} healthy={}",
+                            m.client_urls,
+                            self.target == MetaRollTarget::Pd && m.client_urls.contains(&me),
+                            m.healthy
+                        )
+                    })
+                    .collect(),
+            ),
+            None => (vec!["no view".into()], Vec::new()),
+        };
+        let whole_now = match whole(&self.reader, &self.pd) {
+            Ok(_) => "whole".to_owned(),
+            Err(e) => e,
+        };
+        tracing::warn!(target: "oqd017b", member = ?self.member, why, stores = ?stores, members = ?members,
+            down_peer = h.map(|h| h.down_peer_regions), miss_peer = h.map(|h| h.miss_peer_regions),
+            other_rolls = self.held_other_rolls, pd_stores = ?self.pd.stores(), harness_whole = %whole_now,
+            "gate refusal: the gate's per-store view");
+    }
+}
+
+/// PD's HTTP endpoints and the harness's client for them, cloned into each roll's ports (the gate-refusal lines).
+#[derive(Clone)]
+struct PdRaw {
+    endpoints: Vec<String>,
+    http: Arc<rustls::ClientConfig>,
+}
+
+impl PdRaw {
+    /// Every store in PD's own `/pd/api/v1/stores` heartbeated since it last started (`last_heartbeat_ts` at or after
+    /// `start_ts`, both UTC, compared to the second: `start_ts` has no finer part). PD keeps a stopped store `Up` until
+    /// its heartbeat is 20 s old, so a store started again within that time shows `Up` before its first heartbeat (run
+    /// 5: whole at 08:57:25.449 with store 4 started 08:57:25Z, last heartbeat 08:57:07.53, `Disconnected` 3 s later).
+    fn heartbeat_since_start(&self) -> Result<(), String> {
+        let mut why = Vec::new();
+        for e in &self.endpoints {
+            let Ok(a) = e.parse() else { continue };
+            let b = match probe::tls_http_get_why(a, "/pd/api/v1/stores", Arc::clone(&self.http)) {
+                Ok(b) => b,
+                Err(w) => {
+                    why.push(format!("{e}: {w}"));
+                    continue;
+                }
+            };
+            let v: serde_json::Value =
+                serde_json::from_str(&b).map_err(|x| format!("PD stores: not JSON: {x}"))?;
+            let stores = v["stores"]
+                .as_array()
+                .ok_or_else(|| format!("PD stores: no list: {b}"))?;
+            for s in stores {
+                let (id, hb, start) = (
+                    &s["store"]["id"],
+                    s["status"]["last_heartbeat_ts"]
+                        .as_str()
+                        .unwrap_or_default(),
+                    s["status"]["start_ts"].as_str().unwrap_or_default(),
+                );
+                let second = |t: &str| {
+                    t.ends_with('Z')
+                        .then(|| t.get(..19))
+                        .flatten()
+                        .map(str::to_owned)
+                };
+                match (second(hb), second(start)) {
+                    (Some(h), Some(st)) if h >= st => {}
+                    _ => {
+                        return Err(format!(
+                            "store {id}: no heartbeat since its start (last_heartbeat {hb:?}, start {start:?})"
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(format!("PD stores: no member answered: {why:?}"))
+    }
+
+    /// PD's own `/pd/api/v1/stores`, one entry per store (id, address, state, last heartbeat, start), from the first
+    /// member that answers; why not, when none does.
+    fn stores(&self) -> Vec<String> {
+        let mut why = Vec::new();
+        for e in &self.endpoints {
+            let Ok(a) = e.parse() else { continue };
+            match probe::tls_http_get_why(a, "/pd/api/v1/stores", Arc::clone(&self.http)) {
+                Ok(b) => {
+                    let v: serde_json::Value = match serde_json::from_str(&b) {
+                        Ok(v) => v,
+                        Err(x) => return vec![format!("{e}: not JSON: {x}")],
+                    };
+                    return v["stores"]
+                        .as_array()
+                        .map(|ss| {
+                            ss.iter()
+                                .map(|s| {
+                                    format!(
+                                        "id={} addr={} state={} last_heartbeat={} start={} uptime={}",
+                                        s["store"]["id"],
+                                        s["store"]["address"],
+                                        s["store"]["state_name"],
+                                        s["status"]["last_heartbeat_ts"],
+                                        s["status"]["start_ts"],
+                                        s["status"]["uptime"]
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec![format!("{e}: no stores: {b}")]);
+                }
+                Err(w) => why.push(format!("{e}: {w}")),
+            }
+        }
+        why
     }
 }
 
@@ -698,10 +932,16 @@ impl RollPorts for Ports<'_> {
             self.crash = None;
             panic!("crash after the restart, before readiness");
         }
-        let h = self
-            .reader
-            .read(Instant::now() + READ_BUDGET)
-            .map_err(|e| e.code().name().unwrap_or("?").to_owned())?;
+        let h = match self.reader.read(Instant::now() + READ_BUDGET) {
+            Ok(h) => h,
+            Err(e) => {
+                let code = e.code().name().unwrap_or("?").to_owned();
+                if !self.restarted {
+                    self.log_refusal(&format!("no view of PD: {code}"), None);
+                }
+                return Err(code);
+            }
+        };
         // the view crosses the broker codec, as the agent reads it
         let h = match broker::decode_health_answer(
             &broker::encode_answer(&BrokerAnswer::Health(h)).unwrap(),
@@ -732,6 +972,17 @@ impl RollPorts for Ports<'_> {
             miss_peer_regions: h.miss_peer_regions,
             other_rolls: 0,
         };
+        if !self.restarted {
+            // the gate's read (before the restart): the verdict the gate reaches on it, with the Hold answer's count
+            let judged = MetaQuorumView {
+                other_rolls: self.held_other_rolls,
+                ..view.clone()
+            };
+            match meta_roll_verdict(self.target, &judged) {
+                Verdict::Safe => {}
+                Verdict::Unsafe(why) | Verdict::Unknown(why) => self.log_refusal(&why, Some(&h)),
+            }
+        }
         if self.restarted {
             // the readiness read after the restart: what PD's health showed and the state machine's verdict on it
             let members: Vec<String> = h
@@ -771,7 +1022,7 @@ impl RollPorts for Ports<'_> {
             other => return Err(format!("{other:?}")),
         };
         if call == RollCall::Resume {
-            tracing::info!(target: "oqd017b", member = ?self.member, restarted = self.restarted, "roll: resume start (the member was judged ready)");
+            tracing::info!(target: "oqd017b", member = ?self.member, restarted = self.restarted, "roll: resume start (after readiness, or after a failure: the end says which)");
         }
         let s = self
             .reader
@@ -794,6 +1045,20 @@ impl RollPorts for Ports<'_> {
             self.restarted, s.store_started, s.lease_held, s.other_rolls
         );
         self.marks.push(mark);
+        if call == RollCall::Hold {
+            self.held_other_rolls = s.other_rolls;
+            if !s.lease_held {
+                // the gate refuses on the lease alone, before it reads a view: read one for the line
+                let h = self.reader.read(Instant::now() + READ_BUDGET).ok();
+                self.log_refusal(
+                    &format!(
+                        "the roll lease is not held by this roll ({} other roll(s) in progress)",
+                        s.other_rolls
+                    ),
+                    h.as_ref(),
+                );
+            }
+        }
         Ok(MemberState {
             evicting: s.evicting,
             leaders: s.leader_count,
@@ -864,6 +1129,7 @@ fn roll_member(
     crash: Option<Crash>,
     leave_down: bool,
     limits: &RollLimits,
+    pd: &PdRaw,
 ) -> Rolled {
     let mut journal = Vec::new();
     let (mut crashes, mut calls, mut crash, mut restarts) = (0, Vec::new(), crash, 0);
@@ -881,6 +1147,8 @@ fn roll_member(
             restarted: false,
             restarts: 0,
             calls: Vec::new(),
+            pd: pd.clone(),
+            held_other_rolls: 0,
         };
         let start = phase(p.journal);
         let out = catch_unwind(AssertUnwindSafe(|| run(start, target, &mut p, limits)));
@@ -914,6 +1182,7 @@ fn roll(
 ) -> (RollEnd, u32, Vec<RollCall>) {
     let reader = cl.reader();
     let member = member_of(cl, target, index);
+    let pd = cl.pd_raw();
     let process = match target {
         MetaRollTarget::Tikv => &mut cl.tikvs[index],
         MetaRollTarget::Pd => &mut cl.pds[index],
@@ -928,6 +1197,7 @@ fn roll(
         crash,
         leave_down,
         limits,
+        &pd,
     );
     (end, crashes, calls)
 }
@@ -969,13 +1239,17 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     let probe = round_trips(cl.pd_endpoints.clone(), cl.tls.clone(), Arc::clone(&stop));
     let mut steps = serde_json::Map::new();
     let reader = cl.reader();
+    let pd = cl.pd_raw();
     let settle = |what: &str| {
-        if wait_until(Duration::from_secs(180), || whole(&reader).is_ok()).is_none() {
+        let t = Instant::now();
+        if wait_until(Duration::from_secs(180), || whole(&reader, &pd).is_ok()).is_none() {
             panic!(
                 "PRODUCT FAILURE: the cluster is not whole after {what}: {:?}",
-                whole(&reader).err()
+                whole(&reader, &pd).err()
             );
         }
+        tracing::info!(target: "oqd017b", after = what, waited = ?t.elapsed(), pd_stores = ?pd.stores(),
+            "settle: the harness found the cluster whole");
     };
 
     // 1. ALLOW: roll TiKV store 0
@@ -1077,6 +1351,9 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     );
     let sid = store_id(&cl, 0);
     let evicting = state_of(&cl, RollMember::Store(sid)).0;
+    // the restart actor: the roll stopped the store and left it down; the harness starts it again by hand
+    tracing::info!(target: "oqd017b", end = ?end, store = sid, pd_stores = ?cl.pd_raw().stores(),
+        "step 5: the roll ended; the harness starts store 0 again by hand");
     cl.tikvs[0].spawn();
     settle("store 0's failed roll and its manual restart");
     steps.insert(
@@ -1094,6 +1371,10 @@ fn meta_roll_on_pinned_3pd_3tikv() {
         member_of(&cl, MetaRollTarget::Tikv, 1),
         member_of(&cl, MetaRollTarget::Pd, pd_i),
     );
+    let pd_raw = cl.pd_raw();
+    tracing::info!(target: "oqd017b", harness_whole = ?whole(&reader2, &pd_raw).map(|_| "whole"), pd_stores = ?pd_raw.stores(),
+        "step 6: two rolls start");
+    let pd_raw = &pd_raw;
     let barrier = std::sync::Barrier::new(2);
     let (kv_proc, pd_proc) = (&mut cl.tikvs[1], &mut cl.pds[pd_i]);
     let (mut kv_marks, mut pd_marks) = (Vec::new(), Vec::new());
@@ -1113,6 +1394,7 @@ fn meta_roll_on_pinned_3pd_3tikv() {
                 None,
                 false,
                 &LIMITS,
+                pd_raw,
             )
         });
         let (b, r) = (&barrier, reader2.clone());
@@ -1130,6 +1412,7 @@ fn meta_roll_on_pinned_3pd_3tikv() {
                 None,
                 false,
                 &LIMITS,
+                pd_raw,
             )
         });
         (a.join().unwrap(), c.join().unwrap())
@@ -1180,11 +1463,13 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     // by this step, not by chance. From here until the scenarios end, the monitor logs PD's leader, health and a TSO
     // round trip every 100 ms (diagnosis: two runs with step 6 last failed s17/s18/s19/s27 only)
     let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor_tso_off = Arc::new(AtomicBool::new(false));
     let monitor = post_roll_monitor(
         cl.pd_endpoints.clone(),
         cl.tls.clone(),
         Arc::clone(&cl.clients.health),
         Arc::clone(&monitor_stop),
+        Arc::clone(&monitor_tso_off),
     );
     let (_, _, leader) = state_of(&cl, RollMember::Pd("pd-m0".into()));
     let li: usize = leader.trim_start_matches("pd-m").parse().unwrap();
@@ -1203,7 +1488,10 @@ fn meta_roll_on_pinned_3pd_3tikv() {
     stop.store(true, Ordering::SeqCst);
     let (trips, trip_failures) = probe.join().unwrap();
 
-    // 9. the SEAM-03 conformance scenarios against the same cluster, through every PD endpoint
+    // 9. the SEAM-03 conformance scenarios against the same cluster, through every PD endpoint. The monitor's own TSO
+    // round trips end first (one in flight ends within its 2 s timeout), so PD's TSO count is the scenarios' alone
+    monitor_tso_off.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(2500));
     tracing::info!(target: "oqd017b", "step 9: scenarios start");
     let pd_get = |p: &str| {
         cl.pd_get(p)
@@ -1213,8 +1501,10 @@ fn meta_roll_on_pinned_3pd_3tikv() {
         cl.pd_post(p, b)
             .ok_or_else(|| format!("PD POST {p}: no 200 answer"))
     };
+    let pd_get_all = |p: &str| cl.pd_get_all(p);
     let server = scenarios::ServerProbe {
         pd_get: &pd_get,
+        pd_get_all: &pd_get_all,
         pd_post: &pd_post,
     };
     let results = scenarios::connect_and_run_endpoints(
@@ -1245,7 +1535,7 @@ fn meta_roll_on_pinned_3pd_3tikv() {
             tracing::info!(target: "oqd017b", member = m.name, addr = %m.addr, line = %l.get(..l.len().min(400)).unwrap_or_default(), "server log");
         }
     }
-    let healthy = whole(&cl.reader()).is_ok();
+    let healthy = whole(&cl.reader(), &cl.pd_raw()).is_ok();
     let (v, reason) = scenarios::verdict(&results, healthy);
     let cases: serde_json::Map<String, serde_json::Value> = results
         .iter()

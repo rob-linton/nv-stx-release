@@ -973,9 +973,12 @@ async fn get_code(
 
 /// D37 (S17, S18): the servers' own view of a commit, independent of CP-019. `pd_get(path)` and `pd_post(path, body)`
 /// call PD's HTTP API over the run's meta-plane mTLS. Only the real-TiKV test target has one; `tikv-pd-fit authority`
-/// lists S17 and S18 as not run.
+/// lists S17 and S18 as not run. `pd_get_all(path)` is every PD member's own answer to `path` (an error when any member
+/// gives none): PD counts a timestamp request only on the member that serves it, its leader, and a restarted member's
+/// counters start again at 0, so the TSO count is measured over every member, whichever one leads.
 pub(crate) struct ServerProbe<'a> {
     pub(crate) pd_get: &'a (dyn Fn(&str) -> Result<String, String> + Sync),
+    pub(crate) pd_get_all: &'a (dyn Fn(&str) -> Result<Vec<String>, String> + Sync),
     pub(crate) pd_post: &'a (dyn Fn(&str, &str) -> Result<String, String> + Sync),
 }
 
@@ -993,9 +996,11 @@ pub(crate) fn probe_scenarios() -> &'static [&'static str] {
 pub(crate) const PROBE_REASON: &str =
     "not-run: needs PD's HTTP API probe (the real-TiKV test target only)";
 
-/// The timestamp requests PD has served: the sum of every `pd_server_handle_tso_duration_seconds_count` series in PD's
-/// `/metrics` (PD's own counter, updated as it answers). No such series is an error, so a renamed metric never reads
-/// as zero requests.
+/// The timestamp requests PD has served: the sum of every `pd_server_handle_tso_duration_seconds_count` series in every
+/// PD member's `/metrics` (PD's own counter, updated as it answers). PD counts a request on the member that serves it
+/// (the leader) and a restarted member starts again at 0, so one member's counter reads 0 requests whenever another
+/// leads; the sum over the members ([`ServerProbe::pd_get_all`]) counts them whichever member leads. No such series on
+/// any member is an error, so a renamed metric never reads as zero requests.
 ///
 /// It is the oracle for one phase against two because the vendored client takes a timestamp per pessimistic lock
 /// (`for_update_ts`) after the first, whose for_update_ts is the start timestamp (vendored patch 0005, D37 cut 5b),
@@ -1005,9 +1010,9 @@ pub(crate) const PROBE_REASON: &str =
 /// patch 0004) and 2 in two. Before cut 5b it took 2 and 3, before D37 cut 3 3 and 4 (commit's locking read of the
 /// marker and the lease rows), and before patch 0003 one more (`batch_mutate` locked the whole write set again).
 fn tso_handled(probe: &ServerProbe<'_>) -> Result<f64, String> {
-    let text = (probe.pd_get)("/metrics")?;
+    let texts = (probe.pd_get_all)("/metrics")?;
     let mut sum = None;
-    for l in text.lines() {
+    for l in texts.iter().flat_map(|t| t.lines()) {
         let Some(rest) = l.strip_prefix("pd_server_handle_tso_duration_seconds_count") else {
             continue;
         };
@@ -2577,10 +2582,32 @@ async fn s18_split_write_set_two_phase(
         ));
     }
     let split = memcomparable(&std::cmp::max(&hk, &vk)[..FAMILY_END]);
-    let answer = (probe.pd_post)(
-        "/pd/api/v1/regions/split",
-        &format!("{{\"split_keys\":[\"{}\"],\"retry_limit\":5}}", hex(&split)),
-    )?;
+    // PD answers the split when its split operator has finished, and after a PD leader change that operator waits for
+    // the new leader to reach the region's leader store (oqd017b run 4: done about 13 s later; run 6: PD's log shows
+    // the operator taking 26.6 s, and each request sent again meanwhile "add region split operator failed"). The
+    // probe's POST waits for PD's answer (the harness sets its read timeout) and the request is sent again on no 200
+    // answer for up to 60 s; the answer and the split itself are checked as before
+    let body = format!("{{\"split_keys\":[\"{}\"],\"retry_limit\":5}}", hex(&split));
+    let window = Instant::now();
+    let mut attempt = 0u32;
+    let answer = loop {
+        attempt += 1;
+        match (probe.pd_post)("/pd/api/v1/regions/split", &body) {
+            Ok(a) => break a,
+            Err(e) if window.elapsed() < Duration::from_secs(60) => {
+                tracing::warn!(target: "oqd017b", attempt, elapsed = ?window.elapsed(), error = %e,
+                    "s18: PD split got no 200 answer, sending it again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{e} ({attempt} attempts in {} ms)",
+                    window.elapsed().as_millis()
+                ));
+            }
+        }
+    };
+    tracing::info!(target: "oqd017b", attempt, elapsed = ?window.elapsed(), answer = %answer, "s18: PD split answered");
     let done: serde_json::Value =
         serde_json::from_str(&answer).map_err(|e| format!("PD split answer: {e}: {answer}"))?;
     if done["processed-percentage"].as_f64() != Some(100.0) {

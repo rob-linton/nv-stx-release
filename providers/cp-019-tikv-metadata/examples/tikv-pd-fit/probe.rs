@@ -616,13 +616,51 @@ pub(crate) fn tls_http_post_why(
     )
 }
 
+/// [`tls_http_post_why`] that waits up to `read` for the answer instead of [`PROBE_TIMEOUT`]: for a request the server
+/// answers only when its work is done (PD's region split answers when the split shows in its region cache).
+#[allow(dead_code)]
+pub(crate) fn tls_http_post_wait_why(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    cfg: Arc<ClientConfig>,
+    read: Duration,
+) -> Result<String, String> {
+    tls_http_why_read(
+        addr,
+        format!(
+            "POST {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+        cfg,
+        4 << 20,
+        Some(read),
+    )
+}
+
 fn tls_http_why(
     addr: SocketAddr,
     request: &[u8],
     cfg: Arc<ClientConfig>,
     cap: usize,
 ) -> Result<String, String> {
+    tls_http_why_read(addr, request, cfg, cap, None)
+}
+
+/// [`tls_http_why`] with the read timeout `read` when given (else [`PROBE_TIMEOUT`]).
+fn tls_http_why_read(
+    addr: SocketAddr,
+    request: &[u8],
+    cfg: Arc<ClientConfig>,
+    cap: usize,
+    read: Option<Duration>,
+) -> Result<String, String> {
     let (mut sock, mut conn) = open(addr, cfg)?;
+    if let Some(read) = read {
+        let _ = sock.set_read_timeout(Some(read));
+    }
     let mut buf = Vec::new();
     {
         let mut s = rustls::Stream::new(&mut conn, &mut sock);
