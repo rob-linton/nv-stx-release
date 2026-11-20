@@ -547,8 +547,8 @@ fn apply(c: &Console, s: &Snapshot, node: &str, v: &ServiceUpgradeView) -> bool 
         }
         ServiceUpgradeState::Activated => {
             // SEAM-23 INV-CON-22: a data-service is active only from the card's own `activated` record (its release
-            // installed and the role's `RoleActivation` naming it). `answer_view` admits only the job's frozen kind and
-            // SEAM-17's `check` refuses `activated` for any kind but `data-service`, so this is never a native-dependency
+            // installed and the role's `RoleActivation` naming it). `answer_view` admits only the job's frozen kind, and
+            // the view's `check` (SEAM-17) refuses `activated` for any kind but `data-service`: never a native-dependency
             tracing::info!(
                 f.deployment_job_id = %job.id,
                 f.node_id = %node,
