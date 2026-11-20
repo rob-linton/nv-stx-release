@@ -870,7 +870,7 @@ fn system_tenant_target(
     // tenant is the same AUZ_DENIED. CP-019 decides again in the write's own transaction
     if session.principal_home != PrincipalHome::System || !system::is_system_tenant_row(input.row) {
         tracing::info!(
-            "cluster dispatch: not a system principal on the tenant limits change; refused"
+            "cluster dispatch: not a system principal on a system principal's tenant row; refused"
         );
         return Err(Refused::Code(auz::AUZ_DENIED));
     }
