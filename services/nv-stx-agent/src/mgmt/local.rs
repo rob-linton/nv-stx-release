@@ -248,6 +248,9 @@ pub(crate) struct ClaimHost {
     /// The agent's log directory ([`crate::log_sink`]) behind `GET /v1/system/logs`; `None` until attached, and the
     /// route answers 503, never an empty list.
     pub(crate) log_dir: Option<std::path::PathBuf>,
+    /// The agent's clock observations behind readiness `management.clock` (R40); `None` until attached, and the member
+    /// is omitted.
+    pub(crate) clock: Option<Arc<super::clock_watch::ClockWatch>>,
     /// The open `GET /v1/events` streams and their clocks (SEAM-17 owner rulings G1-R7, G1-R8).
     pub(crate) event_streams: super::events::EventStreams,
     /// The monotonic origin of the session clock.
@@ -413,6 +416,7 @@ impl ClaimHost {
                 service_decisions: None,
                 authn: None,
                 log_dir: None,
+                clock: None,
                 event_streams: super::events::EventStreams::new(
                     super::events::StreamTiming::PRODUCTION,
                 ),
@@ -560,6 +564,12 @@ impl ClaimHost {
     /// The host serving the agent's log directory at `GET /v1/system/logs` (SEAM-17 owner ruling G1-R3).
     pub(crate) fn with_log_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.log_dir = dir;
+        self
+    }
+
+    /// The host reporting `clock`'s observations as readiness `management.clock` (R40).
+    pub(crate) fn with_clock(mut self, clock: Option<Arc<super::clock_watch::ClockWatch>>) -> Self {
+        self.clock = clock;
         self
     }
 

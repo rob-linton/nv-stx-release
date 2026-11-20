@@ -394,10 +394,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // XO MAJOR 18 Nov 2026: the leaf above came from an unqualified clock; this thread re-mints it whenever it stops
     // fitting the clock (a step, RN-7's renewal point), so a card started on a wrong clock recovers with no restart
-    if let Err(e) = mgmt::leaf_renew::spawn(mgmt::leaf_renew::Renewer::new(
-        &node,
-        mgmt::identity::sans(&all_binds),
-    )) {
+    let renewer = mgmt::leaf_renew::Renewer::new(&node, mgmt::identity::sans(&all_binds));
+    // R40 (SEAM-17, 18 Nov 2026): the renewer also feeds readiness `management.clock`, the agent's own view of its wall
+    // clock against the high-water mark it keeps in its state directory (advisory; never `ready`)
+    let clock = mgmt::clock_watch::ClockWatch::open(
+        &root,
+        now.saturating_mul(1_000),
+        renewer.not_after_s(),
+    );
+    if let Err(e) = mgmt::leaf_renew::spawn(renewer.with_clock(std::sync::Arc::clone(&clock))) {
         tracing::error!(error = %e, "agent.mgmt: the management leaf renewal thread could not start");
     }
     let tls = match mgmt::listener::tls_config(std::sync::Arc::clone(&node.leaf)) {
@@ -644,7 +649,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 )
             }),
         )
-        .with_mgmt_spki_sha256(node.mk_spki_sha256());
+        .with_mgmt_spki_sha256(node.mk_spki_sha256())
+        .with_clock(Some(clock));
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(
         || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),
