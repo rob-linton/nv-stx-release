@@ -1928,7 +1928,13 @@ fn red_a_ping_is_answered_while_a_long_exec_dispatch_runs() {
     let mut order: Vec<(&'static str, u128)> = Vec::new();
     let saw = one_session_then("s43-ping-exec", false, super::LB_ROLE, ctx, |sock| {
         let env = crate::exec::tests::get(0x02, "token-get-a", 7);
-        send(sock, FrameType::Request, END_STREAM, 1, &env.encode_to_vec());
+        send(
+            sock,
+            FrameType::Request,
+            END_STREAM,
+            1,
+            &env.encode_to_vec(),
+        );
         let sent = std::time::Instant::now();
         // the lb's next liveness PING, while the Dispatch runs
         std::thread::sleep(Duration::from_millis(200));

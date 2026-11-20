@@ -4861,17 +4861,26 @@ impl<S: ExecSource> SessionExec<S> {
         let ctx = Arc::clone(&a.ctx);
         // S5.13 v2: in a bed build with spans attached, the resolve's `block_on` is split like the view's
         let mut split = super::spans::ViewSplit::start_resolve(self.host.spans.attached());
-        let got = match held {
-            Some(h) => split.block_on(
-                &rt,
-                data.engine
-                    .get_held(ctx, &req, store_scope, a.execution, whole, h),
-            ),
-            None => split.block_on(
-                &rt,
-                data.engine
-                    .get_with(ctx, &req, store_scope, a.execution, whole),
-            ),
+        // S4.3 max-object GET: the resolve runs off this, the session's, thread, which keeps answering the lb's PINGs
+        // however long it takes (a 6158-part GET's took 19-21 s, past the lb's ~17.5 s liveness bound)
+        let (split_ref, rt_ref, req_ref) = (&mut split, &rt, &req);
+        let resolved = resolve_off_session(io, move || {
+            super::spans::collect(|| match held {
+                Some(h) => split_ref.block_on(
+                    rt_ref,
+                    data.engine
+                        .get_held(ctx, req_ref, store_scope, a.execution, whole, h),
+                ),
+                None => split_ref.block_on(
+                    rt_ref,
+                    data.engine
+                        .get_with(ctx, req_ref, store_scope, a.execution, whole),
+                ),
+            })
+        })
+        .map(super::spans::fold_back);
+        let Some(got) = resolved else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
         t.end("cp019.resolve", got.is_ok());
         split.end(got.is_ok());
@@ -8251,6 +8260,16 @@ pub(crate) fn serving<T: Send>(io: &mut dyn StreamIo, op: impl FnOnce() -> T + S
         }
         running.join().ok()
     })
+}
+
+/// S4.3 max-object GET: runs a GET's resolve `op` off the session's thread through [`serving`], so the session answers
+/// PINGs however long the resolve runs (the lb closes a session silent past its liveness bound); `None` if `op`
+/// panicked.
+pub(crate) fn resolve_off_session<T: Send>(
+    io: &mut dyn StreamIo,
+    op: impl FnOnce() -> T + Send,
+) -> Option<T> {
+    serving(io, op)
 }
 
 /// WP-D2-02 (SEAM-16 §3.9 0x0006, §3.10.4 `deny` policy): a CompleteMultipartUpload with a bound `object.pre-publish`
