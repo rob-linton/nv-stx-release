@@ -6946,6 +6946,7 @@ impl<S: ExecSource> SessionExec<S> {
         }
         // E3b-2 HIGH fix: the key writer's fence and commit time ([`complete_commit_time`]); the fence is held until
         // this function returns (the commit ended)
+        let t_ct = Instant::now();
         let (_fence, committed_at_ns) = match complete_commit_time(
             self.host.bench.as_ref(),
             &self.host.reads,
@@ -7006,6 +7007,7 @@ impl<S: ExecSource> SessionExec<S> {
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
         // under a Complete that then commits (the client got 503 for a committed 6,600-part upload)
         let host = &self.host;
+        let t_md = Instant::now();
         // WP-D2-02: the provider calls made on the operation's thread (the pre-publish gate's `ext.hook` among them)
         // are collected there and folded into the Dispatch's span on this, the session, thread
         let done = serving(io, || {
@@ -7017,6 +7019,12 @@ impl<S: ExecSource> SessionExec<S> {
             })
         })
         .map(super::spans::fold_back);
+        tracing::info!(
+            parts = parts.len(),
+            commit_time_us = u64::try_from(t_md.duration_since(t_ct).as_micros()).unwrap_or(u64::MAX),
+            md_us = u64::try_from(t_md.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "q150 P1 timing: two-sync Complete (commit time = fence + TSO; md = the publication transaction)"
+        );
         match done {
             Some(done) => {
                 // WP-D0-13 task 6: a Complete over an existing object committed its gc.handoff; the namespace is noted
