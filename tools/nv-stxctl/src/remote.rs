@@ -4944,7 +4944,7 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
         } => (
             Method::Patch,
             format!("{INSTALLATIONS_PATH}/{installation}"),
-            // SEAM-17 §3.3: the agent compares If-Match with the revision's ETag exactly
+            // SEAM-17 INV-MGT-11: the agent compares If-Match with the revision's ETag exactly
             Some(
                 nv_stx_mgmt_api::meta::Revision::new(std::num::NonZeroU64::new(*if_match)?).etag(),
             ),
