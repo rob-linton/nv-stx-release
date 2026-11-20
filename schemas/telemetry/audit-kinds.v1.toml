@@ -537,6 +537,25 @@ details_schema = "audit-event.v1.proto#ExtBindingDisabled"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §20 L1511 (disabling commits a new generation); SEAM-16 §3.7.3 (bucket binding lifecycle)"
 
+# `binding.config_updated` (S2.7 task 3 slice 4; the SEAM-17/18 owner nv-stx3's ruling R27 of 16 November 2026): PATCH
+# /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/config changed a plugin
+# binding's settings, in the same CP-019 transaction as its 0x80 rows, the head row, binding.changed and its idempotency
+# record (A1, T1 `audit.required` outbox row, partition 0; no answer before the commit, INV-TEL-02). A PATCH that left
+# the values unchanged still writes this event at the unchanged generations, with changed_count 0. `action` 117 =
+# `namespaces.buckets.plugin_bindings.config.update`; the actor is the bucket owner; the target is the bucket
+# (resource_kind "bucket"), as for `ext.binding.created`. Details: the binding, its installation, the pinned release, the
+# binding's generation and the bucket's binding set generation after, and changed_count, how many of the request's
+# changes changed a value (0..=256); never a value, a JSON Pointer, schema text or principal-supplied text (R27;
+# SEAM-17 INV-MGT-13).
+[[kind]]
+code           = 0x00080012
+name           = "ext.binding.config_updated"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtBindingConfigUpdated"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); PCFG §4 L91 (configuration persists with its audit); SEAM-17 §3.16.6 step 10"
+
 # `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
 # slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5
 # `installed` record (state 6, InstallStateCode INSTALLED), in the same host-journal batch as that record and its

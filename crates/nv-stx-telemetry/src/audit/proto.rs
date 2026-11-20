@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "65543, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
+        tags = "65543, 131073, 131074, 131075, 131076, 196613, 262146, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458777, 458781, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 524305, 524306, 524308, 524309, 524310, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 786436, 786437, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -624,6 +624,9 @@ pub mod audit_details {
         /// 0x0008000F `ext.binding.disabled` (SEAM-16; S2.7 task 3 slice 3).
         #[prost(message, tag = "524303")]
         ExtBindingDisabled(super::ExtBindingDisabled),
+        /// 0x00080012 `ext.binding.config_updated` (SEAM-16; S2.7 task 3 slice 4).
+        #[prost(message, tag = "524306")]
+        ExtBindingConfigUpdated(super::ExtBindingConfigUpdated),
         /// 0x00080011 `ext.installation.installed` (SEAM-16; S2.7 3e B1, a plugin create).
         #[prost(message, tag = "524305")]
         ExtInstallationInstalled(super::ExtInstallationChange),
@@ -2365,6 +2368,31 @@ pub struct ExtBindingDisabled {
     /// The bucket's `BindingSetGeneration` after, at least 1.
     #[prost(uint64, tag = "7")]
     pub binding_set_generation: u64,
+}
+
+/// `ExtBindingConfigUpdated` (SEAM-16; S2.7 task 3 slice 4): the details of `ext.binding.config_updated`, a bucket's
+/// plugin binding's settings changed (or found unchanged: then the generations are unchanged and `changed_count` is 0).
+/// The bucket is the envelope's target, never a details field. Never a value or a path (SEAM-17 INV-MGT-13).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtBindingConfigUpdated {
+    /// 16 bytes, the SEAM-02 `BindingId`, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// 16 bytes, the tenant installation the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the release the binding pins, never all-zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+    /// The binding's generation after, at least 1.
+    #[prost(uint64, tag = "4")]
+    pub binding_generation: u64,
+    /// The bucket's `BindingSetGeneration` after, at least 1.
+    #[prost(uint64, tag = "5")]
+    pub binding_set_generation: u64,
+    /// How many of the request's changes changed a value, 0..=256 (0: nothing changed); a count only (ruling R27).
+    #[prost(uint32, tag = "6")]
+    pub changed_count: u32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

@@ -46,10 +46,16 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 
 /// The capabilities a unit worker's session implements and so can be granted (S4.23 piece B): `log.emit` (0x000B),
-/// `metric.emit` (0x000A; `EXT_UNSUPPORTED` until a binding's declared metrics reach the host, a recorded follow-up)
-/// and `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`).
-pub const UNIT_PLATFORM_CAPABILITIES: [&str; 3] =
-    ["log.emit", "metric.emit", "egress:https-webhook-v1"];
+/// `metric.emit` (0x000A; `EXT_UNSUPPORTED` until a binding's declared metrics reach the host, a recorded follow-up),
+/// `egress:https-webhook-v1` (0x0011, through the grant's [`Egress`], else `EXT_UNSUPPORTED`) and `state.private`
+/// (0x0006/0x0007, S3.8: the request context of a gated request, its correlation key only; a binding-private key is
+/// `EXT_UNSUPPORTED` until the binding store, MD family 0x85, reaches the host).
+pub const UNIT_PLATFORM_CAPABILITIES: [&str; 4] = [
+    "log.emit",
+    "metric.emit",
+    "egress:https-webhook-v1",
+    "state.private",
+];
 
 /// What a unit worker's session serves beyond its settings (S4.23 piece B): the binding's granted capabilities (each
 /// invocation's allowlist is computed from them for its own hook) and its broker egress. Without a grant every host
@@ -323,6 +329,8 @@ pub struct UnitWorker {
     next_invocation: u64,
     ended: bool,
     refused_peers: u32,
+    /// (S3.8) The correlation of the request the next gates are for, set with its context by [`Self::set_request`].
+    request: Option<[u8; crate::broker::state::CORRELATION_LEN]>,
 }
 
 impl UnitWorker {
@@ -347,6 +355,20 @@ impl UnitWorker {
         self.pid
     }
 
+    /// (S3.8 correlated state) Sets, or with `None` clears, the request the next gates are for: they send its
+    /// correlation, and their state calls on that key reach its context (SEAM-16 §3.11).
+    pub fn set_request(&mut self, request: Option<crate::broker::state::RequestState>) {
+        self.request = request
+            .as_ref()
+            .map(crate::broker::state::RequestState::correlation);
+        self.session.set_request_state(request);
+    }
+
+    /// The correlation a gate sends: the request's, or empty when it is handed none (never a made-up one).
+    fn correlation(&self) -> Vec<u8> {
+        self.request.map(|c| c.to_vec()).unwrap_or_default()
+    }
+
     /// Runs one gate hook within `deadline`.
     pub fn invoke(
         &mut self,
@@ -362,8 +384,8 @@ impl UnitWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
-            // WP-D2-02 slice 5: empty, since this call is handed no ReconcileRef (never a made-up one)
-            correlation: Vec::new(),
+            // WP-D2-02 slice 5, S3.8: the request's correlation, or empty when the call is handed none
+            correlation: self.correlation(),
         };
         let input = proto::MetadataInput {
             user_metadata,
@@ -390,10 +412,64 @@ impl UnitWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
-            // as `invoke`: empty, since this call is handed no ReconcileRef (never a made-up one)
-            correlation: Vec::new(),
+            // as `invoke`
+            correlation: self.correlation(),
         };
         self.session.pre_publish(hook, context, input, deadline)
+    }
+
+    /// Runs one `put.inspect` gate on one window within `deadline` (S3.8 slice 8): the window goes to the worker as
+    /// `INVOKE_EVENT` and `DATA` frames (SEAM-16 §3.12), as the local worker's does. The answer maps as a metadata
+    /// gate's.
+    ///
+    /// # Errors
+    /// The session's own: a typed author error, a timeout, a crash or a broken session.
+    pub fn inspect(
+        &mut self,
+        hook: HookId,
+        input: proto::InspectInput,
+        window: proto::StreamWindow,
+        bytes: &[u8],
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            // as `invoke`
+            correlation: self.correlation(),
+        };
+        self.session
+            .inspect(hook, context, input, window, bytes, deadline)
+    }
+
+    /// Runs the worker's `config.validate` callback on `query` within `deadline` (S2.8; cut to the 2 s callback wall time
+    /// by the session), bound to the release this unit was started from. `Ok` is the verdict the worker stated
+    /// explicitly; every `Err` is an unavailable validator, never valid. A callback acts for no operation, so it names
+    /// no `ReconcileRef`.
+    ///
+    /// # Errors
+    /// The session's own: an author error, a missing or contradictory verdict, a timeout, a crash or a broken session.
+    pub fn config_validate(
+        &mut self,
+        query: &crate::rpc::callback::ValidateQuery,
+        deadline: Duration,
+    ) -> Result<crate::rpc::callback::ValidateVerdict, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: Vec::new(),
+        };
+        let digest = self.digest();
+        self.session
+            .config_validate(context, query, digest, deadline)
     }
 
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
@@ -695,6 +771,7 @@ pub(crate) fn start_checked(
         pid,
         digest,
         next_invocation: 1,
+        request: None,
         ended: false,
         refused_peers,
     })
