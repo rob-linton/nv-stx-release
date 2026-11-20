@@ -49,6 +49,7 @@ impl Serving {
         let cfg = ProviderConfig {
             release_digest: digest,
             host_uid: fs::metadata(d).unwrap().uid(),
+            frontend: None,
         };
         let thread = std::thread::spawn(move || cp023::serve_listener(&listener, &cfg, &s));
         Self { path, stop, thread }
