@@ -180,7 +180,14 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     assert!(rust.system_only);
     assert_eq!(
         rust.actions,
-        [LIMITS, GRANT, INGRESS_READ, INGRESS_WRITE, TENANTS_CREATE, NAMESPACES_CREATE]
+        [
+            LIMITS,
+            GRANT,
+            INGRESS_READ,
+            INGRESS_WRITE,
+            TENANTS_CREATE,
+            NAMESPACES_CREATE
+        ]
     );
     let roles = load("roles-builtin.v1.json");
     let row = roles["roles"]
