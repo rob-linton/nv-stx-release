@@ -929,6 +929,14 @@ impl Flat {
                     f.u(&format!("{p}superseded"), u64::from(x.superseded));
                     f.u(&format!("{p}held_unresolved"), u64::from(x.held_unresolved));
                 }
+                Some(Details::AdmBudgetGrantIssued(x)) => {
+                    let p = f.m("details.adm_budget_grant_issued");
+                    f.b(&format!("{p}tenant_id"), &x.tenant_id);
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}grant_id"), &x.grant_id);
+                    f.u(&format!("{p}grant_generation"), x.grant_generation);
+                    f.b(&format!("{p}actor"), &x.actor);
+                }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");
                     f.b(&format!("{p}segment_id"), &x.segment_id);

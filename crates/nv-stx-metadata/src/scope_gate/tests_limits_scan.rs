@@ -133,13 +133,9 @@ fn s419_t1b_a_limits_namespace_scan_never_leaves_its_namespaces_family_prefix() 
         "an inverted range",
     );
     // the record's family decides the prefix: a BucketRecord read over the namespace's own 0x61 rows is refused
-    let shard = UsageCounterShardKey {
-        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
-        dimension: 1,
-        shard: 0,
-    }
-    .encode(&s)
-    .unwrap();
+    let shard = UsageCounterShardKey::bucket(BucketId::from_bytes([0x42; 16]).unwrap(), 1, 0)
+        .encode(&s)
+        .unwrap();
     let p61 = shard[..pa.len()].to_vec();
     assert_eq!(p61.last(), Some(&0x61));
     scope_violation(
@@ -151,13 +147,9 @@ fn s419_t1b_a_limits_namespace_scan_never_leaves_its_namespaces_family_prefix() 
     g.scan_range::<UsageCounterShard>(&range(p61.clone(), strinc(&p61)))
         .unwrap();
     let other = lscope(t, Some(NS_B));
-    let shard_b = UsageCounterShardKey {
-        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
-        dimension: 1,
-        shard: 0,
-    }
-    .encode(&other)
-    .unwrap();
+    let shard_b = UsageCounterShardKey::bucket(BucketId::from_bytes([0x42; 16]).unwrap(), 1, 0)
+        .encode(&other)
+        .unwrap();
     let p61b = shard_b[..pa.len()].to_vec();
     assert_ne!(p61b, p61);
     scope_violation(

@@ -458,6 +458,26 @@ def superseded_rules(ev):
     need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
 
 
+K_BUDGET_GRANT_ISSUED = 0x0007001B  # S4.19 T3: adm.budget_grant.issued
+
+
+def budget_grant_rules(ev):
+    """adm.budget_grant.issued (S4.19 T3; nv-stx3's ruling of 18 November 2026): the infrastructure T2 stream at system
+    scope, partition 0, and a system-scope target, so no tenant or namespace appears outside details (SEAM-18 0.16);
+    the actor is the PUT's principal, the one details.actor names."""
+    system = lambda s: s is not None and s.get("kind", 0) == 1  # noqa: E731
+    st = ev.get("stream", {})
+    need(system(st.get("scope")), "stream.scope")
+    need(st.get("stream_kind", 0) == 2, "stream.stream_kind")
+    need(st.get("partition", b"") == b"\x00\x00", "stream.partition")
+    need(system(ev.get("target", {}).get("scope")), "target.scope")
+    g = ev.get("details", {}).get("adm_budget_grant_issued")
+    if g is None:
+        raise Reject("Missing(details)")
+    a = ev.get("actor", {})
+    need("principal" in a and a["principal"].get("principal_id", b"") == g.get("actor", b""), "details.actor")
+
+
 K_HOOK_DENIED, HOOK_DENIED_ACTION = 0x00080015, 132  # ext.hook.denied (S3.7 task 4b; nv-stx3, 18 November 2026)
 
 
@@ -493,6 +513,9 @@ def kind_rules(ev):
     """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
     if ev.get("kind_code") == K_SUPERSEDED:
         superseded_rules(ev)
+        return
+    if ev.get("kind_code") == K_BUDGET_GRANT_ISSUED:
+        budget_grant_rules(ev)
         return
     if ev.get("kind_code") == K_HOOK_DENIED:
         hook_denied_rules(ev)
@@ -829,6 +852,13 @@ def validate_member(name, m):
         # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
         by = m.get("withdrawn_by", b"")
         need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
+    elif name == "adm_budget_grant_issued":
+        # S4.19 T3 (nv-stx3's ruling of 18 November 2026): ids only, each a 16-byte SEAM-02 id never all zero, and a
+        # generation of at least 1; never a limit value or an amount
+        for f in ("tenant_id", "namespace_id", "grant_id"):
+            need(id16(m.get(f, b"")), f"details.{f}")
+        need(m.get("grant_generation", 0) >= 1, "details.grant_generation")
+        need(id16(m.get("actor", b"")), "details.actor")
     elif name == "top_membership_changed":
         # S6.23 M6b (nv-stx3's rulings of 16 November 2026): status 1 PROVISIONAL or 2 FINAL, nothing else; both name
         # the release in full (epoch, TSO, the releasing member, never the member itself: M6b-2 writes a FINAL only
@@ -1301,6 +1331,11 @@ K_TEST_CLOCK_SCRIPT_SET, DEV_SESSIONS_CARDS_TEST_CLOCK_SET = 0x00070022, 143
 # infrastructure stream), action 144 system.time_policy.update (nv-stx3's ruling, 20 November 2026)
 K_TIME_POLICY_UPDATED, SYSTEM_TIME_POLICY_UPDATE = 0x00030007, 144
 ROLE_SUPER_ADMIN = bytes(14) + b"\x01\x01"
+# S4.19 T3 (nv-stx3 as SEAM-18 owner, 18 November 2026, code first under pilot): adm.budget_grant.issued, written by
+# CP-019 on the infrastructure T2 stream in a namespace limits PUT's issuing transaction; MGT audit code 122, a
+# non-route sub-step of metadata.namespace_limits.update (K_BUDGET_GRANT_ISSUED is with its kind rules, above)
+BUDGET_GRANT_ISSUE = 122
+BUDGET_GRANT = bytes.fromhex("71670000000000000000000000000020")  # a SEAM-02 GrantId (0x00B1)
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
@@ -1710,6 +1745,20 @@ def goldens():
     ev.update(event_id=eid(85), occurred_unix_ns=T0 + 85, action=MEMBERSHIP_SELF_ADD)
     ev["details"] = {"top_membership_changed": {"member": NODE, "cluster_epoch": 3, "status": 7}}
     g["top-membership-changed-self-added"] = ev
+    # S4.19 T3: adm.budget_grant.issued, CP-019 issuing a namespace's BudgetGrant at generation 3 in a namespace limits
+    # PUT's infrastructure transaction: the infrastructure T2 stream (system scope, partition 0; no tenant or namespace
+    # outside details), the PUT's principal as the actor, the grant as the target, action 122; details ids only
+    ev = base(177, K_BUDGET_GRANT_ISSUED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "budget_grant",
+                      "resource_id": BUDGET_GRANT},
+              action=BUDGET_GRANT_ISSUE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"adm_budget_grant_issued": {"tenant_id": TENANT, "namespace_id": NAMESPACE,
+                                                 "grant_id": BUDGET_GRANT,
+                                                 "grant_generation": 3, "actor": PRINCIPAL}}
+    g["kind-adm-budget-grant-issued"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -3576,6 +3625,34 @@ def refusals(g):
            lambda e: mfd(e).update(release_tso=0))
     mutate("refuse-membership-final-no-released-by", mf, "Invalid(details.released_by)",
            lambda e: mfd(e).pop("released_by"))
+    # S4.19 T3 (nv-stx3's ruling of 18 November 2026): adm.budget_grant.issued names ids only, each 16 bytes and never
+    # all zero, and a generation of at least 1; its envelope is the system-scope infrastructure T2 stream, partition 0,
+    # with a system-scope target (no tenant or namespace outside details) and the actor details.actor names
+    bg, bgd = "kind-adm-budget-grant-issued", lambda e: e["details"]["adm_budget_grant_issued"]
+    mutate("refuse-budget-grant-tenant-short", bg, "Invalid(details.tenant_id)",
+           lambda e: bgd(e).update(tenant_id=bytes([1] * 15)))
+    mutate("refuse-budget-grant-namespace-zero", bg, "Invalid(details.namespace_id)",
+           lambda e: bgd(e).update(namespace_id=bytes(16)))
+    mutate("refuse-budget-grant-no-grant-id", bg, "Invalid(details.grant_id)",
+           lambda e: bgd(e).pop("grant_id"))
+    mutate("refuse-budget-grant-grant-id-long", bg, "Invalid(details.grant_id)",
+           lambda e: bgd(e).update(grant_id=BUDGET_GRANT + b"\x01"))
+    mutate("refuse-budget-grant-generation-zero", bg, "Invalid(details.grant_generation)",
+           lambda e: bgd(e).update(grant_generation=0))
+    mutate("refuse-budget-grant-actor-short", bg, "Invalid(details.actor)",
+           lambda e: bgd(e).update(actor=PRINCIPAL[:15]))
+    mutate("refuse-budget-grant-actor-not-the-principal", bg, "Invalid(details.actor)",
+           lambda e: bgd(e).update(actor=ACCOUNT))
+    mutate("refuse-budget-grant-namespace-stream", bg, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope={"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}))
+    mutate("refuse-budget-grant-tenant-target", bg, "Invalid(target.scope)",
+           lambda e: e["target"].update(scope={"kind": 3, "tenant_id": TENANT}))
+    mutate("refuse-budget-grant-s1", bg, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=3, partition=b""))
+    mutate("refuse-budget-grant-partition-1", bg, "Invalid(stream.partition)",
+           lambda e: e["stream"].update(partition=b"\x00\x01"))
+    mutate("refuse-budget-grant-on-j1", bg, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=4, partition=b""))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

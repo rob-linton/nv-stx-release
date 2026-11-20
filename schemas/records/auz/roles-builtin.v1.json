@@ -66,6 +66,16 @@
       "never_combined_with": []
     },
     {
+      "id": "00000000000000000000000000000107",
+      "name": "tenant.admin",
+      "scope_kind": "tenant",
+      "system_only": false,
+      "actions": [
+        "mgmt:tenants.users.limits.update"
+      ],
+      "never_combined_with": []
+    },
+    {
       "id": "00000000000000000000000000000105",
       "name": "system.read-only",
       "scope_kind": "system",

@@ -2623,6 +2623,57 @@
       }
     },
     {
+      "operation": "tenants.users.limits.get",
+      "method": "GET",
+      "path_template": "/v1/tenants/{tenant_id}/users/{user_id}/limits",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.users.limits.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B05",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "UserLimitsView",
+      "openapi": {
+        "summary": "A tenant user's per-namespace grants (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04; CP-023 forwarding to CP-019 metadata.user_limits.get). Cluster authority only. The tenant's root, or the user itself (its own limits only); another same-tenant caller is 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404. Per namespace: grant_generation, enforced_generation (the grant's once its instance is installed), apply_state \"pending\", the ceilings. Not audited",
+        "success": { "status": 200, "description": "The user's per-namespace grants" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "tenants.users.limits.update",
+      "method": "PATCH",
+      "path_template": "/v1/tenants/{tenant_id}/users/{user_id}/limits",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.users.limits.update" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B05",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 126,
+      "request_schema": "UserLimitsPatch",
+      "response_schema": "UserLimitsWritten",
+      "openapi": {
+        "summary": "Change a tenant user's grants in 1 to 64 namespaces (S4.19 T3 user grant; SEAM-21 §3.8 PrincipalNamespaceGrant 0x02 under its PrincipalEnvelope 0x04). The tenant's root only in this release (mgmt:tenants.users.limits.update, held by tenant.admin; tenant-scope bindings do not resolve yet), never the user itself (INV-AUZ-59); namespace.admin and members are 403; another tenant's path and an unknown, malformed or inactive user are one identical concealed 404; an unknown, malformed or another tenant's namespace_id in any entry is one identical 422 field error. Zero, more than 64 or a duplicate namespace_id is a 422 field error before anything is read; a user-level ceiling and a decrease in any entry are ERR_FEATURE_PLANNED for the whole body. One infrastructure transaction issues every entry, all or nothing: the sum of the user's grants and the body's new amounts within its envelope and each grant within its own namespace's grant (ADM_PARENT_LIMIT, never clamped); then each namespace installs its grant (0x06 shards, its own limits.changed), and an install that fails stays pending and is reported per entry. One If-Match covers the body: the revision every changing entry's grant is at, its generation + 1 (\"r1\" for no grant yet); Idempotency-Key is required. Audited as one mgt.tenant.limits_updated (action 126) per namespace entry in the tenant's T2 stream. A grant confers no access",
+        "success": { "status": 200, "description": "The user's grant generation and each namespace entry's apply state" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
+      }
+    },
+    {
       "operation": "namespaces.limits.get",
       "method": "GET",
       "path_template": "/v1/namespaces/{namespace_id}/limits",

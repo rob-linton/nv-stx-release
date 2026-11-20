@@ -3001,6 +3001,93 @@
           "etag": { "type": "string" }
         }
       },
+      "UserLimitsPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/tenants/{tenant_id}/users/{user_id}/limits (S4.19 T3 user grant; SEAM-21 PrincipalNamespaceGrant 0x02): the user's grant per namespace, keyed by namespace_id, each a LimitsPatch of the grant's ceilings (no guarantee or burst). 1 to 64 entries (zero, more or a duplicate namespace_id is a 422 field error before anything is read), issued all or nothing in one transaction; an unknown, malformed or another tenant's namespace_id in any entry is one identical 422 field error; a user-level limits member (the PrincipalEnvelope's own ceiling) is ERR_FEATURE_PLANNED",
+        "required": ["namespaces"],
+        "properties": {
+          "namespaces": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace_id", "limits"],
+              "properties": {
+                "namespace_id": { "type": "string" },
+                "limits": { "$ref": "#/components/schemas/LimitsPatch" }
+              }
+            }
+          }
+        }
+      },
+      "UserLimitsWritten": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed user limits change (S4.19 T3 user grant): configured_generation is the generation the changed grants now have (one If-Match covers the body), with its ETag; per namespace entry, in body order, the grant's generation, its enforced generation (the grant's once its instance is installed, \"0\" while its install is pending) and apply_state \"pending\" (nothing charges principal shards yet), and installed (whether its install completed). A failed install is reported here (installed false), never rolled back. A replay under the same Idempotency-Key reports each entry's grant as it stands",
+        "required": ["configured_generation", "enforced_generation", "apply_state", "etag", "namespaces"],
+        "properties": {
+          "configured_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+          "etag": { "type": "string" },
+          "namespaces": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state", "installed"],
+              "properties": {
+                "namespace_id": { "type": "string" },
+                "grant_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+                "installed": { "type": "boolean", "description": "Whether this request's install of the entry's grant completed (false: the grant stays Issued, pending, and the namespace keeps its previously enforced limits until a later PATCH installs it)" }
+              }
+            }
+          }
+        }
+      },
+      "UserLimitsView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant user's per-namespace grants (S4.19 T3 user grant): per namespace that holds one, the grant's generation, its enforced generation (the grant's once its instance is installed, else \"0\"), apply_state \"pending\" (nothing charges principal shards yet) and its ceilings. A grant confers no membership, data right or credential",
+        "required": ["tenant_id", "user_id", "namespaces"],
+        "properties": {
+          "tenant_id": { "type": "string" },
+          "user_id": { "type": "string" },
+          "namespaces": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace_id", "grant_generation", "enforced_generation", "apply_state", "limits"],
+              "properties": {
+                "namespace_id": { "type": "string" },
+                "grant_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+                "limits": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["dimension", "ceiling"],
+                    "properties": {
+                      "dimension": { "type": "string" },
+                      "ceiling": { "type": "object", "required": ["mode"], "properties": { "mode": { "type": "string" }, "value": { "type": "string" } } }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
       "UsageView": {
         "type": "object",
         "additionalProperties": false,

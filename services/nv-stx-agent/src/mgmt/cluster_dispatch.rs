@@ -1099,6 +1099,29 @@ fn tenant_target(
                 None,
             )
         }
+        // SEAM-14 INV-AUZ-17: (S4.19 T3 user grant, nv-stx7's ruling 2) a tenant user row acts on the session's own home
+        // tenant only; another tenant's or an unparseable tenant, and an unparseable user, are the one concealed
+        // not-found CP-019 answers for an unknown or inactive user (never a hint of which tenants or users exist); the
+        // user rides as field 6, in its canonical text
+        [("tenant_id", t), ("user_id", u)]
+            if input.row.operation.0.starts_with("tenants.users.limits.") =>
+        {
+            if nv_stx_types::id::TenantId::parse_text(t).ok() != Some(tenant) {
+                tracing::info!(
+                    "cluster dispatch: a tenant user route for another tenant; concealed"
+                );
+                return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
+            }
+            let u = nv_stx_types::id::PrincipalId::parse_text(u)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (
+                vec![ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                }],
+                Some(("user_id", u.to_text())),
+            )
+        }
         // (S3.6 task 1) one tenant installation: [tenant] as above, its `{installation_id}` riding as field 6; another
         // tenant and an ID that is not a canonical InstallationId are the concealed not-found, like an unknown one
         [("tenant_id", t), ("installation_id", i)] => {
