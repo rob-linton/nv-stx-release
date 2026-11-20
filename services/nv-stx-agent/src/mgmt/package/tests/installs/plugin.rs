@@ -16,12 +16,18 @@
 //!   it.
 //! - SEAM-20 INV-ERR-13 (nv-stx's ruling (c)): a failed `fdatasync` of the plugin create's batch is the
 //!   outcome-unknown problem with the key's fingerprint as its reconcile reference; the same key replays the `201`.
+//! - The SEAM-19 ruling of 20 November 2026 (`s16_withdraw_*`): removing the last live plugin installation of a release
+//!   queues the helper's `WithdrawRelease` bound to the `removed` record's seq and settles the removal's operation by
+//!   its answer (succeeded, failed with the helper's code, or awaiting reconciliation and asked again at the next
+//!   start); a removal that leaves another live installation queues nothing and journals no operation.
 //! - S0.15 (`s015_plugin_form_*`): the plugin form is refused without an unrestricted node admin on the node
 //!   listener, for a development-only release outside its epoch, and while another installation is in flight, each
 //!   with nothing queued or journalled; the legitimate create is still `201` `installed`.
 
 use nv_stx_config::installation_record::{DesiredState, Instance, PAYLOAD_VERSION_PLUGIN};
-use nv_stx_mgmt_api::installation::{STATE_INSTALLED, STATE_REASON_INSTALL_PENDING};
+use nv_stx_mgmt_api::installation::{
+    InstallationRemoved, STATE_INSTALLED, STATE_REASON_INSTALL_PENDING,
+};
 
 use super::*;
 
@@ -506,6 +512,186 @@ fn a_plugin_create_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconcil
     assert_eq!(installs(&h).len(), 1);
     let audits: Vec<_> = change_audits(&h).into_iter().map(|a| a.kind).collect();
     assert_eq!(audits, [kinds::EXT_INSTALLATION_INSTALLED]);
+}
+
+/// Creates a settled plugin installation of the staged plugin release under `key`; returns its ID text.
+fn settled_plugin(h: &Arc<ClaimHost>, admin: &str, key: &str) -> String {
+    let (s, _, r) = create(h, admin, key, &plugin_body(&plugin(), "0"));
+    assert_eq!(s, 201, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(h, &op).state, OperationState::Succeeded);
+    json(&r)["installation_id"].as_str().unwrap().to_owned()
+}
+
+/// The 200 `InstallationRemoved` of removing installation `id` under `key`.
+fn removed(h: &Arc<ClaimHost>, admin: &str, key: &str, id: &str) -> InstallationRemoved {
+    let (s, _, r) = super::removal::delete(h, Some(admin), Some(key), id);
+    assert_eq!(s, 200, "{r}");
+    serde_json::from_str(&r).unwrap()
+}
+
+/// The journal seq of the last `0x8032` frame.
+fn last_record_seq(h: &Arc<ClaimHost>) -> u64 {
+    journal_frames(h)
+        .iter()
+        .rev()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .unwrap()
+        .seq
+}
+
+/// The last live removal queues `WithdrawRelease` bound to the removed record's seq; its answer settles the removal's op.
+#[test]
+fn s16_withdraw_the_last_live_removal_queues_withdraw_release_and_settles_its_operation() {
+    let d = tmp("withdraw-last");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = settled_plugin(&h, &admin, PLUGIN_KEY);
+    let before = journal_frames(&h).len();
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &id);
+    let op = answer.operation.expect("the withdrawal's operation");
+    assert_eq!(
+        (op.kind, op.state),
+        (OperationKind::PluginInstallation, OperationState::Running)
+    );
+    let removed_seq = journal_frames(&h)[before].seq;
+    assert_eq!(
+        settled_op(&h, &op.id.to_text()).state,
+        OperationState::Succeeded
+    );
+    let frames = journal_frames(&h);
+    assert_eq!(frames.len(), before + 4);
+    super::removal::one_withdrawing_removal_batch(&frames[before..]);
+    let asked: Vec<_> = helper
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.action.clone(), r.journal_seq))
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(
+        asked[1],
+        (
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            removed_seq
+        )
+    );
+    // no new record type: the removed record is the installation's last 0x8032 record
+    assert_eq!(last_record_seq(&h), removed_seq);
+    assert_eq!(
+        installs(&h).last().map(|r| r.state),
+        Some(InstallationState::Removed)
+    );
+}
+
+/// A non-last removal (another live installation of the digest) queues nothing and journals no operation; the last does.
+#[test]
+fn s16_withdraw_a_non_last_removal_queues_nothing_and_the_last_withdraws() {
+    let d = tmp("withdraw-non-last");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let first = settled_plugin(&h, &admin, PLUGIN_KEY);
+    let second = settled_plugin(&h, &admin, "ik_install_plugin_0002");
+    // ALLOW: the first removal leaves the second live: journal-only, no operation, no helper request
+    let before = journal_frames(&h).len();
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &first);
+    assert!(answer.operation.is_none(), "{answer:?}");
+    assert_eq!(journal_frames(&h).len(), before + 2);
+    assert_eq!(
+        verbs_settled(&helper, 2, Duration::from_millis(300)),
+        ["install_release", "install_release"]
+    );
+    // the second removal ends the last live installation: WithdrawRelease, bound to its removed record
+    let before = journal_frames(&h).len();
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0002", &second);
+    let op = answer.operation.expect("the withdrawal's operation");
+    assert_eq!(
+        settled_op(&h, &op.id.to_text()).state,
+        OperationState::Succeeded
+    );
+    let removed_seq = journal_frames(&h)[before].seq;
+    let seen = helper.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        (seen[2].action.clone(), seen[2].journal_seq),
+        (
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            removed_seq
+        )
+    );
+}
+
+fn refuses_withdraw(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match req.action {
+        HelperAction::WithdrawRelease { .. } => (Outcome::Refused, Some("DEP_HELPER_REFUSED")),
+        _ => (Outcome::Executed, None),
+    }
+}
+
+/// A refused `WithdrawRelease` fails the removal's operation with the helper's code; the removal itself stands.
+#[test]
+fn s16_withdraw_a_refused_withdrawal_fails_the_removal_operation() {
+    let d = tmp("withdraw-refused");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let _helper = FakeHelper::start(&d.0, refuses_withdraw);
+    let id = settled_plugin(&h, &admin, PLUGIN_KEY);
+    let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &id);
+    let op = settled_op(&h, &answer.operation.unwrap().id.to_text());
+    assert_eq!(
+        (op.state, op.error_detail_code.as_deref()),
+        (OperationState::Failed, Some("DEP_HELPER_REFUSED"))
+    );
+    assert_eq!(
+        installs(&h).last().map(|r| r.state),
+        Some(InstallationState::Removed)
+    );
+}
+
+/// A withdrawal with no helper answer is `awaiting_reconciliation`; the next start asks it again, bound to the same seq.
+#[test]
+fn s16_withdraw_an_unsettled_withdrawal_is_asked_again_at_restart() {
+    use crate::mgmt::installations::reconcile::reconcile_pending;
+    let d = tmp("withdraw-restart");
+    stage(&d.0);
+    let (op, removed_seq) = {
+        let h = install_host(&d.0, Duration::from_millis(300));
+        let (_, admin) = tokens(&h);
+        let helper = FakeHelper::start(&d.0, executes);
+        let id = settled_plugin(&h, &admin, PLUGIN_KEY);
+        drop(helper);
+        let before = journal_frames(&h).len();
+        let answer = removed(&h, &admin, "ik_withdraw_remove_0001", &id);
+        let op = answer.operation.unwrap().id.to_text();
+        assert_eq!(
+            settled_op(&h, &op).state,
+            OperationState::AwaitingReconciliation
+        );
+        (op, journal_frames(&h)[before].seq)
+    };
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 1);
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let seen = helper.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter()
+            .map(|r| (r.action.clone(), r.journal_seq))
+            .collect::<Vec<_>>(),
+        [(
+            HelperAction::WithdrawRelease { artifact: plugin() },
+            removed_seq
+        )]
+    );
+    // settled: a second start asks nothing
+    drop(helper);
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 0);
 }
 
 /// A development-verified `plugin` release's manifest (its digest is the SHA-256 of these bytes).
