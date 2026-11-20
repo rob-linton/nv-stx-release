@@ -374,6 +374,7 @@ impl Node {
             context: b.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         };
         let k = BucketRecordKey { bucket: b.bucket }
             .encode(&self.scope())
@@ -584,6 +585,8 @@ impl Node {
             // a node never released (#2968's design B: no release-era carrier, the gate unread)
             reconcile: crate::exec::bench_replay::Reconcile::default(),
             held: crate::exec::bench_replay::HeldRecords::default(),
+            // no per-key held markers on this port (S6.23, #2997): it keeps nothing
+            keys: None,
         };
         let mut n = 0u16;
         let case = self.case;

@@ -1687,6 +1687,15 @@ impl MembershipPort for ClearGapProbe {
     fn activity(&self, nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
         self.inner.activity(nodes)
     }
+
+    fn add_pending_bucket(
+        &self,
+        writer: NodeId,
+        bucket: nv_stx_types::id::BucketId,
+        expected: u64,
+    ) -> Result<nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome, NvStxError> {
+        self.inner.add_pending_bucket(writer, bucket, expected)
+    }
 }
 
 /// q150 P1 (nv-stx8's condition as #3047's owner, on #3047's demotion order): the gap between the flag-clear CAS
