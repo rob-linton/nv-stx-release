@@ -1764,14 +1764,21 @@ impl ReleaseWatch {
         now_ms: u64,
         t: Duration,
     ) -> Vec<usize> {
-        self.due(rec, subjects, acts, now_ms, t, |lease_seen, act, flagged| {
-            release_allowed(
-                rec.created_on_empty,
-                lease_seen,
-                act.windows.iter().any(Option::is_some),
-                flagged,
-            )
-        })
+        self.due(
+            rec,
+            subjects,
+            acts,
+            now_ms,
+            t,
+            |lease_seen, act, flagged| {
+                release_allowed(
+                    rec.created_on_empty,
+                    lease_seen,
+                    act.windows.iter().any(Option::is_some),
+                    flagged,
+                )
+            },
+        )
     }
 
     /// q163 = B: [`Self::observe`]'s silence rule alone (no release rule), for the unblock observer's own memory: the
