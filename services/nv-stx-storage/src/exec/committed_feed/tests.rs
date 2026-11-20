@@ -4872,6 +4872,7 @@ mod s32_output_port {
                     webhooks: None,
                     pre_publish: false,
                     get_admit: false,
+                    put_inspect: false,
                 },
                 None,
             )
@@ -5025,6 +5026,7 @@ mod s32_output_port {
                     webhooks: None,
                     pre_publish: false,
                     get_admit: false,
+                    put_inspect: false,
                 },
                 None,
             )
@@ -5116,6 +5118,7 @@ mod s32_output_port {
                     webhooks: None,
                     pre_publish: false,
                     get_admit: false,
+                    put_inspect: false,
                 },
                 None,
             )
