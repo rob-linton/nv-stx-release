@@ -75,6 +75,16 @@
       "data_access": false
     },
     {
+      "id": "mgmt:tenants.users.create",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
       "id": "mgmt:tenants.plugin_installations.get",
       "plane": "mgmt",
       "scope_kind": "tenant",
@@ -129,10 +139,6 @@
       "plane": "mgmt",
       "scope_kind": "tenant",
       "system_only": false,
-      "id": "mgmt:tenants.users.create",
-      "plane": "mgmt",
-      "scope_kind": "system",
-      "system_only": true,
       "requires_reason": false,
       "min_assurance": 1,
       "separation_of_duties": false,

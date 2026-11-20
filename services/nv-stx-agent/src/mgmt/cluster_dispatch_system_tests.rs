@@ -1965,10 +1965,6 @@ fn s58w_h_deny_a_body_naming_another_principal_never_moves_the_caller() {
 const USERS_BODY: &[u8] =
     br#"{"namespace_id":"ns_01h00000000000000000000035","initial_s3_credential":true}"#;
 
-fn users_path(tenant: &str) -> String {
-    format!("/v1/tenants/{tenant}/users")
-}
-
 /// One `POST T/users` on `path` with `key` for `session` against storage answering `script`.
 fn users_run(
     session: &VerifiedClusterSession,
@@ -2004,7 +2000,7 @@ fn s36u_the_tenant_users_row_is_cp023s_and_the_registrys() {
         nv_stx_cp_023_admin::tenant_users::OPERATION
     );
     let t = TenantId::from_bytes(TENANT).unwrap().to_string();
-    let path = users_path(&t);
+    let path = users_path(&t, None);
     let (row, params) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
     assert_eq!(params.len(), 1);
     assert!(super::is_system_tenant_row(row));
@@ -2023,7 +2019,7 @@ fn s36u_the_tenant_users_row_is_cp023s_and_the_registrys() {
 #[test]
 fn s36u_allow_a_super_administrator_creates_on_the_paths_tenant() {
     let t = TenantId::from_bytes(TENANT).unwrap().to_string();
-    let path = users_path(&t);
+    let path = users_path(&t, None);
     let (r, h, s) = users_run(&system_session(), &path, Some(KEY), vec![allow()]);
     assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
     let seen = h.seen.lock().unwrap();
@@ -2084,7 +2080,7 @@ fn s36u_allow_a_super_administrator_creates_on_the_paths_tenant() {
 #[test]
 fn s36u_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_create() {
     let t = TenantId::from_bytes(TENANT).unwrap().to_string();
-    let path = users_path(&t);
+    let path = users_path(&t, None);
     for home in [TENANT, [0x62; 16]] {
         let mut tenant = system_session();
         tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(home).unwrap());

@@ -2237,7 +2237,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
@@ -2281,7 +2281,7 @@ impl MetadataScope {
             binding_subject: None,
             limits_namespace: None,
             meter_producer: None,
-            ingress_write: None,
+            system_allow: None,
         }
     }
 
