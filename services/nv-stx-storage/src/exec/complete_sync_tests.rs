@@ -413,10 +413,11 @@ fn c10_the_bed_complete_arm_checks_its_membership_before_anything_else() {
         arm.find(needle)
             .unwrap_or_else(|| panic!("{needle} not in the arm"))
     };
-    // q150 P1: the bed's gate is the window branch, unchanged; a start with no window (a product start) asks
+    // q150 P1: the bed's gate is the window branch, which every start keeping a window takes (S6.29-P4c: a kept
+    // product window too, never the windowless gate); a start with no window (a product start) asks
     // `one_sync_windowless` instead (`q150_p1_the_product_branch_is_checked_before_anything_else`)
     let gate = at(
-        "let admitted = if window {\n            super::complete_sync::one_sync_membership(\n                window,\n                self.host.reclaim.live().has_remote()\n                    && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),\n            )\n        } else {",
+        "let admitted = if window || ack.window_kept() {\n            super::complete_sync::one_sync_membership(\n                window,\n                self.host.reclaim.live().has_remote()\n                    && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),\n            )\n        } else {",
     );
     assert!(
         at("self.host.data.get()?") < gate,
@@ -713,7 +714,7 @@ fn q150_p1_the_product_branch_is_checked_before_anything_else() {
         "        } else {\n            super::complete_sync::one_sync_windowless(\n                ack.windowless().is_some(),\n                ack.lease().is_some(),\n            )\n        };\n        if !admitted {\n            ack.fell_back();\n            return two_sync();\n        }",
     );
     assert!(
-        at("let admitted = if window {") < gate,
+        at("let admitted = if window || ack.window_kept() {") < gate,
         "the product branch is the no-window one"
     );
     assert!(gate < at("one_sync_unlimited("), "before the ceiling probe");
