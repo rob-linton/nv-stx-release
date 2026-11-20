@@ -310,6 +310,9 @@ message AuditDetails {
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
     MgtSystemRoleBindingCreated mgt_system_role_binding_created = 458777;  // 0x00070019, SEAM-17 (S4.2-C)
+    AdmBudgetGrantIssued adm_budget_grant_issued = 458779;            // 0x0007001B, SEAM-21 (S4.19 T3)
+    AuzSystemReadAllowed auz_system_read_allowed = 65541;             // 0x00010005, SEAM-14 (S4.19 T1 slice 5)
+    AuzSystemReadDenied auz_system_read_denied = 65542;               // 0x00010006, SEAM-14 (S4.19 T1 slice 5)
     MgtSystemIngressGroupUpdated mgt_system_ingress_group_updated = 458781;  // 0x0007001D, SEAM-17 (S5.8 slice 2)
     MgtDevmodeTestClockFrontierDiscarded mgt_devmode_test_clock_frontier_discarded = 458783;  // 0x0007001F, SEAM-17 (test clock (a))
     MgtDevmodeTestClockScriptSet mgt_devmode_test_clock_script_set = 458786;  // 0x00070022, SEAM-17 (test clock (c))
@@ -544,6 +547,18 @@ message MgtNamespaceLimitsUpdated {
   bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
 }
 
+// adm.budget_grant.issued (S4.19 T3; SEAM-21 §3.8.2 content; nv-stx3 as SEAM-18 owner, 18 November 2026, code first
+// under pilot): the infrastructure authority issued a namespace's BudgetGrant at its next grant generation, written by
+// CP-019 in the issuing infrastructure transaction of a namespace limits PUT. Envelope: infrastructure T2 (system-scope
+// stream, partition 0), so the tenant and namespace appear only here. Ids only: never a limit value or an amount.
+message AdmBudgetGrantIssued {
+  bytes tenant_id = 1;                          // 16 B, the SEAM-02 TenantId; required, never all zero
+  bytes namespace_id = 2;                       // 16 B, the SEAM-02 NamespaceId; required, never all zero
+  bytes grant_id = 3;                           // 16 B, the SEAM-02 GrantId (0x00B1); required, never all zero
+  uint64 grant_generation = 4;                  // the issued grant's generation; >= 1
+  bytes actor = 5;                              // 16 B, the PUT's PrincipalId; required, never all zero
+}
+
 // mgt.bucket.integrity_updated (q143 PR 3): a bucket's "requires whole SHA-256" setting was set or cleared, committed by
 // CP-019 in the write's own transaction (T1). The bucket is the event's target. The Idempotency-Key's fingerprint,
 // never the key.
@@ -621,6 +636,34 @@ message MgtSystemRoleBindingCreated {
   bytes role_id = 3;                            // 16 B: the built-in role bound (system.super-admin), never all zero
   bool first_grant = 4;                         // true: the system root's single-use first grant
   uint64 not_after_ns = 5;                      // the binding's expiry, Unix ns on trusted time; 0: none
+}
+
+// auz.system_read.allowed (S4.19 T1 slice 5; nv-stx3 as SEAM-18 owner, 18 Nov 2026): a system-role caller's tenant
+// read, recorded by the agent on its J1 node stream before the 200. The actor (field 8) is the caller with its session;
+// the action (field 10) the route's MGT audit_code: 127 tenants.get (tenant_id set, returned absent), 128 tenants.list
+// (tenant_id empty, returned present). (S4.19 T1 slice 6) 129 tenants.namespaces.list (tenant_id set, returned present),
+// 130 namespaces.get (tenant_id the namespace's owner tenant, namespace_id set, returned absent).
+message AuzSystemReadAllowed {
+  MgtCommon common = 1;                         // required
+  bytes binding_id = 2;                         // 16 B: the System-scope RoleBinding that granted the read, never zero
+  bytes tenant_id = 3;                          // the gets and tenants.namespaces.list: 16 B, never zero; tenants.list: empty
+  optional uint32 returned = 4;                 // the lists: the rows answered (0-256); absent on the gets
+  bytes namespace_id = 5;                       // namespaces.get: 16 B, never zero; empty on every other route
+}
+
+enum AuzSystemReadDenial {
+  AUZ_SYSTEM_READ_DENIAL_UNSPECIFIED = 0;
+  AUZ_SYSTEM_READ_DENIAL_NO_GRANT = 1;          // storage's evaluate answered CONCEALED: no Active binding grants it
+  AUZ_SYSTEM_READ_DENIAL_STALE_SESSION = 2;     // the principal moved again after the session was re-resolved
+  AUZ_SYSTEM_READ_DENIAL_RESTRICTED_SESSION = 3; // a restricted session never reaches a product row
+  AUZ_SYSTEM_READ_DENIAL_OTHER_AUDIENCE = 4;    // a session that is not the cluster's (a node-only caller)
+}
+
+// auz.system_read.denied (S4.19 T1 slice 5): the same routes refused to a system caller with the system deny. The
+// outcome (field 11) is denied with the code the client got (AUZ_DENIED); the reason here is internal only.
+message AuzSystemReadDenied {
+  MgtCommon common = 1;                         // required
+  AuzSystemReadDenial reason = 2;               // required (never 0)
 }
 
 // mgt.devmode.test_clock_frontier_discarded (test-clock slice (a); nv-stx3's ruling of 19 November 2026, condition 4):

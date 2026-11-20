@@ -10,7 +10,8 @@
 //!   target half and step 6, the verifier's own functions), with the installed host's ABIs. A fact the rule reads
 //!   that was not probed (empty) fails before it.
 //! - **`generations`**: the host journal's `core_generation` (`start::core_generation`, as the HELLO reads it) and the
-//!   config generation `GET /v1/system/config` serves (`NO_DESIRED_GENERATION`, 0: no desired config applied yet).
+//!   config generation `GET /v1/system/config` serves: the last applied `0x8081` generation, folded from the same
+//!   frames (`mgmt::desired_config::applied_generation`; `NO_DESIRED_GENERATION`, 0, while none is applied).
 //! - **`resources`**: the manifest's `total_size_bytes` against free space (`statvfs`) on the filesystem holding the
 //!   packages store. Memory and the updater's install copy are not modelled (owed).
 //! - **`drain`**: systemd's `ActiveState` of the role slices, through the footprint's `systemctl show` source. All
@@ -30,7 +31,6 @@ use nv_stx_config::updater_journal::{Step, UpdaterProgress};
 use nv_stx_config::upgrade_record::Drain;
 use nv_stx_errors::{ErrorCode, dep};
 use nv_stx_journal::updater::ReadError;
-use nv_stx_mgmt_api::config::NO_DESIRED_GENERATION;
 use nv_stx_mgmt_api::upgrade::Loaded;
 use nv_stx_package::verify::{AbiBasis, PlatformFacts, check_target};
 use nv_stx_package::{ArtifactManifest, DepCode, DeploymentProfile};
@@ -233,13 +233,16 @@ impl PlanSources for CardSources {
     }
 
     fn generations(&self, i: &PlanInputs<'_>) -> Result<(u64, u64), Check> {
-        match start::core_generation(i.frames) {
-            Some(core) => Ok((core, NO_DESIRED_GENERATION.get())),
-            None => Err(Check::Fail(
+        let Some(core) = start::core_generation(i.frames) else {
+            return Err(Check::Fail(
                 dep::DEP_NOT_READY,
                 "generations: a 0x8041 record does not decode".to_owned(),
-            )),
-        }
+            ));
+        };
+        // row 26r3 attempt 5: the applied desired config's generation, never a constant 0 once one is applied
+        let config = crate::mgmt::desired_config::applied_generation(i.frames)
+            .map_err(|e| Check::Fail(dep::DEP_NOT_READY, format!("generations: {e}")))?;
+        Ok((core, config))
     }
 
     fn resources(&self, i: &PlanInputs<'_>) -> Check {
@@ -598,6 +601,54 @@ pub(crate) mod tests {
         let frames = [bad];
         let i = PlanInputs {
             frames: &frames,
+            manifest: None,
+        };
+        assert!(matches!(s.generations(&i), Err(Check::Fail(c, _)) if c == dep::DEP_NOT_READY));
+    }
+
+    /// `generations` on a node with an applied desired config (row 26r3 attempt 5: fsp01-bf3 at config generation 5
+    /// since row 55zp, every console plan refused `ERR_REVISION_CONFLICT`): the node's config generation is its last
+    /// applied `0x8081` generation, the one `GET /v1/system/config` serves. ALLOW: a plan expecting (0, 5). DENY: one
+    /// expecting config 0 or 6; a damaged `0x8081` history (a repeated generation) fails closed.
+    #[test]
+    fn generations_read_the_applied_desired_config_generation() {
+        use nv_stx_config::desired_config as cfg;
+        let d = tmp("src-gen-cfg");
+        let s = card_sources(
+            card_facts(),
+            d.0.join("staged"),
+            d.0.clone(),
+            Systemd::Fails,
+        );
+        let applied = |seq, generation| nv_stx_journal::frame::Frame {
+            seq,
+            record_type: cfg::RECORD_TYPE,
+            payload_version: cfg::PAYLOAD_VERSION,
+            flags: 0,
+            payload: cfg::encode(&cfg::DesiredRecord {
+                document: br#"{"services":[]}"#.to_vec(),
+                generation,
+                issuer_principal: [0x70, 0x72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07],
+            })
+            .unwrap(),
+        };
+        let frames = [applied(1, 4), applied(2, 5)];
+        let i = PlanInputs {
+            frames: &frames,
+            manifest: None,
+        };
+        assert_eq!(s.generations(&i), Ok((0, 5)));
+        assert_eq!(start::generations_match(0, 5, &s, &i), Ok(()));
+        for config in [0, 6] {
+            assert_eq!(
+                start::generations_match(0, config, &s, &i),
+                Err(nv_stx_errors::err::ERR_REVISION_CONFLICT),
+                "expected config {config}"
+            );
+        }
+        let damaged = [applied(1, 5), applied(2, 5)];
+        let i = PlanInputs {
+            frames: &damaged,
             manifest: None,
         };
         assert!(matches!(s.generations(&i), Err(Check::Fail(c, _)) if c == dep::DEP_NOT_READY));
