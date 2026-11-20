@@ -61,6 +61,9 @@ pub mod fence_exemption;
 pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
 pub mod gc_safepoint;
+/// S6.23 MAJOR-B (H2 ruled (A)): the HeldKeyMarker `0x1D` write set a returning process commits before its rejoin, and
+/// the answer of a not-found read from the key's marker.
+pub mod held_marker;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
 /// S6.23 M6b-1 / M9-1: the infrastructure T2 stream read a released member's rejoin takes its FINAL record over (every

@@ -1041,6 +1041,13 @@ pub(crate) async fn product_prestart(
                 // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
                 // whose boot its T1 events name (ii-a2)
                 let scc_own = Arc::clone(&own);
+                // S3.6 slice 2: the SCC tenant user create seals with the same delivery, and only while it holds an
+                // Active member (none: every create is refused before anything is minted)
+                let scc_sealer: Option<Arc<dyn nv_stx_auth::s3cred::SecretSealer>> =
+                    rings.seal.has_active().then(|| {
+                        Arc::new(crate::product_rings::SharedRings(Arc::clone(&rings)))
+                            as Arc<dyn nv_stx_auth::s3cred::SecretSealer>
+                    });
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
@@ -1312,6 +1319,7 @@ pub(crate) async fn product_prestart(
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {
+                        let h = h.with_sealer(scc_sealer);
                         #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
                         let h = h.with_repository_reader(
                             e.repository_reader(),
