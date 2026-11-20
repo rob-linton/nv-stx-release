@@ -949,8 +949,8 @@ impl ExecHost<ProductSource> {
     /// META host's one authority `meta` and `source` (the signed catalog and the delivered rings). It reads no
     /// environment variable ([`Knobs::product`]), stamps from the synced kernel clock through `read` (no stamp: refused
     /// retryable), and has no SEAM-06 trusted time, so every writer-lock op is refused `ERR_FEATURE_UNQUALIFIED`. It
-    /// starts no MVCC lease keeper or GC coordinator: the product META host keeps the one lease (S5), and the
-    /// coordinator is deferred (XO residual R-GC: product MVCC history grows without bound until it lands).
+    /// starts no MVCC lease keeper or GC coordinator: the product META host keeps the one lease (S5) and runs the GC
+    /// coordinator beside it (S6.29-P2, `product_meta::serve`).
     #[allow(clippy::too_many_arguments, reason = "the host's inputs, one each")]
     pub(crate) fn product(
         meta: SharedAuthority,
@@ -3262,15 +3262,14 @@ fn spawn_lease_keeper(meta: SharedAuthority, rt: Handle) {
 
 /// SEAM-03 §3.14 (WP-D3-02 task 3): two threads for the life of the process. One renews this broker instance's MVCC
 /// lease every `broker_renew_every`; a renewal that fails leaves the lease to lapse at its own bound, after which
-/// the authority refuses new transactions (fail closed). The other ticks the GC coordinator every
-/// `coordinator_renew_every`; at most one instance of the deployment holds the coordinator epoch, and it advances the
-/// safe point once per `cycle`.
+/// the authority refuses new transactions (fail closed). The other is the GC coordinator
+/// ([`crate::meta_serve::spawn_gc_coordinator`], shared with the product META host).
 fn spawn_gc(meta: SharedAuthority, rt: Handle) {
-    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, GcCoordinator, Tick};
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::GcConfig;
     let cfg = GcConfig::default();
-    let Some(lease) = meta.authority().gc_lease().cloned() else {
+    if meta.authority().gc_lease().is_none() {
         return;
-    };
+    }
     let keeper_meta = meta.clone();
     let keeper_rt = rt.clone();
     let keeper = std::thread::Builder::new()
@@ -3288,30 +3287,7 @@ fn spawn_gc(meta: SharedAuthority, rt: Handle) {
             "exec: the MVCC lease thread did not start; metadata requests stop when the lease lapses"
         );
     }
-    let coordinator = GcCoordinator::new(lease.instance(), cfg);
-    let spawned = std::thread::Builder::new()
-        .name("nvstx-mvcc-gc".into())
-        .spawn(move || {
-            let mut last = None;
-            loop {
-                std::thread::sleep(cfg.coordinator_renew_every);
-                let t = rt.block_on(meta.authority().gc_tick(&coordinator));
-                // a role change is worth one line; a steady state is not
-                let role = std::mem::discriminant(&t);
-                if last != Some(role) {
-                    tracing::info!(tick = ?t, "storage: MVCC GC coordinator");
-                    last = Some(role);
-                }
-                if let Tick::Advanced { .. } = t {
-                    tracing::debug!(tick = ?t, "storage: MVCC GC cycle");
-                }
-            }
-        });
-    if spawned.is_err() {
-        tracing::error!(
-            "exec: the MVCC GC coordinator thread did not start; this instance never advances the safe point"
-        );
-    }
+    crate::meta_serve::spawn_gc_coordinator(meta, rt);
 }
 
 fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
@@ -9156,8 +9132,8 @@ mod tests {
     /// S6.29 q121 (#2545 finding): the limits both starts store ([`limits_at_start`], through
     /// [`ExecHost::with_config_limits`]) from a configuration the real parser read. In a default-features build this is
     /// the product's function. DEFAULT: with neither key set the host keeps `EngineLimits::DEFAULT` whole, the size
-    /// gate at the per-arch default (128 MiB on x86_64, 0 elsewhere, #2259). ALLOW: a configured
-    /// `data_direct_min_object_bytes` (64 MiB, the default on no architecture; 0 off; one record; 5 GiB) is the
+    /// gate at the per-arch default (64 MiB on x86_64, 0 elsewhere; q121g). ALLOW: a configured
+    /// `data_direct_min_object_bytes` (32 MiB, the default on no architecture; 0 off; one record; 5 GiB) is the
     /// effective gate, every other limit unchanged. Bed builds: a configured `namespace_profiles.inline_max_bytes` is the
     /// effective `inline_max`. Every other build (DENY): `namespace_profiles` is an unknown key, refused at start, so a
     /// product keeps the engine's `inline_max`.
@@ -9175,12 +9151,12 @@ mod tests {
             "neither key set: the engine default"
         );
         let per_arch: u64 = if cfg!(target_arch = "x86_64") {
-            128 << 20
+            64 << 20
         } else {
             0
         };
         assert_eq!(d.direct_min_object_bytes, per_arch);
-        for n in [64u64 << 20, 0, 4 << 20, 5 << 30] {
+        for n in [32u64 << 20, 0, 4 << 20, 5 << 30] {
             let cfg = crate::config::tests::config_with("s629-lim-set", |v| {
                 v[crate::config::DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = serde_json::json!(n);
             })

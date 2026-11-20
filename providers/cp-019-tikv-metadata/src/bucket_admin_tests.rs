@@ -1449,6 +1449,8 @@ fn member(
         protocol: u32::from(running),
         fenced_at_generation: 0,
         windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 

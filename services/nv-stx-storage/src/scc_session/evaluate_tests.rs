@@ -53,6 +53,7 @@ fn rq(rid: [u8; 16], tenant: [u8; 16], ns: [u8; 16], generation: u64) -> Evaluat
         action: RACKS.parse().unwrap(),
         tenant: TenantId::from_bytes(tenant).unwrap(),
         namespace: NamespaceId::from_bytes(ns).unwrap(),
+        kms_op: None,
     }
 }
 
@@ -827,6 +828,129 @@ fn s421_a_body_over_the_cap_or_naming_another_request_is_refused_before_any_read
         answered(&evaluate_as(&mut s, &host(), &r), &r),
         Answer::Allow { .. }
     ));
+}
+
+// ---- S4.14: the KMS admin assertion -------------------------------------------------------------------------------
+
+mod s414 {
+    use super::*;
+    use crate::scc_session::kms_assertion::tests::{TestMinter, kms_verifies, scope};
+    use nv_stx_auth::authz_evaluate::{KmsOp, Minted, encode_request};
+    use nv_stx_types::id::CredentialId;
+
+    const KEYS: &str = "mgmt:namespaces.keys.list";
+    const OP_BODY: &[u8] = b"\x18\x01";
+
+    fn keys_rq(rid: [u8; 16]) -> EvaluateRequest {
+        EvaluateRequest {
+            action: KEYS.parse().unwrap(),
+            kms_op: Some(KmsOp {
+                op: 0x0228,
+                op_digest: nv_stx_auth::assertion::op_digest(OP_BODY),
+                session_id: CredentialId::from_bytes(SID).unwrap(),
+            }),
+            ..rq(rid, TENANT, NS_A, GEN)
+        }
+    }
+
+    fn minted(resp: &DispatchResponse, r: &EvaluateRequest) -> Minted {
+        assert_eq!(resp.status, 200, "{:?}", detail_code(resp));
+        decode_result(&resp.body)
+            .unwrap()
+            .checked_minted(r)
+            .unwrap()
+    }
+
+    fn with_minter(d: Deps, m: TestMinter) -> (Deps, std::sync::Arc<TestMinter>) {
+        let m = std::sync::Arc::new(m);
+        let mut d = d;
+        d.minter = Some(m.clone());
+        (d, m)
+    }
+
+    /// ALLOW: `namespace.key-admin` on the namespace, a qualified reading and a KMS authority: the evaluate answers
+    /// ALLOW with an assertion the KMS's checks pass for exactly this op, body and namespace, naming the granting role.
+    #[test]
+    fn s414_allow_mints_the_assertion_the_kms_verifies() {
+        let (d, m) = with_minter(deps(), TestMinter::valid());
+        d.bind(TENANT, NS_A, 0x21, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+        let l = launch();
+        let mut s = opened(&l, &d);
+        let r = keys_rq(fresh());
+        let Minted::Allow {
+            policy_generation,
+            assertion,
+        } = minted(&evaluate_as(&mut s, &host(), &r), &r)
+        else {
+            panic!("not an allow")
+        };
+        assert_eq!(policy_generation, POLICY);
+        let a = kms_verifies(&m.ca, &assertion, 0x0228, OP_BODY, scope()).unwrap();
+        assert_eq!(
+            a.roles,
+            ["namespace.key-admin".to_owned()].into_iter().collect()
+        );
+        assert_eq!(a.principal_id, r.principal);
+        // the racks request (no kms_op) under the same deps carries no assertion
+        let racks = rq(fresh(), TENANT, NS_A, GEN);
+        let resp = evaluate_as(&mut s, &host(), &racks);
+        assert_eq!(
+            decode_result(&resp.body).unwrap().checked(&racks).unwrap(),
+            Answer::Concealed
+        );
+    }
+
+    /// DENY: a principal holding only `namespace.admin` (an operator) is concealed for the key list, nothing minted.
+    #[test]
+    fn s414_namespace_admin_is_refused_the_key_list() {
+        let (d, _m) = with_minter(deps(), TestMinter::valid());
+        d.bind(TENANT, NS_A, 0x22, ROLE_NAMESPACE_ADMIN, Vec::new());
+        let l = launch();
+        let mut s = opened(&l, &d);
+        let r = keys_rq(fresh());
+        assert_eq!(
+            minted(&evaluate_as(&mut s, &host(), &r), &r),
+            Minted::Other(Answer::Concealed)
+        );
+    }
+
+    /// DENY (R3): an ALLOW that cannot be minted is UNAVAILABLE, never an ALLOW without the assertion: no minter (no
+    /// KMS client), and no qualified time on a production node.
+    #[test]
+    fn s414_an_allow_without_a_mint_is_unavailable() {
+        let d = deps();
+        d.bind(TENANT, NS_A, 0x23, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+        let l = launch();
+        let mut s = opened(&l, &d);
+        let r = keys_rq(fresh());
+        assert_eq!(
+            minted(&evaluate_as(&mut s, &host(), &r), &r),
+            Minted::Other(Answer::Unavailable(Unavailable::Dependency))
+        );
+        let (mut d, _m) = with_minter(deps(), TestMinter::valid());
+        d.time = Some(wire::ServedTime {
+            quality: wire::QUALITY_TEST_CLOCK,
+            ..AT
+        });
+        d.bind(TENANT, NS_A, 0x24, ROLE_NAMESPACE_KEY_ADMIN, Vec::new());
+        let l = launch();
+        let mut s = opened(&l, &d);
+        let r = keys_rq(fresh());
+        assert_eq!(
+            minted(&evaluate_as(&mut s, &host(), &r), &r),
+            Minted::Other(Answer::Unavailable(Unavailable::Dependency))
+        );
+        // a malformed kms_op is refused whole
+        let mut w = nv_stx_auth::authz_evaluate::AuthzEvaluateRequest::decode(
+            encode_request(&r).as_slice(),
+        )
+        .unwrap();
+        w.kms_op.as_mut().unwrap().op = 0;
+        let rid = fresh();
+        w.request_id = rid.to_vec();
+        let resp = send_rid(&mut s, &host(), rid, w.encode_to_vec());
+        assert_ne!(resp.status, 200);
+    }
 }
 
 /// S2.7 task 3 slice 3 (nv-stx3's SEAM-17 ruling of 16 November 2026): fields 6 and 7 are never evaluate inputs.

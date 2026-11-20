@@ -286,6 +286,10 @@ struct Deps {
     rt: tokio::runtime::Runtime,
     /// (S4.21) The namespaces the verified catalog knows, each under its own tenant.
     known: Mutex<Vec<nv_stx_types::NamespaceScope>>,
+    /// (S4.14) The assertion minter (`None`: none, as a storage with no KMS client).
+    minter: Option<std::sync::Arc<dyn kms_assertion::KmsMinter>>,
+    /// (S4.14) This node's own development mode.
+    development: bool,
     /// (S5.8 slice 1, part I) The system-home root an authority record names (`None`: none, the product's answer).
     system_root: Mutex<Option<PrincipalId>>,
     /// (S3.6 slice 1b) When set, `namespace_owned` reads the NamespaceOwnership row as the product does; off by
@@ -305,6 +309,8 @@ impl Deps {
                 .build()
                 .unwrap(),
             known: Mutex::new(Vec::new()),
+            minter: None,
+            development: false,
             system_root: Mutex::new(None),
             owner_rows: std::sync::atomic::AtomicBool::new(false),
         }
@@ -394,6 +400,12 @@ impl SessionResolveDeps for Deps {
     }
     fn block_on<F: Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
+    }
+    fn kms_minter(&self) -> Option<&dyn kms_assertion::KmsMinter> {
+        self.minter.as_deref()
+    }
+    fn development(&self) -> bool {
+        self.development
     }
 }
 

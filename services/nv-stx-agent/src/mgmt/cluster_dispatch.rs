@@ -489,6 +489,8 @@ impl ClusterDispatch {
                 || f.principal_state_generation != own_generation
                 || f.request_id != own_id.as_slice()
                 || !f.authority.is_empty()
+                // S4.14 (R1b (3)): a nested request never carries the KMS hop; only the agent's key handler sets it
+                || f.kms_admin.is_some()
             {
                 tracing::warn!(
                     "cluster dispatch: the nested request does not carry the open dispatch's caller; session closed"
@@ -794,6 +796,8 @@ pub(crate) fn outer_request_acting(
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
         development_epoch,
         principal_state_generation: session.principal_state_generation.get(),
+        // S4.14: the KMS hop rides only on the key routes' own handler (keys_dispatch), never on a generic dispatch
+        kms_admin: None,
         // S5.8 slice 1: no tenant, namespace or membership row takes a query (only a System row fills one, in
         // [`system`])
         query: Vec::new(),

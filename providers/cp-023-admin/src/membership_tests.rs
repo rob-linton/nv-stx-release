@@ -73,6 +73,7 @@ fn request(operation: &str, if_match: Option<u64>) -> DispatchRequest {
         development_epoch: 0,
         path_params: Vec::new(),
         query: Vec::new(),
+        kms_admin: None,
     }
 }
 

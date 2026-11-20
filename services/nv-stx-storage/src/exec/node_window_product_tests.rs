@@ -170,6 +170,8 @@ fn record(members: Vec<(u8, MemberState)>) -> ClusterMembership {
                 protocol: 1,
                 fenced_at_generation: 0,
                 windowless_acks: false,
+                pending_buckets: Vec::new(),
+                pending_all: false,
             })
             .collect(),
     }
@@ -346,6 +348,8 @@ fn member(n: u8, state: MemberState) -> Member {
         protocol: super::membership::MEMBERSHIP_PROTOCOL,
         windowless_acks: false,
         fenced_at_generation: 0,
+        pending_buckets: Vec::new(),
+        pending_all: false,
     }
 }
 

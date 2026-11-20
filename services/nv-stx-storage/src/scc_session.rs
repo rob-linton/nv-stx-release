@@ -132,6 +132,16 @@ pub(crate) trait SessionResolveDeps {
     }
     /// Runs `f` to completion on the process's runtime.
     fn block_on<F: Future>(&self, f: F) -> F::Output;
+    /// (S4.14) The `KmsAdminAssertion` minter (storage's `svc` leaf and its KMS client); `None`: this process mints
+    /// nothing, and an evaluate asking for an assertion answers `UNAVAILABLE`.
+    fn kms_minter(&self) -> Option<&dyn kms_assertion::KmsMinter> {
+        None
+    }
+    /// (S4.14) Whether this node is in development mode, from its own state (never a request field): only then may a
+    /// test-clock reading stand in for qualified time when minting (R3).
+    fn development(&self) -> bool {
+        false
+    }
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this dispatch (`None`:
@@ -293,6 +303,8 @@ pub(crate) fn store_refusal(code: ErrorCode) -> ErrorCode {
 
 // S4.21: `internal.auz.evaluate`
 pub(crate) mod evaluate;
+// S4.14: the KmsAdminAssertion evaluate mints after an ALLOW that asked for one
+pub(crate) mod kms_assertion;
 // S5.8 slice 1, SEAM-14 part I: `internal.auz.evaluate` over the `[System]` target
 pub(crate) mod evaluate_system;
 

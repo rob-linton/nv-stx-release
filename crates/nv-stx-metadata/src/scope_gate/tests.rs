@@ -194,6 +194,19 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
     if purpose == ScopePurpose::IngressGroupsWrite {
         return s58_writes::write_scope();
     }
+    // (SEAM-06 §3.15.5) the time policy's change always carries its grant's facts, as its product constructor does;
+    // harness: its binding is its own (0xB5), never the 0xB6 the other purposes' DENY cases name
+    if purpose == ScopePurpose::TimePolicyWrite {
+        return MetadataScope::for_test_time_policy_write(
+            crate::authority::TimePolicyWriteFacts {
+                principal: nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+                principal_state_generation: 3,
+                binding: nv_stx_types::id::RoleBindingId::from_bytes([0xB5; 16]).unwrap(),
+                binding_revision: 2,
+            },
+            deadline(),
+        );
+    }
     // (S4.2-C) the System grant's scope, as its product constructor builds it
     if purpose == ScopePurpose::SystemRoleBindingAdmin {
         return MetadataScope::for_test_system_role_binding_admin(
@@ -1599,6 +1612,7 @@ every_purpose! {
     RoleBindingRead,
     SystemRoleBindingAdmin,
     TenantCreate,
+    TimePolicyWrite,
     NamespaceCreate,
 }
 
@@ -2171,4 +2185,90 @@ fn s412b_parity_scrub_and_the_scrub_operations_are_paired_both_ways() {
     }
     // harness: every other purpose was tried with both operations
     assert_eq!(refused, 2 * (EVERY_PURPOSE.len() - 1));
+}
+
+/// (SEAM-06 §3.15.5; nv-stx5's condition 4) The `TimePolicyWrite` scope reaches nothing through the gate: every family
+/// of every domain, by every operation, is refused, and so is its marker. Its writer is named only by its own purpose:
+/// ALLOW the product-shaped scope's [`MetadataScope::time_policy_writer`]; DENY every other purpose's (`None`).
+#[test]
+fn ttp_the_time_policy_write_scope_reaches_nothing_through_the_gate_and_only_it_names_a_writer() {
+    for domain in DOMAINS {
+        for family in 0u8..=0xFF {
+            for op in OPS {
+                assert!(
+                    !family_admitted(ScopePurpose::TimePolicyWrite, domain, family, op),
+                    "{domain:?} {family:#04x} {op:?}"
+                );
+            }
+        }
+    }
+    let s = scope(ScopePurpose::TimePolicyWrite, 1);
+    assert_eq!(
+        s.time_policy_writer().map(|p| *p.as_bytes()),
+        Some([0xA1; 16])
+    );
+    let mut others = 0usize;
+    for p in EVERY_PURPOSE
+        .into_iter()
+        .filter(|p| *p != ScopePurpose::TimePolicyWrite)
+    {
+        assert!(scope(p, 1).time_policy_writer().is_none(), "{p:?}");
+        others += 1;
+    }
+    // harness: every other purpose was asked
+    assert_eq!(others, EVERY_PURPOSE.len() - 1);
+}
+
+/// (SEAM-06 §3.15.5, XO ruling M1) The `TimePolicyWrite` scope's key encoders name exactly the two rows its change
+/// transaction locks. ALLOW: the grant principal's system-home Principal `0x04` and the granting System RoleBinding
+/// `0x06`, with the grant's facts (state generation, binding revision) carried by the scope. DENY: another principal, the
+/// grant principal under a tenant home, and another binding; every other purpose carries no time-policy facts.
+#[test]
+fn ttp_m1_the_time_policy_write_scope_names_only_its_grant_principal_and_binding() {
+    use crate::authority::{PrincipalKey, RecordKey as _, RoleBindingKey};
+    use nv_stx_types::id::{PrincipalId, RoleBindingId};
+    let s = scope(ScopePurpose::TimePolicyWrite, 1);
+    let f = *s.time_policy_write().unwrap();
+    assert_eq!((f.principal_state_generation, f.binding_revision), (3, 2));
+    let me = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+    let mine = RoleBindingId::from_bytes([0xB5; 16]).unwrap();
+    // ALLOW
+    assert!(
+        PrincipalKey {
+            home: None,
+            principal: me,
+        }
+        .encode(&s)
+        .is_ok()
+    );
+    assert!(RoleBindingKey { binding: mine }.encode(&s).is_ok());
+    // DENY
+    let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+    for p in [
+        PrincipalKey {
+            home: None,
+            principal: PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+        },
+        PrincipalKey {
+            home: Some(TenantId::from_bytes([0x71; 16]).unwrap()),
+            principal: me,
+        },
+    ] {
+        assert_eq!(p.encode(&s).unwrap_err().code(), violation, "{p:?}");
+    }
+    assert_eq!(
+        RoleBindingKey {
+            binding: RoleBindingId::from_bytes([0xB6; 16]).unwrap(),
+        }
+        .encode(&s)
+        .unwrap_err()
+        .code(),
+        violation
+    );
+    for p in EVERY_PURPOSE
+        .into_iter()
+        .filter(|p| *p != ScopePurpose::TimePolicyWrite)
+    {
+        assert!(scope(p, 1).time_policy_write().is_none(), "{p:?}");
+    }
 }

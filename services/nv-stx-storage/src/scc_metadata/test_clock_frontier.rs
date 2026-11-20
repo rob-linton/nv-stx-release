@@ -87,12 +87,12 @@ pub(crate) fn verb_of(body: &[u8]) -> Option<Verb> {
     }
 }
 
-/// Whether `request` is the local agent's own dispatch of this operation (module docs, "Caller"): nothing a route's
-/// relayed dispatch carries.
-fn agents_own(origin: &Origin, request: &DispatchRequest) -> bool {
+/// Whether `request` is the local agent's own dispatch of operation `op` (module docs, "Caller"): nothing a route's
+/// relayed dispatch carries. Test-clock slice (c)'s `system.time.test_clock_script` uses the same check.
+pub(super) fn agents_own(origin: &Origin, request: &DispatchRequest, op: &str) -> bool {
     matches!(origin, Origin::Host)
-        && allowed(origin, OP_TEST_CLOCK_FRONTIER)
-        && request.operation == OP_TEST_CLOCK_FRONTIER
+        && allowed(origin, op)
+        && request.operation == op
         && request.principal.is_none()
         && request.authority.is_none()
         && request.principal_state_generation == 0
@@ -104,7 +104,7 @@ fn agents_own(origin: &Origin, request: &DispatchRequest) -> bool {
         && request.development_epoch == 0
 }
 
-fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+pub(super) fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id)
         .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
         .unwrap_or(DispatchResponse {
@@ -115,7 +115,7 @@ fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
         })
 }
 
-fn ok(body: serde_json::Value) -> DispatchResponse {
+pub(super) fn ok(body: serde_json::Value) -> DispatchResponse {
     DispatchResponse {
         status: 200,
         body: body.to_string().into_bytes(),
@@ -154,7 +154,7 @@ pub(crate) fn answer(
 ) -> DispatchResponse {
     // SEAM-03 INV-MD-02: (nv-stx5's condition 6, nv-stx3's condition 2) the local agent's own dispatch alone, refused
     // before any metadata call
-    if !agents_own(origin, request) {
+    if !agents_own(origin, request, OP_TEST_CLOCK_FRONTIER) {
         tracing::warn!(
             "SCC test-clock frontier: refused, not the local agent's own dispatch (before any metadata call)"
         );
