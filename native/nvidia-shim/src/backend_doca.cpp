@@ -437,7 +437,7 @@ class DocaBackend final : public Backend {
         o.status = NVSTX_OK;
         o.quiesced = true;
       } else {
-        // An error completion while fence_proof is qualify-in-M0: no proof the device is done (INV-FFI-08).
+        // An error completion while fence_proof is none: no proof the device is done (INV-FFI-08).
         o.status = NVSTX_E_DEVICE_ERROR;
         o.quiesced = false;
       }
