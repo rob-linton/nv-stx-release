@@ -5342,6 +5342,8 @@ mod put_admit_gate {
                         deadline_ms: 2_000,
                     }],
                     order: u32::from(*id),
+                    output: None,
+                    created_by: None,
                     settings: Some(settings.to_vec()),
                 };
                 let mut body = Vec::new();
@@ -5928,6 +5930,8 @@ mod put_admit_gate {
                         deadline_ms: 2_000,
                     }],
                     order: 1,
+                    output: None,
+                    created_by: None,
                     settings: None,
                 };
                 store(&mem, &b.self_key().unwrap().unwrap(), &b);

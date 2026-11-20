@@ -12,6 +12,12 @@
 //!   `failed` with that `detail_code` and the create answers the code instead (see below).
 //! - `console dev bundles list <ds>`: `GET /dev/v1/sessions/{ds}/bundles`, the session's bundles.
 //! - `console dev bundles show <ds> <seq>`: `GET /dev/v1/sessions/{ds}/bundles/{seq}`.
+//! - `console dev bundles export <ds> <seq>` (S2.13 EX-D1-15): `POST /dev/v1/sessions/{ds}/bundles/{seq}/export` with
+//!   no body. A 200 prints the captured `nv-stx.repro-bundle.v1` document as the console's exact JCS bytes (with
+//!   `--output json`, nothing added, so its SHA-256 is the bundle's `bundle_digest`). The console answers it only after
+//!   its canary scan: a secret-shaped string is `MGT_FIELD_INVALID` (2) and nothing is printed but the problem; a
+//!   bundle that is not `captured` is `ERR_FAILED_PREREQUISITE`. The export writes nothing anywhere, here or on the
+//!   console, and a lost answer is a read (13).
 //!
 //! Every argument is checked to the console's own rules (`nv-stx-console` `api/dev.rs` `create_bundle`) before any
 //! connection (exit 2, nothing sent): `ds` is a `ds_…` ID, so it cannot reshape the path; the label is the console's
@@ -49,6 +55,8 @@ use crate::remote::EXIT_USAGE;
 const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
 /// The `D/bundles` suffix.
 const BUNDLES_SUFFIX: &str = "/bundles";
+/// The `D/bundles/{seq}/export` suffix.
+const EXPORT_SUFFIX: &str = "/export";
 /// The console's bounds (`nv-stx-console` `api/dev.rs` `create_bundle`): the label, cards and artifacts per bundle.
 const MAX_LABEL_LEN: usize = 64;
 const MAX_CARDS: usize = 16;
@@ -61,7 +69,7 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const FLAGS: [&str; 3] = ["--bundle-label", "--bundle-card", "--bundle-artifact"];
 
 pub(super) const USAGE: &str = "console dev bundles serves `create <ds> --bundle-label <l> [--bundle-card nd_…]… \
-                     [--bundle-artifact sha256:…]…`, `list <ds>` and `show <ds> <seq>`";
+                     [--bundle-artifact sha256:…]…`, `list <ds>`, `show <ds> <seq>` and `export <ds> <seq>`";
 
 /// A `console dev bundles` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +80,8 @@ pub(crate) enum DevBundlesCommand {
     List(String),
     /// `show <ds> <seq>`.
     Show(String, u32),
+    /// `export <ds> <seq>`.
+    Export(String, u32),
 }
 
 /// A checked `create` request.
@@ -193,6 +203,12 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevBundles
                 format!("{n} is not a bundle's sequence number (1 to {})", u32::MAX)
             })?,
         ),
+        ["export", ds, n] => DevBundlesCommand::Export(
+            session_id(ds)?,
+            bundle_seq(n).ok_or_else(|| {
+                format!("{n} is not a bundle's sequence number (1 to {})", u32::MAX)
+            })?,
+        ),
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -230,10 +246,16 @@ pub(crate) fn run(
             format!("{DEV_SESSIONS_PATH}/{}{BUNDLES_SUFFIX}", r.ds),
             Some(body(r)),
         ),
+        DevBundlesCommand::Export(ds, n) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{BUNDLES_SUFFIX}/{n}{EXPORT_SUFFIX}"),
+            None,
+        ),
     };
-    let head = match &payload {
-        Some(b) => head_for("POST", &path, host, token, Some(b.len())),
-        None => get_request(&path, host, token, USER_AGENT).ok(),
+    let head = match (&payload, d) {
+        (Some(b), _) => head_for("POST", &path, host, token, Some(b.len())),
+        // the export is a POST with no body; it writes nothing, so it is retried and reported as a read
+        (None, DevBundlesCommand::Export(..)) => head_for("POST", &path, host, token, Some(0)),
+        (None, _) => get_request(&path, host, token, USER_AGENT).ok(),
     };
     let Some(head) = head else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");

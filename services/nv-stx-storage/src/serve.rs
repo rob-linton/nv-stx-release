@@ -1099,6 +1099,11 @@ pub(crate) async fn product_prestart(
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
                     // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
                     ack.set_chained(cfg.object_meta_one_sync_chained);
+                }
+                // S6.29-P4d (XO ruling 19 Nov): the reader-only BenchAck above is unconditional on product, the
+                // superset of P4d's gated one; behind `bench_ack::product_read_gate` the exec start also requires a
+                // window (`BenchAck::require_window`), so a multi-holder node's reads wait on the other nodes' rows too
+                if let Some(ack) = &bench {
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -1153,6 +1158,17 @@ pub(crate) async fn product_prestart(
                 // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
                 let releases: Arc<dyn crate::releases::ReleaseStore> =
                     Arc::new(crate::releases::ReleaseTree::system());
+                // S4.23 task 5 slice 1c: the workers' webhook reach (`[webhook_egress]`, its key and anchor files read
+                // now: one that cannot be read stops the start), the slots' units of an earlier run stopped before any
+                // launch, and the committed feed delivering each `object.committed` event to its own binding's worker
+                let reach = match &cfg.webhook_egress {
+                    None => None,
+                    Some(h) => Some(
+                        crate::exec::resolver::webhook_reach(crate::config::WEBHOOK_EGRESS_KEY, h)
+                            .map_err(|e| product_refused(e.to_string()))?,
+                    ),
+                };
+                crate::exec::resolver::stop_slots(crate::exec::resolver::product_slots());
                 // S3.4 (XO MAJOR (A); SEAM-25 owner ruling B2 as amended, 19 November 2026): the ONE plugin-work
                 // producer of this process counts every binding supervisor's calls: the bed's when it built one,
                 // otherwise this node's ExtensionHost producer from the cluster's TelemetryAssignment records, for the
@@ -1180,6 +1196,7 @@ pub(crate) async fn product_prestart(
                 };
                 let resolver = crate::exec::resolver::Resolver::product(
                     Arc::clone(&releases),
+                    crate::exec::resolver::SystemdSlots::new(reach),
                     // S3.8: under the operator's grant (`[plugins] capabilities`)
                     cfg.plugin_capabilities.clone(),
                 )
@@ -1191,8 +1208,49 @@ pub(crate) async fn product_prestart(
                         Err(_) => resolver,
                     };
                 let resolver = Arc::new(resolver);
-                let e = e.with_resolver(Arc::clone(&resolver));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                // S4.23 t5 slice 2 (S3.5, S3.2 output methods): each job's worker may stage one derived output under its
+                // own binding's field 17 `output.destination_grant`, bounded by the sink's inline bound and checked on
+                // the host's grant clock; the feed publishes it through the derived sink, which keys the job principal
+                // and the grant's release on that binding (`derived::job_extension`)
+                let committed =
+                    crate::exec::committed_feed::ResolverDeliver::new(Arc::clone(&resolver))
+                        .ok_or_else(|| {
+                            product_refused("object.committed: not in the hook catalogue".into())
+                        })?
+                        .with_output(e.inline_max(), e.grant_clock());
+                let folder_time = time.clone();
+                // SEAM-14 INV-AUZ-62: the invoking principal's product decision resolves only through the admitted
+                // cp-018 release, as the bed's sink
+                #[cfg(feature = "provider-cp-018")]
+                let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                #[cfg(not(feature = "provider-cp-018"))]
+                let authz = None;
+                let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> = e
+                    .derived_sink(
+                        // a product host names no grant of its own: a job under no binding record publishes nothing
+                        None,
+                        // nor an extension of its own: uid 0 with no binding, which `derived::job_extension` refuses, so only a
+                        // bound job (its binding's own extension) ever publishes
+                        crate::exec::derived::ExtensionRef {
+                            release_digest: [0u8; 32],
+                            provider_uid: 0,
+                            binding: [0u8; 16],
+                        },
+                        // no lineage on a product start until the S3.5 key is on
+                        None,
+                        // (S4.7) a folder bucket's output is decided at this node's qualified time; none, unqualified
+                        Arc::new(move || {
+                            let (q, _) = folder_time.now().ok()?;
+                            Some(crate::exec::derived::window_of(&q))
+                        }),
+                        authz,
+                    );
+                // (S3.4) the exec server and step 9 share the one resolver: step 9 stops its supervisors before the
+                // final seal
+                let e = e
+                    .with_resolver(Arc::clone(&resolver))
+                    .with_committed(Box::new(committed), Some(sink));
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
                 let staged = cfg.dev_gate.as_ref().map(|g| g.release_digest);
@@ -1233,6 +1291,9 @@ pub(crate) async fn product_prestart(
                         release: staged,
                         descriptor: staged_descriptor,
                         releases: Some(releases),
+                        // S2.8: a release's declared validate callback runs on the binding resolver's workers
+                        callback: Some(Arc::clone(&resolver)
+                            as Arc<dyn crate::scc_metadata::descriptor::SettingsCallback>),
                     },
                     crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
@@ -1875,7 +1936,12 @@ async fn start_and_serve(
                         // S3.2 output methods (SEAM-16 ruling Q4): the worker's outputs are bounded by the very
                         // inline bound the sink publishes under
                         let output = w.output_grant.map(|grant| {
-                            crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
+                            crate::exec::committed_feed::OutputPort::new(
+                                grant,
+                                host.inline_max(),
+                                // a bed worker's port: the bed's clock, as its sink's
+                                crate::exec::derived::bed_now_ms,
+                            )
                         });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
@@ -2223,8 +2289,9 @@ async fn start_and_serve(
     drop(acceptors);
     // S6.23 planned leave (S6.22 design §5.2): the listeners are closed, so this node's pending one-sync publications
     // get a bounded time to land and its window rows stop holding buckets on the other nodes (before the broker stops:
-    // the rows are written through it). A process that keeps no rows does nothing
-    #[cfg(feature = "bed-config-source")]
+    // the rows are written through it). A process that keeps no rows does nothing (S6.29-P4a: a multi-holder product
+    // start keeps them too; a single-holder one keeps none)
+    #[cfg(feature = "data-path")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
     // S3.4 (SEAM-25 owner condition (b)): the product binding resolver's supervisors are stopped and joined before the
     // final seal, so no binding call counts after it
