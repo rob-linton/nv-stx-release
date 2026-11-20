@@ -196,6 +196,7 @@ fn preauth_name(p: PreAuthClass) -> &'static str {
         PreAuthClass::Kms => "kms",
         PreAuthClass::Local => "local",
         PreAuthClass::Telemetry => "telemetry",
+        PreAuthClass::Probe => "probe",
     }
 }
 
@@ -227,6 +228,8 @@ fn ids_are_unique_sorted_and_looked_up() {
         (0x0005, "svc.supervisor"),
         (0x0006, "agent.admin.local"),
         (0x0010, "lb.s3"),
+        // S5.8 slice 4: the readiness endpoint HAProxy probes
+        (0x0012, "lb.readiness"),
         (0x0013, "lb.telemetry.wt"),
         (0x0020, "storage.rpc"),
         (0x0021, "storage.rpc.local"),
