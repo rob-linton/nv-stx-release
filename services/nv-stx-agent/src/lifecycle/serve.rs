@@ -564,13 +564,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // position, and then no report is held (503)
     let report_seq = claim_host.store.journal_head().ok().flatten();
     let inventory_facts = match (inventory, report_seq, startup_observation(now)) {
-        (Some(i), Some(seq), Some(at)) => Some(mgmt::inventory::InventoryFacts::from_startup(
-            &i.snapshot,
-            i.memory_bytes,
-            i.nic_names,
-            seq,
-            at,
-        )),
+        (Some(i), Some(seq), Some(at)) => Some(
+            mgmt::inventory::InventoryFacts::from_startup(
+                &i.snapshot,
+                i.memory_bytes,
+                i.nic_names,
+                seq,
+                at,
+            )
+            // S2.11 task 1: the debug qualification, read once here, read-only, from /proc and /sys
+            .with_debug(mgmt::inventory::debug_qualification(std::path::Path::new(
+                "/",
+            ))),
+        ),
         _ => None,
     };
     // WP-D1-04 task 3: the one data-stack state (the role units up) that the console channel's HELLO reports and its
@@ -778,6 +784,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             p.set_card_facts(std::sync::Arc::clone(c));
         }
         p.set_providers(std::sync::Arc::clone(&provider_set));
+        // OQ-D0-17 (B) slice 1: a third-party-runtime member roll's quorum gate reads PD's view from the CP-019 broker
+        // in storage (storage.broker.local, the search's client); the agent holds no meta-plane credential
+        p.set_broker(std::sync::Arc::new(mgmt::search::UnixBrokerClient::under(
+            &runtime_dir,
+        )));
         // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
         // stopped
         // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)

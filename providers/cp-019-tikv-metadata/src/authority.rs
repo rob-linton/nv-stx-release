@@ -81,8 +81,9 @@ use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
-    BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP, check_caps, check_cleared_at_caps,
-    check_lineage_caps,
+    BINDING_CREATED_BY_CAP, BINDING_OUTPUT_CAP, BINDING_SETTINGS_CAP, CLEARED_AT_CAP, LINEAGE_CAP,
+    check_caps, check_cleared_at_caps, check_created_by_caps, check_lineage_caps,
+    check_output_caps,
 };
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
@@ -1171,21 +1172,32 @@ fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(
 }
 
 /// C2, checked on every write and every read beside [`check_header_rules`]: the header requires
-/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings.
+/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings, and (S3.5 (b))
+/// `md.binding-output` exactly when it carries field 17 `output`.
 fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
-    let has_settings =
+    let binding =
         if header.family == FAMILY_PLUGIN_BINDING && header.schema_id == PLUGIN_BINDING_SCHEMA_ID {
-            Some(
-                PluginBinding::decode_body(body, header.schema_version)?
-                    .settings
-                    .is_some(),
-            )
+            Some(PluginBinding::decode_body(body, header.schema_version)?)
         } else {
             None
         };
     // SEAM-03 INV-MD-39: the capability travels with the field it guards, so a reader that predates the field
     // refuses the record instead of running a binding without its settings (C2 condition 1)
-    check_caps(&header.required_caps, has_settings)?;
+    check_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.settings.is_some()),
+    )?;
+    // SEAM-03 INV-MD-39: S3.5 (b), md.binding-output exactly when a PluginBinding carries field 17; both mismatches
+    // refuse the record (a binding with output never stored without the capability an older reader must refuse it by)
+    check_output_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.output.is_some()),
+    )?;
+    // SEAM-03 INV-MD-39: md.binding-created-by exactly when a PluginBinding carries field 30; both mismatches refuse
+    check_created_by_caps(
+        &header.required_caps,
+        binding.as_ref().map(|b| b.created_by.is_some()),
+    )?;
     // SEAM-03 INV-MD-39: S3.5 slice 2, md.lineage exactly when an ObjectVersion carries field 24, found by walking the
     // body's top-level fields (no second decode of an inline payload); both mismatches refuse the record
     let has_lineage = if header.family == FAMILY_OBJECT_VERSION
@@ -1711,9 +1723,10 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 }
 
 /// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
-/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5) and `md.cleared_at` (S6.23). A record
-/// requiring any other code is unreadable here, never stripped or downgraded. Ascending: it is also the set this
-/// binary advertises in its `NodeMdCapabilities` row.
+/// name (§3.5; INV-MD-39): `md.binding-settings` (C2), `md.lineage` (S3.5), `md.cleared_at` (S6.23) and
+/// `md.binding-output` (S3.5 (b)) and `md.binding-created-by` (PluginBinding field 30). A record requiring any other code
+/// is unreadable here, never stripped or downgraded. Ascending: it is also the set this binary advertises in its
+/// `NodeMdCapabilities` row.
 pub const KNOWN_CAPS: &[u16] = &[
     BINDING_SETTINGS_CAP,
     LINEAGE_CAP,
@@ -1721,6 +1734,8 @@ pub const KNOWN_CAPS: &[u16] = &[
     // S6.23 (b2): advertised only (no record requires it): this binary marks every head-clearing write with no order
     // stamp (UnstampedDeleteMark 0x1C)
     nv_stx_metadata::records::binding_settings::DELETE_MARK_CAP,
+    BINDING_OUTPUT_CAP,
+    BINDING_CREATED_BY_CAP,
 ];
 
 /// q90 Q3: one NodeWindow scan page (`TikvAuthority::bed_node_windows`; S6.23 J1b, DeleteBucket's window scan).
@@ -2471,6 +2486,9 @@ pub struct TikvAuthority {
     /// S6.23 M6a: this process's membership fence on its write commits (a storage node's that is a declared member, set once before its start
     /// replay, [`TikvAuthority::install_member_fence`]); unset everywhere else.
     member_fence: OnceLock<MemberFence>,
+    /// (OQ-D0-17 (B) slice 1) The broker's meta-health reader over the PD endpoints and link [`TikvAuthority::connect`]
+    /// was given; `None` for an authority built from a bare client.
+    meta_health: Option<crate::meta_health::MetaHealthReader>,
 }
 
 /// (S6.23 M6a, review HIGH-2: a released process never commits a publication over a later DELETE): the node
@@ -3866,6 +3884,7 @@ impl TikvAuthority {
             sealer: None,
             selections: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             member_fence: OnceLock::new(),
+            meta_health: None,
         }
     }
 
@@ -4275,10 +4294,23 @@ impl TikvAuthority {
             return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
         };
         let cfg = cfg.with_kv_connections_per_store(kv_connections);
+        // OQ-D0-17 (B) slice 1: the broker's meta-health read goes to the same PD endpoints over the same link
+        let reader = crate::meta_health::MetaHealthReader::new(pd_endpoints.clone(), link.clone());
         TransactionClient::new_with_config(pd_endpoints, cfg)
             .await
-            .map(Self::new)
+            .map(|c| {
+                let mut a = Self::new(c);
+                a.meta_health = Some(reader);
+                a
+            })
             .map_err(|e| map_client_error(&e, None))
+    }
+
+    /// The meta-health reader over this authority's own PD endpoints and link (OQ-D0-17 (B) slice 1); `None` for an
+    /// authority not built by [`TikvAuthority::connect`].
+    #[must_use]
+    pub fn meta_health_reader(&self) -> Option<crate::meta_health::MetaHealthReader> {
+        self.meta_health.clone()
     }
 
     fn txn_options(one_pc: bool) -> TransactionOptions {

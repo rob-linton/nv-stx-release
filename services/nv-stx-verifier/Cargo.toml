@@ -75,6 +75,9 @@ redb     = { workspace = true }
 # production serve's operator-provisioned leaf in the test. Test tooling sealed by layers.toml [mint.dev-only]; never a
 # normal edge, so no artifact holds it (`xtask dist` refuses `bed-test-pki`, INV-WS-15).
 nv-stx-identity = { workspace = true, features = ["verifier", "bed-test-pki"] }
+# tests/dev_verifier_provision_e2e.rs only (card row 47 harness): reads cargo's `compiler-artifact` messages of the nested
+# example build and the tool's one-line JSON reports; a test-only edge (library class in dependency-policy.toml)
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
