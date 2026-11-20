@@ -1541,7 +1541,7 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
 
 /// A binding create as CP-023 forwards it: `[tenant, namespace, bucket]`, no If-Match, fields 4, 9 and 14 filled,
 /// `body` verbatim.
-fn binding_request(body: &str) -> DispatchRequest {
+pub(super) fn binding_request(body: &str) -> DispatchRequest {
     let mut r = profile_request();
     r.operation = plugin_binding::OP_BINDING_CREATE.into();
     r.target_chain.push(ScopeRef {
@@ -1553,7 +1553,7 @@ fn binding_request(body: &str) -> DispatchRequest {
     r
 }
 
-fn binding_body(subs: &str) -> String {
+pub(super) fn binding_body(subs: &str) -> String {
     let install = nv_stx_types::id::InstallationId::from_bytes([0x17; 16])
         .unwrap()
         .to_text();
