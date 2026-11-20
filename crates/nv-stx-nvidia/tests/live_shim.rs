@@ -93,6 +93,7 @@ fn live_shim_load_admission_and_discovery() {
         lib.clone(),
         ContextConfig {
             development_mode: true,
+            on_fail_stop: nv_stx_nvidia::FailStopPolicy::Latch, // a harness observes the latch
             ..ContextConfig::default()
         },
     )

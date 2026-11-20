@@ -200,6 +200,8 @@ pub enum PreAuthClass {
     Local,
     /// WebTransport telemetry session setup (`lb.telemetry.wt`; values owned by SEAM-18).
     Telemetry,
+    /// Readiness probes (`lb.readiness`; values owned here, §3.7 `probe`).
+    Probe,
 }
 
 /// One registry row (§3.3).

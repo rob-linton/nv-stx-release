@@ -721,6 +721,15 @@ def validate_member(name, m):
         need(id16(m.get("bucket_id", b"")), "details.bucket_id")
         need(id16(m.get("from_principal_id", b"")), "details.from_principal_id")
         need(id16(m.get("to_principal_id", b"")), "details.to_principal_id")
+    elif name == "auz_principal_created":
+        # S3.6 slice 2: the new principal and its credential by their 16-byte IDs and the access key ID (`NX` + 18
+        # base32); never the secret, its hash or the sealed blob
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(id16(m.get("credential_id", b"")), "details.credential_id")
+        akid = m.get("access_key_id", "")
+        need(len(akid) == 20 and akid.startswith("NX")
+             and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
     elif name == "mgt_system_ingress_group_updated":
         # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
         # write from no record); never an address, hostname, alias or SNI
@@ -868,6 +877,16 @@ def validate_member(name, m):
         need(m.get("to_state", 0) in to, "details.to_state")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("binding_set_generation", 0) >= 1, "details.binding_set_generation")
+    elif name == "ext_binding_config_updated":
+        # S2.7 task 3 slice 4 (nv-stx3's ruling R27): the binding, its installation, the pinned release (not all-zero),
+        # both generations (>= 1) and changed_count, how many of the request's changes changed a value (0..=256): a
+        # count only, never a value, a JSON Pointer or schema text
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(digest32(m.get("release_digest", b"")), "details.release_digest")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(m.get("binding_set_generation", 0) >= 1, "details.binding_set_generation")
+        need(m.get("changed_count", 0) <= 256, "details.changed_count")
     elif name == "ext_tenant_installation_created":
         # S2.7 task 3: the installation, its release (not all-zero) and schema digest (32 B), the allowed hook codes
         # packed one per byte (1..=26 of them, each 1..=27, strictly increasing) and the generation (>= 1)
@@ -1212,6 +1231,9 @@ PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
 # S2.7 task 3 slice 3: a bucket owner's plugin binding enable (action 108) and disable (109), T1 namespace stream
 K_BINDING_ENABLED, BUCKET_PLUGIN_BINDINGS_ENABLE = 0x0008000E, 108
 K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE = 0x0008000F, 109
+# S2.7 task 3 slice 4 (ruling R27): a bucket owner's plugin binding config PATCH (action 117, the XO's allocation of
+# 16 November 2026), T1 namespace stream
+K_BINDING_CONFIG_UPDATED, BUCKET_PLUGIN_BINDINGS_CONFIG_UPDATE = 0x00080012, 117
 # S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
 K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
@@ -1233,6 +1255,12 @@ NEW_OWNER = bytes.fromhex("7072000000000000000000000000001a")  # the transfer's 
 # S5.8 slice 2: PUT /v1/system/ingress-groups/{ingress_group_id}'s T2 record, action 136 (SEAM-17 MGT audit_code)
 K_INGRESS_GROUP_UPDATED, SYSTEM_INGRESS_GROUPS_UPDATE = 0x0007001D, 136
 INGRESS_GROUP = bytes.fromhex("69670000000000000000000000000026")
+# S5.8 slice 9 (XO ruling R2; nv-stx3's SEAM-18 ledger, 20 November 2026): the frontend host agent's J1 record of a
+# reconcile change after a CP-023 internal read; no route, so action 1 = unrouted; no details
+K_FRONTEND_CONFIG_INTERNAL_READ, UNROUTED = 0x00070023, 1
+# S3.6 slice 2: POST /v1/tenants/{tenant_id}/users's T1 record, action 146 (SEAM-17 MGT audit_code)
+K_AUZ_PRINCIPAL_CREATED, TENANTS_USERS_CREATE = 0x00010007, 146
+NEW_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000027")
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -2095,6 +2123,19 @@ def goldens():
             "from_state": states[0], "to_state": states[1], "binding_generation": states[2],
             "binding_set_generation": states[2]}}
         g[gname] = ev
+    # S2.7 task 3 slice 4 (ruling R27): CP-019 changes that binding's settings (two of the request's changes changed a
+    # value; generation 5, the bucket's binding set at 5) for PATCH .../plugin-bindings/{binding_id}/config, its T1
+    # record in outbox partition 0; actor the bucket owner, target the bucket; IDs, generations and the count only
+    ev = base(89, K_BINDING_CONFIG_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_PLUGIN_BINDINGS_CONFIG_UPDATE, request_id=REQ)
+    ev["details"] = {"ext_binding_config_updated": {
+        "binding_id": PLUGIN_BINDING, "installation_id": INSTALLATION, "release_digest": ARTIFACT,
+        "binding_generation": 5, "binding_set_generation": 5, "changed_count": 2}}
+    g["kind-ext-binding-config-updated"] = ev
     # S2.7 task 3: CP-019 commits a tenant installation (0x07) for POST /v1/tenants/{tenant_id}/plugin-installations,
     # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
     # target the installation, action 106; allowed hooks put.admit (1) and object.committed (8), a configless release
@@ -2209,6 +2250,35 @@ def goldens():
         "common": common("system.ingress_groups.update", origin=2), "ingress_group_id": INGRESS_GROUP,
         "prior_revision": 1, "new_revision": 2, "created": False}}
     g["kind-mgt-system-ingress-group-updated"] = ev
+    # S5.8 slice 9: the frontend host's agent applied ingress revision 2 of its bound group (prior applied revision 1),
+    # then refused a later rendering; actor the system `agent` (no principal), target the group, J1, RuntimeObserved,
+    # no details, no request ID
+    for n, name, outcome, revisions in (
+            (120, "kind-mgt-frontend-config-internal-read", {"succeeded": {}},
+             {"old_revision": 1, "new_revision": 2}),
+            (121, "mgt-frontend-config-internal-read-refused",
+             {"failed": {"error_code": "NET_FRONTEND_RENDER_INVALID"}}, None)):
+        ev = base(n, K_FRONTEND_CONFIG_INTERNAL_READ)
+        ev.update(source={"live": {"node_id": NODE, "service": "agent"}},
+                  actor={"system": {"service": "agent"}}, action=UNROUTED, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "ingress_group", "resource_id": INGRESS_GROUP},
+                  outcome=outcome)
+        if revisions:
+            ev["revisions"] = revisions
+        g[name] = ev
+    # S3.6 slice 2: CP-019 creates a tenant user and its first S3 credential for a super administrator's POST
+    # /v1/tenants/{tenant_id}/users, its T1 record the create transaction's own audit.required event in the namespace
+    # the user joins (outbox partition 0); actor the dispatch's principal, target the namespace, action 146
+    ev = base(89, K_AUZ_PRINCIPAL_CREATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=TENANTS_USERS_CREATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"auz_principal_created": {
+        "common": common("tenants.users.create", origin=2), "principal_id": REQ2,
+        "credential_id": NEW_CREDENTIAL, "access_key_id": "NXABCDEFGHIJKLMNOP27"}}
+    g["kind-auz-principal-created"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2687,6 +2757,19 @@ def refusals(g):
            "Invalid(details.bucket_id)", lambda e: e["details"][bot].update(bucket_id=b"\x01" * 15))
     mutate("refuse-bucket-ownership-to-missing", "kind-mgt-bucket-ownership-transferred",
            "Invalid(details.to_principal_id)", lambda e: e["details"][bot].update(to_principal_id=b""))
+    # S3.6 slice 2: a tenant-user record naming no principal, a short credential, or an access key ID off its shape
+    # (lowercase, or a 40-character secret-text-sized value)
+    apc = "auz_principal_created"
+    mutate("refuse-auz-principal-created-no-principal", "kind-auz-principal-created",
+           "Invalid(details.principal_id)", lambda e: e["details"][apc].update(principal_id=bytes(16)))
+    mutate("refuse-auz-principal-created-short-credential", "kind-auz-principal-created",
+           "Invalid(details.credential_id)", lambda e: e["details"][apc].update(credential_id=b"\x01" * 15))
+    mutate("refuse-auz-principal-created-akid-lowercase", "kind-auz-principal-created",
+           "Invalid(details.access_key_id)",
+           lambda e: e["details"][apc].update(access_key_id="NXabcdefghijklmnop27"))
+    mutate("refuse-auz-principal-created-akid-secret-sized", "kind-auz-principal-created",
+           "Invalid(details.access_key_id)",
+           lambda e: e["details"][apc].update(access_key_id="NX" + "A" * 38))
     # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
     igu = "mgt_system_ingress_group_updated"
     mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",
@@ -2875,6 +2958,16 @@ def refusals(g):
     # (R26) a disabled to_state still undefined (7) stays refused next to the admitted 5
     mutate("refuse-binding-disabled-to-state-7", "kind-ext-binding-disabled", "Invalid(details.to_state)",
            lambda e: e["details"]["ext_binding_disabled"].update(to_state=7))
+    # S2.7 task 3 slice 4 (R27): ExtBindingConfigUpdated's IDs, digest, generations and changed_count (at most 256)
+    bxv, bxw = "kind-ext-binding-config-updated", "ext_binding_config_updated"
+    mutate("refuse-binding-config-updated-id-zero", bxv, "Invalid(details.binding_id)",
+           lambda e: e["details"][bxw].update(binding_id=bytes(16)))
+    mutate("refuse-binding-config-updated-release-zero", bxv, "Invalid(details.release_digest)",
+           lambda e: e["details"][bxw].update(release_digest=bytes(32)))
+    mutate("refuse-binding-config-updated-generation-zero", bxv, "Invalid(details.binding_generation)",
+           lambda e: e["details"][bxw].update(binding_generation=0))
+    mutate("refuse-binding-config-updated-changed-count-257", bxv, "Invalid(details.changed_count)",
+           lambda e: e["details"][bxw].update(changed_count=257))
     tcv, tcw = "kind-ext-tenant-installation-created", "ext_tenant_installation_created"
     mutate("refuse-tenant-installation-created-id-zero", tcv, "Invalid(details.installation_id)",
            lambda e: e["details"][tcw].update(installation_id=bytes(16)))

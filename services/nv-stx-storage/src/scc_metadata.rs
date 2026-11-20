@@ -100,6 +100,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_DISABLE,
         ),
+        // S2.7 task 3 slice 4: the bucket owner's binding config read and change
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_UPDATE,
+        ),
         // the bucket owner's read of one binding (ADMIN §5 L167; nv-stx5's SEAM-03 conditions of 19 November 2026)
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -204,6 +215,14 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             HOST_METHOD_METADATA_DISPATCH,
             CP_023,
             ingress_groups::put::OP_INGRESS_GROUP_PUT,
+        ),
+        // S3.6 slice 2 (EN-D2-07; nv-stx's SEAM-03 rulings Q1 (b) and Q3, nv-stx7's SEAM-14 rulings, 20 November 2026):
+        // a tenant user's create with its first S3 key; the kernel mints its evaluate read grant and its create grant for
+        // CP-023 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_user::OP_TENANT_USER_CREATE,
         ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
@@ -892,6 +911,9 @@ pub(crate) struct ProductHandler {
     /// (S4.2-D) The system root the SystemRoot `0x2D` record names for `statement_digest`, once read (positive answers
     /// only; `SessionResolveDeps::system_root`).
     system_root: crate::first_tenant::SystemRootCache,
+    /// (S3.6 slice 2) The `s3-credential-seal` ring's sealer, set by the product start only while the ring holds an
+    /// `Active` member; `None` refuses every tenant user create `AUZ_DEPENDENCY_UNAVAILABLE` before anything is minted.
+    sealer: Option<Arc<dyn nv_stx_auth::s3cred::SecretSealer>>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -1355,6 +1377,7 @@ impl ProductHandler {
             statement_digest: None,
             metering: None,
             system_root: crate::first_tenant::SystemRootCache::default(),
+            sealer: None,
         }
     }
 
@@ -1365,6 +1388,17 @@ impl ProductHandler {
         metering: nv_stx_kernel::resources::metering::Metering,
     ) -> Self {
         self.metering = Some(metering);
+        self
+    }
+
+    /// (S3.6 slice 2) This handler sealing new S3 secrets with `sealer` (`None`: no `Active` member is held, and every
+    /// tenant user create is refused before anything is minted).
+    #[must_use]
+    pub(crate) fn with_sealer(
+        mut self,
+        sealer: Option<Arc<dyn nv_stx_auth::s3cred::SecretSealer>>,
+    ) -> Self {
+        self.sealer = sealer;
         self
     }
 
@@ -1768,6 +1802,8 @@ impl MetadataHandler for ProductHandler {
             plugin_binding::OP_BINDING_DISABLE => {
                 self.change_binding(&id, request, plugin_binding::Change::Disable)
             }
+            plugin_binding::OP_BINDING_CONFIG_GET => self.config_get(&id, request),
+            plugin_binding::OP_BINDING_CONFIG_UPDATE => self.config_update(&id, request),
             plugin_binding::OP_BINDING_GET => self.read_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
@@ -1803,6 +1839,16 @@ impl MetadataHandler for ProductHandler {
                 request,
                 nv_stx_kernel_clock::read(),
                 self.boot_epoch,
+            ),
+            // S3.6 slice 2: admitted for CP-023 only (`allowed`, then the kernel's two mints)
+            tenant_user::OP_TENANT_USER_CREATE => tenant_user::answer(
+                self,
+                origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+                self.boot_epoch,
+                self.sealer.as_deref(),
             ),
             membership::OP_MEMBERSHIP_GET => self.membership_get(&id, request),
             membership::OP_MEMBERSHIP_DECLARE => {
@@ -1999,6 +2045,9 @@ mod bucket_ownership;
 pub(crate) mod system_role_binding;
 // S5.8 slice 1 part E: the ingress-group read
 mod ingress_groups;
+// S3.6 slice 2: a tenant user's create with its first S3 key (its end-to-end tests run over the System evaluate's store,
+// `scc_session::evaluate_system_tests::tenant_user`)
+pub(crate) mod tenant_user;
 // S6.23 M9-2: the cluster membership read and declare
 mod membership;
 

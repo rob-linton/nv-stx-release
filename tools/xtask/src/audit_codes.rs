@@ -138,6 +138,9 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),
+    // S2.7 task 3 slice 4: the binding config PATCH (the SEAM-17/18 owner nv-stx3's ruling R27, 16 November 2026;
+    // 117 is the XO's allocation of 16 November 2026, as 110 is S2.12's and 111-116 are other lanes')
+    (117, "namespaces.buckets.plugin_bindings.config.update"),
     // S4.2-C: POST /v1/system/role-bindings (the System super-admin grant). 116-118 are held on open PR branches
     // (system.kms.unseal_shares.create, plugin binding config, backups/bucket integrity), so this takes 119; owed to
     // the XO's number register
@@ -165,6 +168,9 @@ pub const CODES: &[(u32, &str)] = &[
     // open PR branches (lane nv-stx8's re-check, 18 November 2026)
     (136, "system.ingress_groups.update"),
     (145, "dev.sessions.bundles.capture"),
+    // S3.6 slice 2 (EN-D2-07; nv-stx3's SEAM-18 allocation of 20 November 2026): POST /v1/tenants/{tenant_id}/users.
+    // 137-145 are taken on main or open PR branches (re-scan of 20 November 2026)
+    (146, "tenants.users.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

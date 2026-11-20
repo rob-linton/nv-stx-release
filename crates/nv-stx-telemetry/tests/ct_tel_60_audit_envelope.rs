@@ -790,6 +790,15 @@ impl Flat {
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::AuzPrincipalCreated(x)) => {
+                    let p = f.m("details.auz_principal_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.s(&format!("{p}access_key_id"), &x.access_key_id);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {
@@ -983,6 +992,18 @@ impl Flat {
                         &format!("{p}binding_set_generation"),
                         x.binding_set_generation,
                     );
+                }
+                Some(Details::ExtBindingConfigUpdated(x)) => {
+                    let p = f.m("details.ext_binding_config_updated");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}release_digest"), &x.release_digest);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(
+                        &format!("{p}binding_set_generation"),
+                        x.binding_set_generation,
+                    );
+                    f.u(&format!("{p}changed_count"), u64::from(x.changed_count));
                 }
                 Some(Details::ExtTenantInstallationCreated(x)) => {
                     let p = f.m("details.ext_tenant_installation_created");
