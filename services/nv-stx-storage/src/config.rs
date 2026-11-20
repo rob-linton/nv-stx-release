@@ -193,7 +193,7 @@ pub(crate) struct Values {
     /// S6.29 q121 ([`DATA_DIRECT_MIN_OBJECT_BYTES_KEY`]; Rob, "ship whatever is fastest"): the PUT size gate. A PUT
     /// (or part) of at least this many declared bytes writes its records `O_DIRECT`, a smaller one buffered; 0 is the
     /// gate off (every PUT on `data_write_direct`). 4 MiB to 5 GiB or 0; absent: the engine's per-arch default
-    /// (`EngineLimits::DEFAULT`: 128 MiB on x86_64, off elsewhere, rwx4 counted). `data-path` builds only (every other build: unknown key, exit 78).
+    /// (`EngineLimits::DEFAULT`: 64 MiB on x86_64, off elsewhere; q121g). `data-path` builds only (every other build: unknown key, exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_direct_min_object_bytes: Option<u64>,

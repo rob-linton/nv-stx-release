@@ -9159,8 +9159,8 @@ mod tests {
     /// S6.29 q121 (#2545 finding): the limits both starts store ([`limits_at_start`], through
     /// [`ExecHost::with_config_limits`]) from a configuration the real parser read. In a default-features build this is
     /// the product's function. DEFAULT: with neither key set the host keeps `EngineLimits::DEFAULT` whole, the size
-    /// gate at the per-arch default (128 MiB on x86_64, 0 elsewhere, #2259). ALLOW: a configured
-    /// `data_direct_min_object_bytes` (64 MiB, the default on no architecture; 0 off; one record; 5 GiB) is the
+    /// gate at the per-arch default (64 MiB on x86_64, 0 elsewhere; q121g). ALLOW: a configured
+    /// `data_direct_min_object_bytes` (32 MiB, the default on no architecture; 0 off; one record; 5 GiB) is the
     /// effective gate, every other limit unchanged. Bed builds: a configured `namespace_profiles.inline_max_bytes` is the
     /// effective `inline_max`. Every other build (DENY): `namespace_profiles` is an unknown key, refused at start, so a
     /// product keeps the engine's `inline_max`.
@@ -9178,12 +9178,12 @@ mod tests {
             "neither key set: the engine default"
         );
         let per_arch: u64 = if cfg!(target_arch = "x86_64") {
-            128 << 20
+            64 << 20
         } else {
             0
         };
         assert_eq!(d.direct_min_object_bytes, per_arch);
-        for n in [64u64 << 20, 0, 4 << 20, 5 << 30] {
+        for n in [32u64 << 20, 0, 4 << 20, 5 << 30] {
             let cfg = crate::config::tests::config_with("s629-lim-set", |v| {
                 v[crate::config::DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = serde_json::json!(n);
             })

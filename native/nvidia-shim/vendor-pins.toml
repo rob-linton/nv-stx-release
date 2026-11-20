@@ -126,19 +126,23 @@ UCX_RCACHE_ENABLE      = "n"
 UCX_VFS_ENABLE         = "n"
 
 [profile.dev-bf3-b3220-doca-3_5_0098.engines]
-DOCA_EC       = { fence_proof = "qualify-in-M0", matrix_kinds = "qualify-in-M0" }
+# fence_proof (S0.9 task 7, the M0 ABI freeze): pinned "none" under SEAM-10 OD-FFI-16's interim ruling ("treat every
+# engine as none until vendor documentation or qualified tests justify more"; values vendor-documented | tested-only |
+# none). With none, a vendor error completion carries no QUIESCED and its memory stays pinned (INV-FFI-08), and a
+# STOP leaves unproven memory quarantined (CT-FFI-10). NIXL alone stays qualify-in-M0 (reason at its line).
+DOCA_EC       = { fence_proof = "none", matrix_kinds = "qualify-in-M0" }
 # DOCA_COMPRESS: LZ4 decompress from prior doca_bench evidence on this card (brief §6), to re-observe on 3.5.0098;
 # DEFLATE decompress documented for BF3 since DOCA 3.0.0 (VF D-7), qualify on 3.5.0098. One line: TOML 1.0 inline
 # tables cannot span lines (the SEAM-10 §3.13 example does; change list S8).
-DOCA_COMPRESS = { fence_proof = "qualify-in-M0", compress = [], decompress = ["LZ4"], decompress_unverified = ["DEFLATE"] }
-DOCA_AES_GCM  = { fence_proof = "qualify-in-M0", vendor_status = "unresolved GA/alpha (MVP §2 L72)" }
-DOCA_DMA      = { fence_proof = "qualify-in-M0" }
+DOCA_COMPRESS = { fence_proof = "none", compress = [], decompress = ["LZ4"], decompress_unverified = ["DEFLATE"] }
+DOCA_AES_GCM  = { fence_proof = "none", vendor_status = "unresolved GA/alpha (MVP §2 L72)" }
+DOCA_DMA      = { fence_proof = "none" }
 # NIXL v1.5.2's UCX plugin (S0.9 task 4 source reading, src/plugins/ucx/ucx_utils.cpp): it forces UCX_RC_FENCE=none
 # (:485-489), so no UCX fence stands behind a NIXL STOP: fence_proof stays qualify-in-M0 (SEAM-10 OD-FFI-16); and its
 # "engine_config" backend parameter reaches ucp_config_modify unfiltered (:512-522), process_env keys included, so the
 # shim never accepts it from outside (SEAM-10 INV-FFI-22: the backend is explicit and pinned).
 NIXL          = { fence_proof = "qualify-in-M0", backend = "UCX" }
-CUOBJ_SERVER  = { fence_proof = "qualify-in-M0", max_call_bytes = 1073741824, max_sge = 10 }  # documented for server 2.0.0 (MVP §2 L66); confirm for 2.0.0.109
+CUOBJ_SERVER  = { fence_proof = "none", max_call_bytes = 1073741824, max_sge = 10 }  # documented for server 2.0.0 (MVP §2 L66); confirm for 2.0.0.109
 
 # Null backend (part B3a, plan E12; S15 for the SEAM-10 0.2 PR). What the software engines implement, so a test can
 # name an EC matrix id and a codec framing. Null-backend choices only: never vendor facts, never production. The real
