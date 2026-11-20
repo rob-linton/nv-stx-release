@@ -719,7 +719,7 @@ fn signed_head(
         &ep.creds,
     )
     .map_err(|e| format!("sign: {e}"))?;
-    // SEAM-07 INV-S3-25 refusal tests: sent with their values, absent from SignedHeaders
+    // SEAM-07 INV-S3-25: the refusal tests' headers, sent with their values but absent from SignedHeaders
     headers.extend(unsigned.iter().cloned());
     headers.extend(s.added_headers);
     headers.push(("authorization".into(), s.authorization_header));
