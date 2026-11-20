@@ -153,8 +153,13 @@ pub const DEP_MODE_EPOCH_STALE: ErrorCode = ErrorCode::registered(DOMAIN, 27);
 /// Source: (ADMIN §1.1 L34); SEAM-19 §3.17 step 3, §6; SEAM-20 §3.3, §3.6 (row owed to the docs PR)
 pub const DEP_GENERATION_CONFLICT: ErrorCode = ErrorCode::registered(DOMAIN, 28);
 
+/// Restarting this member would leave PD or TiKV without a quorum, or the quorum could not be read; nothing changed. Add or heal members, then plan again. Kind `insufficient_capacity`.
+///
+/// Source: SEAM-19 §3.19 step (2), §6; SEAM-11 §3 SafetyReport (unknown is unsafe); SEAM-20 §3.6 (row owed to the docs PR)
+pub const DEP_ROLL_QUORUM_UNSAFE: ErrorCode = ErrorCode::registered(DOMAIN, 29);
+
 /// Registry entries of this domain, sorted by ordinal (active and retired).
-pub(crate) static ENTRIES: [CodeEntry; 28] = [
+pub(crate) static ENTRIES: [CodeEntry; 29] = [
     CodeEntry::new(
         DEP_PRESET_UNFIT,
         "DEP_PRESET_UNFIT",
@@ -489,6 +494,18 @@ pub(crate) static ENTRIES: [CodeEntry; 28] = [
         &[],
         "dep.generation_conflict",
         "The expected generation is not the current one; nothing changed. Re-read the state and retry.",
+        CodeStatus::Active,
+    ),
+    CodeEntry::new(
+        DEP_ROLL_QUORUM_UNSAFE,
+        "DEP_ROLL_QUORUM_UNSAFE",
+        ErrorKind::InsufficientCapacity,
+        RetryClass::AfterChange,
+        &[RetryClass::AfterChange],
+        Effect::None,
+        &[],
+        "dep.roll_quorum_unsafe",
+        "Restarting this member would leave PD or TiKV without a quorum, or the quorum could not be read; nothing changed. Add or heal members, then plan again.",
         CodeStatus::Active,
     ),
 ];

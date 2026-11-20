@@ -572,7 +572,8 @@ pub(crate) struct DevRun {
 /// A fault's states (S2.13 WP-D1-13). The console only relays: `requested` is written before `dev.faults.arm` goes
 /// out, then the card's answer decides `armed` (its 200), `refused` (its refusal, or nothing sent) or `unknown` (the
 /// request went out and no answer came back). `removed` follows the card's `dev.faults.disarm` 200, or a remove of a
-/// fault the card never armed (`refused`).
+/// fault the card never armed (`refused`). A session stop disarms every fault not yet terminal: the card's 200 makes
+/// it `removed`, and no disarm (the card unreachable, its refusal) makes it `unknown` with that code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FaultState {

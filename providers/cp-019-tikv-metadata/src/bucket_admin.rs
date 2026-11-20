@@ -776,6 +776,58 @@ async fn scan_windows<T: BucketAdminTxn>(
     Ok(())
 }
 
+/// S6.29-P4b: a multi-holder product's DeleteBucket fence, [`scan_windows`] with liveness. The bucket's record is
+/// locked first, then the ClusterMembership `0x22` record is POINT-READ LOCKED in this same transaction
+/// ([`GuardedTxn::cluster_membership_for_update`](nv_stx_metadata::authority::GuardedTxn::cluster_membership_for_update),
+/// never a cached view, so a member release or rejoin and this delete serialise on it), then every NodeWindow `0x1B` row
+/// of the namespace is read at one fresh snapshot taken after both locks. A row of any node but `own` that lists
+/// `bucket` refuses with `MD_AUTHORITY_UNAVAILABLE` (retryable 503, nothing written), unless the record names its node
+/// in a state that holds no ack
+/// ([`window_row_counts`](nv_stx_metadata::records::cluster_membership::window_row_counts)); with no record every such
+/// row refuses. Nothing of the record
+/// or the rows is written.
+async fn scan_member_windows<T: BucketAdminTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    own: nv_stx_types::id::NodeId,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::records::cluster_membership::window_row_counts;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    // SEAM-03 INV-MD-16: the lock that orders every later listing of the bucket after this transaction (J1a)
+    txn.get_for_update::<BucketRecord>(&BucketRecordKey { bucket })
+        .await?;
+    let members = txn.cluster_membership_for_update().await?;
+    let rows = txn.node_windows_fresh().await?;
+    // SEAM-03 INV-MD-08: bounded (the implementation refuses past the bound; checked again here)
+    if rows.len() > crate::authority::NODE_WINDOW_MAX {
+        return Err(refuse(md::MD_BOUND_EXCEEDED));
+    }
+    let mut skipped = 0usize;
+    for (k, v) in &rows {
+        let row = crate::authority::decode_record::<NodeWindow>(k, v)?.record;
+        if row.node.as_slice() == own.as_bytes().as_slice() || !row.lists(bucket.as_bytes()) {
+            continue;
+        }
+        if window_row_counts(members.as_ref(), &row.node) {
+            tracing::info!(
+                rows = rows.len(),
+                membership = members.is_some(),
+                "cp-019: DeleteBucket refused: another live node's window lists the bucket (retryable), nothing written"
+            );
+            return Err(refuse(md::MD_AUTHORITY_UNAVAILABLE));
+        }
+        skipped += 1;
+    }
+    if skipped > 0 {
+        tracing::info!(
+            skipped,
+            "cp-019: DeleteBucket skipped the window rows of members that hold no ack (Fenced, Removed, Drained or \
+             Declared-api)"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn stage_delete<T: BucketAdminTxn>(
     txn: &mut T,
     req: &DeleteBucketRequest<'_>,
@@ -1710,6 +1762,43 @@ where
     for<'t> A::Txn<'t>: BucketAdminTxn,
 {
     delete_bucket_fenced_then(authority, req, others, own, async {}, async {}).await
+}
+
+/// S6.29-P4b: [`delete_bucket`] on a multi-holder product node (`own`, its service identity), fenced across the other
+/// nodes in the delete's ONE transaction ([`scan_member_windows`]): the bucket record locked, the ClusterMembership
+/// `0x22` record point-read locked, every NodeWindow row of the namespace read fresh, and a listing of the bucket by
+/// another node that may hold an ack refuses it; then the delete's own reads and writes ([`delete_bucket`]'s). A lone
+/// product node keeps no window and calls [`delete_bucket`] instead (no NodeWindow or `0x22` read).
+///
+/// # Errors
+/// As [`delete_bucket`]; `MD_AUTHORITY_UNAVAILABLE` (retryable 503, nothing written) while another live node's row
+/// lists the bucket; `MD_BOUND_EXCEEDED` past the scan bound; `MD_VALUE_MALFORMED` for a membership record or row that
+/// does not decode; `ERR_UNSUPPORTED` from a transaction that cannot read the membership record.
+pub async fn delete_bucket_member_fenced<A>(
+    authority: &A,
+    req: &DeleteBucketRequest<'_>,
+    own: nv_stx_types::id::NodeId,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(req.scope, OP_DELETE_BUCKET)?;
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    let staged = match scan_member_windows(&mut txn, req.bucket, own).await {
+        Ok(()) => stage_delete(&mut txn, req).await,
+        Err(e) => Err(e),
+    };
+    match staged {
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
 }
 
 /// [`delete_bucket_fenced`] that runs `racer` once its transaction has begun (its start timestamp taken) and before its
