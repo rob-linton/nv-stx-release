@@ -1826,11 +1826,16 @@ mod tests {
         members: Vec<PreListMember>,
     }
 
-    impl Body for PreListMembership {
-        const SCHEMA_ID: u16 = CLUSTER_MEMBERSHIP_SCHEMA_ID;
-        fn check(&self) -> Result<(), MdCodecError> {
-            Ok(())
+    /// An old binary's `decode_body` of these bytes: the wire decode, then R4 (the body must re-encode to exactly the
+    /// same bytes; an unknown field is refused, never stripped). Spelled out rather than through a second `Body` impl,
+    /// which would claim the ClusterMembership schema_id a second time (`md_schema_id_unique`).
+    fn old_decode(bytes: &[u8]) -> Result<PreListMembership, &'static str> {
+        use prost::Message as _;
+        let b = PreListMembership::decode(bytes).map_err(|_| "body does not decode")?;
+        if b.encode_to_vec() != bytes {
+            return Err("body is not in canonical form");
         }
+        Ok(b)
     }
 
     /// q162 C1 (the SEAM-11 co-owner's mixed-version condition). ALLOW: an entry with no list encodes byte for byte as
@@ -1854,7 +1859,7 @@ mod tests {
         let key = cluster_membership_key().unwrap();
         let plain = at_floor(3, vec![m.clone(), Member::seeded(Y)]);
         let bytes = encode_body(&plain).unwrap();
-        decode_body::<PreListMembership>(&bytes).unwrap();
+        old_decode(&bytes).unwrap();
         for listed in [
             at_floor(3, vec![listing(m.clone(), &[1, 2]), Member::seeded(Y)]),
             at_floor(
@@ -1875,7 +1880,7 @@ mod tests {
             );
             let body = encode_body(&listed).unwrap();
             assert!(
-                decode_body::<PreListMembership>(&body).is_err(),
+                old_decode(&body).is_err(),
                 "an old decoder refuses {listed:?}"
             );
         }
