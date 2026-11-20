@@ -211,14 +211,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "recovery.control_state.create",
-        ReservedPlanned,
-        Some("slice 12"),
-        "a reserved recovery row (stage D1) on agent.recovery.local; `recovery control-state create` comes with \
-         slice 12",
-    ),
-    allow(
-        Registry,
         "system.kms.admin_requests.create",
         ServiceOnly,
         None,
